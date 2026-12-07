@@ -5784,6 +5784,25 @@ impl<'a> CExec<'a> {
                 Ok((base, Some((base, p.strings[*s as usize].len() as u32))))
             }
             EK::Func(f) => Ok((self.func_addr(ctx, *f), None)),
+            // An element of an array the compiler broke up (see `element_slots`): the part
+            // that holds it.
+            EK::Deref(ptr)
+                if let Some((g, off)) = const_element(ptr)
+                    && matches!(p.ty(p.globals[g as usize].ty), Type::Array(..))
+                    && let Some(parts) = self.env.split.get(&g) =>
+            {
+                let size = p.size_of(e.ty).unwrap_or(u32::MAX);
+                let Some(&(o, n, addr)) =
+                    (parts.iter()).find(|x| off >= x.0 && (off - x.0).saturating_add(size) <= x.1)
+                else {
+                    return self.unsupported(
+                        "element of an array that the compiler broke up into separate objects and did not keep",
+                        e,
+                    );
+                };
+                let base = ctx.tm.konst(32, addr as u64);
+                Ok((ctx.tm.add_const(base, (off - o) as u64), Some((base, n))))
+            }
             EK::Deref(ptr) => {
                 self.ptr_root = None;
                 let (a, bounds) = self.pointer(ctx, ptr)?;
@@ -10903,6 +10922,98 @@ fn with_args(p: &Program, fid: u32, cond: &Expr, args: &[Expr]) -> Expr {
     e
 }
 
+/// An access to an element of a global array at a constant place, `a[k]` or `*a` (the operand
+/// of the `Deref` that designates the element): the array and the byte offset of the element.
+fn const_element(e: &Expr) -> Option<(u32, u32)> {
+    fn index(e: &Expr) -> Option<i64> {
+        match &e.kind {
+            EK::Cast(x) => index(x),
+            EK::Const(c) => Some(*c as u32 as i32 as i64),
+            _ => None,
+        }
+    }
+    let (base, off) = match &e.kind {
+        EK::PtrAdd(b, i, size) => (&**b, index(i)?.checked_mul(*size as i64)?),
+        _ => (e, 0),
+    };
+    let mut base = base;
+    while let EK::Cast(x) = &base.kind {
+        base = x;
+    }
+    match &base.kind {
+        EK::Addr(x) => match x.kind {
+            EK::Global(g) => Some((g, u32::try_from(off).ok()?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// For each global array the program uses, the places of its elements the program accesses,
+/// (byte offset, size), when every use of the array is the load or store of an element at a
+/// constant index within the array: `a[2] = x`, `y = a[0]`, `a[1]++` (None for an array used
+/// in any other way: indexed by a variable, its address kept, passed or compared, named in an
+/// initialiser, or accessed at two places that overlap without being the same).
+///
+/// LLVM's global SRA replaces such an array, whose address is never used as a whole, by one
+/// object per place the program accesses (`a.0`, `a.1`, ... in the order of the offsets), and
+/// drops the elements nothing accesses.  Only these uses are in the source, so the program's
+/// behaviour depends only on those elements: binding each part to its place (`split_globals`)
+/// leaves every other element without an address, and an access to one of them (or any other
+/// use, should one appear that this did not see) is unsupported in `CExec::lvalue`.
+fn element_slots(prog: &Program) -> HashMap<u32, Option<std::collections::BTreeSet<(u32, u32)>>> {
+    type Slots = HashMap<u32, Option<std::collections::BTreeSet<(u32, u32)>>>;
+    fn walk(p: &Program, e: &Expr, out: &mut Slots) {
+        if let EK::Deref(ptr) = &e.kind
+            && let Some((g, off)) = const_element(ptr)
+            && matches!(p.ty(p.globals[g as usize].ty), Type::Array(..))
+        {
+            let fits = p.size_of(e.ty).filter(|&n| n > 0).and_then(|n| {
+                let total = p.size_of(p.globals[g as usize].ty)?;
+                (off.checked_add(n)? <= total).then_some(n)
+            });
+            let entry = out.entry(g).or_insert_with(|| Some(Default::default()));
+            match (fits, entry.as_mut()) {
+                (Some(n), Some(set)) if !p.is_volatile(e.ty) => {
+                    set.insert((off, n));
+                }
+                _ => *entry = None,
+            }
+            // (The index is a constant: nothing else to walk.)
+            return;
+        }
+        if let EK::Global(g) = e.kind {
+            out.insert(g, None);
+        }
+        for x in e.children() {
+            walk(p, x, out);
+        }
+    }
+    let mut out = Slots::new();
+    for f in &prog.funcs {
+        if let Some(body) = &f.body {
+            body.exprs().for_each(|e| walk(prog, e, &mut out));
+        }
+    }
+    for g in &prog.globals {
+        for (_, sym, _) in g.init.iter().flat_map(|i| &i.relocs) {
+            if let SymRef::Global(i) = sym {
+                out.insert(*i, None);
+            }
+        }
+    }
+    // Two places that overlap without being one: not parts LLVM would make.
+    for v in out.values_mut() {
+        if v.as_ref().is_some_and(|s| {
+            let s: Vec<_> = s.iter().collect();
+            s.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0)
+        }) {
+            *v = None;
+        }
+    }
+    out
+}
+
 /// Structures with static storage that have no symbol of their own but whose members do:
 /// LLVM replaces a structure whose address is never used as a whole by one object per member
 /// that the program uses, named `name.N` in the order of the members.  A part is bound to a
@@ -10921,6 +11032,7 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
     if parts.is_empty() {
         return out;
     }
+    let mut slots = None;
     for (i, g) in prog.globals.iter().enumerate() {
         if global_addr[i].is_some() || !g.defined || g.is_volatile || image.object(&g.name).is_some() {
             continue;
@@ -10936,8 +11048,27 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
             continue;
         }
         let mut fields = Vec::new();
-        if !matches!(prog.ty(g.ty), Type::Record(_)) || leaves(prog, g.ty, 0, &mut fields).is_none() {
-            continue;
+        match prog.ty(g.ty) {
+            Type::Record(_) => {
+                if leaves(prog, g.ty, 0, &mut fields).is_none() {
+                    continue;
+                }
+            }
+            // An array: the parts are the elements the source accesses (see `element_slots`).
+            Type::Array(..) => {
+                let slots = slots.get_or_insert_with(|| element_slots(prog));
+                let Some(Some(s)) = slots.get(&(i as u32)) else {
+                    continue;
+                };
+                // Exactly one part per place the source accesses, each of its size: the
+                // assignment below is then the only one (the ways count it), and no part is
+                // left for an access the source does not make.
+                if s.len() != syms.len() {
+                    continue;
+                }
+                fields = s.iter().copied().collect();
+            }
+            _ => continue,
         }
         // Order-preserving assignments of the parts to members of the same size: ways[k][j] =
         // number of ways to place parts k.. on members j.. (capped at 2).

@@ -95,6 +95,15 @@ nor given an attribute such as `used`, `section` or `alias`, and every
 function of its unit was read. A store the binary makes anywhere else is
 still a difference.
 
+clang replaces a static structure or array whose address is never used as a
+whole by one object per member or element the program uses (`st.0`, `args.0`),
+and drops the rest. A structure's parts are bound to its members where their
+sizes leave one way to do it; an array's to the elements the source accesses,
+when every use of the array in the program is the load or store of an element
+at a constant index, the parts are as many as the places accessed, in the same
+order and of the same sizes, and hold the source's initial values. An access
+to an element no part holds is `UNSUPPORTED`.
+
 The C side records the conditions under which the program has defined
 behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
 accesses to known objects). The machine code only has to match on inputs that

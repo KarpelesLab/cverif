@@ -4287,6 +4287,63 @@ fn build_linked(cc: &Cc, src: &Path, flags: &[&str], ld: &[&str], edit: &dyn Fn(
     image
 }
 
+/// Static arrays of which the unit only accesses some elements, at constant indices: clang
+/// replaces each by one object per element accessed (`args.0`; `tab.0`, `tab.1`), which is
+/// bound to the element whose place it takes, and the functions are proved (with GCC, which
+/// keeps the arrays, too).  Another element read (with another initial value), an element at
+/// an index the function is given, a source that reads an element the binary has no object
+/// for, and a store next to the object are not proved.
+#[test]
+fn array_broken_up() {
+    let src = corpus("sra_array.c");
+    for cc in [&GCC_M0, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let clang = cc.name == "clang";
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let image = build(cc, &src, &[opt]);
+            let r = check(&image, &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            for (n, name) in [(1, "get"), (2, "pair"), (3, "get")] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert_ne!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{name}: {what} mutant {n}\n{}",
+                    describe(&r)
+                );
+            }
+            // (`set` is the same in both: with GCC's array in place, proved.)
+            let r = check_with(&image, &src, &["WIDE"]);
+            assert_ne!(func(&r, "get").status, Status::Proved, "{what} WIDE\n{}", describe(&r));
+            assert_eq!(
+                func(&r, "set").status == Status::Proved,
+                !clang,
+                "{what} WIDE\n{}",
+                describe(&r)
+            );
+            if clang {
+                // (`set` comes first, and its store is the first `strb`.)
+                let image = build_edited(cc, &src, &[opt], |t| {
+                    t.replacen("\tstrb\tr0, [r1]\n", "\tstrb\tr0, [r1, #1]\n", 1)
+                });
+                let r = check(&image, &src);
+                assert!(
+                    matches!(func(&r, "set").status, Status::Mismatch(_)),
+                    "{what} store next to the part\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// A static its unit only stores to, never reads, whose address it never takes (issue #95):
 /// GCC removes it with its stores, and the functions that store to it are proved all the same,
 /// in a linked image as in an object file; so are they where the compiler keeps it (-O0).
@@ -4311,8 +4368,7 @@ fn write_only_static() {
             continue;
         }
         let clang = cc.name == "clang";
-        let base: &[&str] = if clang { &["-DGET_SEEN"] } else { &[] };
-        let defs: &[&str] = if clang { &["GET_SEEN"] } else { &[] };
+        let (base, defs): (&[&str], &[&str]) = (&[], &[]);
         for opt in ["-Os", "-O2", "-O0"] {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let flags = [base, &[opt]].concat();

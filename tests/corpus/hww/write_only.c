@@ -27,12 +27,8 @@ void set(int c, unsigned char a)
     seen = a;
 }
 
-/* (clang narrows `args` to the one element read, which is another matter.) */
-#ifdef GET_SEEN
-int get(void) { return seen; }
-#else
+/* (clang narrows `args` to the one element read: `args.0`.) */
 unsigned char get(void) { return args[0]; }
-#endif
 
 #if defined(READ)
 /* Read by a function (one the compiler removes). */
