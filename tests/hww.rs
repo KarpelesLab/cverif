@@ -2380,3 +2380,67 @@ fn armcc_switch_helpers() {
         );
     }
 }
+
+/// Switches one after the other in code without loops (#62), each mapping its value to one of
+/// fourteen constants (14^5 ways through `five`) or changing two variables with cases that fall
+/// through, cover a range or are left to no default (`mix`): the source merges the cases of
+/// each switch into a choice on its value, and the binary the ways of a jump table or of a
+/// switch helper (the call of `__ARM_common_switch8`, as ARM Compiler 5 compiles them), so
+/// that each switch costs its cases and not a product.  Proved for the compilers' tables of
+/// values, jump tables and table branches, and for the helper.  A wrong value in one switch,
+/// a wrong case count, a table entry that goes to another case and a default that goes to a
+/// case are differences.
+#[test]
+fn consecutive_switches() {
+    let src = corpus("switches.c");
+    for cc in [&GCC_M0, &GCC_M3, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O2", "-Os", "-O1"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in ["five", "mix"] {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+            for (m, victim) in [(1, "five"), (2, "mix")] {
+                let d = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {:?} {opt} mutant {m}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M0) {
+        return;
+    }
+    let helper = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link(&[
+            (&GCC_M0, "switches.S", &[&d]),
+            (&GCC_M0, "armcc_switch.S", &["-DMUTANT=0"]),
+        ])
+    };
+    let r = check(&helper(0), &src);
+    assert_eq!(func(&r, "five").status, Status::Proved, "{}", describe(&r));
+    for m in 1..=4 {
+        let r = check(&helper(m), &src);
+        assert!(
+            matches!(func(&r, "five").status, Status::Mismatch(_)),
+            "helper mutant {m}\n{}",
+            describe(&r)
+        );
+    }
+}

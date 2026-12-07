@@ -316,8 +316,9 @@ const JOIN_EXIT: u32 = u32::MAX;
 
 /// Where the instruction at `a` continues, as part of a conditional region: its successors
 /// and whether it may leave the function (a return).  None for what a merged region cannot
-/// contain: calls, backward branches, system instructions, IT blocks.
-fn region_step(image: &Image, a: u32) -> Option<(Vec<u32>, bool)> {
+/// contain: calls, backward branches (unless `back`, for unconditional ones: whether that
+/// makes a cycle is then for the caller to check), system instructions, IT blocks.
+fn region_step(image: &Image, a: u32, back: bool) -> Option<(Vec<u32>, bool)> {
     if !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
         return None;
     }
@@ -325,7 +326,7 @@ fn region_step(image: &Image, a: u32) -> Option<(Vec<u32>, bool)> {
     let insn = decode(bytes, a, false)?;
     let next = a.wrapping_add(insn.len as u32);
     Some(match insn.op {
-        Op::B { cond: Cond::Al, target } if target > a => (vec![target], false),
+        Op::B { cond: Cond::Al, target } if target > a || back => (vec![target], false),
         Op::B { cond, target } if target > a && cond != Cond::Al => (vec![next, target], false),
         Op::Cbz { target, .. } if target > a => (vec![next, target], false),
         Op::B { .. }
@@ -375,12 +376,61 @@ fn plain_op(op: &Op) -> bool {
 /// `next` and at `target`) meet again, if what lies between is a few instructions without
 /// calls or loops; `JOIN_EXIT` when both sides return from the function within that.
 fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
+    region_join_with(image, &[next, target], MAX_REGION_INSNS, false)
+}
+
+/// The address where the ways `starts` of a computed jump meet again (see `region_join`).
+/// The code a `switch` jumps to may branch back to a common exit placed before it, so
+/// unconditional backward branches are allowed, as long as no instruction between the
+/// ways and their meeting point can be reached again from itself.
+fn jump_join(image: &Image, starts: &[u32]) -> Option<u32> {
+    let cap = MAX_REGION_INSNS + 2 * starts.len();
+    let join = region_join_with(image, starts, cap, true)?;
+    // No cycle: a depth-first search from the ways, up to the meeting point.
+    // (0: being searched, 1: done)
+    let mut state: HashMap<u32, u8> = HashMap::new();
+    let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
+    for &s in starts {
+        if s == join || state.contains_key(&s) {
+            continue;
+        }
+        state.insert(s, 0);
+        stack.push((s, region_step(image, s, true)?.0));
+        while let Some((a, succs)) = stack.last_mut() {
+            let a = *a;
+            match succs.pop() {
+                None => {
+                    state.insert(a, 1);
+                    stack.pop();
+                }
+                Some(n) if n == join => {}
+                Some(n) => match state.get(&n) {
+                    Some(0) => return None,
+                    Some(_) => {}
+                    None => {
+                        if state.len() > cap {
+                            return None;
+                        }
+                        state.insert(n, 0);
+                        let next = region_step(image, n, true)?.0;
+                        stack.push((n, next));
+                    }
+                },
+            }
+        }
+    }
+    Some(join)
+}
+
+/// `region_join` for the ways `starts` a transfer of control may continue at, with at most
+/// `cap` instructions between them and the meeting point, and `back` as in `region_step`.
+fn region_join_with(image: &Image, starts: &[u32], cap: usize, back: bool) -> Option<u32> {
     // Instructions reachable without passing `stop`, nearest first: (addresses, all of
     // them were found, one of them may leave the function).  None: not a region.
     let reach = |stop: u32, cap: usize| -> Option<(Vec<u32>, bool, bool)> {
         let mut seen: Vec<u32> = Vec::new();
         let mut leaves = false;
-        let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+        let mut queue: std::collections::VecDeque<u32> = starts.iter().copied().collect();
         while let Some(a) = queue.pop_front() {
             if a == stop || seen.contains(&a) {
                 continue;
@@ -388,7 +438,7 @@ fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
             if seen.len() >= cap {
                 return Some((seen, false, leaves));
             }
-            let (succs, exit) = region_step(image, a)?;
+            let (succs, exit) = region_step(image, a, back)?;
             leaves |= exit;
             seen.push(a);
             queue.extend(succs);
@@ -397,32 +447,33 @@ fn region_join(image: &Image, next: u32, target: u32) -> Option<u32> {
     };
     // Branches in a region only go forward, so the nearest address every way passes is
     // the lowest one that cuts the region off from the function's returns.
-    let mut near = match reach(JOIN_EXIT, MAX_REGION_INSNS) {
+    let mut near = match reach(JOIN_EXIT, cap) {
         Some(r) => r,
         // Something that cannot be merged lies ahead: there may still be a meeting point
         // before it.
-        None => (collect_ahead(image, next, target), false, true),
+        None => (collect_ahead(image, starts, cap, back), false, true),
     };
     near.0.sort_unstable();
     for &j in &near.0 {
-        if let Some((_, true, false)) = reach(j, MAX_REGION_INSNS) {
+        if let Some((_, true, false)) = reach(j, cap) {
             return Some(j);
         }
     }
     (near.1 && near.2).then_some(JOIN_EXIT)
 }
 
-/// Addresses ahead of a conditional branch that may be where its sides meet: branch
-/// targets and fall-through addresses up to the first instruction a region cannot contain.
-fn collect_ahead(image: &Image, next: u32, target: u32) -> Vec<u32> {
+/// Addresses ahead of a conditional branch (or computed jump: the ways `starts`) that may be
+/// where its sides meet: branch targets and fall-through addresses up to the first
+/// instruction a region cannot contain, at most `cap` of them.
+fn collect_ahead(image: &Image, starts: &[u32], cap: usize, back: bool) -> Vec<u32> {
     let mut seen: Vec<u32> = Vec::new();
-    let mut queue: std::collections::VecDeque<u32> = [next, target].into();
+    let mut queue: std::collections::VecDeque<u32> = starts.iter().copied().collect();
     while let Some(a) = queue.pop_front() {
-        if seen.contains(&a) || seen.len() >= MAX_REGION_INSNS {
+        if seen.contains(&a) || seen.len() >= cap {
             continue;
         }
         seen.push(a);
-        if let Some((succs, _)) = region_step(image, a) {
+        if let Some((succs, _)) = region_step(image, a, back) {
             queue.extend(succs);
         }
     }
@@ -475,6 +526,9 @@ pub struct Remap {
 
 /// Most targets a computed jump may have (entries of a jump table).
 const MAX_JUMP_TARGETS: usize = 512;
+
+/// Most targets of a computed jump whose ways are merged (`Machine::merge_jump`).
+const MAX_MERGED_TARGETS: usize = 64;
 
 /// Initial-value function for binary-side memory: constant bytes from read-only image segments when
 /// the address is constant (or pinned to one value by the path condition), otherwise a symbolic load.
@@ -2379,68 +2433,13 @@ impl Machine {
                 self.ct_require(ctx, idx, crate::ct::Show::Value, &|| {
                     format!("the index of the table branch `{insn}` depends on secrets")
                 });
-                // Number of entries: the smallest bound the path condition puts on the index.
-                let bounded = |ctx: &mut Ctx, n: u32| {
-                    let k = ctx.tm.konst(32, n as u64);
-                    let c = ctx.tm.ult(idx, k);
-                    ctx.implied(c)
-                };
-                let mut hi = 1u32;
-                while hi <= 1024 && !bounded(ctx, hi) {
-                    hi *= 2;
-                }
-                if hi > 1024 {
-                    return Err(Stop::Unsupported(format!(
-                        "table branch with more than 1024 entries at {:#x}",
-                        self.pc
-                    )));
-                }
-                let mut lo = hi / 2; // not a bound (or zero)
-                while lo + 1 < hi {
-                    let mid = (lo + hi) / 2;
-                    if bounded(ctx, mid) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                    }
-                }
-                // Group the entries by target, so that a path forks once per target and not once per entry.
+                let groups = self.table_groups(ctx, image, base as u32, idx, half)?;
                 let esize = if half { 2u32 } else { 1 };
-                let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
-                for i in 0..hi {
-                    let eaddr = (base as u32).wrapping_add(esize * i);
-                    let Some(bytes) = image.read(eaddr, esize) else {
-                        return Err(Stop::Unsupported(format!(
-                            "branch table outside the image at {eaddr:#x}"
-                        )));
-                    };
-                    let entry = if half {
-                        u16::from_le_bytes([bytes[0], bytes[1]]) as u32
-                    } else {
-                        bytes[0] as u32
-                    };
-                    groups.entry(entry).or_default().push(i);
-                }
                 let mut found = None;
-                for (&entry, members) in &groups {
-                    // Disjunction over runs of consecutive indices.
-                    let mut cond = ctx.tm.konst(1, 0);
-                    let mut j = 0;
-                    while j < members.len() {
-                        let start = members[j];
-                        let mut len = 1u32;
-                        while j + (len as usize) < members.len() && members[j + len as usize] == start + len {
-                            len += 1;
-                        }
-                        let off = ctx.tm.add_const(idx, (start as u64).wrapping_neg());
-                        let k = ctx.tm.konst(32, len as u64);
-                        let c = ctx.tm.ult(off, k);
-                        cond = ctx.tm.or(cond, c);
-                        j += len as usize;
-                    }
+                for (cond, entry, members) in &groups {
                     ctx.fork_kind = 10;
-                    if ctx.branch(cond)? {
-                        found = Some((entry, members));
+                    if ctx.branch(*cond)? {
+                        found = Some((*entry, members));
                         break;
                     }
                 }
@@ -2688,6 +2687,338 @@ impl Machine {
         v
     }
 
+    /// The entries of the table branch whose table is at `base` (bytes, or halfwords if
+    /// `half`) and index `idx`, grouped by target: (the condition on the index under which
+    /// the entry is one of the group's, the entry, the indices).  The conditions are apart,
+    /// and on the path the index is one of the table's (the table has as many entries as
+    /// the smallest bound the path puts on the index).
+    fn table_groups(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        base: u32,
+        idx: T,
+        half: bool,
+    ) -> R<Vec<(T, u32, Vec<u32>)>> {
+        // Number of entries: the smallest bound the path condition puts on the index.
+        let bounded = |ctx: &mut Ctx, n: u32| {
+            let k = ctx.tm.konst(32, n as u64);
+            let c = ctx.tm.ult(idx, k);
+            ctx.implied(c)
+        };
+        let mut hi = 1u32;
+        while hi <= 1024 && !bounded(ctx, hi) {
+            hi *= 2;
+        }
+        if hi > 1024 {
+            return Err(Stop::Unsupported(format!(
+                "table branch with more than 1024 entries at {:#x}",
+                self.pc
+            )));
+        }
+        let mut lo = hi / 2; // not a bound (or zero)
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if bounded(ctx, mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        // Group the entries by target, so that a path forks once per target and not once per entry.
+        let esize = if half { 2u32 } else { 1 };
+        let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+        for i in 0..hi {
+            let eaddr = base.wrapping_add(esize * i);
+            let Some(bytes) = image.read(eaddr, esize) else {
+                return Err(Stop::Unsupported(format!(
+                    "branch table outside the image at {eaddr:#x}"
+                )));
+            };
+            let entry = if half {
+                u16::from_le_bytes([bytes[0], bytes[1]]) as u32
+            } else {
+                bytes[0] as u32
+            };
+            groups.entry(entry).or_default().push(i);
+        }
+        let mut out = Vec::new();
+        for (entry, members) in groups {
+            // Disjunction over runs of consecutive indices.
+            let mut cond = ctx.tm.konst(1, 0);
+            let mut j = 0;
+            while j < members.len() {
+                let start = members[j];
+                let mut len = 1u32;
+                while j + (len as usize) < members.len() && members[j + len as usize] == start + len {
+                    len += 1;
+                }
+                let off = ctx.tm.add_const(idx, (start as u64).wrapping_neg());
+                let k = ctx.tm.konst(32, len as u64);
+                let c = ctx.tm.ult(off, k);
+                cond = ctx.tm.or(cond, c);
+                j += len as usize;
+            }
+            out.push((cond, entry, members));
+        }
+        Ok(out)
+    }
+
+    /// Every value the computed target `target` may have on the path, in order, when it is
+    /// sure to be in the image's code; None when it may be elsewhere.
+    fn code_targets(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<Vec<u64>>> {
+        let mut in_code = ctx.tm.fals();
+        for s in image.segments.iter().filter(|s| s.exec) {
+            let base = ctx.tm.konst(32, s.addr as u64);
+            let off = ctx.tm.sub(target, base);
+            let len = ctx.tm.konst(32, s.data.len() as u64);
+            let inside = ctx.tm.ult(off, len);
+            in_code = ctx.tm.or(in_code, inside);
+        }
+        if !ctx.implied(in_code) {
+            return Ok(None);
+        }
+        let mut values: Vec<u64> = Vec::new();
+        let mut known = ctx.tm.fals();
+        loop {
+            ctx.check_deadline()?;
+            match ctx.check(known) {
+                Ok(()) => break,
+                Err(Some(env)) => {
+                    let v = ctx.tm.eval(target, &env, &mut Default::default());
+                    if values.contains(&v) || values.len() >= MAX_JUMP_TARGETS {
+                        return Err(Stop::Unsupported(format!(
+                            "computed jump at {:#x} with too many possible targets",
+                            self.pc
+                        )));
+                    }
+                    values.push(v);
+                    let k = ctx.tm.konst(32, v);
+                    let e = ctx.tm.eq(target, k);
+                    known = ctx.tm.or(known, e);
+                }
+                Err(None) => {
+                    return Err(Stop::Inconclusive(format!(
+                        "targets of the computed jump at {:#x}: prover gave up",
+                        self.pc
+                    )));
+                }
+            }
+        }
+        values.sort_unstable();
+        Ok(Some(values))
+    }
+
+    /// A computed jump (`target`, not a call) to one of a few places in the function that
+    /// meet again a little further on, as a `switch` compiled to a table of addresses or of
+    /// offsets does: run every way at once, up to where they meet, and continue with one
+    /// state in which what they left differently is a choice on the target.  Returns
+    /// whether every way returned from the function, if that was done; if not (the state
+    /// untouched), the target's values if they were listed (for `resolve_target`).
+    ///
+    /// The ways are merged one at a time, as the conditional branch "to the first target,
+    /// or else the jump to the rest" (`merge_sides`, which joins the two sides exactly or
+    /// refuses), the last way without a condition of its own: `code_targets` proved that
+    /// on this path the target is one of the values it lists, so where it is none of the
+    /// others it is the last.  Each way runs from the address the jump would go to, as the
+    /// path that `resolve_target` would have opened for that value does.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_jump(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        target: T,
+        exchange: bool,
+    ) -> R<Result<bool, Option<Vec<u64>>>> {
+        // (Not where a jump back is watched for, as a loop's: see `jump`.  The ways may
+        // jump back.)
+        if self.halt_back.is_some() || self.watch_back.is_some() || self.hit_wait || self.cond_hit.is_some() {
+            return Ok(Err(None));
+        }
+        if ctx.unique_value(target).is_some() {
+            return Ok(Err(None));
+        }
+        // (A call through a pointer the source calls through: see `resolve_target`.)
+        for t in self.known_indirect.clone() {
+            let same = ctx.tm.eq(target, t);
+            if t == target || ctx.implied(same) {
+                return Ok(Err(None));
+            }
+        }
+        let Some(values) = self.code_targets(ctx, image, target)? else {
+            return Ok(Err(None));
+        };
+        if values.len() < 2 || values.len() > MAX_MERGED_TARGETS {
+            return Ok(Err(Some(values)));
+        }
+        // (way, whether it may be merged)
+        let mut ways: Vec<((T, u32), bool)> = (values.iter())
+            .map(|&v| {
+                let k = ctx.tm.konst(32, v);
+                let addr = v as u32 & !1;
+                let fits = !(exchange && v & 1 == 0)
+                    && matches!(classify(addr), Callee::Internal)
+                    && image.segment_at(addr).is_some_and(|s| s.exec)
+                    && !image.is_data_in_code(addr);
+                ((ctx.tm.eq(target, k), addr), fits)
+            })
+            .collect();
+        let starts = |ways: &[((T, u32), bool)]| -> Vec<u32> { ways.iter().map(|w| w.0.1).collect() };
+        let mut join = None;
+        if ways.iter().all(|w| w.1) {
+            join = jump_join(image, &starts(&ways));
+        }
+        if join.is_none() {
+            // The enumeration may list a value the target cannot have (it reads the value off
+            // a model, and may not see there what a load from the image gives): such a way
+            // can be left out, the target is still one of the others.  (Asked only when the
+            // ways do not meet as they are: each is a question to the prover.)
+            let n = ways.len();
+            ways.retain(|w| ctx.probe(w.0.0) != Open::Known(false));
+            if ways.len() == n || ways.len() < 2 || ways.iter().any(|w| !w.1) {
+                return Ok(Err(Some(values)));
+            }
+            join = jump_join(image, &starts(&ways));
+        }
+        let Some(join) = join else {
+            return Ok(Err(Some(values)));
+        };
+        let ways: Vec<(T, u32)> = ways.into_iter().map(|w| w.0).collect();
+        match self.merge_to(ctx, image, lr0, classify, &ways, join)? {
+            Some(returned) => Ok(Ok(returned)),
+            None => Ok(Err(Some(values))),
+        }
+    }
+
+    /// A table branch (`tbb`, `tbh`) at `pc`, its ways merged as `merge_jump` merges those of
+    /// a computed jump: the groups of entries of the table (`table_groups`) partition the
+    /// values the path leaves the index, so where the index is in none of the other groups
+    /// it is in the last.  None (the state untouched) when not merged.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_table(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        pc: u32,
+        (rn, rm, half): (Reg, Reg, bool),
+    ) -> R<Option<bool>> {
+        if self.halt_back.is_some()
+            || self.watch_back.is_some()
+            || self.hit_wait
+            || self.cond_hit.is_some()
+            || self.asm_text
+            || self.itstate != 0
+        {
+            return Ok(None);
+        }
+        let base = self.reg(ctx, rn);
+        let Some(base) = ctx.tm.as_const(base) else {
+            return Ok(None);
+        };
+        let idx = self.reg(ctx, rm);
+        let groups = self.table_groups(ctx, image, base as u32, idx, half)?;
+        if groups.len() < 2 || groups.len() > MAX_MERGED_TARGETS {
+            return Ok(None);
+        }
+        let ways: Vec<(T, u32)> = (groups.iter())
+            .map(|(c, entry, _)| (*c, pc.wrapping_add(4).wrapping_add(2 * entry)))
+            .collect();
+        if ways.iter().any(|w| !matches!(classify(w.1), Callee::Internal)) {
+            return Ok(None);
+        }
+        let starts: Vec<u32> = ways.iter().map(|w| w.1).collect();
+        let Some(join) = jump_join(image, &starts) else {
+            return Ok(None);
+        };
+        let done = self.merge_to(ctx, image, lr0, classify, &ways, join)?;
+        if done.is_some() {
+            let esize = if half { 2u32 } else { 1 };
+            for (_, _, members) in &groups {
+                for &i in members {
+                    self.data_covered
+                        .push(((base as u32).wrapping_add(esize * i), esize as u8));
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Merge the ways of a transfer of control to one of `ways` (condition, address) up to
+    /// `join` (see `merge_jump`): whether every way returned, or None with the state
+    /// untouched if not merged.
+    fn merge_to(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        ways: &[(T, u32)],
+        mut join: u32,
+    ) -> R<Option<bool>> {
+        // Ways that each return, in a function the path called (the link register holds a
+        // constant address of the code, not the return address of the function being
+        // verified): they meet where that call returns.  (Any address may be where the arms
+        // stop: an arm that does not stop there is not merged.)
+        if join == JOIN_EXIT
+            && let Some(back) = ctx.tm.as_const(self.regs[14])
+            && image.segment_at(back as u32 & !1).is_some_and(|s| s.exec)
+        {
+            join = back as u32 & !1;
+        }
+        let base = self.clone();
+        let narms = ctx.arms.len();
+        let Some(returned) = self.merge_ways(ctx, image, lr0, classify, ways, join)? else {
+            ctx.arms.truncate(narms);
+            *self = base;
+            return Ok(None);
+        };
+        for w in ways {
+            self.leader(w.1);
+        }
+        if join != JOIN_EXIT {
+            self.leader(join);
+            self.pc = join;
+        }
+        self.via = None;
+        Ok(Some(returned))
+    }
+
+    /// The jump to one of `ways` (condition, address), every condition but the last one's
+    /// undecided, merged up to `join` (see `merge_jump`).
+    fn merge_ways(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        ways: &[(T, u32)],
+        join: u32,
+    ) -> R<Option<bool>> {
+        let [(c, first), rest @ ..] = ways else {
+            return Ok(None);
+        };
+        if rest.is_empty() {
+            return Ok(self.run_arm(ctx, image, lr0, classify, *first, join));
+        }
+        match ctx.probe(*c) {
+            Open::Known(true) => return Ok(self.run_arm(ctx, image, lr0, classify, *first, join)),
+            Open::Known(false) => return self.merge_ways(ctx, image, lr0, classify, rest, join),
+            Open::Unsure => return Ok(None),
+            Open::Both => {}
+        }
+        self.merge_sides(ctx, *c, image, &mut |m: &mut Self, ctx: &mut Ctx, taken: bool| {
+            if taken {
+                m.run_arm(ctx, image, lr0, classify, *first, join)
+            } else {
+                m.merge_ways(ctx, image, lr0, classify, rest, join).ok().flatten()
+            }
+        })
+    }
+
     /// The address a non-constant branch target designates, splitting the path when several
     /// are possible.  None when the target is a pointer to unknown code.
     ///
@@ -2697,7 +3028,9 @@ impl Machine {
     ///   value with the prover; the path forks over them in ascending order.
     /// * Any other pointer may designate one of the known functions (tried in ascending
     ///   order, as the C executor does) or code the image does not contain.
-    fn resolve_target(&mut self, ctx: &mut Ctx, image: &Image, target: T) -> R<Option<u64>> {
+    ///
+    /// `listed`: the values `code_targets` gave for the target, if it was asked already.
+    fn resolve_target(&mut self, ctx: &mut Ctx, image: &Image, target: T, listed: Option<Vec<u64>>) -> R<Option<u64>> {
         if let Some(v) = ctx.unique_value(target) {
             return Ok(Some(v));
         }
@@ -2716,43 +3049,11 @@ impl Machine {
                 return Ok(None);
             }
         }
-        let mut in_code = ctx.tm.fals();
-        for s in image.segments.iter().filter(|s| s.exec) {
-            let base = ctx.tm.konst(32, s.addr as u64);
-            let off = ctx.tm.sub(target, base);
-            let len = ctx.tm.konst(32, s.data.len() as u64);
-            let inside = ctx.tm.ult(off, len);
-            in_code = ctx.tm.or(in_code, inside);
-        }
-        if ctx.implied(in_code) {
-            let mut values: Vec<u64> = Vec::new();
-            let mut known = ctx.tm.fals();
-            loop {
-                ctx.check_deadline()?;
-                match ctx.check(known) {
-                    Ok(()) => break,
-                    Err(Some(env)) => {
-                        let v = ctx.tm.eval(target, &env, &mut Default::default());
-                        if values.contains(&v) || values.len() >= MAX_JUMP_TARGETS {
-                            return Err(Stop::Unsupported(format!(
-                                "computed jump at {:#x} with too many possible targets",
-                                self.pc
-                            )));
-                        }
-                        values.push(v);
-                        let k = ctx.tm.konst(32, v);
-                        let e = ctx.tm.eq(target, k);
-                        known = ctx.tm.or(known, e);
-                    }
-                    Err(None) => {
-                        return Err(Stop::Inconclusive(format!(
-                            "targets of the computed jump at {:#x}: prover gave up",
-                            self.pc
-                        )));
-                    }
-                }
-            }
-            values.sort_unstable();
+        let values = match listed {
+            Some(v) => Some(v),
+            None => self.code_targets(ctx, image, target)?,
+        };
+        if let Some(values) = values {
             for &v in &values {
                 let k = ctx.tm.konst(32, v);
                 let c = ctx.tm.eq(target, k);
@@ -2801,7 +3102,14 @@ impl Machine {
                 if ctx.implied(ret) {
                     return Ok(Some(Exit::Return));
                 }
-                match self.resolve_target(ctx, image, target)? {
+                let mut listed = None;
+                if ctx.merge && self.ct.is_none() && ret_to.is_none() {
+                    match self.merge_jump(ctx, image, lr0, classify, target, exchange)? {
+                        Ok(returned) => return Ok(returned.then_some(Exit::Return)),
+                        Err(values) => listed = values,
+                    }
+                }
+                match self.resolve_target(ctx, image, target, listed)? {
                     Some(v) => v,
                     None => {
                         // A pointer to unknown code: the call is an observable event.
@@ -2971,6 +3279,54 @@ impl Machine {
         if ctx.probe(cond) != Open::Both {
             return Ok(None);
         }
+        self.merge_sides(ctx, cond, image, &mut |m: &mut Self, ctx: &mut Ctx, taken: bool| {
+            m.run_arm(ctx, image, lr0, classify, if taken { ways.1 } else { ways.0 }, join)
+        })
+    }
+
+    /// Run the machine from `start` as an arm of a region that ends at `join`: whether it
+    /// returned from the function (`JOIN_EXIT`), or None if it ended elsewhere.
+    fn run_arm(
+        &mut self,
+        ctx: &mut Ctx,
+        image: &Image,
+        lr0: T,
+        classify: &dyn Fn(u32) -> Callee,
+        start: u32,
+        join: u32,
+    ) -> Option<bool> {
+        let outer = self.join;
+        self.pc = start;
+        self.join = Some(join);
+        let r = self.run(ctx, image, lr0, classify);
+        self.join = outer;
+        ctx.merge_note(|| {
+            format!(
+                "binary arm {start:#x}..{join:#x}: {}",
+                match &r {
+                    Ok(Exit::Cut(a)) => format!("stops at {a:#x}"),
+                    Ok(Exit::Return) => "returns".into(),
+                    Ok(_) => "leaves".into(),
+                    Err(e) => format!("{e:?}"),
+                }
+            )
+        });
+        match r {
+            Ok(Exit::Cut(a)) if a == join => Some(false),
+            Ok(Exit::Return) if join == JOIN_EXIT => Some(true),
+            _ => None,
+        }
+    }
+
+    /// `merge_branch` with `side` running the side taken where `cond` holds (true) or not
+    /// (false), from the state before the branch: how it ended (see `run_arm`).
+    fn merge_sides(
+        &mut self,
+        ctx: &mut Ctx,
+        cond: T,
+        image: &Image,
+        side: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> Option<bool>,
+    ) -> R<Option<bool>> {
         ctx.check_deadline()?;
         let narms = ctx.arms.len();
         let base = self.clone();
@@ -2979,30 +3335,12 @@ impl Machine {
         let mut ends = Vec::new();
         let mut taken = None;
         let mut clean = true;
-        for (g, start) in [(cond, ways.1), (n, ways.0)] {
+        for (g, way) in [(cond, true), (n, false)] {
             let mark = ctx.arm_begin(g);
-            self.pc = start;
-            self.join = Some(join);
-            let r = self.run(ctx, image, lr0, classify);
+            let end = side(self, ctx, way);
             // (The machine code has no undefined behaviour to assume away.)
             clean &= ctx.arm_end(&mark).is_empty();
-            self.join = base.join;
-            ctx.merge_note(|| {
-                format!(
-                    "binary arm {start:#x}..{join:#x}: {}",
-                    match &r {
-                        Ok(Exit::Cut(a)) => format!("stops at {a:#x}"),
-                        Ok(Exit::Return) => "returns".into(),
-                        Ok(_) => "leaves".into(),
-                        Err(e) => format!("{e:?}"),
-                    }
-                )
-            });
-            ends.push(match r {
-                Ok(Exit::Cut(a)) if a == join => Some(false),
-                Ok(Exit::Return) if join == JOIN_EXIT => Some(true),
-                _ => None,
-            });
+            ends.push(end);
             if taken.is_none() {
                 taken = Some(std::mem::replace(self, base.clone()));
             }
@@ -3072,8 +3410,6 @@ impl Machine {
             && b.io.len() == base.io.len()
             && a.cut_snaps.len() == base.cut_snaps.len()
             && b.cut_snaps.len() == base.cut_snaps.len()
-            && a.back_targets.len() == base.back_targets.len()
-            && b.back_targets.len() == base.back_targets.len()
             && a.nev == b.nev
             && a.sp_store == b.sp_store
             && a.monitor == b.monitor
@@ -3090,6 +3426,13 @@ impl Machine {
             && b.trap_why.is_none();
         if !same {
             return false;
+        }
+        // (The targets of backward jumps either side made: candidates for loop cut points,
+        // see `back_targets`; only the ways of a computed jump may make one.)
+        for &t in &a.back_targets {
+            if !self.back_targets.contains(&t) {
+                self.back_targets.push(t);
+            }
         }
         let mut fregs = self.fregs;
         for (r, &x) in fregs.iter_mut().zip(&a.fregs) {
@@ -3457,6 +3800,16 @@ impl Machine {
             // instructions that pass theirs.
             if self.profile.allows(need) != Some(true) {
                 return self.lacking(need, &insn.to_string());
+            }
+            if ctx.merge
+                && self.ct.is_none()
+                && let Op::TableBranch { rn, rm, half } = insn.op
+                && let Some(returned) = self.merge_table(ctx, image, lr0, classify, pc, (rn, rm, half))?
+            {
+                if returned {
+                    return Ok(Exit::Return);
+                }
+                continue;
             }
             let sp_before = self.regs[13];
             let flow = self.exec(ctx, image, insn)?;

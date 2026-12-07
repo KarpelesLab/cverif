@@ -857,10 +857,18 @@ different is an if-then-else term on the condition:
 - in the source, `&&`, `||` and `?:` whose operands have no side effects other
   than plain reads and writes, and `if`/`else` regions of up to 12 basic blocks
   without calls, loops, `switch`, variable-length arrays or inline assembly
-  (nested conditionals inside are merged the same way);
+  (nested conditionals inside are merged the same way), and the cases of a
+  `switch` (up to 64 targets, in as many blocks more) that meet again after
+  it, merged one at a time as "this case, or else the switch of the rest";
 - in the machine code, the instructions under an `IT` block and forward
   conditional branches (`B<cond>`, `CBZ`/`CBNZ`) over at most 40 instructions
-  that come back together, without calls or changes of the stack pointer.
+  that come back together, without calls or changes of the stack pointer; and
+  the ways of a computed jump or table branch (`TBB`/`TBH`; a jump table, a
+  switch helper such as `__ARM_common_switch8`) to at most 64 places that meet
+  again (the ways may branch back to a common exit, but not round a cycle, or
+  each return to where the function they are in was called), merged one target
+  at a time, the last without a condition of its own: the prover listed every
+  value the target can have on the path.
 
 Registers, flags and the memory either side wrote (at most 24 stores) are
 joined; a store made on one side only keeps the old value on the other. What
