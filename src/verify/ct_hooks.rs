@@ -137,7 +137,22 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
     let mut secret_dest = None;
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
-        if !ct.call_body(ctx, m.at, name, &vals, nparams, memory) {
+        // (With secrets in memory, all of memory is secret for it but the words behind its
+        // pointer arguments, up to the size of what its parameter points to, that hold public
+        // values here: see `ct::Checker::public_words`.)
+        let mut public = Vec::new();
+        if memory && let Some(fid) = body_of(job.prog, job.env, name) {
+            let f = &job.prog.funcs[fid as usize];
+            for (i, &v) in vals.iter().enumerate().take(nparams) {
+                let n = (f.ty.params.get(i).copied())
+                    .and_then(|t| job.prog.pointee(t))
+                    .and_then(|t| job.prog.size_of(t))
+                    .filter(|_| ctx.tm.width(v) == 32)
+                    .unwrap_or(0);
+                public.push(ct.public_words(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
+            }
+        }
+        if !ct.call_body(ctx, m.at, name, &vals, nparams, memory, &public) {
             return;
         }
         pointees = ct.last_pointees().to_vec();
@@ -231,7 +246,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             ct.copy_into_declared_public(ctx, v, m.at, name);
         }
     }
-    let mut world = memory;
+    let mut world = false;
     let clean = body.is_some()
         && !spec.is_dirty(name)
         && behind.iter().all(|&i| {
@@ -255,8 +270,15 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             }
         }
         ct.clean_results(ctx, name, &results, &havoc);
+        // (What was secret in memory before the call still is: the places this function
+        // stored secrets at, when that is all, else all of memory.)
+        if memory && !world {
+            let all = m.mem.world.iter().chain(&ev.writes);
+            let havoc = all.clone().any(|w| w.havoc.is_some());
+            let stores: Vec<(T, T)> = all.filter(|w| w.havoc.is_none()).map(|w| (w.addr, w.val)).collect();
+            world = !ct.keep_secret_stores(ctx, &stores, havoc, m.mem.epoch, ev.epoch + 1);
+        }
         if world {
-            // (What was secret in memory before the call still is.)
             ct.world_secret_from(ctx, ev.epoch + 1);
         }
     } else {

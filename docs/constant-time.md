@@ -219,6 +219,11 @@ gives the helper secrets, cverif checks the helper as constant time itself, for 
 gives it: the parameters whose values depend on the secrets there, the pointers into secret
 memory, and every byte of memory when the caller left secrets where the helper can read them (a
 public object, a local object whose address the helper can know) or an earlier call may have.
+Even then, a pointer argument is a public value when the caller computes it from public values,
+and the bytes it points to (as many as the parameter's type covers, up to 256) that hold public
+values in the caller's memory at the call stay public for the helper, word by word: a pointer to
+a hash context beside a padded key, or to a buffer next to secret bytes, gives the helper secret
+only the words the caller holds as secret.
 The helper's own calls are checked the same way, to any depth; a recursive helper rests on
 itself, by induction on the depth of the calls.  A marked function given more than its marks
 name is checked for that too.  When the program has secret objects, a helper may read them
@@ -244,7 +249,10 @@ through its pointer parameters (a field routine writing its result into a big nu
 updating its context), for a call that passes for each of those parameters memory it marks
 secret or a local object of the caller: the bytes it changed are in memory the caller already
 treats as secret, or in the local object, whose contents are secret after the call, and a
-public global read after the call (a clock, a round count) stays public.  A call that passes
+public global read after the call (a clock, a round count) stays public.  The secrets the caller
+itself stored before such a call stay where they were, and only there: a later read is secret
+where its address may meet one of them (the same pointer at an overlapping offset, or any
+address the analysis cannot tell apart from them), public elsewhere.  A call that passes
 the memory of one of the caller's own pointer parameters is a store of the caller's through
 that parameter, as far as its own callers are concerned; the caller itself then takes all of
 memory as secret, since another pointer may alias that memory.  A call that passes anything

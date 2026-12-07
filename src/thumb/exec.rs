@@ -1335,6 +1335,11 @@ impl Machine {
         load(ctx, image, &self.mem, &mut self.data_covered, addr, 4)
     }
 
+    /// The word at `addr` as memory holds it, without counting it as read by the code.
+    pub fn peek32(&self, ctx: &mut Ctx, image: &Image, addr: T) -> T {
+        load(ctx, image, &self.mem, &mut Vec::new(), addr, 4)
+    }
+
     /// The driver is about to read these registers (bit per register) on the code's behalf:
     /// the arguments of a call.
     pub fn note_read(&self, mask: u16) {

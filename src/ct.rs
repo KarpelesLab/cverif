@@ -205,16 +205,14 @@ pub struct Mark {
     pub value: bool,
     /// The memory it points to is secret.
     pub pointee: bool,
+    /// Where the callee is checked with every byte of memory secret ([`Need::memory`]): the
+    /// 4-byte words from the address this pointer holds on that still hold public values (bit
+    /// `j`: bytes `4j` to `4j + 3`), as the caller's memory shows them at the call (see
+    /// [`Checker::public_words`]).  Meaningless without [`Need::memory`].
+    pub public_words: u64,
 }
 
 impl Mark {
-    fn union(self, o: Mark) -> Mark {
-        Mark {
-            value: self.value || o.value,
-            pointee: self.pointee || o.pointee,
-        }
-    }
-
     fn covers(self, o: Mark) -> bool {
         (self.value || !o.value) && (self.pointee || !o.pointee)
     }
@@ -232,21 +230,44 @@ pub struct Need {
 }
 
 impl Need {
-    /// Add what `o` gives.
+    /// The words public behind parameter `i` (see [`Mark::public_words`]): all of them where
+    /// memory is not secret.
+    fn public_words(&self, i: usize) -> u64 {
+        if self.memory {
+            self.marks.get(i).map_or(0, |m| m.public_words)
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// Add what `o` gives.  (With memory secret, a word stays public only where both say
+    /// so.)
     pub fn union(&mut self, o: &Need) {
         if self.marks.len() < o.marks.len() {
             self.marks.resize(o.marks.len(), Mark::default());
         }
-        for (m, &n) in self.marks.iter_mut().zip(&o.marks) {
-            *m = m.union(n);
+        let memory = self.memory || o.memory;
+        for i in 0..self.marks.len() {
+            let public = if memory {
+                self.public_words(i) & o.public_words(i)
+            } else {
+                0
+            };
+            let n = o.marks.get(i).copied().unwrap_or_default();
+            let m = &mut self.marks[i];
+            m.value |= n.value;
+            m.pointee |= n.pointee;
+            m.public_words = public;
         }
-        self.memory |= o.memory;
+        self.memory = memory;
     }
 
     /// Is everything `o` gives secret here as well?
     pub fn covers(&self, o: &Need) -> bool {
         (self.memory || !o.memory)
             && (o.marks.iter().enumerate()).all(|(i, &n)| self.marks.get(i).copied().unwrap_or_default().covers(n))
+            && (!self.memory
+                || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
     }
 
     /// Nothing secret.
@@ -254,6 +275,10 @@ impl Need {
         !self.memory && self.marks.iter().all(|m| !m.value && !m.pointee)
     }
 }
+
+/// Most words behind a pointer argument a call shows to be public to a callee checked with all
+/// of memory secret (see [`Mark::public_words`]).
+pub const PUBLIC_WORDS: u32 = 64;
 
 /// What a program marks, located in the image.
 #[derive(Clone, Debug)]
@@ -1044,7 +1069,7 @@ impl Spec {
             let marks = s.funcs.entry(name.clone()).or_default();
             let mut have = Need {
                 marks: std::mem::take(marks),
-                memory: false,
+                memory: s.memory.contains(name),
             };
             have.union(n);
             *marks = have.marks;
@@ -1106,6 +1131,8 @@ impl Spec {
             assumed_public: BTreeSet::new(),
             ret_secret: false,
             assumed_public_return: BTreeSet::new(),
+            entry_public: HashMap::new(),
+            footprint: Vec::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -1144,6 +1171,13 @@ impl Spec {
             leaves.dedup();
             if mark.value {
                 c.secret.extend(leaves.iter().copied());
+            }
+            // (Checked with all of memory secret: the words behind the pointer its callers
+            // show to be public, see `Checker::public_words`.)
+            if mark.public_words != 0 && self.memory.contains(&*f.name) {
+                for &l in &leaves {
+                    c.entry_public.insert(l, mark.public_words);
+                }
             }
             if mark.pointee {
                 c.bases.extend(leaves.iter().copied());
@@ -1344,6 +1378,14 @@ pub struct Checker {
     /// Callees given secrets whose return value was taken as public: the result rests on
     /// their checks saying so (see [`Spec::returns_public`]).
     pub assumed_public_return: BTreeSet<String>,
+    /// Checked with all of memory secret (`Need::memory`): the words of memory at entry that
+    /// its callers show to be public, by the symbol of the pointer parameter they follow (see
+    /// [`Checker::public_words`]).
+    entry_public: HashMap<T, u64>,
+    /// Places of memory that hold secrets in every snapshot from the first one on: (snapshot,
+    /// address, size).  Secret values this function stored before a call, which the call
+    /// leaves where they are (see [`Checker::keep_secret_stores`]).
+    footprint: Vec<(u32, T, u32)>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -1472,16 +1514,22 @@ impl Checker {
 
     /// Does the load of `size` bytes at `a` from snapshot `m` read secret memory?
     fn load_secret(&mut self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
+        self.load_secret_apart(ctx, m, a, size, &HashSet::new())
+    }
+
+    /// [`Checker::load_secret`], the places of `footprint` numbered in `apart` known not to
+    /// meet the load (on this path, at this point: see [`Checker::public_words`]).
+    fn load_secret_apart(&mut self, ctx: &Ctx, m: u32, a: T, size: u32, apart: &HashSet<usize>) -> bool {
         if m >= UNINIT_EPOCH {
             return false;
         }
         if let Some(label) = self.public_at(ctx, a, size) {
-            if self.load_secret_undeclared(ctx, m, a, size) {
+            if self.load_secret_undeclared(ctx, m, a, size, apart) {
                 self.assumed_public.insert(label);
             }
             return false;
         }
-        self.load_secret_undeclared(ctx, m, a, size)
+        self.load_secret_undeclared(ctx, m, a, size, apart)
     }
 
     /// Is the memory of `size` bytes at `a` declared public: the name of the declaration.
@@ -1690,7 +1738,7 @@ impl Checker {
     }
 
     /// [`Checker::load_secret`] without what is declared public.
-    fn load_secret_undeclared(&mut self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
+    fn load_secret_undeclared(&mut self, ctx: &Ctx, m: u32, a: T, size: u32, apart: &HashSet<usize>) -> bool {
         // Bytes at a fixed address in a part of the image that is not writable are the image's,
         // whatever was stored since: no secret, unless they belong to a secret object (which
         // makes the function unsupported anyway, see `Spec::readonly`).
@@ -1703,7 +1751,12 @@ impl Checker {
                 return false;
             }
         }
-        if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+        if (self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f)) && !self.entry_public_at(ctx, m, a, size) {
+            return true;
+        }
+        if (self.footprint.iter().enumerate())
+            .any(|(i, &(from, w, n))| m >= from && !apart.contains(&i) && !Self::apart(ctx, (a, size), (w, n)))
+        {
             return true;
         }
         if self.mentions_base(ctx, a) {
@@ -2093,6 +2146,11 @@ impl Checker {
     /// secret objects, which the callee may read wherever it is called from: it is then
     /// checked (with no parameter secret) and its results are secret.  Arguments past the
     /// callee's parameters (variable arguments) must be public.
+    ///
+    /// With `memory`, `public[i]` holds the words behind argument `i` that still hold public
+    /// values (see [`Checker::public_words`]): the callee is checked with every byte of memory
+    /// secret but those.
+    #[allow(clippy::too_many_arguments)]
     pub fn call_body(
         &mut self,
         ctx: &mut Ctx,
@@ -2101,6 +2159,7 @@ impl Checker {
         args: &[T],
         nparams: usize,
         memory: bool,
+        public: &[u64],
     ) -> bool {
         let mut need = Need {
             marks: vec![Mark::default(); nparams],
@@ -2108,7 +2167,7 @@ impl Checker {
         };
         // (Secret memory given for a parameter whose memory is declared public is a violation
         // of this call, `arg_declared_public`: the callee is not checked for it.)
-        let public = self.spec.public_params(callee);
+        let declared = self.spec.public_params(callee);
         for (i, &v) in args.iter().enumerate() {
             if i >= nparams {
                 let n = i + 1;
@@ -2119,7 +2178,8 @@ impl Checker {
             }
             need.marks[i] = Mark {
                 value: !self.independent(ctx, v),
-                pointee: !public.contains(&i) && self.points_secret(ctx, v),
+                pointee: !declared.contains(&i) && self.points_secret(ctx, v),
+                public_words: if memory { public.get(i).copied().unwrap_or(0) } else { 0 },
             };
         }
         self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
@@ -2132,6 +2192,96 @@ impl Checker {
         true
     }
 
+    /// The words from `v` on (`n` bytes, at most [`PUBLIC_WORDS`] words) that hold public
+    /// values at a call that gives `v` to a callee checked with all of memory secret
+    /// ([`Need::memory`]), as a mask (see [`Mark::public_words`]); `read(ctx, a)` is the word
+    /// at `a` as this function's memory holds it at the call.
+    ///
+    /// Soundness.  A word counts as public when the term this function would load there
+    /// mentions no secret: the same rule as for its own loads (what it stored there, its
+    /// secret memory, secret objects, snapshots of memory that are secret, aliases the
+    /// memory model cannot rule out, which make the load a choice among what may be there).
+    /// Two runs on the same path then hold the same bytes there at the call.  The callee reads
+    /// the memory at its entry as those bytes at its pointer parameter plus the same offset
+    /// (see [`Checker::entry_public_at`]): the same bytes, equal in both runs.  Every other
+    /// byte of memory is secret for it, as before.  `v` itself must be public: a pointer
+    /// whose value depends on the secrets would put the words elsewhere in the two runs.
+    pub fn public_words(&mut self, ctx: &mut Ctx, v: T, n: u32, read: &mut dyn FnMut(&mut Ctx, T) -> T) -> u64 {
+        if n == 0 || self.mentions(ctx, v) || self.points_secret(ctx, v) {
+            return 0;
+        }
+        let words = n.div_ceil(4).min(PUBLIC_WORDS);
+        // The places of `footprint` the path condition here keeps apart from all the words
+        // (beyond those the addresses alone tell apart, see `Checker::apart`): asked once
+        // for each run of places with the same symbolic address.
+        let span = 4 * words;
+        // (By symbolic part: lowest and highest offset, the address at the lowest, members.)
+        type Run = (u64, u64, T, Vec<usize>);
+        let mut groups: HashMap<Vec<(T, u64)>, Run> = HashMap::new();
+        for (i, &(_, w, n)) in self.footprint.iter().enumerate() {
+            if Self::apart(ctx, (v, span), (w, n)) {
+                continue;
+            }
+            let (mut terms, k) = ctx.tm.linear(w);
+            terms.sort_unstable();
+            let k = k as u32 as u64;
+            let g = groups.entry(terms).or_insert((k, k + n as u64, w, Vec::new()));
+            if k < g.0 {
+                (g.0, g.2) = (k, w);
+            }
+            g.1 = g.1.max(k + n as u64);
+            g.3.push(i);
+        }
+        let mut apart: HashSet<usize> = HashSet::new();
+        for (_, (lo, hi, base, members)) in groups {
+            if hi - lo > 1 << 20 {
+                continue;
+            }
+            // (`disjoint` of the memory model: each range starts at least its size past
+            // the other, modulo 2^32.)
+            let d1 = ctx.tm.sub(v, base);
+            let d2 = ctx.tm.sub(base, v);
+            let s1 = ctx.tm.konst(32, hi - lo);
+            let s2 = ctx.tm.konst(32, span as u64);
+            let x = ctx.tm.ule(s1, d1);
+            let y = ctx.tm.ule(s2, d2);
+            let dis = ctx.tm.and(x, y);
+            if ctx.implied_briefly(dis) {
+                apart.extend(members);
+            }
+        }
+        let mut mask = 0u64;
+        for j in 0..words {
+            let a = ctx.tm.add_const(v, 4 * j as u64);
+            let w = read(ctx, a);
+            let public = !self.mentions(ctx, w)
+                || (!apart.is_empty()
+                    && matches!(*ctx.tm.node(w), Node::Load(m, at) if at == a && m < UNINIT_EPOCH
+                        && !self.load_secret_apart(ctx, m, a, 4, &apart)));
+            if public {
+                mask |= 1 << j;
+            }
+        }
+        mask
+    }
+
+    /// Is the load of `size` bytes at `a` from snapshot `m` one of the words its callers show
+    /// to be public at the entry (see [`Checker::public_words`]): the entry snapshot, at an
+    /// address that is a pointer parameter plus a constant, every byte in a public word?
+    /// (Anything else a function checked with all of memory secret reads is secret.)
+    fn entry_public_at(&self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
+        if self.entry_public.is_empty() || m != 0 || self.epochs.contains(&m) {
+            return false;
+        }
+        let (terms, k) = ctx.tm.linear(a);
+        let [(p, 1)] = terms[..] else { return false };
+        let Some(&mask) = self.entry_public.get(&p) else {
+            return false;
+        };
+        let k = k as u32 as i32 as i64;
+        k >= 0 && (k..k + size as i64).all(|b| b / 4 < PUBLIC_WORDS as i64 && mask & (1 << (b / 4)) != 0)
+    }
+
     /// May a callee find secrets in memory: every byte of memory is secret after a call that
     /// may have left secrets there (or in a snapshot a loop step stores secrets to), or a
     /// value that depends on the secrets was stored (`writes`: address and value) anywhere but
@@ -2139,7 +2289,7 @@ impl Checker {
     /// callee can read (the contents of the local objects whose addresses it can know).
     pub fn secret_in_memory(&mut self, ctx: &mut Ctx, writes: &[(T, T)], contents: &[T]) -> bool {
         // (Including a snapshot made secret by a loop step that stores secrets.)
-        if self.world_secret() || !self.epochs.is_empty() {
+        if self.world_secret() || !self.epochs.is_empty() || !self.footprint.is_empty() {
             return true;
         }
         writes
@@ -2347,6 +2497,59 @@ impl Checker {
         self.refresh(ctx);
     }
 
+    /// A call that leaves secrets in memory only where they were (a callee checked not to store
+    /// any) is made at snapshot `epoch - 1`, after this function stored values that depend
+    /// on the secrets at the places `stores` (address and value; world memory, outside
+    /// secret memory).  Returns whether those places now hold secrets from snapshot `epoch`
+    /// on, the rest of memory as public as it was; otherwise (every byte of memory secret
+    /// before the call, or a store to a place no address tells: `havoc`) the caller makes
+    /// all of memory secret from `epoch` on, as before.
+    ///
+    /// Soundness.  The memory after the call is a new snapshot, the stores before it
+    /// forgotten: the call may have changed any byte the callee can reach.  It changed none
+    /// into a value that depends on the secrets (the callee is checked to store no such
+    /// value outside its frame, but through pointer parameters handled by the caller as its
+    /// own stores), so a byte of the new snapshot holds a secret only where the old one did:
+    /// at one of these places, at a place of `footprint` (kept from earlier calls, for every
+    /// later snapshot), in secret memory (told by the address, as ever), or where the old
+    /// snapshot was secret as a whole (`epochs`, `from`: then this does not apply).  A load
+    /// is public only where its address is apart from every place (see [`Checker::apart`]);
+    /// any load it cannot tell apart is secret.  Memory snapshots only grow along a path.
+    pub fn keep_secret_stores(&mut self, ctx: &mut Ctx, stores: &[(T, T)], havoc: bool, now: u32, epoch: u32) -> bool {
+        if havoc || self.world_secret() || self.epochs.contains(&now) {
+            return false;
+        }
+        let mut grew = false;
+        for &(a, v) in stores {
+            if self.mentions(ctx, v) && !self.points_secret(ctx, a) {
+                let n = ctx.tm.width(v) as u32 / 8;
+                self.footprint.push((epoch, a, n));
+                grew = true;
+            }
+        }
+        if grew {
+            self.refresh(ctx);
+        }
+        true
+    }
+
+    /// Are the `na` bytes at `a` apart from the `nb` bytes at `b` whatever the values of the
+    /// symbols: the same symbolic part, and constant offsets whose ranges do not meet (the
+    /// address space wraps around, as the core's does).
+    fn apart(ctx: &Ctx, (a, na): (T, u32), (b, nb): (T, u32)) -> bool {
+        let (mut ta, ka) = ctx.tm.linear(a);
+        let (mut tb, kb) = ctx.tm.linear(b);
+        ta.sort_unstable();
+        tb.sort_unstable();
+        if ta != tb || ctx.tm.width(a) != 32 || ctx.tm.width(b) != 32 {
+            return false;
+        }
+        // (The offset of `a` from `b`, modulo 2^32.)
+        let d = (ka as u32).wrapping_sub(kb as u32) as u64;
+        let (na, nb) = (na as u64, nb as u64);
+        d >= nb && d + na <= 1 << 32
+    }
+
     /// Every byte of memory is secret from snapshot `epoch` on.
     pub fn world_secret_from(&mut self, ctx: &mut Ctx, epoch: u32) {
         self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
@@ -2372,10 +2575,15 @@ impl Checker {
     pub fn begin_entry(&mut self, ctx: &mut Ctx) {
         self.provisional = false;
         self.failing = false;
-        if self.secret != self.entry.0 || self.epochs != self.entry.1 || self.from != self.entry.2 {
+        if self.secret != self.entry.0
+            || self.epochs != self.entry.1
+            || self.from != self.entry.2
+            || !self.footprint.is_empty()
+        {
             self.secret = self.entry.0.clone();
             self.epochs = self.entry.1.clone();
             self.from = self.entry.2;
+            self.footprint.clear();
             self.refresh(ctx);
         }
     }
@@ -2390,6 +2598,9 @@ impl Checker {
         secret.extend(fresh.iter().copied());
         let mut epochs = self.entry.1.clone();
         epochs.extend(world);
+        // (The places of `footprint` stay secret: the step may read the memory of the
+        // arrival, which holds secrets there; taking them secret where the arrival did not
+        // only makes more secret.)
         if secret != self.secret || epochs != self.epochs || self.from != self.entry.2 {
             self.secret = secret;
             self.epochs = epochs;
@@ -2411,6 +2622,13 @@ impl Checker {
     /// Is a world-memory store of `val` at `addr` one of a public value to public memory?
     pub fn public_store(&mut self, ctx: &mut Ctx, addr: T, val: T) -> bool {
         self.points_secret(ctx, addr) || self.independent(ctx, val)
+    }
+
+    /// Do places of memory hold secrets this function stored before a call (see
+    /// [`Checker::keep_secret_stores`])?  A loop step that starts from an arbitrary state
+    /// takes all of its memory as secret then, as after such a call.
+    pub fn secret_places(&self) -> bool {
+        !self.footprint.is_empty()
     }
 
     /// Memory after a call that was given secrets is secret.

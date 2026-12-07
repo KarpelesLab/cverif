@@ -6955,7 +6955,7 @@ fn ct_arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T])
             .filter(|w| w.havoc.is_none())
             .map(|w| (w.addr, w.val))
             .collect();
-        if ct.world_secret() || stores.into_iter().any(|(a, v)| !ct.public_store(ctx, a, v)) {
+        if ct.world_secret() || ct.secret_places() || stores.into_iter().any(|(a, v)| !ct.public_store(ctx, a, v)) {
             cut.ct_fail_world = true;
         }
     }

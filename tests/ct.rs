@@ -1423,8 +1423,10 @@ fn declared_public(cc: Cc) {
                     ("none", _) | (_, "ct_plain_xor" | "h_compress" | "h_sink") => &[],
                     (_, "ct_final" | "ct_update" | "ct_local_ctx" | "h_update") => &["hctx.count"],
                     (_, "ct_clock_after_call") => &["g_clock"],
-                    ("source", "ct_curve" | "h_curve") => &["h_curve:*cv"],
-                    ("command line", "ct_curve" | "h_curve") => &["curve_t"],
+                    // (The caller shows the words of the curve, a constant, to be public to
+                    // h_curve, which is checked with all of memory secret but those: the
+                    // claim does not need the declaration, see `ct::Mark::public_words`.)
+                    (_, "ct_curve" | "h_curve") => &[],
                     (_, "ct_info" | "h_info") => &["*info_t.curve", "h_info:*inf"],
                     (_, "ct_global_curve") => &["*g_curve", "g_curve"],
                     (_, "ct_algo_tag" | "h_memcmp_var") => &["h_memcmp_var:*s1", "h_memcmp_var:*s2"],
@@ -1521,4 +1523,72 @@ fn header_static_two_units() {
         }
     }
     assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+// ----- a public pointer into memory that holds secrets beside public bytes (`ct_pointee.c`) --
+
+/// Helpers given a public pointer into memory where their caller stored secrets beside public
+/// bytes (#74): the pointer is a public value, and the bytes the caller holds as public stay
+/// public for the helper, stored before an earlier call included.  The mutants (`leak_*`)
+/// make the byte a helper branches on, or computes an address from, secret at the call or
+/// before an earlier call that leaves it there: they stay violations, for that reason.
+fn pointee(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_pointee.c");
+    let leaks: &[(&str, &str)] = &[
+        ("leak_count", "gives secrets to h_update_a, "),
+        ("h_update_a", "the condition of the branch"),
+        ("leak_count_kept", "gives secrets to h_update_b, "),
+        ("h_update_b", "the condition of the branch"),
+        ("leak_final", "gives secrets to h_final_c, "),
+        ("h_final_c", "the address of a 1-byte store depends on secrets"),
+        ("leak_peek", "gives secrets to h_peek_d, "),
+        ("h_peek_d", "the address of a 1-byte load depends on secrets"),
+    ];
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            if n == "leak_loop" {
+                // (Found in a step of the loop from an arbitrary state: constant time only
+                // for the iterations explored, or a violation.)
+                let found = |d: &str| d.contains("the address of a 1-byte load depends on secrets");
+                if !(matches!(&f.status, Status::CtViolation(d) | Status::Bounded(d) if found(d))) {
+                    bad.push(format!("  expected the leak in the loop: {line}"));
+                }
+            } else if let Some(&(_, why)) = leaks.iter().find(|l| l.0 == n) {
+                if !matches!(&f.status, Status::CtViolation(d) if d.starts_with(why)) {
+                    bad.push(format!("  expected a violation ({why}): {line}"));
+                }
+            } else if (n.starts_with("ct_") || n.starts_with("h_"))
+                // (An init helper called before any secret is stored is given none, and not
+                // checked.)
+                && !(f.status == Status::Proved && (claim(f) == "proved" || (n.starts_with("h_init_") && claim(f) == "none")))
+            {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+        for want in ["h_update", "h_final", "h_peek0", "ct_hinit", "ct_final"] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn pointee_gcc() {
+    pointee(GCC);
+}
+
+#[test]
+fn pointee_clang() {
+    pointee(CLANG);
 }
