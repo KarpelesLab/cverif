@@ -5535,7 +5535,7 @@ fn guess_sums(
     (cv1, cv2): (&[T], Option<&[T]>),
     (mv1, mv2): (&[T], Option<&[T]>),
 ) -> Vec<VFact> {
-    let mut out = Vec::new();
+    let mut out = guess_walks(ctx, job, m_locs, (cv1, cv2), (mv1, mv2));
     // (sums that are a source value which is not a constant, and where each location holds
     // what it held at both arrivals if the path made two: a split total does not move)
     let mut target: HashMap<T, usize> = HashMap::new();
@@ -5575,6 +5575,64 @@ fn guess_sums(
             {
                 out.push(VFact::Sum(VRef::M(a), VRef::M(b), VRef::C(j)));
                 if out.len() >= SUMS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pairs of 32-bit machine locations, a base that keeps its value and a counter that moves,
+/// whose sum is a source pointer that moves with the counter at both of the explored path's
+/// arrivals: the binary walks `base[i]` (`ldrb r0, [r6, r4]`) where the source walks `*s`
+/// (see `VFact::Sum`).  The counter usually starts at 0, so at the first arrival the base is
+/// the pointer and the counter a constant; where the loop is entered by several paths with
+/// the pointer advanced on some (`if (skip) s++;`), no linear function of the pointer alone
+/// gives the counter, nor the base.  Only a guess, which the base case and the step check
+/// like every fact.
+fn guess_walks(
+    ctx: &mut Ctx,
+    job: &Job,
+    m_locs: &[Loc],
+    (cv1, cv2): (&[T], Option<&[T]>),
+    (mv1, mv2): (&[T], Option<&[T]>),
+) -> Vec<VFact> {
+    let mut out = Vec::new();
+    let (Some(cv2), Some(mv2)) = (cv2, mv2) else {
+        return out;
+    };
+    let ok = |i: usize, v: T| match m_locs[i].place {
+        Place::Mem { size: 4, .. } => true,
+        Place::Reg(r @ 0..=12) => v != job.regs[r as usize],
+        _ => false,
+    };
+    let idx: Vec<usize> = (0..m_locs.len())
+        .filter(|&i| ctx.tm.width(mv1[i]) == 32 && ctx.tm.width(mv2[i]) == 32 && ok(i, mv1[i]))
+        .take(32)
+        .collect();
+    for (j, (&c1, &c2)) in cv1.iter().zip(cv2).enumerate() {
+        if ctx.tm.width(c1) != 32 || ctx.tm.as_const(c1).is_some() || c1 == c2 {
+            continue;
+        }
+        for &a in &idx {
+            // (the base: not a constant, the same at both arrivals)
+            if mv1[a] != mv2[a] || ctx.tm.as_const(mv1[a]).is_some() {
+                continue;
+            }
+            for &b in &idx {
+                if b == a || mv1[b] == mv2[b] {
+                    continue;
+                }
+                let s1 = ctx.tm.add(mv1[a], mv1[b]);
+                let s2 = ctx.tm.add(mv2[a], mv2[b]);
+                // (at the second arrival the counter is not 0, so the sum says something the
+                // base alone does not)
+                if s1 != c1 || s2 != c2 || s2 == mv2[a] {
+                    continue;
+                }
+                out.push(VFact::Sum(VRef::M(a), VRef::M(b), VRef::C(j)));
+                if out.len() >= 2 {
                     return out;
                 }
             }
@@ -6415,6 +6473,47 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             let scaled = ctx.tm.scale(c32, a);
             let b = ctx.tm.sub(v, scaled);
             cut.m_locs[i].cands.push(Cand::Lin(j, view, a, b));
+        }
+    }
+    // A counter that moves from a constant where a source pointer moves with it, and another
+    // machine location that holds the pointer's value less the counter: the binary walks
+    // `base + i` (`ldrb r0, [r1, r4]`) where the source walks `s` (see `VFact::Sum`).  The
+    // counter starts at a constant (0 on the way in), so the explored path, whose arrivals
+    // give the guesses, sees the base equal to the pointer and the counter a constant;
+    // only an arrival after the counter moved shows the sum.  Guessed at the arrival that
+    // refutes the counter's invariant and checked from this arrival on like every fact (the
+    // round is repeated with it, as with every location that grows the relation).
+    for &(i, _, _) in &m_moved {
+        let (x, l) = (mvals[i], &cut.m_locs[i]);
+        if l.width() != 32 || ctx.tm.width(x) != 32 {
+            continue;
+        }
+        for k in 0..cut.m_locs.len() {
+            let y = mvals[k];
+            if k == i
+                || ctx.tm.width(y) != 32
+                || ctx.tm.as_const(y).is_some()
+                || !matches!(cut.m_locs[k].place, Place::Reg(0..=12) | Place::Mem { size: 4, .. })
+            {
+                continue;
+            }
+            let s = ctx.tm.add(x, y);
+            if s == y || ctx.tm.as_const(s).is_some() {
+                continue;
+            }
+            let Some(j) = cvals.iter().position(|&c| c == s) else {
+                continue;
+            };
+            let f = VFact::Sum(VRef::M(k), VRef::M(i), VRef::C(j));
+            if cut.vfacts.contains(&f) || cut.vfacts.iter().filter(|f| matches!(f, VFact::Sum(..))).count() >= 2 * SUMS
+            {
+                continue;
+            }
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    base and counter: {f:?}");
+            }
+            cut.vfacts.push(f);
+            cut.grew = true;
         }
     }
     for &(i, v, d) in &c_moved {
