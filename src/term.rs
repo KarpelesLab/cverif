@@ -86,6 +86,8 @@ pub struct Terms {
     aligned_syms: FxHashMap<u32, u8>,
     /// The buffer of the last sum built, for the next one (see `sum_buf`).
     sum_spare: Vec<(T, u64)>,
+    /// The stack and operand buffer of the last substitution, for the next one (see `subst_in`).
+    subst_spare: (Vec<(T, bool)>, Vec<T>),
 }
 
 /// A linear form `sum(coeff * term) + k` as stored in a term (see `Terms::lin_view`): the
@@ -202,6 +204,7 @@ impl Terms {
             shifted: FxHashMap::default(),
             aligned_syms: FxHashMap::default(),
             sum_spare: Vec::new(),
+            subst_spare: (Vec::new(), Vec::new()),
         }
     }
 
@@ -3803,10 +3806,11 @@ impl Terms {
         memo: &mut HashMap<T, T, S2>,
         loads: bool,
     ) -> T {
-        let mut stack = vec![(t, false)];
+        // (Buffers of an earlier walk, empty; a walk started inside this one finds none.)
+        let (mut stack, mut kids) = std::mem::take(&mut self.subst_spare);
+        stack.push((t, false));
         // (The operands of the node at hand, in a buffer of the whole walk; the node itself
         // is copied only where it is rebuilt.)
-        let mut kids: Vec<T> = Vec::new();
         while let Some((x, ready)) = stack.pop() {
             if memo.contains_key(&x) {
                 continue;
@@ -3885,6 +3889,8 @@ impl Terms {
             // here: keep the original rather than build an ill-formed term.)
             memo.insert(x, if self.width(r) == w { r } else { x });
         }
+        kids.clear();
+        self.subst_spare = (stack, kids);
         memo[&t]
     }
 
@@ -3908,57 +3914,62 @@ impl Terms {
             Node::Sum(ref ts, k) => {
                 let mut acc = k;
                 for &(x, c) in ts.iter() {
-                    acc = acc.wrapping_add(self.eval_in(x, env, memo).wrapping_mul(c));
+                    acc = acc.wrapping_add(self.eval_operand(x, env, memo).wrapping_mul(c));
                 }
                 acc
             }
-            Node::Mul(a, b) => self.eval_in(a, env, memo).wrapping_mul(self.eval_in(b, env, memo)),
+            Node::Mul(a, b) => self
+                .eval_operand(a, env, memo)
+                .wrapping_mul(self.eval_operand(b, env, memo)),
             Node::UDiv(a, b) => {
-                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
+                let (a, b) = (self.eval_operand(a, env, memo), self.eval_operand(b, env, memo));
                 a.checked_div(b).unwrap_or(0)
             }
             Node::SDiv(a, b) => {
                 let (a, b) = (
-                    sext64(self.eval_in(a, env, memo), w),
-                    sext64(self.eval_in(b, env, memo), w),
+                    sext64(self.eval_operand(a, env, memo), w),
+                    sext64(self.eval_operand(b, env, memo), w),
                 );
                 if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
             }
-            Node::And(a, b) => self.eval_in(a, env, memo) & self.eval_in(b, env, memo),
-            Node::Or(a, b) => self.eval_in(a, env, memo) | self.eval_in(b, env, memo),
-            Node::Xor(a, b) => self.eval_in(a, env, memo) ^ self.eval_in(b, env, memo),
-            Node::Not(a) => !self.eval_in(a, env, memo),
+            Node::And(a, b) => self.eval_operand(a, env, memo) & self.eval_operand(b, env, memo),
+            Node::Or(a, b) => self.eval_operand(a, env, memo) | self.eval_operand(b, env, memo),
+            Node::Xor(a, b) => self.eval_operand(a, env, memo) ^ self.eval_operand(b, env, memo),
+            Node::Not(a) => !self.eval_operand(a, env, memo),
             Node::Shl(a, b) => {
-                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
+                let (a, b) = (self.eval_operand(a, env, memo), self.eval_operand(b, env, memo));
                 if b >= w as u64 { 0 } else { a << b }
             }
             Node::LShr(a, b) => {
-                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
+                let (a, b) = (self.eval_operand(a, env, memo), self.eval_operand(b, env, memo));
                 if b >= w as u64 { 0 } else { a >> b }
             }
             Node::AShr(a, b) => {
-                let (a, b) = (sext64(self.eval_in(a, env, memo), w), self.eval_in(b, env, memo));
+                let (a, b) = (
+                    sext64(self.eval_operand(a, env, memo), w),
+                    self.eval_operand(b, env, memo),
+                );
                 (a >> b.min(w as u64 - 1)) as u64
             }
-            Node::Eq(a, b) => (self.eval_in(a, env, memo) == self.eval_in(b, env, memo)) as u64,
-            Node::Ult(a, b) => (self.eval_in(a, env, memo) < self.eval_in(b, env, memo)) as u64,
+            Node::Eq(a, b) => (self.eval_operand(a, env, memo) == self.eval_operand(b, env, memo)) as u64,
+            Node::Ult(a, b) => (self.eval_operand(a, env, memo) < self.eval_operand(b, env, memo)) as u64,
             Node::Slt(a, b) => {
                 let wa = self.width(a);
-                (sext64(self.eval_in(a, env, memo), wa) < sext64(self.eval_in(b, env, memo), wa)) as u64
+                (sext64(self.eval_operand(a, env, memo), wa) < sext64(self.eval_operand(b, env, memo), wa)) as u64
             }
             Node::Ite(c, a, b) => {
-                if self.eval_in(c, env, memo) == 1 {
-                    self.eval_in(a, env, memo)
+                if self.eval_operand(c, env, memo) == 1 {
+                    self.eval_operand(a, env, memo)
                 } else {
-                    self.eval_in(b, env, memo)
+                    self.eval_operand(b, env, memo)
                 }
             }
-            Node::Extract(a, lo) => self.eval_in(a, env, memo) >> lo,
-            Node::ZExt(a) => self.eval_in(a, env, memo),
-            Node::SExt(a) => sext64(self.eval_in(a, env, memo), self.width(a)) as u64,
-            Node::Concat(h, l) => (self.eval_in(h, env, memo) << self.width(l)) | self.eval_in(l, env, memo),
+            Node::Extract(a, lo) => self.eval_operand(a, env, memo) >> lo,
+            Node::ZExt(a) => self.eval_operand(a, env, memo),
+            Node::SExt(a) => sext64(self.eval_operand(a, env, memo), self.width(a)) as u64,
+            Node::Concat(h, l) => (self.eval_operand(h, env, memo) << self.width(l)) | self.eval_operand(l, env, memo),
             Node::Load(mem, a) => {
-                let a = self.eval_in(a, env, memo);
+                let a = self.eval_operand(a, env, memo);
                 let mut v = 0u64;
                 for i in (0..(w / 8) as u64).rev() {
                     let addr = a.wrapping_add(i) & mask(self.width_of_addr(t));
@@ -3972,7 +3983,7 @@ impl Terms {
                 v
             }
             Node::Clz(a) => {
-                let v = self.eval_in(a, env, memo);
+                let v = self.eval_operand(a, env, memo);
                 if v == 0 {
                     w as u64
                 } else {
@@ -3981,20 +3992,30 @@ impl Terms {
             }
             Node::Fp(op, a, b) => {
                 let wa = self.width(a);
-                let (a, b) = (self.eval_in(a, env, memo), self.eval_in(b, env, memo));
+                let (a, b) = (self.eval_operand(a, env, memo), self.eval_operand(b, env, memo));
                 crate::fp::apply(op, w, wa, a, b)
             }
             Node::Fma(a, b, c) => {
                 let (a, b, c) = (
-                    self.eval_in(a, env, memo),
-                    self.eval_in(b, env, memo),
-                    self.eval_in(c, env, memo),
+                    self.eval_operand(a, env, memo),
+                    self.eval_operand(b, env, memo),
+                    self.eval_operand(c, env, memo),
                 );
                 crate::fp::apply3(w, a, b, c)
             }
         } & m;
         memo.insert(t, v);
         v
+    }
+
+    /// `eval_in` for an operand: a constant is its value, not worth a place in the table.
+    /// (The term asked about itself always gets one: callers read it back.)
+    #[inline]
+    fn eval_operand<S: std::hash::BuildHasher>(&self, t: T, env: &Env, memo: &mut HashMap<T, u64, S>) -> u64 {
+        if let Node::Const(v) = *self.node(t) {
+            return v & mask(self.width(t));
+        }
+        self.eval_in(t, env, memo)
     }
 
     fn width_of_addr(&self, load: T) -> u8 {

@@ -447,6 +447,8 @@ impl Prover {
         );
         // (Its stamps are kept: a new epoch empties the set.)
         p.marks = old.marks;
+        p.ranges = old.ranges;
+        p.ranges.clear();
         let (mut vars, mut terms) = old.rec_spare;
         vars.clear();
         terms.clear();
@@ -1854,6 +1856,7 @@ impl Prover {
                 _ => r >> 16,
             }
         };
+        let mut memo = FxHashMap::default();
         for _ in 0..FP_TRIES {
             let mut env = base.clone();
             let r = next();
@@ -1876,7 +1879,7 @@ impl Prover {
                     }
                 }
             }
-            let mut memo = FxHashMap::default();
+            memo.clear();
             if addrs.iter().any(|&(t, v)| tm.eval_in(t, &env, &mut memo) != v) {
                 continue;
             }
@@ -1903,7 +1906,8 @@ impl Prover {
         if tm.is_true(goal) || assumptions.contains(&goal) {
             return Verdict::Proved;
         }
-        let mut key: Vec<T> = assumptions.iter().copied().filter(|&a| !tm.is_true(a)).collect();
+        let mut key: Vec<T> = Vec::with_capacity(assumptions.len());
+        key.extend(assumptions.iter().copied().filter(|&a| !tm.is_true(a)));
         key.sort_unstable();
         key.dedup();
         if key.iter().any(|&a| tm.is_false(a)) {
@@ -2599,6 +2603,8 @@ impl Prover {
         self.rom_index.refresh(&rom);
         let index = &self.rom_index;
         let rom_byte = |addr: u64| -> Option<u8> { index.byte(&rom, addr) };
+        // (One table for the evaluations of each assignment tried below, emptied for each.)
+        let mut memo: FxHashMap<T, u64> = FxHashMap::default();
         let mut found = None;
         // Candidates under which every assumption holds and only the goal does too.
         let mut near: Vec<usize> = Vec::new();
@@ -2676,7 +2682,7 @@ impl Prover {
                     }
                     let mut env = base.env.clone();
                     env.syms.insert(id, want);
-                    let mut memo = FxHashMap::default();
+                    memo.clear();
                     if !rom.is_empty() && !Self::fix_rom(tm, &loads, &mut env, &mut memo, &rom_byte) {
                         continue;
                     }
@@ -2684,7 +2690,7 @@ impl Prover {
                         && tm.eval_in(goal, &env, &mut memo) & 1 == 0
                     {
                         self.rom = rom;
-                        self.remember_with(env.clone(), memo);
+                        self.remember_with(env.clone(), std::mem::take(&mut memo));
                         return Some(env);
                     }
                 }
@@ -2728,7 +2734,7 @@ impl Prover {
                         tries -= 1;
                         let mut env = self.cands[ci].env.clone();
                         env.syms.insert(id, v);
-                        let mut memo = FxHashMap::default();
+                        memo.clear();
                         if !rom.is_empty() && !Self::fix_rom(tm, &loads, &mut env, &mut memo, &rom_byte) {
                             continue;
                         }
@@ -2737,7 +2743,7 @@ impl Prover {
                             && assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) & 1 == 1)
                         {
                             self.rom = rom;
-                            self.remember_with(env.clone(), memo);
+                            self.remember_with(env.clone(), std::mem::take(&mut memo));
                             return Some(env);
                         }
                     }
@@ -2757,7 +2763,7 @@ impl Prover {
                 for &(id, w) in &syms {
                     env.syms.insert(id, seed_value(seed, id, w));
                 }
-                let mut memo = FxHashMap::default();
+                memo.clear();
                 if !loads.is_empty() {
                     let mut stable = false;
                     for _ in 0..4 {
@@ -2810,7 +2816,7 @@ impl Prover {
                     // Keep it: later queries on this path are likely to accept it too.  The
                     // symbols it does not mention read as zero from now on, consistently.
                     self.probe_hits += 1;
-                    self.remember_with(env.clone(), memo);
+                    self.remember_with(env.clone(), std::mem::take(&mut memo));
                     return Some(env);
                 }
             }

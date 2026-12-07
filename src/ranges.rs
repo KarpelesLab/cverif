@@ -86,6 +86,9 @@ impl Ivs {
             self.n += 1;
         } else {
             if self.heap.is_empty() {
+                // (Room for a few more at once: a list that outgrows the inline room is
+                // mostly built interval by interval.)
+                self.heap.reserve(4 * self.inline.len());
                 self.heap.extend_from_slice(&self.inline);
             }
             self.heap.push(x);
@@ -559,6 +562,12 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Forget everything read, keeping the tables' memory.
+    pub fn clear(&mut self) {
+        self.read.clear();
+        self.states.clear();
+    }
+
     fn get(&mut self, tm: &Terms, t: T) -> Option<Arc<Conj>> {
         self.read
             .entry(t)
