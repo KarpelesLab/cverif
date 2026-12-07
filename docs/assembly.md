@@ -20,6 +20,14 @@ difference is a `MISMATCH` at the address; an instruction or directive the
 front end does not know is `UNSUPPORTED`, never equal. Callers treat the
 routine as an external function, as before.
 
+A routine defined by a plain global label (`.global f` and `f:` without
+`.type f, %function`) has an untyped symbol (`STT_NOTYPE`) in the image. It is
+taken as a function entry all the same when the source declares a function of
+that name, the label lies in code, no function symbol is already at its address,
+and a Thumb `bl` of the image reaches it: calls to it are compared as calls,
+and the routine is verified like a typed one. Its extent runs to the next
+symbol that is not a local label, or to the end of its section.
+
 Supported: labels, numeric local labels, `.` (the location counter: `b .`,
 `bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
 `.equ`/`.set`, absolute expressions as GNU as evaluates them (`#~7`,

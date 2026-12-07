@@ -913,6 +913,116 @@ impl Image {
         Some(img)
     }
 
+    /// Hand-written assembly often defines a routine with a plain global label (`.global f`
+    /// and `f:`, without `.type f, %function`): its symbol has no type (`STT_NOTYPE`), and
+    /// the routine would not be a function of the image, so a call to it would be followed
+    /// into its code as part of the caller instead of being compared as the call the source
+    /// makes.  Given the names the source declares as functions, this returns the image with
+    /// each untyped global symbol of one of those names taken as a function entry, when:
+    ///
+    /// * it lies in executable code (an executable segment, outside the data `$d` marks),
+    /// * no function symbol is already at its address (that code has its name), and
+    /// * some function of the image calls it with a Thumb `bl` (a call that stays in Thumb
+    ///   state: the routine is Thumb code, whatever bit 0 of its untyped symbol says).
+    ///
+    /// This is the reading the toolchain gives the label: the source calls a function of that
+    /// name, the linker resolved the call to the label, and the code runs a call there.
+    /// Nothing is assumed of the routine that a typed one would not be assumed: the call is
+    /// compared as a call (by name and arguments, like a call to a typed routine of the same
+    /// sources), and the routine is verified against its own source where there is one.  A
+    /// label that is not a routine (a linker-script marker such as `_etext`, a label inside a
+    /// routine) is not a `bl` target the source declares as a function, so it is left alone.
+    /// Its extent runs to the next symbol that is not an untyped local label (the labels of
+    /// the routine's own loops), or to the end of its segment.  None when nothing changes.
+    pub fn with_untyped_entries(&self, names: &[&str]) -> Option<Image> {
+        let candidates: Vec<usize> = (0..self.symbols.len())
+            .filter(|&i| {
+                let s = &self.symbols[i];
+                s.kind == SymKind::Other
+                    && s.global
+                    && names.contains(&s.name.as_str())
+                    && self.segment_at(s.addr & !1).is_some_and(|g| g.exec && !g.writable)
+                    && !self.is_data_in_code(s.addr & !1)
+                    && !self
+                        .symbols
+                        .iter()
+                        .any(|f| f.kind == SymKind::Func && f.addr == s.addr & !1)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let targets = self.bl_targets();
+        let chosen: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&i| targets.binary_search(&(self.symbols[i].addr & !1)).is_ok())
+            .collect();
+        if chosen.is_empty() {
+            return None;
+        }
+        let mut img = self.clone();
+        for i in chosen {
+            let a = self.symbols[i].addr & !1;
+            let seg_end = self.segment_at(a).map_or(a, |g| g.addr + g.data.len() as u32);
+            let next = (self.symbols.iter())
+                .filter(|s| s.addr > a && (s.kind != SymKind::Other || s.global))
+                .map(|s| s.addr)
+                .min()
+                .map_or(seg_end, |n| n.min(seg_end));
+            let s = &mut img.symbols[i];
+            s.kind = SymKind::Func;
+            s.addr = a;
+            s.size = next - a;
+            if s.file.is_none() {
+                s.file = self.owner(a).map(str::to_string);
+            }
+        }
+        img.symbols
+            .sort_by_key(|s| (s.addr, s.kind != SymKind::Func, s.name.clone()));
+        Some(img)
+    }
+
+    /// The targets of the Thumb `bl` instructions of the image's functions (each function's
+    /// code read from its entry, one instruction after the other, skipping data in code),
+    /// sorted.
+    fn bl_targets(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for f in self.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size > 0) {
+            let Some(seg) = self.segment_at(f.addr).filter(|g| g.exec) else {
+                continue;
+            };
+            let end = f.addr.saturating_add(f.size).min(seg.addr + seg.data.len() as u32);
+            let mut pc = f.addr;
+            while pc + 2 <= end {
+                if let Some(&(_, b)) = self.data_ranges.iter().find(|&&(a, b)| pc >= a && pc < b) {
+                    pc = b.next_multiple_of(2);
+                    continue;
+                }
+                let o = (pc - seg.addr) as usize;
+                let hw1 = u16le(&seg.data, o);
+                if hw1 >> 11 < 0b11101 {
+                    pc += 2;
+                    continue;
+                }
+                if pc + 4 > end {
+                    break;
+                }
+                let hw2 = u16le(&seg.data, o + 2);
+                if hw1 & 0xf800 == 0xf000 && hw2 & 0xd000 == 0xd000 {
+                    let s = hw1 >> 10 & 1;
+                    let (j1, j2) = (hw2 >> 13 & 1, hw2 >> 11 & 1);
+                    let (i1, i2) = (!(j1 ^ s) & 1, !(j2 ^ s) & 1);
+                    let imm = s << 24 | i1 << 23 | i2 << 22 | (hw1 & 0x3ff) << 12 | (hw2 & 0x7ff) << 1;
+                    out.push(pc.wrapping_add(4).wrapping_add(sign_extend(imm, 25) as u32));
+                }
+                pc += 4;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Take the bytes [lo, hi) of the image to be memory whose contents are not known when a
     /// function is entered: the part of each read-only segment they cover becomes a writable
     /// data segment of its own, as initialised data of an ELF file is.  The bytes are then the

@@ -10115,6 +10115,11 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         .collect();
     let relocated = image.with_extern_objects(&externs);
     let image = relocated.as_ref().unwrap_or(image);
+    // Routines of hand-written assembly whose labels have no type: the functions the source
+    // declares by those names (see `Image::with_untyped_entries`).
+    let names: Vec<&str> = prog.funcs.iter().map(|f| &*f.name).collect();
+    let entries = image.with_untyped_entries(&names);
+    let image = entries.as_ref().unwrap_or(image);
     let unknown = unknown_objects(prog, image);
     let image = unknown.as_ref().unwrap_or(image);
     let mut env = CEnv::new(prog, image);

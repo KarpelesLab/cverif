@@ -605,3 +605,129 @@ fn long_multiplies_and_bit_fields() {
         );
     }
 }
+
+/// An assembly routine defined by a plain global label (`.global f` and `f:`, no `.type`):
+/// its symbol has no type, and a call to it from C is still the call the source makes, not
+/// code of the caller (issue #75).  The C and the assembly are built apart and linked
+/// together (`ld -r`, and a linked image), as a firmware's `.S` files are.
+#[test]
+fn a_routine_whose_label_has_no_type() {
+    if !have_gcc() {
+        return;
+    }
+    let fill = |store: &str| {
+        format!(
+            "        .text\n        .syntax unified\n        .thumb\n\
+             \x20       .global asc_fill\nasc_fill:\n        movs    r2, #0\n.asc_fill.loop:\n\
+             \x20       {store}\n        adds    r2, #1\n        cmp     r1, r2\n        bne     .asc_fill.loop\n        bx      lr\n\
+             \x20       .global zero_fill\nzero_fill:\n        movs    r2, #0\n.zero_fill.loop:\n\
+             \x20       strb    r2, [r0, r2]\n        adds    r2, #1\n        cmp     r1, r2\n        bne     .zero_fill.loop\n        bx      lr\n"
+        )
+    };
+    let user = |call: &str| {
+        format!(
+            "void asc_fill(char *permute, unsigned len);\nvoid zero_fill(char *permute, unsigned len);\n\
+             void shuffle(char *p, unsigned len);\nstatic unsigned char permute[10];\n\
+             void use(void) {{ {call}; shuffle((char *)permute, 10); }}\n"
+        )
+    };
+    let good_call = "asc_fill((char *)permute, 10)";
+    let good_store = "strb    r2, [r0, r2]";
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("asm_src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |c: &str, s: &str, linked: bool| -> Option<Image> {
+        let n = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let stem = dir.join(format!("untyped-{}-{n}", std::process::id()));
+        let (cs, ss, co, so, out) = (
+            stem.with_extension("c"),
+            stem.with_extension("S"),
+            stem.with_extension("c.o"),
+            stem.with_extension("S.o"),
+            stem.with_extension("o"),
+        );
+        std::fs::write(&cs, c).unwrap();
+        std::fs::write(&ss, s).unwrap();
+        for (src, obj, opt) in [(&cs, &co, "-Os"), (&ss, &so, "-O0")] {
+            let o = cc_cache::output(
+                Command::new(GCC)
+                    .args(["-mcpu=cortex-m3", "-mthumb", "-ffreestanding", opt, "-c"])
+                    .arg(src)
+                    .arg("-o")
+                    .arg(obj),
+            )
+            .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let mut ld = Command::new("arm-none-eabi-ld");
+        if linked {
+            ld.args(["-e", "use", "-Ttext=0x8000", "--defsym=shuffle=0x9001"]);
+        } else {
+            ld.arg("-r");
+        }
+        let o = ld.arg(&co).arg(&so).arg("-o").arg(&out).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        // (Recent binutils refuse to link a `bl` to a label of unknown state; older ones,
+        // that built the firmware of the issue, link it as a Thumb call.)
+        if linked && !o.status.success() && err.contains("Unknown destination type") {
+            return None;
+        }
+        assert!(o.status.success(), "{err}");
+        let image = Image::from_elf(&std::fs::read(&out).unwrap()).expect("load ELF");
+        for f in [&cs, &ss, &co, &so, &out] {
+            let _ = std::fs::remove_file(f);
+        }
+        Some(image)
+    };
+    let src_dir = dir.join(format!("untyped-src-{}", std::process::id()));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let source = src_dir.join("u.c");
+    std::fs::write(&source, user(good_call)).unwrap();
+    let asm_text = fill(good_store);
+    for linked in [false, true] {
+        let Some(image) = build(&user(good_call), &asm_text, linked) else {
+            eprintln!("skipping the linked image: the linker refuses the call");
+            continue;
+        };
+        assert!(image.func("asc_fill").is_none(), "the label has no type in the image");
+        let r = check(&image, std::slice::from_ref(&source), &[("fill.S", &asm_text)]);
+        let what = if linked { "linked" } else { "relocatable" };
+        assert_eq!(*status(&r, "use"), Status::Proved, "{what}\n{}", describe(&r));
+        assert_eq!(*status(&r, "asc_fill"), Status::Proved, "{what}\n{}", describe(&r));
+        assert!(
+            r.funcs.iter().any(|f| f.name == "asc_fill" && f.assembly),
+            "{}",
+            describe(&r)
+        );
+        // Mutants: the binary calls another routine, passes another argument, or the routine
+        // is not the source's.
+        for (call, store, wrong) in [
+            ("zero_fill((char *)permute, 10)", good_store, "use"),
+            ("asc_fill((char *)permute, 9)", good_store, "use"),
+            ("asc_fill((char *)permute + 1, 10)", good_store, "use"),
+            (good_call, "strb    r1, [r0, r2]", "asc_fill"),
+        ] {
+            let image = build(&user(call), &fill(store), linked).unwrap();
+            let r = check(&image, std::slice::from_ref(&source), &[("fill.S", &asm_text)]);
+            assert!(
+                matches!(status(&r, wrong), Status::Mismatch(_)),
+                "{what}: `{call}` / `{store}`: {wrong} is not a mismatch\n{}",
+                describe(&r)
+            );
+        }
+    }
+    // A plain global label that no `bl` reaches (a marker such as a linker script's) stays
+    // what it is.
+    let image = build(
+        &user(good_call),
+        &format!("{asm_text}        .global marker\nmarker:\n        nop\n"),
+        false,
+    )
+    .unwrap();
+    assert!(image.with_untyped_entries(&["marker"]).is_none());
+    let with = image
+        .with_untyped_entries(&["asc_fill", "marker"])
+        .expect("asc_fill is an entry");
+    assert!(with.func("asc_fill").is_some() && with.func("marker").is_none());
+    let _ = std::fs::remove_dir_all(&src_dir);
+}
