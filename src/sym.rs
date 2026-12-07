@@ -488,6 +488,11 @@ pub struct Ctx {
     settled_for: Vec<T>,
     /// What the range reasoning made of choice conditions under `settled_for`.
     settled: FxHashMap<T, Option<bool>>,
+    /// Buffers kept for their memory between questions (see `model_copy`, `equal_form`,
+    /// `under_path_facts`): each is emptied before it is used.
+    model_buf: FxHashSet<T>,
+    eq_buf: FxHashMap<T, T>,
+    memo_buf: FxHashMap<T, T>,
 }
 
 impl Ctx {
@@ -579,6 +584,9 @@ impl Ctx {
             choice_conds: FxHashMap::default(),
             settled_for: Vec::new(),
             settled: FxHashMap::default(),
+            model_buf: FxHashSet::default(),
+            eq_buf: FxHashMap::default(),
+            memo_buf: FxHashMap::default(),
         }
     }
 
@@ -935,8 +943,10 @@ impl Ctx {
         // the other, each time with another path condition.  The answer is the one `check`
         // gives where that try fails, and the result says it relies on the model as it did.)
         if self.model_used && self.ub.iter().any(|u| self.model.contains(u)) {
+            let model = self.model_copy();
             let mut all = self.pc_and_room();
-            all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+            all.extend(self.ub.iter().filter(|u| !model.contains(u)));
+            self.model_buf = model;
             let mut every = self.pc_and_room();
             every.extend_from_slice(&self.ub);
             if !self.prover.ranges_imply(&self.tm, &all, goal)
@@ -1012,17 +1022,37 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
+        // (Nothing below changes `model`.)
+        let model = self.model_copy();
+        let r = self.check_with(goal, &model);
+        self.model_buf = model;
+        r
+    }
+
+    /// `model` as a table with the fast hasher, for the lookups of one question: each of
+    /// them looks up every condition of `ub` in it, several times over, and `model`'s own
+    /// hasher made that a noticeable part of the run.  (Give the table back to `model_buf`
+    /// when done, for its memory.)
+    fn model_copy(&mut self) -> FxHashSet<T> {
+        let mut m = std::mem::take(&mut self.model_buf);
+        m.clear();
+        m.extend(self.model.iter().copied());
+        m
+    }
+
+    /// `check_inner`, with `model` copied (`model_copy`).
+    fn check_with(&mut self, goal: T, model: &FxHashSet<T>) -> Result<(), Option<Box<Env>>> {
         // The question with the choices the path's plain facts settle made (see
         // `settled_form`), asked with the facts that hold such choices made too.
-        if let Some((g, pc, ub)) = self.settled_form(goal) {
+        if let Some((g, pc, ub)) = self.settled_form(goal, model) {
             let old_pc = std::mem::replace(&mut self.pc, pc);
             let old_ub = std::mem::replace(&mut self.ub, ub);
-            let r = self.check_settled(g);
+            let r = self.check_settled(g, model);
             self.pc = old_pc;
             self.ub = old_ub;
             return r;
         }
-        self.check_settled(goal)
+        self.check_settled(goal, model)
     }
 
     /// Prove `a == b` (true) by cases on the conditions of the choices the two share: for
@@ -1184,16 +1214,15 @@ impl Ctx {
     /// standard's conditions are dropped (`check_plain`), the path condition as rewritten
     /// follows from the path condition and those conditions, so what follows from it
     /// follows from them too.
-    fn settled_form(&mut self, goal: T) -> Option<(T, Vec<T>, Vec<T>)> {
-        let mut plain: Vec<T> = Vec::new();
+    fn settled_form(&mut self, goal: T, model: &FxHashSet<T>) -> Option<(T, Vec<T>, Vec<T>)> {
         let mut targets: Vec<T> = Vec::new();
         if self.has_ite(goal) {
             targets.push(goal);
         }
-        let facts: Vec<T> = (self.pc.iter())
-            .chain(self.ub.iter().filter(|u| !self.model.contains(u)))
-            .copied()
-            .collect();
+        let mut facts: Vec<T> = Vec::with_capacity(self.pc.len() + self.ub.len());
+        facts.extend_from_slice(&self.pc);
+        facts.extend(self.ub.iter().filter(|u| !model.contains(u)));
+        let mut plain: Vec<T> = Vec::with_capacity(facts.len());
         for f in facts {
             if self.has_ite(f) {
                 targets.push(f);
@@ -1253,7 +1282,7 @@ impl Ctx {
         }
         let mut memo = FxHashMap::default();
         let mut rewrite = |ctx: &mut Ctx, f: T| -> T {
-            if ctx.model.contains(&f) || ctx.has_choice.get(&f) != Some(&true) {
+            if model.contains(&f) || ctx.has_choice.get(&f) != Some(&true) {
                 f
             } else {
                 ctx.tm.subst_deep_with(f, &map, &mut memo)
@@ -1265,7 +1294,7 @@ impl Ctx {
         Some((g, pc, ub))
     }
 
-    fn check_settled(&mut self, goal: T) -> Result<(), Option<Box<Env>>> {
+    fn check_settled(&mut self, goal: T, model: &FxHashSet<T>) -> Result<(), Option<Box<Env>>> {
         let goal = self.decide(goal);
         if self.tm.is_true(goal) {
             return Ok(());
@@ -1277,7 +1306,7 @@ impl Ctx {
         if self.tm.is_true(goal) {
             return Ok(());
         }
-        let (equal, long) = self.equal_form(goal);
+        let (equal, long) = self.equal_form(goal, model);
         if self.tm.is_true(equal) {
             return Ok(());
         }
@@ -1317,7 +1346,7 @@ impl Ctx {
             };
         }
         let mut all = self.pc_and_room();
-        let has_model = self.ub.iter().any(|u| self.model.contains(u));
+        let has_model = self.ub.iter().any(|u| model.contains(u));
         if !has_model {
             all.extend_from_slice(&self.ub);
             return match self.prover.prove(&mut self.tm, &all, goal) {
@@ -1327,7 +1356,7 @@ impl Ctx {
             };
         }
         // First what the standard itself guarantees, then the compiler's model as well.
-        all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        all.extend(self.ub.iter().filter(|u| !model.contains(u)));
         // Where ranges of linear terms show the goal with the model's conditions but not
         // without them (typically: two accesses of different types do not overlap), the
         // standard's conditions alone are only given a short try before the model is used.
@@ -1387,7 +1416,7 @@ impl Ctx {
         if self.pc.is_empty() {
             return goal;
         }
-        let mut facts: FxHashMap<T, T> = FxHashMap::default();
+        let mut facts: FxHashMap<T, T> = FxHashMap::with_capacity_and_hasher(self.pc.len(), Default::default());
         let mut wide: FxHashMap<T, T> = FxHashMap::default();
         for i in 0..self.pc.len() {
             let h = self.pc[i];
@@ -1411,8 +1440,11 @@ impl Ctx {
         if facts.is_empty() {
             return goal;
         }
-        let bits = self.tm.subst_with(goal, &facts, &mut FxHashMap::default());
+        let mut memo = std::mem::take(&mut self.memo_buf);
+        memo.clear();
+        let bits = self.tm.subst_with(goal, &facts, &mut memo);
         if wide.is_empty() || self.tm.is_true(bits) {
+            self.memo_buf = memo;
             return bits;
         }
         // Whole values are put in where that settles the goal, or folds a read of memory
@@ -1420,7 +1452,9 @@ impl Ctx {
         // it met while the path was explored: the same question about fresh ones cost
         // twice the work on functions with long paths.
         facts.extend(wide);
-        let all = self.tm.subst_with(goal, &facts, &mut FxHashMap::default());
+        memo.clear();
+        let all = self.tm.subst_with(goal, &facts, &mut memo);
+        self.memo_buf = memo;
         if self.tm.is_true(all) || self.loads(all) < self.loads(bits) {
             all
         } else {
@@ -1451,15 +1485,13 @@ impl Ctx {
     /// the conditions say `SP0 - &buf - 8*n == 0x30`, is the binary's `SP0 - 8*n - 0x30`.  The
     /// replacements are applied at most a few times.
     /// (With whether an equality of a longer sum was used.)
-    fn equal_form(&mut self, goal: T) -> (T, bool) {
-        let mut map: FxHashMap<T, T> = FxHashMap::default();
+    fn equal_form(&mut self, goal: T, model: &FxHashSet<T>) -> (T, bool) {
+        let mut map = std::mem::take(&mut self.eq_buf);
+        map.clear();
         let mut long = false;
-        let mut stack: Vec<(T, bool)> = self
-            .pc
-            .iter()
-            .chain(self.ub.iter().filter(|u| !self.model.contains(u)))
-            .map(|&h| (h, true))
-            .collect();
+        let mut stack: Vec<(T, bool)> = Vec::with_capacity(self.pc.len() + self.ub.len());
+        stack.extend(self.pc.iter().map(|&h| (h, true)));
+        stack.extend(self.ub.iter().filter(|u| !model.contains(u)).map(|&h| (h, true)));
         let mut steps = 0;
         while let Some((h, val)) = stack.pop() {
             steps += 1;
@@ -1553,11 +1585,14 @@ impl Ctx {
             }
         }
         if map.is_empty() {
+            self.eq_buf = map;
             return (goal, false);
         }
         let mut g = goal;
+        let mut memo = std::mem::take(&mut self.memo_buf);
         for _ in 0..4 {
-            let n = self.tm.subst_deep_with(g, &map, &mut FxHashMap::default());
+            memo.clear();
+            let n = self.tm.subst_deep_with(g, &map, &mut memo);
             if n == g {
                 break;
             }
@@ -1566,6 +1601,8 @@ impl Ctx {
                 break;
             }
         }
+        self.memo_buf = memo;
+        self.eq_buf = map;
         (g, long && g != goal)
     }
 
@@ -1579,7 +1616,9 @@ impl Ctx {
     /// (`equal_form`)?
     #[cfg(test)]
     fn under_equalities(&mut self, goal: T) -> bool {
-        let (g, _) = self.equal_form(goal);
+        let model = self.model_copy();
+        let (g, _) = self.equal_form(goal, &model);
+        self.model_buf = model;
         self.tm.is_true(g)
     }
 
@@ -3105,7 +3144,13 @@ impl Ctx {
 
     fn layout(&mut self, (a, na): (T, u32), (b, nb): (T, u32)) -> crate::ranges::Overlap {
         let mut facts = self.pc_and_room();
-        facts.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+        if self.model.is_empty() {
+            facts.extend_from_slice(&self.ub);
+        } else {
+            let model = self.model_copy();
+            facts.extend(self.ub.iter().filter(|u| !model.contains(u)));
+            self.model_buf = model;
+        }
         self.prover.ranges_overlap(&self.tm, &facts, (a, na), (b, nb))
     }
 
