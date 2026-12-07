@@ -356,3 +356,104 @@ fn startup_loops_and_library_calls_are_the_same() {
         eprintln!("skipping: no arm-none-eabi-gcc");
     }
 }
+
+/// `abs`, `labs` and `llabs` called by a freestanding unit (#88): the calls are the absolute
+/// value, resting on the routines of the image, which are verified against it and checked as
+/// constant time for a constant-time caller that gives them secrets.
+#[test]
+fn absolute_values_called_by_a_freestanding_unit() {
+    let cpu = "cortex-m3";
+    let inc = format!("-I{}", Path::new(env!("CARGO_MANIFEST_DIR")).join("include").display());
+    let check = |elf: &Path| {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts
+            .include_dirs
+            .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"));
+        let prog = cverif::c::parse_files(&[corpus("absuse.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        verify(&prog, &image, &opts)
+    };
+    let ct = |f: &cverif::verify::FuncReport| f.constant_time.as_ref().map_or("none", |c| c.claim);
+    // (absuse.c mutant, abs.S variant)
+    let build = |mutant: &str, bad: &str| {
+        let m = format!("-DMUTANT={mutant}");
+        let b = format!("-DBAD={bad}");
+        link_with(
+            &format!("abs-{mutant}-{bad}"),
+            cpu,
+            &[("absuse.c", &[&m, &inc, "-g"]), ("abs.S", &[&b])],
+            "link.ld",
+        )
+    };
+    let Some(elf) = build("0", "0") else {
+        eprintln!("skipping: cannot build for {cpu}");
+        return;
+    };
+    let r = check(&elf);
+    let d = describe(&r);
+    for (caller, routine) in [("sum2", "abs"), ("lsum", "labs"), ("lla", "llabs"), ("ct_abs", "abs")] {
+        assert_eq!(func(&r, caller).status, Status::Proved, "{caller}:\n{d}");
+        assert_eq!(func(&r, routine).status, Status::Proved, "{routine}:\n{d}");
+        assert!(func(&r, routine).library.is_some(), "{routine}:\n{d}");
+        assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
+        assert!(func(&r, caller).unconditional, "{caller}:\n{d}");
+        assert!(func(&r, caller).assumes.is_empty(), "{caller}:\n{d}");
+    }
+    assert_eq!(ct(func(&r, "ct_abs")), "proved", "{d}");
+    assert_eq!(ct(func(&r, "abs")), "proved", "{d}");
+
+    // The binary takes the absolute value of another element, or calls another function
+    // (one that computes the same, but is not the library's).
+    for mutant in ["1", "2"] {
+        let Some(elf) = build(mutant, "0") else { continue };
+        let r = check(&elf);
+        let d = describe(&r);
+        assert!(matches!(func(&r, "sum2").status, Status::Mismatch(_)), "{mutant}:\n{d}");
+    }
+    // An `abs` that returns its argument: a difference, which the callers rest on.
+    if let Some(elf) = build("0", "1") {
+        let r = check(&elf);
+        let d = describe(&r);
+        assert!(matches!(func(&r, "abs").status, Status::Mismatch(_)), "{d}");
+        assert_eq!(rests_on(&r, "sum2", "abs"), "MISMATCH", "{d}");
+        assert!(!func(&r, "sum2").unconditional, "{d}");
+        assert!(r.has_mismatch(), "{d}");
+        assert_ne!(ct(func(&r, "ct_abs")), "proved", "{d}");
+        assert!(func(&r, "lsum").unconditional, "{d}");
+    }
+    // An `abs` that branches on the sign: the constant-time caller that gives it a secret is
+    // not constant time.
+    if let Some(elf) = build("0", "2") {
+        let r = check(&elf);
+        let d = describe(&r);
+        assert!(matches!(func(&r, "abs").status, Status::CtViolation(_)), "{d}");
+        assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
+        assert_eq!(ct(func(&r, "ct_abs")), "violation", "{d}");
+    }
+    // Without the routines in the image (an object file): the freestanding unit's results
+    // name the assumption, and the secret may not be given to an `abs` that is not here.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    let obj = dir.join(format!("absuse-{}.o", std::process::id()));
+    if run(Command::new("arm-none-eabi-gcc")
+        .args(["-mcpu=cortex-m3", "-mthumb", "-Os", "-g", "-ffreestanding", &inc, "-c"])
+        .arg(corpus("absuse.c"))
+        .arg("-o")
+        .arg(&obj))
+    {
+        let r = check(&obj);
+        let d = describe(&r);
+        for (f, what) in [("sum2", "abs"), ("lsum", "labs"), ("lla", "llabs")] {
+            assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
+            let named = format!("{what} returns the absolute value (freestanding)");
+            assert!(
+                func(&r, f).assumes.iter().any(|a| a.contains(&named)),
+                "{f}: {:?}",
+                func(&r, f).assumes
+            );
+        }
+        assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
+    }
+}

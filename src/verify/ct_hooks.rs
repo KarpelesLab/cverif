@@ -37,6 +37,56 @@ pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str
     ct.call(ctx, at, name, &args);
 }
 
+/// The binary calls the library's absolute-value routine `name` (`wide`: 64-bit), whose code
+/// is in the image, where the source computes the value itself (see
+/// `verify::model_value_call`): the argument may be secret, and the claim then rests on
+/// `name` (`Checker::callees`), whose code is checked as constant time for every parameter
+/// secret (see `verify::library_routines`).  Returns whether it was given secrets.
+///
+/// Soundness.  The time of the call is that of the routine's code on its arguments (it
+/// reads no memory: its verification against its text finds every load an observable
+/// difference, and it has none).  Checked to take a time that depends on none of its
+/// parameters, it takes the same time in two runs whatever this call gives it; a verdict
+/// other than proved on that check (or none, the routine not verified) weakens this claim
+/// with it (`ct_callees`).  What it leaves in registers is secret after a call given
+/// secrets (`value_results`, after the call), the value it returns being computed from the
+/// argument in any case.
+pub(super) fn ct_value_routine(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str, wide: bool) -> bool {
+    if ct.failing() {
+        return false;
+    }
+    let n = if wide { 2 } else { 1 };
+    let args: Vec<(T, Arg)> = (0..n).map(|i| (m.regs[i], Arg::Value)).collect();
+    let passed = ct.call(ctx, m.at, name, &args);
+    if passed {
+        ct.callees.insert(name.to_string());
+    }
+    passed
+}
+
+/// After a call `ct_value_routine` found given secrets, modelled as number `k`
+/// (`Machine::finish_call`): what the routine clobbers is secret.  (What it returns is the
+/// value computed from the argument, as secret as the argument is.)
+pub(super) fn ct_value_results(ctx: &mut Ctx, ct: &mut Checker, k: usize, wide: bool) {
+    let mut results = Vec::new();
+    let regs: &[&str] = if wide {
+        &["r2", "r3", "r12", "lr"]
+    } else {
+        &["r1", "r2", "r3", "r12", "lr"]
+    };
+    for what in regs {
+        results.push(ctx.event_sym(&format!("clob{k}.{what}"), 32));
+    }
+    for what in ["n", "z", "c", "v"] {
+        results.push(ctx.event_sym(&format!("clob{k}.{what}"), 1));
+        results.push(ctx.event_sym(&format!("clob{k}.fpflag.{what}"), 1));
+    }
+    for i in 0..16 {
+        results.push(ctx.event_sym(&format!("clob{k}.s{i}"), 32));
+    }
+    ct.value_results(ctx, &results);
+}
+
 /// May the callee of `ev` read secrets in memory: what this function stored in memory, where
 /// the callee can find it (world memory, and the local objects whose addresses it may know),
 /// or memory a call it gave secrets to may have left them in (see

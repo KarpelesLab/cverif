@@ -4670,14 +4670,64 @@ fn commute_target(ctx: &mut Ctx, job: &Job, m: &Machine, events: &[Event], k: us
     cands.into_iter().find(|&j| same_args(ctx, &events[j], false))
 }
 
+/// The library's absolute-value routines, with whether the value is 64 bits wide (in `r0`,
+/// `r1`) rather than 32 (in `r0`).
+pub(crate) fn abs_routine(name: &str) -> Option<bool> {
+    match name {
+        "abs" | "labs" => Some(false),
+        "llabs" | "imaxabs" => Some(true),
+        _ => None,
+    }
+}
+
 /// The binary calls a library function whose value the source side computed itself (see
 /// `c::exec::library_value`): the call is that value.
 fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     // (Not a function of that name the program defines: its calls are what its body says.)
-    if !job.env.hosted || job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()) {
+    if job.prog.funcs.iter().any(|f| &*f.name == name && f.body.is_some()) {
         return false;
     }
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
+    // The absolute value, which the source computes itself for a call of `abs`, `labs`,
+    // `llabs` or `imaxabs` it does not define, hosted or freestanding (`c::exec`'s
+    // built-ins): a freestanding compiler (`-ffreestanding`, `-fno-builtin`) calls the
+    // library's function instead (#88).  The call is that value (with the same
+    // representable-argument condition the source assumes), and the result rests on the code
+    // the image has under that name computing it: the routine is verified against its text
+    // (`library::SPECS`) and listed among what the result rests on (`FuncReport::modulo`),
+    // or, without code in the image, trusted under the assumption named here for a
+    // freestanding program (whose library the C standard does not describe; a hosted one's
+    // is the standard's, C11 7.22.6.1).  The arguments are compared where the calling
+    // convention puts them, and the routine's clobbers are unknown, as for any call: a
+    // binary that takes the absolute value of another value, or calls another function, is
+    // still found different.
+    if let Some(wide) = abs_routine(name) {
+        let v = if wide { ctx.tm.concat(r1, r0) } else { r0 };
+        let w = ctx.tm.width(v);
+        let z = ctx.tm.konst(w, 0);
+        let neg = ctx.tm.slt(v, z);
+        let n = ctx.tm.neg(v);
+        let a = ctx.tm.ite(neg, n, v);
+        if !job.env.hosted && !library_code(job.image, job.env, name) {
+            ctx.library_values.insert(match name {
+                "abs" => "abs returns the absolute value (freestanding)",
+                "labs" => "labs returns the absolute value (freestanding)",
+                "llabs" => "llabs returns the absolute value (freestanding)",
+                _ => "imaxabs returns the absolute value (freestanding)",
+            });
+        }
+        *count += 1;
+        if wide {
+            let (lo, hi) = (ctx.tm.extract(a, 0, 32), ctx.tm.extract(a, 32, 32));
+            m.finish_call(ctx, 1000 + *count, Some(lo), Some(hi));
+        } else {
+            m.finish_call(ctx, 1000 + *count, Some(a), None);
+        }
+        return true;
+    }
+    if !job.env.hosted {
+        return false;
+    }
     let v = match name {
         "memcmp" | "bcmp" if ctx.unique_value(r2) == Some(1) => {
             let mut init = image_init(job.image, m.mem.epoch, None);
@@ -6030,9 +6080,22 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let dest = map.as_ref().is_some_and(|map| map.printf_copy).then_some(m.regs[0]);
                 *job.call_map.borrow_mut() = map;
                 check_result_slot(ctx, job, &m)?;
+                // (The library's `abs` with code in the image, called where the source computes
+                // the value: see `ct_hooks::ct_value_routine`.)
+                let mut value_routine = None;
                 if let Some(ct) = &job.ct {
                     let from_source = cx.events.get(k).is_some_and(|ev| ev.name == name);
-                    ct_helper(ctx, &mut ct.borrow_mut(), &m, &name, from_source);
+                    match abs_routine(&name) {
+                        Some(wide)
+                            if !from_source
+                                && library_code(job.image, job.env, &name)
+                                && job.prog.funcs.iter().all(|f| *f.name != *name || f.body.is_none()) =>
+                        {
+                            let passed = ct_hooks::ct_value_routine(ctx, &mut ct.borrow_mut(), &m, &name, wide);
+                            value_routine = passed.then_some(wide);
+                        }
+                        _ => ct_helper(ctx, &mut ct.borrow_mut(), &m, &name, from_source),
+                    }
                 }
                 if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
                     continue;
@@ -6132,6 +6195,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         || model_printf_call(ctx, job, &mut m, &name, &mut helper_calls)
                         || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
+                    if let (Some(ct), Some(wide)) = (&job.ct, value_routine) {
+                        ct_hooks::ct_value_results(ctx, &mut ct.borrow_mut(), 1000 + helper_calls, wide);
+                    }
                     if library_code(job.image, job.env, &name) {
                         job.lib_used.borrow_mut().insert(name.clone());
                     }
@@ -9432,6 +9498,26 @@ fn library_routines(
                 opts.work_limit
             } else {
                 opts.work_limit.min(LIBRARY_WORK)
+            },
+            // An absolute-value routine is checked as constant time with its parameter
+            // secret: a constant-time caller may give it secrets (see
+            // `ct_hooks::ct_value_routine`), and its claim rests on this one.
+            ct_spec: match &opts.ct_spec {
+                Some(spec) if abs_routine(name).is_some() => {
+                    let need = crate::ct::Need {
+                        marks: vec![
+                            crate::ct::Mark {
+                                value: true,
+                                ..Default::default()
+                            };
+                            lib.funcs[fid].ty.params.len()
+                        ],
+                        memory: false,
+                    };
+                    let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
+                    Some(std::sync::Arc::new(spec.with_callees(&need)))
+                }
+                other => other.clone(),
             },
             ..opts.clone()
         };

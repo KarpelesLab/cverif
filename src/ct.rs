@@ -2462,6 +2462,19 @@ impl Checker {
         self.failing = false;
     }
 
+    /// A library routine that computes a value and stores nothing (`abs`, see
+    /// `verify::ct_hooks::ct_value_routine`) was given secrets: what it leaves in the
+    /// registers it may change (`results`) is secret; memory is as it was.  Sound where the
+    /// routine's code is verified against its text, which stores nothing (a store would be a
+    /// difference, see `verify::library_routines`), and checked as constant time for every
+    /// parameter secret: the result rests on both (`callees`).
+    pub fn value_results(&mut self, ctx: &mut Ctx, results: &[T]) {
+        for &r in results {
+            self.secret.extend(sym_leaves(ctx, r));
+        }
+        self.refresh(ctx);
+    }
+
     /// A call to a function whose code is checked here (see [`Checker::call_body`]) was
     /// given secrets, and the function is taken not to leave secrets in memory: what it
     /// returns (`results`) is secret, memory is not (unless it was already).

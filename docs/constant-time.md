@@ -137,7 +137,14 @@ under the source's defined-behaviour preconditions:
    `memcpy`, `memmove`, `memset`, their `__aeabi_` forms and the wiping functions
    (`explicit_bzero`, `bzero`, `explicit_memset`, `memset_s`: `memset` under another name, as in
    newlib, where `explicit_bzero` calls `bzero`, which calls `memset`) may copy or fill secret
-   bytes but must get public addresses and lengths.  Every other run-time routine of the compiler
+   bytes but must get public addresses and lengths.  The C library's `abs`, `labs`, `llabs`
+   and `imaxabs`, which a freestanding compiler calls where a hosted one computes the value
+   (#88), may be given secrets where their code is in the image: that code is checked as
+   constant time with its argument secret, along with its verification against what the name
+   promises (see [Library routines without source](how-it-works.md#library-routines-without-source)),
+   and the caller's claim rests on it (newlib's `cmp r0, #0; it lt; neglt r0, r0` is constant
+   time on the cores where an IT block under a secret condition is, a version that branches is
+   a violation).  Every other run-time routine of the compiler
    (division, 64-bit arithmetic, soft float, bit counts) is taken to be variable time: libgcc's
    are.
 

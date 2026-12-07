@@ -369,6 +369,16 @@ them of a freestanding environment too and rely on what they return there
 (GCC at `-Os -ffreestanding` does). The result then names it: `the library's
 memcpy returns its destination (freestanding)`.
 
+`abs`, `labs`, `llabs` and `imaxabs` (that the program does not define) are the
+absolute value, hosted or freestanding: a hosted program's compiler computes it,
+a freestanding one (`-ffreestanding`, `-fno-builtin`) calls the library. The
+binary's call is that value of its argument. With the routine's code in the
+image, the result rests on it, verified against its contract like the other
+[library routines](#library-routines-without-source); without it, a
+freestanding program's result names the assumption (`the library's abs returns
+the absolute value (freestanding)`). A call of another function, or of the
+absolute value of something else, is a `MISMATCH`.
+
 `memset`, `memchr`, `strchr` and `strrchr` (and `memset_s`, `__aeabi_memset`)
 convert their `int` character argument to a byte before they use it (C11
 7.24.6.1, 7.24.5.1, 7.24.5.2, 7.24.5.5), so in a hosted program that does not

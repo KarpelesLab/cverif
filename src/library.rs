@@ -129,6 +129,27 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Exact,
         text: "int NAME(u32 x) { return __builtin_ctz(x); }",
     },
+    // `abs`, `labs`, `llabs`, `imaxabs` (C11 7.22.6.1, 7.8.2.1): the absolute value, undefined
+    // where it cannot be represented (the most negative value), as here.  A freestanding
+    // compiler calls them (#88), where a hosted one computes the value in place of the call.
+    Spec {
+        names: &["abs"],
+        what: "abs",
+        kind: Kind::Exact,
+        text: "int NAME(int x) { return x < 0 ? -x : x; }",
+    },
+    Spec {
+        names: &["labs"],
+        what: "labs",
+        kind: Kind::Exact,
+        text: "long NAME(long x) { return x < 0 ? -x : x; }",
+    },
+    Spec {
+        names: &["llabs", "imaxabs"],
+        what: "llabs",
+        kind: Kind::Exact,
+        text: "s64 NAME(s64 x) { return x < 0 ? -x : x; }",
+    },
     Spec {
         names: &["memset"],
         what: "memset",
