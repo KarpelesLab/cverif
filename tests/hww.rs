@@ -1317,6 +1317,61 @@ fn store_kept_across_a_copy_after_it() {
     }
 }
 
+/// Issue #84: `strcpy`, `strncpy`, `strcat`, `strncat`, `sprintf` and `snprintf` into a local
+/// write nothing outside it, so a global loaded before them is the same after them (KeepKey's
+/// `dsConfirm` tests `dschainId` twice around `strncat` into a local; GCC loads it once).
+/// Proved; a binary that stores to the global between the tests, keeps a global across a
+/// format with `%n` that writes it, keeps a byte of a global array across a copy into it,
+/// keeps a byte read through a pointer that may point into the local copied into, or keeps a
+/// byte at the destination of a `sprintf` is a difference.
+#[test]
+fn string_copies_into_a_local() {
+    let src = corpus("strcopy_local.c");
+    let all = [
+        "ds_confirm",
+        "cpy_cat",
+        "with_n",
+        "into_global",
+        "escaped_local",
+        "dst_bytes",
+    ];
+    let mutants = [
+        (1, "ds_confirm"),
+        (2, "with_n"),
+        (3, "into_global"),
+        (4, "escaped_local"),
+        (5, "dst_bytes"),
+    ];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=0"]), &src);
+            for name in all {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {opt} {name}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+            for (n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{} {opt} mutant {n}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// trezor-crypto's bn_is_less (-O3, the stack protector): a comparison computed as a value
 /// per limb, which GCC makes predicated moves, one path each way for each of them, when
 /// merging the predicated instructions joins them all.  A wrong comparison is not proved.

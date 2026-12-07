@@ -462,6 +462,19 @@ callee could reach keep their values on both sides, byte by byte (OneKey's
 trezor-crypto's `sha256_Raw` keeps the bit count it knows across the `memcpy`
 of the left-over bytes into the buffer that follows it.
 
+`strcpy`, `strcat`, `strncat`, `sprintf` and `snprintf` into a local write in
+that local only, from the destination on (a write past its end has undefined
+behaviour), so world memory keeps its contents across them as well, and the
+bytes of the local below the destination and the other locals the call can
+reach keep theirs (KeepKey's `dsConfirm` keeps a global it loaded before
+`strncat` into a local). For `sprintf` and `snprintf` only with a string
+literal for a format whose conversions are `d i u o x X c s p %` (no `%n`,
+which stores through its argument, no wide characters or floating point), and
+the result says `the library's sprintf and snprintf with a format without %n,
+wide or floating-point conversions write nothing but their destination, errno
+included`: C lets a library function set `errno`, and a C library's
+`snprintf` does when it fails.
+
 The bytes inside the range of such a call into a local are not compared at the
 call: `memset` reads nothing, and a `memcpy` or `strncpy` whose source overlaps
 its destination has undefined behaviour, so the callee overwrites them unread.

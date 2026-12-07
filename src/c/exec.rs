@@ -2667,6 +2667,42 @@ fn printf_min_len(fmt: &[u8]) -> u32 {
     n.min(i32::MAX as u32)
 }
 
+/// Does a `printf` format write nothing but the characters it produces?  Every conversion
+/// is one of `d i u o x X c s p %` (with flags, width, precision and an integer length
+/// modifier), so none writes through its argument (`%n` does: C11 7.21.6.1p8) and none
+/// converts a wide character or string (`%lc`, `%ls`, which may fail with `EILSEQ`) or a
+/// floating-point value (which a C library may format with memory it allocates).  A format
+/// that is cut short, or a conversion of any other kind, is not.
+fn printf_writes_output_only(fmt: &[u8]) -> bool {
+    let Some(fmt) = c_str(fmt) else { return false };
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < fmt.len() && b"-+ #0123456789.*".contains(&fmt[i]) {
+            i += 1;
+        }
+        let mut long = false;
+        while i < fmt.len() && b"hljzt".contains(&fmt[i]) {
+            long |= fmt[i] == b'l';
+            i += 1;
+        }
+        match fmt.get(i) {
+            Some(b'c' | b's') if long => return false,
+            Some(b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b's' | b'p' | b'%') => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What a result that relies on a `sprintf` or `snprintf` into a local writing nothing else
+/// says it assumes (see `CExec::string_into_local`).
+pub(crate) const PRINTF_INTO_LOCAL: &str = "sprintf and snprintf with a format without %n, wide or floating-point conversions write nothing but their destination, errno included";
+
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if dst == src || size == 0 {
         return;
@@ -3317,8 +3353,9 @@ pub struct CExec<'a> {
     /// private objects).
     pure_calls: Vec<(usize, u64, HashMap<T, u64>)>,
     /// The next event is a call of a library function that writes only this range of a local
-    /// (see `Event::keeps_world`): (destination, length).
-    pending_range: Option<(T, T)>,
+    /// (see `Event::keeps_world`): (destination, length), with no length for one that writes
+    /// from the destination on to at most the end of the local (see `string_into_local`).
+    pending_range: Option<(T, Option<T>)>,
     /// The next event is a call of one of the C library's pure functions (see
     /// `PURE_WRITES_NOTHING`): it writes no memory at all.
     pending_pure: bool,
@@ -7519,7 +7556,16 @@ impl<'a> CExec<'a> {
                     && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
                     && ctx.region(vals[0].0).is_some()
                 {
-                    self.pending_range = Some((vals[0].0, vals[2].0));
+                    self.pending_range = Some((vals[0].0, Some(vals[2].0)));
+                } else if !opaque && let Some(fmt) = self.string_into_local(ctx, &f.name, &vals) {
+                    // The C library's string copies, concatenations and formatting into a
+                    // local write in that local only, from its destination on (see
+                    // `string_into_local`): world memory is as it was (KeepKey's
+                    // `dsConfirm` keeps a global it loaded before `strncat` into a local).
+                    if fmt {
+                        ctx.library_values.insert(PRINTF_INTO_LOCAL);
+                    }
+                    self.pending_range = Some((vals[0].0, None));
                 } else if self.env.hosted
                     && (!opaque || library)
                     && vals.len() == 3
@@ -8406,8 +8452,10 @@ impl<'a> CExec<'a> {
             self.note_escape(ctx, v);
         }
         // A call of `memcpy`, `memmove`, `memset` or `strncpy` writes only its destination
-        // range (see `copy_range`): every other byte of the objects it can reach keeps its
-        // value.  A pure library function writes none of them (`Some(None)`).
+        // range, and a string copy or formatting call into a local only that local from its
+        // destination on (see `copy_range`, `string_into_local`): every other byte of the
+        // objects it can reach keeps its value.  A pure library function writes none of them
+        // (`Some(None)`).
         let range = match self.pending_range {
             Some((dst, n)) if !noreturn => self.copy_range(ctx, dst, n).map(Some),
             _ if self.pending_pure && !noreturn => Some(None),
@@ -8755,6 +8803,59 @@ impl<'a> CExec<'a> {
         out
     }
 
+    /// Is a call of `name` with arguments `vals` one of the C library's string copies,
+    /// concatenations or formatting calls (`strcpy`, `strcat`, `strncat`, `sprintf`,
+    /// `snprintf`) whose destination is in a local, of a hosted program?  `Some(true)` for a
+    /// formatting call, whose result then names `PRINTF_INTO_LOCAL`.
+    ///
+    /// Such a call writes in the object its destination points into, from the destination
+    /// on, and nowhere else, so world memory is as it was after it, and the other locals it
+    /// can reach (it only reads them) keep every byte; the destination's bytes from `dst` on
+    /// are unknown after it (see `copy_range` with no length).  Sound by C11: `strcpy` copies
+    /// the string "into the array pointed to by s1" (7.24.2.3p2), `strcat` and `strncat`
+    /// append it "to the end of the string pointed to by s1", overwriting its terminator
+    /// (7.24.3.1p2, 7.24.3.2p2: at or after `s1`), `sprintf` and `snprintf` write their output
+    /// "into an array (specified by argument s)" (7.21.6.6p2, 7.21.6.5p2); a write past the
+    /// end of that array has undefined behaviour (7.24.1p1, and 7.1.4p1 for an argument that
+    /// does not point to an array large enough), so on a path the source defines every byte
+    /// written lies in [dst, end of the object).  Copying between objects that overlap is
+    /// undefined too (7.24.2.3p2, 7.24.3.1p2, 7.24.3.2p2, 7.21.6.6p2, 7.21.6.5p2), but that
+    /// takes nothing away: the call writes only its destination either way.  A function the
+    /// program defines under one of these names is not the library's (the caller checks that
+    /// the call is not to code of the program).
+    ///
+    /// For `sprintf` and `snprintf` only with a string literal for a format whose conversions
+    /// write nothing but the output (`printf_writes_output_only`: no `%n`, which stores
+    /// through its argument, C11 7.21.6.1p8); and C leaves a library function free to set
+    /// `errno` (7.5p3), which a C library's `snprintf` does on failure (POSIX: `EOVERFLOW`):
+    /// that it does not, for these formats, is the assumption the result names.  The string
+    /// functions have no failure and their compilers take them to write only their
+    /// destination (GCC keeps a global it loaded before `strncat` into a local: KeepKey's
+    /// `dsConfirm`), as `memcpy`'s.
+    fn string_into_local(&self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<bool> {
+        if !self.env.hosted {
+            return None;
+        }
+        let fmt = match (name, vals.len()) {
+            ("strcpy" | "strcat", 2) | ("strncat", 3) => None,
+            ("sprintf", 2..) => Some(1),
+            ("snprintf", 3..) => Some(2),
+            _ => return None,
+        };
+        let fixed = fmt.map_or(vals.len(), |i| i + 1);
+        if !vals[..fixed].iter().all(|v| ctx.tm.width(v.0) == 32) {
+            return None;
+        }
+        ctx.region(vals[0].0)?;
+        if let Some(i) = fmt {
+            let s = self.literal(ctx, vals[i].0)?;
+            if !printf_writes_output_only(s) {
+                return None;
+            }
+        }
+        Some(fmt.is_some())
+    }
+
     /// The bytes a call of `memcpy`, `memmove`, `memset` or `strncpy` with destination `dst`
     /// and length `n` may write, when `dst` points into a local of known size: (the local's
     /// base, lo, hi), the call writing nothing outside bytes [lo, hi) of it nor in any other
@@ -8776,11 +8877,21 @@ impl<'a> CExec<'a> {
     /// below the size leaves `hi` at the end of the object, so the bytes after `dst` are then
     /// unknown after the call, as before.  (Only for an object whose size is a constant; the
     /// caller makes sure the function is the C library's and the program hosted.)
-    fn copy_range(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Option<(T, u32, u32)> {
+    ///
+    /// With no length (`n` None): a call that writes only bytes at or after `dst` inside the
+    /// object it points into (see `string_into_local`).  The bytes below `dst` keep their
+    /// value, and every other object all of its bytes; those from `dst` to the end of the
+    /// object are unknown after the call.  `dst` itself lies inside the object or just past
+    /// it (`0 <= offset <= size`), as a pointer into it must (C11 6.5.6p8).
+    fn copy_range(&mut self, ctx: &mut Ctx, dst: T, n: Option<T>) -> Option<(T, u32, u32)> {
         let (base, off) = ctx.private_split(dst)?;
-        if ctx.tm.width(off) != 32 || ctx.tm.width(n) != 32 {
+        if ctx.tm.width(off) != 32 || n.is_some_and(|n| ctx.tm.width(n) != 32) {
             return None;
         }
+        // (No length: the condition below is `0 <= offset <= size`, that of `n` 0, and the
+        // range ends at the end of the object.)
+        let to_end = n.is_none();
+        let n = n.unwrap_or_else(|| ctx.tm.konst(32, 0));
         if let Some(&total) = self.dyn_objs.get(&base) {
             // Inside the object, as for any other (below).  Which of its own bytes it keeps is
             // not tracked (the caller makes the whole object unknown, as at any call that can
@@ -8833,6 +8944,9 @@ impl<'a> CExec<'a> {
                 a
             }
         };
+        if to_end {
+            return Some((base, lo, size));
+        }
         // The greatest end the path allows: the least `hi` with `off <= hi && n <= hi - off`
         // proved (true of `size` by the condition above).
         let end = |ctx: &mut Ctx, h: u32| {
