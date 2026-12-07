@@ -7259,16 +7259,21 @@ impl<'a> CExec<'a> {
                     && !library
                     && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
                     && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
-                    && self.same_unit(fid)
+                    && (self.same_unit(fid) || PURE_WRITES_NOTHING.iter().any(|x| x.0 == &*f.name))
                 {
                     // A function of the program whose source writes no memory (see
                     // `results::writes_nothing`): the caller's compiler may have seen that and
                     // kept a value it loaded before the call.  The caller's proof rests on the
                     // callee being its source, as for every call compared as a call.  (Only
-                    // for a callee defined in the caller's translation unit: a compiler that
-                    // does not see a callee's body assumes it may write anything, and the
-                    // memory kept across such calls cost more proofs, in budget, than it
-                    // gained.)
+                    // for a callee defined in the caller's translation unit, or one with the
+                    // name of a C library function the compiler knows writes nothing, such as
+                    // the program's own `memcmp`, which GCC treats as its built-in in every
+                    // unit (MicroPython's `qstr_find_strn` keeps `pool->lengths` across its
+                    // calls): a compiler that sees neither assumes a callee may write
+                    // anything, and the memory kept across such calls cost more proofs, in
+                    // budget, than it gained.  Which of the two applies only decides when the
+                    // fact is used; what makes it true is the callee's source, whose code
+                    // stands for it as for every call compared as a call.)
                     self.pending_pure = true;
                 }
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
