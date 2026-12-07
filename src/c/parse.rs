@@ -90,6 +90,8 @@ pub struct Parser<'a> {
     /// `cmse_nonsecure_call` seen since the start of the declaration specifiers, not yet
     /// given to a function type (see `type_suffix`).
     nonsecure_seen: bool,
+    /// Depth of member declarators being read (see `decl_attr_applies`).
+    in_fields: u32,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
     gnu_inline_seen: bool,
     /// `__attribute__((weak))` seen in the current external declaration.
@@ -528,6 +530,7 @@ pub(crate) fn parse_unit_filling(
         last_const: false,
         noreturn_seen: false,
         nonsecure_seen: false,
+        in_fields: 0,
         gnu_inline_seen: false,
         weak_seen: false,
         init_fold: false,
@@ -945,7 +948,10 @@ impl<'a> Parser<'a> {
                 let d = if self.is(":") {
                     None
                 } else {
-                    Some(self.declarator(base)?)
+                    self.in_fields += 1;
+                    let d = self.declarator(base);
+                    self.in_fields -= 1;
+                    Some(d?)
                 };
                 let (name, fty) = match d {
                     Some(d) => (d.name, d.ty),
@@ -1337,11 +1343,14 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             // `void (*__attribute__((cmse_nonsecure_call)) f)(void)`: the attribute inside is
-            // read after the suffix's function type is built, and belongs to it.  One among
-            // the declaration specifiers does not (GCC ignores it there, with a warning, as
-            // it applies to the pointer).
+            // read after the suffix's function type is built, and belongs to it.  So does one
+            // among the declaration specifiers of a typedef, an object or a type name
+            // (`__attribute__((cmse_nonsecure_call)) void (*f)(void)`): GCC applies it to the
+            // function type the declared pointer points to (#90).  Not that of a parameter or
+            // a member: GCC ignores it there, with a warning.
             let ns = |t: &Tok| matches!(t, Tok::Ident(n) if &**n == "cmse_nonsecure_call" || &**n == "__cmse_nonsecure_call__");
-            self.nonsecure_seen = self.toks[start..self.pos].iter().any(|t| ns(&t.tok));
+            self.nonsecure_seen = (self.nonsecure_seen && self.decl_attr_applies())
+                || self.toks[start..self.pos].iter().any(|t| ns(&t.tok));
             self.pos += 1;
             self.last_params = Vec::new();
             self.last_param_restrict = Vec::new();
@@ -1383,6 +1392,19 @@ impl<'a> Parser<'a> {
         let restrict = std::mem::take(&mut self.last_param_restrict);
         let secret = std::mem::take(&mut self.last_param_secret);
         self.attrs()?;
+        // `cmse_nonsecure_call` in the declaration of a typedef, an object or a type name
+        // whose declarator builds no function type of its own, of a pointer to a function
+        // (through a typedef: `typedef __attribute__((cmse_nonsecure_call)) cb_t ns_cb_t;`
+        // with `cb_t` a pointer to a function type): GCC applies it to the function type
+        // pointed to (#90), through every level of pointers.  In that of a parameter or a
+        // member it ignores it, with a warning (as `arm_handle_cmse_nonsecure_call` does).
+        // (Left set for the next declarator of the same declaration, to which it applies
+        // as well.)
+        let ty = if self.nonsecure_seen && self.decl_attr_applies() {
+            self.nonsecure_ptr(ty)
+        } else {
+            ty
+        };
         Ok(Declarator {
             ty,
             name,
@@ -1392,6 +1414,41 @@ impl<'a> Parser<'a> {
             secret,
             is_const,
         })
+    }
+
+    /// Does an attribute among the declaration specifiers (or after the declarator) of the
+    /// declaration being read apply to its type: not in that of a parameter or a member,
+    /// where GCC applies it to the declaration.
+    fn decl_attr_applies(&self) -> bool {
+        self.in_params == 0 && self.in_fields == 0
+    }
+
+    /// `ty`, a pointer to a function type (or to a pointer to one, at any depth), as the
+    /// same pointer to that function type with the attribute `cmse_nonsecure_call` (any
+    /// other type as it is).
+    fn nonsecure_ptr(&mut self, ty: TypeId) -> TypeId {
+        let p = &*self.prog;
+        let Type::Ptr(f) = *p.ty(p.unqual(ty)) else {
+            return ty;
+        };
+        let to = match p.ty(f) {
+            Type::Func(ft) if ft.nonsecure => return ty,
+            Type::Func(ft) => {
+                let ft = Rc::new(FuncType {
+                    nonsecure: true,
+                    ..(**ft).clone()
+                });
+                self.prog.intern(Type::Func(ft))
+            }
+            Type::Ptr(_) => self.nonsecure_ptr(f),
+            _ => return ty,
+        };
+        if to == f {
+            return ty;
+        }
+        let p = &mut *self.prog;
+        let q = p.ptr_to(to);
+        if p.is_volatile(ty) { p.volatile_of(q) } else { q }
     }
 
     fn type_suffix(&mut self, ty: TypeId) -> Res<TypeId> {

@@ -2925,7 +2925,10 @@ fn check_with(image: &Image, src: &Path, defs: &[&str]) -> Report {
 /// `__gnu_cmse_nonsecure_call` with the target in r4, is the source's call, under the named
 /// assumption about the helper.  Wrong binaries differ: the target's bit 0 left set (a call
 /// that stays in the secure state), an ordinary call where the source makes a non-secure one
-/// and the reverse, and an unused argument register left holding the caller's data.
+/// and the reverse, and an unused argument register left holding the caller's data.  The
+/// attribute is the function type's however the declaration gives it: on the function type,
+/// inside the declarator, or among the specifiers of a typedef, an object or a type name of
+/// a pointer type (#90); not among those of a parameter or a member, where GCC ignores it.
 #[test]
 fn cmse_nonsecure_calls() {
     let src = corpus("cmse_nscall.c");
@@ -2937,54 +2940,60 @@ fn cmse_nonsecure_calls() {
             let what = format!("{:?} {opt}", cc.flags);
             let flags = [opt, "-mcmse"];
             let r = check(&build(cc, &src, &flags), &src);
+            // (Functions that make no non-secure call: the attribute applies to nothing in
+            // the `ignored` ones.)
+            let plain_fn = |n: &str| matches!(n, "ignored" | "ignored_param" | "ignored_member" | "set_cb");
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
-                // (`ignored` makes an ordinary call: the attribute applies to nothing there.)
-                let ns = f.name != "ignored";
+                let ns = !plain_fn(&f.name);
                 assert_eq!(f.assumes.iter().any(|a| a == NS_HELPER), ns, "{what}\n{}", describe(&r));
             }
-            let mutants: [(&str, Edit); 3] = [
-                (
-                    "bit 0 of the target kept",
-                    Box::new(|t| {
-                        in_function(t, "call_ns", |f| {
-                            replace_nth(
-                                &replace_nth(f, "\tlsrs\tr4, r4, #1\n", "", 0),
-                                "\tlsls\tr4, r4, #1\n",
-                                "",
-                                0,
-                            )
-                        })
-                    }),
-                ),
-                (
-                    "an ordinary call",
-                    Box::new(|t| in_function(t, "call_ns", |f| f.replace("bl\t__gnu_cmse_nonsecure_call", "blx\tr4"))),
-                ),
-                (
-                    "r1 not cleared",
-                    Box::new(|t| {
-                        in_function(t, "call_ns", |f| {
-                            let f = f.replace("\tmovs\tr1, r4\n", "");
-                            f.replace("\tmov\tr1, r4\n", "")
-                        })
-                    }),
-                ),
-            ];
-            for (name, edit) in mutants {
-                let r = check(&build_edited(cc, &src, &flags, edit), &src);
-                assert!(
-                    matches!(func(&r, "call_ns").status, Status::Mismatch(_)),
-                    "{what} mutant {name}\n{}",
-                    describe(&r)
-                );
+            for target in ["call_ns", "wrapper"] {
+                let mutants: [(&str, Edit); 3] = [
+                    (
+                        "bit 0 of the target kept",
+                        Box::new(move |t| {
+                            in_function(t, target, |f| {
+                                replace_nth(
+                                    &replace_nth(f, "\tlsrs\tr4, r4, #1\n", "", 0),
+                                    "\tlsls\tr4, r4, #1\n",
+                                    "",
+                                    0,
+                                )
+                            })
+                        }),
+                    ),
+                    (
+                        "an ordinary call",
+                        Box::new(move |t| {
+                            in_function(t, target, |f| f.replace("bl\t__gnu_cmse_nonsecure_call", "blx\tr4"))
+                        }),
+                    ),
+                    (
+                        "r1 not cleared",
+                        Box::new(move |t| {
+                            in_function(t, target, |f| {
+                                let f = f.replace("\tmovs\tr1, r4\n", "");
+                                f.replace("\tmov\tr1, r4\n", "")
+                            })
+                        }),
+                    ),
+                ];
+                for (name, edit) in mutants {
+                    let r = check(&build_edited(cc, &src, &flags, edit), &src);
+                    assert!(
+                        matches!(func(&r, target).status, Status::Mismatch(_)),
+                        "{what} mutant {name} of {target}\n{}",
+                        describe(&r)
+                    );
+                }
             }
             // The source and the binary disagree on which calls are non-secure.
             let plain = build(cc, &src, &[opt, "-mcmse", "-DPLAIN"]);
             let ns = build(cc, &src, &flags);
             for (image, defs) in [(&plain, &[][..]), (&ns, &["PLAIN"][..])] {
                 let r = check_with(image, &src, defs);
-                for f in r.funcs.iter().filter(|f| f.name != "ignored") {
+                for f in r.funcs.iter().filter(|f| !plain_fn(&f.name)) {
                     assert!(
                         matches!(f.status, Status::Mismatch(_)),
                         "{what} {defs:?}\n{}",

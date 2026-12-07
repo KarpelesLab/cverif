@@ -1403,9 +1403,12 @@ listed as trusted library code. A binary that makes an ordinary call where the s
 a non-secure one (or the reverse), keeps bit 0 of the target, or leaves an unused argument
 register holding anything but the target or a constant (the secure caller's data, handed
 to the non-secure side) differs. The attribute applies where GCC applies it: to the
-function type of a typedef, or inside the declarator of a pointer
-(`void (*__attribute__((cmse_nonsecure_call)) f)(void)`), not among the declaration
-specifiers of a pointer, where GCC ignores it.
+function type of a typedef, inside the declarator of a pointer
+(`void (*__attribute__((cmse_nonsecure_call)) f)(void)`), and in the declaration of a
+typedef, an object or a type name of a pointer type to the function type pointed to
+(`typedef __attribute__((cmse_nonsecure_call)) cb_t ns_cb_t;` where `cb_t` is a pointer to a
+function type); not among the declaration specifiers of a parameter or a structure member,
+where GCC ignores it (with a warning).
 
 ## Start-up code: a loop in the source, a library call in the binary
 
