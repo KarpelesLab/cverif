@@ -9701,7 +9701,17 @@ fn unknown_objects(prog: &Program, image: &Image) -> Option<Image> {
             .any(|g| g.is_const && !g.is_volatile && g.defined && *g.name == *s.name)
     };
     let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for g in prog.globals.iter().filter(|g| !g.is_const || g.is_volatile) {
+    // A modifiable object with internal linkage is left out: every access to it is in its own
+    // unit, so the compiler that put it in read-only memory has seen that nothing writes it
+    // and may use its initial value in place of a read (as clang folds a never-written static
+    // array); the image holds what the source's initialiser says, which is what its reads
+    // give.  An object with external linkage may be written by code the compiler did not see,
+    // or by the firmware reprogramming its flash, so its reads stay reads of unknown contents.
+    for g in prog
+        .globals
+        .iter()
+        .filter(|g| (!g.is_const && !g.is_static) || g.is_volatile)
+    {
         let Some(s) = image.object(&g.name) else { continue };
         if let Some(size) = prog.size_of(g.ty).filter(|&n| n > 0).or((s.size > 0).then_some(s.size)) {
             ranges.push((s.addr, s.addr.saturating_add(size)));
