@@ -5974,7 +5974,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let expanded = cx
                         .inline_mem
                         .iter()
-                        .any(|x| x.0 == k && x.1 != crate::c::exec::ZERO_INIT)
+                        .any(|x| x.0 == k && !crate::c::exec::is_local_fill(x.1))
                         || name.starts_with("__")
                         || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
                     k = skip_pure(job, &cx.events, k, &name, repeat, expanded);
@@ -6192,7 +6192,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // (Or the clearing of an object the source's initialiser gives zeros, which
                 // GCC makes a call of `memset` of the object's size, and clang one of
                 // `__aeabi_memclr`, where the source's next event is a `memset`: see
-                // `CExec::init_object`.)
+                // `CExec::init_object`.  Or GCC's fill of a local the source leaves
+                // uninitialised, under `-ftrivial-auto-var-init=`, made at any time after the
+                // function is entered: see `CExec::enter`.)
                 // (The routine the binary calls: one of the run-time ABI where it stands for the
                 // source's `memset` or `memcpy`, with its own order of arguments.)
                 let routine = if job.call_map.borrow().is_some() {
@@ -6202,9 +6204,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 };
                 let aeabi_fill = routine.starts_with("__aeabi_memclr") || routine.starts_with("__aeabi_memset");
                 let candidate = |i: usize, x: &(usize, &str, u64)| {
-                    x.0 == k
-                        && (x.1 == name || (x.1 == crate::c::exec::ZERO_INIT && name == "memset"))
-                        && !inline_taken.contains(&i)
+                    !inline_taken.contains(&i)
+                        && match x.1 {
+                            crate::c::exec::ZERO_INIT => x.0 == k && name == "memset",
+                            crate::c::exec::AUTO_FILL => x.0 <= k && name == "memset",
+                            _ => x.0 == k && x.1 == name,
+                        }
                 };
                 let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name)
                     && cx.inline_mem.iter().enumerate().any(|(i, x)| candidate(i, x)))

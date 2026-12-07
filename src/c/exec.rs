@@ -3182,9 +3182,21 @@ pub const STRCMP_EMPTY: &str =
 
 /// What a result of a freestanding program that relies on `memcpy`, `memmove` or `memset`
 /// returning its destination says it assumes (see `CExec::call`'s `returns_dest`).
-/// The name an `inline_mem` entry has for an object an initialiser clears (see
-/// `CExec::init_object`): a binary call of `memset` with its length may be it.
+/// The name an `inline_mem` entry has for an object an initialiser clears or gives constants
+/// (see `CExec::init_object`): a binary call of `memset` with its length may be it.
 pub(crate) const ZERO_INIT: &str = "<zero init>";
+
+/// The name an `inline_mem` entry has for a local GCC fills under
+/// `-ftrivial-auto-var-init=` where the source does not (`Func::auto_filled`, see
+/// `CExec::enter`): a binary call of `memset` with its length, made at any time after
+/// the function is entered, may be that fill.
+pub(crate) const AUTO_FILL: &str = "<auto fill>";
+
+/// Is `name` that of an `inline_mem` entry for a fill of a local, not a call the source
+/// made (`ZERO_INIT`, `AUTO_FILL`)?
+pub(crate) fn is_local_fill(name: &str) -> bool {
+    name == ZERO_INIT || name == AUTO_FILL
+}
 
 const FREESTANDING_MEMCPY: &str = "memcpy returns its destination (freestanding)";
 const FREESTANDING_MEMMOVE: &str = "memmove returns its destination (freestanding)";
@@ -5405,20 +5417,23 @@ impl<'a> CExec<'a> {
                 *v = t;
             }
         }
+        let size = p.size_of(ty).unwrap_or(0);
+        // The compiler may clear the whole object with a call of `memset` (GCC for
+        // `uint32_t x[8] = {0}`), or fill it with one where every item is a constant (clang
+        // for the fill of `-ftrivial-auto-var-init=pattern`, see `Parser::auto_init`): a
+        // call the binary makes before the source's next event that is itself a `memset`
+        // (one the source makes of a variable-length array, #87, #91) may be this one
+        // (`verify::run_seg`).  Which call it is taken for decides only which comparison is
+        // made: the routine's effect is applied to the binary either way, and the object's
+        // contents are compared as the source gives them.
+        let constant = !items.is_empty() && items.iter().all(|(_, e)| matches!(e.kind, EK::Const(_)));
+        if (zero || constant) && size > 0 {
+            self.inline_mem.push((self.events.len(), ZERO_INIT, size as u64));
+        }
         if zero {
             // The members an initialiser list does not name are zero; the padding between
             // members is not given a value by it (C11 6.7.9p10 speaks of static objects only,
             // and compilers leave the padding of an automatic object as it was).
-            let size = p.size_of(ty).unwrap_or(0);
-            // The compiler may clear the whole object with a call of `memset` (GCC for
-            // `uint32_t x[8] = {0}`): a call the binary makes before the source's next event
-            // that is itself a `memset` (one the source makes of a variable-length array, #87)
-            // may be this one (`verify::run_seg`).  Which call it is taken for decides only
-            // which comparison is made: the routine's effect is applied to the binary either
-            // way, and the object's contents are compared as the source gives them.
-            if size > 0 {
-                self.inline_mem.push((self.events.len(), ZERO_INIT, size as u64));
-            }
             let mut at = 0;
             for (off, len) in p.padding(ty).into_iter().chain([(size, 0)]) {
                 if off > at {
@@ -8157,7 +8172,10 @@ impl<'a> CExec<'a> {
             || !self.events[range.clone()]
                 .iter()
                 .all(|e| e.escaped.is_empty() && e.asm.is_none())
-            || self.inline_mem.iter().any(|x| x.1 != ZERO_INIT && after.contains(&x.0))
+            || self
+                .inline_mem
+                .iter()
+                .any(|x| !is_local_fill(x.1) && after.contains(&x.0))
             || self.volatile.iter().any(|v| after.contains(&v.event))
             || self.indirect.iter().any(|x| range.contains(&x.0))
             || self.rt_snaps.iter().any(|x| range.contains(&x.0))
@@ -9703,6 +9721,22 @@ impl<'a> CExec<'a> {
             // Only a pointer whose value is an input symbol can be recognised in addresses derived from it.
             if p.restrict_params.contains(&(fid, i as u32)) && matches!(ctx.tm.node(v), crate::term::Node::Sym(..)) {
                 self.restricts.push((v, self.access_seq + 1));
+            }
+        }
+        // The fills GCC makes of the function's locals under `-ftrivial-auto-var-init=` and
+        // the source does not (`Func::auto_filled`): a binary call of `memset` of one's size,
+        // where the source's next event is itself a `memset` (of a variable-length array,
+        // #91), may be one of them (`verify::run_seg`).  As with `ZERO_INIT`, which call it is
+        // taken for decides only which comparison is made: the routine's effect is applied
+        // to the binary either way (a fill of the local, whose value in the source is
+        // indeterminate, so that any bytes are among its values; or of anything else, whose
+        // contents are compared where they are observed), and a binary call taken for a
+        // fill leaves the source's event to be matched by another call, or the function
+        // found different.
+        for &v in &f.auto_filled {
+            let size = p.size_of(f.locals[v as usize].ty).unwrap_or(0);
+            if size > 0 {
+                self.inline_mem.push((self.events.len(), AUTO_FILL, size as u64));
             }
         }
         self.frames.push(Frame {

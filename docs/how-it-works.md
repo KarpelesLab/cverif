@@ -1437,8 +1437,16 @@ a binary's call of the same name with the same constant length, made before
 the source's next event, is taken as that copy even when the source's next
 event is a `memcpy` too. The same holds for a local the source clears with
 `= {0}` where its next event is a `memset` of its own (of a variable-length
-array, #87): a binary call of `memset` or `__aeabi_memclr` of the local's size
-is taken as the clearing, the next one as the source's call.
+array, #87), or fills with a constant byte (clang's fill under
+`-ftrivial-auto-var-init=pattern`): a binary call of `memset`, `__aeabi_memset`
+or `__aeabi_memclr` of the local's size is taken as the clearing, the next one as
+the source's call. Likewise for GCC's fill under `-ftrivial-auto-var-init=` of a
+fixed-size local the source leaves uninitialised (#91): a binary call of `memset`
+of its size, made after the function is entered where the source's next event is
+a `memset`, is taken as that fill. Which call is taken for which decides only
+what is compared: the routine's effect is applied to the binary either way, and
+the bytes it writes are compared where they are next observed (a local the
+source has given a value, filled again, differs).
 
 ## Functions that return twice
 

@@ -239,6 +239,10 @@ pub struct Func {
     /// A `naked` function with a C body: it has no return sequence, and reaching its end
     /// is undefined.
     pub naked: bool,
+    /// The locals of fixed size declared without an initialiser that GCC fills under
+    /// `-ftrivial-auto-var-init=zero` or `=pattern`, which the source does not (see
+    /// `parse::parse_unit_filling`): the binary may fill each with a call of `memset`.
+    pub auto_filled: Vec<u32>,
 }
 
 /// An inline assembly statement that the front end has no meaning for, but whose place in

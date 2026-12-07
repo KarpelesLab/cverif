@@ -942,6 +942,101 @@ fn cleared_array_next_to_cleared_vla() {
     }
 }
 
+/// Under `-ftrivial-auto-var-init=`, GCC fills each fixed-size local declared without an
+/// initialiser with a call of `memset` where it is declared, then a variable-length array
+/// with another (#91, SPHINCS+'s `SPX_thash`): the first calls are the locals' fills, the
+/// last the source's.  (clang's fills are the source's initialisers.)  A fill beyond the
+/// local, one made after the local is given a value, another pattern where clang fills, and
+/// a variable-length array left unfilled are differences.
+#[test]
+fn auto_filled_locals_next_to_a_vla() {
+    let src = corpus("autoinit_vla.c");
+    for cc in ALL.into_iter().chain([&GCC_M33]) {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for init in ["zero", "pattern"] {
+                let flag = format!("-ftrivial-auto-var-init={init}");
+                let given = (cc.name == "clang").then_some(init);
+                let r = check_init(&build(cc, &src, &[opt, "-g", &flag]), &src, given);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {:?} {opt} {flag}\n{}",
+                        cc.name,
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+    let mutants: [(&Cc, &str, &str, &str, Edit); 5] = [
+        (
+            &GCC_M3,
+            "given",
+            "the local's fill is four bytes longer, over the saved registers",
+            "zero",
+            Box::new(|f| replace_nth(f, "movs\tr2, #32", "movs\tr2, #36", 0)),
+        ),
+        (
+            &GCC_M3,
+            "given",
+            "the local's fill starts four bytes on, over the saved registers",
+            "zero",
+            Box::new(|f| replace_nth(f, "mov\tr0, r7", "adds\tr0, r7, #4", 0)),
+        ),
+        (
+            &GCC_M3,
+            "given",
+            "the local is filled after it is given a value",
+            "zero",
+            Box::new(|f| {
+                let f = replace_nth(f, "\tstrb\tr5, [r7, #5]\n", "", 0);
+                replace_nth(&f, "\tmovs\tr2, #32\n", "\tstrb\tr5, [r7, #5]\n\tmovs\tr2, #32\n", 0)
+            }),
+        ),
+        (
+            &GCC_M3,
+            "one",
+            "the variable-length array is not filled",
+            "zero",
+            Box::new(|f| replace_nth(f, "bl\tmemset", "nop", 1)),
+        ),
+        (
+            &CLANG_M3,
+            "one",
+            "clang fills the local with zeros",
+            "pattern",
+            Box::new(|f| replace_nth(f, "movs\tr2, #255", "movs\tr2, #0", 0)),
+        ),
+    ];
+    for (cc, victim, what, init, edit) in &mutants {
+        if !have(cc) {
+            continue;
+        }
+        let flag = format!("-ftrivial-auto-var-init={init}");
+        // (clang's assembly labels its functions with a comment: its first fill is `one`'s.)
+        let image = build_edited(cc, &src, &["-Os", "-g", &flag], |t| {
+            if cc.name == "clang" {
+                edit(t)
+            } else {
+                in_function(t, victim, edit)
+            }
+        });
+        let given = (cc.name == "clang").then_some(*init);
+        let r = check_init(&image, &src, given);
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "{} {init}: {what}: {victim}\n{}",
+            cc.name,
+            describe(&r)
+        );
+    }
+}
+
 /// Initialisers and copies the compiler makes library calls of: a large local cleared with
 /// `= {0}`, one copied from a constant template, and a short constant copy GCC calls where
 /// it may not access memory unaligned (while the source's next call is a copy too) are

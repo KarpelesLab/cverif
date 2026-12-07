@@ -90,6 +90,9 @@ pub struct Parser<'a> {
     /// `cmse_nonsecure_call` seen since the start of the declaration specifiers, not yet
     /// given to a function type (see `type_suffix`).
     nonsecure_seen: bool,
+    /// The locals of the function being read that GCC fills and the source does not (see
+    /// `Func::auto_filled`).
+    auto_filled: Vec<u32>,
     /// Depth of member declarators being read (see `decl_attr_applies`).
     in_fields: u32,
     /// `__attribute__((gnu_inline))` seen in the current declaration.
@@ -530,6 +533,7 @@ pub(crate) fn parse_unit_filling(
         last_const: false,
         noreturn_seen: false,
         nonsecure_seen: false,
+        auto_filled: Vec::new(),
         in_fields: 0,
         gnu_inline_seen: false,
         weak_seen: false,
@@ -1975,6 +1979,7 @@ impl<'a> Parser<'a> {
                     asm: None,
                     asm_blocks: Vec::new(),
                     naked: false,
+                    auto_filled: Vec::new(),
                 });
                 id
             }
@@ -2455,6 +2460,7 @@ impl<'a> Parser<'a> {
         }
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
+        self.auto_filled.clear();
         self.literal_locals.clear();
         self.vla_sizes.clear();
         self.vla_live.clear();
@@ -2485,6 +2491,7 @@ impl<'a> Parser<'a> {
         f.ty = ft.clone();
         f.nparams = ft.params.len();
         f.locals = std::mem::take(&mut self.locals);
+        f.auto_filled = std::mem::take(&mut self.auto_filled);
         f.loc = d.loc;
         let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
         self.prog.funcs[id as usize].body = Some(cfg);
@@ -2794,9 +2801,13 @@ impl<'a> Parser<'a> {
                 // (`__attribute__((uninitialized))` after the declarator.)
                 self.attrs()?;
                 if !self.is("=")
-                    && let Some((byte, true)) = self.auto_fill.filter(|_| !self.uninit_seen)
+                    && let Some((byte, clang)) = self.auto_fill.filter(|_| !self.uninit_seen)
                 {
-                    out.push(self.auto_init(var, byte, d.loc));
+                    if clang {
+                        out.push(self.auto_init(var, byte, d.loc));
+                    } else {
+                        self.auto_filled.push(var);
+                    }
                 }
                 // In scope from the end of its declarator, so inside its own initializer
                 // (C11 6.2.1p7): there the name is this object, not one of an outer scope.
