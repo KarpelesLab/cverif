@@ -9289,7 +9289,7 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
     // (What the report names as the obstacle when there is no loop to cut.)
-    let calls = super::binary_callees(job.image, range).unwrap_or_default();
+    let calls = super::binary_callees(job.image, &job.env.veneers, range).unwrap_or_default();
     let called = |g: u32| {
         let name = &*job.prog.funcs[g as usize].name;
         let addr = job.env.func_addr.get(g as usize).copied().flatten();

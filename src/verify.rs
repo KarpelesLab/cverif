@@ -7394,7 +7394,7 @@ fn verify_following(
     // holds.)
     if let Some(code) = (opts.at.or(env.func_addr[fid as usize]))
         .and_then(|a| image.func_at(a))
-        .and_then(|s| binary_callees(image, Code::of(image, s)))
+        .and_then(|s| binary_callees(image, &env.veneers, Code::of(image, s)))
     {
         for f in source_callees(prog, image, env, &opaque, fid) {
             let addrs = env.func_addr[f as usize]
@@ -10816,9 +10816,12 @@ impl Code {
 /// way that names no address: a call or a jump through a register, a load into the program
 /// counter, a branch out of the range (a tail call, or code of the function placed elsewhere),
 /// a call to an address that is not the start of a function (a veneer), or code that cannot
-/// be decoded.  Used only to choose which callees the source follows (see
-/// `verify_following`), never in a proof.
-fn binary_callees(image: &Image, range: Code) -> Option<BTreeSet<u32>> {
+/// be decoded.  A call to a linker stub (see `veneers`: proved one by what its code does)
+/// is also a call of the stub's target: both addresses are in the set, as the call is
+/// compared as a call of the target (see `classify` in `run_seg_body`).  Used only to choose
+/// which callees the source follows (see `verify_following`) and to name the obstacle where
+/// a loop has no cut, never in a proof.
+fn binary_callees(image: &Image, veneers: &HashMap<u32, u32>, range: Code) -> Option<BTreeSet<u32>> {
     use crate::thumb::decode::{Cond, Op, decode};
     let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
@@ -10846,6 +10849,7 @@ fn binary_callees(image: &Image, range: Code) -> Option<BTreeSet<u32>> {
                 // (not a veneer or other code without a symbol of its own)
                 image.func_at(target)?;
                 out.insert(target & !1);
+                out.extend(veneers.get(&(target & !1)));
                 work.push(next);
                 // (a piece of a function, `Code::of`: its calls are made on the way too)
                 if inside(target) {
