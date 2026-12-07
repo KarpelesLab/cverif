@@ -1711,6 +1711,26 @@ fn pure_call_made_again_before_another() {
     }
 }
 
+/// A `uint8_t` index that gcc -Os keeps in a register it increments without wrapping, using
+/// its low byte (`uxtb`) where it indexes the string: the register's low byte is the index,
+/// its other bits are related to nothing.  Proved; the same code indexing by the whole
+/// register (a pointer that does not wrap with the index) is not.
+#[test]
+fn narrow_index_in_low_byte() {
+    let src = corpus("u8_index.c");
+    if !have(&GCC_M3) {
+        eprintln!("skipping: {} not available", GCC_M3.name);
+        return;
+    }
+    let r = check(&build(&GCC_M3, &src, &["-Os"]), &src);
+    assert_eq!(func(&r, "sum").status, Status::Proved, "{}", describe(&r));
+    let image = build_edited(&GCC_M3, &src, &["-Os"], |t| {
+        in_function(t, "sum", |f| f.replace("uxtb\tr1, r3", "mov\tr1, r3"))
+    });
+    let r = check(&image, &src);
+    assert_ne!(func(&r, "sum").status, Status::Proved, "{}", describe(&r));
+}
+
 /// The same `sprintf` and `snprintf` calls built with `-fno-builtin`: the binary calls the
 /// library, which formats a string constant as the source copies it (issue #39).  Another
 /// bound is a difference.

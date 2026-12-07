@@ -797,6 +797,12 @@ binary computes a round ahead in a scratch register, and the value in memory
 of a member the function stores to, which the binary reads again after each
 store through a pointer that may point at it (an emitter's pass and offset,
 after each byte it writes into its buffer).
+Also guessed: an 8- or 16-bit variable held in the low bits of a register whose
+other bits are related to nothing (gcc keeps a `uint8_t` index in a register it
+increments without wrapping, and takes its low byte where it indexes), and,
+where the path explored has no model, a value of at most a byte that the path
+pins to 0 or 1 (a flag a first loop computed, kept through a second one to be
+returned).
 World memory is the same on both sides at the loop head, except in cells the
 binary stores late: where the source stores a member at every iteration and
 the binary keeps it in a register and stores it after the loop (gcc -O2's

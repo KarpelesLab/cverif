@@ -434,10 +434,12 @@ enum View {
     /// again.  (Only a guess like the others: what the source does with the rest of its bits
     /// from the start state, which leaves them unknown, must still be what the binary does.)
     Low(u8),
-    /// The bits of this mask of the source value, in a 32-bit location of a 32-bit value: the
-    /// other bits of the machine location are not related to anything.  (A flag word the
-    /// binary keeps as it was where the source has set a bit in it on this path: the binary
-    /// branched on the condition already and sets the bit itself where it uses the word.)
+    /// The bits of this mask of the source value, in a 32-bit location of a 32-bit value (or
+    /// of a narrower one, zero-extended, the mask within its bits): the other bits of the
+    /// machine location are not related to anything.  (A flag word the binary keeps as it was
+    /// where the source has set a bit in it on this path: the binary branched on the
+    /// condition already and sets the bit itself where it uses the word.  A `uint8_t` index
+    /// gcc keeps in a register it increments without wrapping, using its low byte only.)
     /// The start state gives the other bits unknown values and an arrival compares only the
     /// bits of the mask (see `masked_value`), so the step covers every value they may have:
     /// if the binary depended on them, it fails.  Other uses of a view know nothing of it
@@ -2232,9 +2234,13 @@ fn masked_value(ctx: &mut Ctx, cand: &Cand, cvals: &[T], rest: T) -> Option<T> {
         return None;
     };
     let v = *cvals.get(j)?;
-    if ctx.tm.width(v) != 32 || ctx.tm.width(rest) != 32 {
+    // (A narrower source value is zero-extended, its mask within its bits: an 8-bit counter
+    // whose low byte the binary keeps in a word it counts on without wrapping.)
+    let vw = ctx.tm.width(v);
+    if vw > 32 || (vw < 32 && u64::from(mask) >> vw != 0) || ctx.tm.width(rest) != 32 {
         return None;
     }
+    let v = ctx.tm.resize(v, 32, false);
     let keep = ctx.tm.konst(32, mask as u64);
     let other = ctx.tm.konst(32, !mask as u64);
     let a = ctx.tm.and(v, keep);
@@ -4020,6 +4026,22 @@ fn build_cut_in(
                 pin_asks += 1;
                 if same_on_path(ctx, ex, mv1[i], k) {
                     l.cands.push(Cand::Inv(k));
+                }
+            } else if ctx.tm.as_const(mv1[i]).is_none()
+                && pin_asks < 32
+                && ex.env.is_none()
+                && ctx.tm.ubound(mv1[i], 0) <= 0xff
+            {
+                // (Without a model of the path, a value of a byte at most that the path pins to
+                // 0 or 1: a `_Bool` the code before tested, the flag a first loop computed,
+                // which the binary keeps in a register through a second loop to return it.)
+                for k in [1, 0] {
+                    let k = ctx.tm.konst(w, k);
+                    pin_asks += 1;
+                    if same_on_path(ctx, ex, mv1[i], k) {
+                        l.cands.push(Cand::Inv(k));
+                        break;
+                    }
                 }
             }
         } else if let Some(m2) = &mv2 {
@@ -6328,6 +6350,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     // Machine locations whose relation to a source location this arrival refuted, which may
     // hold it as a flag instead (see `View::Flag`).
     let mut flags: Vec<(usize, usize)> = Vec::new();
+    // Machine locations whose relation to a source location of 8 or 16 bits zero-extended
+    // this arrival refuted, which may hold it in their low bits alone.
+    let mut lows: Vec<(usize, usize)> = Vec::new();
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
         let got = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, l.place);
@@ -6403,6 +6428,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     && ctx.tm.as_const(got).is_none()
                 {
                     flags.push((i, j));
+                }
+                // (Where it holds a narrower source value in its low bits only: see `lows`.)
+                if let &Cand::Rel(j, View::Zext) = cand
+                    && l.width() == 32
+                    && matches!(ctx.tm.width(cvals[j]), 8 | 16)
+                {
+                    lows.push((i, j));
                 }
                 if let Cand::Inv(v) = cand
                     && l.width() == 32
@@ -6480,6 +6512,33 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         if holds(ctx, mvals[i], want) {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                 eprintln!("    machine {i}: source {j} as its low bit");
+            }
+            cut.m_locs[i].cands.push(f);
+            cut.grew = true;
+        }
+    }
+    // A source location of 8 or 16 bits that is the low bits of a machine word whose other bits
+    // are not related to anything (`View::Masked`): gcc keeps a `uint8_t` counter in a
+    // register it increments without wrapping, and uses its low byte only (`uxtb` before
+    // each use).  Guessed at the arrival that refutes the plain relation, and checked from
+    // this arrival on like every location that grows the relation (the round is repeated
+    // with it).
+    for (i, j) in lows {
+        let mask = crate::term::mask(ctx.tm.width(cvals[j])) as u32;
+        let f = Cand::Rel(j, View::Masked(mask));
+        if cut.m_locs[i]
+            .cands
+            .iter()
+            .any(|c| matches!(c, Cand::Rel(_, View::Masked(_))))
+        {
+            continue;
+        }
+        let Some(want) = masked_value(ctx, &f, &cvals, mvals[i]) else {
+            continue;
+        };
+        if holds(ctx, mvals[i], want) {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    machine {i}: source {j} as its low bits");
             }
             cut.m_locs[i].cands.push(f);
             cut.grew = true;
