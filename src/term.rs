@@ -1069,8 +1069,22 @@ impl Terms {
     /// among others) by its rules on extensions, extractions and concatenations: with no
     /// such term left, the difference is not a constant; otherwise it is built and looked at.
     pub fn const_diff(&mut self, a: T, b: T) -> Option<u64> {
+        match self.const_diff_by_forms(a, b) {
+            Ok(r) => r,
+            Err(true) => {
+                let d = self.sub(a, b);
+                self.as_const(d)
+            }
+            Err(false) => self.const_diff_copied(a, b),
+        }
+    }
+
+    /// `const_diff` where the linear forms decide it, without building a term: Err(true)
+    /// where the difference `a - b` is to be built and looked at, Err(false) where a form is
+    /// not sorted by term (`const_diff_copied`).
+    pub fn const_diff_by_forms(&self, a: T, b: T) -> Result<Option<u64>, bool> {
         if a == b {
-            return Some(0);
+            return Ok(Some(0));
         }
         // The same steps on the forms as they are stored, without copying them (this is asked
         // millions of times, mostly of memory addresses): both are lists sorted by term, so the
@@ -1108,15 +1122,14 @@ impl Terms {
                 }
             }
             if !nonzero {
-                return Some(va.k.wrapping_sub(vb.k) & m);
+                return Ok(Some(va.k.wrapping_sub(vb.k) & m));
             }
             if !rules {
-                return None;
+                return Ok(None);
             }
-            let d = self.sub(a, b);
-            return self.as_const(d);
+            return Err(true);
         }
-        self.const_diff_copied(a, b)
+        Err(false)
     }
 
     /// `const_diff` on copies of the linear forms (for forms not sorted by term).

@@ -2266,16 +2266,18 @@ impl Ctx {
         // Drop older writes that this one fully covers.
         self.log_scans += log.len() as u64;
         let tm = &mut self.tm;
-        // (`const_diff(e.addr, addr)` for every entry, with `-addr` built once, when first
-        // needed: the same terms, in the same order.)
+        // (`const_diff(e.addr, addr)` for every entry: decided on the linear forms where they
+        // settle it, without a term; otherwise the difference is built, with `-addr` built
+        // once, when first needed.)
         let mut neg_addr = None;
-        let mut const_diff = |tm: &mut crate::term::Terms, a: T| {
-            if a == addr {
-                return Some(0);
+        let mut const_diff = |tm: &mut crate::term::Terms, a: T| match tm.const_diff_by_forms(a, addr) {
+            Ok(r) => r,
+            Err(true) => {
+                let nb = *neg_addr.get_or_insert_with(|| tm.neg(addr));
+                let d = tm.add(a, nb);
+                tm.as_const(d)
             }
-            let nb = *neg_addr.get_or_insert_with(|| tm.neg(addr));
-            let d = tm.add(a, nb);
-            tm.as_const(d)
+            Err(false) => tm.const_diff(a, addr),
         };
         log.retain(|e| {
             e.havoc.is_some()
