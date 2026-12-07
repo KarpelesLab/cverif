@@ -3469,7 +3469,7 @@ fn expose_at_arrival(cut: &mut Cut, sp0: T, e: ExposedLocal) {
 fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T]) {
     let sp0 = job.regs[13];
     let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
-    let depth = super::frame_depth(job.image, job.entry);
+    let depth = *job.frame_depth.get_or_init(|| super::frame_depth(job.image, job.entry));
     for (i, &v) in cvals.iter().enumerate() {
         let Some((base, off)) = ctx.private_split(v) else {
             continue;
