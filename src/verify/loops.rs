@@ -8098,6 +8098,38 @@ fn attempt_in(
                 // only chooses where a cut point is guessed: the cut point added is checked as
                 // every other, see `Lazy`.)
                 let returned = matches!(&r, Err(Stop::Unsupported(w)) if w.ends_with("the binary returns where the source reaches a loop head"));
+                // A path of a step on which the binary returns where the source goes round
+                // again, after an order point of the source where the other order could be
+                // told apart: mostly `f(...)->v = p->t[i].v` where the binary reads the value
+                // after the call and the source, in the order explored, before it; where the
+                // call's result may be `&p->t[i]`, the two then store different values, and
+                // the next test of the loop goes one way on one side and the other way on the
+                // other.  The path's subtree is explored again in the other order there, as
+                // for a difference (see `Ctx::flip_order`), before the path is taken for a
+                // copy of the loop head the cut points miss (below).
+                //
+                // Sound as every flip: which order is used is the source's choice at each
+                // evaluation (C11 6.5.2.2p10, 6.5.16p3), not one per expression for the whole
+                // execution, so a binary that behaves as the source does with some choice at
+                // each evaluation is correct, whether or not the compiler fixed one order per
+                // expression.  In a step the choice is a function of the cut point the
+                // segment starts from (`Ctx::order_scope`) and of the decisions made since:
+                // both are determined by the execution so far (the cut point is the last one
+                // the source passed), so the base case and the steps together still describe
+                // one source execution per input, with its choices fixed in advance; the
+                // relation at a cut point is checked of every arrival in the order its path
+                // was explored in, and assumed of nothing about orders.  The paths explored
+                // before in the order dropped are all explored again (`flip_order`), so a
+                // round that proves still has every path of every segment arrive or leave
+                // correctly.  (Only in a step: in the base case such a path is the loop the
+                // binary rotated, whose copy of the head the cut points then get, and a
+                // difference the order makes shows at the arrival.)
+                if returned && start.is_some() && ctx.flip_order() {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("    step from cut {start:?}: the binary returns, order turned round");
+                    }
+                    continue;
+                }
                 // (Not where segments end at the source's decisions: there an arrival is never
                 // late, and the copies are found where the paths end, see `Lazy::add_dyn`.)
                 if (returned || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)))
