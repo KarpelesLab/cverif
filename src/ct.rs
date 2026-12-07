@@ -1390,6 +1390,28 @@ pub struct Checker {
 
 const SHADOW_MEM: u32 = 0xc000_0000;
 
+/// What is secret at the arrivals at a loop's cut point, joined over all of them (see
+/// [`Checker::arrived`]): the state a loop step from there starts in (see
+/// [`Checker::begin_step`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Secrets {
+    secret: BTreeSet<T>,
+    epochs: BTreeSet<u32>,
+    from: Option<u32>,
+    footprint: BTreeSet<(u32, T, u32)>,
+}
+
+impl Secrets {
+    /// Is everything `o` takes as secret secret here as well?
+    pub fn covers(&self, o: &Secrets) -> bool {
+        o.secret.is_subset(&self.secret)
+            && o.epochs.is_subset(&self.epochs)
+            && o.from.is_none_or(|f| self.from.is_some_and(|g| g <= f))
+            && o.footprint.is_subset(&self.footprint)
+    }
+}
+
 impl Checker {
     pub fn timing(&self) -> Timing {
         self.spec.timing
@@ -2588,23 +2610,60 @@ impl Checker {
         }
     }
 
+    /// The path arrives at a loop's cut point: add what is secret here to `seen`, the join of
+    /// the arrivals there (see [`Checker::begin_step`]).
+    pub fn arrived(&self, seen: &mut Secrets) {
+        seen.secret.extend(self.secret.iter().copied());
+        seen.epochs.extend(self.epochs.iter().copied());
+        if let Some(f) = self.from {
+            seen.from = Some(seen.from.map_or(f, |g| g.min(f)));
+        }
+        seen.footprint.extend(self.footprint.iter().copied());
+    }
+
     /// A loop step starts from an arbitrary state of the loop relation, in which the symbols
-    /// `fresh` and the world-memory snapshot `world` (if any) are secret.
-    pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>) {
+    /// `fresh` and the world-memory snapshot `world` (if any) are secret, and so is
+    /// everything `start` takes as secret: the join of what was secret at the arrivals at the
+    /// cut point (see [`Checker::arrived`]).
+    ///
+    /// Soundness.  The start state is made of terms of the arrivals (the candidates of the
+    /// relation: values of earlier code, such as what a call returned before the loop, or a
+    /// load from the memory the arrival holds, when the loop keeps world memory as it was)
+    /// and of the unknowns `fresh` and `world`.  A term of an arrival depends on the secrets
+    /// where the checker of that arrival says so: the symbols it took as secret (a secret
+    /// parameter, the results of a call given secrets), the snapshots of memory it took as
+    /// secret (after a call that may have left secrets anywhere) and the places of memory it
+    /// stored secrets to before a call (`footprint`).  The entry's are not enough: a value
+    /// loaded before the loop from memory a call made secret, carried through the loop in a
+    /// register, or still in memory the step reads, is secret in the step too.  `start`
+    /// holds what every arrival seen took as secret; the driver checks, at the end of a round
+    /// of steps, that no arrival of the round took more than the steps started with (an
+    /// arrival of a step that does is a refutation, and the round is made again from the
+    /// larger join), so that in the round that proves the loop, every state the relation
+    /// admits at every arrival is covered by what the steps took as secret.  Taking more as
+    /// secret than an arrival did only adds obligations.
+    pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>, start: &Secrets) {
         self.provisional = true;
         self.failing = false;
         self.steps = true;
         let mut secret = self.entry.0.clone();
+        secret.extend(start.secret.iter().copied());
         secret.extend(fresh.iter().copied());
         let mut epochs = self.entry.1.clone();
+        epochs.extend(start.epochs.iter().copied());
         epochs.extend(world);
-        // (The places of `footprint` stay secret: the step may read the memory of the
-        // arrival, which holds secrets there; taking them secret where the arrival did not
-        // only makes more secret.)
-        if secret != self.secret || epochs != self.epochs || self.from != self.entry.2 {
+        let from = match (self.entry.2, start.from) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // (The places of `footprint` of the arrivals stay secret: the step may read the
+        // memory of an arrival, which holds secrets there.)
+        let footprint: Vec<(u32, T, u32)> = start.footprint.iter().copied().collect();
+        if secret != self.secret || epochs != self.epochs || from != self.from || footprint != self.footprint {
             self.secret = secret;
             self.epochs = epochs;
-            self.from = self.entry.2;
+            self.from = from;
+            self.footprint = footprint;
             self.refresh(ctx);
         }
     }

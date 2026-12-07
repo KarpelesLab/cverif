@@ -817,6 +817,12 @@ struct Cut {
     ct_fail_c: BTreeSet<usize>,
     ct_fail_m: BTreeSet<usize>,
     ct_fail_world: bool,
+    /// Constant time: what was secret at the arrivals seen so far, joined (symbols, memory
+    /// snapshots, places of memory: see `ct::Checker::arrived`), and the join the steps of the
+    /// current round started from (see `ct::Checker::begin_step`).  A round in which the
+    /// arrivals took more as secret than its steps started with proves nothing.
+    ct_seen: crate::ct::Secrets,
+    ct_start: crate::ct::Secrets,
 }
 
 /// An object of dynamic size (a variable-length array, an `alloca` block) live at a cut point.
@@ -5071,6 +5077,8 @@ fn build_cut_in(
         ct_fail_c: BTreeSet::new(),
         ct_fail_m: BTreeSet::new(),
         ct_fail_world: false,
+        ct_seen: crate::ct::Secrets::default(),
+        ct_start: crate::ct::Secrets::default(),
     })
 }
 
@@ -6939,6 +6947,7 @@ fn arrive_dyns(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd) -> R<Vec<(
 fn ct_arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T]) {
     let Some(ct) = &job.ct else { return };
     let mut ct = ct.borrow_mut();
+    ct.arrived(&mut cut.ct_seen);
     for (i, l) in cut.c_locs.iter().enumerate() {
         if l.cands.is_empty() && !cut.ct_c.contains(&i) && !ct.independent(ctx, cvals[i]) {
             cut.ct_fail_c.insert(i);
@@ -6967,7 +6976,8 @@ fn ct_arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T])
 }
 
 /// Constant time: the unknowns of the start state of a step from `cut` that stand for secrets
-/// (the same names `start_state` gives them).
+/// (the same names `start_state` gives them), and what the arrivals there took as secret
+/// (`Cut::ct_start`).
 fn ct_step(ctx: &mut Ctx, job: &Job, cut: &Cut) {
     let Some(ct) = &job.ct else { return };
     let tag = format!("hv{}", cut.id);
@@ -6991,7 +7001,7 @@ fn ct_step(ctx: &mut Ctx, job: &Job, cut: &Cut) {
         fresh.push(ctx.named_sym(&format!("{tag}.fpflag.{f}"), 1));
     }
     let world = (!cut.world_same && cut.ct_world).then(|| fresh_epoch(cut));
-    ct.borrow_mut().begin_step(ctx, &fresh, world);
+    ct.borrow_mut().begin_step(ctx, &fresh, world, &cut.ct_start);
 }
 
 /// Is location `i` of the source (`m`: of the machine code) one whose value at the start of a
@@ -8558,12 +8568,22 @@ fn rounds(
         if let Some(ct) = &job.ct {
             ct.borrow_mut().begin_round();
         }
+        // Constant time: the steps of the round have started (from `Cut::ct_start`).
+        let mut stepped = false;
         for start in std::iter::once(None).chain((0..cuts.len()).map(Some)) {
             if start.is_some_and(|j| cuts[j].retired) {
                 continue;
             }
             ctx.seg = start.map_or(0, |j| j as u32 + 1);
             *step = start.is_some();
+            // Constant time: every step of the round starts from what the arrivals seen so
+            // far (those of the base case of this round included) took as secret.
+            if start.is_some() && !stepped {
+                stepped = true;
+                for c in cuts.iter_mut() {
+                    c.ct_start = c.ct_seen.clone();
+                }
+            }
             // The start state is built with nothing known but what every path starts with:
             // the path condition and the language's facts the last path explored left behind
             // (that a pointer it stored through is apart from an object it read, say) are of
@@ -9224,6 +9244,11 @@ fn rounds(
             cut.ct_m.extend(fm);
             if std::mem::take(&mut cut.ct_fail_world) {
                 cut.ct_world = true;
+                changed = true;
+            }
+            // An arrival of a step took more as secret than the steps started with: the
+            // steps again from the larger join (see `ct::Checker::begin_step`).
+            if stepped && !cut.ct_start.covers(&cut.ct_seen) {
                 changed = true;
             }
         }

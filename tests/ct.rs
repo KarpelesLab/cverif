@@ -1592,3 +1592,60 @@ fn pointee_gcc() {
 fn pointee_clang() {
     pointee(CLANG);
 }
+
+// ----- what a loop step takes as secret (`ct_loopstate.c`) ------------------------------------
+
+/// A loop step starts from what was secret at the arrivals at the loop head: a secret that
+/// reached a register, a stack slot or memory before the loop (made secret by a call, or
+/// stored by the function itself before a call that leaves it there) and is carried through
+/// the loop is secret in every iteration.  The mutants (`leak_*`) divide by it in a later
+/// iteration: never PROVED (a violation, or constant time for the explored iterations only,
+/// for that reason); the same secrets in fixed-time arithmetic (`ct_*`) stay PROVED.
+fn loop_state(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_loopstate.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let found = |d: &str| d.contains("`udiv") && d.contains("gets an operand that depends on secrets");
+            if n.starts_with("leak_") {
+                if !matches!(&f.status, Status::CtViolation(d) | Status::Bounded(d) if found(d)) {
+                    bad.push(format!("  expected the division by the secret: {line}"));
+                }
+            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved") {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+        for want in [
+            "leak_global",
+            "leak_reg",
+            "leak_stack",
+            "leak_stored",
+            "leak_later",
+            "ct_global",
+            "ct_reg",
+        ] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn loop_state_gcc() {
+    loop_state(GCC);
+}
+
+#[test]
+fn loop_state_clang() {
+    loop_state(CLANG);
+}

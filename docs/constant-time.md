@@ -301,7 +301,11 @@ callee is `memcpy` or the like), and every call given secrets makes all of memor
 says so.  The induction state is extended with a fact per location of the loop state, "the same
 in both copies": in the step, which starts from any state the loop relation allows, the
 locations without it are renamed in the second copy like secrets (as are the condition flags,
-and world memory when the loop changes it and stores a secret value there).  The facts are
+and world memory when the loop changes it and stores a secret value there).  What was secret
+before the loop stays secret in the step: what a call given secrets returned, memory such a
+call may have left secrets in, and the places the function stored secrets to before a call,
+joined over every arrival at the loop head (a step whose arrival takes more as secret makes
+the steps run again from the larger join).  The facts are
 weakened to a fixed point: each must hold on the first arrival at the loop head and be
 preserved by every iteration, or it is dropped and everything is checked again.  The
 obligations of the last round's step then hold in every iteration.  If one fails there, the
