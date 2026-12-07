@@ -8319,7 +8319,20 @@ fn attempt_in(
 ) -> R<Proof> {
     let orders = ctx.orders();
     let mut from_entry = Vec::new();
+    let w0 = ctx.work();
+    crate::workprof::note(|| format!("{{{}", cuts.len()));
     let r = rounds(ctx, job, chains, pre, cuts, depth, step, &mut from_entry);
+    crate::workprof::note(|| {
+        let how = match &r {
+            Ok(_) => "ok".to_string(),
+            Err(e) => {
+                let f = Failure::of(e, *step, cuts);
+                let d: String = f.detail.chars().take(70).collect();
+                format!("{}:{}", f.code, d.replace(' ', "_"))
+            }
+        };
+        format!("}}{}:{how}", ctx.work() - w0)
+    });
     ctx.set_orders(orders, from_entry);
     r
 }
@@ -8356,6 +8369,7 @@ fn rounds(
     // Facts `share_choices` gave a cut point already (by index into `cuts`).
     let mut shared: Vec<(usize, VFact)> = Vec::new();
     for _round in 0..60 {
+        let round_w0 = ctx.work();
         let copy = !eager && cuts.iter().any(|c| !c.retired && !c.m_from.is_empty());
         // (Only for the function's own loops: a callee's loop the binary has inline is
         // left to the copies alone.)
@@ -8404,6 +8418,9 @@ fn rounds(
         // that the one path explored did not change, as most arms of a dispatch loop leave
         // most variables alone).  The failure counts only if the round refutes nothing.
         let mut pending: Option<Stop> = None;
+        // The pending failure is a difference inside a segment of the step (see the end of
+        // the round), not one at an arrival or the prover giving up.
+        let mut pending_diff = false;
         // Arrivals after a call that may have returned a second time on the path.
         let mut rt_arrivals: Vec<(usize, Vec<RtReader>)> = Vec::new();
         // The starts (`Ctx::seg`) whose arrivals refuted something at each cut point.
@@ -8829,6 +8846,9 @@ fn rounds(
                                 &ctx.decisions[..ctx.pos]
                             );
                         }
+                        if pending.is_none() {
+                            pending_diff = matches!(e, Stop::Mismatch(..));
+                        }
                         pending.get_or_insert(e);
                     }
                     Err(e) => {
@@ -8949,6 +8969,38 @@ fn rounds(
                 cut.restore_refutations(Refutations::default());
             }
         }
+        crate::workprof::note(|| {
+            let mut w = String::new();
+            for c in cuts.iter() {
+                for (k, n) in [
+                    ('c', c.fail_c.len()),
+                    ('m', c.fail_m.len()),
+                    ('f', c.fail_facts.len()),
+                    ('v', c.fail_vfacts.len()),
+                    ('i', c.fail_inputs.len()),
+                    ('o', c.fail_old.len()),
+                    ('p', usize::from(c.fail_pred)),
+                    ('w', usize::from(c.fail_world)),
+                    ('g', usize::from(c.grew)),
+                ] {
+                    if n > 0 {
+                        w.push_str(&format!("{k}{n}"));
+                    }
+                }
+            }
+            if !lazy.cuts.is_empty() {
+                w.push_str(&format!("L{}", lazy.cuts.len()));
+            }
+            if !lazy.retire.is_empty() {
+                w.push('X');
+            }
+            if pending.is_some() {
+                w.push(if pending_diff { '!' } else { '?' });
+            }
+            format!("r{_round}:{}{w}", ctx.work() - round_w0)
+        });
+        // (Whether the round changes more than what it drops from the relations, see below.)
+        let reshaped = !lazy.cuts.is_empty() || !lazy.retire.is_empty() || lazy.copied || cuts.iter().any(|c| c.grew);
         // Drop what was refuted; done when nothing was.
         let mut changed = !lazy.cuts.is_empty();
         if changed && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -9045,7 +9097,28 @@ fn rounds(
                 changed = true;
             }
         }
-        changed |= share_choices(cuts, &mut shared);
+        let shared_more = share_choices(cuts, &mut shared);
+        changed |= shared_more;
+        // A path of a step that differs inside its segment, in a round whose only change is
+        // what it drops from the relations: the attempt fails now rather than rounds later.
+        // Dropping facts only adds start states (a location loses a candidate and is freer,
+        // see `start_state`), so the state the path differed from is still one the next round
+        // starts from, with the same cut points, and the same difference stops the round that
+        // refutes nothing.  (Not a difference at an arrival, which a later round may take for a
+        // cell the binary stores late, see `arrive`; not the prover giving up; and not in a
+        // round that adds cut points, retires one, forgets refutations or adds facts, which
+        // change the segments or the start states otherwise.)  Failing sooner never proves
+        // more: this only leaves the budget to the attempts after this one.
+        if changed
+            && pending_diff
+            && !reshaped
+            && !shared_more
+            && job.ct.is_none()
+            && let Some(e) = pending.take()
+        {
+            crate::workprof::note(|| "ff".into());
+            return Err(e);
+        }
         if !changed {
             if pending.is_none() {
                 rt_arrivals_read(job, cuts, &rt_arrivals);
