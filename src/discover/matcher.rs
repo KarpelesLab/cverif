@@ -836,7 +836,9 @@ pub(crate) fn run_with(
     }
     // The call graphs of both sides: a matched function narrows down what it calls and what
     // calls it.
-    let direct: HashMap<u32, BTreeSet<u32>> = todo.iter().map(|&f| (f, direct_callees(prog, f))).collect();
+    // (Ordered: the callers of a function are looked at in order, and the last one to pin
+    // a target decides; the order of a hashed map would change from run to run.)
+    let direct: BTreeMap<u32, BTreeSet<u32>> = todo.iter().map(|&f| (f, direct_callees(prog, f))).collect();
     let mut src_callers: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&f, cs) in &direct {
         for &c in cs {

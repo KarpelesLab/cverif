@@ -551,6 +551,8 @@ fn tool(opts: &Options) -> std::io::Result<Digest> {
             "CVERIF_NO_RANGES",
             "CVERIF_NO_CANDIDATES",
             "CVERIF_CHECK_SAT",
+            "CVERIF_NO_ALIAS_SPLIT",
+            "CVERIF_DEBUG_JOIN_ONLY",
         ]
         .map(std::env::var_os),
     );

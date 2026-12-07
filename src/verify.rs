@@ -966,7 +966,10 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
                     .const_diff(w.addr, regs[13])
                     .is_some_and(|d| (d as u32 as i32) < 0)
         };
-        let stores: Vec<crate::sym::Write> = m.mem.private.values().flatten().cloned().collect();
+        // (By base, in order: the terms `below` builds do not depend on a hashed map's order.)
+        let mut bases: Vec<&T> = m.mem.private.keys().collect();
+        bases.sort_unstable();
+        let stores: Vec<crate::sym::Write> = bases.iter().flat_map(|b| &m.mem.private[*b]).cloned().collect();
         if kept
             && ctx.decisions.is_empty()
             && m.flags_id() == flags
@@ -9090,9 +9093,12 @@ fn stack_guard(image: &Image) -> Option<u32> {
         return None;
     }
     (image.object("__stack_chk_guard").map(|s| s.addr)).or_else(|| {
+        // (The lowest address of the name, if it has several: not the first in a hashed
+        // map's order.)
         (image.externals.iter())
-            .find(|(_, n)| *n == "__stack_chk_guard")
+            .filter(|(_, n)| *n == "__stack_chk_guard")
             .map(|(&a, _)| a | 1)
+            .min()
     })
 }
 

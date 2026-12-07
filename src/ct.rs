@@ -396,12 +396,17 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             | PublicName::PointeeObject(..) => {}
         }
     }
-    for g in &prog.public_globals {
+    // (In order of name: the one named is the same from run to run.)
+    let mut globals: Vec<_> = prog.public_globals.iter().collect();
+    globals.sort();
+    for g in globals {
         if prog.secret_globals.contains(g) {
             return Err(format!("object {g} is declared both secret and public"));
         }
     }
-    for (f, set) in &prog.public_params {
+    let mut params: Vec<_> = prog.public_params.iter().collect();
+    params.sort_by(|a, b| a.0.cmp(b.0));
+    for (f, set) in params {
         if let Some(i) = prog.secret_params.get(f).and_then(|s| s.intersection(set).next()) {
             return Err(format!("parameter {} of {f} is declared both secret and public", i + 1));
         }
@@ -602,11 +607,16 @@ impl Public {
                 .push((addr, addr.wrapping_add(size), prog.globals[g].name.to_string()));
         }
         // Names of the records, for the labels: their tags, else a type name naming them.
+        // (The least of the type names of a record that has several, not the first in the
+        // order of a hashed map, which changes from run to run.)
         let mut names: HashMap<u32, String> = HashMap::new();
         for (n, ts) in &prog.typedefs {
             for &t in ts {
                 if let crate::c::ast::Type::Record(r) = *prog.ty(t) {
-                    names.entry(r).or_insert_with(|| n.to_string());
+                    let e = names.entry(r).or_insert_with(|| n.to_string());
+                    if **n < **e {
+                        *e = n.to_string();
+                    }
                 }
             }
         }
@@ -2239,7 +2249,8 @@ impl Checker {
         let span = 4 * words;
         // (By symbolic part: lowest and highest offset, the address at the lowest, members.)
         type Run = (u64, u64, T, Vec<usize>);
-        let mut groups: HashMap<Vec<(T, u64)>, Run> = HashMap::new();
+        // (Ordered: each group asks the solver and builds terms, in the order of the map.)
+        let mut groups: BTreeMap<Vec<(T, u64)>, Run> = BTreeMap::new();
         for (i, &(_, w, n)) in self.footprint.iter().enumerate() {
             if Self::apart(ctx, (v, span), (w, n)) {
                 continue;

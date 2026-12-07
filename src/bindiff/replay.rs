@@ -260,8 +260,10 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model) -> Result<Run, String
                 let k = events.len();
                 let ret = |part: &str| {
                     let prefix = format!("ret{k}:{part}:");
+                    // (The least such name: not the first in a hashed map's order.)
                     (model.syms.iter())
-                        .find(|(n, _)| n.starts_with(&prefix))
+                        .filter(|(n, _)| n.starts_with(&prefix))
+                        .min()
                         .map(|(_, v)| *v as u32)
                 };
                 events.push(Event {
@@ -345,8 +347,10 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model) -> Result<Run, String
             let k = events.len();
             let ret = |part: &str| {
                 let prefix = format!("ret{k}:{part}:");
+                // (The least such name: not the first in a hashed map's order.)
                 (model.syms.iter())
-                    .find(|(n, _)| n.starts_with(&prefix))
+                    .filter(|(n, _)| n.starts_with(&prefix))
+                    .min()
                     .map(|(_, v)| *v as u32)
             };
             events.push(Event {

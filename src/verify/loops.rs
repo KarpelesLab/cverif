@@ -9877,8 +9877,12 @@ fn dyn_store_gap(ctx: &mut Ctx, ex: &Explored, block: usize, pc: u32, lead: usiz
         .map(|d| c.mem.private_stores.get(&d.base).copied().unwrap_or(0))
         .sum();
     let mut bin = 0u64;
-    for (&base, writes) in &m.mem.private {
-        for w in writes {
+    // (By base, in order: `const_diff` may build terms, whose numbers then do not depend on
+    // a hashed map's order.)
+    let mut bases: Vec<T> = m.mem.private.keys().copied().collect();
+    bases.sort_unstable();
+    for base in bases {
+        for w in &m.mem.private[&base] {
             if ctx.tm.const_diff(w.addr, base).is_none() {
                 bin += 1;
             }

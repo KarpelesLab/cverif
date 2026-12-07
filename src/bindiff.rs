@@ -1368,7 +1368,12 @@ impl<'a> Space<'a> {
                 layout.objs[i].same = false;
             }
         }
-        let ext_a: HashMap<&str, u32> = a.externals.iter().map(|(a, n)| (n.as_str(), *a)).collect();
+        // (A name at several addresses: the lowest, not the last in a hashed map's order.)
+        let mut ext_a: HashMap<&str, u32> = HashMap::new();
+        for (a, n) in &a.externals {
+            let e = ext_a.entry(n.as_str()).or_insert(*a);
+            *e = (*e).min(*a);
+        }
         for (addr, name) in &b.externals {
             if let Some(&to) = ext_a.get(name.as_str()) {
                 layout.ext.push((*addr, to));

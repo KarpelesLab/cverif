@@ -112,10 +112,12 @@ fn read(ctx: &mut Ctx, job: &Job, side: usize, (regs, fregs): (&[T; 16], &[T; 32
 fn slots(ctx: &mut Ctx, job: &Job, mem: &Mem) -> Option<Vec<(i64, u8)>> {
     let sp0 = job.regs[0][13];
     let mut out = Vec::new();
-    for (base, log) in &mem.private {
-        if *base != sp0 {
-            return None;
-        }
+    // (The frame is the only base allowed: asked first, so that which terms `const_diff`
+    // builds does not depend on a hashed map's order.)
+    if mem.private.keys().any(|b| *b != sp0) {
+        return None;
+    }
+    if let Some(log) = mem.private.get(&sp0) {
         for w in log {
             let d = ctx.tm.const_diff(w.addr, sp0)?;
             out.push((d as u32 as i32 as i64, w.size));
