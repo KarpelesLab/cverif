@@ -220,6 +220,8 @@ pub struct Prover {
     probe_hits: u64,
     /// A question with pinned inputs is being asked (see `pinned_hard_inputs`).
     pinning: bool,
+    /// A question with the values its facts fix put in is being asked (see `fixed_by_facts`).
+    fixing: bool,
     /// The remainder bits and the divisor-is-not-zero literal of each quotient translated
     /// (see `udiv_rem`, `quotient_times_divisor`).
     rems: FxHashMap<T, (Vec<Lit>, Lit)>,
@@ -340,6 +342,9 @@ fn sample_values(w: u8) -> &'static [u64] {
 /// Conflicts allowed to a question with the inputs of the path's products pinned (see
 /// `pinned_hard_inputs`).
 const PIN_CONFLICTS: u64 = 100;
+/// Conflicts allowed to a question with the values its facts fix put in (see
+/// `fixed_by_facts`).
+const FIX_CONFLICTS: u64 = 200;
 /// Candidates whose values are tried as pins (see `pinned_hard_inputs`).
 const PIN_CANDIDATES: usize = 3;
 
@@ -469,6 +474,7 @@ impl Prover {
             probe_tries: 0,
             probe_hits: 0,
             pinning: false,
+            fixing: false,
             rems: FxHashMap::default(),
             scratch: false,
             no_candidates: env_flag(&NO_CANDIDATES, "CVERIF_NO_CANDIDATES"),
@@ -1888,6 +1894,17 @@ impl Prover {
             self.cache.insert((key, goal), Verdict::Proved);
             return Verdict::Proved;
         }
+        if let Some((k2, g2)) = self.fixed_by_facts(tm, &key, goal) {
+            // (With a few conflicts at most: what the values put in make easy is easy, and a
+            // question they leave hard is the original one's to decide.)
+            self.fixing = true;
+            let v = self.prove_capped(tm, &k2, g2, FIX_CONFLICTS);
+            self.fixing = false;
+            if matches!(v, Verdict::Proved) {
+                self.cache.insert((key, goal), Verdict::Proved);
+                return Verdict::Proved;
+            }
+        }
         let mut cone = 0usize;
         if !self.scratch
             && !self.no_candidates
@@ -2037,6 +2054,114 @@ impl Prover {
         }
         self.cache.insert((key, goal), v.clone());
         v
+    }
+
+    /// The query with what its facts fix put in: an input `x` a fact says is `x == k` replaced
+    /// by `k` everywhere else (in the addresses of loads too), and then a load from memory as
+    /// it was at the start whose address has become a constant inside read-only memory
+    /// replaced by the bytes the image holds there.  None when no such load is left.  A path that
+    /// tested `base == 10` reads `log_base2_floor[base - 1]` at a symbolic address and
+    /// divides by it, where the binary divides by the constant 3: put in, both are one term.
+    ///
+    /// Sound: the facts `x == k` are kept, and wherever they hold every term is equal to the
+    /// one with `k` for `x` (`Terms::subst_deep`); the bytes of read-only memory are those of
+    /// the image in every model the prover accepts (`refine_rom`, `genuine`), the same
+    /// condition on the snapshot.  So the new query holds exactly where the old one does.
+    /// Only its proof is used (a model of it leaves the replaced loads out).
+    fn fixed_by_facts(&mut self, tm: &mut Terms, key: &[T], goal: T) -> Option<(Vec<T>, T)> {
+        if self.fixing || self.pinning || self.checker.is_some() || self.rom.is_empty() {
+            return None;
+        }
+        let mut map: FxHashMap<T, T> = FxHashMap::default();
+        for &a in key {
+            if let Node::Eq(x, k) = *tm.node(a)
+                && matches!(tm.node(x), Node::Sym(_))
+                && tm.as_const(k).is_some()
+            {
+                map.insert(x, k);
+            }
+        }
+        if map.is_empty() {
+            return None;
+        }
+        // (Only where the goal mentions one of them: otherwise the facts the question is
+        // about are what it was, and the answer the solver's.)
+        self.marks.start(tm.len());
+        let mut stack = vec![goal];
+        let mut mentions = false;
+        while let Some(t) = stack.pop() {
+            if !self.marks.insert(t) {
+                continue;
+            }
+            if map.contains_key(&t) {
+                mentions = true;
+                break;
+            }
+            Self::push_children(tm.node(t), &mut stack);
+        }
+        if !mentions {
+            return None;
+        }
+        let mut memo: FxHashMap<T, T> = FxHashMap::default();
+        let mut k2: Vec<T> = Vec::with_capacity(key.len());
+        for &a in key {
+            if matches!(*tm.node(a), Node::Eq(x, _) if map.contains_key(&x)) {
+                k2.push(a);
+            } else {
+                k2.push(tm.subst_deep_with(a, &map, &mut memo));
+            }
+        }
+        let mut g2 = tm.subst_deep_with(goal, &map, &mut memo);
+        // The loads of read-only memory at constant addresses.
+        {
+            let rom = std::mem::take(&mut self.rom);
+            self.rom_index.refresh(&rom);
+            let mut bytes: FxHashMap<T, T> = FxHashMap::default();
+            let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
+            let mut stack: Vec<T> = k2.clone();
+            stack.push(g2);
+            while let Some(t) = stack.pop() {
+                if !seen.insert(t) {
+                    continue;
+                }
+                if let Node::Load(m, a) = *tm.node(t) {
+                    if m < crate::sym::UNINIT_EPOCH
+                        && let Some(base) = tm.as_const(a)
+                    {
+                        let n = tm.width(t) as u64 / 8;
+                        let mut v = 0u64;
+                        let mut all = true;
+                        for i in 0..n {
+                            let addr = base.wrapping_add(i) & mask(tm.width(a));
+                            match self.rom_index.byte(&rom, addr) {
+                                Some(b) => v |= (b as u64) << (8 * i),
+                                None => {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all {
+                            let k = tm.konst(tm.width(t), v);
+                            bytes.insert(t, k);
+                        }
+                    }
+                    continue;
+                }
+                Self::push_children(tm.node(t), &mut stack);
+            }
+            self.rom = rom;
+            if !bytes.is_empty() {
+                let mut memo: FxHashMap<T, T> = FxHashMap::default();
+                for a in &mut k2 {
+                    *a = tm.subst_with(*a, &bytes, &mut memo);
+                }
+                g2 = tm.subst_with(g2, &bytes, &mut memo);
+                return Some((k2, g2));
+            }
+        }
+        // (Values alone put in: unit propagation does as much in the solver.)
+        None
     }
 
     /// A counterexample made of a candidate's values for some inputs of the products and

@@ -1772,6 +1772,62 @@ fn rom_contents_are_respected() {
     }
 }
 
+/// A fact `x == k` put into the question (with a load of read-only memory at an address it
+/// makes constant read as the image's bytes): the verdict is the one the contents give, with
+/// the index both fixed and free, the snapshot initialised or not, the bytes inside the ROM
+/// or past its end, and the byte used as a divisor as table lookups are.
+#[test]
+fn values_fixed_by_facts() {
+    let mut r = Rng::new(seed(10));
+    const BASE: u32 = 0x0800_2000;
+    for round in 0..iters(40) {
+        let len = 2 + r.below(12) as usize;
+        let rom: Vec<u8> = (0..len).map(|_| 1 + r.below(6) as u8).collect();
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        p.rom = vec![(BASE, rom.clone())];
+        let x = tm.sym("x", 32);
+        let y = tm.sym("y", 32);
+        for _ in 0..12 {
+            let k = r.below(len as u64 + 2);
+            let fixed = r.below(4) != 0;
+            let kk = tm.konst(32, k);
+            let asm: Vec<cverif::term::T> = if fixed { vec![tm.eq(x, kk)] } else { vec![] };
+            let mem = if r.below(6) == 0 {
+                cverif::sym::UNINIT_EPOCH
+            } else {
+                r.below(2) as u32
+            };
+            let base = tm.konst(32, BASE as u64);
+            let at = tm.add(x, base);
+            let l = tm.load(mem, at, 1);
+            let byte = rom.get(k as usize).copied();
+            let c = byte.map_or(
+                r.below(7) + 1,
+                |b| if r.below(3) == 0 { b as u64 + 1 } else { b as u64 },
+            );
+            let ck = tm.konst(32, c);
+            let dz = tm.zext(l, 32);
+            let lhs = tm.udiv(y, dz);
+            let rhs = tm.udiv(y, ck);
+            let goal = tm.eq(lhs, rhs);
+            // Valid iff the byte is fixed to c: x fixed, its byte in ROM of an initialised
+            // snapshot, and equal to c (y / b == y / c for every y only when b == c).
+            let expect = fixed && mem < cverif::sym::UNINIT_EPOCH && byte == Some(c as u8);
+            match p.prove(&mut tm, &asm, goal) {
+                Verdict::Proved => assert!(expect, "round {round}: proved {} (rom {rom:?}, x={k})", tm.show(goal)),
+                Verdict::Refuted(m) => {
+                    assert!(!expect, "round {round}: refuted {} (rom {rom:?}, x={k})", tm.show(goal));
+                    let mut memo = HashMap::new();
+                    assert_eq!(tm.eval(goal, &m, &mut memo), 0);
+                    assert!(asm.iter().all(|&a| tm.eval(a, &m, &mut memo) == 1));
+                }
+                Verdict::Unknown => {}
+            }
+        }
+    }
+}
+
 // ----- arithmetic normal forms added for compiler idioms ----------------------------------
 
 fn pinned(vals: impl IntoIterator<Item = u64>) -> Vec<REnv> {
