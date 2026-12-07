@@ -1448,3 +1448,77 @@ fn declared_public_gcc() {
 fn declared_public_clang() {
     declared_public(CLANG);
 }
+
+// ----- a `static` function of a header that several units include (`tests/corpus/ct_units*`) --
+
+/// `put`, defined `static` in a header included by two units, is kept out of line in one of
+/// them and inlined in the other (#78): a call of the binary reaches that one copy, which is
+/// checked for the secrets its caller gives it, whichever order the units come in.  The
+/// mutant makes the out-of-line copy branch on the value it stores (and the inlined one not):
+/// the caller is then a violation.
+#[test]
+fn header_static_two_units() {
+    if !GCC.available() {
+        return;
+    }
+    let dir = root().join("tests/corpus");
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    let mut bad = Vec::new();
+    for mutant in [false, true] {
+        let defines: &[&str] = if mutant { &["UNITS_MUTANT"] } else { &[] };
+        let a = GCC
+            .try_compile_with(&dir.join("ct_units_a.c"), "cortex-m3", "-Os", defines)
+            .unwrap();
+        let b = GCC
+            .try_compile_with(&dir.join("ct_units_b.c"), "cortex-m3", "-Os", defines)
+            .unwrap();
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let unit = |u: &str| {
+                if u == "a" {
+                    (&a, dir.join("ct_units_a.c"))
+                } else {
+                    (&b, dir.join("ct_units_b.c"))
+                }
+            };
+            let ((o1, s1), (o2, s2)) = (unit(first), unit(second));
+            let linked = tmp.join(format!("ct_units-{first}{second}-{mutant}.o"));
+            let ok = Command::new("arm-none-eabi-ld")
+                .arg("-r")
+                .arg(o1)
+                .arg(o2)
+                .arg("-o")
+                .arg(&linked)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("skipping: arm-none-eabi-ld cannot link");
+                return;
+            }
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+            cmd.args(["--constant-time", "fa:*1"]).arg(&linked).arg(s1).arg(s2);
+            if mutant {
+                cmd.arg("-DUNITS_MUTANT");
+            }
+            let out = cmd.output().unwrap();
+            let out = String::from_utf8_lossy(&out.stdout).into_owned();
+            let (fa, put) = (line_for(&out, "fa"), line_for(&out, "put"));
+            let tag = format!("mutant {mutant}, units {first} {second}");
+            if mutant {
+                if !(fa.starts_with("CT-VIOLATION") && fa.contains("gives secrets to put")) {
+                    bad.push(format!("{tag}: expected a violation: {fa}"));
+                }
+                if !put.starts_with("CT-VIOLATION") {
+                    bad.push(format!("{tag}: expected a violation: {put}"));
+                }
+            } else {
+                if !(fa.starts_with("PROVED") && fa.contains("[constant time]")) {
+                    bad.push(format!("{tag}: expected constant time: {fa}"));
+                }
+                if !(put.starts_with("PROVED") && put.contains("checked for caller fa")) {
+                    bad.push(format!("{tag}: expected put checked for fa: {put}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}

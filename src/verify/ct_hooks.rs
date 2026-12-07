@@ -613,14 +613,34 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
 /// verified against it, by name with their number of parameters.  Not: a routine written in
 /// assembly, one the linker may replace (weak) or that is not part of this image, and a name
 /// that several functions share (which one a call reaches is not told by the name).
-pub(super) fn ct_bodies(prog: &Program, env: &CEnv) -> HashMap<String, usize> {
+///
+/// A definition with no code of its own in the image does not share the name: a `static`
+/// function of a header that several units include, kept out of line in one unit and inlined
+/// in the others, is the definition of that one unit (#78).  No call of the binary reaches the
+/// other definitions: a call reaches code at an address, and they have none.  What a call is
+/// checked against is the code at its target (the constant-time hooks watch the machine), so
+/// the name must tell that code: every function symbol of the image with that name is the
+/// remaining definition's code or one of its copies (otherwise the name stays shared).
+pub(super) fn ct_bodies(prog: &Program, image: &Image, env: &CEnv) -> HashMap<String, usize> {
     let mut out: HashMap<String, usize> = HashMap::new();
     let mut shared: HashSet<String> = HashSet::new();
+    let has_code = |i: usize| env.func_addr[i].is_some() || env.copies.values().any(|&c| c as usize == i);
+    let mut codeless: HashSet<String> = HashSet::new();
     for (i, f) in prog.funcs.iter().enumerate() {
         if f.body.is_none() {
             continue;
         }
         let name = f.name.to_string();
+        if !has_code(i)
+            && prog
+                .funcs
+                .iter()
+                .enumerate()
+                .any(|(j, g)| j != i && g.name == f.name && g.body.is_some() && has_code(j))
+        {
+            codeless.insert(name);
+            continue;
+        }
         let ok = env.func_addr[i].is_some()
             && !f.opaque
             && f.asm.is_none()
@@ -632,7 +652,25 @@ pub(super) fn ct_bodies(prog: &Program, env: &CEnv) -> HashMap<String, usize> {
     for n in shared {
         out.remove(&n);
     }
+    for n in codeless {
+        let Some(fid) = body_of(prog, env, &n) else { continue };
+        let all_its_own = (image.symbols.iter())
+            .filter(|s| s.kind == SymKind::Func && s.name == n)
+            .all(|s| env.func_addr[fid as usize] == Some(s.addr) || env.copies.get(&s.addr) == Some(&fid));
+        if !all_its_own {
+            out.remove(&n);
+        }
+    }
     out
+}
+
+/// The definition named `name` that a call of the binary reaches: the one with code in the
+/// image, where definitions in several units share the name (see [`ct_bodies`]).
+fn body_of(prog: &Program, env: &CEnv, name: &str) -> Option<u32> {
+    let has_code = |i: usize| env.func_addr[i].is_some() || env.copies.values().any(|&c| c as usize == i);
+    let mut defs = (prog.funcs.iter().enumerate()).filter(|(_, f)| *f.name == *name && f.body.is_some());
+    let first = defs.clone().next()?.0;
+    Some(defs.find(|&(i, _)| has_code(i)).map_or(first, |d| d.0) as u32)
 }
 
 /// Functions with code in the image that constant-time functions give secrets to are checked
@@ -771,10 +809,9 @@ pub(super) fn ct_auto(
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
         for n in &grow {
-            let Some(fid) = prog.funcs.iter().position(|f| *f.name == **n && f.body.is_some()) else {
+            let Some(fid) = body_of(prog, env, n) else {
                 continue;
             };
-            let fid = fid as u32;
             jobs.push((fid, None));
             let mut copies: Vec<u32> = (env.copies.iter()).filter(|c| *c.1 == fid).map(|c| *c.0).collect();
             copies.sort_unstable();

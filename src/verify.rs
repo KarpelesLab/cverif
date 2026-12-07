@@ -10328,7 +10328,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let opts = match &opts.ct_spec {
         Some(spec) if !opts.ct.no_callees => {
             let mut spec = (**spec).clone();
-            spec.set_bodies(ct_hooks::ct_bodies(prog, &env));
+            spec.set_bodies(ct_hooks::ct_bodies(prog, image, &env));
             with_bodies = Options {
                 ct_spec: Some(std::sync::Arc::new(spec)),
                 ..opts.clone()
