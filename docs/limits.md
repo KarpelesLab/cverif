@@ -175,6 +175,10 @@ link back.
   aliasing rules, as both GCC and clang treat it (and `int32_t` is the
   compiler's: `long` for GCC); when it names none, `int` and `long` are
   assumed to alias.
+- C23 attributes (`[[...]]`): the standard ones are read (`noreturn` as
+  `_Noreturn`; the others change nothing the program does), `gnu::name` as
+  `__attribute__((name))`, a few `clang::` ones that only concern diagnostics or
+  inlining; any other attribute makes the function `UNSUPPORTED`.
 - Constant time: see [below](#limits-of-the-constant-time-claim).
 
 ## Limits of the comparison

@@ -3965,3 +3965,75 @@ fn object_in_its_own_initializer() {
         }
     }
 }
+
+/// Compilers that accept `-std=c23` (GCC 14 and later, clang 18 and later); the tests that
+/// use it skip the standard where the compiler refuses it.
+fn has_c23(cc: &Cc) -> bool {
+    let probe = corpus("c23_attrs.c");
+    let out = unique("o");
+    let ok = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-std=c23", "-w", "-c"])
+            .arg(&probe)
+            .arg("-o")
+            .arg(&out),
+    )
+    .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&out);
+    ok
+}
+
+/// C23 attribute specifier sequences (issue #94): `[[fallthrough]];` and the attributes that
+/// change nothing the program does are read and dropped, `[[gnu::packed]]` packs, with GCC
+/// and clang in `-std=gnu11` and `-std=c23`; a missing fall-through, a wrong element and a
+/// structure that is not packed are differences.  An attribute the model does not know is
+/// `UNSUPPORTED`.
+#[test]
+fn c23_attributes() {
+    let src = corpus("c23_attrs.c");
+    let unknown = corpus("c23_attrs_unknown.c");
+    for cc in [&GCC_M0, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for std in ["-std=gnu11", "-std=c23"] {
+            if std == "-std=c23" && !has_c23(cc) {
+                eprintln!("skipping {} {:?} {std}: not available", cc.name, cc.flags);
+                continue;
+            }
+            for opt in ["-O0", "-Os", "-O2"] {
+                let what = format!("{} {:?} {std} {opt}", cc.name, cc.flags);
+                let r = check(&build(cc, &src, &[std, opt]), &src);
+                assert_eq!(r.funcs.len(), 3, "{what}\n{}", describe(&r));
+                for f in &r.funcs {
+                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                }
+                for (m, name) in [(1, "dispatch"), (2, "decls"), (3, "packed_size")] {
+                    let r = check(&build(cc, &src, &[std, opt, &format!("-DMUTANT={m}")]), &src);
+                    for f in &r.funcs {
+                        if f.name == name {
+                            assert!(
+                                matches!(f.status, Status::Mismatch(_)),
+                                "{what} mutant {m}\n{}",
+                                describe(&r)
+                            );
+                        } else {
+                            assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                        }
+                    }
+                }
+                let r = check(&build(cc, &unknown, &[std, opt]), &unknown);
+                assert_eq!(r.funcs.len(), 3, "{what}\n{}", describe(&r));
+                for f in &r.funcs {
+                    assert!(
+                        matches!(&f.status, Status::Unsupported(m) if m.contains("is not modelled")),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}

@@ -658,18 +658,28 @@ impl<'a> Parser<'a> {
     /// The offset of the first token at or after offset `n` that does not belong to an
     /// `__attribute__((...))` (or an unbalanced one: Eof's).
     fn past_attrs_at(&self, mut n: usize) -> usize {
-        while self.peek_at(n).ident().is_some_and(|s| &**s == "__attribute__") && self.peek_at(n + 1).is_punct("(") {
+        loop {
+            let (open, close) = if self.peek_at(n).ident().is_some_and(|s| &**s == "__attribute__")
+                && self.peek_at(n + 1).is_punct("(")
+            {
+                n += 1;
+                ("(", ")")
+            } else if self.peek_at(n).is_punct("[") && self.peek_at(n + 1).is_punct("[") {
+                // A C23 attribute specifier, `[[...]]`.
+                ("[", "]")
+            } else {
+                return n;
+            };
             let mut depth = 0;
-            n += 1;
             loop {
                 let t = self.peek_at(n);
                 if matches!(t.tok, Tok::Eof) {
                     return n;
                 }
                 n += 1;
-                if t.is_punct("(") {
+                if t.is_punct(open) {
                     depth += 1;
-                } else if t.is_punct(")") {
+                } else if t.is_punct(close) {
                     depth -= 1;
                     if depth == 0 {
                         break;
@@ -677,7 +687,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        n
     }
 
     fn is_typename_at(&self, n: usize) -> bool {
@@ -719,45 +728,170 @@ impl<'a> Parser<'a> {
                         depth -= 1;
                     } else if matches!(self.tok().tok, Tok::Eof) {
                         return err(self.loc(), "unterminated attribute");
-                    } else if self.is_kw("packed") || self.is_kw("__packed__") {
-                        packed = true;
-                    } else if self.is_kw("aligned") || self.is_kw("__aligned__") {
-                        let mut a = 8;
-                        if self.peek_at(1).is_punct("(") {
-                            let save = self.pos;
-                            self.pos += 2;
-                            a = self.const_expr()? as u32;
-                            self.pos = save;
-                        }
-                        self.aligned = self.aligned.max(a);
-                    } else if self.is_kw("may_alias") || self.is_kw("__may_alias__") {
-                        self.prog.may_alias = true;
-                    } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
-                        self.noreturn_seen = true;
-                    } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
-                        self.gnu_inline_seen = true;
-                    } else if self.is_kw("weak") || self.is_kw("__weak__") {
-                        self.weak_seen = true;
-                    } else if self.is_kw("naked") || self.is_kw("__naked__") {
-                        self.naked_seen = true;
-                    } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
-                        self.returns_twice_seen = true;
-                    } else if self.is_kw("cmse_nonsecure_call") || self.is_kw("__cmse_nonsecure_call__") {
-                        self.nonsecure_seen = true;
-                    } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
-                        self.uninit_seen = true;
-                    } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
-                        self.secret_seen |= MARK_SECRET;
-                    } else if self.is_kw("cverif_public") || self.is_kw("__cverif_public__") {
-                        self.secret_seen |= MARK_PUBLIC;
-                    } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
-                        self.ct_seen = true;
+                    } else {
+                        self.gnu_attr_token(&mut packed)?;
                     }
                     self.pos += 1;
                 }
+            } else if self.is_std_attrs() {
+                self.std_attrs(&mut packed)?;
             } else {
                 return Ok(packed);
             }
+        }
+    }
+
+    /// One token inside a GNU attribute (`__attribute__((...))`, or `[[gnu::...]]`): the
+    /// attributes the model depends on, by name.
+    fn gnu_attr_token(&mut self, packed: &mut bool) -> Res<()> {
+        if self.is_kw("packed") || self.is_kw("__packed__") {
+            *packed = true;
+        } else if self.is_kw("aligned") || self.is_kw("__aligned__") {
+            let mut a = 8;
+            if self.peek_at(1).is_punct("(") {
+                let save = self.pos;
+                self.pos += 2;
+                a = self.const_expr()? as u32;
+                self.pos = save;
+            }
+            self.aligned = self.aligned.max(a);
+        } else if self.is_kw("may_alias") || self.is_kw("__may_alias__") {
+            self.prog.may_alias = true;
+        } else if self.is_kw("noreturn") || self.is_kw("__noreturn__") {
+            self.noreturn_seen = true;
+        } else if self.is_kw("gnu_inline") || self.is_kw("__gnu_inline__") {
+            self.gnu_inline_seen = true;
+        } else if self.is_kw("weak") || self.is_kw("__weak__") {
+            self.weak_seen = true;
+        } else if self.is_kw("naked") || self.is_kw("__naked__") {
+            self.naked_seen = true;
+        } else if self.is_kw("returns_twice") || self.is_kw("__returns_twice__") {
+            self.returns_twice_seen = true;
+        } else if self.is_kw("cmse_nonsecure_call") || self.is_kw("__cmse_nonsecure_call__") {
+            self.nonsecure_seen = true;
+        } else if self.is_kw("uninitialized") || self.is_kw("__uninitialized__") {
+            self.uninit_seen = true;
+        } else if self.is_kw("cverif_secret") || self.is_kw("__cverif_secret__") {
+            self.secret_seen |= MARK_SECRET;
+        } else if self.is_kw("cverif_public") || self.is_kw("__cverif_public__") {
+            self.secret_seen |= MARK_PUBLIC;
+        } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
+            self.ct_seen = true;
+        }
+        Ok(())
+    }
+
+    /// At `[[`: a C23 attribute specifier sequence (also accepted by GCC and clang before C23).
+    /// No expression or declarator can begin with two `[`, so this is never anything else.
+    fn is_std_attrs(&self) -> bool {
+        self.is("[") && self.peek_at(1).is_punct("[")
+    }
+
+    /// A C23 attribute specifier `[[ attribute, ... ]]` (C23 6.7.13).  Each attribute is
+    /// read for its meaning to the model, by what GCC and clang make of it:
+    ///
+    /// - The standard attributes `deprecated`, `fallthrough`, `maybe_unused`, `nodiscard`
+    ///   only ask for or silence diagnostics, and `unsequenced` and `reproducible` only
+    ///   allow the compiler to optimize calls of the function: none changes what a program
+    ///   does, so they are read and dropped.  (Where the compiler did use the permission,
+    ///   by dropping or merging calls, the source still makes every call: a difference, not
+    ///   a wrong proof.)  `noreturn` (`_Noreturn`) is `_Noreturn`.
+    /// - `gnu::name` (`__gnu__::`) is `__attribute__((name))`, with its meaning there; the
+    ///   GNU attributes that change the meaning of a type or a declaration in a way the
+    ///   model does not represent are refused.
+    /// - `clang::` attributes that are only about diagnostics or inlining are dropped.
+    /// - Any other attribute (another vendor's, or a standard one that this list does not
+    ///   know) might change what the program means to the compiler that built it: refused,
+    ///   so that the function is reported unsupported rather than verified against a
+    ///   meaning it might not have.
+    fn std_attrs(&mut self, packed: &mut bool) -> Res<()> {
+        let open = self.loc();
+        self.pos += 2;
+        loop {
+            if self.is("]") && self.peek_at(1).is_punct("]") {
+                self.pos += 2;
+                return Ok(());
+            }
+            if self.eat(",") {
+                continue;
+            }
+            let loc = self.loc();
+            let strip = |s: &str| -> String {
+                s.strip_prefix("__")
+                    .and_then(|s| s.strip_suffix("__"))
+                    .unwrap_or(s)
+                    .to_string()
+            };
+            let Some(first) = self.tok().ident().cloned() else {
+                return err(loc, format!("attribute expected, found '{}'", self.tok().text()));
+            };
+            let at = self.pos;
+            self.pos += 1;
+            let (ns, name, name_at) = if self.is(":") && self.peek_at(1).is_punct(":") {
+                self.pos += 2;
+                let name_at = self.pos;
+                let name = self.ident()?;
+                (Some(strip(&first)), strip(&name), name_at)
+            } else {
+                (None, strip(&first), at)
+            };
+            // The argument clause: balanced tokens in parentheses.
+            let args = self.pos;
+            if self.is("(") {
+                let mut depth = 0;
+                loop {
+                    if matches!(self.tok().tok, Tok::Eof) {
+                        return err(open, "unterminated attribute");
+                    }
+                    if self.is("(") || self.is("[") || self.is("{") {
+                        depth += 1;
+                    } else if self.is(")") || self.is("]") || self.is("}") {
+                        depth -= 1;
+                    }
+                    self.pos += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            let end = self.pos;
+            let spelled = match &ns {
+                Some(ns) => format!("{ns}::{name}"),
+                None => name.clone(),
+            };
+            match (ns.as_deref(), name.as_str()) {
+                (
+                    None,
+                    "deprecated" | "fallthrough" | "maybe_unused" | "nodiscard" | "unsequenced" | "reproducible",
+                ) => {}
+                (None, "noreturn" | "_Noreturn") => self.noreturn_seen = true,
+                (Some("gnu"), "cleanup" | "vector_size" | "mode" | "scalar_storage_order" | "transparent_union") => {
+                    return err(loc, format!("the attribute [[{spelled}]] is not modelled"));
+                }
+                (Some("gnu"), _) => {
+                    // As inside `__attribute__((...))`: the name, then the tokens of its
+                    // arguments.
+                    self.pos = name_at;
+                    self.gnu_attr_token(packed)?;
+                    self.pos = args;
+                    while self.pos < end {
+                        self.gnu_attr_token(packed)?;
+                        self.pos += 1;
+                    }
+                }
+                (
+                    Some("clang"),
+                    "fallthrough" | "unused" | "maybe_unused" | "nodiscard" | "warn_unused_result" | "deprecated"
+                    | "always_inline" | "noinline",
+                ) => {}
+                _ => {
+                    return err(
+                        loc,
+                        format!("the attribute [[{spelled}]] is not modelled: it may change what the program means"),
+                    );
+                }
+            }
+            self.pos = end;
         }
     }
 
@@ -1456,6 +1590,12 @@ impl<'a> Parser<'a> {
     }
 
     fn type_suffix(&mut self, ty: TypeId) -> Res<TypeId> {
+        // C23 attributes after the name or an array declarator (`int x [[maybe_unused]]`,
+        // `char b[4] [[gnu::nonstring]]`).
+        if self.is_std_attrs() {
+            let mut packed = false;
+            self.std_attrs(&mut packed)?;
+        }
         if self.eat("(") {
             // `cmse_nonsecure_call` seen in this declaration so far applies to this function
             // type, the first one its declarator builds (not to the types of its parameters,
@@ -2630,6 +2770,15 @@ impl<'a> Parser<'a> {
         if self.is_typename() && !is_label {
             return self.local_decl(out);
         }
+        // A C23 attribute specifier before a declaration (read by its declaration specifiers),
+        // or before a statement (see `stmt_inner`).
+        if self.is_std_attrs() {
+            let n = self.past_attrs_at(0);
+            let label = self.peek_at(n).ident().is_some() && self.peek_at(n + 1).is_punct(":");
+            if self.is_typename_at(n) && !label {
+                return self.local_decl(out);
+            }
+        }
         let s = self.stmt()?;
         out.push(s);
         Ok(())
@@ -2974,6 +3123,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat(";") {
             return mk(SK::Empty);
+        }
+        if self.is_std_attrs() {
+            // A C23 attribute specifier sequence on a statement, or on its own (an attribute
+            // declaration, `[[fallthrough]];`): see `std_attrs` for what they mean.
+            let mut packed = false;
+            self.std_attrs(&mut packed)?;
+            return self.stmt_inner();
         }
         if let Some(id) = self.tok().ident().cloned() {
             if self.peek_at(1).is_punct(":") && !matches!(&*id, "default" | "case") {
