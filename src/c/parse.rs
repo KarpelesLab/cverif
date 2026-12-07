@@ -157,7 +157,29 @@ pub struct Parser<'a> {
     auto_fill: Option<(u8, bool)>,
     /// `__attribute__((uninitialized))` seen since last reset: the variable is not filled.
     uninit_seen: bool,
+    /// An attribute that lets the linker or other code see an object (`used`, `section`,
+    /// `retain`, `alias`, ...) seen in the current declaration (see `Program::pinned`).
+    pinned_seen: bool,
 }
+
+/// Attributes that make an object visible to the linker or to code the unit does not show
+/// (see `Program::pinned`).
+const PINNING: &[&str] = &[
+    "used",
+    "__used__",
+    "retain",
+    "__retain__",
+    "section",
+    "__section__",
+    "externally_visible",
+    "__externally_visible__",
+    "alias",
+    "__alias__",
+    "weakref",
+    "__weakref__",
+    "noipa",
+    "__noipa__",
+];
 
 const TYPE_KEYWORDS: &[&str] = &[
     "void",
@@ -559,6 +581,7 @@ pub(crate) fn parse_unit_filling(
         knr_types: HashMap::new(),
         auto_fill,
         uninit_seen: false,
+        pinned_seen: false,
     };
     while !matches!(p.tok().tok, Tok::Eof) {
         p.external_decl()?;
@@ -777,6 +800,13 @@ impl<'a> Parser<'a> {
             self.secret_seen |= MARK_PUBLIC;
         } else if self.is_kw("cverif_constant_time") || self.is_kw("__cverif_constant_time__") {
             self.ct_seen = true;
+        } else if PINNING.iter().any(|a| self.is_kw(a)) {
+            self.pinned_seen = true;
+        } else if let Tok::Str(b) = &self.tok().tok {
+            // (The target of an `alias` or `weakref`, a section name...: an object so named
+            // may be referred to by it.)
+            let name: Rc<str> = String::from_utf8_lossy(b).into();
+            self.prog.attr_names.insert(name);
         }
         Ok(())
     }
@@ -1774,6 +1804,7 @@ impl<'a> Parser<'a> {
         self.weak_seen = false;
         self.naked_seen = false;
         self.returns_twice_seen = false;
+        self.pinned_seen = false;
         if self.is_asm_kw() {
             // File-scope asm: code or data the source defines in assembly.
             let loc = self.loc();
@@ -1968,6 +1999,9 @@ impl<'a> Parser<'a> {
                             format!("{} ({file}:{})", e.msg, e.loc.line)
                         });
                         self.prog.funcs[id as usize].opaque = asm_body;
+                        // (The unit being parsed is the next one `units` will list.)
+                        let unit = self.prog.units.len() as u16;
+                        self.prog.unread_units.insert(unit);
                     }
                     return Ok(());
                 }
@@ -2175,6 +2209,9 @@ impl<'a> Parser<'a> {
             }
         };
         self.scopes[0].insert(name.clone(), Sym::Global(id));
+        if self.pinned_seen || label.is_some() {
+            self.prog.pinned.insert(id);
+        }
         if self.prog.is_scalar(d.ty) {
             self.gdecl_ty.insert(id, d.ty);
         }
@@ -2890,6 +2927,7 @@ impl<'a> Parser<'a> {
 
     fn local_decl(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
         self.uninit_seen = false;
+        self.pinned_seen = false;
         let (base, spec) = self.declspec()?;
         let spec_uninit = std::mem::take(&mut self.uninit_seen);
         if self.eat(";") {
@@ -3034,6 +3072,9 @@ impl<'a> Parser<'a> {
                     literal: false,
                 });
                 self.declare(name, Sym::Global(id));
+                if self.pinned_seen || label.is_some() {
+                    self.prog.pinned.insert(id);
+                }
                 if self.eat("=") {
                     self.label_init = true;
                     let ty = self.global_init(id, d.ty);

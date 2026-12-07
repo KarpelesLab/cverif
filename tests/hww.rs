@@ -4146,3 +4146,131 @@ fn statement_expressions_with_control_flow() {
         }
     }
 }
+
+/// Compile `src` to assembly with `cc` and `flags`, let `edit` change the text, assemble it and
+/// link it alone (entry `_start`) with the linker flags `ld`.
+fn build_linked(cc: &Cc, src: &Path, flags: &[&str], ld: &[&str], edit: &dyn Fn(&str) -> String) -> Image {
+    let asm = unique("s");
+    let out = Command::new(cc.name)
+        .args(cc.flags)
+        .args(["-std=gnu11", "-w", "-S"])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(&asm)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&asm).unwrap();
+    std::fs::write(&asm, edit(&text)).unwrap();
+    let obj = unique("o");
+    let out = Command::new(cc.name)
+        .args(cc.flags)
+        .arg("-c")
+        .arg(&asm)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let elf = unique("elf");
+    let cpu = cc.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([cpu, "-mthumb", "-nostdlib", "-Wl,-Ttext=0x8000", "-Wl,-e,_start"])
+        .args(ld)
+        .arg(&obj)
+        .arg("-lgcc")
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    for f in [&asm, &obj, &elf] {
+        let _ = std::fs::remove_file(f);
+    }
+    image
+}
+
+/// A static its unit only stores to, never reads, whose address it never takes (issue #95):
+/// GCC removes it with its stores, and the functions that store to it are proved all the same,
+/// in a linked image as in an object file; so are they where the compiler keeps it (-O0).
+/// It stays an object that must be located (the function unsupported where it is not) when
+/// another function reads it or takes its address (even one the compiler removed), when a
+/// function of its unit is one the front end cannot read, when it is
+/// `volatile`, when an attribute puts it in a section of its own, and when the image does not
+/// keep the local symbols of the unit (`-Wl,-x`: the object may be there without a name).  A
+/// binary that stores the value somewhere else is a difference.
+#[test]
+fn write_only_static() {
+    let src = corpus("write_only.c");
+    let keep = |t: &str| t.to_string();
+    let unlocated = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Unsupported(m) if m.contains("could not be located"));
+    for cc in [&GCC_M0, &GCC_M4, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let clang = cc.name == "clang";
+        let base: &[&str] = if clang { &["-DGET_SEEN"] } else { &[] };
+        let defs: &[&str] = if clang { &["GET_SEEN"] } else { &[] };
+        for opt in ["-Os", "-O2", "-O0"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let flags = [base, &[opt]].concat();
+            let r = check_with(&build_linked(cc, &src, &flags, &[], &keep), &src, defs);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            let r = check_with(&build(cc, &src, &flags), &src, defs);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what} object file\n{}", describe(&r));
+            }
+            // Observable, or kept: what the compiler does with it decides (located and proved
+            // where it keeps it), never the rule.
+            for m in ["READ", "ADDR", "UNREAD", "VOLATILE", "SECTION"] {
+                let d = format!("-D{m}");
+                let flags = [base, &[opt, &d]].concat();
+                let defs = [defs, &[m]].concat();
+                let r = check_with(&build_linked(cc, &src, &flags, &[], &keep), &src, &defs);
+                let set = func(&r, "set");
+                assert!(
+                    set.status == Status::Proved || unlocated(set),
+                    "{what} {m}\n{}",
+                    describe(&r)
+                );
+                // GCC removes it but for `volatile`: nothing then locates it.
+                if !clang && opt != "-O0" {
+                    assert_eq!(unlocated(set), m != "VOLATILE", "{what} {m}\n{}", describe(&r));
+                }
+            }
+            // Without the local symbols the object may be there without a name: not proved.
+            if !clang {
+                let r = check_with(&build_linked(cc, &src, &flags, &["-Wl,-x"], &keep), &src, defs);
+                assert!(
+                    matches!(func(&r, "set").status, Status::Unsupported(_)),
+                    "{what} -Wl,-x\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        // The value stored somewhere else: another object, or an address no object has.
+        if !clang {
+            for to in ["other", "0x20000100"] {
+                let edit = |t: &str| {
+                    in_function(t, "set", |body| {
+                        let at = body.find("\tbx\tlr").expect("return");
+                        format!("{}\tldr\tr2, ={to}\n\tstr\tr0, [r2]\n{}", &body[..at], &body[at..])
+                    })
+                };
+                let r = check_with(&build_linked(cc, &src, &["-Os"], &[], &edit), &src, &[]);
+                assert!(
+                    matches!(func(&r, "set").status, Status::Mismatch(_)),
+                    "{} {:?} store to {to}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

@@ -821,7 +821,7 @@ impl<'a> Printer<'a> {
                 Some((n, a)) if a.chars().all(|c| c.is_ascii_digit()) => (n, a),
                 _ => (rest, "1"),
             };
-            let global = name.contains("#g") || name.contains("#f");
+            let global = name.contains("#g") || name.contains("#f") || name.contains("#u");
             let name = name.split('#').next().unwrap_or(name);
             let name = match name.split_once('.') {
                 Some((f, l)) if !global && f != "tmp" => l,

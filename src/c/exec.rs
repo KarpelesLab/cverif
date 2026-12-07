@@ -128,6 +128,11 @@ pub struct CEnv<'a> {
     /// source's results depend on those contents, the difference is reported as unsupported
     /// (the object could not be located), never as a mismatch.
     pub ghosts: HashSet<u32>,
+    /// The ghosts nothing can observe (see `write_only_statics`): the program only stores to
+    /// them.  A difference found while the source stored to one is a difference all the same
+    /// (no value compared can depend on the object), so their private places are named
+    /// apart from the objects that could not be located (`&name#u<id>`, not `#g`).
+    pub(crate) unobservable: HashSet<u32>,
     /// Objects with internal linkage whose address the program never takes, by global id:
     /// (address, size).  No valid pointer to them can exist, so an access through a pointer of
     /// unknown origin does not touch them (compilers rely on it).
@@ -233,6 +238,7 @@ impl CEnv<'_> {
             asm_target,
             profile,
             ghosts,
+            unobservable,
             sealed,
             holders,
             ranges,
@@ -242,6 +248,8 @@ impl CEnv<'_> {
         } = self;
         let mut ghosts: Vec<&u32> = ghosts.iter().collect();
         ghosts.sort();
+        let mut unobservable: Vec<&u32> = unobservable.iter().collect();
+        unobservable.sort();
         write!(out, "{global_addr:?};{:?};{func_addr:?};{str_addr:?};", sorted(split))?;
         write!(
             out,
@@ -270,7 +278,11 @@ impl CEnv<'_> {
             "{:?};{library_proved:?};{library_differs:?};{hosted:?};",
             sorted(veneers)
         )?;
-        write!(out, "{asm_target:?};{profile:?};{ghosts:?};{:?};", sorted(sealed))?;
+        write!(
+            out,
+            "{asm_target:?};{profile:?};{ghosts:?};{unobservable:?};{:?};",
+            sorted(sealed)
+        )?;
         write!(
             out,
             "{:?};{ranges:?};{:?};{aliasing:?}",
@@ -934,6 +946,130 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> Vec<u32> {
 /// other than reading the object, one of its members or one of its elements.
 fn touched_globals(prog: &Program) -> HashSet<u32> {
     globals_used(prog, true)
+}
+
+/// Objects of static storage duration that nothing can observe: the program only ever stores
+/// to them, by name.  Each one:
+/// - has internal linkage (a file-scope or block-scope `static`), is defined, and is neither
+///   `volatile` (nor stored to through a `volatile` lvalue) nor `const`;
+/// - carries no attribute or asm label through which the linker or code the unit does not
+///   show can see it (`used`, `section`, `retain`, `alias`..., see `Program::pinned`), and no
+///   attribute names it (the target of another declaration's `alias`);
+/// - appears in the program only as the object an assignment stores to: by name, through
+///   members and bit-fields, and through elements (`a[i] = v`, the array's address taken only
+///   to be indexed and stored through at once).  Never read (no load, no compound assignment
+///   or increment), its address never taken otherwise (not kept, passed, returned, compared,
+///   in an initialiser), not named by the text of any `asm` (statement, block or file-scope);
+/// - belongs to a unit every function of which the front end read (none unsupported, none
+///   written in assembly): a function it could not read may do anything with the unit's
+///   statics.
+///
+/// No other unit can name it (internal linkage), and no pointer to it exists, so no code of
+/// the program, in the unit or out of it, can read what it holds: its contents are not part of
+/// what any function does, and a compiler may remove it with every store to it (GCC does).
+/// Its stores need not be compared, which is what `CEnv::ghosts` does for the ones the binary
+/// does not contain.
+fn write_only_statics(prog: &Program) -> HashSet<u32> {
+    /// Whether `e` is an lvalue that a store may go to without counting as a use of its
+    /// object: the object by name, a member, bit-field or element of one; the indices it
+    /// evaluates are added to `idx`.
+    fn target<'e>(p: &Program, e: &'e Expr, idx: &mut Vec<&'e Expr>) -> bool {
+        if p.is_volatile(e.ty) {
+            return false;
+        }
+        match &e.kind {
+            EK::Global(_) => true,
+            EK::Member(b, _) | EK::BitField(b, ..) => target(p, b, idx),
+            EK::Deref(ptr) => {
+                let mut q: &Expr = ptr;
+                loop {
+                    match &q.kind {
+                        EK::PtrAdd(x, i, _) => {
+                            idx.push(i);
+                            q = x;
+                        }
+                        EK::Cast(x) => q = x,
+                        _ => break,
+                    }
+                }
+                matches!(&q.kind, EK::Addr(inner) if target(p, inner, idx))
+            }
+            _ => false,
+        }
+    }
+    /// The globals named by the text of an `asm`.
+    fn asm_words(p: &Program, text: &str, used: &mut HashSet<u32>) {
+        let words: HashSet<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+            .flat_map(|w| [w, w.split('.').next().unwrap_or(w)])
+            .collect();
+        used.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
+    }
+    /// Every global `e` uses other than as the object a store goes to.
+    fn walk(p: &Program, e: &Expr, used: &mut HashSet<u32>) {
+        match &e.kind {
+            EK::Global(g) => {
+                used.insert(*g);
+            }
+            EK::Assign(a, b) => {
+                let mut idx = Vec::new();
+                if target(p, a, &mut idx) {
+                    idx.into_iter().for_each(|i| walk(p, i, used));
+                } else {
+                    walk(p, a, used);
+                }
+                walk(p, b, used);
+                return;
+            }
+            EK::Asm(a) => asm_words(p, &a.template, used),
+            EK::AsmBlock(a) => asm_words(p, &a.name, used),
+            _ => {}
+        }
+        for x in e.children() {
+            walk(p, x, used);
+        }
+    }
+    // Units with a function the front end did not read.
+    let mut partial: HashSet<u16> = prog.unread_units.clone();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if f.unsupported.is_some() || f.opaque || f.asm.is_some() {
+            partial.extend(prog.func_unit.get(i).copied());
+            partial.extend(prog.func_def_unit.get(i).copied().flatten());
+        }
+    }
+    let mut used: HashSet<u32> = HashSet::new();
+    for f in &prog.funcs {
+        if let Some(body) = &f.body {
+            body.exprs().for_each(|e| walk(prog, e, &mut used));
+        }
+        if let Some(text) = &f.asm {
+            asm_words(prog, text, &mut used);
+        }
+    }
+    for g in &prog.globals {
+        for (_, sym, _) in g.init.iter().flat_map(|i| &i.relocs) {
+            if let SymRef::Global(i) = sym {
+                used.insert(*i);
+            }
+        }
+    }
+    for (_, text) in &prog.file_asm {
+        asm_words(prog, text, &mut used);
+    }
+    (0..prog.globals.len() as u32)
+        .filter(|&i| {
+            let g = &prog.globals[i as usize];
+            g.is_static
+                && g.defined
+                && !g.is_volatile
+                && !g.is_const
+                && !g.literal
+                && !used.contains(&i)
+                && !prog.pinned.contains(&i)
+                && !prog.attr_names.contains(&g.name)
+                && prog.global_unit.get(i as usize).is_some_and(|u| !partial.contains(u))
+        })
+        .collect()
 }
 
 /// The globals whose value the program can read: those with external linkage, those a function
@@ -1917,23 +2053,33 @@ impl<'a> CEnv<'a> {
                 || sym.strip_suffix(name).is_some_and(|r| r.ends_with('.'))
                 || sym.contains(&format!(".{name}."))
         };
-        let ghosts: HashSet<u32> = if image.relocatable {
-            (0..prog.globals.len())
-                .filter(|&i| {
-                    let g = &prog.globals[i];
-                    g.is_static
-                        && g.defined
-                        && !g.is_volatile
-                        && !g.is_const
-                        && global_addr[i].is_none()
-                        && prog.size_of(g.ty).is_some_and(|s| s > 0 && s <= 4096)
-                        && !image.symbols.iter().any(|s| may_name(&s.name, &g.name))
-                })
-                .map(|i| i as u32)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        // In a linked image, only the statics nothing can observe (see `write_only_statics`):
+        // other units' code is there too, and a static of the unit may be missing from the
+        // symbols (discarded local symbols) while it is still present.  Its stores are not
+        // compared either way, and that is sound only because nothing can read the object.
+        // Should the binary contain it after all (unnamed), its stores to it are stores the
+        // source does not make and are reported as a difference, as is a store anywhere else:
+        // only the source's stores go to the object's private place.
+        // (That needs the image to keep the local symbols of its units: an image without them,
+        // `-Wl,-x` or stripped, may hold such an object without any symbol for it, and its
+        // stores would be reported as differences that are none.  The objects are left
+        // unlocated there, as before.)
+        let write_only = write_only_statics(prog);
+        let local_symbols = image.relocatable || !image.owners.is_empty();
+        let ghosts: HashSet<u32> = (0..prog.globals.len())
+            .filter(|&i| {
+                let g = &prog.globals[i];
+                (image.relocatable || (local_symbols && write_only.contains(&(i as u32))))
+                    && g.is_static
+                    && g.defined
+                    && !g.is_volatile
+                    && !g.is_const
+                    && global_addr[i].is_none()
+                    && prog.size_of(g.ty).is_some_and(|s| s > 0 && s <= 4096)
+                    && !image.symbols.iter().any(|s| may_name(&s.name, &g.name))
+            })
+            .map(|i| i as u32)
+            .collect();
         // (In the order of the addresses, not of a hash map: each range becomes terms and a
         // precondition of every function, built in this order.)
         let mut ranges: Vec<(u32, u8, bool, i128, i128)> = static_ranges(prog, &escaping, &holders)
@@ -1958,9 +2104,11 @@ impl<'a> CEnv<'a> {
                     .then_some((i as u32, (global_addr[i]?, size)))
             })
             .collect();
+        let unobservable: HashSet<u32> = ghosts.intersection(&write_only).copied().collect();
         let mut env = CEnv {
             prog,
             ghosts,
+            unobservable,
             sealed,
             holders,
             ranges,
@@ -5531,7 +5679,8 @@ impl<'a> CExec<'a> {
                 if self.env.ghosts.contains(&g) {
                     // Initial contents: inputs of their own, named after the object so that a
                     // difference depending on them is recognised as such.
-                    let base = ctx.private_base(&format!("&{}#g{g}", gl.name));
+                    let tag = if self.env.unobservable.contains(&g) { 'u' } else { 'g' };
+                    let base = ctx.private_base(&format!("&{}#{tag}{g}", gl.name));
                     if self.consts_ready.insert(g) {
                         let size = self.prog().size_of(gl.ty).unwrap_or(0);
                         let mut off = 0u32;
@@ -5541,7 +5690,7 @@ impl<'a> CExec<'a> {
                                 2 | 3 => 2,
                                 _ => 1,
                             };
-                            let v = ctx.named_sym(&format!("&{}#g{g}@{off}", gl.name), n * 8);
+                            let v = ctx.named_sym(&format!("&{}#{tag}{g}@{off}", gl.name), n * 8);
                             let a = ctx.tm.add_const(base, off as u64);
                             ctx.mem_write(&mut self.mem, a, n, v);
                             off += n as u32;

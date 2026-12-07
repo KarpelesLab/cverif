@@ -87,7 +87,13 @@ reported as `INCONCLUSIVE`, not as a mismatch. An object with internal linkage
 that a relocatable object does not contain at all (the compiler deleted it, for
 example a static that is only ever written) is kept by the source side alone:
 its stores are not compared, and a result that depends on its contents is
-`UNSUPPORTED`.
+`UNSUPPORTED`. In a linked image the same holds for a static that nothing can
+observe, when the image has no symbol for it and keeps the local symbols of
+its units: the program only ever stores to it by name (never reads it, never
+takes its address otherwise, names it in no `asm`), it is neither `volatile`
+nor given an attribute such as `used`, `section` or `alias`, and every
+function of its unit was read. A store the binary makes anywhere else is
+still a difference.
 
 The C side records the conditions under which the program has defined
 behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds

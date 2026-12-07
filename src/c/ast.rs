@@ -785,6 +785,14 @@ pub struct Program {
     pub naked: std::collections::HashSet<Rc<str>>,
     /// File-scope `asm` statements: (location, text).
     pub file_asm: Vec<(Loc, String)>,
+    /// Objects declared with an attribute that lets the linker or code the unit does not show
+    /// see them (`used`, `section`, `retain`, `alias`, ...) or with an asm label, by global id.
+    pub(crate) pinned: std::collections::HashSet<u32>,
+    /// The strings in attributes of the program (`alias("x")`, `section(".s")`...): an object
+    /// of one of these names may be referred to by them.
+    pub(crate) attr_names: std::collections::HashSet<Rc<str>>,
+    /// Translation units with a function definition the front end could not read.
+    pub(crate) unread_units: std::collections::HashSet<u16>,
     /// Functions declared `__attribute__((cverif_constant_time))` (see `crate::ct`).
     pub constant_time: std::collections::HashSet<Rc<str>>,
     /// Parameters declared `__attribute__((cverif_secret))` in some declaration of the
