@@ -9873,14 +9873,20 @@ fn prove_loops(
         };
         allow(ctx);
         // An attempt from a whole path that was getting on when the budget ran out: the same
-        // attempt again, with an allowance as large as this stage's, before cutting at path
-        // prefixes (which mostly finds the same cut points or near ones, and begins again
-        // with them).  This one goes on where it stopped: the prover kept its answers, and
-        // the terms are those built before.  (The same attempt with the same cut points: a
-        // proof it gives is one like any other, with every obligation checked again.)  If it
-        // fails, this stage has its whole allowance still: an attempt nowhere near its end
-        // does not take what cutting at path prefixes needs.
+        // attempt again, before cutting at path prefixes (which mostly finds the same cut
+        // points or near ones, and begins again with them).  This one goes on where it
+        // stopped: the prover kept its answers, and the terms are those built before.  (The
+        // same attempt with the same cut points: a proof it gives is one like any other, with
+        // every obligation checked again.)  Its allowance is twice this stage's, as large as
+        // the loops had to begin with: its first rounds go again at a fraction of their cost,
+        // and the work is spent on the rounds it had not reached (gcc's `dict_update` at
+        // `-O2` needs a third more than this stage's).  If it fails, this stage has its whole
+        // allowance still: an attempt nowhere near its end does not take what cutting at path
+        // prefixes needs.
         if let Some(mut cuts) = starved.take() {
+            if whole.0 != u64::MAX {
+                ctx.set_budget(whole.0.max(ctx.work() + 2 * extra), whole.1, whole.2);
+            }
             let r = attempt(ctx, job, chains, pre, &mut cuts, 16);
             crate::workprof::note(|| {
                 format!(
