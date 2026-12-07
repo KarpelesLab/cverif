@@ -1,3 +1,5 @@
+//! Two shapes of MicroPython's code that the loop induction got wrong.
+//!
 //! A jump backwards that goes round no loop (`mp_binary_op` at gcc -Os): the preheader of the
 //! power loop `while (rhs_val > 0)`, which the binary tests once before it is entered (its
 //! loop tests only at the bottom), lies before the test that jumps to it, and the tail that
@@ -10,6 +12,15 @@
 //! gcc -Os's code for Cortex-M4 with its power arm rewritten in that shape: proved, and its
 //! mutants are not (the power's start, its value for a zero exponent, where it stops, what
 //! it squares).
+//!
+//! A variable set to one of two constants before a loop (`mp_obj_int_formatted`'s `char sign
+//! = '\0'; if (num < 0) sign = '-';`) that the binary stores as the constant it then holds
+//! (`if (sign && b > str) *--b = sign;` as a store of `'-'`): the invariant guessed from one
+//! path into the loop is refuted by the other, and the relation knew nothing of the variable,
+//! so the step after the loop stored an unknown where the binary stores `'-'`.  It is now
+//! guessed to be one of the two (`VFact::Either`), a guess the base case and the step check
+//! like every other.  Proved without cutting at joins, and the mutants are not: another
+//! character stored, the sign set for zero, the flag set by every round of the loop.
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -264,6 +275,69 @@ const POWER_MUTANTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// A prefix copied in front of a number and its sign (original code).
+const SIGN_C: &str = r#"char *f(char *b, const char *str, int num, const char *prefix)
+{
+    char sign = '\0';
+    if (num < 0)
+        sign = '-';
+    while (*prefix && b > str)
+        *--b = *prefix++;
+    if (sign && b > str)
+        *--b = sign;
+    return b;
+}
+"#;
+
+/// `SIGN_C` as gcc -Os gives `mp_obj_int_formatted` the sign: a register holding `'-'` or 0,
+/// tested after the loop, and the constant `'-'` stored.
+const SIGN_S: &str = r#"    .syntax unified
+    .cpu cortex-m0
+    .thumb
+    .text
+    .global f
+    .type f, %function
+    .thumb_func
+f:
+    push {r4, lr}
+    movs r4, #0
+    cmp r2, #0
+    bge .Lloop
+    movs r4, #45
+.Lloop:
+    ldrb r2, [r3]
+    cmp r2, #0
+    beq .Ldone
+    cmp r0, r1
+    bls .Ldone
+    adds r3, r3, #1
+    subs r0, r0, #1
+    strb r2, [r0]
+    b .Lloop
+.Ldone:
+    cmp r4, #0
+    beq .Lret
+    cmp r0, r1
+    bls .Lret
+    subs r0, r0, #1
+    movs r2, #45
+    strb r2, [r0]
+.Lret:
+    pop {r4, pc}
+    .size f, .-f
+"#;
+
+/// Changes to `SIGN_S` that make it differ from the source.
+const SIGN_MUTANTS: &[(&str, &str, &str)] = &[
+    ("a plus stored", "    movs r2, #45\n", "    movs r2, #43\n"),
+    ("the sign set for zero", "    bge .Lloop\n", "    bgt .Lloop\n"),
+    (
+        "the flag set in the loop",
+        "    strb r2, [r0]\n    b .Lloop\n",
+        "    strb r2, [r0]\n    movs r4, #45\n    b .Lloop\n",
+    ),
+];
+
 fn dir() -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops22");
     std::fs::create_dir_all(&d).unwrap();
@@ -341,4 +415,21 @@ fn a_power_loop_entered_by_a_jump_back_is_proved() {
 fn power_loop_mutants_are_not_proved() {
     let bad = proved_mutants("power", POWER_C, POWER_S, "cortex-m4", POWER_MUTANTS, true);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn a_sign_stored_as_the_constant_it_holds_is_proved() {
+    let Some((src, obj)) = build("sign", SIGN_C, SIGN_S, "cortex-m0") else {
+        return;
+    };
+    let s = check(&obj, &src, false);
+    assert!(matches!(s, Status::Proved), "{} {}", s.label(), s.detail());
+}
+
+#[test]
+fn sign_mutants_are_not_proved() {
+    for joins in [false, true] {
+        let bad = proved_mutants("sign", SIGN_C, SIGN_S, "cortex-m0", SIGN_MUTANTS, joins);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }

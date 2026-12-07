@@ -551,6 +551,15 @@ enum VFact {
     /// len2)`), where the binary keeps them unswapped and compares them only in ways that do
     /// not depend on their order (`len1 != len2`).
     Swap(VRef, VRef, T, T),
+    /// `a == x || a == y`, with `x` and `y` constants: a variable the source sets to one of two
+    /// values before the loop and does not move in it (`char sign = '\0'; if (num < 0) sign =
+    /// '-';`), where the binary, which keeps whether it is set in a register, stores the
+    /// constant it knows the variable then holds (`if (sign) *--b = sign;` as a store of
+    /// `'-'`).  An invariant of one value is refuted by the arrivals of the other path; the
+    /// relation then knows nothing of the variable without this.  Sound as every fact: only
+    /// assumed at the start of a step, and checked at every arrival of the base case and of
+    /// every step (an arrival with a third value refutes it, and the round proves nothing).
+    Either(VRef, T, T),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4976,6 +4985,14 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let swapped = ctx.tm.and(ay, bx);
             ctx.tm.or(same, swapped)
         }
+        VFact::Either(a, x, y) => {
+            let a = val(a);
+            if ctx.tm.width(a) != ctx.tm.width(x) || ctx.tm.width(a) != ctx.tm.width(y) {
+                return ctx.tm.fals();
+            }
+            let (ax, ay) = (ctx.tm.eq(a, x), ctx.tm.eq(a, y));
+            ctx.tm.or(ax, ay)
+        }
     }
 }
 
@@ -5273,6 +5290,9 @@ fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T]
     }
     out
 }
+
+/// Most `VFact::Either` guesses a cut point makes.
+const EITHER_MAX: usize = 4;
 
 /// Most `VFact::Sum` guesses a cut point starts with.
 const SUMS: usize = 4;
@@ -6138,6 +6158,24 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     cut.grew = true;
                 }
             }
+        }
+    }
+    // A location whose invariant, a constant, is refuted by an arrival where it holds another
+    // constant: one of the two (see `VFact::Either`).  Guessed once, at the arrival that
+    // refutes the invariant, and checked from this arrival on like every fact of the
+    // relation (the round is repeated with it); a third value refutes it in turn.
+    for &(a, va, ga) in &lost {
+        if ctx.tm.as_const(va).is_none() || ctx.tm.as_const(ga).is_none() || va == ga {
+            continue;
+        }
+        let f = VFact::Either(a, va, ga);
+        if !cut.vfacts.contains(&f) && cut.vfacts.iter().filter(|f| matches!(f, VFact::Either(..))).count() < EITHER_MAX
+        {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    one of two: {f:?}");
+            }
+            cut.vfacts.push(f);
+            cut.grew = true;
         }
     }
     // (Values the step takes for older than the locals visible to external code: see

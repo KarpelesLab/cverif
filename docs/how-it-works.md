@@ -694,7 +694,10 @@ two parts it adds after the loop where the source added them before it (the
 old total and the pad as it was, where the source counts the pad in before
 printing it), two variables the source swaps on some paths into the loop
 that the binary keeps unswapped (equal to the two values of the first
-arrival, in one order or the other), or what the code before the
+arrival, in one order or the other), a variable the source sets to one of two
+constants before the loop and leaves alone in it (a sign, `'\0'` or `'-'`, that
+the binary keeps as whether it is set and stores as the constant `'-'`: one of
+the two values the arrivals of the paths into the loop gave it), or what the code before the
 loop tested or assumed of the function's inputs alone (that the pointer it stored
 through before the loop is apart from the fields of a global the loop reads,
 or from the constants the loop looks up: without that, every read of the
