@@ -3818,6 +3818,10 @@ fn build_cut_in(
         }
     }
     let mut asks = 0;
+    // (questions asked for the constants a path pins a location to, apart: the questions of
+    // the other kinds about the locations before, a pointer walking an array, may use up
+    // `asks`)
+    let mut pin_asks = 0;
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut const_asks = 0;
@@ -3836,15 +3840,28 @@ fn build_cut_in(
             l.cands.push(Cand::Inv(mv1[i]));
             // (A term the path pins to a constant: the result of a test kept to be returned
             // later, `false` on the way into the loop.  The term itself is a value of the path
-            // explored, an event's result, which the next arrival does not have.)
+            // explored, an event's result, which the next arrival does not have.  That
+            // result may be the whole value: gcc -O2 enters a loop straight from the exit of
+            // the one before, a register still holding the volatile read whose test left it,
+            // `0` on that way, and stores that register in the loop as the source's `0`.
+            // Symbols the function was entered with are not asked about: a test pinning one
+            // is rare, and there are many of them.  The constant is a guess like every
+            // candidate, which the base case and the step check at every arrival.)
+            let event = match ctx.tm.node(mv1[i]) {
+                Node::Sym(id) => {
+                    let n = ctx.tm.sym_name(*id);
+                    n.starts_with("vol") || n.starts_with("ret")
+                }
+                _ => true,
+            };
             if ctx.tm.as_const(mv1[i]).is_none()
-                && asks < 64
+                && pin_asks < 32
                 && let Some(env) = &ex.env
-                && !matches!(ctx.tm.node(mv1[i]), Node::Sym(_))
+                && event
             {
                 let k = ctx.tm.eval(mv1[i], env, &mut HashMap::new());
                 let k = ctx.tm.konst(w, k);
-                asks += 1;
+                pin_asks += 1;
                 if same_on_path(ctx, ex, mv1[i], k) {
                     l.cands.push(Cand::Inv(k));
                 }
@@ -9521,6 +9538,39 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
     }
 }
 
+/// The bounds on source variables (`VFact::AtMost`) guessed at one cut point of a plan, guessed
+/// at every other cut point of the plan that has the variable among its locations.  A bound
+/// that a later loop needs (a count the binary keeps scaled by the element size, the scaled
+/// end compared with a pointer) is guessed only at that loop's cut, from the relations found
+/// there, but it can only be proved there if the loops before carry it: the arrival at the
+/// later loop comes from a step of the one before, which starts from that one's relation
+/// alone.  (gcc -Os keeps `m + 4 * n` as the end of the fifth of nine loops over `m[0..n]`;
+/// without `n <= 0x3fffffff` at the fourth, the step from the fourth leaves the source in the
+/// fifth and the binary past it, `4 * n` wrapping round to 0.)  Like every fact, a guess the
+/// base case and the step prove, dropped where an arrival refutes it.
+fn share_bounds(cuts: &mut [Cut]) {
+    let mut found: Vec<(Place, u64)> = Vec::new();
+    for cut in cuts.iter() {
+        for f in &cut.vfacts {
+            if let VFact::AtMost(VRef::C(j), k) = *f
+                && !found.contains(&(cut.c_locs[j].place, k))
+            {
+                found.push((cut.c_locs[j].place, k));
+            }
+        }
+    }
+    for cut in cuts.iter_mut() {
+        for &(place, k) in &found {
+            if let Some(j) = cut.c_locs.iter().position(|l| l.place == place) {
+                let f = VFact::AtMost(VRef::C(j), k);
+                if !cut.vfacts.contains(&f) {
+                    cut.vfacts.push(f);
+                }
+            }
+        }
+    }
+}
+
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
 fn prove_loops(
     ctx: &mut Ctx,
@@ -9676,8 +9726,10 @@ fn prove_loops(
                         None => whole = false,
                     }
                 }
+                let mut front = 0;
                 if leading {
                     plans.insert(0, first.clone());
+                    front += 1;
                 }
                 // (Only where it pairs a loop otherwise: without a loop of the other alone, it
                 // is that plan with a loop the step must go round without a cut point.)
@@ -9685,6 +9737,45 @@ fn prove_loops(
                 if whole && !inner.is_empty() && !(leading && inner.iter().all(|p| first.contains(p))) {
                     plans.retain(|p| !same(p, &inner));
                     plans.insert(0, inner);
+                    front += 1;
+                }
+                // Loops that are copies of one another (the same loop written several times
+                // over, one after the other): the right cut of each is at the same block of
+                // its body, at an address of the same kind, which the combinations below,
+                // truncated, reach only for the first two pairings of the first loop.  So
+                // with three loops or more, all with as many cut blocks, for each of the
+                // first loop's likeliest pairings, the best-ranked pairing of every other
+                // loop like it (its block in the same place among the loop's cut blocks, its
+                // address the target of a backward jump or not as that one's), right after
+                // the likeliest plans.  (gcc -O2 makes `for (j = n - 1; j >= 0; j--)` loops
+                // tested at the bottom, where the loop test before the store, which ranks
+                // first, goes with the source's block after it; gcc -Os tests the last loop
+                // at the target of its backward jump, which ranks first there.  Only where to
+                // cut: the plan is checked as every other.)
+                let mine: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
+                let width = mine.first().map_or(0, |&i| loops[i].cands.len());
+                if mine.len() >= 3 && mine.iter().all(|&i| loops[i].cands.len() == width) {
+                    let kind = |i: usize, p: &Pair| {
+                        let place = loops[i].cands.iter().position(|&b| b == p.block);
+                        (place, ex.back.contains(&p.pc), p.lead, p.ratio, p.sync)
+                    };
+                    for t in by_loop[mine[0]].iter().take(4) {
+                        let want = kind(mine[0], t);
+                        let mut diag: Vec<Pair> = Vec::new();
+                        for &i in &mine {
+                            if let Some(&p) = by_loop[i]
+                                .iter()
+                                .find(|p| kind(i, p) == want && diag.iter().all(|q| q.pc != p.pc && q.block != p.block))
+                            {
+                                diag.push(p);
+                            }
+                        }
+                        if diag.len() == mine.len() && !plans[..front].iter().any(|p| same(p, &diag)) {
+                            plans.retain(|p| !same(p, &diag));
+                            plans.insert(front, diag);
+                            front += 1;
+                        }
+                    }
                 }
                 let mut combos: Vec<Vec<Pair>> = vec![Vec::new()];
                 for pairs in &per_loop {
@@ -9763,6 +9854,7 @@ fn prove_loops(
                     note(f, &mut worst);
                     continue;
                 }
+                share_bounds(&mut cuts);
                 if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                     for cut in &cuts {
                         show_cut(ctx, cut);

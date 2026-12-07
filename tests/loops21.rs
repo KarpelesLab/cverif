@@ -8,6 +8,20 @@
 //! assembly (the issue's binary and its nine-loop variant) and built by clang: proved, and no
 //! mutant proved (a loop's stored value wrong, a loop's bound off by one, two loops swapped).
 //!
+//!
+//! gcc -O2 enters each loop but the first straight from the exit of the one before, without
+//! testing `n - 1 >= 0` again, and the value it stores there is the register holding the last
+//! value the loop before read, which the test that left that loop forced to the constant the
+//! source stores (`0` or `0xffffffff`): at the loop head that register is a term of a
+//! volatile read on the path the relation was guessed from, the constant on every path.  The
+//! loop test the bottom-tested loop makes before the store ranks first among its pairings,
+//! though it goes with the source's block after the store; with three loops or more the
+//! pairings of the loops' bodies were not among the plans tried.  gcc -Os keeps `m + 4 * n` as
+//! the end of a loop counting up, whose bound `n <= 0x3fffffff` the loops before must carry.
+//! Built by gcc at -O2 and -Os for Cortex-M4 and M0, and the gcc -O2 shape checked in as
+//! assembly with a mutant of its own: a loop storing one more than the constant the test
+//! forced.
+//!
 //! The tests skip themselves when a cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -30,6 +44,94 @@ enum Mutant {
     Bound,
     /// The two loops before the last one swapped.
     Swap,
+    /// The loop before the last one stores one more than the value the test that left the
+    /// loop before it forced (the gcc -O2 shape only, see `program_o2`).
+    Forced,
+}
+
+/// The source of `f` with `n` loops, those of `ups` counting up, as changed by `mutant` (the
+/// source of a binary built by a compiler; `Forced` is a mutant of the assembly only).
+fn source(n: usize, ups: &[usize], mutant: Mutant) -> String {
+    let bound = (0..n - 1).filter(|k| !ups.contains(k)).max();
+    let mut loops: Vec<String> = Vec::new();
+    for k in 0..n {
+        let (exp, mut new) = if k % 2 == 0 {
+            ("0u", "0xffffffffu")
+        } else {
+            ("0xffffffffu", "0u")
+        };
+        if mutant == Mutant::Store && k == n - 2 {
+            new = exp;
+        }
+        let up = ups.contains(&k);
+        let v = if up { "i" } else { "j" };
+        let mut c = if up {
+            String::from("    for (i = 0; i < n; i++) {\n")
+        } else if mutant == Mutant::Bound && Some(k) == bound {
+            String::from("    for (j = n - 1; j >= 1; j--) {\n")
+        } else {
+            String::from("    for (j = n - 1; j >= 0; j--) {\n")
+        };
+        let _ = write!(
+            c,
+            "        if (m[{v}] != {exp})\n            return 1;\n        m[{v}] = {new};\n    }}\n"
+        );
+        loops.push(c);
+    }
+    if mutant == Mutant::Swap {
+        loops.swap(n - 3, n - 2);
+    }
+    let mut c = String::from(
+        "#include <stdint.h>\nint f(volatile uint32_t *m, uint32_t n)\n{\n    uint32_t i;\n    int j;\n\n",
+    );
+    for l in loops {
+        c.push_str(&l);
+    }
+    c.push_str("    return 0;\n}\n");
+    c
+}
+
+/// The binary (Thumb-2 assembly, Cortex-M4) of `f` with `n` loops counting down, in the shape
+/// gcc -O2 gives it: `n - 1 >= 0` tested once, each loop after the first entered straight
+/// from the exit of the one before, storing the register that holds the last value the loop
+/// before read, which its test forced to the value this one stores.
+fn program_o2(n: usize, mutant: Mutant) -> String {
+    let mut s = String::from(
+        "    .syntax unified\n    .cpu cortex-m4\n    .thumb\n    .text\n    .global f\n    .type f, %function\n    .thumb_func\nf:\n    push {r4, r5, r6, lr}\n    subs r6, r1, #1\n    bmi .Lzero\n    mov.w r5, #-1\n",
+    );
+    let mut chunks: Vec<String> = Vec::new();
+    for k in 0..n {
+        // (the register this loop reads into, and the one it stores: the loop before's)
+        let (read, kept) = if k % 2 == 0 { ("r4", "r5") } else { ("r5", "r4") };
+        let test = if k % 2 == 0 { "cmp" } else { "cmn" };
+        let test = format!("{test} {read}, #{}", if k % 2 == 0 { 0 } else { 1 });
+        let mut stored = kept;
+        if mutant == Mutant::Store && k == n - 2 {
+            stored = read;
+        }
+        let back = if mutant == Mutant::Bound && k == n - 2 {
+            "bgt"
+        } else {
+            "bpl"
+        };
+        let mut a = String::new();
+        if mutant == Mutant::Forced && k == n - 2 {
+            let _ = writeln!(a, "    adds {kept}, {kept}, #1");
+        }
+        let _ = write!(
+            a,
+            "    mov r2, r6\n.Lb{k}:\n    ldr.w {read}, [r0, r2, lsl #2]\n    {test}\n    bne .Lfail\n    str.w {stored}, [r0, r2, lsl #2]\n    subs r2, r2, #1\n    {back} .Lb{k}\n"
+        );
+        chunks.push(a);
+    }
+    if mutant == Mutant::Swap {
+        chunks.swap(n - 3, n - 2);
+    }
+    for a in chunks {
+        s.push_str(&a);
+    }
+    s.push_str(".Lzero:\n    movs r0, #0\n    pop {r4, r5, r6, pc}\n.Lfail:\n    movs r0, #1\n    pop {r4, r5, r6, pc}\n    .size f, .-f\n");
+    s
 }
 
 /// The source and the binary (Thumb assembly) of `f`, of `n` loops, those of `ups` counting up.
@@ -182,6 +284,124 @@ fn sequential_counting_loop_mutants_are_not_proved() {
     for &(n, ups) in SHAPES {
         for mutant in [Mutant::Store, Mutant::Bound, Mutant::Swap] {
             let Some((src, obj)) = build(n, ups, mutant) else {
+                return;
+            };
+            let s = check(&obj, &src);
+            if !matches!(s, Status::Mismatch(..)) {
+                bad.push(format!("{n} loops, {mutant:?}: {} {}", s.label(), s.detail()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The gcc -O2 shape (`program_o2`) of `n` loops, changed by `mutant`, assembled with its
+/// source; `None` when the toolchain is missing.
+fn build_o2(n: usize, mutant: Mutant) -> Option<(PathBuf, PathBuf)> {
+    let tag = format!("o2-{n}-{mutant:?}-{}", std::process::id());
+    let src = dir().join(format!("f-{tag}.c"));
+    let asm = dir().join(format!("f-{tag}.s"));
+    let obj = asm.with_extension("o");
+    std::fs::write(&src, source(n, &[], Mutant::None)).unwrap();
+    std::fs::write(&asm, program_o2(n, mutant)).unwrap();
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m4", "-mthumb", "-c", "-o"])
+            .arg(&obj)
+            .arg(&asm),
+        "arm-none-eabi-gcc",
+    )?;
+    Some((src, obj))
+}
+
+/// `f` of `n` loops (those of `ups` counting up) changed by `mutant`, built by gcc for
+/// `cpu` with `opt`, with the source unchanged; `None` when the compiler is missing.
+fn build_gcc(n: usize, ups: &[usize], mutant: Mutant, cpu: &str, opt: &str) -> Option<(PathBuf, PathBuf)> {
+    let tag = format!("gcc-{n}-{mutant:?}-{cpu}{opt}-{}", std::process::id());
+    let src = dir().join(format!("{tag}.c"));
+    let built = dir().join(format!("{tag}-built.c"));
+    let obj = built.with_extension("o");
+    std::fs::write(&src, source(n, ups, Mutant::None)).unwrap();
+    std::fs::write(&built, source(n, ups, mutant)).unwrap();
+    toolchain::compile_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .arg(format!("-mcpu=cortex-{cpu}"))
+            .args(["-mthumb", opt, "-ffreestanding", "-c"])
+            .arg(&built)
+            .arg("-o")
+            .arg(&obj),
+        &format!("arm-none-eabi-gcc-{cpu}{opt}"),
+    )?;
+    Some((src, obj))
+}
+
+/// The builds by gcc checked.
+const GCC: &[(&str, &str)] = &[("m4", "-O2"), ("m4", "-Os"), ("m0", "-O2"), ("m0", "-Os")];
+
+#[test]
+fn sequential_counting_loops_built_by_gcc_are_proved() {
+    let mut bad = Vec::new();
+    for &(n, ups) in [(2, &[][..])].iter().chain(SHAPES) {
+        for &(cpu, opt) in GCC {
+            let Some((src, obj)) = build_gcc(n, ups, Mutant::None, cpu, opt) else {
+                return;
+            };
+            let s = check(&obj, &src);
+            if !matches!(s, Status::Proved) {
+                bad.push(format!("{n} loops, {cpu} {opt}: {} {}", s.label(), s.detail()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn sequential_counting_loop_mutants_built_by_gcc_are_not_proved() {
+    let mut bad = Vec::new();
+    for &(n, ups) in SHAPES {
+        for &(cpu, opt) in GCC {
+            for mutant in [Mutant::Store, Mutant::Bound, Mutant::Swap] {
+                let Some((src, obj)) = build_gcc(n, ups, mutant, cpu, opt) else {
+                    return;
+                };
+                let s = check(&obj, &src);
+                if !matches!(s, Status::Mismatch(..)) {
+                    bad.push(format!(
+                        "{n} loops, {cpu} {opt}, {mutant:?}: {} {}",
+                        s.label(),
+                        s.detail()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn sequential_counting_loops_in_the_gcc_o2_shape_are_proved() {
+    let mut bad = Vec::new();
+    for n in [2, 4, 9] {
+        let Some((src, obj)) = build_o2(n, Mutant::None) else {
+            return;
+        };
+        let s = check(&obj, &src);
+        if !matches!(s, Status::Proved) {
+            bad.push(format!("{n} loops: {} {}", s.label(), s.detail()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn sequential_counting_loop_mutants_in_the_gcc_o2_shape_are_not_proved() {
+    let mut bad = Vec::new();
+    for n in [2, 4, 9] {
+        for mutant in [Mutant::Store, Mutant::Bound, Mutant::Swap, Mutant::Forced] {
+            if mutant == Mutant::Swap && n < 3 {
+                continue;
+            }
+            let Some((src, obj)) = build_o2(n, mutant) else {
                 return;
             };
             let s = check(&obj, &src);
