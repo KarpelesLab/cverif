@@ -84,6 +84,38 @@ pub fn new_term(n: &crate::term::Node) {
 
 thread_local! {
     static P: RefCell<Prof> = RefCell::new(Prof::default());
+    /// The profiles (and notes) of the functions whose verification is under way on this
+    /// thread, outermost first: a function may verify another (a callee) before it is done.
+    static SAVED: RefCell<Vec<(Prof, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The profile of the function being verified, set aside while that of another is taken.
+pub struct Scope(());
+
+/// Start the profile of a function, or of a run with a context of its own (`None` when
+/// profiling is off): what the function whose verification is under way has gathered is set
+/// aside, and comes back, labels and marks included, when the returned value is dropped
+/// (after `dump`, or with what the run gathered thrown away).  Without this, a callee
+/// verified in the same thread would print and reset the caller's profile, and a run with
+/// counters of its own (what a routine keeps, `code_keeps`) would move the marks: the
+/// caller's remaining work would lose its labels or be counted twice.
+pub fn begin() -> Option<Scope> {
+    if !enabled() {
+        return None;
+    }
+    let prof = P.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    SAVED.with(|s| s.borrow_mut().push((prof, notes)));
+    Some(Scope(()))
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some((prof, notes)) = SAVED.with(|s| s.borrow_mut().pop()) {
+            P.with(|p| *p.borrow_mut() = prof);
+            NOTES.with(|n| *n.borrow_mut() = notes);
+        }
+    }
 }
 
 fn charge(p: &mut Prof, terms: u64, props: u64) {

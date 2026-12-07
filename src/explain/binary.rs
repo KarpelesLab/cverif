@@ -189,6 +189,8 @@ impl Default for Budget {
 /// memory and the calls made.  Calls and jumps that leave `[start, end)` are events (their
 /// results are fresh unknowns); `true` in the result says that not every path was explored.
 pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncDetail, bool) {
+    // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
+    let _prof = crate::workprof::begin();
     let mut ctx = Ctx::new(budget.limits);
     ctx.set_budget(budget.work_limit, 20_000_000, Some(Instant::now() + budget.time_limit));
     ctx.prover.rom = image

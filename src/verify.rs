@@ -930,6 +930,8 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
         // A stub makes no decision: the run stops at the first branch that needs one (a
         // small function with a loop over its inputs would otherwise be followed round the
         // loop with a solver call per iteration and no budget).
+        // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
+        let _prof = crate::workprof::begin();
         let mut ctx = Ctx::new(Limits {
             max_depth: 0,
             max_steps: 256,
@@ -1160,6 +1162,8 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
     let Some(end) = image.func_at(addr).map(|s| addr.wrapping_add(s.size.max(2))) else {
         return 0;
     };
+    // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
+    let _prof = crate::workprof::begin();
     let mut ctx = Ctx::new(Limits {
         max_depth: 12,
         max_steps: 2_000,
@@ -7719,6 +7723,8 @@ fn verify_attempt(
     self_model: bool,
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
+    // (`CVERIF_WORKPROF`: this function's profile, apart from that of a caller under way.)
+    let _prof = crate::workprof::begin();
     COPIES.with(|c| {
         *c.borrow_mut() = (env.copies.iter())
             .flat_map(|(&a, &f)| [Some(a), env.func_addr[f as usize]].map(|x| (x, f)))
