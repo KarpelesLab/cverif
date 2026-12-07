@@ -4502,3 +4502,55 @@ fn atomic_qualified_objects() {
     assert!(e.contains("layout"), "{e}");
     let _ = std::fs::remove_file(&layout);
 }
+
+/// An element of an array that is a member of a structure, accessed through a subscript,
+/// lies within that array (C11 6.5.6p8, J.2), so GCC keeps the count that follows the array
+/// in a register across a store through `items[count]` (#98: OneKey's
+/// `check_file_contents`).  That store aliased the count at the index one past the end, and
+/// the difference the source then showed was put down to the order of the arguments of the
+/// `strncpy` before it.  Wrong binaries are still differences: the count read once before a
+/// call that may change it, a wrong value for the last element, a trailing array (the
+/// struct hack) taken for one that ends where it is declared to.
+#[test]
+fn subscript_of_an_inner_array() {
+    let src = corpus("subscript.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let clang = cc.name == "clang";
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(r.funcs.len(), 4, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            // (2: the call first, then the count, which the C standard allows as well.  clang
+            // then keeps the count across `strncpy` into the global, which the model of
+            // `strncpy` into memory of the world does not say it may.)
+            for (m, victim, wrong) in [
+                ("1", "add_item", true),
+                ("2", "add_item", false),
+                ("3", "put", true),
+                ("4", "poke", true),
+            ] {
+                if m == "2" && clang {
+                    continue;
+                }
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                let st = &func(&r, victim).status;
+                assert!(
+                    if wrong {
+                        matches!(st, Status::Mismatch(_))
+                    } else {
+                        *st == Status::Proved
+                    },
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

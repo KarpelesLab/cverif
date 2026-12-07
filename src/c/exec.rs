@@ -3230,6 +3230,44 @@ fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
         || rx == ry
 }
 
+/// The size in bytes of the array `arr` (the operand of the `&` an array decays through),
+/// where it is a member of a structure that some other member follows and `es` is the size
+/// of its elements: an element of it that is accessed (`s.a[i]`, `p->a[i].m`) lies within
+/// it.  `a[i]` is `*(a + i)`, and pointer arithmetic on a pointer to an element of an array
+/// object stays within that array or one past its end, the result one past the end not to
+/// be dereferenced (C11 6.5.6p8); "an array subscript is out of range, even if an object is
+/// apparently accessible with the given subscript" is undefined (J.2).  So where the access
+/// is defined it is within the array, which is what `check_bounds` then assumes, a condition
+/// for defined behaviour (it restricts the executions compared, never what the binary must
+/// do in one).  GCC relies on it: in `s.a[s.n].x = v; s.n++;` it keeps `s.n` in a register
+/// across the store, `s.a[s.n]` being no part of `s.n` (#98).
+///
+/// Not for a trailing array (no member after it), which GCC and clang treat as possibly
+/// flexible (`-fstrict-flex-arrays=0`, their default: the struct hack), nor for a member of
+/// a union, nor for an array of unknown size; nor where the pointer does not step by whole
+/// elements (a cast between: `(char *)s.a + k` is left as it was).
+fn inner_array_size(p: &Program, arr: &Expr, es: u32) -> Option<u32> {
+    let EK::Member(rec, off) = &arr.kind else { return None };
+    let Type::Array(elem, Some(n)) = *p.ty(p.unqual(arr.ty)) else {
+        return None;
+    };
+    let size = p.size_of(arr.ty)?;
+    if es == 0 || p.size_of(elem)? != es || n.checked_mul(es)? != size || size == 0 {
+        return None;
+    }
+    let Type::Record(r) = *p.ty(p.unqual(rec.ty)) else {
+        return None;
+    };
+    let rec = &p.records[r as usize];
+    // (A member after the array: one at or past its end that has storage.)
+    let end = off.checked_add(size)?;
+    let followed = rec
+        .fields
+        .iter()
+        .any(|f| f.offset >= end && (f.bits.is_some_and(|(_, w)| w > 0) || p.size_of(f.ty).is_some_and(|s| s > 0)));
+    (!rec.is_union && rec.complete && followed).then_some(size)
+}
+
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
 fn access_base(e: &Expr) -> TypeId {
@@ -3647,6 +3685,10 @@ pub struct CExec<'a> {
     /// The pointer `pointer` evaluates next is formed as a value (`&a[i]`, `p + i`), not
     /// only dereferenced: see the count with a sign in `pointer`.  Taken by `pointer`.
     forming: bool,
+    /// The pointer `pointer` evaluates next is the operand of a `*` whose lvalue is accessed
+    /// (not under `&`): a subscript of an inner array stays within it (see
+    /// `inner_array_size`).  Taken by `pointer`.
+    subscript: bool,
     /// The address of the lvalue `*p` (or a member of it) evaluated last and the value `p` was
     /// computed from by pointer arithmetic: the access about to be made lies in the object that
     /// value points into (see `whole_object_access`).  Taken by the access.
@@ -4377,6 +4419,7 @@ impl<'a> CExec<'a> {
             deref_roots: Vec::new(),
             ptr_root: None,
             forming: false,
+            subscript: false,
             access_root: None,
             accesses: Vec::new(),
             pending_masks: Vec::new(),
@@ -5805,6 +5848,8 @@ impl<'a> CExec<'a> {
             }
             EK::Deref(ptr) => {
                 self.ptr_root = None;
+                // (Under `&` the lvalue is not accessed: `&s.a[n]` is one past the end.)
+                self.subscript = !self.forming;
                 let (a, bounds) = self.pointer(ctx, ptr)?;
                 let root = self.ptr_root.take();
                 let a = ctx.settle(a)?;
@@ -5934,6 +5979,7 @@ impl<'a> CExec<'a> {
     /// Evaluate a pointer-valued expression, tracking the object it points into when that is syntactically evident.
     fn pointer(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
         let forming = std::mem::take(&mut self.forming);
+        let subscript = std::mem::take(&mut self.subscript);
         match &e.kind {
             EK::Addr(lv) => {
                 // Taking an address does not access the object.
@@ -5966,8 +6012,16 @@ impl<'a> CExec<'a> {
             EK::PtrAdd(ptr, idx, es) => {
                 // (`(p + i) + j` forms `p + i` too.)
                 self.forming = forming;
-                let (pv, bounds) = self.pointer(ctx, ptr)?;
+                let (pv, mut bounds) = self.pointer(ctx, ptr)?;
                 self.forming = false;
+                // An element of an array that is a member of a structure, accessed: the
+                // access lies within that array, not merely within the structure.
+                if subscript
+                    && let EK::Addr(arr) = &ptr.kind
+                    && let Some(size) = inner_array_size(self.prog(), arr, *es)
+                {
+                    bounds = Some((pv, size));
+                }
                 let root = self.ptr_root.take();
                 let iv = self.eval(ctx, idx)?;
                 // (The count may itself have evaluated pointers.)
