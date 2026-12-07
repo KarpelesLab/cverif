@@ -10583,6 +10583,76 @@ fn prove_loops(
     };
     let saved = (ctx.limits, ctx.seg);
     let work0 = ctx.work();
+    // The stage that cuts every loop where a path *prefix* shows it going round once.
+    // (A function too large for a whole path has used the budget looking for one: this
+    // stage has half as much again, a fixed amount of work like the rest.)
+    let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+    let extra = whole.0.saturating_sub(work0) / 2;
+    let allow = |ctx: &mut Ctx, renew: bool| {
+        if whole.0 != u64::MAX {
+            ctx.set_budget(whole.0.max(ctx.work() + extra), whole.1, whole.2);
+            ctx.prover.forget_unknown();
+            if renew {
+                // (with a solver that holds none of the circuits of the attempts before:
+                // this stage's questions do not pay for theirs)
+                ctx.prover.renew();
+            }
+        }
+    };
+    let prefix_stage = |ctx: &mut Ctx| {
+        crate::workprof::note(|| format!("P@{}", ctx.work()));
+        // (With a solver of the samples' own made afresh, as the function's is (see `allow`):
+        // which path a steered prefix takes is the model of that solver, which depends on
+        // every question it was asked before; those of the attempts that failed are not to
+        // decide which cut points this stage finds.)
+        ctx.sample_prover = None;
+        ctx.prof_enter(|| "prefix-stage".into());
+        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
+            let mut all = cuts.clone();
+            let r = attempt(ctx, job, chains, pre, &mut all, 16);
+            if r.is_err() {
+                for mut all in prefix_more(ctx, job, chains, pre, &loops, range, &cuts, more) {
+                    if ctx.check_deadline().is_err() {
+                        break;
+                    }
+                    match attempt(ctx, job, chains, pre, &mut all, 16) {
+                        Ok(proof) => return Ok(proof),
+                        Err(e) if debug => eprintln!("loop proof with other cuts from path prefixes failed: {e:?}"),
+                        Err(_) => {}
+                    }
+                }
+            }
+            // (A cut point paired wrongly spoils the others: then each alone, those of loops
+            // of callees too, whose prefixes are the least reliable.)
+            if r.is_err() && cuts.len() >= 2 && cuts.iter().any(|c| c.c_block >> CHAIN_SHIFT != 0) {
+                for (i, cut) in cuts.iter().enumerate().take(3) {
+                    if ctx.check_deadline().is_err() {
+                        break;
+                    }
+                    let mut one = vec![cut.clone()];
+                    match attempt(ctx, job, chains, pre, &mut one, 16) {
+                        Ok(proof) => return Ok(proof),
+                        Err(e) if debug => eprintln!("loop proof with cut {i} from a path prefix failed: {e:?}"),
+                        Err(_) => {}
+                    }
+                }
+            }
+            r
+        });
+        ctx.prof_exit();
+        crate::workprof::note(|| {
+            let how = match &r {
+                None => "none".to_string(),
+                Some(Ok(_)) => "ok".to_string(),
+                Some(Err(e)) => e.code.to_string(),
+            };
+            format!("P{how}@{}", ctx.work())
+        });
+        if debug && let Some(Err(e)) = &r {
+            eprintln!("loop proof with cuts from path prefixes failed: {e:?}");
+        }
+        r
+    };
     let result = (|| {
         // A short path through the loops first; a long one if that is not enough (unrolled
         // loops only show their period after several iterations).
@@ -10593,9 +10663,13 @@ fn prove_loops(
         let mut tried: Vec<Vec<Pair>> = Vec::new();
         // The budget ran out in the attempts of those plans.
         let mut spent = false;
-        // The cut points of the last attempt that ran out of budget (not one that failed):
-        // resumed first with the allowance of the stage that cuts at path prefixes.
-        let mut starved: Option<Vec<Cut>> = None;
+        // The cut points of the first attempt that ran out of budget (not one that failed),
+        // the likeliest of those stopped at their allowance (see below): resumed first with
+        // the allowance of the stage that cuts at path prefixes.
+        // (with whether it was stopped at the allowance of one plan, see below)
+        let mut starved: Option<(Vec<Cut>, bool)> = None;
+        // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
+        let mut early = false;
         // The plans from a whole path not attempted when the budget ran out, with the paths
         // their cut points are built from.
         let mut leftover = None;
@@ -10770,16 +10844,64 @@ fn prove_loops(
                     side: &side,
                     by_loop: &by_loop,
                 };
-                match try_plan(ctx, job, chains, pre, (&loops, &sizes), deferred, &plan, &from) {
+                // A plan's attempts, after the first plan's and where other plans come after
+                // them, get at most half the budget the induction started with (`extra`): an
+                // attempt that neither succeeds nor fails soon (a step whose paths each go
+                // round the loop once more, with relations refuted one round at a time) would
+                // otherwise take the whole budget, and whether the plans after it are tried
+                // at all would depend on whether it happens to end before the budget does, so
+                // that a higher work limit could prove less.  A plan stopped there is resumed
+                // at the end like any other that ran out of budget (`starved`).  (Only the
+                // order in which cut points are tried: every attempt is checked as any other.)
+                let lim = (ctx.work_limit, ctx.max_terms, ctx.deadline);
+                let capped = lim.0 != u64::MAX && k < plans.len() && tried.len() > 1;
+                if capped {
+                    ctx.set_budget(lim.0.min(ctx.work().saturating_add(extra)), lim.1, lim.2);
+                }
+                let r = try_plan(ctx, job, chains, pre, (&loops, &sizes), deferred, &plan, &from);
+                if capped {
+                    ctx.set_budget(lim.0, lim.1, lim.2);
+                    // (what was given up on under the smaller budget is asked again)
+                    ctx.prover.forget_unknown();
+                }
+                match r {
                     Ok(proof) => return Some(proof),
                     Err((e, fresh)) => {
                         if debug {
                             eprintln!("loop proof with cuts {plan:x?} failed: {e:?}");
                         }
-                        if e.code == "budget" {
-                            starved = Some(fresh);
+                        if e.code == "budget" && starved.is_none() {
+                            starved = Some((fresh, capped));
                         }
+                        let crowded = e.code == "body-too-large";
                         note(e, &mut worst);
+                        // An attempt with too many paths through a loop body: the stage that
+                        // cuts at path prefixes now, before the other plans, as where an
+                        // attempt runs out of budget (which ends the plans, see above).
+                        // Whether an attempt with too many paths gets to the end of them or
+                        // runs out of budget on the way depends on the budget and on what
+                        // each query costs: the stage that may prove the function is then
+                        // run from the same point either way, not after attempts that the
+                        // one case makes and the other does not, which leave the state
+                        // that stage starts from changed (the solver, the paths explored,
+                        // the cut points kept for later attempts).  The other plans have
+                        // the budget they had left after it.  (Only the order in which the
+                        // cut points are tried: every attempt is checked as any other.)
+                        if crowded && !early {
+                            early = true;
+                            let left = ctx.work_limit.saturating_sub(ctx.work());
+                            allow(ctx, true);
+                            let r = prefix_stage(ctx);
+                            if whole.0 != u64::MAX {
+                                ctx.set_budget(ctx.work().saturating_add(left), whole.1, whole.2);
+                                ctx.prover.forget_unknown();
+                            }
+                            match r {
+                                Some(Ok(proof)) => return Some(proof),
+                                Some(Err(f)) => note(f, &mut worst),
+                                None => {}
+                            }
+                        }
                     }
                 }
             }
@@ -10842,23 +10964,10 @@ fn prove_loops(
             }
         }
         // No whole path through the loops was found, or none gave a proof: cut every loop
-        // where a path *prefix* shows it going round once.
-        // (A function too large for a whole path has used the budget looking for one: this
-        // stage has half as much again, a fixed amount of work like the rest.)
-        let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
-        let extra = whole.0.saturating_sub(work0) / 2;
-        let allow = |ctx: &mut Ctx| {
-            if whole.0 != u64::MAX {
-                ctx.set_budget(whole.0.max(ctx.work() + extra), whole.1, whole.2);
-                ctx.prover.forget_unknown();
-                if !tried.is_empty() {
-                    // (with a solver that holds none of the circuits of the attempts before:
-                    // this stage's questions do not pay for theirs)
-                    ctx.prover.renew();
-                }
-            }
-        };
-        allow(ctx);
+        // where a path *prefix* shows it going round once (unless that was done already,
+        // after an attempt that had too many paths, see above).
+        let renew = !tried.is_empty();
+        allow(ctx, renew);
         // An attempt from a whole path that was getting on when the budget ran out: the same
         // attempt again, before cutting at path prefixes (which mostly finds the same cut
         // points or near ones, and begins again with them).  This one goes on where it
@@ -10869,10 +10978,13 @@ fn prove_loops(
         // and the work is spent on the rounds it had not reached (gcc's `dict_update` at
         // `-O2` needs a third more than this stage's).  If it fails, this stage has its whole
         // allowance still: an attempt nowhere near its end does not take what cutting at path
-        // prefixes needs.
-        if let Some(mut cuts) = starved.take() {
+        // prefixes needs.  An attempt that was stopped at the allowance of one plan (see
+        // above) gets that allowance again on top: the work the plans after it took is what
+        // it would have had (MicroPython's `mp_repl_continue_with_input` at `-O2`).
+        if let Some((mut cuts, capped)) = starved.take() {
             if whole.0 != u64::MAX {
-                ctx.set_budget(whole.0.max(ctx.work() + 2 * extra), whole.1, whole.2);
+                let more = if capped { 3 * extra } else { 2 * extra };
+                ctx.set_budget(whole.0.max(ctx.work() + more), whole.1, whole.2);
             }
             let r = attempt(ctx, job, chains, pre, &mut cuts, 16);
             crate::workprof::note(|| {
@@ -10918,60 +11030,17 @@ fn prove_loops(
                     }
                 }
             }
-            allow(ctx);
+            allow(ctx, renew);
         }
-        crate::workprof::note(|| format!("P@{}", ctx.work()));
-        ctx.prof_enter(|| "prefix-stage".into());
-        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
-            let mut all = cuts.clone();
-            let r = attempt(ctx, job, chains, pre, &mut all, 16);
-            if r.is_err() {
-                for mut all in prefix_more(ctx, job, chains, pre, &loops, range, &cuts, more) {
-                    if ctx.check_deadline().is_err() {
-                        break;
-                    }
-                    match attempt(ctx, job, chains, pre, &mut all, 16) {
-                        Ok(proof) => return Ok(proof),
-                        Err(e) if debug => eprintln!("loop proof with other cuts from path prefixes failed: {e:?}"),
-                        Err(_) => {}
-                    }
-                }
-            }
-            // (A cut point paired wrongly spoils the others: then each alone, those of loops
-            // of callees too, whose prefixes are the least reliable.)
-            if r.is_err() && cuts.len() >= 2 && cuts.iter().any(|c| c.c_block >> CHAIN_SHIFT != 0) {
-                for (i, cut) in cuts.iter().enumerate().take(3) {
-                    if ctx.check_deadline().is_err() {
-                        break;
-                    }
-                    let mut one = vec![cut.clone()];
-                    match attempt(ctx, job, chains, pre, &mut one, 16) {
-                        Ok(proof) => return Ok(proof),
-                        Err(e) if debug => eprintln!("loop proof with cut {i} from a path prefix failed: {e:?}"),
-                        Err(_) => {}
-                    }
-                }
-            }
-            r
-        });
-        ctx.prof_exit();
-        crate::workprof::note(|| {
-            let how = match &r {
-                None => "none".to_string(),
-                Some(Ok(_)) => "ok".to_string(),
-                Some(Err(e)) => e.code.to_string(),
-            };
-            format!("P{how}@{}", ctx.work())
-        });
+        if early {
+            ctx.set_budget(whole.0, whole.1, whole.2);
+            return None;
+        }
+        let r = prefix_stage(ctx);
         ctx.set_budget(whole.0, whole.1, whole.2);
         match r? {
             Ok(proof) => return Some(proof),
-            Err(e) => {
-                if debug {
-                    eprintln!("loop proof with cuts from path prefixes failed: {e:?}");
-                }
-                note(e, &mut worst);
-            }
+            Err(e) => note(e, &mut worst),
         }
         None
     })();

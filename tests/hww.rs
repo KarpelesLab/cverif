@@ -3096,3 +3096,94 @@ fn string_comparisons_the_source_folds() {
         );
     }
 }
+
+/// A handler that looks its coin up in a table the program defines through a `static inline`
+/// helper the binary inlines, whose loop returns early on error, with many paths after the
+/// lookup (issue #69).  The attempts at a proof by induction from a whole path have too many
+/// paths through the loop body; the stage that cuts at path prefixes then runs right away,
+/// as where an attempt runs out of budget, so the verdict does not depend on which of the
+/// two ended the attempt.  The verdict is the same at a higher work limit, and wrong
+/// binaries are still differences.
+#[test]
+fn inline_table_lookup_with_many_paths_after() {
+    let src = corpus("table_helper.c");
+    let run = |image: &Image, limit: u64| {
+        let srcs = [src.clone()];
+        let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = limit;
+        opts.jobs = 2;
+        verify(&prog, image, &opts)
+    };
+    for cc in [&GCC_M3, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let image = build(cc, &src, &[opt]);
+            let low = run(&image, 30_000);
+            let high = run(&image, 120_000);
+            let (a, b) = (&func(&low, "handle_sign").status, &func(&high, "handle_sign").status);
+            assert!(!matches!(a, Status::Mismatch(_)), "{what}\n{}", describe(&low));
+            if cc.name == "clang" {
+                assert_eq!(*a, Status::Proved, "{what}\n{}", describe(&low));
+            }
+            if *a == Status::Proved {
+                assert_eq!(*b, Status::Proved, "{what} (higher work limit)\n{}", describe(&high));
+            }
+            for m in ["1", "2"] {
+                let d = format!("-DMUTANT={m}");
+                let r = run(&build(cc, &src, &[opt, &d]), 30_000);
+                assert!(
+                    matches!(func(&r, "handle_sign").status, Status::Mismatch(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// The same lookup called in a loop of the caller's own (issue #69): with GCC at `-O2` an
+/// attempt from a whole path has too many paths through the loop body, and the stage that
+/// cuts at path prefixes then runs before the plans after it, which used to leave the solver
+/// so loaded that a later attempt ran out of budget at any work limit.  Proved at a work
+/// limit and at a higher one; wrong binaries are still differences.
+#[test]
+fn inline_table_lookup_in_a_loop() {
+    let src = corpus("table_sum.c");
+    let run = |image: &Image, limit: u64| {
+        let srcs = [src.clone()];
+        let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = limit;
+        opts.jobs = 2;
+        opts.only = vec!["loop0".into()];
+        verify(&prog, image, &opts)
+    };
+    if !have(&GCC_M0) {
+        eprintln!("skipping: arm-none-eabi-gcc not available");
+        return;
+    }
+    let image = build(&GCC_M0, &src, &["-O2"]);
+    for limit in [120_000, 250_000] {
+        let r = run(&image, limit);
+        assert_eq!(
+            func(&r, "loop0").status,
+            Status::Proved,
+            "limit {limit}\n{}",
+            describe(&r)
+        );
+    }
+    for m in ["1", "2"] {
+        let d = format!("-DMUTANT={m}");
+        let r = run(&build(&GCC_M0, &src, &["-O2", &d]), 120_000);
+        assert!(
+            matches!(func(&r, "loop0").status, Status::Mismatch(_)),
+            "mutant {m}\n{}",
+            describe(&r)
+        );
+    }
+}
