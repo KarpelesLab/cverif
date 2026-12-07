@@ -14,7 +14,15 @@ whatever encoding the assembler chose), every branch must go where the
 source's label is, every `ldr rX, =value` must load that value, data
 directives must be the bytes of the image, and the routine must end where the
 source ends (bytes after an instruction that never falls through are neither
-compared nor counted). The result is `PROVED` with `(assembly: every
+compared nor counted). Where the routine is followed by its section's literal
+pool (at a `.ltorg` or `.pool` of the routine, or at the end of the file when
+it is the last code of its section), the pool's words are the source's when
+each is a literal of this routine or of an earlier routine of the section,
+placed there since the last pool, whose `ldr rX, =value` loads it and was
+compared with its value: a routine that ends in a `bl` and so runs on into
+the pool is proved, but a word no such load of the source has, or anything
+between the last instruction and the pool other than alignment padding, is a
+`MISMATCH`. The result is `PROVED` with `(assembly: every
 instruction is the source's)` and `"assembly": true` in the JSON; a
 difference is a `MISMATCH` at the address; an instruction or directive the
 front end does not know is `UNSUPPORTED`, never equal. Callers treat the

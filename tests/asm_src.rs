@@ -731,3 +731,75 @@ fn a_routine_whose_label_has_no_type() {
     assert!(with.func("asc_fill").is_some() && with.func("marker").is_none());
     let _ = std::fs::remove_dir_all(&src_dir);
 }
+
+/// A routine that ends in a `bl` (to a routine that may not return) as the last code of its
+/// section is followed by the section's literal pool: the words of every `ldr rX, =value` of
+/// the section not placed yet, those of the routines before it included.  They are the
+/// source's, where the assembler puts them, and the routine is proved; a word the source
+/// does not have there, or code after the `bl`, is still a mismatch (issue #96).
+#[test]
+fn a_routine_that_falls_into_the_section_pool() {
+    if !have_gcc() {
+        return;
+    }
+    let at_end = "  .syntax unified\n  .thumb\n  .text\n\n  .global first\n  .type first, %function\nfirst:\n\
+                  \x20 ldr r0, =0xE000ED08\n  ldr r1, =0x08060C00\n  str r1, [r0]\n  bx lr\n\n\
+                  \x20 .global last\n  .type last, %function\nlast:\n  ldr r0, =0x20020000\n  msr msp, r0\n\
+                  \x20 bl first\n\n  .end\n";
+    // (the pool placed by `.ltorg` in the middle of the section, a routine after it)
+    let mid = at_end.replace(
+        "  .end\n",
+        "  .ltorg\n\n  .global third\n  .type third, %function\nthird:\n  ldr r0, =0x12345678\n  bx lr\n",
+    );
+    for (text, routines) in [
+        (at_end, &["first", "last"][..]),
+        (&mid[..], &["first", "last", "third"][..]),
+    ] {
+        for cpu in ["-mcpu=cortex-m7", "-mcpu=cortex-m0", "-mcpu=cortex-m3"] {
+            let image = build(text, "s", &[cpu]);
+            let r = check(&image, &no_c(), &[("t.S", text)]);
+            for f in routines {
+                assert_eq!(*status(&r, f), Status::Proved, "{cpu}: {f}\n{}", describe(&r));
+            }
+            // (the pool is the source's also when only the last routine is reported)
+            let only = {
+                let prog = cverif::c::parse_files(&no_c(), &cverif::c::Options::for_image(&image)).unwrap();
+                let mut o = Options::default();
+                o.work_limit = 30_000;
+                o.jobs = 2;
+                o.asm_sources = vec![("t.S".to_string(), text.to_string())];
+                o.only = vec!["last".to_string()];
+                verify(&prog, &image, &o)
+            };
+            assert_eq!(
+                *status(&only, "last"),
+                Status::Proved,
+                "{cpu} --only\n{}",
+                describe(&only)
+            );
+            for (from, to) in [
+                // a word of the pool that is not the source's
+                ("=0x08060C00", "=0x08060C04"),
+                ("=0x20020000", "=0x20020004"),
+                // an instruction between the `bl` and the pool
+                ("  bl first\n", "  bl first\n  adds r0, #1\n  adds r0, #1\n"),
+                ("  bl first\n", "  bl first\n  b last\n"),
+                // a word the source does not have
+                ("  bl first\n", "  bl first\n  .word 0xE000ED08\n"),
+                // the call goes elsewhere
+                ("  bl first\n", "  bl last\n"),
+                // a literal of the earlier routine is not loaded from the pool
+                ("  ldr r1, =0x08060C00\n", "  movs r1, #0\n"),
+            ] {
+                assert_eq!(text.matches(from).count(), 1, "`{from}`");
+                let image = build(&text.replacen(from, to, 1), "s", &[cpu]);
+                let r = check(&image, &no_c(), &[("t.S", text)]);
+                assert!(
+                    matches!(status(&r, "last"), Status::Mismatch(_)),
+                    "{cpu}: `{from}` -> `{to}`: last is not a mismatch\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

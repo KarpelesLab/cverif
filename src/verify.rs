@@ -6909,22 +6909,32 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
     }
 }
 
-/// Compare the routine at `addr` with the assembly statements `lines` (see `thumb::asm`):
+/// The comparison of the routine at `addr` with the whole of the assembly text `src` (a
+/// function of a C file made of assembly statements).
+fn assembly_compare(
+    image: &Image,
+    addr: u32,
+    src: &crate::thumb::asm::Source,
+) -> Result<crate::thumb::asm::Matched, crate::thumb::asm::Fail> {
+    // The older syntax (which GCC uses for inline assembly on processors without Thumb-2)
+    // writes the flag-setting 16-bit instructions without the `s`.
+    let lenient = !src.unified && image.thumb1_only();
+    crate::thumb::asm::compare(image, &src.lines, addr & !1, lenient)
+}
+
+/// The outcome of the comparison `m` of the routine at `addr` with its assembly statements
+/// (see `thumb::asm`):
 /// PROVED when every instruction, branch target, literal and data byte of the binary is the
 /// source's and the binary has nothing more, MISMATCH with the first difference otherwise.
 fn assembly_outcome(
     image: &Image,
     name: &str,
     addr: u32,
-    src: &crate::thumb::asm::Source,
-    lines: &[crate::thumb::asm::Line],
+    m: Result<crate::thumb::asm::Matched, crate::thumb::asm::Fail>,
 ) -> FuncOutcome {
     use crate::thumb::asm::Fail;
     let addr = addr & !1;
-    // The older syntax (which GCC uses for inline assembly on processors without Thumb-2)
-    // writes the flag-setting 16-bit instructions without the `s`.
-    let lenient = !src.unified && image.thumb1_only();
-    let m = match crate::thumb::asm::compare(image, lines, addr, lenient) {
+    let m = match m {
         Ok(m) => m,
         Err(Fail::Differs(why)) => return assembly_report(image, name, addr, Status::Mismatch(why), &[]),
         Err(Fail::Unsupported(why)) => {
@@ -6987,12 +6997,21 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
             (prog.funcs.iter().enumerate())
                 .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
         };
+        // The older syntax (which GCC uses for inline assembly on processors without
+        // Thumb-2) writes the flag-setting 16-bit instructions without the `s`.
+        let lenient = !src.unified && image.thumb1_only();
+        // The literal words of the routines compared so far, each with the index of its
+        // statement, whose comparison succeeded: where the section's pool is placed after
+        // a later routine, these words are the source's there (see
+        // `thumb::asm::compare_in_section`).  Every routine is compared for this, also
+        // those `--only` leaves out of the report.
+        let mut placed: Vec<(usize, u32)> = Vec::new();
         for i in 0..src.lines.len() {
             let Item::Label(name) = &src.lines[i].item else {
                 continue;
             };
             let Some(sym) = is_func(name) else { continue };
-            if defined(name) || !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
+            if defined(name) {
                 continue;
             }
             // Several names for one entry (aliases): one routine.
@@ -7009,7 +7028,38 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
                     _ => j += 1,
                 }
             }
-            out.push(assembly_outcome(image, name, sym.addr, &src, &src.lines[i..j]));
+            // The words of the section not placed yet: those of statements after the last
+            // `.ltorg` / `.pool` (or change of section, whose words go to another pool)
+            // before this routine.  They are placed at this routine's first `.ltorg`, or
+            // after it when nothing of the section follows it in the file (GNU `as` places
+            // a section's last pool at the end of the file, after the section's last
+            // statement).  A section entered again further on is not followed: its words
+            // are not offered here, and a pool that holds them is a MISMATCH, never a
+            // wrong PROVED.
+            let since = (0..i)
+                .rev()
+                .find(|&k| matches!(src.lines[k].item, Item::Pool | Item::Section))
+                .map_or(0, |k| k + 1);
+            let pending: Vec<u32> = (placed.iter())
+                .filter(|&&(k, _)| k >= since && k < i)
+                .map(|&(_, a)| a)
+                .collect();
+            let flush_at_end = j == src.lines.len() || matches!(src.lines[j].item, Item::Section);
+            let m = crate::thumb::asm::compare_in_section(
+                image,
+                &src.lines[i..j],
+                sym.addr & !1,
+                lenient,
+                &pending,
+                flush_at_end,
+            );
+            if let Ok(m) = &m {
+                placed.extend(m.literals.iter().map(|&(k, a)| (i + k, a)));
+            }
+            if !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
+                continue;
+            }
+            out.push(assembly_outcome(image, name, sym.addr, m));
         }
     }
     out
@@ -10853,7 +10903,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
             let name = &prog.funcs[fid as usize].name;
             return match crate::thumb::asm::parse(text) {
-                Ok(src) => assembly_outcome(image, name, addr, &src, &src.lines),
+                Ok(src) => assembly_outcome(image, name, addr, assembly_compare(image, addr, &src)),
                 Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
             };
         }
@@ -10958,7 +11008,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         if let Some(text) = &prog.funcs[fid as usize].asm {
             let name = copy_name(&prog.funcs[fid as usize].name, a);
             return match crate::thumb::asm::parse(text) {
-                Ok(src) => assembly_outcome(image, &name, a, &src, &src.lines),
+                Ok(src) => assembly_outcome(image, &name, a, assembly_compare(image, a, &src)),
                 Err(e) => assembly_report(image, &name, a, Status::Unsupported(format!("assembly: {e}")), &[]),
             };
         }

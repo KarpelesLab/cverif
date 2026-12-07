@@ -1838,6 +1838,10 @@ pub struct Matched {
     /// The last instruction never falls through (an unconditional branch, a return): what
     /// follows in the binary is not reached from the routine.
     pub closed: bool,
+    /// The `ldr rX, =value` statements that load a literal word, each with the address of
+    /// its word in the binary: (index of the statement in the lines compared, address).
+    /// Every one was compared with the source's value when the comparison succeeds.
+    pub literals: Vec<(usize, u32)>,
 }
 
 /// One form for each instruction, whatever its encoding.
@@ -2059,12 +2063,41 @@ fn symbol_values(image: &Image, name: &str) -> Vec<u32> {
 /// name the flag-setting 16-bit instructions; a binary instruction that sets the flags where
 /// the source has no `s` is then the same instruction.
 pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Result<Matched, Fail> {
+    compare_in_section(image, lines, start, lenient_s, &[], false)
+}
+
+/// [`compare`], for a routine of a source file whose section has literals of earlier
+/// routines that the assembler has not placed yet.
+///
+/// GNU `as` keeps one literal pool per section: every `ldr rX, =value` of the section adds
+/// its word to it (a value already there is shared), and the pool is placed, aligned to a
+/// word, at the next `.ltorg` / `.pool`, or after the section's last statement when the
+/// file ends.  The words of routines before this one since the last such place, and not
+/// placed yet, are therefore placed at the first `.ltorg` / `.pool` of this routine, or
+/// after its last statement when `flush_at_end` (nothing of its section follows it).
+/// `pending` is the address of each such word in the binary, as the earlier routines'
+/// comparisons found them: each was compared there with its statement's value.  The pool
+/// may step over them where it is placed, as over the routine's own literals: they are
+/// what the source puts there, word for word (a word is in `pending` only when the
+/// comparison of its own statement succeeded).  A word of the binary that is not one of
+/// them is still something the source does not have.
+pub(crate) fn compare_in_section(
+    image: &Image,
+    lines: &[Line],
+    start: u32,
+    lenient_s: bool,
+    pending: &[u32],
+    flush_at_end: bool,
+) -> Result<Matched, Fail> {
+    let mut pending = pending;
     let mut pc = start & !1;
     let mut m = Matched::default();
     let mut labels: HashMap<&str, u32> = HashMap::new();
     // (what the source says, the address in the binary, the statement, a code address?)
     let mut targets: Vec<(&Val, u32, &Line, bool)> = Vec::new();
-    let mut literals: Vec<(&Val, u32, &Line)> = Vec::new();
+    // (what the source says, the address in the binary, the statement, its index: the index
+    // of a data word is `usize::MAX`)
+    let mut literals: Vec<(&Val, u32, &Line, usize)> = Vec::new();
     // Data of 1, 2 or 4 bytes that is a difference of labels, known once all are placed:
     // (the value, its address, its size, the statement).
     let mut diffs: Vec<(&Val, u32, u8, &Line)> = Vec::new();
@@ -2101,17 +2134,24 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
         Ok(())
     };
     // Literals placed here (words the loads matched so far refer to).
-    let pool = |pc: &mut u32, literals: &[(&Val, u32, &Line)], m: &mut Matched| -> Result<(), Fail> {
-        loop {
-            let a = (*pc).next_multiple_of(4);
-            if !literals.iter().any(|l| l.1 == a) {
-                return Ok(());
+    // (`others`: words of earlier routines of the section placed here, see above; compared
+    // by their own statements, counted as this routine's bytes too)
+    let pool =
+        |pc: &mut u32, literals: &[(&Val, u32, &Line, usize)], others: &[u32], m: &mut Matched| -> Result<(), Fail> {
+            loop {
+                let a = (*pc).next_multiple_of(4);
+                let own = literals.iter().any(|l| l.1 == a);
+                if !own && !others.contains(&a) {
+                    return Ok(());
+                }
+                pad(pc, 4, m)?;
+                if !own {
+                    m.ranges.push((a, a + 4));
+                }
+                *pc = a + 4;
             }
-            pad(pc, 4, m)?;
-            *pc = a + 4;
-        }
-    };
-    for l in lines {
+        };
+    for (k, l) in lines.iter().enumerate() {
         match &l.item {
             Item::Label(name) => {
                 labels.insert(name, pc);
@@ -2123,10 +2163,14 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                 )));
             }
             Item::Align(n) => {
-                pool(&mut pc, &literals, &mut m)?;
+                pool(&mut pc, &literals, &[], &mut m)?;
                 pad(&mut pc, *n, &mut m)?
             }
-            Item::Pool => pool(&mut pc, &literals, &mut m)?,
+            Item::Pool => {
+                pool(&mut pc, &literals, pending, &mut m)?;
+                // (the earlier routines' words are placed: the next pool is without them)
+                pending = &[];
+            }
             Item::Data(size, val) => {
                 let b = read(pc, *size as u32)?;
                 let have = b.iter().rev().fold(0u32, |v, &x| v << 8 | x as u32);
@@ -2137,7 +2181,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                             return Err(Fail::Differs(format!("{}: the binary has {have:#x} at {pc:#x}", at(l))));
                         }
                     }
-                    Val::Sym(..) if *size == 4 => literals.push((val, pc, l)),
+                    Val::Sym(..) if *size == 4 => literals.push((val, pc, l, usize::MAX)),
                     Val::Diff(..) => diffs.push((val, pc, *size, l)),
                     Val::Sym(..) => return Err(Fail::Unsupported(format!("{}: a symbol in less than a word", at(l)))),
                 }
@@ -2157,7 +2201,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
                             addr: Addr::Lit(a),
                         },
                         _,
-                    ) if r == *rt => literals.push((val, a, l)),
+                    ) if r == *rt => literals.push((val, a, l, k)),
                     // (the assembler may load a constant without a literal)
                     (
                         Op::Dp {
@@ -2274,7 +2318,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             }
         }
     }
-    pool(&mut pc, &literals, &mut m)?;
+    pool(&mut pc, &literals, if flush_at_end { pending } else { &[] }, &mut m)?;
     m.end = pc;
     // Where things point.
     let resolve = |v: &Val, l: &Line| -> Result<Vec<u32>, Fail> {
@@ -2334,7 +2378,7 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             )));
         }
     }
-    for (v, a, l) in literals {
+    for (v, a, l, k) in literals {
         let b = read(a, 4)?;
         let have = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let c = resolve(v, l)?;
@@ -2346,6 +2390,9 @@ pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Re
             )));
         }
         m.ranges.push((a, a + 4));
+        if k != usize::MAX {
+            m.literals.push((k, a));
+        }
     }
     for (v, a, size, l) in diffs {
         let b = read(a, size as u32)?;
