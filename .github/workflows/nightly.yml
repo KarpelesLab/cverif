@@ -78,7 +78,7 @@ jobs:
       # compiler.
       - name: Cache the MicroPython build
         id: upy
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: micropython
           key: micropython-${{ env.UPY_COMMIT }}-gcc-${{ env.GCC_VERSION }}
