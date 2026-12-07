@@ -4993,6 +4993,18 @@ fn build_cut_in(
         (&cv1, cv2.as_deref()),
         (&mv1, mv2.as_deref()),
     ));
+    // A counter the explored path shows going up from a constant that is not negative stays
+    // below 2^31 (see `counting_up`).
+    if let Some(cv2) = &cv2 {
+        for (j, (&a, &b)) in cv1.iter().zip(cv2).enumerate() {
+            if let Some(f) = counting_up(ctx, j, a, b)
+                && !vfacts.contains(&f)
+                && vfacts.iter().filter(|f| matches!(f, VFact::AtMost(..))).count() < 4
+            {
+                vfacts.push(f);
+            }
+        }
+    }
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
             .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
@@ -5581,6 +5593,20 @@ fn guess_sums(
         }
     }
     out
+}
+
+/// `VFact::AtMost(C(j), 2^31 - 1)` where source location `j` holds a constant that is not
+/// negative at one arrival and that constant plus a small step at the next: a counter going up
+/// from 0.  An `int i` that the source compares, signed, with a bound that is not negative
+/// (`i < scope->id_info_len`, a `uint16_t` promoted to `int`) is compared unsigned by the
+/// binary; without the bound the step starts from negative counters, which the source's test
+/// keeps in the loop and the binary's takes out.  Only a guess, which the base case and the
+/// step check like every fact (a counter that does go past 2^31 - 1 refutes it).
+fn counting_up(ctx: &mut Ctx, j: usize, a: T, b: T) -> Option<VFact> {
+    let k = ctx.tm.as_const(a)?;
+    let d = ctx.tm.const_diff(b, a)?;
+    (ctx.tm.width(a) == 32 && ctx.tm.width(b) == 32 && k <= 0x7fff_ffff && (1..=16).contains(&d))
+        .then_some(VFact::AtMost(VRef::C(j), 0x7fff_ffff))
 }
 
 /// Pairs of 32-bit machine locations, a base that keeps its value and a counter that moves,

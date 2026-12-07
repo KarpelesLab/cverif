@@ -13,6 +13,15 @@
 //! iterations, the result moved, the end moved, the byte read signed, the counter starting at
 //! 1, the step of 2.
 //!
+//! An `int` counter from 0 that the source compares, signed, with a `uint16_t` bound, where
+//! the binary compares unsigned (`close_over_variables_etc`'s `for (int i = 0; i <
+//! comp->scope_cur->id_info_len; i++)` at clang -Os).  The step started from negative
+//! counters, which the source's test keeps in the loop and the binary's takes out.  A counter
+//! the arrivals show going up from a constant that is not negative is now guessed to stay below
+//! 2^31 (`VFact::AtMost`), a guess the base case and the step check like every other.
+//! Proved; mutants are not: the bound read signed, one iteration skipped after many, the
+//! counter reset at 2^15, one iteration too many, the test the wrong way round.
+//!
 //! The tests skip themselves when a cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -105,6 +114,65 @@ const WALK_MUTANTS: &[(&str, &str, &str)] = &[
     ("a step of 2", "    adds r4, r4, #1\n", "    adds r4, r4, #2\n"),
 ];
 
+/// A call for each index below a 16-bit count (original code).
+const COUNT_C: &str = r#"struct sc { int pad; unsigned short len; };
+void g(int i);
+void f(struct sc *s)
+{
+    for (int i = 0; i < s->len; i++)
+        g(i);
+}
+"#;
+
+/// `COUNT_C` as clang compares the counter of `close_over_variables_etc`: unsigned.
+const COUNT_S: &str = r#"    .syntax unified
+    .cpu cortex-m0
+    .thumb
+    .text
+    .global f
+    .type f, %function
+    .thumb_func
+f:
+    push {r4, r5, r6, lr}
+    mov r5, r0
+    movs r6, #4
+    ldrh r0, [r5, #4]
+    cmp r0, #0
+    beq .Ldone
+    movs r4, #0
+.Lloop:
+    mov r0, r4
+    bl g
+    adds r4, r4, #1
+    ldrh r0, [r5, #4]
+    cmp r4, r0
+    bcc .Lloop
+.Ldone:
+    pop {r4, r5, r6, pc}
+    .size f, .-f
+"#;
+
+/// Changes to `COUNT_S` that make it differ from the source.
+const COUNT_MUTANTS: &[(&str, &str, &str)] = &[
+    (
+        "the bound read signed",
+        "    ldrh r0, [r5, #4]\n    cmp r4, r0\n",
+        "    ldrsh r0, [r5, r6]\n    cmp r4, r0\n",
+    ),
+    (
+        "one iteration skipped after many",
+        "    adds r4, r4, #1\n",
+        "    adds r4, r4, #1\n    cmp r4, #200\n    bne .Lk\n    adds r4, r4, #1\n.Lk:\n",
+    ),
+    (
+        "the counter reset at 2^15",
+        "    adds r4, r4, #1\n",
+        "    adds r4, r4, #1\n    lsls r6, r4, #17\n    bne .Lk\n    movs r4, #0\n.Lk:\n",
+    ),
+    ("one iteration too many", "    bcc .Lloop\n", "    bls .Lloop\n"),
+    ("the test the wrong way round", "    cmp r4, r0\n", "    cmp r0, r4\n"),
+];
+
 fn dir() -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops25");
     std::fs::create_dir_all(&d).unwrap();
@@ -189,6 +257,23 @@ fn a_pointer_walked_as_base_and_counter_is_proved() {
 fn walk_mutants_are_not_proved() {
     for joins in [false, true] {
         let bad = proved_mutants("walk", WALK_C, WALK_S, "cortex-m0", WALK_MUTANTS, joins);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}
+
+#[test]
+fn a_counter_compared_unsigned_is_proved() {
+    let Some((src, obj)) = build("count", COUNT_C, COUNT_S, "cortex-m0") else {
+        return;
+    };
+    let s = check(&obj, &src, false);
+    assert!(matches!(s, Status::Proved), "{} {}", s.label(), s.detail());
+}
+
+#[test]
+fn count_mutants_are_not_proved() {
+    for joins in [false, true] {
+        let bad = proved_mutants("count", COUNT_C, COUNT_S, "cortex-m0", COUNT_MUTANTS, joins);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
