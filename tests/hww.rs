@@ -2537,3 +2537,55 @@ fn switches_then_partly_written_buffer() {
         expect(&image, m, "helper");
     }
 }
+
+/// The address of a peripheral register, `&PERIPH->REG` with `PERIPH` an integer constant
+/// cast to a structure pointer (CMSIS), in the initializer of a static object: GCC and clang
+/// fold it to the base plus the member's offset (Trezor's `trustzone.c` and `i2c_bus.c`,
+/// #72), and the unit was skipped.  The tables' contents agree with the compilers', and the
+/// code that stores through them is proved; a store to another register, a table naming
+/// another register, and another value written through it are differences.  (Clang -O0 is
+/// left out: a volatile access through a pointer read from a table whose address clang
+/// builds with movw/movt is a false difference whatever the initializer's form.)
+#[test]
+fn register_addresses_in_static_tables() {
+    let src = corpus("periph_addr.c");
+    for cc in [&GCC_M0, &GCC_M4, &GCC_M33, &CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let opts: &[&str] = if cc.name == "clang" {
+            &["-Os", "-O2"]
+        } else {
+            &["-Os", "-O2", "-O0"]
+        };
+        for &opt in opts {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert!(
+                r.data_issues.is_empty(),
+                "{what}: {:?}\n{}",
+                r.data_issues,
+                describe(&r)
+            );
+            assert!(r.funcs.len() >= 6, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+            }
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=1"]), &src);
+            assert!(
+                matches!(func(&r, "set_first").status, Status::Mismatch(_)),
+                "{what} mutant 1\n{}",
+                describe(&r)
+            );
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=2"]), &src);
+            assert!(!r.data_issues.is_empty(), "{what} mutant 2\n{}", describe(&r));
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=3"]), &src);
+            assert!(
+                matches!(func(&r, "unsecure").status, Status::Mismatch(_)),
+                "{what} mutant 3\n{}",
+                describe(&r)
+            );
+        }
+    }
+}

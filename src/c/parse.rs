@@ -4839,9 +4839,36 @@ impl<'a> Parser<'a> {
             }
             EK::Comma(_, b) => self.fold(b)?,
             EK::Load(lv) if self.init_fold => self.fold_const_object(lv)?,
+            // An address computed from an integer constant cast to a pointer, the CMSIS
+            // `&PERIPH->REG` idiom (`&((R *) 0x40021000)->b`, `&P->arr[2]`, `P->arr + 1`, and
+            // `&((T *) 0)->m`, offsetof's): GCC folds it to the integer plus the member's offset
+            // (and the index times the element size) wherever it accepts a constant: in the
+            // initializer of a static object (C11 6.6p9 leaves such an address constant to the
+            // implementation, 6.6p10), in `__builtin_constant_p`, in case labels and array
+            // sizes.  The value is the one the expression has when evaluated at run time (the
+            // same additions, with the same wrap-around at 32 bits), so a static pointer
+            // initialized with it holds exactly what the code would compute: the integer
+            // address, as one initialized with the cast itself (`.regs = I2C1`).  A pointer
+            // that is not such an integer (an object's address) does not fold here and is left
+            // to `fold_addr`.
+            EK::Addr(lv) => self.fold_int_lvalue(lv)?,
+            EK::PtrAdd(b, i, es) => {
+                let (x, i) = (self.fold(b)?, self.fold(i)? as i64);
+                x.wrapping_add(i.wrapping_mul(*es as i64) as u64)
+            }
             _ => return None,
         };
         Some(self.trunc_to(v, e.ty))
+    }
+
+    /// The address of lvalue `lv` when it is reached through a pointer that folds to an
+    /// integer (see `fold`'s `EK::Addr`): `*p` at `p`, a member at its offset from its object.
+    fn fold_int_lvalue(&self, lv: &Expr) -> Option<u64> {
+        match &lv.kind {
+            EK::Deref(p) => self.fold(p),
+            EK::Member(b, off) => Some(self.fold_int_lvalue(b)?.wrapping_add(*off as u64)),
+            _ => None,
+        }
     }
 
     /// The value of a scalar read from an object whose contents are known when the program is
