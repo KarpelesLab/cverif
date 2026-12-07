@@ -443,6 +443,16 @@ enum View {
     /// if the binary depended on them, it fails.  Other uses of a view know nothing of it
     /// (`apply_view` gives no value).
     Masked(u32),
+    /// The source value, 0 or 1, as the bit at this position of a 32-bit location whose other
+    /// bits are not related to anything: a `bool` the source sets from a flag of a word (`bool
+    /// compare_only_ptrs = map->all_keys_are_qstrs;`, cleared on some paths) where the binary
+    /// keeps the word itself on one path and 0 or 1 on the others, testing only the bit.  An
+    /// arrival compares the bit and checks that the source value is 0 or 1 (see
+    /// `masked_value`); the start state gives the other bits unknown values and assumes the
+    /// source value is 0 or 1, which every arrival showed.  So the step covers every value
+    /// the other bits may have: if the binary depended on them, it fails.  Other uses of a
+    /// view know nothing of it (`apply_view` gives no value).
+    Flag(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -575,6 +585,18 @@ enum VFact {
     /// the location says it.  Sound as every fact: only assumed at the start of a step, and
     /// checked at every arrival of the base case and of every step.
     Truth(VRef, VRef),
+    /// `c ? a == x : a == y`, with `x` and `y` constants and `c` a condition on the function's
+    /// inputs alone (see `input_facts`): which of the two values of an `Either` the variable
+    /// holds, by the test of the inputs that chose it (`if (num < 0) sign = '-';`), where the
+    /// binary does not keep the variable and tests the input again (clang keeps `num` as it
+    /// was entered in the frame and tests `if (num_in < 0)` where the source tests `if
+    /// (sign)`).  Without it the step knows the variable is one of the two but not which, and
+    /// the binary's test of the input decides what the source's test of the variable may not.
+    /// Sound as every fact: `c` speaks of the inputs alone, so it means the same thing at every
+    /// arrival and in the step's start state, and the fact is only assumed at the start of a
+    /// step and checked at every arrival of the base case and of every step (an arrival where
+    /// the variable holds the value the other side of `c` gives refutes it).
+    EitherIf(VRef, T, T, T),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2170,14 +2192,36 @@ fn apply_view(ctx: &mut Ctx, v: T, view: View, w: u8) -> Option<T> {
             let lo = ctx.tm.extract(v, 0, bits);
             ctx.tm.resize(lo, w, false)
         }),
-        View::Masked(_) => None,
+        View::Masked(_) | View::Flag(_) => None,
     }
 }
 
 /// For a machine location related by `Cand::Rel(j, View::Masked(mask))`: the source value's
 /// bits of the mask, with the others taken from `rest` (what the location holds at an
 /// arrival, to compare the bits of the mask only; an unknown in the start state).
+///
+/// For `View::Flag(b)`: bit `b` of the location is the source value and the others are from
+/// `rest`, where the source value is 0 or 1; where it is not, `rest + 1`, which differs from
+/// `rest` (an arrival, which compares the location with what this gives for `rest` the value
+/// it holds, refutes the relation there; the start state assumes the source value is 0 or 1,
+/// see `flag_range`).
 fn masked_value(ctx: &mut Ctx, cand: &Cand, cvals: &[T], rest: T) -> Option<T> {
+    if let &Cand::Rel(j, View::Flag(b)) = cand {
+        let v = *cvals.get(j)?;
+        if ctx.tm.width(v) > 32 || ctx.tm.width(rest) != 32 || b >= 32 {
+            return None;
+        }
+        let v = ctx.tm.resize(v, 32, false);
+        let ok = flag_range(ctx, cand, cvals)?;
+        let other = ctx.tm.konst(32, !(1u64 << b) & 0xffff_ffff);
+        let keep = ctx.tm.and(rest, other);
+        let sh = ctx.tm.konst(32, b as u64);
+        let bit = ctx.tm.shl(v, sh);
+        let set = ctx.tm.or(keep, bit);
+        let one = ctx.tm.konst(32, 1);
+        let bad = ctx.tm.add(rest, one);
+        return Some(ctx.tm.ite(ok, set, bad));
+    }
     let &Cand::Rel(j, View::Masked(mask)) = cand else {
         return None;
     };
@@ -2190,6 +2234,17 @@ fn masked_value(ctx: &mut Ctx, cand: &Cand, cvals: &[T], rest: T) -> Option<T> {
     let a = ctx.tm.and(v, keep);
     let b = ctx.tm.and(rest, other);
     Some(ctx.tm.or(a, b))
+}
+
+/// For `View::Flag`: the source value is 0 or 1.
+fn flag_range(ctx: &mut Ctx, cand: &Cand, cvals: &[T]) -> Option<T> {
+    let &Cand::Rel(j, View::Flag(_)) = cand else {
+        return None;
+    };
+    let v = *cvals.get(j)?;
+    let w = ctx.tm.width(v);
+    let one = ctx.tm.konst(w, 1);
+    Some(ctx.tm.ule(v, one))
 }
 
 fn views(vw: u8, w: u8) -> Vec<View> {
@@ -5158,6 +5213,14 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let (ax, ay) = (ctx.tm.eq(a, x), ctx.tm.eq(a, y));
             ctx.tm.or(ax, ay)
         }
+        VFact::EitherIf(a, x, y, c) => {
+            let a = val(a);
+            if ctx.tm.width(a) != ctx.tm.width(x) || ctx.tm.width(a) != ctx.tm.width(y) || ctx.tm.width(c) != 1 {
+                return ctx.tm.fals();
+            }
+            let (ax, ay) = (ctx.tm.eq(a, x), ctx.tm.eq(a, y));
+            ctx.tm.ite(c, ax, ay)
+        }
     }
 }
 
@@ -6170,6 +6233,9 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         }
     }
     let mut mvals = Vec::with_capacity(cut.m_locs.len());
+    // Machine locations whose relation to a source location this arrival refuted, which may
+    // hold it as a flag instead (see `View::Flag`).
+    let mut flags: Vec<(usize, usize)> = Vec::new();
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
         let got = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, l.place);
@@ -6204,7 +6270,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 continue;
             }
             let want = match cand {
-                Cand::Rel(_, View::Masked(_)) => masked_value(ctx, cand, &cvals, got),
+                Cand::Rel(_, View::Masked(_) | View::Flag(_)) => masked_value(ctx, cand, &cvals, got),
                 _ => expected(ctx, cand, &cvals, &evals, &dy, l.width()),
             };
             let ok = match want {
@@ -6235,6 +6301,28 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 cut.fail_m.insert((i, n));
                 if let Cand::Inv(v) = cand {
                     lost.push((VRef::M(i), *v, got));
+                }
+                // (Where the location holds a word on one path and 0 or 1 on another: the word
+                // here and the bit at the arrival the relation was guessed from, or the other
+                // way round.)
+                if let &Cand::Rel(j, View::Zext | View::Same) = cand
+                    && l.width() == 32
+                    && ctx.tm.width(cvals[j]) <= 32
+                    && ctx.tm.as_const(got).is_none()
+                {
+                    flags.push((i, j));
+                }
+                if let Cand::Inv(v) = cand
+                    && l.width() == 32
+                    && ctx.tm.as_const(*v).is_none()
+                    && ctx.tm.as_const(got).is_some_and(|k| k <= 1)
+                {
+                    // (a bool the source keeps among its variables)
+                    for (j, cl) in cut.c_locs.iter().enumerate() {
+                        if cl.width() == 8 {
+                            flags.push((i, j));
+                        }
+                    }
                 }
                 if let Cand::Inv(v) = cand
                     && l.width() == 32
@@ -6273,6 +6361,36 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     }
                 }
             }
+        }
+    }
+    // A source location that is 0 or 1 and is the low bit of a machine location that does
+    // not hold it otherwise: guessed at the arrival that refutes the plain relation, and
+    // checked from this arrival on like every location that grows the relation (the round is
+    // repeated with it).
+    for (i, j) in flags {
+        let f = Cand::Rel(j, View::Flag(0));
+        let n = cut.m_locs[i]
+            .cands
+            .iter()
+            .filter(|c| matches!(c, Cand::Rel(_, View::Flag(_))))
+            .count();
+        if n >= 2
+            || cut.m_locs[i]
+                .cands
+                .iter()
+                .any(|c| matches!(c, Cand::Rel(k, View::Flag(_)) if *k == j))
+        {
+            continue;
+        }
+        let Some(want) = masked_value(ctx, &f, &cvals, mvals[i]) else {
+            continue;
+        };
+        if holds(ctx, mvals[i], want) {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    machine {i}: source {j} as its low bit");
+            }
+            cut.m_locs[i].cands.push(f);
+            cut.grew = true;
         }
     }
     // A location that moves in step with a source variable is a linear function of it.
@@ -6351,6 +6469,34 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                 eprintln!("    one of two: {f:?}");
+            }
+            cut.vfacts.push(f);
+            cut.grew = true;
+        }
+        // Which of the two, by a condition on the inputs the explored arrival (the one that
+        // gave the invariant `va`) had and this one, where the location holds `ga`, refutes
+        // (see `VFact::EitherIf`).  Only plain conditions (not of the compilers' model, so
+        // that a proof that needs one still says so), and only one this arrival shows false.
+        for k in 0..cut.inputs.len() {
+            let (c, model) = cut.inputs[k];
+            let n = |b: Option<VRef>| {
+                (cut.vfacts.iter())
+                    .filter(|f| matches!(f, VFact::EitherIf(r, ..) if b.is_none_or(|b| b == *r)))
+                    .count()
+            };
+            if n(Some(a)) >= 2 || n(None) >= 2 * EITHER_MAX {
+                break;
+            }
+            let f = VFact::EitherIf(a, va, ga, c);
+            if model || cut.fail_inputs.contains(&k) || ctx.model.contains(&c) || cut.vfacts.contains(&f) {
+                continue;
+            }
+            let nc = ctx.tm.not(c);
+            if !(ctx.tm.is_true(nc) || ctx.implied(nc)) {
+                continue;
+            }
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("    one of two by {}: {f:?}", ctx.tm.show(c));
             }
             cut.vfacts.push(f);
             cut.grew = true;
@@ -6919,16 +7065,22 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             }
             Some(cand) if dy.is_empty() => {
                 let v = match cand {
-                    Cand::Rel(_, View::Masked(_)) => {
+                    Cand::Rel(_, View::Masked(_) | View::Flag(_)) => {
                         let rest = ctx.named_sym(&format!("{tag}.m{i}.{w}"), w);
                         masked_value(ctx, cand, &cvals, rest)?
                     }
                     _ => expected(ctx, cand, &cvals, &evals, &dy, w)?,
                 };
+                for other in &l.cands {
+                    // (A flag's source value is 0 or 1, as every arrival showed.)
+                    if let Some(r) = flag_range(ctx, other, &cvals) {
+                        also.push(r);
+                    }
+                }
                 for other in &l.cands[1..] {
                     // (A masked relation holds of the bits of its mask only.)
                     let x = match other {
-                        Cand::Rel(_, View::Masked(_)) => masked_value(ctx, other, &cvals, v),
+                        Cand::Rel(_, View::Masked(_) | View::Flag(_)) => masked_value(ctx, other, &cvals, v),
                         _ => expected(ctx, other, &cvals, &evals, &dy, w),
                     };
                     if let Some(x) = x {
@@ -7068,7 +7220,7 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
             let cand = l.cands.first()?;
             let j = match cand {
                 // (A location related on some bits only says nothing of the iteration.)
-                Cand::Rel(_, View::Masked(_)) => return None,
+                Cand::Rel(_, View::Masked(_) | View::Flag(_)) => return None,
                 Cand::Rel(j, _) | Cand::Lin(j, ..) => *j,
                 _ => return None,
             };
@@ -8201,6 +8353,8 @@ fn rounds(
     // copy of a loop head entered by given ways (see "Segments that end where the binary has
     // made the source's decisions" in the module comment).
     let mut dyn_mode = false;
+    // Facts `share_choices` gave a cut point already (by index into `cuts`).
+    let mut shared: Vec<(usize, VFact)> = Vec::new();
     for _round in 0..60 {
         let copy = !eager && cuts.iter().any(|c| !c.retired && !c.m_from.is_empty());
         // (Only for the function's own loops: a callee's loop the binary has inline is
@@ -8891,6 +9045,7 @@ fn rounds(
                 changed = true;
             }
         }
+        changed |= share_choices(cuts, &mut shared);
         if !changed {
             if pending.is_none() {
                 rt_arrivals_read(job, cuts, &rt_arrivals);
@@ -9873,6 +10028,48 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
 /// without `n <= 0x3fffffff` at the fourth, the step from the fourth leaves the source in the
 /// fifth and the binary past it, `4 * n` wrapping round to 0.)  Like every fact, a guess the
 /// base case and the step prove, dropped where an arrival refutes it.
+/// Which of two constants a source variable holds by a condition on the inputs
+/// (`VFact::EitherIf`), guessed at one cut point, guessed at every other cut point of the
+/// attempt that has the variable among its locations.  A later loop's arrivals come from the
+/// steps of the one before, where the variable is an unknown of which only the guess speaks:
+/// guessed there from its own arrivals, the guess could only be one of two constants refuted
+/// by an unknown (`mp_obj_int_formatted`'s sign at the prefix loop after the digit loop).
+/// Each fact is given to a cut point once (`shared`), so that one an arrival refutes there is
+/// not given again.  Like every fact, a guess the base case and the step prove, dropped where
+/// an arrival refutes it; true where a cut point grew.
+fn share_choices(cuts: &mut [Cut], shared: &mut Vec<(usize, VFact)>) -> bool {
+    let mut found: Vec<(Place, T, T, T)> = Vec::new();
+    for cut in cuts.iter() {
+        for f in &cut.vfacts {
+            if let VFact::EitherIf(VRef::C(j), x, y, c) = *f
+                && !found.contains(&(cut.c_locs[j].place, x, y, c))
+            {
+                found.push((cut.c_locs[j].place, x, y, c));
+            }
+        }
+    }
+    let mut grew = false;
+    for (n, cut) in cuts.iter_mut().enumerate() {
+        if cut.retired {
+            continue;
+        }
+        for &(place, x, y, c) in &found {
+            if let Some(j) = cut.c_locs.iter().position(|l| l.place == place) {
+                let f = VFact::EitherIf(VRef::C(j), x, y, c);
+                if !cut.vfacts.contains(&f) && !shared.contains(&(n, f)) {
+                    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                        eprintln!("  shared with ({}, {:#x}): {f:?}", cut.c_block, cut.m_pc);
+                    }
+                    shared.push((n, f));
+                    cut.vfacts.push(f);
+                    grew = true;
+                }
+            }
+        }
+    }
+    grew
+}
+
 fn share_bounds(cuts: &mut [Cut]) {
     let mut found: Vec<(Place, u64)> = Vec::new();
     for cut in cuts.iter() {

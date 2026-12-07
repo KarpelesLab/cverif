@@ -674,7 +674,9 @@ rest->len`, `parser->top - i - 1`, or `4 * (rest->len - n + i)` as a byte
 offset, which the binary read once before a loop whose stores cannot change
 it), a condition on the memory a parameter points to as it was at entry that
 the code before the loop tested (a flag the binary then knows clear in a word
-it keeps), or a
+it keeps), a `bool` as the low bit of a location whose other bits are free (a
+flag the source copies out of a word and clears on some paths, where the binary
+keeps the word itself where the bit is clear and 0 or 1 elsewhere), or a
 fact the binary relies on: a counter that stays at most its bound where the
 binary tests it by `!=` at the loop's head (`i <= n - skipped`, the bound
 computed from two unsigned variables), the tag a rotated loop tested before its head
@@ -697,7 +699,11 @@ that the binary keeps unswapped (equal to the two values of the first
 arrival, in one order or the other), a variable the source sets to one of two
 constants before the loop and leaves alone in it (a sign, `'\0'` or `'-'`, that
 the binary keeps as whether it is set and stores as the constant `'-'`: one of
-the two values the arrivals of the paths into the loop gave it), or what the code before the
+the two values the arrivals of the paths into the loop gave it, and which of
+the two by the test of the inputs that chose it, where the binary tests the
+input again instead of the variable: clang keeps the number as it was entered
+and tests `num < 0`; such a guess is shared with the loop's other cut points
+that carry the variable), or what the code before the
 loop tested or assumed of the function's inputs alone (that the pointer it stored
 through before the loop is apart from the fields of a global the loop reads,
 or from the constants the loop looks up: without that, every read of the
