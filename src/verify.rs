@@ -1815,10 +1815,11 @@ type Cell = (T, u8);
 /// not compared: a relation at a loop head that leaves them free (see `loops::Cut::held`).
 /// Every other byte either side wrote is compared, those of a cell that may partly overlap a
 /// held one included: an entry that may overlap a held cell without being it is compared
-/// where it is apart from every held cell, and it is proved that it is either one of them or
-/// apart from all (else the comparison fails).  Only a loop head may pass held cells: every
-/// event that external code can observe (a call, a return, a trap) compares all of memory.
-/// The cell whose values differ, when they do, is left in `failed`.
+/// where it is apart from every held cell if it is proved to be either one of them or apart
+/// from all, and everywhere otherwise (then the bytes it covers inside a held cell are
+/// compared too, which asks more than the relation needs).  Only a loop head may pass held
+/// cells: every event that external code can observe (a call, a return, a trap) compares all
+/// of memory.  The cell whose values differ, when they do, is left in `failed`.
 #[allow(clippy::too_many_arguments)]
 fn compare_world_besides(
     ctx: &mut Ctx,
@@ -1862,13 +1863,13 @@ fn compare_world_besides(
         if !ctx.tm.is_true(besides) {
             let either = ctx.tm.or(besides, is_held);
             if !(ctx.tm.is_true(either) || ctx.implied(either)) {
-                crate::explain::report::note_addr(addr);
-                let at = ctx.tm.show(addr);
-                return Err(Stop::Inconclusive(format!(
-                    "{what}: a {size}-byte value stored at {at} may overlap a cell the binary keeps elsewhere"
-                )));
-            }
-            if ctx.tm.is_false(besides) {
+                // An entry that may lie partly inside a held cell (a byte stored through a
+                // pointer that may point into the word the binary keeps in a register): its
+                // bytes are compared wherever it lands, those inside the held cell included.
+                // That asks more than the relation needs, never less: the binary's bytes in a
+                // held cell are free only where no other entry covers them.
+                besides = ctx.tm.tru();
+            } else if ctx.tm.is_false(besides) {
                 continue;
             }
         }

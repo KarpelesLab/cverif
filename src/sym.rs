@@ -107,6 +107,9 @@ pub struct Mem {
 /// without asking.
 const DIS_ASKS: u8 = 2;
 
+/// The solver's conflicts for a question `implied_briefly` asks.
+const BRIEF_CONFLICTS: u64 = 2_000;
+
 /// Reason of the stop of a path that would make more than `Limits::max_depth` decisions.
 const DEPTH_LIMIT: &str = "branch depth limit";
 
@@ -894,6 +897,38 @@ impl Ctx {
     #[track_caller]
     pub fn implied(&mut self, goal: T) -> bool {
         self.check(goal).is_ok()
+    }
+
+    /// `implied`, with the solver allowed only `BRIEF_CONFLICTS` conflicts: for a question
+    /// whose "no" only costs a simpler form (two accesses that may overlap are read as a
+    /// choice, which is right whether or not they do).  A question the range reasoning or a
+    /// short search settles is answered as before; one the solver would have to work hard
+    /// on (the store's address is a sum of values loaded through the same structure, the
+    /// path's facts large) is left open, and the choice kept.
+    fn implied_briefly(&mut self, goal: T) -> bool {
+        // (Once the function's result relies on the compilers' model anyway: where ranges
+        // show the goal with the model's conditions and not without them, the solver's short
+        // try without them, which `check` makes first, is skipped.  Two structures of
+        // unrelated types, the question asked again at every read of one after a store into
+        // the other, each time with another path condition.  The answer is the one `check`
+        // gives where that try fails, and the result says it relies on the model as it did.)
+        if self.model_used && self.ub.iter().any(|u| self.model.contains(u)) {
+            let mut all = self.pc_and_room();
+            all.extend(self.ub.iter().filter(|u| !self.model.contains(u)));
+            let mut every = self.pc_and_room();
+            every.extend_from_slice(&self.ub);
+            if !self.prover.ranges_imply(&self.tm, &all, goal)
+                && self.prover.ranges_imply(&self.tm, &every, goal)
+                && self.model_consistent()
+            {
+                return true;
+            }
+        }
+        let full = self.prover.budget;
+        self.prover.budget = full.min(BRIEF_CONFLICTS);
+        let r = self.implied(goal);
+        self.prover.budget = full;
+        r
     }
 
     /// Prove `goal` on this path.  On failure returns a counterexample if one exists (None = solver gave up).
@@ -2699,7 +2734,7 @@ impl Ctx {
                     // two overlap: what the read yields is the same either way.)
                     let dis = self.disjoint(addr, size, e);
                     if self.dis_refuted.get(&dis).copied().unwrap_or(0) < DIS_ASKS {
-                        if self.implied(dis) {
+                        if self.implied_briefly(dis) {
                             continue;
                         }
                         *self.dis_refuted.entry(dis).or_default() += 1;

@@ -698,7 +698,13 @@ arrival, in one order or the other), or what the code before the
 loop tested or assumed of the function's inputs alone (that the pointer it stored
 through before the loop is apart from the fields of a global the loop reads,
 or from the constants the loop looks up: without that, every read of the
-loop could be that store's bytes).
+loop could be that store's bytes). Also guessed: a register or frame cell
+that holds, at every arrival of the path explored, the constant a variable has
+there (a count that path leaves at zero, which other paths shift), a byte the
+binary computes a round ahead in a scratch register, and the value in memory
+of a member the function stores to, which the binary reads again after each
+store through a pointer that may point at it (an emitter's pass and offset,
+after each byte it writes into its buffer).
 World memory is the same on both sides at the loop head, except in cells the
 binary stores late: where the source stores a member at every iteration and
 the binary keeps it in a register and stores it after the loop (gcc -O2's
@@ -709,7 +715,9 @@ an arrival finds the memories different, at an address that means the same at
 every arrival (built from the function's inputs and from what calls before
 the loop returned); every call, return and trap still compares all of memory,
 so the binary must have stored the right value before anything outside the
-function can read it, and a read of its own before that reads an unknown.
+function can read it, and a read of its own before that reads an unknown. A
+store of either side through a pointer that may land partly in such a cell is
+compared wherever it lands, its bytes in the cell included.
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the

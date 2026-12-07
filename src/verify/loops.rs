@@ -239,7 +239,10 @@
 //! cannot compute what the source does: the step fails, or the read value is one the
 //! relation says nothing about, which needs nothing.  A store of either side that may
 //! overlap a held cell without being exactly it is compared where it is apart from every
-//! held cell, after proving that it is apart or exactly one of them.
+//! held cell where it is proved to be apart or exactly one of them, and wherever it lands
+//! otherwise (a byte stored through a pointer that may point into the word the binary
+//! keeps in a register): comparing its bytes inside a held cell only asks more of the
+//! arrival, never less.
 //!
 //! A held cell is named by its address, a term, that must mean the same address at every
 //! arrival of an execution: it is built from the function's inputs (the registers it was
@@ -1895,6 +1898,22 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
         };
         for c in children {
             walk(p, c, out);
+        }
+        // (The value a member the function stores to has in memory: `emit->pass = pass`, the
+        // member read again by the code after each store through a pointer that may point
+        // at it, where the source reads it inside a callee it follows.)
+        if let EK::Assign(a, _) = &e.kind
+            && matches!(a.kind, EK::Member(..) | EK::Deref(_))
+            && simple(p, a)
+            && p.is_scalar(a.ty)
+            && !p.is_float(a.ty)
+            && !p.is_volatile(a.ty)
+        {
+            out.push(Expr {
+                kind: EK::Load(Box::new((**a).clone())),
+                ty: a.ty,
+                loc: a.loc,
+            });
         }
         if !simple(p, e) || p.is_float(e.ty) {
             return;
@@ -3793,6 +3812,7 @@ fn build_cut_in(
     let mut asks = 0;
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
+    let mut const_asks = 0;
     let mut val_asks = 0;
     // (questions asked for `Cand::LinE` facts not found as terms, and for those found as
     // terms at the first arrival but not at the second)
@@ -3912,6 +3932,15 @@ fn build_cut_in(
                     &[View::Zext]
                 } else if halves && ctx.tm.width(c) == 64 {
                     &[View::Part(0), View::Part(32)]
+                } else if halves
+                    && ctx.tm.width(c) < w
+                    && ctx.tm.as_const(c).is_none()
+                    && cv2.as_ref().is_some_and(|c2| c2[j] != c)
+                {
+                    // (a `uint8_t` that changes from round to round, which the code computes
+                    // in a scratch register a round ahead, by masks of wider values rather
+                    // than as the byte the source builds)
+                    &[View::Zext]
                 } else {
                     &[]
                 };
@@ -3958,6 +3987,51 @@ fn build_cut_in(
                         l.cands.push(Cand::Rel(j, view));
                     }
                 }
+            }
+        }
+        // A register (or a cell of the frame) that holds, at every arrival seen, the
+        // constant a source variable has there: the path explored is one on which the
+        // variable does not change (a count that is zero, so that shifting it leaves it
+        // zero), and on which the location, a term of the inputs or a constant, is pinned to
+        // that constant.  On other paths the location keeps the variable as it changes.
+        // (Only a guess, of each such variable, checked like the others; without it the
+        // location is free in the step, and what the binary computes from it differs from
+        // what the source does.)
+        if matches!(l.place, Place::Reg(0..=12) | Place::Mem { .. })
+            && const_asks < 24
+            && let Some(env) = &ex.env
+        {
+            let k = ctx.tm.eval(mv1[i], env, &mut HashMap::new());
+            let k2 = mv2.as_ref().map(|m2| ctx.tm.eval(m2[i], env, &mut HashMap::new()));
+            let mut here = 0;
+            for (j, &c) in cv1.iter().enumerate() {
+                if here >= 4 || const_asks >= 24 || k2.is_some_and(|k2| k2 != k) {
+                    break;
+                }
+                let view = if ctx.tm.width(c) == w { View::Same } else { View::Zext };
+                if ctx.tm.width(c) > w
+                    || cv2.as_ref().is_some_and(|c2| c2[j] != c)
+                    || l.cands.iter().any(|x| matches!(x, Cand::Rel(m, _) if *m == j))
+                {
+                    continue;
+                }
+                let Some(t) = apply_view(ctx, c, view, w) else {
+                    continue;
+                };
+                if ctx.tm.as_const(t) != Some(k) || t == mv1[i] {
+                    continue;
+                }
+                here += 1;
+                const_asks += 1;
+                if !same_on_path(ctx, ex, t, mv1[i]) {
+                    continue;
+                }
+                if let Some(m2) = &mv2
+                    && !same_on_path(ctx, ex, t, m2[i])
+                {
+                    continue;
+                }
+                l.cands.push(Cand::Rel(j, view));
             }
         }
         // A frame cell that holds a constant at every arrival seen, which a variable (or an
@@ -8019,6 +8093,12 @@ fn attempt_in(
                                     }
                                     match r {
                                         Err(e @ (Stop::Mismatch(..) | Stop::Inconclusive(_))) if start.is_some() => {
+                                            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() && pending.is_none() {
+                                                eprintln!(
+                                                    "    step from cut {start:?} path {:?}: at the arrival: {e:?}",
+                                                    &ctx.decisions[..ctx.pos]
+                                                );
+                                            }
                                             pending.get_or_insert(e);
                                         }
                                         r => r?,
