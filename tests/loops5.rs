@@ -427,6 +427,14 @@ fn dotted_join_memcpy_mutants_are_rejected() {
 /// which what the call reaches may well have (and has, linked), so the difference is not one
 /// under every reading of the call: not shown, and nothing proved.  The mutants are wrong
 /// under every reading, and stay MISMATCH.
+///
+/// Whether the binary keeps the length across the copy is the compiler's choice: GCC 16 does
+/// (from the `restrict` of `memcpy`'s declaration, not from its name: a function of another
+/// name declared so gets the same code), GCC 14 loads it again after the call, as for any
+/// function.  So the expectation for the unmodified source is read from the code: when it is
+/// byte for byte the code for a call of a function declared without `restrict`, of which
+/// nothing is known (`OPAQUE_COPY`), it relies on nothing about the callee and is PROVED;
+/// otherwise INCONCLUSIVE as above.
 #[test]
 fn dotted_join_memcpy_freestanding_recorded() {
     let src = corpus("dotted_join_memcpy.c");
@@ -434,10 +442,32 @@ fn dotted_join_memcpy_freestanding_recorded() {
         .filter(|c| c.cc != "clang")
         .flat_map(|&c| (0..=3).flat_map(move |n| [(c, n, true), (c, n, false)]))
         .collect();
+    // The code (`.text`) of an object.
+    let text = |obj: &Path| {
+        let bin = obj.with_extension("text");
+        let out = Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary", "-j", ".text"])
+            .arg(obj)
+            .arg(&bin)
+            .output()
+            .expect("arm-none-eabi-objcopy");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let code = std::fs::read(&bin).unwrap();
+        let _ = std::fs::remove_file(&bin);
+        code
+    };
     for_each(&items, |&(c, n, linked)| {
         let Some(obj) = c.compile_src_with(&src, n, &["-g"]) else {
             return Vec::new();
         };
+        let opaque = (n == 0).then(|| {
+            let other = c
+                .compile_src_with(&src, n, &["-g", "-DOPAQUE_COPY"])
+                .expect("the same compiler");
+            let same = text(&obj) == text(&other);
+            let _ = std::fs::remove_file(&other);
+            same
+        });
         let r = if linked {
             check_src(&obj, &src, Some("dotted_join"))
         } else {
@@ -451,16 +481,17 @@ fn dotted_join_memcpy_freestanding_recorded() {
             verify(&prog, &image, &opts)
         };
         let f = r.funcs.iter().find(|f| f.name == "dotted_join").expect("the function");
-        let ok = match (&f.status, n) {
-            (Status::Inconclusive(why), 0) => why.contains("freestanding"),
-            (_, 0) => false,
-            (s, _) => matches!(s, Status::Mismatch(_)),
+        let ok = match (&f.status, opaque) {
+            (Status::Proved, Some(true)) => true,
+            (Status::Inconclusive(why), Some(false)) => why.contains("freestanding"),
+            (_, Some(_)) => false,
+            (s, None) => matches!(s, Status::Mismatch(_)),
         };
         if ok {
             Vec::new()
         } else {
             vec![format!(
-                "mutant {n} (dotted_join, memcpy, freestanding, linked {linked}) {}: {} {}",
+                "mutant {n} (dotted_join, memcpy, freestanding, linked {linked}, code of an opaque call {opaque:?}) {}: {} {}",
                 c.name,
                 f.status.label(),
                 f.status.detail()

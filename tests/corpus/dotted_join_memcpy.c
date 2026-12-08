@@ -2,9 +2,15 @@
    `do_import_name` has: the length `name_data` stores in a local is the copy's length and,
    after the copy, how far `dest` moves.  The compilers keep the length they loaded before the
    call, which is right because `memcpy` writes only into the `alloca` block.  Each MUTANT
-   changes the binary. */
+   changes the binary.  OPAQUE_COPY makes the copies calls of a function declared without
+   `restrict`, of which the compiler knows nothing (`tests/loops5.rs` compares the code). */
 #include <stddef.h>
+#ifdef OPAQUE_COPY
+void *opaque_copy(void *, const void *, size_t);
+#define memcpy opaque_copy
+#else
 #include <string.h>
+#endif
 
 size_t name_len(unsigned id);
 const unsigned char *name_data(unsigned id, size_t *len);
