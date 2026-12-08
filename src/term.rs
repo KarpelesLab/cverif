@@ -90,7 +90,24 @@ pub struct Terms {
     subst_spare: (Vec<(T, bool)>, Vec<T>),
     /// The one-bit constants 0 and 1 once made (`NO_TERM` before): asked for at every turn.
     bools: [T; 2],
+    /// What the terms take in memory, in units of a node: one per node, and one per operand
+    /// of a sum beyond its node (a sum keeps its operands in a list of its own).
+    weight: usize,
+    /// The most `weight` may reach (see `set_weight_cap`).
+    weight_cap: usize,
 }
+
+/// The payload of the panic with which `Terms` refuses to grow past its cap (see
+/// `Terms::set_weight_cap`): the verification of the function stops there, and says so.
+#[derive(Debug)]
+pub(crate) struct MemoryLimit {
+    /// The cap that was reached, in units of a node.
+    pub(crate) cap: usize,
+}
+
+/// The length from which a chain of tests of one term against constants is no longer kept
+/// in order of the constants as cases are added (see `Terms::ite`).
+const SORTED_CHAIN: usize = 64;
 
 /// No term (see `Terms::bools`).
 const NO_TERM: T = T::MAX;
@@ -211,7 +228,29 @@ impl Terms {
             sum_spare: Vec::new(),
             subst_spare: (Vec::new(), Vec::new()),
             bools: [NO_TERM; 2],
+            weight: 0,
+            weight_cap: usize::MAX,
         }
+    }
+
+    /// Stop the construction of terms once they would take more than `cap` units of a node
+    /// (one per node, one per further operand of a sum): the next term that would pass it
+    /// raises a panic whose payload is a `MemoryLimit`, which the verifier turns into a
+    /// BOUNDED result of the function (see `verify::guarded`).
+    ///
+    /// The limit on the number of terms (`Ctx::max_terms`) is looked at between steps of the
+    /// exploration; this one holds at every term, so a single step that builds without end
+    /// (a read through a long memory log) cannot take the machine's memory.  It counts what
+    /// is built, not the memory the process has, so where it stops is the same on every
+    /// machine and in every run: a result never depends on the load or size of the machine.
+    pub(crate) fn set_weight_cap(&mut self, cap: usize) {
+        self.weight_cap = cap;
+    }
+
+    /// What the terms take so far, in units of a node (see `set_weight_cap`).
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> usize {
+        self.weight
     }
 
     pub fn len(&self) -> usize {
@@ -318,6 +357,12 @@ impl Terms {
         }) {
             Ok(t) => t,
             Err(slot) => {
+                let weight = self.weight + 1 + if let Node::Sum(ts, _) = &n { ts.len() } else { 0 };
+                if weight > self.weight_cap {
+                    // (Before anything is added: the table stays whole.)
+                    std::panic::panic_any(MemoryLimit { cap: self.weight_cap });
+                }
+                self.weight = weight;
                 let t = self.nodes.len() as T;
                 if crate::workprof::enabled() {
                     crate::workprof::new_term(&n);
@@ -3724,11 +3769,20 @@ impl Terms {
         // (a read after stores to several fields, compiled in some order) may be put in order
         // of the constants: c1 && c2 never both hold, hence
         //   ite(c1, a, ite(c2, b, r)) == ite(c2, b, ite(c1, a, r)).
+        // Only in a short chain (fewer than `SORTED_CHAIN` tests): below that, the chain is
+        // left in the order its cases came in, which is the same choice, only not in the one
+        // form.  (A case put in order rebuilds the chain above the place it goes to: cases
+        // added one after the other in the opposite order, as a read after a loop of stores
+        // to consecutive places makes them, went through the whole chain each, and the
+        // terms grew as the square of its length: a read of `storage_init` in Trezor's
+        // kernel, after a loop of thousands of stores, built more than 100 million terms
+        // and took the machine's memory, issue #121.)
         if let Node::Ite(c2, b2, r2) = *self.node(b)
             && let (&Node::Eq(l1, k1), &Node::Eq(l2, k2)) = (self.node(c), self.node(c2))
             && l1 == l2
             && let (Some(k1), Some(k2)) = (self.as_const(k1), self.as_const(k2))
             && k2 < k1
+            && self.chain_len(l1, b) < SORTED_CHAIN
         {
             let inner = self.ite(c, a, r2);
             return self.ite(c2, b2, inner);
@@ -3770,6 +3824,22 @@ impl Terms {
             return self.ite(c, a, y);
         }
         self.intern(Node::Ite(c, a, b), w)
+    }
+
+    /// How many tests of `l` against constants `t` begins with (if-then-else nodes, each the
+    /// else branch of the one before), counted up to `SORTED_CHAIN`.
+    fn chain_len(&self, l: T, mut t: T) -> usize {
+        let mut n = 0;
+        while n < SORTED_CHAIN
+            && let Node::Ite(c, _, r) = *self.node(t)
+            && let Node::Eq(l2, k) = *self.node(c)
+            && l2 == l
+            && self.as_const(k).is_some()
+        {
+            n += 1;
+            t = r;
+        }
+        n
     }
 
     /// `t` where `c` is known to be `holds`: if-then-else nodes at its top whose condition that
@@ -4258,6 +4328,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A long chain of tests of one term against constants, built a case at a time in the
+    /// order a read after a loop of stores to consecutive places builds it, takes terms in
+    /// proportion to its length (issue #121: each case went to the end of the chain, and
+    /// the terms grew as the square of the length); and it is still the choice it was built
+    /// as, by evaluation.
+    #[test]
+    fn long_chains_grow_linearly() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let Node::Sym(xid) = *tm.node(x) else { unreachable!() };
+        let n = 4000u64;
+        let before = tm.len();
+        let mut t = tm.konst(8, 0xee);
+        for k in 0..n {
+            let kk = tm.konst(32, k);
+            let at = tm.eq(x, kk);
+            let v = tm.konst(8, k & 0xff);
+            t = tm.ite(at, v, t);
+        }
+        let made = tm.len() - before;
+        assert!(made < 6 * n as usize, "{made} terms for a chain of {n}");
+        for probe in [0, 1, 63, 64, 65, 1000, n - 1, n, n + 7] {
+            let mut env = Env::default();
+            env.syms.insert(xid, probe);
+            let want = if probe < n { probe & 0xff } else { 0xee };
+            assert_eq!(tm.eval(t, &env, &mut Default::default()), want, "x = {probe}");
+        }
+        // A short chain is still put in order whatever order its cases came in.
+        let build = |tm: &mut Terms, ks: &[u64]| {
+            let mut t = tm.konst(8, 0xee);
+            for &k in ks {
+                let kk = tm.konst(32, k);
+                let at = tm.eq(x, kk);
+                let v = tm.konst(8, k + 5);
+                t = tm.ite(at, v, t);
+            }
+            t
+        };
+        let up: Vec<u64> = (0..40).collect();
+        let down: Vec<u64> = (0..40).rev().collect();
+        assert_eq!(build(&mut tm, &up), build(&mut tm, &down));
+    }
+
+    /// Terms stop growing at their cap with a `MemoryLimit` panic, before anything is added;
+    /// a term already built is found again without counting.
+    #[test]
+    fn cap_on_terms() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        tm.set_weight_cap(tm.weight() + 3);
+        let one = tm.konst(32, 1);
+        let s = tm.add(x, one);
+        let len = tm.len();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for k in 2..100u64 {
+                let kk = tm.konst(32, k);
+                tm.add(x, kk);
+            }
+        }));
+        let payload = r.expect_err("the cap is reached");
+        assert!(payload.downcast_ref::<MemoryLimit>().is_some());
+        assert!(tm.weight() <= tm.weight_cap);
+        assert_eq!(tm.len(), len, "nothing added past the cap");
+        let again = tm.add(x, one);
+        assert_eq!(again, s, "found again past the cap");
     }
 
     /// Chains of tests of one term against constants come out the same whatever order their

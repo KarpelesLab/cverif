@@ -3963,7 +3963,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             // (A verdict a wall-clock deadline may have decided says `time limit`: see
             // `timing::clocked`.)
             let (r, struck) = crate::timing::clocked(|| {
-                crate::verify::caught(|| {
+                crate::verify::caught_limit(|| {
                     // (For the tests of `caught`.)
                     if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|v| v == *n) {
                         panic!("requested by CVERIF_TEST_PANIC");
@@ -3987,8 +3987,14 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     }
                     r
                 })
-                .unwrap_or_else(|what| Raw {
-                    verdict: Verdict::Inconclusive(crate::verify::internal_error(&what)),
+                .unwrap_or_else(|failure| Raw {
+                    // (The cap on terms reached is a limit, like the work limit.)
+                    verdict: match failure {
+                        crate::verify::Failure::Memory(cap) => Verdict::Bounded(crate::verify::memory_limit(cap)),
+                        crate::verify::Failure::Panic(what) => {
+                            Verdict::Inconclusive(crate::verify::internal_error(&what))
+                        }
+                    },
                     facts: Facts::default(),
                     inline,
                     paths: 0,

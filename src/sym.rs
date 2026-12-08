@@ -572,7 +572,8 @@ pub struct Ctx {
     /// Budget in deterministic work units (see `work`), so that results do not depend on
     /// the speed of the machine.
     pub work_limit: u64,
-    /// Cap on the number of terms, as a memory guard.
+    /// Cap on the terms, as a memory guard: on their number between steps, and on what they
+    /// take at every term built (see `Terms::set_weight_cap`).
     pub max_terms: usize,
     /// Symbols standing for values the C standard leaves unspecified beyond a constraint (the
     /// magnitude of a `strcmp` result): a proof may rely on the constraint but a refutation that
@@ -1083,6 +1084,7 @@ impl Ctx {
     pub fn set_budget(&mut self, work_limit: u64, max_terms: usize, deadline: Option<std::time::Instant>) {
         self.work_limit = work_limit;
         self.max_terms = max_terms;
+        self.tm.set_weight_cap(max_terms);
         self.deadline = deadline;
         // The solver stops by itself when the whole budget has gone into propagation.
         self.prover.set_limits(work_limit.saturating_mul(1000), deadline);

@@ -362,6 +362,11 @@ unless one of them is reached: then every result the clock may have decided says
 the exploration), and the cache does not keep it. A proof or a difference found stands
 however long it took. Discovery (`--discover`) also stops trying further candidates once
 `--timeout` has passed; the functions it did not find then say so.
+The terms a function's verification builds are capped as well (20 million term nodes,
+counted at each one built): a function that reaches the cap is `BOUNDED` with `memory
+limit` in its detail. Like the work limit it counts what is built, not the memory the
+process has, so where it stops is the same on every machine; it is there so that one
+function cannot take the machine's memory between two looks at its work.
 `--progress <file>` writes a line of JSON to the file as each function's verification
 starts and as it ends (`-` for the standard error), so a run that is stopped (killed,
 interrupted) leaves what it established and shows which functions were still running

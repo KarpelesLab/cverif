@@ -1,5 +1,11 @@
-//! A run that is stopped must leave what it established behind (issue #121): `--progress`
-//! writes a line for each function as its verification starts and ends.
+//! A run that grows without end must not take the machine with it, and a run that is stopped
+//! must leave what it established behind (issue #121):
+//!
+//! * the terms a function's verification builds are capped (`Options::max_terms`) at every
+//!   term, not only between steps: a function that reaches the cap is `BOUNDED` (memory
+//!   limit), the same in every run and with any number of threads, and the others are
+//!   verified as usual;
+//! * `--progress` writes a line for each function as its verification starts and ends.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -8,6 +14,8 @@ mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +38,63 @@ fn build(tag: &str) -> Option<PathBuf> {
     )?;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     Some(obj)
+}
+
+fn check(obj: &Path, max_terms: usize, jobs: usize) -> Report {
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    let copts = cverif::c::Options::for_image(&image);
+    let prog = cverif::c::parse_files(&[source()], &copts).expect("parse C");
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = jobs;
+        built.work_limit = 30_000;
+        built.max_terms = max_terms;
+        built
+    };
+    verify(&prog, &image, &opts)
+}
+
+fn statuses(r: &Report) -> Vec<(String, Status)> {
+    let mut v: Vec<(String, Status)> = r.funcs.iter().map(|f| (f.name.clone(), f.status.clone())).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+#[test]
+fn a_function_past_the_cap_on_terms_is_bounded() {
+    let Some(obj) = build("cap") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let free = statuses(&check(&obj, 20_000_000, 2));
+    // A cap that the smallest functions stay under and the others do not.
+    let capped = check(&obj, 95, 2);
+    let st = statuses(&capped);
+    assert_eq!(st.len(), free.len(), "every function has a result");
+    let limited: Vec<&str> = (st.iter())
+        .filter(|(_, s)| matches!(s, Status::Bounded(why) if why.starts_with("memory limit")))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(!limited.is_empty(), "some function reaches a cap of 95 terms: {st:?}");
+    for ((name, s), (_, s0)) in st.iter().zip(&free) {
+        // Nothing is proved or refuted that was not without the cap, and a function stopped
+        // at the cap is no defect of the verifier.
+        assert!(
+            !matches!(s, Status::Inconclusive(why) if why.contains("internal error")),
+            "{name}: {s:?}"
+        );
+        if matches!(s, Status::Proved) {
+            assert_eq!(s0, &Status::Proved, "{name}");
+        }
+        assert!(!matches!(s, Status::Mismatch(_)), "{name}: {s:?}");
+    }
+    assert!(
+        st.iter().any(|(_, s)| matches!(s, Status::Proved)),
+        "the functions under the cap are proved: {st:?}"
+    );
+    // Where it stops does not depend on the machine or on the threads: it counts terms.
+    assert_eq!(statuses(&check(&obj, 95, 1)), st, "the same with one thread");
+    assert_eq!(statuses(&check(&obj, 95, 4)), st, "the same with four threads");
 }
 
 #[test]

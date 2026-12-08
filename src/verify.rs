@@ -49,7 +49,10 @@ pub struct Options {
     /// thousand solver propagations.  Unlike `time_limit` it gives the same result on a
     /// fast and on a slow machine; `time_limit` remains as a safety net.
     pub work_limit: u64,
-    /// Cap on the number of terms per function (memory guard).
+    /// Cap on the terms per function (memory guard), in units of a term node (a sum counts
+    /// one more per operand): held at every term built, a function that reaches it is
+    /// `BOUNDED` with `memory limit` (see `term::Terms::set_weight_cap`).  It counts what is
+    /// built, so where it stops does not depend on the machine.
     pub max_terms: usize,
     /// Summarise up to this many paths of every verified function (see `FuncReport::detail`).
     pub dump: usize,
@@ -8067,10 +8070,37 @@ thread_local! {
 /// named (`internal_error`), and goes on with the others.  (`CVERIF_DEBUG` keeps the usual
 /// panic report and backtrace as well.)
 pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
+    caught_limit(run).map_err(|e| match e {
+        Failure::Memory(cap) => memory_limit(cap),
+        Failure::Panic(what) => what,
+    })
+}
+
+/// How a run that `caught_limit` watched failed.
+pub(crate) enum Failure {
+    /// The terms it built reached their cap (see `term::Terms::set_weight_cap`): this many
+    /// units of a node.
+    Memory(usize),
+    /// A defect: what `caught` says of it.
+    Panic(String),
+}
+
+/// What is said of a function whose terms reached their cap (see `Failure::Memory`).
+pub(crate) fn memory_limit(cap: usize) -> String {
+    format!("memory limit ({cap} term nodes)")
+}
+
+/// `caught`, telling the stop at the cap on terms (`Failure::Memory`), which is a limit of
+/// the verification like its work limit, from a defect.
+pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // (The stop at the cap on terms is no defect: nothing to record or report.)
+            if info.payload().is::<crate::term::MemoryLimit>() && GUARDED.with(|g| g.get()) {
+                return;
+            }
             let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
                 .or_else(|| info.payload().downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "panic".to_string());
@@ -8093,10 +8123,13 @@ pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
     let outer = GUARDED.with(|g| g.replace(true));
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     GUARDED.with(|g| g.set(outer));
-    caught.map_err(|_| {
-        LAST_PANIC
-            .with(|p| p.borrow_mut().take())
-            .unwrap_or_else(|| "panic".to_string())
+    caught.map_err(|payload| match payload.downcast_ref::<crate::term::MemoryLimit>() {
+        Some(m) => Failure::Memory(m.cap),
+        None => Failure::Panic(
+            LAST_PANIC
+                .with(|p| p.borrow_mut().take())
+                .unwrap_or_else(|| "panic".to_string()),
+        ),
     })
 }
 
@@ -8148,9 +8181,9 @@ pub(crate) fn internal_error(what: &str) -> String {
 /// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
 fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
-    match caught(run) {
+    match caught_limit(run) {
         Ok(o) => o,
-        Err(what) => {
+        Err(failure) => {
             let f = &prog.funcs[fid as usize];
             let addr = env.func_addr[fid as usize].unwrap_or(0);
             FuncOutcome {
@@ -8158,7 +8191,12 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     name: f.name.to_string(),
                     addr,
                     size: 0,
-                    status: Status::Inconclusive(internal_error(&what)),
+                    // A stop at the cap on terms is a limit reached, like the work limit:
+                    // nothing was proved or refuted past it.
+                    status: match failure {
+                        Failure::Memory(cap) => Status::Bounded(memory_limit(cap)),
+                        Failure::Panic(what) => Status::Inconclusive(internal_error(&what)),
+                    },
                     paths: 0,
                     undefined_paths: 0,
                     millis: start.elapsed().as_millis(),
