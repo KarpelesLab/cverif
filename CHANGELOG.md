@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11](https://github.com/KarpelesLab/cverif/compare/v0.1.10...v0.1.11) - 2026-12-08
+
+### Fixed
+
+- *(c)* `aligned` on a typedef gives the type that alignment, lower or higher; only a scalar or pointer typedef's is refused, where it is named
+- *(verify)* a difference next to a freestanding program's call of a C library function is shown only if it stands with what the library promises
+- *(c)* a table only declared `extern const` cannot be stored to, wherever it lies: a pointer the source stores through does not point into it
+- *(ct)* a value the path fixes past a branch on a secret is public there, and a callee given it is checked so
+- *(api)* c::exec::UNLINKED_LIBRARY_MEANING is kept, deprecated and false, for the API of 0.1.10
+- *(verify)* the stack protector a unit's recorded options ask for is part of what its source means; nothing is assumed of __stack_chk_guard
+- *(ct)* every violation of a long function is listed, and a list cut short says so
+- *(verify)* a library routine's meaning rests only on its code, proved against the contract; a call that reaches no code is a call of an external function
+- *(ct)* a helper that stores secrets behind a pointer makes secret only the words it may store them in, and a helper checked for its caller's memory keeps the public words across its calls and loops
+- *(c)* what only the compiler knows is not_sure: every feature query, and the macros only its tables decide, are read both ways, per function
+
 ## [0.1.10](https://github.com/KarpelesLab/cverif/compare/v0.1.9...v0.1.10) - 2026-12-08
 
 ### Fixed
