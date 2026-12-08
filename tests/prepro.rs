@@ -715,6 +715,11 @@ fn derived_macros_are_the_compilers() {
                 "__ARM_VFPV3__",
                 "__ARM_VFPV4__",
                 "__ARM_FPV5__",
+                "__GCC_ATOMIC_LLONG_LOCK_FREE",
+                "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL",
+                "__GCC_IEC_559",
+                "__GCC_IEC_559_COMPLEX",
+                "__GXX_ABI_VERSION",
             ];
             for u in &undecided {
                 assert!(

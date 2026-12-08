@@ -813,24 +813,76 @@ struct Cond {
 const BUILTIN_HEADERS: &[(&str, &str)] = &[
     (
         "stdint.h",
-        "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t;\n\
-         typedef __INT32_TYPE__ int32_t; typedef __UINT32_TYPE__ uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t;\n\
-         typedef int intptr_t; typedef unsigned int uintptr_t; typedef long long intmax_t; typedef unsigned long long uintmax_t;\n\
-         typedef signed char int_least8_t; typedef unsigned char uint_least8_t; typedef short int_least16_t; typedef unsigned short uint_least16_t;\n\
-         typedef __INT_LEAST32_TYPE__ int_least32_t; typedef __UINT_LEAST32_TYPE__ uint_least32_t; typedef long long int_least64_t; typedef unsigned long long uint_least64_t;\n\
-         typedef int int_fast8_t; typedef unsigned int uint_fast8_t; typedef int int_fast16_t; typedef unsigned int uint_fast16_t;\n\
-         typedef int int_fast32_t; typedef unsigned int uint_fast32_t; typedef long long int_fast64_t; typedef unsigned long long uint_fast64_t;\n\
-         #define INT8_MIN (-128)\n#define INT8_MAX 127\n#define UINT8_MAX 255\n#define INT16_MIN (-32768)\n#define INT16_MAX 32767\n#define UINT16_MAX 65535\n\
-         #define INT32_MIN (-2147483647-1)\n#define INT32_MAX 2147483647\n#define UINT32_MAX 4294967295U\n\
-         #define INT64_MIN (-9223372036854775807LL-1)\n#define INT64_MAX 9223372036854775807LL\n#define UINT64_MAX 18446744073709551615ULL\n\
-         #define INTPTR_MIN INT32_MIN\n#define INTPTR_MAX INT32_MAX\n#define UINTPTR_MAX UINT32_MAX\n#define SIZE_MAX UINT32_MAX\n\
-         #define INTMAX_MAX INT64_MAX\n#define INTMAX_MIN INT64_MIN\n#define UINTMAX_MAX UINT64_MAX\n\
-         #define INT8_C(x) x\n#define UINT8_C(x) x\n#define INT16_C(x) x\n#define UINT16_C(x) x\n#define INT32_C(x) x\n#define UINT32_C(x) x##U\n\
-         #define INT64_C(x) x##LL\n#define UINT64_C(x) x##ULL\n",
+        "// (The types and limits are the predefined macros': what the image records, see\n\
+         // `target::Target::predefines`.)\n\
+         #ifndef __INT8_TYPE__\n#define __INT8_TYPE__ signed char\n#endif\ntypedef __INT8_TYPE__ int8_t;\n\
+         #ifndef __UINT8_TYPE__\n#define __UINT8_TYPE__ unsigned char\n#endif\ntypedef __UINT8_TYPE__ uint8_t;\n\
+         #ifndef __INT16_TYPE__\n#define __INT16_TYPE__ short int\n#endif\ntypedef __INT16_TYPE__ int16_t;\n\
+         #ifndef __UINT16_TYPE__\n#define __UINT16_TYPE__ short unsigned int\n#endif\ntypedef __UINT16_TYPE__ uint16_t;\n\
+         #ifndef __INT32_TYPE__\n#define __INT32_TYPE__ int\n#endif\ntypedef __INT32_TYPE__ int32_t;\n\
+         #ifndef __UINT32_TYPE__\n#define __UINT32_TYPE__ unsigned int\n#endif\ntypedef __UINT32_TYPE__ uint32_t;\n\
+         #ifndef __INT64_TYPE__\n#define __INT64_TYPE__ long long int\n#endif\ntypedef __INT64_TYPE__ int64_t;\n\
+         #ifndef __UINT64_TYPE__\n#define __UINT64_TYPE__ long long unsigned int\n#endif\ntypedef __UINT64_TYPE__ uint64_t;\n\
+         #ifndef __INT_LEAST8_TYPE__\n#define __INT_LEAST8_TYPE__ signed char\n#endif\ntypedef __INT_LEAST8_TYPE__ int_least8_t;\n\
+         #ifndef __UINT_LEAST8_TYPE__\n#define __UINT_LEAST8_TYPE__ unsigned char\n#endif\ntypedef __UINT_LEAST8_TYPE__ uint_least8_t;\n\
+         #ifndef __INT_LEAST16_TYPE__\n#define __INT_LEAST16_TYPE__ short int\n#endif\ntypedef __INT_LEAST16_TYPE__ int_least16_t;\n\
+         #ifndef __UINT_LEAST16_TYPE__\n#define __UINT_LEAST16_TYPE__ short unsigned int\n#endif\ntypedef __UINT_LEAST16_TYPE__ uint_least16_t;\n\
+         #ifndef __INT_LEAST32_TYPE__\n#define __INT_LEAST32_TYPE__ int\n#endif\ntypedef __INT_LEAST32_TYPE__ int_least32_t;\n\
+         #ifndef __UINT_LEAST32_TYPE__\n#define __UINT_LEAST32_TYPE__ unsigned int\n#endif\ntypedef __UINT_LEAST32_TYPE__ uint_least32_t;\n\
+         #ifndef __INT_LEAST64_TYPE__\n#define __INT_LEAST64_TYPE__ long long int\n#endif\ntypedef __INT_LEAST64_TYPE__ int_least64_t;\n\
+         #ifndef __UINT_LEAST64_TYPE__\n#define __UINT_LEAST64_TYPE__ long long unsigned int\n#endif\ntypedef __UINT_LEAST64_TYPE__ uint_least64_t;\n\
+         #ifndef __INT_FAST8_TYPE__\n#define __INT_FAST8_TYPE__ int\n#endif\ntypedef __INT_FAST8_TYPE__ int_fast8_t;\n\
+         #ifndef __UINT_FAST8_TYPE__\n#define __UINT_FAST8_TYPE__ unsigned int\n#endif\ntypedef __UINT_FAST8_TYPE__ uint_fast8_t;\n\
+         #ifndef __INT_FAST16_TYPE__\n#define __INT_FAST16_TYPE__ int\n#endif\ntypedef __INT_FAST16_TYPE__ int_fast16_t;\n\
+         #ifndef __UINT_FAST16_TYPE__\n#define __UINT_FAST16_TYPE__ unsigned int\n#endif\ntypedef __UINT_FAST16_TYPE__ uint_fast16_t;\n\
+         #ifndef __INT_FAST32_TYPE__\n#define __INT_FAST32_TYPE__ int\n#endif\ntypedef __INT_FAST32_TYPE__ int_fast32_t;\n\
+         #ifndef __UINT_FAST32_TYPE__\n#define __UINT_FAST32_TYPE__ unsigned int\n#endif\ntypedef __UINT_FAST32_TYPE__ uint_fast32_t;\n\
+         #ifndef __INT_FAST64_TYPE__\n#define __INT_FAST64_TYPE__ long long int\n#endif\ntypedef __INT_FAST64_TYPE__ int_fast64_t;\n\
+         #ifndef __UINT_FAST64_TYPE__\n#define __UINT_FAST64_TYPE__ long long unsigned int\n#endif\ntypedef __UINT_FAST64_TYPE__ uint_fast64_t;\n\
+         #ifndef __INTPTR_TYPE__\n#define __INTPTR_TYPE__ int\n#endif\ntypedef __INTPTR_TYPE__ intptr_t;\n\
+         #ifndef __UINTPTR_TYPE__\n#define __UINTPTR_TYPE__ unsigned int\n#endif\ntypedef __UINTPTR_TYPE__ uintptr_t;\n\
+         #ifndef __INTMAX_TYPE__\n#define __INTMAX_TYPE__ long long int\n#endif\ntypedef __INTMAX_TYPE__ intmax_t;\n\
+         #ifndef __UINTMAX_TYPE__\n#define __UINTMAX_TYPE__ long long unsigned int\n#endif\ntypedef __UINTMAX_TYPE__ uintmax_t;\n\
+         #define INT8_MIN (-__INT8_MAX__ - 1)\n#define INT8_MAX __INT8_MAX__\n\
+         #define UINT8_MAX __UINT8_MAX__\n\
+         #define INT16_MIN (-__INT16_MAX__ - 1)\n#define INT16_MAX __INT16_MAX__\n\
+         #define UINT16_MAX __UINT16_MAX__\n\
+         #define INT32_MIN (-__INT32_MAX__ - 1)\n#define INT32_MAX __INT32_MAX__\n\
+         #define UINT32_MAX __UINT32_MAX__\n\
+         #define INT64_MIN (-__INT64_MAX__ - 1)\n#define INT64_MAX __INT64_MAX__\n\
+         #define UINT64_MAX __UINT64_MAX__\n\
+         #define INT_LEAST8_MIN (-__INT_LEAST8_MAX__ - 1)\n#define INT_LEAST8_MAX __INT_LEAST8_MAX__\n\
+         #define UINT_LEAST8_MAX __UINT_LEAST8_MAX__\n\
+         #define INT_LEAST16_MIN (-__INT_LEAST16_MAX__ - 1)\n#define INT_LEAST16_MAX __INT_LEAST16_MAX__\n\
+         #define UINT_LEAST16_MAX __UINT_LEAST16_MAX__\n\
+         #define INT_LEAST32_MIN (-__INT_LEAST32_MAX__ - 1)\n#define INT_LEAST32_MAX __INT_LEAST32_MAX__\n\
+         #define UINT_LEAST32_MAX __UINT_LEAST32_MAX__\n\
+         #define INT_LEAST64_MIN (-__INT_LEAST64_MAX__ - 1)\n#define INT_LEAST64_MAX __INT_LEAST64_MAX__\n\
+         #define UINT_LEAST64_MAX __UINT_LEAST64_MAX__\n\
+         #define INT_FAST8_MIN (-__INT_FAST8_MAX__ - 1)\n#define INT_FAST8_MAX __INT_FAST8_MAX__\n\
+         #define UINT_FAST8_MAX __UINT_FAST8_MAX__\n\
+         #define INT_FAST16_MIN (-__INT_FAST16_MAX__ - 1)\n#define INT_FAST16_MAX __INT_FAST16_MAX__\n\
+         #define UINT_FAST16_MAX __UINT_FAST16_MAX__\n\
+         #define INT_FAST32_MIN (-__INT_FAST32_MAX__ - 1)\n#define INT_FAST32_MAX __INT_FAST32_MAX__\n\
+         #define UINT_FAST32_MAX __UINT_FAST32_MAX__\n\
+         #define INT_FAST64_MIN (-__INT_FAST64_MAX__ - 1)\n#define INT_FAST64_MAX __INT_FAST64_MAX__\n\
+         #define UINT_FAST64_MAX __UINT_FAST64_MAX__\n\
+         #define INTPTR_MIN (-__INTPTR_MAX__ - 1)\n#define INTPTR_MAX __INTPTR_MAX__\n\
+         #define UINTPTR_MAX __UINTPTR_MAX__\n\
+         #define INTMAX_MIN (-__INTMAX_MAX__ - 1)\n#define INTMAX_MAX __INTMAX_MAX__\n\
+         #define UINTMAX_MAX __UINTMAX_MAX__\n\
+         #define SIZE_MAX __SIZE_MAX__\n#define PTRDIFF_MIN (-__PTRDIFF_MAX__ - 1)\n#define PTRDIFF_MAX __PTRDIFF_MAX__\n\
+         #define WCHAR_MIN __WCHAR_MIN__\n#define WCHAR_MAX __WCHAR_MAX__\n#define WINT_MIN __WINT_MIN__\n#define WINT_MAX __WINT_MAX__\n\
+         #define SIG_ATOMIC_MIN __SIG_ATOMIC_MIN__\n#define SIG_ATOMIC_MAX __SIG_ATOMIC_MAX__\n\
+         #define INT8_C(x) __INT8_C(x)\n#define UINT8_C(x) __UINT8_C(x)\n#define INT16_C(x) __INT16_C(x)\n\
+         #define UINT16_C(x) __UINT16_C(x)\n#define INT32_C(x) __INT32_C(x)\n\
+         #define UINT32_C(x) __UINT32_C(x)\n#define INT64_C(x) __INT64_C(x)\n\
+         #define UINT64_C(x) __UINT64_C(x)\n#define INTMAX_C(x) __INTMAX_C(x)\n\
+         #define UINTMAX_C(x) __UINTMAX_C(x)\n",
     ),
     (
         "stddef.h",
-        "typedef unsigned int size_t; typedef int ptrdiff_t; typedef unsigned int wchar_t;\n\
+        "typedef __SIZE_TYPE__ size_t; typedef __PTRDIFF_TYPE__ ptrdiff_t; typedef __WCHAR_TYPE__ wchar_t;\n\
          typedef struct { long long __max_align_ll; long double __max_align_ld; } max_align_t;\n#define NULL ((void*)0)\n\
          #define offsetof(t, m) __builtin_offsetof(t, m)\n",
     ),
@@ -944,6 +996,7 @@ const PREDEFINED: &str = "\
 #define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_POINTER__ 4\n#define __SIZEOF_SIZE_T__ 4\n#define __CHAR_BIT__ 8\n\
 #define __INT_MAX__ 2147483647\n#define __LONG_MAX__ 2147483647L\n#define __LONG_LONG_MAX__ 9223372036854775807LL\n\
 #define __SIZE_TYPE__ unsigned int\n#define __PTRDIFF_TYPE__ int\n#define __INTPTR_TYPE__ int\n#define __UINTPTR_TYPE__ unsigned int\n\
+#define __WCHAR_TYPE__ unsigned int\n\
 #define __INT32_TYPE__ int\n#define __UINT32_TYPE__ unsigned int\n#define __cverif__ 1\n";
 
 /// cverif's own model of keywords and built-ins as macros (`__inline__`, `__const__`,

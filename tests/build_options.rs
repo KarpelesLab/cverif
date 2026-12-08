@@ -462,3 +462,23 @@ fn recorded_types_decide() {
         );
     }
 }
+
+/// `wchar_t` is as wide as the build attributes record (`-fshort-wchar`: 2 bytes), not the
+/// usual 4.
+#[test]
+fn recorded_wchar_size() {
+    let src = write(
+        "wchar.c",
+        "#include <stddef.h>\nint size(void) { return sizeof(wchar_t); }\nint wide(void) { return (wchar_t)-1 > 0xffff; }\n",
+    );
+    for (tag, flags, ok) in [
+        ("short", &["-Os", "-fshort-wchar"][..], true),
+        ("long", &["-Os"][..], true),
+    ] {
+        let Some(obj) = compile(&src, &format!("wchar-{tag}"), flags) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect(&r, &["size", "wide"], ok, tag);
+    }
+}

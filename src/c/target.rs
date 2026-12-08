@@ -110,6 +110,10 @@ pub struct Target {
     /// (`__INT32_TYPE__`...) instead of what the compiler is believed to choose (see
     /// `dwarf_types`).
     pub(crate) recorded_types: Vec<(String, &'static str)>,
+    /// `wchar_t` is 2 bytes (`-fshort-wchar`), as the build attributes record
+    /// (`Tag_ABI_PCS_wchar_t` 2); 4 where they record 4 or nothing (a unit that uses
+    /// `wchar_t` records its size).
+    pub(crate) short_wchar: bool,
 }
 
 /// What a unit's command-line options say beyond optimisation and the standard: the options
@@ -374,11 +378,6 @@ const COMMON: &str = "\
 #define __FLT_MIN__ 1.1754943508222875e-38F\n\
 #define __FLT_NORM_MAX__ 3.4028234663852886e+38F\n\
 #define __FLT_RADIX__ 2\n\
-#define __GCC_ATOMIC_LLONG_LOCK_FREE 1\n\
-#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n\
-#define __GCC_IEC_559 0\n\
-#define __GCC_IEC_559_COMPLEX 0\n\
-#define __GXX_ABI_VERSION 1021\n\
 #define __INT16_C(c) c\n\
 #define __INT16_MAX__ 0x7fff\n\
 #define __INT16_TYPE__ short int\n\
@@ -725,6 +724,28 @@ fn dwarf_types(recorded: &[(String, &'static str)], defined: &str) -> String {
     o
 }
 
+/// Macros whose value is the compiler's own choice, which neither the ABI nor the image
+/// fixes: whether 64-bit atomics are lock-free (`__GCC_ATOMIC_LLONG_LOCK_FREE`; no
+/// M-profile core has a 64-bit exclusive pair, and the compilers say so differently), the
+/// value `__atomic_test_and_set` stores, whether the compiler claims IEEE 754 conformance
+/// (`__GCC_IEC_559`, which turns on `__STDC_IEC_559__`), the C++ ABI version.  not_sure: an
+/// `#if` that depends on one is read both ways.  (The other predefined constants are the
+/// ABI's: the AAPCS's sizes, alignments and floating-point formats, ELF's names; or the
+/// build attributes': see `arm_macros`.)
+fn compiler_constants() -> Vec<(&'static str, Def)> {
+    const WHY: &str = "the compiler's own choice: only the compiler knows (not_sure)";
+    [
+        "__GCC_ATOMIC_LLONG_LOCK_FREE",
+        "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL",
+        "__GCC_IEC_559",
+        "__GCC_IEC_559_COMPLEX",
+        "__GXX_ABI_VERSION",
+    ]
+    .into_iter()
+    .map(|n| (n, Def::Unknown(WHY)))
+    .collect()
+}
+
 /// The first `a.b.c` version number in `s`.
 fn version(s: &str) -> Option<(u32, u32, u32)> {
     s.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
@@ -811,6 +832,7 @@ impl Target {
         }
         t.short_enums = image.short_enums;
         t.recorded_types = recorded_types(&image.units);
+        t.short_wchar = crate::image::aeabi_attribute(&image.meta.attributes, 18) == Some(2);
         t
     }
 
@@ -993,13 +1015,24 @@ impl Target {
                 let _ = writeln!(o, "#undef {name}\n{line}");
             }
         }
+        if self.short_wchar {
+            o.push_str(
+                "#undef __WCHAR_TYPE__\n#define __WCHAR_TYPE__ short unsigned int\n\
+                 #undef __WCHAR_MAX__\n#define __WCHAR_MAX__ 0xffff\n#undef __WCHAR_WIDTH__\n#define __WCHAR_WIDTH__ 16\n\
+                 #undef __SIZEOF_WCHAR_T__\n#define __SIZEOF_WCHAR_T__ 2\n\
+                 #undef __ARM_SIZEOF_WCHAR_T\n#define __ARM_SIZEOF_WCHAR_T 2\n",
+            );
+        }
         // What the image records of the types beats what the compiler is believed to choose.
         let recorded = dwarf_types(&self.recorded_types, &o);
         o.push_str(&recorded);
         // What the unit's options and its core decide: as the compiler defines them, not
         // defined, or (where nothing says) not defined here and named by `undecided`, so that
         // an #if that depends on one is read both ways (not_sure) rather than one way.
-        for (name, d) in self.option_macros().into_iter().chain(self.arm_macros()) {
+        for (name, d) in (self.option_macros().into_iter())
+            .chain(self.arm_macros())
+            .chain(compiler_constants())
+        {
             match d {
                 Def::Val(v) => {
                     let _ = writeln!(o, "#undef {name}\n#define {name} {v}");
@@ -1017,7 +1050,9 @@ impl Target {
     /// refused.  (Those that name the compiler, of an unidentified one, are
     /// `lex::COMPILER_MACROS`.)
     pub fn undecided(&self) -> Vec<(&'static str, &'static str)> {
-        (self.option_macros().into_iter().chain(self.arm_macros()))
+        (self.option_macros().into_iter())
+            .chain(self.arm_macros())
+            .chain(compiler_constants())
             .filter_map(|(n, d)| match d {
                 Def::Unknown(why) => Some((n, why)),
                 _ => None,
