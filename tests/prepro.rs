@@ -694,7 +694,19 @@ fn derived_macros_are_the_compilers() {
                     matches!(*u, "__ARM_ACLE")
                         || (*u == "__ARM_FEATURE_LDREX"
                             && cc == "clang"
-                            && flags.iter().any(|f| f.contains("cortex-m23"))),
+                            && flags.iter().any(|f| {
+                                [
+                                    "cortex-m23",
+                                    "cortex-m33",
+                                    "cortex-m35p",
+                                    "cortex-m55",
+                                    "cortex-m85",
+                                    "armv8-m",
+                                    "armv8.1-m",
+                                ]
+                                .iter()
+                                .any(|c| f.contains(c))
+                            })),
                     "{u} undecided for {cc} {}: {:?}",
                     flags.join(" "),
                     target.undecided()

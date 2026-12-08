@@ -330,13 +330,11 @@ fn semantics(t: &target::Target) -> Semantics {
         Some(f) => Semantics {
             wrapv: Some(f.wrapv),
             signed_char: f.signed_char,
-            // GCC turns -fstrict-aliasing on at -O2, -O3 and -Os (not -O1 or -Og); clang
-            // relies on the types wherever it optimises.  An unidentified compiler is read as
-            // GCC, which assumes less.
-            strict_aliasing: f.strict_aliasing.unwrap_or(match t.compiler {
-                target::Compiler::Clang(..) => f.opt_level >= 1,
-                _ => f.opt_level >= 2,
-            }),
+            // Only an explicit -fno-strict-aliasing takes the effective-type rules (C11 6.5p7)
+            // out of the language.  At -O1 or -Og GCC does not exploit them, but a program
+            // that breaks them still has undefined behaviour there: excluding such paths is
+            // sound whatever the binary does on them, as for any undefined behaviour.
+            strict_aliasing: f.strict_aliasing.unwrap_or(true),
         },
     }
 }

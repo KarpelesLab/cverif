@@ -267,8 +267,8 @@ int pun(int *a, float *b) {
 }
 "#;
 
-/// A unit built without strict aliasing (`-fno-strict-aliasing`, or GCC at `-O1`, which
-/// does not turn it on) is held to no type-based rule: a binary that returns the `int` it
+/// A unit built with `-fno-strict-aliasing` is held to no type-based rule (GCC at `-O1`,
+/// which does not exploit the rules, still has them: breaking them is undefined there too): a binary that returns the `int` it
 /// stored though a `float` was stored in between (right under strict aliasing) is rejected.
 #[test]
 fn recorded_no_strict_aliasing() {
@@ -276,7 +276,7 @@ fn recorded_no_strict_aliasing() {
     for (tag, flags, strict) in [
         ("O2", &["-O2"][..], true),
         ("O2-nsa", &["-O2", "-fno-strict-aliasing"][..], false),
-        ("O1", &["-O1"][..], false),
+        ("O1", &["-O1"][..], true),
         ("O1-sa", &["-O1", "-fstrict-aliasing"][..], true),
     ] {
         let Some(good) = compile(&src, tag, &[&["-g"][..], flags].concat()) else {

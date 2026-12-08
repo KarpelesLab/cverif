@@ -988,10 +988,10 @@ impl Target {
             "__ARM_FEATURE_LDREX",
             if v6m {
                 Def::Undef
-            } else if clang && arch == Arch::V8MBase {
-                // clang's value for ARMv8-M Baseline differs between releases (0x7 in 22,
-                // 0xF in the clang of the CI's Ubuntu image): not known without its table.
-                Def::Unknown("clang's __ARM_FEATURE_LDREX for ARMv8-M Baseline differs between its releases")
+            } else if clang && v8m {
+                // clang's value for ARMv8-M differs between releases (0x7 in 22, 0xF in the
+                // clang of the CI's Ubuntu image): not known without its table.
+                Def::Unknown("clang's __ARM_FEATURE_LDREX for ARMv8-M differs between its releases")
             } else {
                 per(val(7), val("0x7"))
             },
