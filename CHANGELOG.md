@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/KarpelesLab/cverif/compare/v0.1.9...v0.1.10) - 2026-12-08
+
+### Fixed
+
+- *(c)* a static is placed by what the image's bytes show, not by its file's base name: two units named usb.c no longer leave another unit's static unplaced
+- *(verify)* a library routine's meaning rests on its code in the image, and is named where the code is not there
+- *(verify)* a fortified library call runs the routine's code instead of being taken for the plain call by its name
+- *(verify)* libgcc's switch dispatchers are followed as code, not modelled by their names
+- *(c)* a unit with a feature query cverif's tables do not answer is verified under both answers; the ARM built-ins are in the tables
+- *(c)* a query of a built-in cverif models with a macro of its own (__has_builtin(__builtin_add_overflow)) is answered as the compiler answers it
+- *(joins)* the paths sampled to choose cut points take a bounded number of steps in all, so a function whose samples build nothing new is no longer stopped only by the clock
+
+### Performance
+
+- *(ranges)* a constraint's canonical form is made once with the constraint, not in every list of assumptions it is read in
+- *(sym)* the equalities of the assumed conditions are read once per list of conditions, not at every question
+- *(sat)* a sweep walks only the watch lists of the clauses deleted since the last one, not every list
+- *(sym)* the walks that count a goal's terms and loads reuse one table
+- *(term)* the one-bit constants are made once and kept, not looked up in the table at every use
+- *(ranges)* the states of the last 16 lists of assumptions are kept, not 4, as one question asks under several lists in turn
+- *(thumb)* the machine checks that it executes code once per span of code, not by a walk over every literal pool at every instruction
+- *(sat)* clause minimisation remembers the literals it found not implied, so that later walks stop at them
+
 ## [0.1.9](https://github.com/KarpelesLab/cverif/compare/v0.1.8...v0.1.9) - 2026-12-08
 
 ### Added
