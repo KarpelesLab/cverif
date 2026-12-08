@@ -861,9 +861,19 @@ impl Target {
         // (One producer string is not known to be the one of the unit being read.)
         let mut recorded = producers.iter().filter(|p| p.contains(" -"));
         if !flags.is_empty() {
+            // (Of -ffreestanding and -fhosted the last given wins; -fno-builtin stays.)
             self.hosted = Some(!recorded.all(|p| {
-                p.split_whitespace()
-                    .any(|f| f == "-ffreestanding" || f == "-fno-builtin")
+                let mut free = false;
+                let mut no_builtin = false;
+                for f in p.split_whitespace() {
+                    match f {
+                        "-ffreestanding" => free = true,
+                        "-fhosted" => free = false,
+                        "-fno-builtin" => no_builtin = true,
+                        _ => {}
+                    }
+                }
+                free || no_builtin
             }));
         }
         // What each unit that records its flags stores in its uninitialised locals; with
