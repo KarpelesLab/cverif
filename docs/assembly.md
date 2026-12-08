@@ -38,17 +38,28 @@ symbol that is not a local label, or to the end of its section.
 
 Supported: labels, numeric local labels, `.` (the location counter: `b .`,
 `bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
-`.equ`/`.set`, absolute expressions as GNU as evaluates them (`#~7`,
+`.equ`/`.set` (a name may be used before the statement that gives it its value,
+as in KeepKey's `teq r3, svc_firmware_unpriv` followed by `.set
+svc_firmware_unpriv, 9`, when the file gives it exactly one value, a constant of
+numbers and names defined before it: GNU as resolves such a use once the file is
+read; a name used before two definitions, or before one that is not a
+constant, is an error), absolute expressions as GNU as evaluates them (`#~7`,
 `#(1 << 4) | 3`: numbers and `.equ` names with unary `- + ~`, parentheses and
 `* / % << >> | & ^ ! + -` by GNU as's precedence; an immediate the written
 instruction cannot encode is the opposite instruction's, as GNU as makes it:
 `and r0, r0, #~7` is `bic r0, r0, #7`, `add r0, r0, #-4` is `sub r0, r0, #4`,
-likewise `orr`/`orn`, `mov`/`mvn`, `adc`/`sbc` and `cmp`/`cmn`), the data
+likewise `orr`/`orn`, `mov`/`mvn`, `adc`/`sbc` and `cmp`/`cmn`), `movw rX,
+#:lower16:value` and `movt rX, #:upper16:value` (the halves of an address are
+compared with the binary's immediates once the routine is placed; a name that
+may stand for two places is not compared), the data
 directives (`.word .long .4byte .short .hword .2byte .byte .space .skip .ascii
 .asciz .string`, and `. = . + n`, n zero bytes), `.align .balign .p2align`, `.pool .ltorg`, the directives that
 emit nothing (`.thumb_set` among them), GNU macros (`.macro name params` /
 `.endm` with `p:req`, `p:vararg` and `p=default` parameters, positional and
-keyword arguments, `\p`, `\()` and `\@` in the body, `.exitm`, `.purgem`,
+keyword arguments, arguments in parentheses as GNU as splits them (`m r3, 0,
+(((8) + (16*16)) + (4))` passes `(((8)+(16*16))+(4))`: a blank next to a
+parenthesis is dropped, one inside parentheses does not end the argument, a
+comma always does), `\p`, `\()` and `\@` in the body, `.exitm`, `.purgem`,
 invocations inside macros), `.rept n` and `.irp p, values` up to `.endr`,
 and the instructions of the Thumb decoder: data processing with
 immediate, register and shifted-register operands, `movw movt mul mla mls udiv
@@ -57,8 +68,8 @@ branches, `cbz cbnz`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
 the system instructions of the table below. In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
 without `s` is the flag-setting one. Not supported: `.irpc`, `.altmacro`,
-macro arguments whose meaning depends on GNU's blank and quote stripping (an
-error, not a guess), conditional assembly, expressions with symbols beyond
+macro arguments whose meaning depends on GNU's blank and quote stripping
+otherwise (an error, not a guess), conditional assembly, expressions with symbols beyond
 symbol ± constant (and one symbol less another), comparisons and `&& ||` in
 expressions, ARM state, floating point.
 

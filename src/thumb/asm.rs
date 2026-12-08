@@ -15,18 +15,21 @@
 //!
 //! Supported: labels (also numeric local ones, `1:` / `1b` / `1f`); `.`, the location counter
 //! (the place of the instruction or datum it is written in: `b .`, `.word . - start`, the
-//! difference of two labels of the routine being a constant); `.equ` / `.set` / `=`;
+//! difference of two labels of the routine being a constant); `.equ` / `.set` / `=`, also of a
+//! name used before them when the text gives it one constant value (see `forward_values`);
 //! `.word` / `.long` / `.4byte` / `.short` / `.hword` / `.2byte` / `.byte` / `.space` / `.skip` /
 //! `.ascii` / `.asciz` / `.string`; `.align` / `.balign` / `.p2align`; `.pool` / `.ltorg`;
 //! `.syntax`, `.thumb`, `.thumb_func`, `.thumb_set`, `.global`, `.type`, `.size`, `.section`,
 //! `.text` and the other directives that emit nothing.  Macros, expanded as GNU `as` does before
 //! the statements are read: `.macro name params` / `.endm` (parameters `p`, `p:req`,
 //! `p:vararg`, `p=default`; arguments by position or `p=value`; `\p`, `\()` and `\@` in the
-//! body), invocations nested up to 100 deep, `.exitm`, `.purgem`; `.rept n` (a number written
-//! out) and `.irp p, values` up to `.endr`.  Not `.irpc`, `.altmacro`, `.if`, nor arguments
-//! with quotes or brackets.  Instructions: the data-processing group with immediate,
+//! body), arguments in parentheses, invocations nested up to 100 deep, `.exitm`, `.purgem`;
+//! `.rept n` (a number written out) and `.irp p, values` up to `.endr`.  Not `.irpc`,
+//! `.altmacro`, `.if`, nor arguments with quotes or square brackets.  Instructions: the
+//! data-processing group with immediate,
 //! register and shifted-register operands (`mov mvn add adc sub sbc rsb neg and orr orn eor bic
-//! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt mul mla mls
+//! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt` (also of
+//! `#:lower16:value` / `#:upper16:value`), `mul mla mls
 //! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
 //! labels and `=value`, `push pop ldm stm`, `b bl bx blx cbz cbnz` and conditional branches,
 //! `it` blocks, `adr`, `uxtb uxth sxtb sxth rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
@@ -65,6 +68,14 @@ pub enum Item {
     Pool,
     /// `.section` and the like: what follows need not be adjacent to what precedes.
     Section,
+    /// `movw rd, #:lower16:value` or `movt rd, #:upper16:value` of a value known only once
+    /// the routine is placed: the instruction with immediate 0, the value, and whether its
+    /// upper half is meant (`movt`).
+    Half {
+        op: Op,
+        val: Val,
+        upper: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +278,12 @@ fn sysm(name: &str) -> Option<u8> {
 
 struct Parser {
     equs: HashMap<String, u32>,
+    /// The names used before the statement that gives them their value: see `forward_values`.
+    forward: HashMap<String, u32>,
+    /// The names the text gives a value (`.set`, `.equ`, `=`) that a use before that value is
+    /// known cannot be resolved for (see `forward_values`): such a use is an error, never the
+    /// value a symbol of that name has in the binary.
+    unresolved: std::collections::HashSet<String>,
     /// How many times each numeric local label has been defined so far.
     locals: HashMap<String, u32>,
     /// The label `.` (the location counter) stands for in the statement being read: one
@@ -295,7 +312,8 @@ impl Parser {
         } else if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
             s.parse::<u64>().ok().filter(|&v| v <= u32::MAX as u64)? as u32
         } else {
-            *self.equs.get(s)?
+            // (a name not given a value yet: the value its one definition further on gives it)
+            *self.equs.get(s).or_else(|| self.forward.get(s))?
         };
         Some(if neg { v.wrapping_neg() } else { v })
     }
@@ -361,6 +379,12 @@ impl Parser {
         terms.push((neg, s[start..].trim()));
         let (mut sym, mut less, mut k) = (None, None, 0u32);
         for (neg, t) in terms {
+            if self.number(t).is_none()
+                && let Some(name) = self.symbol(t)
+                && self.unresolved.contains(&name)
+            {
+                return Err(format!("`{name}` is used before its value is known"));
+            }
             if let Some(v) = self.number(t) {
                 k = if neg { k.wrapping_sub(v) } else { k.wrapping_add(v) };
             } else if let (Some(name), false, true) = (self.symbol(t), neg, sym.is_none()) {
@@ -808,24 +832,41 @@ impl Parser {
                     src: self.operand2(&a[1..])?,
                 })
             }
-            "movw" => plain(Op::Dp {
-                op: DpOp::Mov,
-                s: false,
-                rd: Some(r(0)?),
-                rn: None,
-                src: Operand::Imm {
-                    value: self.imm(a.get(1).ok_or("operands")?)?,
-                    carry: None,
-                },
-            }),
-            "movt" => {
-                let v = self.imm(a.get(1).ok_or("operands")?)?;
+            "movw" | "movt" => {
+                let x = a.get(1).ok_or("operands")?;
+                let t = x.trim().strip_prefix('#').unwrap_or(x).trim_start();
+                // `movw rd, #:lower16:value` / `movt rd, #:upper16:value`: the low or high 16
+                // bits of the value (relocations R_ARM_THM_MOVW_ABS_NC / R_ARM_THM_MOVT_ABS for
+                // a symbol).  GNU as takes no other pairing.
+                let upper = base == "movt";
+                let half = (t.get(..9))
+                    .filter(|p| p.eq_ignore_ascii_case(if upper { ":upper16:" } else { ":lower16:" }))
+                    .map(|_| (upper, &t[9..]));
+                let (v, half) = match half {
+                    Some((upper, rest)) => match self.value(rest)? {
+                        Val::Imm(v) => (if upper { v >> 16 } else { v & 0xffff }, None),
+                        val => (0, Some((val, upper))),
+                    },
+                    None => (self.imm(x)?, None),
+                };
                 if v > 0xffff {
                     return bad("operand out of range");
                 }
-                plain(Op::Movt {
-                    rd: r(0)?,
-                    imm: v as u16,
+                let rd = r(0)?;
+                let op = if base == "movw" {
+                    Op::Dp {
+                        op: DpOp::Mov,
+                        s: false,
+                        rd: Some(rd),
+                        rn: None,
+                        src: Operand::Imm { value: v, carry: None },
+                    }
+                } else {
+                    Op::Movt { rd, imm: v as u16 }
+                };
+                Ok(match half {
+                    Some((val, upper)) => Item::Half { op, val, upper },
+                    None => Item::Insn(op, None),
                 })
             }
             "add" => dp(DpOp::Add),
@@ -1066,9 +1107,17 @@ fn strip_comments(text: &str) -> String {
 // between two characters of names, elsewhere it goes (`m 4 -1` passes `4-1`).  So in arguments
 // and parameter lists a blank is accepted next to a comma (where it means nothing), or between
 // two name characters (where it separates arguments, as a comma does); any other blank is an
-// error rather than a guess about the scrubber.  Quotes and brackets in arguments are errors too
-// (GNU `as` strips the quotes of a quoted argument, and its bracket nesting is not that of
-// expressions: `m (1, 2)` passes `(1` and `2)`).
+// error rather than a guess about the scrubber.  Quotes and square brackets in arguments are
+// errors too (GNU `as` strips the quotes of a quoted argument, and keeps a blank after `[`).
+//
+// Parentheses are taken in arguments (and in `.irp` values) as `get_any_string` takes them:
+// within parentheses a blank does not end the argument, a comma always does (its bracket
+// nesting is not that of expressions: `m (1, 2)` passes `(1` and `2)`, as GNU `as` does), and
+// a `)` closes only an open `(`.  A blank next to a parenthesis is dropped by the scrubber,
+// whatever is on its other side (checked with GNU as 2.47 against every pair of a blank's
+// neighbours among names, digits, brackets and the operators: `(8) + (16*16)` is passed as
+// `(8)+(16*16)`, `0 (1)` as `0(1)`), so such a blank is accepted and dropped.  The argument is
+// text: where the body uses it (`add r3, #\field`) it is read as any other operand.
 
 /// How deep invocations may nest (GNU `as`'s default limit is 100 as well).
 const MACRO_DEPTH: usize = 100;
@@ -1123,12 +1172,15 @@ fn first_word(stmt: &str) -> (bool, String, &str) {
 
 /// The text of macro arguments (or of a parameter list) as GNU `as` sees it after scrubbing:
 /// blanks next to a comma (or to one of `soft`) dropped, a blank between name characters made
-/// one space.  Anything else is refused.
-fn scrubbed(s: &str, soft: &[u8]) -> Result<Vec<u8>, String> {
+/// one space.  `parens`: parentheses are taken (a blank next to one dropped), see above.
+/// Anything else is refused.
+fn scrubbed(s: &str, soft: &[u8], parens: bool) -> Result<Vec<u8>, String> {
     let b = s.trim().as_bytes();
-    if let Some(c) = b.iter().find(|c| b"\"'()[]".contains(c)) {
+    let refused: &[u8] = if parens { b"\"'[]" } else { b"\"'()[]" };
+    if let Some(c) = b.iter().find(|c| refused.contains(c)) {
         return Err(format!("`{}` in macro arguments is not supported", *c as char));
     }
+    let soft: &[u8] = &[soft, if parens { &b"()"[..] } else { &[] }].concat();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -1189,11 +1241,19 @@ fn token(t: &[u8], mut i: usize) -> (String, usize) {
     (text(&t[start..i]), i)
 }
 
-/// `get_any_string` (no quotes nor brackets): up to a comma or a blank.
+/// `get_any_string` (no quotes nor square brackets): up to a comma, or up to a blank outside
+/// parentheses.  (`get_any_string` keeps a stack of the open brackets, popped by the matching
+/// closing one only; with `(` the only opening bracket, that is a count of the open `(`, which
+/// a `)` with none open leaves at zero.)
 fn any_string(t: &[u8], i: usize) -> (String, usize) {
     let start = skip_white(t, i);
-    let mut i = start;
-    while i < t.len() && !matches!(t[i], b',' | b' ' | b'\t') {
+    let (mut i, mut open) = (start, 0usize);
+    while i < t.len() && t[i] != b',' && (open > 0 || !matches!(t[i], b' ' | b'\t')) {
+        match t[i] {
+            b'(' => open += 1,
+            b')' => open = open.saturating_sub(1),
+            _ => {}
+        }
         i += 1;
     }
     (text(&t[start..i]), i)
@@ -1201,7 +1261,7 @@ fn any_string(t: &[u8], i: usize) -> (String, usize) {
 
 /// `.macro name [params]`: the name (lower case) and the parameters (`do_formals`).
 fn macro_header(rest: &str) -> Result<(String, Vec<Formal>), String> {
-    let t = scrubbed(rest, b",=:")?;
+    let t = scrubbed(rest, b",=:", false)?;
     let (name, mut i) = token(&t, skip_white(&t, 0));
     if name.is_empty() {
         return Err("macro name expected".into());
@@ -1270,7 +1330,7 @@ fn macro_header(rest: &str) -> Result<(String, Vec<Formal>), String> {
 /// The arguments of an invocation, bound to the parameters (`macro_expand`): what each
 /// parameter stands for.
 fn bind(formals: &[Formal], args: &str) -> Result<Vec<String>, String> {
-    let t = scrubbed(args, b",")?;
+    let t = scrubbed(args, b",", true)?;
     let mut actual = vec![String::new(); formals.len()];
     let mut given = vec![false; formals.len()];
     let (mut i, mut pos, mut keyword) = (skip_white(&t, 0), 0, false);
@@ -1485,7 +1545,7 @@ impl Expander {
                                 copies.extend(body.iter().map(|b| (line, b.clone())));
                             }
                         } else {
-                            let t = scrubbed(rest, b",").map_err(|e| fail(full, e))?;
+                            let t = scrubbed(rest, b",", true).map_err(|e| fail(full, e))?;
                             let (name, j) = token(&t, skip_white(&t, 0));
                             if name.is_empty() {
                                 return Err(fail(full, "parameter name expected".into()));
@@ -1582,18 +1642,132 @@ fn expand(text: &str) -> Result<Vec<(u32, String)>, String> {
     Ok(e.out)
 }
 
+/// A statement (its labels removed) that gives a name a value: `name = value`, `.equ name,
+/// value` or `.set name, value`; the name and the text of the value.  The name of `name = value`
+/// is a plain symbol name (not `.`, which `. = . + n` moves, nor a local label reference).
+fn assignment(s: &str) -> Option<(&str, &str)> {
+    let (word, rest) = match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim()),
+        None => (s, ""),
+    };
+    let lower = word.to_ascii_lowercase();
+    if let Some((name, v)) = s.split_once('=')
+        && !lower.starts_with('.')
+    {
+        let name = name.trim();
+        let plain = !name.is_empty()
+            && name != "."
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(name_char);
+        return plain.then_some((name, v));
+    }
+    if lower == ".equ" || lower == ".set" {
+        return rest.split_once(',').map(|(name, v)| (name.trim(), v));
+    }
+    None
+}
+
+/// The values of the names the text uses before it gives them their value.
+///
+/// GNU `as` reads a file once: a name an instruction or a datum uses before any statement has
+/// given it a value is left for later (a fixup on the symbol), and is resolved when the file is
+/// read, to the value the symbol has then (`teq r3, svc` then `.set svc, 9` is `teq r3, #9`).
+/// A later `.set` of a symbol that already has a value gives the name a new symbol (GNU `as`
+/// clones it, `assign_symbol` in `read.c`), so what was used before keeps the first value:
+/// a forward use is resolved by the next definition of the name.  A use after a definition
+/// is resolved there and then, to the value of the last definition, as before.
+///
+/// Here a name may be used before its definition only if the text defines it exactly once (so
+/// the next definition is the only one, whatever the order of uses), as a constant the
+/// statements before that one determine (numbers and names defined earlier: not a label, not
+/// `.`, not another name used before its definition), and never as a label or by `.thumb_set`.
+/// Its value is then known before the file is read, and a use of it anywhere is that value, as
+/// a use of a name defined earlier is.  Whatever else uses a name before its definition (one
+/// defined twice, or by an expression of labels) stays an error: it is not left to a symbol of
+/// that name in the binary, whose value is the binary's say, not the source's.
+///
+/// The value is only what the source *says*; what the instruction is in the binary is decided
+/// by the comparison, as for any other immediate: whichever encoding GNU `as` chose for a
+/// value it did not know when it read the instruction (a literal for `ldr rX, =name` where a
+/// `mov` would do for a known value, a 32-bit encoding where a 16-bit one would do), the
+/// binary's instruction must still be the source's operation on that value, or the routine
+/// is a mismatch.  (`parse` checks, where it reads the definition, that the value is the one
+/// found here.)
+///
+/// Returns the values, and the names the text gives a value to that are not among them.
+fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u32>, std::collections::HashSet<String>) {
+    let mut p = Parser {
+        equs: HashMap::new(),
+        forward: HashMap::new(),
+        unresolved: Default::default(),
+        locals: HashMap::new(),
+        here: None,
+        here_used: std::cell::Cell::new(false),
+        heres: 0,
+    };
+    // (name, how many definitions, the value of the first one if it is a constant, whether
+    // an assignment gives it a value)
+    let mut defs: HashMap<String, (u32, Option<u32>, bool)> = HashMap::new();
+    let mut define = |name: &str, n: u32, v: Option<u32>| {
+        let e = defs.entry(name.to_string()).or_insert((0, v, false));
+        e.0 += n;
+        e.2 |= n == 1;
+    };
+    for (_, full) in stmts {
+        if full.trim_start().starts_with('#') {
+            continue;
+        }
+        for stmt in full.split(';') {
+            let (labels, s) = split_labels(stmt);
+            for name in labels.split(':').map(str::trim).filter(|n| !n.is_empty()) {
+                // (a label is not a constant: no forward use of it is resolved here)
+                define(name, 2, None);
+            }
+            if let Some((name, v)) = assignment(s) {
+                let v = p.imm(v).ok();
+                if let Some(x) = v {
+                    p.equs.insert(name.to_string(), x);
+                } else {
+                    // (later definitions that use it cannot be evaluated here either)
+                    p.equs.remove(name);
+                }
+                define(name, 1, v);
+            } else if let (_, word, rest) = first_word(s)
+                && word == ".thumb_set"
+                && let Some(name) = operands(rest).first()
+            {
+                define(name, 2, None);
+            }
+        }
+    }
+    let mut values = HashMap::new();
+    let mut unresolved = std::collections::HashSet::new();
+    for (name, (n, v, assigned)) in defs {
+        match v.filter(|_| n == 1) {
+            Some(v) => drop(values.insert(name, v)),
+            None if assigned => drop(unresolved.insert(name)),
+            None => {}
+        }
+    }
+    (values, unresolved)
+}
+
 /// Parse assembly text.  An error names the line and the statement.
 pub fn parse(text: &str) -> Result<Source, String> {
     let text = strip_comments(text);
+    let stmts = expand(&text)?;
+    let (forward, unresolved) = forward_values(&stmts);
     let mut p = Parser {
         equs: HashMap::new(),
+        forward,
+        unresolved,
         locals: HashMap::new(),
         here: None,
         here_used: std::cell::Cell::new(false),
         heres: 0,
     };
     let mut out = Source::default();
-    for (line, full) in expand(&text)? {
+    for (line, full) in stmts {
         // (A `#` line is the C preprocessor's: a line marker, or a directive that was not run.)
         if full.trim_start().starts_with('#') {
             let rest = full.trim_start()[1..].trim_start();
@@ -1649,14 +1823,13 @@ pub fn parse(text: &str) -> Result<Source, String> {
                     text: s.to_string(),
                 })
             };
-            // `name = value`
-            if let Some((name, v)) = s.split_once('=')
-                && !lower.starts_with('.')
-                && p.symbol(name).is_some()
-                && !name.trim().contains(char::is_whitespace)
-            {
+            // `name = value`, `.equ name, value`, `.set name, value`
+            if let Some((name, v)) = assignment(s) {
                 let v = p.imm(v).map_err(&fail)?;
-                p.equs.insert(name.trim().to_string(), v);
+                if p.forward.get(name).is_some_and(|&f| f != v) {
+                    return Err(fail(format!("`{name}` is used before this value is known")));
+                }
+                p.equs.insert(name.to_string(), v);
                 continue;
             }
             // `. = . + n` moves the location counter on by n bytes, which GNU as fills with
@@ -1684,11 +1857,7 @@ pub fn parse(text: &str) -> Result<Source, String> {
             if let Some(d) = lower.strip_prefix('.') {
                 match d {
                     "syntax" => out.unified |= rest.eq_ignore_ascii_case("unified"),
-                    "equ" | "set" => {
-                        let (name, v) = rest.split_once(',').ok_or_else(|| fail("operands".into()))?;
-                        let v = p.imm(v).map_err(&fail)?;
-                        p.equs.insert(name.trim().to_string(), v);
-                    }
+                    "equ" | "set" => return Err(fail("operands".into())),
                     "word" | "long" | "4byte" | "int" | "short" | "hword" | "2byte" | "byte" => {
                         let size = match d {
                             "byte" => 1,
@@ -2101,6 +2270,9 @@ pub(crate) fn compare_in_section(
     // Data of 1, 2 or 4 bytes that is a difference of labels, known once all are placed:
     // (the value, its address, its size, the statement).
     let mut diffs: Vec<(&Val, u32, u8, &Line)> = Vec::new();
+    // The halves `movw` / `movt` load of a value known once all is placed: (the value, the
+    // upper half?, the immediate of the binary's instruction, the statement).
+    let mut halves: Vec<(&Val, bool, u32, &Line)> = Vec::new();
     let mut it_left = 0u8;
     let at = |l: &Line| format!("line {}: `{}`", l.line, l.text);
     let read = |a: u32, n: u32| -> Result<&[u8], Fail> {
@@ -2227,6 +2399,46 @@ pub(crate) fn compare_in_section(
                         return Err(Fail::Differs(format!("{}: the binary has `{have}` at {pc:#x}", at(l))));
                     }
                 }
+                m.closed = false;
+                m.ranges.push((pc, pc + insn.len as u32));
+                m.insns += 1;
+                pc += insn.len as u32;
+            }
+            Item::Half { op, val, upper } => {
+                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
+                let insn = decode(b, pc, it_left > 0).unwrap();
+                it_left = it_left.saturating_sub(1);
+                // The binary's instruction must be the source's but for the immediate, which
+                // is compared with the half of the value below.  (`movw` is a `mov` of a
+                // 16-bit immediate that sets no flags: any encoding of that is the same.)
+                let have = match (canon(insn.op), canon(*op)) {
+                    (
+                        Op::Dp {
+                            op: DpOp::Mov,
+                            s: false,
+                            rd: Some(r),
+                            rn: None,
+                            src: Operand::Imm { value, .. },
+                        },
+                        Op::Dp {
+                            op: DpOp::Mov,
+                            s: false,
+                            rd: Some(w),
+                            rn: None,
+                            ..
+                        },
+                    ) if r == w => Some(value),
+                    (Op::Movt { rd: r, imm }, Op::Movt { rd: w, .. }) if r == w => Some(imm as u32),
+                    _ => None,
+                };
+                let Some(have) = have else {
+                    return Err(Fail::Differs(format!(
+                        "{}: the binary has `{}` at {pc:#x}",
+                        at(l),
+                        insn.op
+                    )));
+                };
+                halves.push((val, *upper, have, l));
                 m.closed = false;
                 m.ranges.push((pc, pc + insn.len as u32));
                 m.insns += 1;
@@ -2392,6 +2604,25 @@ pub(crate) fn compare_in_section(
         m.ranges.push((a, a + 4));
         if k != usize::MAX {
             m.literals.push((k, a));
+        }
+    }
+    // A half of a value: the value must be one, but for the Thumb bit (whose half is the same
+    // high one, so no `movw` / `movt` pair can mix the halves of two values the name could
+    // stand for: a name that may stand for two places is not compared).
+    for (v, upper, have, l) in halves {
+        let c = resolve(v, l)?;
+        if c.iter().any(|&x| x & !1 != c[0] & !1) {
+            return Err(Fail::Unsupported(format!(
+                "{}: the symbol may stand for several places",
+                at(l)
+            )));
+        }
+        if !c.iter().any(|&x| if upper { x >> 16 } else { x & 0xffff } == have) {
+            return Err(Fail::Differs(format!(
+                "{}: the binary has {have:#x}, the source's half is {:#x}",
+                at(l),
+                if upper { c[0] >> 16 } else { c[0] & 0xffff }
+            )));
         }
     }
     for (v, a, size, l) in diffs {
@@ -2572,10 +2803,12 @@ mod tests {
             format!("{req} m c=1\n"),
             format!("{req} m a=1, a=2\n"),
             format!("{req} m a=1, 2\n"),
-            // what the scrubber of GNU `as` would join, quotes and brackets
+            // what the scrubber of GNU `as` would join, quotes and square brackets; a comma
+            // in parentheses splits (`(1` and `2)`, which are no values)
             format!("{req} m 4 -1\n"),
             format!("{req} m (1, 2)\n"),
             format!("{req} m \"x\"\n"),
+            format!("{req} m [1]\n"),
             // blocks not closed, not opened, not alone on their line
             ".macro m\n nop\n".into(),
             ".endm\n".into(),
@@ -2600,6 +2833,122 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A macro argument in parentheses is one argument as GNU `as` takes it (checked with GNU
+    /// as 2.47): blanks next to a parenthesis dropped, a blank inside parentheses kept and not
+    /// a separator, a comma a separator wherever it is.
+    #[test]
+    fn parenthesised_macro_arguments() {
+        let f = |names: &[&str]| -> Vec<Formal> {
+            (names.iter())
+                .map(|n| Formal {
+                    name: n.to_string(),
+                    req: false,
+                    vararg: false,
+                    def: String::new(),
+                })
+                .collect()
+        };
+        let abc = f(&["a", "b", "c"]);
+        for (args, want) in [
+            (
+                "r3, 0, (((8) + (16*16)) + (4))",
+                &["r3", "0", "(((8)+(16*16))+(4))"][..],
+            ),
+            ("r3, 0, ( 8+1 )", &["r3", "0", "(8+1)"]),
+            ("r3, (1 2), 3", &["r3", "(1 2)", "3"]),
+            ("(1, 2), 3", &["(1", "2)", "3"]),
+            ("r3, 0 (1), 2", &["r3", "0(1)", "2"]),
+            ("r3, x (1)", &["r3", "x(1)", ""]),
+            ("r3, 0, (4) +5", &["r3", "0", "(4)+5"]),
+            ("r3 (a b)c", &["r3(a b)c", "", ""]),
+            ("x) y, z", &["x)y", "z", ""]),
+        ] {
+            assert_eq!(bind(&abc, args).unwrap(), want, "{args}");
+        }
+        // (a blank after `)` outside parentheses between name characters separates)
+        assert_eq!(bind(&f(&["a", "b"]), "(1)a b").unwrap(), ["(1)a", "b"]);
+        // (a blank next to an operator, which the scrubber drops too, is still refused)
+        assert!(bind(&abc, "r3, 0, (8 + 1)").is_err());
+        let text = ".syntax unified\n.macro fld reg, off, field\n ldr \\reg, [sp, #\\off]\n add \\reg, #\\field\n.endm\n fld r3, 0, (((8) + (16*16)) + (4))\n .irp v, ( 1+2 ), (3)\n .word \\v\n .endr\n";
+        assert_eq!(
+            items(text),
+            [
+                "Insn(Load { rt: 3, size: 4, signed: false, addr: Base { rn: 13, offset: Imm(0), index: true, wback: false } }, None)",
+                "Insn(Dp { op: Add, s: false, rd: Some(3), rn: Some(3), src: Imm { value: 268, carry: None } }, None)",
+                "Data(4, Imm(3))",
+                "Data(4, Imm(3))",
+            ]
+        );
+    }
+
+    /// A name used before the statement that gives it its value is that value when the text
+    /// gives it exactly one, a constant; otherwise the use is an error.
+    #[test]
+    fn names_used_before_their_value() {
+        let text = " teq r3, svc\n ldr r1, =reset + 4\n .word svc * 2\n movw r0, #:lower16:big\n movt r0, #:upper16:big\n .set svc, 9\n big = 0x12345678\n .equ before, 3\n .set after, before + 1\n";
+        assert_eq!(
+            items(&format!(" .word after\n{text}")),
+            [
+                "Data(4, Imm(4))",
+                "Insn(Dp { op: Eor, s: true, rd: None, rn: Some(3), src: Imm { value: 9, carry: None } }, None)",
+                "LoadLit(1, Sym(\"reset\", 4))",
+                "Data(4, Imm(18))",
+                "Insn(Dp { op: Mov, s: false, rd: Some(0), rn: None, src: Imm { value: 22136, carry: None } }, None)",
+                "Insn(Movt { rd: 0, imm: 4660 }, None)",
+            ]
+        );
+        for bad in [
+            // defined twice (GNU `as` would take the first definition for the earlier use)
+            " teq r3, x\n .set x, 9\n .set x, 8\n",
+            " teq r3, x\n .set x, 9\n x = 9\n",
+            // by a value that is not a constant, or one that is itself used before its value
+            " teq r3, x\n .set x, y\n .set y, 1\n",
+            " teq r3, x\n .set x, lab\nlab: nop\n",
+            " .word x\nx: nop\n",
+            " .word x\n .set x, 1\nx: nop\n",
+            " .word x\n .set x, 1\n .thumb_set x, f\n",
+        ] {
+            let r = parse(bad);
+            let named = r.as_ref().is_ok_and(|s| {
+                s.lines.iter().any(|l| {
+                    matches!(
+                        &l.item,
+                        Item::Data(_, Val::Imm(_))
+                            | Item::Insn(
+                                Op::Dp {
+                                    src: Operand::Imm { .. },
+                                    ..
+                                },
+                                _
+                            )
+                    )
+                })
+            });
+            assert!(!named, "{bad}: {r:?}");
+        }
+        // Nor is such a use left to a symbol of the binary of that name.
+        for bad in [
+            " ldr r0, =x\n .set x, 1\n .set x, 2\n",
+            " .word x + 4\n x = lab\nlab: nop\n",
+            " movw r0, #:lower16:x\n .equ x, y\n .equ y, 1\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // A use after a definition is the value of the last definition before it.
+        assert_eq!(
+            items(" .set x, 1\n .word x\n .set x, 2\n .word x\n"),
+            ["Data(4, Imm(1))", "Data(4, Imm(2))"]
+        );
+        // A half of a symbol is compared once the routine is placed.
+        assert_eq!(
+            items(" movw r2, #:lower16:table + 8\n movt r2, #:UPPER16:table + 8\n"),
+            [
+                "Half { op: Dp { op: Mov, s: false, rd: Some(2), rn: None, src: Imm { value: 0, carry: None } }, val: Sym(\"table\", 8), upper: false }",
+                "Half { op: Movt { rd: 2, imm: 0 }, val: Sym(\"table\", 8), upper: true }",
+            ]
+        );
     }
 
     /// `modified_imm` is exactly the set of values ThumbExpandImm makes.

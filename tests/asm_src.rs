@@ -809,3 +809,100 @@ fn a_routine_that_falls_into_the_section_pool() {
         }
     }
 }
+
+/// KeepKey's assembly (issue #115): ST's masked AES passes field offsets the C preprocessor
+/// expanded as parenthesised macro arguments (`fld r3, 0, (((8) + (16*16)) + ...)`, one
+/// argument as GNU as takes it, blanks and all) and loads table addresses with `movw` /
+/// `movt` of `:lower16:` / `:upper16:`; the bootloader's SVC handler tests a name its `.set`
+/// gives a value only further on (`teq r3, svc_firmware_unpriv`, then `.set
+/// svc_firmware_unpriv, 9`), which GNU as resolves once the file is read.  A binary whose
+/// instruction holds another value, another offset or another half is a mismatch; a name
+/// used before two definitions is not read at all.
+#[test]
+fn parenthesised_arguments_names_set_later_and_halves() {
+    if !have_gcc() {
+        return;
+    }
+    let text = r".syntax unified
+.thumb
+.text
+.macro fld reg, off, field
+    ldr \reg, [sp, #\off]
+    add \reg, #\field
+.endm
+.global fields
+.type fields, %function
+.thumb_func
+fields:
+    sub sp, #8
+    str r0, [sp]
+    fld r3, 0, (((((8) + (16*16)) + (16*16)) + (16)) + (4))
+    fld r2, 4, (4)
+    mov r0, r3
+    add sp, #8
+    bx lr
+
+.global handler
+.type handler, %function
+.thumb_func
+handler:
+    teq r3, unpriv
+    bne 1f
+    movs r3, #0x01
+    msr control, r3
+1:
+    ldr r1, =fwreset
+    ldr lr, =tmpsp
+    movw r2, #:lower16:table
+    movt r2, #:upper16:table
+    movw r0, #:lower16:big
+    movt r0, #:upper16:big
+    bx lr
+    .set unpriv, 9
+    .set fwreset, 0x08060104
+    .set tmpsp, 0xFFFFFFFD
+    big = 0x12345678
+    .ltorg
+
+.section .rodata
+table: .word 1, 2, 3
+";
+    let image = build(text, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("kk.s", text)]);
+    for f in ["fields", "handler"] {
+        assert_eq!(*status(&r, f), Status::Proved, "{f}\n{}", describe(&r));
+    }
+    for (from, to, routine) in [
+        (".set unpriv, 9", ".set unpriv, 8", "handler"),
+        ("teq r3, unpriv", "teq r3, #8", "handler"),
+        (".set fwreset, 0x08060104", ".set fwreset, 0x08060108", "handler"),
+        (".set tmpsp, 0xFFFFFFFD", ".set tmpsp, 0xFFFFFFFC", "handler"),
+        ("#:lower16:table", "#:lower16:table+4", "handler"),
+        ("#:upper16:table", "#2", "handler"),
+        ("big = 0x12345678", "big = 0x12355678", "handler"),
+        ("big = 0x12345678", "big = 0x12345679", "handler"),
+        ("movt r0, #:upper16:big", "movt r0, #0x5678", "handler"),
+        ("(16*16)) + (16))", "(16*15)) + (16))", "fields"),
+        ("fld r2, 4, (4)", "fld r2, 4, (5)", "fields"),
+        ("fld r2, 4, (4)", "fld r2, 4, 4+1", "fields"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "`{from}`");
+        let image = build(&text.replacen(from, to, 1), "s", &["-mcpu=cortex-m3"]);
+        let r = check(&image, &no_c(), &[("kk.s", text)]);
+        assert!(
+            matches!(status(&r, routine), Status::Mismatch(_)),
+            "`{from}` -> `{to}`: {routine}\n{}",
+            describe(&r)
+        );
+    }
+    // A name used before two definitions: GNU as takes the first for the use; the source is
+    // not read, nothing is proved.
+    let twice = text.replacen(".set unpriv, 9", ".set unpriv, 9\n    .set unpriv, 8", 1);
+    let image = build(&twice, "s", &["-mcpu=cortex-m3"]);
+    let r = check(&image, &no_c(), &[("kk.s", &twice)]);
+    assert!(
+        r.funcs.iter().all(|f| !matches!(f.status, Status::Proved)),
+        "{}",
+        describe(&r)
+    );
+}
