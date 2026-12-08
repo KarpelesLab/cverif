@@ -232,7 +232,15 @@ fn run(tc: Toolchain, levels: &[&str]) {
                 let ok = match &f.status {
                     Status::Proved => true,
                     Status::Bounded(_) => m.loops.contains(&name) || m.gaps.contains(&name),
-                    Status::Inconclusive(_) => m.gaps.contains(&name),
+                    // (Or rests on a run-time routine nothing proves: 64-bit multiplication and
+                    // division where the core has neither.)
+                    Status::Inconclusive(why) => {
+                        m.gaps.contains(&name)
+                            || (why.starts_with("rests on what the run-time routine")
+                                && ["__aeabi_lmul", "__aeabi_uldivmod", "__aeabi_ldivmod"]
+                                    .iter()
+                                    .any(|r| why.contains(r)))
+                    }
                     _ => false,
                 };
                 if !ok {

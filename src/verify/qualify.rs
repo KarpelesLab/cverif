@@ -35,6 +35,21 @@
 //!   protection region, so such a load cannot fault where the string can be read; what it
 //!   reads past the terminator cannot change the result, which is pinned to `L` above.)
 //!
+//! * Non-secure call (`__gnu_cmse_nonsecure_call`, through which GCC makes a call through a
+//!   `cmse_nonsecure_call` pointer, with the target in r4 and the arguments in r0-r3): every
+//!   return comes after exactly one call (`BLXNS`, see `thumb::exec`) of the address in r4 at
+//!   entry, made with r0-r3 as at entry, and with nothing of the caller's left anywhere else
+//!   the non-secure code can read: r5-r12 hold a constant or the target's address, the
+//!   condition flags are made of constants and the target's address alone, and where there is
+//!   a floating-point unit, s0-s15 hold a constant or their entry value (arguments of the
+//!   hard-float standard) and s16-s31 a constant.  The call is a call through a pointer like
+//!   any (`Machine::finish_call`: it may change r0-r3, r12, the flags, the caller-saved
+//!   floating-point registers and memory, and keeps r4-r11 and the stack pointer, as the
+//!   procedure call standard has every callee do); the routine returns the call's r0 and r1,
+//!   with r4-r11, the stack pointer and s16-s31 as at entry, and accesses no memory but its
+//!   own stack frame.  So a call of the routine is the source's call through the pointer (see
+//!   `verify::nonsecure_call`), and leaks nothing the caller does not pass.
+//!
 //! The memory the routine's own stack frame takes (below the entry stack pointer) is not the
 //! caller's: as everywhere in cverif (`thumb::exec`), the caller's blocks are not in it.
 //!
@@ -118,6 +133,14 @@ pub(crate) enum Contract {
         ret: bool,
     },
     Strlen,
+    /// A call into the non-secure state (see the module's documentation).
+    NsCall,
+    /// Division of r0 by r1 (C's, signed or unsigned), the remainder in r1 if `rem`: proved
+    /// step by step (see `euclid`).
+    Divide {
+        signed: bool,
+        rem: bool,
+    },
 }
 
 /// The contract a routine of that name is tried against.  (The name only chooses what is
@@ -174,6 +197,23 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
             ret: false,
         },
         "strlen" => Contract::Strlen,
+        "__gnu_cmse_nonsecure_call" => Contract::NsCall,
+        "__aeabi_uidiv" | "__udivsi3" => Contract::Divide {
+            signed: false,
+            rem: false,
+        },
+        "__aeabi_uidivmod" => Contract::Divide {
+            signed: false,
+            rem: true,
+        },
+        "__aeabi_idiv" | "__divsi3" => Contract::Divide {
+            signed: true,
+            rem: false,
+        },
+        "__aeabi_idivmod" => Contract::Divide {
+            signed: true,
+            rem: true,
+        },
         _ => return None,
     })
 }
@@ -232,6 +272,10 @@ pub(crate) fn contracts_at(image: &Image, addr: u32, also: Option<&str>) -> Vec<
                 *ret |= r2;
                 true
             }
+            (Contract::Divide { signed, rem }, Contract::Divide { signed: s2, rem: r2 }) if *signed == s2 => {
+                *rem |= r2;
+                true
+            }
             (o, c) => *o == c,
         });
         if !joined {
@@ -260,6 +304,9 @@ const MAX_INSNS: usize = 4096;
 /// Is the code at `addr` proved to meet `contract`?  `Err` says why not.  `work`: the budget
 /// (terms and solver work, see `Ctx::work`), so that the outcome does not depend on the clock.
 pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -> Result<(), String> {
+    if let Contract::Divide { signed, rem } = contract {
+        return super::euclid::prove(image, addr, signed, rem, work);
+    }
     let entry = addr & !1;
     if !image.segment_at(entry).is_some_and(|s| s.exec) {
         return Err("no code at the address".into());
@@ -408,6 +455,8 @@ enum Event {
 #[derive(Clone)]
 struct End {
     event: Event,
+    /// r0 and r1 as the non-secure call left them (see `Contract::NsCall`).
+    ns_result: Option<(T, T)>,
     regs: [T; 16],
     fregs: [T; 32],
     mem: Mem,
@@ -467,6 +516,9 @@ struct Q<'a> {
     zero: Option<T>,
     /// The floating-point registers are not the routine's to keep (no unit).
     fp_absent: bool,
+    /// For a non-secure call: r0 and r1 as the call left them, on the path being explored
+    /// (None before the call).
+    ns_result: Option<(T, T)>,
     fresh: u32,
     /// (Questions asked, and the time they took, for the debugging output.)
     asked: (u32, std::time::Duration),
@@ -498,6 +550,7 @@ impl<'a> Q<'a> {
             pre: Vec::new(),
             zero: None,
             fp_absent: crate::thumb::exec::fp_absent(image),
+            ns_result: None,
             fresh: 0,
             asked: (0, std::time::Duration::ZERO),
             paths: 0,
@@ -588,6 +641,7 @@ impl<'a> Q<'a> {
                 self.pre.push(f);
                 self.zero = Some(z);
             }
+            Contract::NsCall | Contract::Divide { .. } => {}
         }
     }
 
@@ -703,7 +757,7 @@ impl<'a> Q<'a> {
                 };
                 self.ctx.tm.ite(inside, v, old)
             }
-            Contract::Strlen => old,
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => old,
         }
     }
 
@@ -816,7 +870,7 @@ impl<'a> Q<'a> {
         // are read in are then ranges of `y`, which the solver compares with less work.)
         let base = match self.contract {
             Contract::Copy { d, .. } | Contract::Fill { d, .. } => self.regs0[d],
-            Contract::Strlen => self.regs0[0],
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => self.regs0[0],
         };
         let y = self.sym("y", 32);
         let x = self.ctx.tm.add(base, y);
@@ -891,7 +945,8 @@ impl<'a> Q<'a> {
                     m.at_start = true;
                 }
             }
-            let r = m.run(&mut self.ctx, image, self.lr0, &classify);
+            self.ns_result = None;
+            let r = self.run_through(&mut m, &classify);
             let event = match r {
                 Ok(Exit::Return) => Ok(Event::Return),
                 Ok(Exit::Cut(t)) => Ok(Event::Cut(t)),
@@ -916,6 +971,7 @@ impl<'a> Q<'a> {
                     let hit = probe.is_some_and(|h| ev == Event::Cut(h));
                     out.push(End {
                         event: ev,
+                        ns_result: self.ns_result,
                         regs: m.regs,
                         fregs: m.fregs,
                         mem: m.mem.clone(),
@@ -935,6 +991,97 @@ impl<'a> Q<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// Run the machine to its next exit, through what the contract lets the code do on
+    /// the way: for a non-secure call, the call itself (`ns_call`) and a read of `CONTROL`
+    /// (which changes nothing: an unknown value).
+    fn run_through(&mut self, m: &mut Machine, classify: &dyn Fn(u32) -> Callee) -> Result<Exit, Stop> {
+        loop {
+            let r = m.run(&mut self.ctx, self.image, self.lr0, classify)?;
+            match (&r, self.contract) {
+                (Exit::Call { name }, Contract::NsCall) if name == crate::c::exec::NONSECURE => {
+                    if self.ns_result.is_some() {
+                        return Err(Stop::Unsupported("a second call into the non-secure state".into()));
+                    }
+                    if let Err(why) = self.ns_call(m) {
+                        return Err(Stop::Unsupported(why));
+                    }
+                }
+                (
+                    Exit::Asm {
+                        name, out: Some(rd), ..
+                    },
+                    Contract::NsCall,
+                ) if name == "mrs control" => {
+                    self.fresh += 1;
+                    let mut v = self.ctx.named_sym(&format!("q.control#{}", self.fresh), 32);
+                    // (Without a floating-point unit, which is what the executor models where
+                    // the core's records deny one, FPCA and SFPA, bits 2 and 3, are RES0.)
+                    if self.image.profile.allows(crate::thumb::arch::Need::Fp) == Some(false) {
+                        let k = self.k32(!0xcu64 & 0xffff_ffff);
+                        v = self.ctx.tm.and(v, k);
+                    }
+                    m.regs[*rd as usize] = v;
+                }
+                _ => return Ok(r),
+            }
+        }
+    }
+
+    /// The call of a non-secure call (see `Contract::NsCall`), on the path so far: its target
+    /// and what the non-secure code finds in the registers, then the call itself.
+    fn ns_call(&mut self, m: &mut Machine) -> Result<(), String> {
+        let pc = self.ctx.pc.clone();
+        let r4 = self.regs0[4];
+        let target = m.indirect.take().ok_or("a call with no target")?;
+        let g = self.ctx.tm.eq(target, r4);
+        if !self.prove(&pc, g) {
+            return Err("the call is not of the address in r4".into());
+        }
+        for i in 0..4 {
+            let g = self.ctx.tm.eq(m.regs[i], self.regs0[i]);
+            if !self.prove(&pc, g) {
+                return Err(format!("r{i} at the call is not the caller's argument"));
+            }
+        }
+        // (What the non-secure code may know: constants and the address it is called at.)
+        for (i, &v) in m.regs.iter().enumerate().take(13).skip(5) {
+            if self.ctx.tm.as_const(v).is_none() && v != r4 {
+                let g = self.ctx.tm.eq(v, r4);
+                if !self.prove(&pc, g) {
+                    return Err(format!(
+                        "r{i} at the call into the non-secure state holds the caller's data"
+                    ));
+                }
+            }
+        }
+        for (f, name) in m.flag_terms(&mut self.ctx).into_iter().zip(["N", "Z", "C", "V"]) {
+            if !only_of(&self.ctx.tm, f, r4) {
+                return Err(format!(
+                    "the {name} flag at the call into the non-secure state holds the caller's data"
+                ));
+            }
+        }
+        // (Where the core's records deny a floating-point unit there are no such registers,
+        // and the executor makes every instruction of the unit trap.)
+        if self.image.profile.allows(crate::thumb::arch::Need::Fp) != Some(false) {
+            for i in 0..32 {
+                let v = m.fregs[i];
+                if self.ctx.tm.as_const(v).is_none() && !(i < 16 && v == self.fregs0[i]) {
+                    return Err(format!(
+                        "s{i} at the call into the non-secure state holds the caller's data"
+                    ));
+                }
+            }
+        }
+        self.fresh += 1;
+        m.finish_call(&mut self.ctx, 7000 + self.fresh as usize, None, None);
+        // (Memory the non-secure code writes: the routine reads none, see `accesses`.)
+        m.mem.world.clear();
+        m.mem.epoch = E0 + self.fresh;
+        self.ns_result = Some((m.regs[0], m.regs[1]));
+        Ok(())
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -1052,7 +1199,9 @@ impl<'a> Q<'a> {
                             let above = self.ctx.tm.ult(s6, w4);
                             self.ctx.tm.and(below, above)
                         }
-                        (Contract::Fill { .. }, false) | (Contract::Strlen, true) => self.ctx.tm.fals(),
+                        (Contract::Fill { .. }, false)
+                        | (Contract::Strlen, true)
+                        | (Contract::NsCall | Contract::Divide { .. }, _) => self.ctx.tm.fals(),
                         (Contract::Strlen, false) => {
                             // c = max(s, w) is in b's aligned word, and every byte of [s, c) is
                             // non-zero.
@@ -1138,6 +1287,20 @@ impl<'a> Q<'a> {
                     return Err("the value returned is not the length of the string".into());
                 }
             }
+            Contract::NsCall => {
+                // Exactly one call, and its results returned.  (Memory is what the call left:
+                // the routine accesses none of it, see `accesses`.)
+                let Some((a, b)) = e.ns_result else {
+                    return Err("a return without the call into the non-secure state".into());
+                };
+                for (got, want, what) in [(e.regs[0], a, "r0"), (e.regs[1], b, "r1")] {
+                    let g = self.ctx.tm.eq(got, want);
+                    if !self.prove(&assumptions, g) {
+                        return Err(format!("{what} at the return is not the call's"));
+                    }
+                }
+                return Ok(());
+            }
             _ => {}
         }
         // Memory, at an unknown address.
@@ -1194,7 +1357,10 @@ impl<'a> Q<'a> {
     /// functions of the iteration count to be built in `induct`: (register, offset, upwards).
     /// `[None]` where the iteration stores nothing to world memory.
     fn overlays(&mut self, b: &Base, second: &End) -> Vec<Option<(usize, T, bool)>> {
-        if matches!(self.contract, Contract::Strlen) {
+        if matches!(
+            self.contract,
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. }
+        ) {
             return vec![None];
         }
         let before = b.mem.world.len();
@@ -1281,7 +1447,7 @@ impl<'a> Q<'a> {
                 };
                 mem.fill = Some((E0, ov.lo, size, byte));
             }
-            Contract::Strlen => return base.clone(),
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => return base.clone(),
         }
         mem
     }
@@ -1338,7 +1504,9 @@ impl<'a> Q<'a> {
                         Overlay { lo: moving, hi: end }
                     }
                 }
-                Contract::Strlen => unreachable!("no stores in a string's length"),
+                Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => {
+                    unreachable!("no stores to world memory")
+                }
             }
         });
         // Candidate facts.
@@ -1602,6 +1770,24 @@ impl<'a> Q<'a> {
             }
         }
     }
+}
+
+/// Is `t` made of constants and `of` alone (no other unknown, no load)?
+fn only_of(tm: &crate::term::Terms, t: T, of: T) -> bool {
+    use crate::term::Node;
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if x == of || !seen.insert(x) {
+            continue;
+        }
+        match tm.node(x) {
+            Node::Const(_) => {}
+            Node::Sym(_) | Node::Load(..) => return false,
+            _ => stack.extend(children(tm, x)),
+        }
+    }
+    true
 }
 
 /// The operands of a term (for the debugging output of `Q::prove`).

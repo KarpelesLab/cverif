@@ -728,9 +728,10 @@ read-modify-write is asked for too.
 On ARMv6-M (no exclusive accesses) the compilers call the atomic library
 (`__atomic_exchange_1`, `__atomic_fetch_add_4`, `__atomic_test_and_set`,
 `__sync_fetch_and_add_4`, ...; clang for loads and stores too): such a call is
-the operation its name says, with the barriers of the order it is given, and
-the result says `the library's atomic routines: the operation their name
-says`. 8-byte atomics are not modelled.
+compared as the operation, with the barriers of the order it is given, but
+nothing proves a routine's code to do that, so the result rests on what the
+routine does and is not PROVED (`INCONCLUSIVE`, naming it; without its code the
+function is not verified at all). 8-byte atomics are not modelled.
 
 An object of `_Atomic` type accessed as a plain lvalue (`x = v`, `return x`, `x++`,
 `x += v`, a member of an atomic structure) is an atomic, sequentially consistent access,
@@ -1466,31 +1467,58 @@ function against its source, following whatever other code it calls:
 ```
 PROVED       __aeabi_llsl         24 bytes   1 paths  (library: 64-bit shift left)
 PROVED       memset               14 bytes   3 paths  (library: memset)
-INCONCLUSIVE __aeabi_uidiv       268 bytes   8 paths  return value: prover gave up  (library: unsigned 32-bit division)
+PROVED       __aeabi_uidiv       268 bytes   1 paths  (library: unsigned 32-bit division)
 PROVED       shl64                 8 bytes   1 paths
-PROVED       udiv                  8 bytes   1 paths  (modulo __aeabi_uidiv: INCONCLUSIVE)
-PROVED       fadd                  8 bytes   1 paths  (modulo __aeabi_fadd: NOT VERIFIED)
-library trusted: __aeabi_fadd (1052 bytes) (results that rest on these names rest on code that was not verified)
+PROVED       udiv                  8 bytes   1 paths
+INCONCLUSIVE fadd                  8 bytes   1 paths  rests on what the run-time routine __aeabi_fadd (no contract its code is proved against) does, whose code is not proved to do it
+library unproved: __aeabi_fadd (1052 bytes) (no contract their code is proved against: no result that rests on them is PROVED)
 ```
 
 * **PROVED**: for every argument the contract covers, the code returns and stores what the
   contract says.  Callers rest on it as on any proved callee, and its bytes count as proved.
 * **MISMATCH**: the code does something else, with the arguments that show it.  Every result
   that rests on the name says `modulo NAME: MISMATCH`, and the run fails.
-* **anything else**: not verified.  The callers stay `PROVED` for what they do themselves,
-  list the routine under `modulo`, and are not counted among the functions that rest only
-  on proved ones (`"unconditional": false` in the JSON).
-* A routine cverif models at call sites but has no contract text for (soft-float
-  arithmetic, 64-bit division) is listed as trusted, with its size.
+* **anything else**: not verified.  A result that rests on the meaning its call was given
+  is then not a proof: a caller that would be `PROVED` is `INCONCLUSIVE`, naming the
+  routine (a call of a program's own function is different: both sides call the same code,
+  and nothing is assumed of what it does).
+* A routine cverif models at call sites but has no contract for (soft-float arithmetic and
+  conversions, the atomic library, 64-bit division) is never verified: every result that
+  rests on it is `INCONCLUSIVE`, and the routine is listed, with its size.  Nothing is taken
+  from a name.
 
 What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts),
-library functions written as loops over bytes (the size-optimised C libraries), and memory
-routines whose loops do not pair with a loop over bytes (below).  Not proved: the division
-routines (libgcc's and compiler-rt's unrolled shift-and-subtract code against the quotient
-is beyond the solver) and 64-bit multiplication on cores without a long multiply.
+the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq`, ..., where
+the image uses the base calling standard: their texts are C's comparisons, which the model
+gives exactly for every input, NaNs included), library functions written as loops over bytes
+(the size-optimised C libraries), memory routines whose loops do not pair with a loop over
+bytes (below), the 32-bit division routines (below) and the routine through which GCC calls
+into the non-secure state ([below](#calls-into-the-non-secure-state-cmse_nonsecure_call)).  Not proved: soft-float arithmetic and conversions (the
+model keeps their IEEE rounding as functions it knows nothing of, so no code can be proved to
+compute them), 64-bit division, and 64-bit multiplication on cores without a long multiply.
 `strcmp`, `strncmp` and `memcmp` promise only the sign of their result: they are compared
 with one conforming implementation, so they can be proved but are never reported as
 different on the returned value alone.
+
+### Division routines proved step by step
+
+libgcc's `__udivsi3` and `__divsi3` for cores without a divide instruction (and their
+`__aeabi_` entries) are unrolled long division: 32 compare-and-subtract steps, entered at the
+first step the dividend needs, with a loop over groups of steps counted by marker bits in the
+quotient register.  Comparing that with the quotient is the equivalence of two divider
+circuits, beyond the solver; `src/verify/euclid.rs` proves it the way the algorithm is
+taught.  After the steps down to level s, the remainder register holds `X = N - M 2^s` with
+`X >> s < D`, and the quotient register the bits Q so far, with `M = Q D`.  The code is cut
+where its paths join, and from each cut the remainder and the quotient are unknowns that
+only these facts describe; every path to the next cut is proved, for every such value, to be
+a step of long division (the new quotient bit c, `X' = X - c D 2^(s-1)`, still below the
+divisor at the new level), which keeps `M = Q D` by arithmetic.  At a return, the value
+returned has the last bits of the quotient, and the remainder `X - c D` is below D: the
+division theorem then makes them the quotient and the remainder of N by D.  The signed forms
+are the unsigned division of the magnitudes, with the signs C gives the quotient and the
+remainder.  The domain is C's (a zero divisor and `INT_MIN / -1` are undefined), and the
+routine may touch no memory but its own stack.  A routine that is wrong for one divisor,
+subtracts at a wrong shift or drops a quotient bit is not proved, and nor is any caller.
 
 A routine the program defines itself (its own `memcpy`) is verified against its own source
 like any function; whether it does what the library function does is a separate question,
@@ -1621,17 +1649,24 @@ On an ARMv8-M core with the security extension, secure code calls the non-secure
 through a pointer to a function type with `__attribute__((cmse_nonsecure_call))`. GCC
 makes such a call through libgcc's `__gnu_cmse_nonsecure_call`: the caller puts the target
 in r4 with bit 0 cleared (which `BLXNS` reads as "enter the non-secure state"), the
-arguments in r0-r3 and the target in each argument register it does not use; the helper
-saves r5-r11 and the floating-point state, clears the other registers and calls r4. That
-call is the source's call through the pointer: its target is compared with the pointer's
-value with bit 0 cleared, its arguments and result as for any call through a pointer. The
-helper's code is not executed (`BLXNS` and the lazy floating-point save are not modelled):
-its effect is taken from its name, and a result that rests on it says `(assuming libgcc's
-__gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state ...; the
-non-secure callee keeps r4, as the calling convention requires)` (GCC relies on that last
-part where it calls through the same pointer again); in a linked image the routine is also
-listed as trusted library code. A binary that makes an ordinary call where the source makes
-a non-secure one (or the reverse), keeps bit 0 of the target, or leaves an unused argument
+arguments in r0-r3 and the target in each argument register it does not use. That call is
+the source's call through the pointer: its target is compared with the pointer's value with
+bit 0 cleared, its arguments and result as for any call through a pointer. What the helper
+does is not taken from its name: its code is proved (`Contract::NsCall` in
+`src/verify/qualify.rs`) to make exactly one `BLXNS` of the address in r4, with r0-r3 as the
+caller passed them and every other register the non-secure code can read (r5-r12, the
+flags, and the floating-point registers where there is a unit) holding a constant or the
+target's address, and to return that call's r0-r1 with r4-r11 and the stack pointer as they
+were. The call itself is one through a pointer, whose callee keeps r4-r11 and the stack
+pointer as every callee does in cverif (GCC relies on r4 where it calls through the same
+pointer again). `VLSTM` and `VLLDM` do nothing without a floating-point unit, and with one
+save and clear the secure floating-point registers around the call and bring them back. The
+results that call through the helper rest on that proof (`modulo __gnu_cmse_nonsecure_call:
+PROVED`); a helper that leaves a register holding the caller's data, changes an argument or
+loses a register it must keep is not proved, and nothing calling through it is. Without the
+helper's code (an object not linked) such a call is not verified. A binary that makes an
+ordinary call where the source makes a non-secure one (or the reverse), keeps bit 0 of the
+target, or leaves an unused argument
 register holding anything but the target or a constant (the secure caller's data, handed
 to the non-secure side) differs. The attribute applies where GCC applies it: to the
 function type of a typedef, inside the declarator of a pointer

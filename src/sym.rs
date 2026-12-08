@@ -402,8 +402,9 @@ pub struct Ctx {
     /// A store-exclusive of the binary was taken to succeed: no exception came between it
     /// and its load-exclusive (see `thumb::exec`).
     pub exclusive_kept: bool,
-    /// The binary called into the non-secure state through libgcc's helper, taken to do
-    /// what its name says (see `verify::nonsecure_call`).
+    /// No longer set: a call into the non-secure state through libgcc's helper rests on the
+    /// proof of the helper's code (see `verify::nonsecure_call`), not on its name.  (Kept for
+    /// the public interface.)
     pub nonsecure_helper: bool,
     /// Never set (see `guard_kept`).
     #[deprecated(

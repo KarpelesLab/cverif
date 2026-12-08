@@ -610,6 +610,9 @@ fn corpus_regressions(target: &str) {
                             // without source"), and the callers say what they rest on.  Never
                             // a difference, though.
                             Status::Bounded(_) | Status::Inconclusive(_) if f.library.is_some() => true,
+                            // A function that rests on such an unproved routine (`__aeabi_lmul`,
+                            // the 64-bit and soft-float ones) is not PROVED, and says so.
+                            Status::Inconclusive(why) if why.starts_with("rests on what the run-time routine") => true,
                             Status::Inconclusive(_) => {
                                 inconclusive.contains(&f.name.as_str()) || inconclusive.contains(&"*")
                             }

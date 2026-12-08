@@ -96,6 +96,12 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
     check(Image::from_elf(&minilib::read(obj)).expect("load ELF"), src)
 }
 
+/// A result that rests on a run-time routine nothing proves (64-bit multiplication and
+/// division, soft-float arithmetic and conversions): not PROVED, and it says so.
+fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
+    matches!(&f.status, Status::Inconclusive(m) if m.starts_with("rests on what the run-time routine"))
+}
+
 fn describe(r: &Report) -> String {
     let mut s = String::new();
     for f in &r.funcs {
@@ -123,6 +129,7 @@ fn expect_equivalent(file: &str, bounded: &[&str]) {
         for f in &r.funcs {
             let ok = match &f.status {
                 Status::Proved => true,
+                Status::Inconclusive(_) => on_unproved_routine(f),
                 Status::Bounded(_) => bounded.contains(&f.name.as_str()),
                 _ => false,
             };
@@ -205,9 +212,8 @@ fn mutants_are_rejected() {
                         describe(&r)
                     );
                 } else {
-                    assert_eq!(
-                        f.status,
-                        Status::Proved,
+                    assert!(
+                        f.status == Status::Proved || on_unproved_routine(f),
                         "mutant {n} at {level}: {} should be unaffected\n{}",
                         f.name,
                         describe(&r)
@@ -247,7 +253,10 @@ fn raw_binary_and_linked_elf() {
     );
     let r = check_obj(&elf, &src);
     assert!(
-        r.funcs.iter().all(|f| f.status == Status::Proved) && r.funcs.len() >= 50,
+        r.funcs
+            .iter()
+            .all(|f| f.status == Status::Proved || on_unproved_routine(f))
+            && r.funcs.len() >= 50,
         "linked ELF:\n{}",
         describe(&r)
     );
@@ -272,7 +281,10 @@ fn raw_binary_and_linked_elf() {
     image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
     let r = check(image, &src);
     assert!(
-        r.funcs.iter().all(|f| f.status == Status::Proved) && r.funcs.len() >= 50,
+        r.funcs
+            .iter()
+            .all(|f| f.status == Status::Proved || on_unproved_routine(f))
+            && r.funcs.len() >= 50,
         "raw binary:\n{}",
         describe(&r)
     );
@@ -310,9 +322,8 @@ fn expect_mutants(file: &str, mutants: &[(u32, &str)], data: &[u32]) {
                         describe(&r)
                     );
                 } else {
-                    assert_eq!(
-                        f.status,
-                        Status::Proved,
+                    assert!(
+                        f.status == Status::Proved || on_unproved_routine(f),
                         "{file} mutant {n} at {level}: {} should be unaffected\n{}",
                         f.name,
                         describe(&r)
@@ -368,6 +379,7 @@ fn expect_equivalent_on(cpu: &str, file: &str, bounded: &[&str]) {
         for f in &r.funcs {
             let ok = match &f.status {
                 Status::Proved => true,
+                Status::Inconclusive(_) => on_unproved_routine(f),
                 Status::Bounded(_) => bounded.contains(&f.name.as_str()),
                 _ => false,
             };
@@ -395,7 +407,11 @@ fn expect_mutants_rejected(cpu: &str, file: &str, levels: &[&str], mutants: &[(u
                     let data = !r.data_issues.is_empty();
                     assert!(matches!(f.status, Status::Mismatch(_)) || data, "{ctx}: {:?}", f.status);
                 } else {
-                    assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                    assert!(
+                        f.status == Status::Proved || on_unproved_routine(f),
+                        "{ctx}: {} should be unaffected",
+                        f.name
+                    );
                 }
             }
         }
@@ -611,6 +627,7 @@ impl Toolchain {
             for f in &r.funcs {
                 let ok = match &f.status {
                     Status::Proved => true,
+                    Status::Inconclusive(_) => on_unproved_routine(f),
                     Status::Bounded(_) => bounded.contains(&f.name.as_str()),
                     _ => false,
                 };
@@ -637,7 +654,11 @@ impl Toolchain {
                         let data = !r.data_issues.is_empty();
                         assert!(matches!(f.status, Status::Mismatch(_)) || data, "{ctx}: {:?}", f.status);
                     } else {
-                        assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                        assert!(
+                            f.status == Status::Proved || on_unproved_routine(f),
+                            "{ctx}: {} should be unaffected",
+                            f.name
+                        );
                     }
                 }
             }
@@ -855,6 +876,7 @@ fn expect_mutants_with_callers(tc: Toolchain, levels: &[&str], file: &str, mutan
                     matches!(f.status, Status::Mismatch(_))
                 } else {
                     f.status == Status::Proved
+                        || on_unproved_routine(f)
                         || callers.contains(&name)
                         || (bounded.contains(&name) && matches!(f.status, Status::Bounded(_)))
                 };

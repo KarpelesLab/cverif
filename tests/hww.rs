@@ -2758,7 +2758,13 @@ fn volatile_64_bit() {
                 if split.contains(&&*f.name) {
                     assert!(matches!(f.status, Status::Unsupported(_)), "{what}\n{}", describe(&r));
                 } else {
-                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                    // (`systick_us` divides a 64-bit value: `__aeabi_uldivmod`, which nothing
+                    // proves, where the core has no long divide.)
+                    assert!(
+                        f.status == Status::Proved || (f.name == "systick_us" && on_unproved_routine(f)),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
                 }
             }
         }
@@ -3175,7 +3181,17 @@ fn cmse_feature_macro() {
     }
 }
 
-const NS_HELPER: &str = "libgcc's __gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state with r0-r3 and returns its r0-r1, keeping r5-r11, the stack pointer and the callee-saved floating-point registers; the non-secure callee keeps r4, as the calling convention requires";
+/// A result that rests on a run-time routine with no contract its code is proved against
+/// (soft-float arithmetic and conversions, the run-time ABI's floating-point comparisons where
+/// the program passes floating-point values in their registers, 64-bit division): not
+/// PROVED, and it says so.
+fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
+    matches!(&f.status, Status::Inconclusive(m)
+        if m.starts_with("rests on what the run-time routine") && m.contains("no contract") && !m.contains("against its contract"))
+}
+
+/// libgcc's routine through which GCC calls into the non-secure state.
+const NS_HELPER: &str = "__gnu_cmse_nonsecure_call";
 
 /// Verify `image` against `src` read with the macros `defs`.
 fn check_with(image: &Image, src: &Path, defs: &[&str]) -> Report {
@@ -3188,14 +3204,21 @@ fn check_with(image: &Image, src: &Path, defs: &[&str]) -> Report {
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 2;
-    verify(&prog, image, &opts)
+    // (Without the results of the library routines linked in: see `check`.)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 /// A call through a `cmse_nonsecure_call` pointer, which GCC makes through libgcc's
-/// `__gnu_cmse_nonsecure_call` with the target in r4, is the source's call, under the named
-/// assumption about the helper.  Wrong binaries differ: the target's bit 0 left set (a call
-/// that stays in the secure state), an ordinary call where the source makes a non-secure one
-/// and the reverse, and an unused argument register left holding the caller's data.  The
+/// `__gnu_cmse_nonsecure_call` with the target in r4, is the source's call: the helper's code
+/// is proved to make that call (`BLXNS`) with nothing of the caller's in the registers, and no
+/// result names an assumption about it.  Wrong binaries differ: the target's bit 0 left set
+/// (a call that stays in the secure state), an ordinary call where the source makes a
+/// non-secure one and the reverse, and an unused argument register left holding the caller's
+/// data.  A helper that leaves r9 or the flags holding the caller's data, changes an
+/// argument or does not restore r9 is not proved, and nothing that calls it is.  Without the
+/// helper's code (not linked) no function calling it is verified.  The
 /// attribute is the function type's however the declaration gives it: on the function type,
 /// inside the declarator, or among the specifiers of a typedef, an object or a type name of
 /// a pointer type (#90); not among those of a parameter or a member, where GCC ignores it.
@@ -3209,22 +3232,45 @@ fn cmse_nonsecure_calls() {
         for opt in ["-Os", "-O2"] {
             let what = format!("{:?} {opt}", cc.flags);
             let flags = [opt, "-mcmse"];
-            // (Not linked with libgcc: the helper's code, which calls into the non-secure
-            // state with an instruction cverif does not run, is not in the object; nor then
-            // is that of the floating-point routines of a core without a unit, which leaves
-            // the functions that call them unverified.)
-            let r = check(&build_as(cc, &src, &flags, false), &src);
+            // (Linked with libgcc: the helper's code, and that of the floating-point routines
+            // of a core without a unit, which nothing proves: `callf` rests on them.)
+            let r = check(&build(cc, &src, &flags), &src);
             // (Functions that make no non-secure call: the attribute applies to nothing in
             // the `ignored` ones.)
             let plain_fn = |n: &str| matches!(n, "ignored" | "ignored_param" | "ignored_member" | "set_cb");
+            let soft_float = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Inconclusive(m) if m.contains("run-time routine") && !m.contains(NS_HELPER));
             for f in &r.funcs {
-                if matches!(&f.status, Status::Unsupported(m) if m.contains("__aeabi_") && m.contains("whose code is not in the input"))
-                {
+                if f.name == "callf" && soft_float(f) {
                     continue;
                 }
                 assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
-                let ns = !plain_fn(&f.name);
-                assert_eq!(f.assumes.iter().any(|a| a == NS_HELPER), ns, "{what}\n{}", describe(&r));
+                assert!(
+                    f.assumes.iter().all(|a| !a.contains(NS_HELPER)),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+                assert_eq!(
+                    f.modulo.iter().any(|m| m.0 == NS_HELPER),
+                    !plain_fn(&f.name),
+                    "{what}\n{}",
+                    describe(&r)
+                );
+            }
+            // The helper unlinked: its callers are not verified.
+            let r = check(&build_as(cc, &src, &flags, false), &src);
+            for f in r.funcs.iter().filter(|f| !plain_fn(&f.name)) {
+                assert!(!matches!(f.status, Status::Proved), "{what} unlinked\n{}", describe(&r));
+            }
+            // A helper of its own that leaks, changes an argument or loses r9.
+            for m in 1..=4 {
+                let r = check(&with_helper(cc, &src, &flags, m), &src);
+                for f in r.funcs.iter().filter(|f| !plain_fn(&f.name)) {
+                    assert!(
+                        !matches!(f.status, Status::Proved),
+                        "{what} helper mutant {m}\n{}",
+                        describe(&r)
+                    );
+                }
             }
             for target in ["call_ns", "wrapper"] {
                 let mutants: [(&str, Edit); 3] = [
@@ -3267,15 +3313,14 @@ fn cmse_nonsecure_calls() {
                 }
             }
             // The source and the binary disagree on which calls are non-secure.
-            let plain = build_as(cc, &src, &[opt, "-mcmse", "-DPLAIN"], false);
-            let ns = build_as(cc, &src, &flags, false);
+            let plain = build(cc, &src, &[opt, "-mcmse", "-DPLAIN"]);
+            let ns = build(cc, &src, &flags);
             for (image, defs) in [(&plain, &[][..]), (&ns, &["PLAIN"][..])] {
                 let r = check_with(image, &src, defs);
                 for f in r.funcs.iter().filter(|f| !plain_fn(&f.name)) {
                     // (`callf` on a core without a floating-point unit: not verified, above.)
                     assert!(
-                        matches!(f.status, Status::Mismatch(_))
-                            || matches!(&f.status, Status::Unsupported(m) if m.contains("__aeabi_") && m.contains("whose code is not in the input")),
+                        matches!(f.status, Status::Mismatch(_)) || (f.name == "callf" && soft_float(f)),
                         "{what} {defs:?}\n{}",
                         describe(&r)
                     );
@@ -3283,6 +3328,40 @@ fn cmse_nonsecure_calls() {
             }
         }
     }
+}
+
+/// The object `src` compiles to with `flags`, linked with the non-secure call helper of
+/// `cmse_helper_bad.S` built with `-DMUTANT=m` (see there), then with the library routines
+/// it calls.
+fn with_helper(cc: &Cc, src: &Path, flags: &[&str], m: u32) -> Image {
+    let (obj, helper, both) = (unique("o"), unique("o"), unique("o"));
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(Command::new(cc.name)
+        .args(cc.flags)
+        .args(["-std=gnu11", "-w", "-c"])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(&obj));
+    run(Command::new("arm-none-eabi-gcc")
+        .args(cc.flags)
+        .args(["-mcmse", "-c", &format!("-DMUTANT={m}")])
+        .arg(corpus("cmse_helper_bad.S"))
+        .arg("-o")
+        .arg(&helper));
+    run(Command::new("arm-none-eabi-ld")
+        .args(["--no-warn-mismatch", "-r", "-o"])
+        .arg(&both)
+        .arg(&obj)
+        .arg(&helper));
+    let image = linked(cc, &both);
+    for f in [&obj, &helper, &both] {
+        let _ = std::fs::remove_file(f);
+    }
+    image
 }
 
 /// A non-secure image linked at `text` against the import library of a secure image (whose
@@ -4080,7 +4159,11 @@ fn float_builtins() {
             let r = check(&build(cc, &src, &flags), &src);
             assert_eq!(r.funcs.len(), 14, "{what}\n{}", describe(&r));
             for f in &r.funcs {
-                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                assert!(
+                    f.status == Status::Proved || on_unproved_routine(f),
+                    "{what}\n{}",
+                    describe(&r)
+                );
             }
             for &(m, name) in MUTANTS {
                 let d = format!("-DMUTANT={m}");
@@ -4097,7 +4180,11 @@ fn float_builtins() {
                             describe(&r)
                         );
                     } else {
-                        assert_eq!(f.status, Status::Proved, "{what} mutant {m}\n{}", describe(&r));
+                        assert!(
+                            f.status == Status::Proved || on_unproved_routine(f),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
                     }
                 }
             }

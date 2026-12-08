@@ -7,10 +7,13 @@ char *strchr(const char *, int);
 
 unsigned udiv(unsigned a, unsigned b) { return a / b; }
 unsigned umod(unsigned a, unsigned b) { return a % b; }
+int sdiv(int a, int b) { return a / b; }
+int smod(int a, int b) { return a % b; }
 unsigned long long shl64(unsigned long long a, int n) { return a << n; }
 unsigned long long shr64(unsigned long long a, int n) { return a >> n; }
 long long sar64(long long a, int n) { return a >> n; }
 float fadd(float a, float b) { return a + b; }
+int flt(float a, float b) { return a < b; }
 void fill(char *p, int c, unsigned n) { memset(p, c, n); }
 void copy(char *p, const char *q, unsigned n) { memcpy(p, q, n); }
 unsigned len(const char *s) { return strlen(s); }

@@ -449,7 +449,7 @@ fn gcc_lto() {
 }
 
 /// Binary coverage is broken down by object file, and library code without source counts
-/// as unverified.
+/// as unverified unless it is proved by its code.
 #[test]
 fn per_object_coverage() {
     if !have_gnu() {
@@ -467,10 +467,12 @@ fn per_object_coverage() {
         };
         let crc = of("crc.");
         assert!(crc.1 > 0 && crc.1 <= crc.2, "{cov:?}");
+        // (The division routine is proved by its code, every byte of it; `__aeabi_idiv0`,
+        // which only a division by zero calls, is no part of it and is not verified.)
         let lib = of("divsi3");
-        // (The division routine is verified against the quotient and not proved: only the
-        // paths of small quotients are.)
-        assert!(lib.1 < lib.2 && lib.2 > 100, "{cov:?}");
+        assert!(lib.1 == lib.2 && lib.2 > 100, "{cov:?}");
+        let zero = of("dvmd");
+        assert!(zero.1 < zero.2, "{cov:?}");
         assert_eq!(cov.iter().map(|c| c.2).sum::<usize>(), r.bin.1, "{cov:?}");
     }
 }

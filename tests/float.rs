@@ -229,6 +229,14 @@ fn tmp(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// A result that rests on a soft-float routine with no contract its code is proved against
+/// (the arithmetic and the conversions, whose rounding the model keeps as functions it knows
+/// nothing of): not PROVED, and it says so.  (A call of the routine is still compared as the
+/// operation: a difference elsewhere in the function is found all the same.)
+fn on_soft_float(f: &cverif::verify::FuncReport) -> bool {
+    matches!(&f.status, Status::Inconclusive(m) if m.starts_with("rests on what the run-time routine") && m.contains("no contract") && !m.contains("against its contract"))
+}
+
 fn check_obj(obj: &Path, src: &Path) -> Report {
     check_obj_with(obj, src, false)
 }
@@ -335,7 +343,7 @@ impl Toolchain {
             assert!(
                 r.funcs
                     .iter()
-                    .all(|f| f.status == Status::Proved || unrolled(f) || unlinked(f)),
+                    .all(|f| f.status == Status::Proved || unrolled(f) || unlinked(f) || on_soft_float(f)),
                 "{ctx}: unexpected results\n{}",
                 describe(&r)
             );
@@ -360,7 +368,10 @@ impl Toolchain {
         for level in levels {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             assert!(
-                r.funcs.iter().all(|f| f.status == Status::Proved || unlinked(f)) && r.data_issues.is_empty(),
+                r.funcs
+                    .iter()
+                    .all(|f| f.status == Status::Proved || unlinked(f) || on_soft_float(f))
+                    && r.data_issues.is_empty(),
                 "{file} {} {level}: the original is not proved\n{}",
                 self.name,
                 describe(&r)
@@ -390,7 +401,7 @@ impl Toolchain {
                         );
                     } else {
                         assert!(
-                            f.status == Status::Proved || unlinked(f),
+                            f.status == Status::Proved || unlinked(f) || on_soft_float(f),
                             "{ctx}: {} should be unaffected: {:?}",
                             f.name,
                             f.status
@@ -420,10 +431,15 @@ impl Toolchain {
                     f.status
                 );
             }
-            // Code that fast-math leaves alone is still proved.
+            // Code that fast-math leaves alone is still proved (or rests on soft-float routines,
+            // which nothing proves).
             for name in ["f_add", "d_mul", "f_lt", "i_to_f", "d_to_i", "f_bits", "call_mixed"] {
                 let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-                assert_eq!(f.status, Status::Proved, "{ctx}: {name}");
+                assert!(
+                    f.status == Status::Proved || on_soft_float(f),
+                    "{ctx}: {name}: {:?}",
+                    f.status
+                );
             }
         }
     }
@@ -767,7 +783,9 @@ fn which_nan_is_left_open() {
                 // time, but never a mismatch.
                 let looped = matches!(f.name.as_str(), "count_pos" | "scaled_count");
                 assert!(
-                    f.status == Status::Proved || (looped && !matches!(f.status, Status::Mismatch(_))),
+                    f.status == Status::Proved
+                        || on_soft_float(f)
+                        || (looped && !matches!(f.status, Status::Mismatch(_))),
                     "{ctx}: {} is {:?}",
                     f.name,
                     f.status
@@ -806,7 +824,10 @@ fn signalling_nan_assumption() {
             let (exact, relaxed) = (check_obj(&obj, &src), check_obj_with(&obj, &src, true));
             assert!(!exact.no_snan && relaxed.no_snan, "{ctx}");
             assert!(
-                relaxed.funcs.iter().all(|f| f.status == Status::Proved),
+                relaxed
+                    .funcs
+                    .iter()
+                    .all(|f| f.status == Status::Proved || on_soft_float(f)),
                 "{ctx} with no-snan:\n{}",
                 describe(&relaxed)
             );
@@ -823,10 +844,20 @@ fn signalling_nan_assumption() {
                                 f.status
                             );
                         } else if !vmaxnm {
-                            assert_eq!(f.status, Status::Proved, "{ctx}: {}", f.name);
+                            assert!(
+                                f.status == Status::Proved || on_soft_float(f),
+                                "{ctx}: {}: {:?}",
+                                f.name,
+                                f.status
+                            );
                         }
                     }
-                    _ => assert_eq!(f.status, Status::Proved, "{ctx}: {}", f.name),
+                    _ => assert!(
+                        f.status == Status::Proved || on_soft_float(f),
+                        "{ctx}: {}: {:?}",
+                        f.name,
+                        f.status
+                    ),
                 }
             }
             // The assumption is applied only where floating-point values come in.

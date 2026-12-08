@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod ct_hooks;
+mod euclid;
 mod loops;
 mod qualify;
 mod recursion;
@@ -1052,31 +1053,28 @@ fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: Stri
 /// libgcc's routine through which GCC makes a call into the non-secure state.
 const NS_HELPER: &str = "__gnu_cmse_nonsecure_call";
 
-/// What a function rests on where it calls into the non-secure state through [`NS_HELPER`].
-const NS_HELPER_ASSUMPTION: &str = "libgcc's __gnu_cmse_nonsecure_call calls the address in r4 in the non-secure state with r0-r3 and returns its r0-r1, keeping r5-r11, the stack pointer and the callee-saved floating-point registers; the non-secure callee keeps r4, as the calling convention requires";
-
 /// A call of [`NS_HELPER`] where the source's next event is a call through a pointer to a
 /// `cmse_nonsecure_call` function type: GCC passes the target in r4, with bit 0 cleared, and
-/// the arguments in r0-r3 (it refuses a non-secure call with arguments on the stack); the
-/// routine saves r5-r11 (and the floating-point state), clears every other register, and
-/// calls r4 with `BLXNS`, which enters the non-secure state at that address.  The call is the
-/// source's: its target is r4 (compared with the pointer, bit 0 cleared, as the source's
-/// event holds it), its arguments r0-r3, its result r0-r1, as for any call through a pointer.
+/// the arguments in r0-r3 (it refuses a non-secure call with arguments on the stack).  The
+/// call is the source's: its target is r4 (compared with the pointer, bit 0 cleared, as the
+/// source's event holds it), its arguments r0-r3, its result r0-r1, as for any call through
+/// a pointer.
 ///
-/// Sound under the named assumption that the routine is libgcc's (its code is not executed
-/// here: `BLXNS`, `VLSTM` and `VLLDM` are not modelled): the registers it keeps are those any
-/// callee keeps under the procedure call standard, r4 apart, which the routine does not save
-/// and the non-secure callee keeps only if it follows the standard.  GCC relies on that (a
-/// second call through the same pointer clears bit 0 of r4 again and calls it), as cverif
-/// relies on every callee keeping r4-r11; for a callee in the non-secure state, which the
-/// secure caller need not trust, the assumption is named.  What the callee may write is what
-/// an unknown callee may write; code in the non-secure state can reach less, not more.  A
-/// binary that calls through a pointer directly where the source makes a non-secure call, or
-/// the helper where the source calls through an ordinary pointer, calls something else: the
-/// event names differ and the call is a difference.
+/// What the routine does is not taken from its name: its code in the image is proved to make
+/// exactly that call (`qualify`, `Contract::NsCall`: one `BLXNS` of r4 with r0-r3 as passed,
+/// every other register and the flags holding a constant or the target, the call's r0-r1
+/// returned, r4-r11 and the stack pointer kept), and the result rests on that proof like on
+/// any library routine's (`unproved_library`).  Without the routine's code (an object file
+/// not linked) nothing says what the call does, and the function is not verified.  The call
+/// itself is one through a pointer: its callee keeps r4-r11 and the stack pointer, as cverif
+/// has every callee do, and may write what an unknown callee may write (code in the
+/// non-secure state can reach less, not more).  A binary that calls through a pointer
+/// directly where the source makes a non-secure call, or the helper where the source calls
+/// through an ordinary pointer, calls something else: the event names differ and the call is
+/// a difference.
 ///
 /// The argument registers the call does not use must not carry the secure caller's data into
-/// the non-secure state (the helper clears only the others): each holds the target, as GCC
+/// the non-secure state (the routine passes r0-r3 as they are): each holds the target, as GCC
 /// leaves them, or a constant; anything else is a difference.
 fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()> {
     let mut used = 0u8;
@@ -1097,11 +1095,14 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
             ));
         }
     }
+    if !library_code(job.image, job.env, NS_HELPER) {
+        return Err(Stop::Unsupported(format!(
+            "binary calls {NS_HELPER} into the non-secure state, and the input has no code of it to verify"
+        )));
+    }
     m.indirect = Some(m.regs[4]);
     m.note_read(1 << 4);
-    if library_code(job.image, job.env, NS_HELPER) {
-        job.lib_used.borrow_mut().insert(NS_HELPER.to_string());
-    }
+    job.lib_used.borrow_mut().insert(NS_HELPER.to_string());
     Ok(())
 }
 
@@ -4331,7 +4332,8 @@ enum AtomicOp {
 /// if it has one (a routine given a weaker order than the source's leaves the source's
 /// barrier unmatched: a difference); the read and the write are the binary's accesses to the
 /// object, compared with the source's like any.  The result rests on the routine of the
-/// image doing what its name says (`the library's atomic routines`).
+/// image doing what its name says, which nothing proves: such a result is not PROVED (see
+/// `unproved_library`).
 fn model_atomic_call(
     ctx: &mut Ctx,
     job: &Job,
@@ -6902,9 +6904,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     if keeps >> i & 1 == 1 && !result {
                         m.regs[i] = before[i];
                     }
-                }
-                if nonsecure {
-                    ctx.nonsecure_helper = true;
                 }
                 if let Some((sym, _)) = fp_ret {
                     let r = if ctx.tm.width(sym) == 64 {
@@ -9753,9 +9752,6 @@ fn verify_attempt(
     if ctx.narrow_bitfield && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(NARROW_BITFIELD.into());
     }
-    if ctx.nonsecure_helper && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
-        out.report.assumes.push(NS_HELPER_ASSUMPTION.into());
-    }
     if ctx.exclusive_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report
             .assumes
@@ -10872,9 +10868,10 @@ fn library_routines(
     opts: &Options,
     relied: &BTreeSet<String>,
 ) -> Vec<FuncOutcome> {
-    let mut out = Vec::new();
+    // (The routines are independent of each other: verified side by side, the results kept
+    // in the order of the symbols.)
+    let mut todo: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
-    let copts = crate::c::Options::for_image(image);
     for sym in &image.symbols {
         if sym.kind != SymKind::Func || !library_code(image, env, &sym.name) {
             continue;
@@ -10882,114 +10879,217 @@ fn library_routines(
         // One routine may have several names: it is verified under the one calls are known by.
         let Some(known) = image.func_at(sym.addr) else { continue };
         let name = known.name.as_str();
-        let Some(spec) = crate::library::spec(name) else {
-            continue;
+        let wanted = match crate::library::spec(name) {
+            // (A routine with no text, only a contract its code is proved against: the call
+            // into the non-secure state.)
+            None if opts.only.is_empty() => {
+                relied.contains(name)
+                    && opts.ct_spec.is_none()
+                    && matches!(qualify::contract(name), Some(qualify::Contract::NsCall))
+            }
+            // (With `--only`, the routines asked for and those the results asked for rest on.)
+            None => {
+                (opts.only.iter().any(|o| o == name) || relied.contains(name))
+                    && opts.ct_spec.is_none()
+                    && matches!(qualify::contract(name), Some(qualify::Contract::NsCall))
+            }
+            Some(_) if opts.only.is_empty() => relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name),
+            Some(_) => opts.only.iter().any(|o| o == name) || relied.contains(name),
         };
-        let wanted = if opts.only.is_empty() {
-            relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name)
+        if wanted && seen.insert(sym.addr) {
+            todo.push(sym.addr);
+        }
+    }
+    let copts = crate::c::Options::for_image(image);
+    run_jobs(&todo, opts.jobs, |addr| library_routine(image, env, opts, &copts, addr))
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The verdict of the routine at `addr` (see `library_routines`).
+fn library_routine(
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    copts: &crate::c::Options,
+    addr: u32,
+) -> Option<FuncOutcome> {
+    let known = image.func_at(addr)?;
+    let name = known.name.as_str();
+    // (The run-time ABI's floating-point routines take their arguments by the base standard,
+    // in the core registers, whatever the program's (RTABI 3.1.1): on a hard-float image the
+    // text, read with the image's standard, would be another function.)
+    if image.hard_float && (name.starts_with("__aeabi_fcmp") || name.starts_with("__aeabi_dcmp")) {
+        return None;
+    }
+    let Some(spec) = crate::library::spec(name) else {
+        let c = qualify::contract(name)?;
+        let status = match qualify::qualify(image, known.addr, c, QUALIFY_WORK) {
+            Ok(()) => Status::Proved,
+            Err(why) => Status::Inconclusive(format!("not proved to meet its contract: {why}")),
+        };
+        let mut o = assembly_report(image, name, known.addr, status, &[]);
+        o.report.assembly = false;
+        o.report.library = Some("a call into the non-secure state");
+        if matches!(o.report.status, Status::Proved) {
+            o.bytes = (known.addr & !1..(known.addr & !1) + known.size).collect();
+        }
+        return Some(o);
+    };
+    // A division routine without a divide instruction: unrolled steps of long division,
+    // which the comparison with the text's quotient cannot prove (the equivalence of two
+    // divider circuits), proved against the contract step by step (`euclid`).  (Not for
+    // a constant-time claim, which the contract does not cover.)
+    // Where that is not proved, the comparison with the text all the same: it finds the
+    // inputs a wrong routine differs on.
+    let contracts = qualify::contracts_at(image, known.addr, None);
+    let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
+    let mut unproved = None;
+    if opts.ct_spec.is_none() && divides {
+        let t0 = Instant::now();
+        let why = (contracts.iter()).find_map(|&c| qualify::qualify(image, known.addr, c, DIVIDE_WORK).err());
+        let Some(why) = why else {
+            let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
+            o.report.assembly = false;
+            o.report.library = Some(spec.what);
+            o.report.millis = t0.elapsed().as_millis();
+            o.bytes = (known.addr & !1..(known.addr & !1) + known.size).collect();
+            return Some(o);
+        };
+        unproved = Some(why);
+    }
+    let text = crate::library::source(name).expect("a routine with a text");
+    let Ok(mut lib) = crate::c::parse_text("<library>", &text, copts) else {
+        return None;
+    };
+    // The reference text is the routine's meaning, compiled by no one: no stack protector
+    // is part of it (see `Protector`), whatever the program's units were built with.  A
+    // routine whose code checks the guard where its fill reached it differs from it there.
+    lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
+    let fid = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some())?;
+    let mut lenv = CEnv::new(&lib, image);
+    lenv.aliasing = env.aliasing;
+    lenv.follow_code = true;
+    lenv.set_func(fid as u32, Some(known.addr & !1));
+    lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
+    // Not the whole budget of a function of the program, unless the routine is asked
+    // for by name: the routines that can be proved at all are proved with little, and
+    // the others (a division routine against the quotient) would take all of any.
+    let named = opts.only.iter().any(|o| o == name);
+    let o = Options {
+        only: Vec::new(),
+        cache: None,
+        jobs: 1,
+        dump: 0,
+        at: None,
+        work_limit: if named {
+            opts.work_limit
         } else {
-            opts.only.iter().any(|o| o == name)
-        };
-        if !wanted || !seen.insert(sym.addr) {
-            continue;
-        }
-        let text = crate::library::source(name).expect("a routine with a text");
-        let Ok(mut lib) = crate::c::parse_text("<library>", &text, &copts) else {
-            continue;
-        };
-        // The reference text is the routine's meaning, compiled by no one: no stack protector
-        // is part of it (see `Protector`), whatever the program's units were built with.  A
-        // routine whose code checks the guard where its fill reached it differs from it there.
-        lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
-        let Some(fid) = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some()) else {
-            continue;
-        };
-        let mut lenv = CEnv::new(&lib, image);
-        lenv.aliasing = env.aliasing;
-        lenv.follow_code = true;
-        lenv.set_func(fid as u32, Some(known.addr & !1));
-        lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
-        // Not the whole budget of a function of the program, unless the routine is asked
-        // for by name: the routines that can be proved at all are proved with little, and
-        // the others (a division routine against the quotient) would take all of any.
-        let named = !opts.only.is_empty();
-        let o = Options {
-            only: Vec::new(),
-            cache: None,
-            jobs: 1,
-            dump: 0,
-            at: None,
-            work_limit: if named {
-                opts.work_limit
-            } else {
-                opts.work_limit.min(LIBRARY_WORK)
-            },
-            // An absolute-value routine is checked as constant time with its parameter
-            // secret: a constant-time caller may give it secrets (see
-            // `ct_hooks::ct_value_routine`), and its claim rests on this one.
-            ct_spec: match &opts.ct_spec {
-                // A memory routine is checked as constant time with the bytes behind its
-                // pointers (and its fill byte) secret: a constant-time caller may give it
-                // secrets that way (`ct::mem_policy`), and its claim rests on this one.
-                Some(spec) if let Some(policy) = crate::ct::mem_policy(name) => {
-                    let marks = (0..lib.funcs[fid].ty.params.len())
-                        .map(|i| crate::ct::Mark {
-                            value: policy.get(i) == Some(&crate::ct::Arg::Value),
-                            pointee: policy.get(i) == Some(&crate::ct::Arg::Pointee),
+            opts.work_limit.min(LIBRARY_WORK)
+        },
+        // An absolute-value routine is checked as constant time with its parameter
+        // secret: a constant-time caller may give it secrets (see
+        // `ct_hooks::ct_value_routine`), and its claim rests on this one.
+        ct_spec: match &opts.ct_spec {
+            // A memory routine is checked as constant time with the bytes behind its
+            // pointers (and its fill byte) secret: a constant-time caller may give it
+            // secrets that way (`ct::mem_policy`), and its claim rests on this one.
+            Some(spec) if let Some(policy) = crate::ct::mem_policy(name) => {
+                let marks = (0..lib.funcs[fid].ty.params.len())
+                    .map(|i| crate::ct::Mark {
+                        value: policy.get(i) == Some(&crate::ct::Arg::Value),
+                        pointee: policy.get(i) == Some(&crate::ct::Arg::Pointee),
+                        ..Default::default()
+                    })
+                    .collect();
+                let need = crate::ct::Need { marks, memory: false };
+                let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
+                Some(std::sync::Arc::new(spec.with_callees(&need)))
+            }
+            Some(spec) if abs_routine(name).is_some() => {
+                let need = crate::ct::Need {
+                    marks: vec![
+                        crate::ct::Mark {
+                            value: true,
                             ..Default::default()
-                        })
-                        .collect();
-                    let need = crate::ct::Need { marks, memory: false };
-                    let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
-                    Some(std::sync::Arc::new(spec.with_callees(&need)))
-                }
-                Some(spec) if abs_routine(name).is_some() => {
-                    let need = crate::ct::Need {
-                        marks: vec![
-                            crate::ct::Mark {
-                                value: true,
-                                ..Default::default()
-                            };
-                            lib.funcs[fid].ty.params.len()
-                        ],
-                        memory: false,
-                    };
-                    let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
-                    Some(std::sync::Arc::new(spec.with_callees(&need)))
-                }
-                other => other.clone(),
-            },
-            ..opts.clone()
-        };
-        let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
-        // Not proved against the text (a loop of another shape: words where the text has
-        // bytes): the code against the routine's contract, by proof (see `qualify`).  Not
-        // for a constant-time claim, which the contract does not cover.
-        if !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
-            && opts.ct_spec.is_none()
-            && qualify::qualifies(
-                image,
-                known.addr,
-                &qualify::contracts_at(image, known.addr, None),
-                QUALIFY_WORK,
-            )
-        {
-            r.report.status = Status::Proved;
-            r.report.assumes.clear();
+                        };
+                        lib.funcs[fid].ty.params.len()
+                    ],
+                    memory: false,
+                };
+                let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
+                Some(std::sync::Arc::new(spec.with_callees(&need)))
+            }
+            other => other.clone(),
+        },
+        ..opts.clone()
+    };
+    let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
+    // Not proved against the text (a loop of another shape: words where the text has
+    // bytes): the code against the routine's contract, by proof (see `qualify`).  Not
+    // for a constant-time claim, which the contract does not cover.
+    if let Some(why) = unproved
+        && !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
+    {
+        r.report.status = Status::Inconclusive(format!("not proved to meet its contract: {why}"));
+    }
+    if !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
+        && opts.ct_spec.is_none()
+        && !divides
+        && qualify::qualifies(
+            image,
+            known.addr,
+            &qualify::contracts_at(image, known.addr, None),
+            QUALIFY_WORK,
+        )
+    {
+        r.report.status = Status::Proved;
+        r.report.assumes.clear();
+    }
+    r.cov.clear();
+    r.report.library = Some(spec.what);
+    r.report.detail = None;
+    if spec.kind == crate::library::Kind::Sign
+        && let Status::Mismatch(why) = &r.report.status
+    {
+        r.report.status = Status::Inconclusive(format!(
+            "not the reference implementation, and the contract leaves the returned value open ({why})"
+        ));
+    }
+    Some(r)
+}
+
+/// A result that rests on a routine of the image without source (`library_code`) rests on
+/// the meaning its call was given (a quotient, a sum of floating-point values, a copy of
+/// memory, a call into the non-secure state): that meaning is the routine's only where its
+/// code is PROVED to have it (`library_routines`).  Where it is not (no contract to prove it
+/// against, or a proof that did not come through), nothing verified gives the call the
+/// meaning the comparison used, and a result PROVED on it is not a proof: it is
+/// INCONCLUSIVE, naming the routine.  (A program's function called as a call is different:
+/// both sides call the same code, and the comparison assumes nothing of what it does.)
+fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
+    let verdict: HashMap<String, &'static str> = (funcs.iter()).map(|f| (f.name.clone(), f.status.label())).collect();
+    for f in funcs.iter_mut() {
+        if !matches!(f.status, Status::Proved) {
+            continue;
         }
-        r.cov.clear();
-        r.report.library = Some(spec.what);
-        r.report.detail = None;
-        if spec.kind == crate::library::Kind::Sign
-            && let Status::Mismatch(why) = &r.report.status
-        {
-            r.report.status = Status::Inconclusive(format!(
-                "not the reference implementation, and the contract leaves the returned value open ({why})"
+        let open: Vec<String> = (f.modulo.iter())
+            .filter(|m| m.0 != f.name && verdict.get(&m.0) != Some(&"PROVED") && library_code(image, env, &m.0))
+            .map(|m| match verdict.get(&m.0) {
+                None => format!("{} (no contract its code is proved against)", m.0),
+                Some(v) => format!("{} ({v} against its contract)", m.0),
+            })
+            .collect();
+        if !open.is_empty() {
+            f.status = Status::Inconclusive(format!(
+                "rests on what the run-time routine{} {} do{}, whose code is not proved to do it",
+                if open.len() > 1 { "s" } else { "" },
+                open.join(", "),
+                if open.len() > 1 { "" } else { "es" },
             ));
         }
-        out.push(r);
     }
-    out
 }
 
 /// Plain implementations of the library functions a program may define itself, as Thumb code
@@ -11056,6 +11156,10 @@ fn library_code_of(env: &CEnv, fids: &[u32]) -> HashMap<u32, Vec<u32>> {
 /// `qualify`): bounded in work, not in time, so that the outcome does not depend on the
 /// machine's load.
 const QUALIFY_WORK: u64 = 200_000;
+
+/// The same for a division routine (`euclid`): some hundred cut arrivals, each a handful of
+/// small questions.
+const DIVIDE_WORK: u64 = 4_000_000;
 
 /// Is the code of the program's library function `fid` at every address the image has it
 /// (`at`) proved to meet the contract of the library function of its name (see `qualify`)?
@@ -12548,6 +12652,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     }
     crate::timing::mark("library routines");
     crate::timing::mark("verify functions");
+    unproved_library(image, &env, &mut report.funcs);
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))

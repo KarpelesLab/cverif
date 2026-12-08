@@ -20,8 +20,10 @@
 //! * `Sign`: only the sign of the result is specified (`strcmp`, `memcmp`); the text returns
 //!   one permitted value, so a proof is a proof but a difference in the returned value proves
 //!   nothing and is not reported as one.
-//! * A routine with no text here (soft-float arithmetic, 64-bit division) is trusted, and
-//!   listed as such.
+//! * A routine with no text here (soft-float arithmetic and conversions, whose IEEE rounding
+//!   the model of `fp` keeps as functions it knows nothing of, 64-bit division) is not
+//!   verified: the results that rest on its meaning are not PROVED (see
+//!   `verify::unproved_library`), and it is listed among what they rest on.
 
 /// How much of a routine's behaviour its text pins down.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,6 +130,81 @@ pub const SPECS: &[Spec] = &[
         what: "count of trailing zeros",
         kind: Kind::Exact,
         text: "int NAME(u32 x) { return __builtin_ctz(x); }",
+    },
+    // The run-time ABI's floating-point comparisons (RTABI 4.1.2): 1 where the relation
+    // holds, 0 where it does not or an operand is a NaN (1 for `cmpun` exactly where one is).
+    // The texts are C's comparisons, which are bit-exact for every input (see `fp`).
+    Spec {
+        names: &["__aeabi_fcmpeq"],
+        what: "single-precision comparison (==)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a == b; }",
+    },
+    Spec {
+        names: &["__aeabi_fcmplt"],
+        what: "single-precision comparison (<)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a < b; }",
+    },
+    Spec {
+        names: &["__aeabi_fcmple"],
+        what: "single-precision comparison (<=)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a <= b; }",
+    },
+    Spec {
+        names: &["__aeabi_fcmpge"],
+        what: "single-precision comparison (>=)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a >= b; }",
+    },
+    Spec {
+        names: &["__aeabi_fcmpgt"],
+        what: "single-precision comparison (>)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a > b; }",
+    },
+    Spec {
+        names: &["__aeabi_fcmpun"],
+        what: "single-precision comparison (unordered)",
+        kind: Kind::Exact,
+        text: "int NAME(float a, float b) { return a != a || b != b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmpeq"],
+        what: "double-precision comparison (==)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a == b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmplt"],
+        what: "double-precision comparison (<)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a < b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmple"],
+        what: "double-precision comparison (<=)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a <= b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmpge"],
+        what: "double-precision comparison (>=)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a >= b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmpgt"],
+        what: "double-precision comparison (>)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a > b; }",
+    },
+    Spec {
+        names: &["__aeabi_dcmpun"],
+        what: "double-precision comparison (unordered)",
+        kind: Kind::Exact,
+        text: "int NAME(double a, double b) { return a != a || b != b; }",
     },
     // `abs`, `labs`, `llabs`, `imaxabs` (C11 7.22.6.1, 7.8.2.1): the absolute value, undefined
     // where it cannot be represented (the most negative value), as here.  A freestanding

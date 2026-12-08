@@ -1350,7 +1350,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             .map(|(n, size)| format!("{n} ({size} bytes)"))
             .collect();
         println!(
-            "library trusted: {} (results that rest on these names rest on code that was not verified)",
+            "library unproved: {} (no contract their code is proved against: no result that rests on them is PROVED)",
             names.join(", ")
         );
     }

@@ -149,13 +149,18 @@ fn library_routines_have_verdicts_of_their_own() {
         }
         // A function that calls no library routine rests on none.
         assert!(func(&r, "plain").modulo.is_empty(), "{cpu}:\n{d}");
-        // Soft-float arithmetic has no statement here: trusted, and said to be (under
-        // whichever of its two names the library gives the code).
+        // Soft-float arithmetic has no contract its code is proved against here: what rests
+        // on it is not proved, and says so (under whichever of its two names the library
+        // gives the code).
         let add = (func(&r, "fadd").modulo.iter())
             .find(|m| m.0 == "__aeabi_fadd" || m.0 == "__addsf3")
             .unwrap_or_else(|| panic!("{cpu}: fadd rests on no addition routine:\n{d}"));
         assert_eq!(add.1, "NOT VERIFIED", "{cpu}:\n{d}");
         assert!(!func(&r, "fadd").unconditional, "{cpu}:\n{d}");
+        assert!(
+            matches!(&func(&r, "fadd").status, Status::Inconclusive(m) if m.contains(add.0.as_str())),
+            "{cpu}:\n{d}"
+        );
         assert!(
             r.library_trusted.iter().any(|t| t.0 == add.0 && t.1 > 100),
             "{cpu}: {:?}",
@@ -175,13 +180,19 @@ fn library_routines_have_verdicts_of_their_own() {
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu}:\n{d}");
             assert!(func(&r, caller).unconditional, "{cpu} {caller}:\n{d}");
         }
-        // No divide instruction: the division routine is code of the image.  It is not
-        // proved (and never a difference): the callers say what they rest on.
-        let routine = (func(&r, "udiv").modulo.iter())
-            .find(|m| m.0.contains("div"))
-            .unwrap_or_else(|| panic!("udiv rests on no division routine:\n{d}"));
-        assert_ne!(routine.1, "MISMATCH", "{cpu}:\n{d}");
-        assert_eq!(routine.1 == "PROVED", func(&r, "udiv").unconditional, "{cpu}:\n{d}");
+        // No divide instruction: libgcc's division routines are code of the image, proved to
+        // divide by their steps of long division, and so are their callers.
+        for (caller, routine) in [
+            ("udiv", "__aeabi_uidiv"),
+            ("umod", "__aeabi_uidivmod"),
+            ("sdiv", "__aeabi_idiv"),
+            ("smod", "__aeabi_idivmod"),
+        ] {
+            assert_eq!(func(&r, routine).status, Status::Proved, "{cpu} {routine}:\n{d}");
+            assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu}:\n{d}");
+            assert_eq!(func(&r, caller).status, Status::Proved, "{cpu} {caller}:\n{d}");
+            assert!(func(&r, caller).unconditional, "{cpu} {caller}:\n{d}");
+        }
     }
     if ran == 0 {
         eprintln!("skipping: no arm-none-eabi-gcc");
@@ -256,6 +267,78 @@ fn wrong_library_routines_are_found() {
             assert!(matches!(func(&r, "__aeabi_uidiv").status, Status::Mismatch(_)), "{d}");
             assert_eq!(rests_on(&r, "udiv", "__aeabi_uidiv"), "MISMATCH", "{d}");
             assert!(func(&r, "fill").unconditional, "{d}");
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+    }
+}
+
+/// libgcc's unsigned division for ARMv6-M, assembled from its source as it is, is proved; with
+/// one change (a quotient one too large for the divisor 7, a step subtracting the divisor at
+/// the wrong shift, the last quotient bit dropped, a comparison at the wrong shift) it is not,
+/// and nor is the function that divides with it.
+#[test]
+fn division_routines_are_proved_by_their_steps() {
+    let mut ran = 0;
+    for bad in [9, 5, 6, 7, 8] {
+        let flag = format!("-DBAD={bad}");
+        let Some(elf) = link(
+            &format!("div-{bad}"),
+            "cortex-m0plus",
+            &[("app.c", &[]), ("mini.c", &[]), ("bad.S", &[flag.as_str()])],
+        ) else {
+            eprintln!("skipping: cannot build for cortex-m0plus");
+            continue;
+        };
+        ran += 1;
+        let r = check(&elf, "app.c");
+        let d = describe(&r);
+        let (routine, caller) = (func(&r, "__aeabi_uidiv"), func(&r, "udiv"));
+        if bad == 9 {
+            assert_eq!(routine.status, Status::Proved, "{d}");
+            assert_eq!(caller.status, Status::Proved, "{d}");
+            assert!(caller.unconditional, "{d}");
+        } else {
+            assert!(!matches!(routine.status, Status::Proved), "BAD={bad}\n{d}");
+            assert!(!matches!(caller.status, Status::Proved), "BAD={bad}\n{d}");
+        }
+        // (The other routines are libgcc's.)
+        assert_eq!(func(&r, "sdiv").status, Status::Proved, "BAD={bad}\n{d}");
+    }
+    if ran == 0 {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+    }
+}
+
+/// Soft-float routines: a comparison is proved against C's comparison of the operands (the
+/// model gives it exactly), and one that compares the bits as integers is a difference; an
+/// addition, correct (libgcc's) or wrong for one class of operands, has no contract its
+/// code is proved against, and nothing that rests on it is proved.
+#[test]
+fn soft_float_routines_rest_on_their_code() {
+    let mut ran = 0;
+    for bad in [0, 10, 11] {
+        let flag = format!("-DBAD={bad}");
+        let Some(elf) = link(
+            &format!("float-{bad}"),
+            "cortex-m0plus",
+            &[("app.c", &[]), ("mini.c", &[]), ("bad.S", &[flag.as_str()])],
+        ) else {
+            eprintln!("skipping: cannot build for cortex-m0plus");
+            continue;
+        };
+        ran += 1;
+        let r = check(&elf, "app.c");
+        let d = describe(&r);
+        assert!(!matches!(func(&r, "fadd").status, Status::Proved), "BAD={bad}\n{d}");
+        if bad == 11 {
+            assert!(matches!(func(&r, "__aeabi_fcmplt").status, Status::Mismatch(_)), "{d}");
+            assert!(!matches!(func(&r, "flt").status, Status::Proved), "{d}");
+        } else {
+            assert_eq!(func(&r, "__aeabi_fcmplt").status, Status::Proved, "BAD={bad}\n{d}");
+            assert_eq!(func(&r, "flt").status, Status::Proved, "BAD={bad}\n{d}");
+            assert!(func(&r, "flt").unconditional, "BAD={bad}\n{d}");
         }
     }
     if ran == 0 {
