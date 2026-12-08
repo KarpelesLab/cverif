@@ -583,7 +583,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     match (here, sure && gcc.len() == peers.len() && in_fn == 1 && !shared) {
                         (Some(fa), true) => {
                             let len = image.func_at(fa).map_or(0, |s| s.size);
-                            let (seen, formed) = constant_accesses(image, fa & !1, len);
+                            let (seen, passed, formed) = constant_accesses(image, fa & !1, len);
                             let within = |seen: &[u32]| -> Vec<u32> {
                                 (gcc.iter())
                                     .filter(|(_, s)| Some(s.size) == size)
@@ -594,9 +594,16 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                             // An object the code only takes the address of (to pass it to a
                             // callee or return it, as `static char version[16]` is passed to
                             // a reader and returned) is not loaded or stored: then the one
-                            // whose address the code forms.  Either is only the choice; what
-                            // makes it sound is the injectivity and the comparisons above.
+                            // whose address the code passes in an argument register or
+                            // returns, and failing that the one whose address it forms at
+                            // all (GCC 14 may form a neighbour's address and add to it, so the
+                            // neighbour's is formed too, but only the object's is passed).
+                            // Each is only the choice; what makes it sound is the injectivity
+                            // and the comparisons above.
                             let mut mine = within(&seen);
+                            if mine.is_empty() {
+                                mine = within(&passed);
+                            }
                             if mine.is_empty() {
                                 mine = within(&formed);
                             }
@@ -816,14 +823,17 @@ fn bind_literals(
 
 /// The addresses a function's code loads from or stores to through a base register that
 /// holds a constant (a literal-pool word, `adr`, `movw`/`movt`, plus immediates), found by
-/// reading the instructions in order, and the constants its code forms in registers that way
-/// (whether or not they are then used as an address).  A guess, not a fact (it ignores where
-/// branches lead): only used to choose among objects that are then checked by verification.
-fn constant_accesses(image: &Image, start: u32, size: u32) -> (Vec<u32>, Vec<u32>) {
+/// reading the instructions in order; the constants among those held in the argument
+/// registers at a call or in `r0` at a return; and the constants its code forms in registers
+/// that way (whether or not they are then used as an address).  A guess, not a fact (it
+/// ignores where branches lead): only used to choose among objects that are then checked by
+/// verification.
+fn constant_accesses(image: &Image, start: u32, size: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     use crate::thumb::decode::{Addr, DpOp, Offset, Op, Operand, decode};
     let mut regs: [Option<u32>; 16] = [None; 16];
     let mut out = Vec::new();
     let mut formed = Vec::new();
+    let mut passed = Vec::new();
     let end = start.saturating_add(size);
     let mut pc = start;
     while pc + 2 <= end {
@@ -860,6 +870,12 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> (Vec<u32>, Vec<u32
         };
         let set = |regs: &mut [Option<u32>; 16], r: u8, v: Option<u32>| regs[r as usize & 15] = v;
         let before = regs;
+        match insn.op {
+            Op::Bl { .. } | Op::Blx { .. } => passed.extend(regs[..4].iter().flatten()),
+            Op::Bx { rm: 14 } => passed.extend(regs[0]),
+            Op::LoadMulti { regs: list, .. } if list & 1 << 15 != 0 => passed.extend(regs[0]),
+            _ => {}
+        }
         match insn.op {
             Op::Load {
                 rt,
@@ -960,7 +976,7 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> (Vec<u32>, Vec<u32
             }
         }
     }
-    (out, formed)
+    (out, passed, formed)
 }
 
 /// Globals that some expression of the program may modify or take the address of: every use
