@@ -3,6 +3,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -83,7 +85,7 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
 }
 
 fn check(obj: &Path, modular: bool) -> Report {
-    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let image = cverif::inputs::load(&minilib::read(obj), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[corpus("app.c"), corpus("def.c")], &copts).expect("parse C");
     let opts = {
@@ -93,7 +95,11 @@ fn check(obj: &Path, modular: bool) -> Report {
         built.modular = modular;
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
@@ -225,7 +231,7 @@ fn folded_identical_functions() {
             } else {
                 obj
             };
-            let image = cverif::inputs::load(&std::fs::read(&image_path).unwrap(), 0, &[], &[], None).unwrap();
+            let image = cverif::inputs::load(&minilib::read(&image_path), 0, &[], &[], None).unwrap();
             if fold {
                 let at = |n: &str| image.func(n).map(|s| s.addr);
                 assert_eq!(at("f1"), at("f2"), "the linker was expected to fold f1 and f2");
@@ -243,7 +249,10 @@ fn folded_identical_functions() {
                     built.modular = modular;
                     built
                 };
-                let r = verify(&prog, &image, &opts);
+                let mut r = verify(&prog, &image, &opts);
+                // (The results of the library routines linked in, see `support/minilib.rs`, are what
+                // the results that rest on them name, in `modulo`.)
+                r.funcs.retain(|f| f.library.is_none());
                 let wrong = match mutant {
                     1 => "g2",
                     2 => "t2",
@@ -305,7 +314,7 @@ fn division_routine_with_two_names() {
                 eprintln!("skipping: {} cannot build", tc.name);
                 return;
             }
-            let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
+            let image = cverif::inputs::load(&minilib::read(&obj), 0, &[], &[], None).unwrap();
             assert_eq!(
                 image.func("__aeabi_uidiv").map(|s| s.addr),
                 image.func("__aeabi_uidivmod").map(|s| s.addr)
@@ -320,7 +329,10 @@ fn division_routine_with_two_names() {
                     built.modular = modular;
                     built
                 };
-                let r = verify(&prog, &image, &opts);
+                let mut r = verify(&prog, &image, &opts);
+                // (The results of the library routines linked in, see `support/minilib.rs`, are what
+                // the results that rest on them name, in `modulo`.)
+                r.funcs.retain(|f| f.library.is_none());
                 let wrong = ["", "qr", "sr"][mutant as usize];
                 // (The routines themselves are placeholders, and are found not to divide:
                 // that is theirs to answer for, see tests/library.rs.  Here it is the

@@ -7,6 +7,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -53,7 +55,7 @@ fn build(cc: &str, flags: &[&str], mutant: u32) -> Option<Image> {
         eprintln!("skipping: {cc} cannot build: {}", String::from_utf8_lossy(&out.stderr));
         return None;
     }
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
     let _ = std::fs::remove_file(&obj);
     Some(image)
 }

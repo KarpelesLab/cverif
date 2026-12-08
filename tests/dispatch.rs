@@ -8,6 +8,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -109,7 +111,7 @@ impl Toolchain {
 /// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
 /// `only`: the functions to verify (all when empty).
 fn check(obj: &Path, src: &Path, only: &[&str]) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
@@ -118,7 +120,11 @@ fn check(obj: &Path, src: &Path, only: &[&str]) -> Report {
         built.only = only.iter().map(|n| n.to_string()).collect();
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 /// Run `job` for every item on a pool of threads with stacks deep enough for the term

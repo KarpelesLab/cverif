@@ -18,6 +18,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -70,7 +72,7 @@ enum Marks {
 }
 
 fn verify_with(obj: &Path, cpu: &str, only: &[&str], marks: Marks) -> Report {
-    let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let mut image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     image.profile = image.profile.declared(Some(cpu), None).expect("a known core");
     let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
     std::thread::Builder::new()
@@ -88,7 +90,11 @@ fn verify_with(obj: &Path, cpu: &str, only: &[&str], marks: Marks) -> Report {
             opts.time_limit = Duration::from_secs(600);
             opts.only = only;
             opts.ct.no_callees = marks == Marks::Strict;
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

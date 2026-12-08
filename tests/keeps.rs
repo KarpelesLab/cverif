@@ -10,6 +10,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -109,7 +111,7 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
     )
     .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&obj);
     image
@@ -139,7 +141,10 @@ fn check_with(image: &Image, text: &str) -> Report {
         built.jobs = 2;
         built
     };
-    let r = verify(&prog, image, &opts);
+    let mut r = verify(&prog, image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     let _ = std::fs::remove_file(&src);
     r
 }

@@ -25,6 +25,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -121,7 +123,7 @@ fn check(obj: &Path, writing: bool) -> Report {
 }
 
 fn check_with(obj: &Path, defines: &[&str]) -> Report {
-    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let image = cverif::inputs::load(&minilib::read(obj), 0, &[], &[], None).unwrap();
     let mut copts = cverif::c::Options::for_image(&image);
     for d in defines {
         copts.defines.push((d.to_string(), "1".into()));
@@ -134,7 +136,10 @@ fn check_with(obj: &Path, defines: &[&str]) -> Report {
         built.jobs = 1;
         built
     };
-    let r = verify(&prog, &image, &opts);
+    let mut r = verify(&prog, &image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     let _ = std::fs::remove_file(obj);
     r
 }

@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -60,7 +62,7 @@ fn compile(cc: &[&str], src: &Path, tag: &str, extra: &[&str]) -> Option<PathBuf
 }
 
 fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let srcs = srcs.to_vec();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -79,7 +81,11 @@ fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
                 built.time_limit = Duration::from_secs(900);
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -143,7 +149,7 @@ fn enum_abi_follows_the_binary() {
     ) else {
         return;
     };
-    let img = |p: &Path| Image::from_elf(&std::fs::read(p).unwrap()).unwrap();
+    let img = |p: &Path| Image::from_elf(&minilib::read(p)).unwrap();
     assert_eq!(img(&short).short_enums, Some(true));
     assert_eq!(img(&int).short_enums, Some(false));
     // Reading the source with the wrong ABI must be noticed, not silently accepted.
@@ -159,7 +165,10 @@ fn enum_abi_follows_the_binary() {
         built.only = vec!["en_sizes".into()];
         built
     };
-    let r = verify(&prog, &image, &opts);
+    let mut r = verify(&prog, &image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     assert!(r.has_mismatch(), "{}", describe(&r));
 }
 
@@ -875,7 +884,7 @@ fn hosted_unless_recorded_freestanding() {
         let Some(obj) = build(tag, flags) else {
             return;
         };
-        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
         let copts = cverif::c::Options::for_image(&image);
         let r = check(&obj, std::slice::from_ref(&src), copts);
         all_proved(&r, &format!("fw_hosted.c {tag}"));
@@ -885,7 +894,7 @@ fn hosted_unless_recorded_freestanding() {
         let Some(obj) = build(tag, flags) else {
             return;
         };
-        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
         let mut copts = cverif::c::Options::for_image(&image);
         let r = check(&obj, std::slice::from_ref(&src), copts.clone());
         assert!(
@@ -932,7 +941,7 @@ fn standard_per_translation_unit() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&both).unwrap()).unwrap();
+    let image = Image::from_elf(&minilib::read(&both)).unwrap();
     assert!(
         image
             .units
@@ -1250,7 +1259,7 @@ fn file_names_as_the_build_gave_them() {
     }
     let src = copy.join("vendor/lib/bn.c");
     let run = |obj: &Path, maps: &[(&str, &str)], per_file: Option<cverif::c::UnitOptions>| -> Report {
-        let image = Image::from_elf(&std::fs::read(obj).unwrap()).unwrap();
+        let image = Image::from_elf(&minilib::read(obj)).unwrap();
         let mut copts = cverif::c::Options::for_image(&image);
         copts.include_dirs = vec![copy.join("inc")];
         copts.prefix_maps = maps.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();

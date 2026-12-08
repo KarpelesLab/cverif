@@ -11,6 +11,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -96,7 +98,7 @@ fn check_with(case: &str, modular: bool, aliasing: cverif::c::exec::Aliasing) ->
         run(Command::new(LD).arg("-r").args(&objs).arg("-o").arg(&all));
         all
     };
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
     for o in objs.iter().chain([&obj]) {
         let _ = std::fs::remove_file(o);
     }
@@ -113,7 +115,11 @@ fn check_with(case: &str, modular: bool, aliasing: cverif::c::exec::Aliasing) ->
                 built.aliasing = aliasing;
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -218,10 +224,12 @@ fn fortified_call_with_too_small_a_size() {
 
 /// The flag of `__snprintf_chk`, `__sprintf_chk` and `__vsnprintf_chk` decides what the
 /// function checks: a binary that passes another one than the source differs.  (Found by the
-/// second mutation campaign: the flag was skipped when the arguments were matched.)
+/// second mutation campaign: the flag was skipped when the arguments were matched.)  The
+/// object has no code of the fortified routines, so the binaries that pass the source's flag
+/// are not verified either: what a call of one does is the routine's code.
 #[test]
 fn fortified_printf_flag() {
-    case("fortflag", &["f1", "f2", "f3"], &["g1", "g2", "g3"]);
+    case("fortflag", &["f1", "f2", "f3", "g1", "g2", "g3"], &[]);
 }
 
 /// The value `snprintf` returns is not a constant the binary may invent, and `strcpy` or

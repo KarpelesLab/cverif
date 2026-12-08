@@ -15,6 +15,8 @@ mod support;
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{ByteState, Options, Report, Status, verify};
@@ -142,6 +144,12 @@ fn assemble_for(tag: &str, text: &str, cpu: &[&str]) -> Vec<u8> {
         "{tag}: assembler failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // (With the routines of libgcc it calls, as a firmware has them: see
+    // `support/minilib.rs`.)
+    let linked = obj.with_extension("linked.o");
+    let flags: Vec<&str> = cpu.iter().copied().chain(["-mthumb"]).collect();
+    minilib::link(GCC, &flags, &obj, &linked).unwrap();
+    std::fs::rename(&linked, &obj).unwrap();
     let bytes = std::fs::read(&obj).unwrap();
     std::fs::rename(&obj, &to).unwrap();
     let _ = std::fs::remove_file(&src);
@@ -158,7 +166,11 @@ fn check_image(image: Image, src: PathBuf) -> Report {
                 built.work_limit = 30_000;
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in are what the results that rest
+            // on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

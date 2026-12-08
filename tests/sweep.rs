@@ -12,6 +12,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -229,7 +231,7 @@ fn build(dir: &Path, cfg: &Config, opt: &str, srcs: &[PathBuf]) -> Option<Image>
         cfg.name,
     )
     .is_some();
-    let image = ok.then(|| Image::from_elf(&std::fs::read(&all).unwrap()).expect("load ELF"));
+    let image = ok.then(|| Image::from_elf(&minilib::read(&all)).expect("load ELF"));
     for o in objs.iter().chain([&all]) {
         let _ = std::fs::remove_file(o);
     }
@@ -272,7 +274,10 @@ fn correct_builds_are_never_a_difference() {
                 built.jobs = 2;
                 built
             };
-            let r = verify(&prog, &image, &opts);
+            let mut r = verify(&prog, &image, &opts);
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            r.funcs.retain(|f| f.library.is_none());
             for f in &r.funcs {
                 counts.0 += 1;
                 let detail = f.status.detail();

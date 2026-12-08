@@ -7,6 +7,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -116,7 +118,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 
 /// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
 fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
@@ -125,12 +127,16 @@ fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
         built.jobs = 1;
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 /// Verify one function of the object.
 fn check_only(obj: &Path, src: &Path, name: &str) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
@@ -139,7 +145,11 @@ fn check_only(obj: &Path, src: &Path, name: &str) -> Report {
         built.only = vec![name.to_string()];
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn describe(r: &Report) -> String {

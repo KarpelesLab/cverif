@@ -9,6 +9,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::c::target::Compiler;
 use cverif::image::Image;
@@ -153,7 +155,7 @@ fn anonymous(src: &Path, flags: &[&str]) -> PathBuf {
 }
 
 fn load(obj: &Path) -> Image {
-    Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF")
+    Image::from_elf(&minilib::read(obj)).expect("load ELF")
 }
 
 fn check(image: &Image, src: &Path, copts: &cverif::c::Options) -> Result<Report, String> {
@@ -913,7 +915,10 @@ fn unit_the_debug_information_does_not_name() {
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 2;
-    let r = verify(&prog, &image, &opts);
+    let mut r = verify(&prog, &image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     assert!(
         r.funcs.len() == 4 && r.funcs.iter().all(|f| f.status == Status::Proved),
         "{}",

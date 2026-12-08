@@ -121,7 +121,19 @@ fn secret_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) ->
 
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
 /// unless the callee is constant time with respect to the parameters receiving secrets.
-pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machine, ev: &Event, k: usize, name: &str) {
+/// `name` is the source's callee, `routine` the binary's (another entry point of the same
+/// routine, such as `__aeabi_memcpy` for `memcpy`): what the call reaches is the latter's code.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ct_event(
+    ctx: &mut Ctx,
+    job: &Job,
+    ct: &mut Checker,
+    m: &mut Machine,
+    ev: &Event,
+    k: usize,
+    name: &str,
+    routine: &str,
+) {
     // (An assembly statement that may change memory, in a function checked with all of
     // memory secret but some words: it is not checked here, so memory after it is secret as
     // a whole, as `ct::Checker::entry_public_at` requires of an event that may leave secrets.)
@@ -229,13 +241,13 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         // (A memory routine's policy, that its time depends on its addresses and length only,
         // is what its code is checked for (`verify::library_routines`): where the call reaches no
         // code, the routine is an unknown function like any other.)
-        let code = library_code(job.image, job.env, name);
+        let code = library_code(job.image, job.env, routine);
         let mem = crate::ct::mem_policy(name).is_some();
-        let (policy, is_ct) = if mem && !code && !library_meaning(job, name) {
+        let (policy, is_ct) = if mem && !code && !library_meaning(job, routine) {
             (vec![Arg::Public; vals.len()], false)
         } else {
             if mem && !code {
-                note_meaning(job, name);
+                note_meaning(job, routine);
             }
             crate::ct::call_policy(&spec, name, vals.len())
         };
@@ -260,7 +272,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
                 return;
             }
             if code {
-                ct.callees.insert(name.to_string());
+                ct.callees.insert(routine.to_string());
             }
             if !secret {
                 return;
@@ -273,7 +285,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
             return;
         }
         if is_ct {
-            ct.callees.insert(name.to_string());
+            ct.callees.insert(routine.to_string());
         }
     }
     // What the callee returns or leaves behind is secret from now on.

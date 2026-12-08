@@ -8,6 +8,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -93,7 +95,11 @@ impl Toolchain {
         )
         .map_err(|e| e.to_string())?;
         if out.status.success() {
-            Ok(obj)
+            // With the library routines it calls, as a firmware has them (see
+            // `support/minilib.rs`).
+            let linked = obj.with_extension(format!("{}.linked.o", std::process::id()));
+            minilib::link(self.cc, self.flags, &obj, &linked)?;
+            Ok(linked)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).into_owned())
         }
@@ -120,7 +126,11 @@ fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
         built.jobs = 1;
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in are what the results that rest on them
+    // name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn describe(r: &Report) -> String {

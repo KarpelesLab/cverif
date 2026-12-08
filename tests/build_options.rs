@@ -11,6 +11,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -52,7 +54,7 @@ fn compile(src: &Path, tag: &str, flags: &[&str]) -> Option<PathBuf> {
 /// The source read as the image's records say (as the CLI reads it), with `--options` when
 /// given; the error where the unit is refused.
 fn check(obj: &Path, src: &Path, options: Option<&str>) -> Result<Report, String> {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     let options = options.map(|o| o.split_whitespace().map(String::from).collect::<Vec<_>>());
     std::thread::Builder::new()

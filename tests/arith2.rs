@@ -7,6 +7,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -85,7 +87,7 @@ fn corpus(name: &str) -> PathBuf {
 }
 
 fn check_obj(obj: &Path, src: &Path) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     // Term construction recurses deeply; use a generous stack like the CLI does.
     std::thread::Builder::new()
@@ -99,7 +101,11 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
                 built.time_limit = Duration::from_secs(900);
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

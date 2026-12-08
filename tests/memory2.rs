@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -88,7 +90,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn check_obj(obj: &Path, src: &Path) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -101,7 +103,11 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             // The default budget: an escaped array read at a computed index takes a few seconds.
             let opts = Options::default();
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

@@ -26,6 +26,8 @@ mod randprog;
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -150,7 +152,7 @@ enum Run {
 }
 
 fn run_cverif(src: &Path, obj: &Path, only: Option<&str>) -> Run {
-    let image = match Image::from_elf(&std::fs::read(obj).unwrap()) {
+    let image = match Image::from_elf(&minilib::read(obj)) {
         Ok(i) => i,
         Err(e) => return Run::Parse(format!("load ELF: {e}")),
     };

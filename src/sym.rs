@@ -408,7 +408,7 @@ pub struct Ctx {
     pub narrow_bitfield: bool,
     /// A call to a function the program defines was given the C library's meaning for its
     /// name (a hosted program's `memcpy`, `memmove`, `memset`, `strcmp` of two literals).
-    /// Which ones: the function's index, or `u32::MAX` for one evaluated at compile time.
+    /// Which ones: the function's index.
     pub library_used: std::collections::BTreeSet<u32>,
     /// The binary calls a library function whose value the source side computed, where the
     /// library only promises less than the value compilers produce (`isdigit`: non-zero):
@@ -418,6 +418,11 @@ pub struct Ctx {
     /// with: the call was given the meaning the calling convention gives it (see
     /// `CExec::through_abi`), which the language leaves undefined.
     pub abi_calls: std::collections::BTreeSet<String>,
+    /// Functions of the C library whose code the input lacks but refers to (an object file
+    /// not linked with the library), called on some path as functions of their own (see
+    /// `c::exec::CEnv::library_here`): the compiler may have relied on what the library
+    /// promises of them, which nothing here says.
+    pub unlinked_library: std::collections::BTreeSet<String>,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -651,6 +656,7 @@ impl Ctx {
             order_prefs: Vec::new(),
             order_scope: 0,
             abi_calls: Default::default(),
+            unlinked_library: Default::default(),
             hang_dropped: false,
             overflow_guessed: false,
             stack_guard: None,

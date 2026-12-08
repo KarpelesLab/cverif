@@ -12,6 +12,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -143,7 +145,11 @@ fn check(built: &Built, modular: bool, defs: &[&str]) -> Report {
         built.modular = modular;
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
@@ -399,7 +405,7 @@ fn compiler_clones() {
                     continue;
                 }
                 ran += 1;
-                let image = cverif::inputs::load(&std::fs::read(&tmp).unwrap(), 0, &[], &[], None).unwrap();
+                let image = cverif::inputs::load(&minilib::read(&tmp), 0, &[], &[], None).unwrap();
                 let copts = cverif::c::Options::for_image(&image);
                 let prog = cverif::c::parse_files(&[corpus("clones.c")], &copts).expect("parse C");
                 let opts = {
@@ -408,7 +414,10 @@ fn compiler_clones() {
                     built.work_limit = 30_000;
                     built
                 };
-                let r = verify(&prog, &image, &opts);
+                let mut r = verify(&prog, &image, &opts);
+                // (The results of the library routines linked in, see `support/minilib.rs`, are what
+                // the results that rest on them name, in `modulo`.)
+                r.funcs.retain(|f| f.library.is_none());
                 let what = format!("{} {level} mutant {mutant}", tc.name);
                 for f in &r.funcs {
                     let wrong = mutant == 1 && f.name == "by_five";
@@ -487,8 +496,8 @@ fn a_copy_per_translation_unit() {
             ran += 1;
             let nm = String::from_utf8(run(Command::new("arm-none-eabi-nm").arg("-S").arg(&elf)).unwrap()).unwrap();
             let images = [
-                cverif::inputs::load(&std::fs::read(&joined).unwrap(), 0, &[], &[], None).unwrap(),
-                cverif::inputs::load(&std::fs::read(&bin).unwrap(), BASE, &[], &[nm], None).unwrap(),
+                cverif::inputs::load(&minilib::read(&joined), 0, &[], &[], None).unwrap(),
+                cverif::inputs::load(&minilib::read(&bin), BASE, &[], &[nm], None).unwrap(),
             ];
             for (i, image) in images.iter().enumerate() {
                 let copts = cverif::c::Options::for_image(image);
@@ -499,7 +508,10 @@ fn a_copy_per_translation_unit() {
                     built.work_limit = 30_000;
                     built
                 };
-                let r = verify(&prog, image, &opts);
+                let mut r = verify(&prog, image, &opts);
+                // (The results of the library routines linked in, see `support/minilib.rs`, are what
+                // the results that rest on them name, in `modulo`.)
+                r.funcs.retain(|f| f.library.is_none());
                 let what = format!("{} {level} image {i}", tc.name);
                 for f in &r.funcs {
                     assert!(

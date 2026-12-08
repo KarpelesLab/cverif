@@ -1,0 +1,1632 @@
+//! Qualification of a routine of the image as a C library routine, by proof.
+//!
+//! A call that the compiler made for what a library routine does (`memcpy` for a structure
+//! assignment, `__aeabi_memclr` for a cleared array, the program's own `strlen` taken as
+//! pure) is only that where the code the call reaches does it.  Nothing here is taken from a
+//! name: the routine is the code at the address the binary calls, and the name only says
+//! which contract to try.  The code is proved to meet the contract for every argument and
+//! every memory content the contract covers, by symbolic execution of its instructions with
+//! loops proved by induction; anything that is not proved leaves the routine unqualified.
+//!
+//! # The contracts
+//!
+//! Each contract states what a caller observes: the value returned, the bytes of memory
+//! after the call, the registers the procedure call standard has the callee keep (r4-r11,
+//! the stack pointer, s16-s31 where there is a floating-point unit), the return to the
+//! caller, and which memory the routine may read and write at all.  Inputs: the argument
+//! registers and memory at entry (`M0`, unknown, `E0` below).
+//!
+//! * Copy (`memcpy`, `memmove`, `__aeabi_memcpy{,4,8}`, `__aeabi_memmove{,4,8}`) of `n`
+//!   bytes from `s` to `d`: afterwards the byte at `x` is `M0[s + (x - d)]` for `x` in `[d,
+//!   d + n)` and `M0[x]` elsewhere; `memcpy`, `memmove` return `d`.  Domain: neither block
+//!   wraps around the end of the address space (C has no such object), and for the
+//!   `memcpy` forms the blocks do not overlap (C11 7.24.2.1); the `4` and `8` forms are
+//!   given blocks aligned so (the run-time ABI's promise to them).  Stores only to bytes of
+//!   `[d, d + n)`; loads only of bytes in an aligned word that holds a byte of `[s, s + n)`.
+//! * Fill (`memset`, `__aeabi_memset{,4,8}`, `__aeabi_memclr{,4,8}`) of `n` bytes at `d`
+//!   with the low byte of `c` (zero for `memclr`): the byte at `x` is that byte in `[d, d +
+//!   n)`, `M0[x]` elsewhere; `memset` returns `d`.  Stores only to `[d, d + n)`, no loads.
+//! * Strlen of `s`: the value `L` returned has `M0[s + L] == 0` and every byte before it
+//!   non-zero (so it is the length, the least such offset); memory is unchanged and nothing
+//!   is stored.  Domain: a zero byte at some `Z >= s` (the string ends before the end of the
+//!   address space).  Loads only of bytes in an aligned word that holds a byte of the
+//!   string, its terminator included: the byte `b` is in the aligned word of some `c >= s`
+//!   with every byte of `[s, c)` non-zero.  (An aligned word never crosses a page or a
+//!   protection region, so such a load cannot fault where the string can be read; what it
+//!   reads past the terminator cannot change the result, which is pinned to `L` above.)
+//!
+//! The memory the routine's own stack frame takes (below the entry stack pointer) is not the
+//! caller's: as everywhere in cverif (`thumb::exec`), the caller's blocks are not in it.
+//!
+//! # The proof
+//!
+//! The code is run from its entry with every input unknown, the domain as path condition.
+//! Every load and store of a path is asked to be allowed, and every return to meet the
+//! contract (registers, value, and memory at a fresh address `x`: proved for an unknown
+//! `x`, it holds at every address).  Calls into code of the image are followed (their
+//! instructions run on the path); anything else (a call or jump out of the image's code, a
+//! system instruction, a trap, a path the executor cannot follow) fails the proof.
+//!
+//! Loops are cut at the targets of the backward edges of the code's control flow
+//! (`loop_heads`, read statically; where to cut is only a choice, see below).  A path that
+//! arrives at a cut point is a *base* of an instance of the loop, and the run from there is
+//! proved by induction over an invariant with an iteration count `k` (a fresh unknown):
+//!
+//! * every register whose value one iteration changes by a constant (`regs2 - regs1`, from
+//!   a probe that runs one iteration from the base) holds its base value plus `k` times
+//!   that constant, one that it leaves alone its base value, and the others any value;
+//!   the stack frame is as at the base (the loop stores nothing to it: checked) and so are
+//!   the floating-point registers;
+//! * world memory is `M0` with one range overlaid by what the contract puts there (the copy
+//!   of the source, the fill byte): `[d, hi(k))` growing upwards, or `[lo(k), d + n)` growing
+//!   downwards, the moving end a register's value plus a constant (where the iteration's
+//!   stores end, relative to it); a loop that stores nothing leaves memory as at the base;
+//! * facts guessed from the registers (a counter does not pass zero, a pointer does not pass
+//!   an end, the overlaid range stays in `[d, d + n)`; for a string, the bytes before a
+//!   pointer are non-zero and the pointer does not pass the terminator `Z`) are kept where
+//!   they are inductive (Houdini: every fact that fails at the base or after a step is
+//!   dropped, and the step is checked again with the others, until none fails).
+//!
+//! Base: at the base arrival the state is the invariant's for `k = 0` (memory compared at a
+//! fresh address, each fact proved).  Step: from every state the invariant describes (the
+//! base's path condition, which is about values fixed before the loop, and the facts at
+//! `k`), every path either arrives at the cut point again in the invariant's state for `k +
+//! 1` (registers, memory, frame, facts), or goes on to a return (the contract) or to another
+//! cut point (a new base, proved the same way).  Facts that say something of every byte of
+//! a range ("every byte of `[s, p)` is non-zero") are kept as formulas over a variable and
+//! assumed only as instances: at the fresh address of the goal being proved and at `Z`, which
+//! is sound (an instance of a universal statement holds).  By induction every arrival at a
+//! cut point of every execution is in the state of its instance's invariant, so the paths
+//! explored cover every execution within the domain, and each one's accesses and result are
+//! proved as the contract asks.  A cut point that no probe path comes back to is not a loop:
+//! the run goes on from the base exactly as it was (no invariant), and a path that does come
+//! back there fails the proof.
+//!
+//! Where the guesses are wrong (a loop of another shape, a contract the code does not meet,
+//! too little budget), nothing is proved: the routine is not qualified, and what rests on it
+//! is not PROVED.
+
+use crate::bv::Verdict;
+use crate::image::Image;
+use crate::sym::{Ctx, Havoc, Limits, Mem, Stop, Write};
+use crate::term::T;
+use crate::thumb::decode::{Cond, Op, decode};
+use crate::thumb::exec::{Callee, Exit, Machine, image_init};
+use std::collections::{BTreeSet, HashMap};
+
+/// What a routine is proved to do (see the module's documentation).  The fields name the
+/// argument registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Contract {
+    Copy {
+        d: usize,
+        s: usize,
+        n: usize,
+        /// The blocks may overlap (`memmove`).
+        overlap: bool,
+        /// Both blocks are aligned so.
+        align: u32,
+        /// Returns `d`.
+        ret: bool,
+    },
+    Fill {
+        d: usize,
+        n: usize,
+        /// The register of the fill value, or zero.
+        c: Option<usize>,
+        align: u32,
+        ret: bool,
+    },
+    Strlen,
+}
+
+/// The contract a routine of that name is tried against.  (The name only chooses what is
+/// tried: the proof is of the code.)
+pub(crate) fn contract(name: &str) -> Option<Contract> {
+    let copy = |overlap, align, ret| Contract::Copy {
+        d: 0,
+        s: 1,
+        n: 2,
+        overlap,
+        align,
+        ret,
+    };
+    Some(match name {
+        "memcpy" => copy(false, 1, true),
+        "__aeabi_memcpy" => copy(false, 1, false),
+        "__aeabi_memcpy4" => copy(false, 4, false),
+        "__aeabi_memcpy8" => copy(false, 8, false),
+        "memmove" => copy(true, 1, true),
+        "__aeabi_memmove" => copy(true, 1, false),
+        "__aeabi_memmove4" => copy(true, 4, false),
+        "__aeabi_memmove8" => copy(true, 8, false),
+        "memset" => Contract::Fill {
+            d: 0,
+            n: 2,
+            c: Some(1),
+            align: 1,
+            ret: true,
+        },
+        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => Contract::Fill {
+            d: 0,
+            n: 1,
+            c: Some(2),
+            align: if name.ends_with('4') {
+                4
+            } else if name.ends_with('8') {
+                8
+            } else {
+                1
+            },
+            ret: false,
+        },
+        "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" | "bzero" | "explicit_bzero" => Contract::Fill {
+            d: 0,
+            n: 1,
+            c: None,
+            align: if name.ends_with('4') {
+                4
+            } else if name.ends_with('8') {
+                8
+            } else {
+                1
+            },
+            ret: false,
+        },
+        "strlen" => Contract::Strlen,
+        _ => return None,
+    })
+}
+
+/// The contracts the routine at `addr` is to meet: one for every name the image gives it
+/// (and `also`), since a call by any of them relies on it.  Contracts of the same kind are
+/// joined into the one that asks most (the least alignment promised, a value returned if any
+/// name returns it): proved, it proves each of them.  Empty where no name has a contract.
+pub(crate) fn contracts_at(image: &Image, addr: u32, also: Option<&str>) -> Vec<Contract> {
+    let names = (image.symbols.iter())
+        .filter(|s| s.kind == crate::image::SymKind::Func && s.addr & !1 == addr & !1)
+        .map(|s| s.name.as_str())
+        .chain(also);
+    let mut out: Vec<Contract> = Vec::new();
+    for c in names.filter_map(contract) {
+        let joined = out.iter_mut().any(|o| match (o, c) {
+            (
+                Contract::Copy {
+                    d,
+                    s,
+                    n,
+                    overlap,
+                    align,
+                    ret,
+                },
+                Contract::Copy {
+                    d: d2,
+                    s: s2,
+                    n: n2,
+                    overlap: o2,
+                    align: a2,
+                    ret: r2,
+                },
+            ) if (*d, *s, *n, *overlap) == (d2, s2, n2, o2) => {
+                *align = (*align).min(a2);
+                *ret |= r2;
+                true
+            }
+            (
+                Contract::Fill {
+                    d,
+                    n,
+                    c: fill,
+                    align,
+                    ret,
+                },
+                Contract::Fill {
+                    d: d2,
+                    n: n2,
+                    c: c2,
+                    align: a2,
+                    ret: r2,
+                },
+            ) if (*d, *n, *fill) == (d2, n2, c2) => {
+                *align = (*align).min(a2);
+                *ret |= r2;
+                true
+            }
+            (o, c) => *o == c,
+        });
+        if !joined {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Is the routine at `addr` proved to meet each of `contracts` (see `qualify`)?
+pub(crate) fn qualifies(image: &Image, addr: u32, contracts: &[Contract], work: u64) -> bool {
+    !contracts.is_empty() && contracts.iter().all(|&c| qualify(image, addr, c, work).is_ok())
+}
+
+/// The memory at entry.
+const E0: u32 = 0x3000_0000;
+
+/// Most paths, instances of loops, and rounds of guessing per instance.
+const MAX_PATHS: usize = 256;
+const MAX_INSTANCES: usize = 16;
+const MAX_ROUNDS: usize = 8;
+
+/// Most instructions of the code read to find its loops.
+const MAX_INSNS: usize = 4096;
+
+/// Is the code at `addr` proved to meet `contract`?  `Err` says why not.  `work`: the budget
+/// (terms and solver work, see `Ctx::work`), so that the outcome does not depend on the clock.
+pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -> Result<(), String> {
+    let entry = addr & !1;
+    if !image.segment_at(entry).is_some_and(|s| s.exec) {
+        return Err("no code at the address".into());
+    }
+    // (A weak definition of an object file not linked may be replaced by the link.)
+    if image.relocatable
+        && image
+            .func_at(entry)
+            .is_some_and(|s| image.meta.weak_funcs.contains(&s.name))
+    {
+        return Err("a weak definition the link may replace".into());
+    }
+    let heads = loop_heads(image, entry).ok_or("code whose control flow cannot be read")?;
+    // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
+    let _prof = crate::workprof::begin();
+    let mut ctx = Ctx::new(Limits {
+        max_depth: 64,
+        max_steps: 20_000,
+        ..Limits::default()
+    });
+    ctx.merge = false;
+    ctx.set_budget(work, ctx.max_terms, None);
+    let t0 = std::time::Instant::now();
+    let mut q = Q::new(ctx, image, entry, heads, contract);
+    let r = q.run();
+    if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+        eprintln!(
+            "qualify {addr:#x} {contract:?}: {r:?} ({} ms, {} questions {} ms, work {}, {} paths, {} instances)",
+            t0.elapsed().as_millis(),
+            q.asked.0,
+            q.asked.1.as_millis(),
+            q.ctx.work(),
+            q.paths,
+            q.instances
+        );
+    }
+    r
+}
+
+/// The targets of the backward edges of the control flow of the code from `entry` (calls
+/// followed into their callees): where a loop is cut.  None where the flow cannot be read
+/// (a table branch, a jump through a register other than a return, too much code).  Only a
+/// choice of cut points: soundness does not depend on it (see the module's documentation).
+fn loop_heads(image: &Image, entry: u32) -> Option<Vec<u32>> {
+    // Successors of each instruction, read once.
+    let mut succ: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut todo = vec![(entry, 0u8)];
+    while let Some((a, it)) = todo.pop() {
+        if succ.contains_key(&a) {
+            continue;
+        }
+        if succ.len() >= MAX_INSNS || !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
+            return None;
+        }
+        let bytes = image.read(a, 4).or_else(|| image.read(a, 2))?;
+        let insn = decode(bytes, a, it != 0)?;
+        let next = a.wrapping_add(insn.len as u32);
+        // The IT state after this instruction (the number of instructions of the block left).
+        let it_next = match insn.op {
+            Op::It { mask, .. } => 4 - mask.trailing_zeros().min(3) as u8,
+            _ => it.saturating_sub(1),
+        };
+        let conditional = it != 0;
+        let mut out = Vec::new();
+        match insn.op {
+            Op::B { cond, target } => {
+                out.push(target);
+                if cond != Cond::Al || conditional {
+                    out.push(next);
+                }
+            }
+            Op::Cbz { target, .. } => out.extend([target, next]),
+            Op::Bl { target } => {
+                // The callee, which returns to the next instruction.
+                out.extend([target & !1, next]);
+            }
+            Op::Bx { rm: 14 } => {
+                if conditional {
+                    out.push(next);
+                }
+            }
+            Op::LoadMulti { regs, .. } if regs >> 15 & 1 == 1 => {
+                if conditional {
+                    out.push(next);
+                }
+            }
+            Op::Bx { .. } | Op::Blx { .. } | Op::TableBranch { .. } => return None,
+            Op::Load { rt: 15, .. } => return None,
+            Op::Dp { rd: Some(15), .. } => return None,
+            _ => out.push(next),
+        }
+        for &s in &out {
+            // (An instruction after an IT instruction is in its block.)
+            let s_it = if s == next { it_next } else { 0 };
+            todo.push((s, s_it));
+        }
+        succ.insert(a, out);
+    }
+    // Depth-first from the entry: an edge to an instruction on the current stack goes back.
+    let mut heads = BTreeSet::new();
+    let mut state: HashMap<u32, u8> = HashMap::new(); // 1 on the stack, 2 done
+    let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
+    state.insert(entry, 1);
+    while let Some(&mut (a, ref mut i)) = stack.last_mut() {
+        let next = succ.get(&a).and_then(|s| s.get(*i)).copied();
+        *i += 1;
+        match next {
+            Some(b) => match state.get(&b) {
+                Some(1) => {
+                    heads.insert(b);
+                }
+                Some(_) => {}
+                None => {
+                    state.insert(b, 1);
+                    stack.push((b, 0));
+                }
+            },
+            None => {
+                state.insert(a, 2);
+                stack.pop();
+            }
+        }
+    }
+    Some(heads.into_iter().collect())
+}
+
+/// Where the run of an exploration starts.
+#[derive(Clone)]
+struct Start {
+    /// None: the entry.
+    head: Option<u32>,
+    regs: [T; 16],
+    fregs: [T; 32],
+    mem: Mem,
+    tag: String,
+}
+
+/// How a path ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Event {
+    Return,
+    Cut(u32),
+}
+
+/// The state at the end of one path.
+#[derive(Clone)]
+struct End {
+    event: Event,
+    regs: [T; 16],
+    fregs: [T; 32],
+    mem: Mem,
+    accesses: Vec<(T, u8, bool)>,
+    pc: Vec<T>,
+}
+
+/// A statement about every value of `var`: `body` holds whatever `var` is.  Assumed only as
+/// instances (see the module's documentation).
+#[derive(Clone, Copy)]
+struct Forall {
+    var: T,
+    body: T,
+}
+
+/// An arrival at a cut point that starts an instance of a loop.
+struct Base {
+    head: u32,
+    regs: [T; 16],
+    fregs: [T; 32],
+    mem: Mem,
+    pc: Vec<T>,
+    /// The accesses of the path to the arrival.
+    accesses: Vec<(T, u8, bool)>,
+    /// What the enclosing instances established of every byte of a range.
+    foralls: Vec<Forall>,
+}
+
+/// The range of memory a loop's iterations have given their final contents so far, at
+/// iteration `k`: `[lo, hi)`.
+#[derive(Clone, Copy)]
+struct Overlay {
+    lo: T,
+    hi: T,
+}
+
+/// A fact of an invariant, guessed and kept while inductive.
+#[derive(Clone, Copy)]
+enum Fact {
+    Plain(T),
+    Every(Forall),
+}
+
+struct Q<'a> {
+    ctx: Ctx,
+    image: &'a Image,
+    entry: u32,
+    heads: Vec<u32>,
+    contract: Contract,
+    regs0: [T; 16],
+    fregs0: [T; 32],
+    lr0: T,
+    sp0: T,
+    /// The domain: the path condition every run starts from.
+    pre: Vec<T>,
+    /// For a string: the offset from `s` of a zero byte (see the domain).
+    zero: Option<T>,
+    /// The floating-point registers are not the routine's to keep (no unit).
+    fp_absent: bool,
+    fresh: u32,
+    /// (Questions asked, and the time they took, for the debugging output.)
+    asked: (u32, std::time::Duration),
+    paths: usize,
+    instances: usize,
+}
+
+impl<'a> Q<'a> {
+    fn new(mut ctx: Ctx, image: &'a Image, entry: u32, heads: Vec<u32>, contract: Contract) -> Q<'a> {
+        let mut regs0 = [0 as T; 16];
+        for (i, r) in regs0.iter_mut().enumerate().take(13) {
+            *r = ctx.named_sym(&format!("q.r{i}"), 32);
+        }
+        regs0[13] = ctx.private_base("SP0");
+        regs0[14] = ctx.named_sym("q.lr", 32);
+        regs0[15] = ctx.tm.konst(32, 0);
+        let fregs0 = std::array::from_fn(|i| ctx.named_sym(&format!("s{i}"), 32));
+        let (lr0, sp0) = (regs0[14], regs0[13]);
+        let mut q = Q {
+            ctx,
+            image,
+            entry,
+            heads,
+            contract,
+            regs0,
+            fregs0,
+            lr0,
+            sp0,
+            pre: Vec::new(),
+            zero: None,
+            fp_absent: crate::thumb::exec::fp_absent(image),
+            fresh: 0,
+            asked: (0, std::time::Duration::ZERO),
+            paths: 0,
+            instances: 0,
+        };
+        q.domain();
+        q
+    }
+
+    fn sym(&mut self, what: &str, w: u8) -> T {
+        self.fresh += 1;
+        let n = format!("q.{what}#{}", self.fresh);
+        self.ctx.named_sym(&n, w)
+    }
+
+    fn k32(&mut self, v: u64) -> T {
+        self.ctx.tm.konst(32, v)
+    }
+
+    fn z64(&mut self, t: T) -> T {
+        self.ctx.tm.zext(t, 64)
+    }
+
+    /// `[a, a + n)` does not wrap around the end of the address space (nor end at it).
+    fn no_wrap(&mut self, a: T, n: T) -> T {
+        let (a, n) = (self.z64(a), self.z64(n));
+        let end = self.ctx.tm.add(a, n);
+        let top = self.ctx.tm.konst(64, 0xffff_ffff);
+        self.ctx.tm.ule(end, top)
+    }
+
+    fn aligned(&mut self, a: T, align: u32) -> T {
+        let m = self.k32(align as u64 - 1);
+        let low = self.ctx.tm.and(a, m);
+        let z = self.k32(0);
+        self.ctx.tm.eq(low, z)
+    }
+
+    /// The path condition of every run: the contract's domain.
+    fn domain(&mut self) {
+        let r = self.regs0;
+        match self.contract {
+            Contract::Copy {
+                d,
+                s,
+                n,
+                overlap,
+                align,
+                ..
+            } => {
+                let f = self.no_wrap(r[d], r[n]);
+                self.pre.push(f);
+                let f = self.no_wrap(r[s], r[n]);
+                self.pre.push(f);
+                if !overlap {
+                    // d + n <= s or s + n <= d (no wrap, above)
+                    let dn = self.ctx.tm.add(r[d], r[n]);
+                    let sn = self.ctx.tm.add(r[s], r[n]);
+                    let a = self.ctx.tm.ule(dn, r[s]);
+                    let b = self.ctx.tm.ule(sn, r[d]);
+                    let f = self.ctx.tm.or(a, b);
+                    self.pre.push(f);
+                }
+                if align > 1 {
+                    let f = self.aligned(r[d], align);
+                    self.pre.push(f);
+                    let f = self.aligned(r[s], align);
+                    self.pre.push(f);
+                }
+            }
+            Contract::Fill { d, n, align, .. } => {
+                let f = self.no_wrap(r[d], r[n]);
+                self.pre.push(f);
+                if align > 1 {
+                    let f = self.aligned(r[d], align);
+                    self.pre.push(f);
+                }
+            }
+            Contract::Strlen => {
+                let z = self.ctx.named_sym("q.zero", 32);
+                // s + z does not wrap, and holds a zero.
+                let f = self.no_wrap(r[0], z);
+                self.pre.push(f);
+                let at = self.ctx.tm.add(r[0], z);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let zb = self.ctx.tm.konst(8, 0);
+                let f = self.ctx.tm.eq(b, zb);
+                self.pre.push(f);
+                self.zero = Some(z);
+            }
+        }
+    }
+
+    fn prove(&mut self, assumptions: &[T], goal: T) -> bool {
+        self.check(assumptions, goal).is_ok()
+    }
+
+    /// `prove`, with a model of the assumptions where the goal is false, if the solver found one.
+    fn check(&mut self, assumptions: &[T], goal: T) -> Result<(), Option<Box<crate::term::Env>>> {
+        if self.ctx.tm.is_true(goal) {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.check_asked(assumptions, goal);
+        self.asked.0 += 1;
+        self.asked.1 += t0.elapsed();
+        if std::env::var_os("CVERIF_DEBUG_QUALIFY_SLOW").is_some() && t0.elapsed().as_millis() > 30 {
+            eprintln!(
+                "qualify: slow question ({} ms, {:?}): {}",
+                t0.elapsed().as_millis(),
+                r.as_ref().map_err(|e| e.is_some()),
+                self.ctx.tm.show(goal).chars().take(400).collect::<String>()
+            );
+        }
+        r
+    }
+
+    fn check_asked(&mut self, assumptions: &[T], goal: T) -> Result<(), Option<Box<crate::term::Env>>> {
+        // (One solver serves every question of the proof, and its circuit only grows: the
+        // bytes of the entry memory each question loads are all made consistent with every
+        // other.  Where it is full, a fresh one, asked again.)
+        let mut v = self.ctx.prove_in("qualify", assumptions, goal);
+        if matches!(v, Verdict::Unknown) && self.ctx.prover.overflowed() {
+            self.ctx.prover.renew();
+            self.ctx.prover.forget_unknown();
+            v = self.ctx.prove_in("qualify", assumptions, goal);
+        }
+        match v {
+            Verdict::Proved => Ok(()),
+            v => {
+                if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+                    eprintln!(
+                        "qualify: not proved ({}): {}",
+                        if matches!(v, Verdict::Unknown) {
+                            format!("unknown {}", self.ctx.prover.stats())
+                        } else {
+                            "refuted".into()
+                        },
+                        self.ctx.tm.show(goal).chars().take(3000).collect::<String>()
+                    );
+                    if std::env::var_os("CVERIF_DEBUG_QUALIFY_PC").is_some() {
+                        for a in assumptions {
+                            eprintln!("  given {}", self.ctx.tm.show(*a).chars().take(300).collect::<String>());
+                        }
+                    }
+                    if let Verdict::Refuted(env) = &v {
+                        let mut memo = HashMap::new();
+                        let mut seen = BTreeSet::new();
+                        let mut stack = vec![goal];
+                        while let Some(t) = stack.pop() {
+                            if !seen.insert(t) || seen.len() > 60 {
+                                continue;
+                            }
+                            if let crate::term::Node::Load(..) | crate::term::Node::Sym(_) = self.ctx.tm.node(t) {
+                                let v = self.ctx.tm.eval(t, env, &mut memo);
+                                eprintln!(
+                                    "  {} = {v:#x}",
+                                    self.ctx.tm.show(t).chars().take(200).collect::<String>()
+                                );
+                            }
+                            stack.extend(children(&self.ctx.tm, t));
+                        }
+                    }
+                }
+                Err(match v {
+                    Verdict::Refuted(env) => Some(env),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    fn budget(&self) -> Result<(), String> {
+        self.ctx.check_deadline().map_err(|e| format!("{e:?}"))
+    }
+
+    /// The byte at `x` of `mem`, read as the executor reads it under the path condition `pc`.
+    fn read_byte(&mut self, pc: &[T], mem: &Mem, x: T) -> T {
+        // (The read may ask whether accesses are apart: under this path's condition.)
+        self.ctx.restart(pc);
+        let mut init = image_init(self.image, E0, None);
+        self.ctx.mem_read(mem, x, 1, &mut init)
+    }
+
+    /// The contents the contract gives the byte at `x` when the routine returns.
+    fn final_byte(&mut self, x: T) -> T {
+        let r = self.regs0;
+        let old = self.ctx.tm.load(E0, x, 1);
+        match self.contract {
+            Contract::Copy { d, s, n, .. } => {
+                let off = self.ctx.tm.sub(x, r[d]);
+                let inside = self.ctx.tm.ult(off, r[n]);
+                let from = self.ctx.tm.add(r[s], off);
+                let v = self.ctx.tm.load(E0, from, 1);
+                self.ctx.tm.ite(inside, v, old)
+            }
+            Contract::Fill { d, n, c, .. } => {
+                let off = self.ctx.tm.sub(x, r[d]);
+                let inside = self.ctx.tm.ult(off, r[n]);
+                let v = match c {
+                    Some(c) => self.ctx.tm.trunc(r[c], 8),
+                    None => self.ctx.tm.konst(8, 0),
+                };
+                self.ctx.tm.ite(inside, v, old)
+            }
+            Contract::Strlen => old,
+        }
+    }
+
+    /// Instances of `facts` at `at` (each universal one's variable replaced).
+    fn instances_at(&mut self, facts: &[Forall], at: T) -> Vec<T> {
+        let mut out = Vec::new();
+        for f in facts {
+            let mut map = HashMap::new();
+            map.insert(f.var, at);
+            let mut memo = HashMap::new();
+            out.push(self.ctx.tm.subst_deep(f.body, &map, &mut memo));
+        }
+        out
+    }
+
+    /// The instances of `facts` every question may use: at the string's terminator.
+    fn instances_at_zero(&mut self, facts: &[Forall]) -> Vec<T> {
+        match self.zero {
+            Some(z) => self.instances_at(facts, z),
+            None => Vec::new(),
+        }
+    }
+
+    /// "Every byte of the string before offset `upto` is non-zero", as a statement about a
+    /// variable offset `o`: `o <u upto -> M0[s + o] != 0`.
+    fn nonzero_before(&mut self, o: T, upto: T) -> T {
+        let inside = self.ctx.tm.ult(o, upto);
+        let at = self.ctx.tm.add(self.regs0[0], o);
+        let b = self.ctx.tm.load(E0, at, 1);
+        let zb = self.ctx.tm.konst(8, 0);
+        let nz = self.ctx.tm.ne(b, zb);
+        self.ctx.tm.implies(inside, nz)
+    }
+
+    /// `t` with `var` replaced by `by`.
+    fn put(&mut self, t: T, var: T, by: T) -> T {
+        let mut map = HashMap::new();
+        map.insert(var, by);
+        let mut memo = HashMap::new();
+        self.ctx.tm.subst_deep(t, &map, &mut memo)
+    }
+
+    /// Does `goal` hold for every value of the unknown `var` (which only `goal` and
+    /// `assumptions` mention), under `assumptions`?
+    ///
+    /// Proved case by case: `var` equal to each of `points`, and `var` none of them.  The
+    /// cases cover every value, so this is the same question.  It is asked so because the
+    /// solver relates bytes loaded at two addresses only through the circuits of the
+    /// addresses, where it does arithmetic badly (`s + (x - d)` and `s + 4k + 3` when `x`
+    /// is `d + 4k + 3`): with `var` replaced by the address of a store or a load, both are
+    /// the same term, and with `var` none of them, the bytes compared are loaded at the same
+    /// terms on both sides.
+    fn prove_every(&mut self, assumptions: &[T], var: T, goal: T, points: &[T]) -> bool {
+        for &p in points {
+            let a: Vec<T> = assumptions.iter().map(|&a| self.put(a, var, p)).collect();
+            let g = self.put(goal, var, p);
+            if !self.prove(&a, g) {
+                return false;
+            }
+        }
+        let mut a = assumptions.to_vec();
+        for &p in points {
+            let e = self.ctx.tm.eq(var, p);
+            a.push(self.ctx.tm.not(e));
+        }
+        self.prove(&a, goal)
+    }
+
+    /// The bytes the stores of the world logs of `mems` write (havocked ranges apart): the
+    /// points a comparison of memory at an unknown address is split on (see `prove_every`).
+    fn store_points(&mut self, mems: &[&Mem]) -> Vec<T> {
+        let mut out = Vec::new();
+        for m in mems {
+            for w in &m.world {
+                if w.havoc.is_some() {
+                    continue;
+                }
+                for i in 0..w.size as u64 {
+                    out.push(self.ctx.tm.add_const(w.addr, i));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The offsets from the string's start of the bytes a path loaded from world memory:
+    /// the points a statement about every byte of the string is split on.
+    fn load_points(&mut self, accesses: &[(T, u8, bool)]) -> Vec<T> {
+        let mut out = Vec::new();
+        for &(a, size, write) in accesses {
+            if write || self.ctx.region(a).is_some() {
+                continue;
+            }
+            for i in 0..size as u64 {
+                let b = self.ctx.tm.add_const(a, i);
+                out.push(self.ctx.tm.sub(b, self.regs0[0]));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Is world memory `got` the same as `want` (a memory, or the contract's at the return
+    /// for None) at every address, under the path condition `pc` and `extra`?
+    fn same_memory(&mut self, pc: &[T], extra: &[T], got: &Mem, want: Option<&Mem>) -> bool {
+        // (The address as an unknown offset `y` from the destination: the ranges the bytes
+        // are read in are then ranges of `y`, which the solver compares with less work.)
+        let base = match self.contract {
+            Contract::Copy { d, .. } | Contract::Fill { d, .. } => self.regs0[d],
+            Contract::Strlen => self.regs0[0],
+        };
+        let y = self.sym("y", 32);
+        let x = self.ctx.tm.add(base, y);
+        let g = self.read_byte(pc, got, x);
+        let w = match want {
+            Some(m) => self.read_byte(pc, m, x),
+            None => self.final_byte(x),
+        };
+        if g == w {
+            return true;
+        }
+        let goal = self.ctx.tm.eq(g, w);
+        let mut mems = vec![got];
+        mems.extend(want);
+        let points: Vec<T> = (self.store_points(&mems).into_iter())
+            .map(|p| self.ctx.tm.sub(p, base))
+            .collect();
+        if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+            let show = |q: &Self, t: T| q.ctx.tm.show(t).chars().take(600).collect::<String>();
+            eprintln!(
+                "qualify: memory at {}: got {} want {}",
+                show(self, x),
+                show(self, g),
+                show(self, w)
+            );
+            for &p in &points {
+                eprintln!("  point {}", show(self, p));
+            }
+        }
+        let mut a = pc.to_vec();
+        a.extend_from_slice(extra);
+        self.prove_every(&a, y, goal, &points)
+    }
+
+    /// Run every path from `start` under `pre` to its end.  With `probe`, stop at the first
+    /// arrival at that cut point, and skip paths that fail.
+    fn explore(&mut self, start: &Start, pre: &[T], probe: Option<u32>) -> Result<Vec<End>, String> {
+        let mut out = Vec::new();
+        self.ctx.decisions.clear();
+        // (The questions of earlier explorations are done with: see `prove`.)
+        self.ctx.prover.renew();
+        let image = self.image;
+        let classify = |a: u32| {
+            if image.segment_at(a & !1).is_some_and(|s| s.exec) {
+                Callee::Internal
+            } else {
+                Callee::External(format!("{a:#x}"))
+            }
+        };
+        loop {
+            self.budget()?;
+            self.paths += 1;
+            if self.paths > MAX_PATHS * MAX_INSTANCES {
+                return Err("too many paths".into());
+            }
+            self.ctx.restart(pre);
+            self.ctx.hazards.clear();
+            let at = start.head.unwrap_or(self.entry);
+            let mut m = Machine::new(&mut self.ctx, at, self.regs0);
+            m.set_profile(image);
+            m.cuts = self.heads.clone();
+            m.cut_stop = 1;
+            m.accesses = Some(Vec::new());
+            match start.head {
+                None => {
+                    m.mem.epoch = E0;
+                    m.fregs = self.fregs0;
+                }
+                Some(h) => {
+                    m.enter_generalised(&mut self.ctx, h, start.regs, start.mem.clone(), &start.tag);
+                    m.fregs = start.fregs;
+                    m.at_start = true;
+                }
+            }
+            let r = m.run(&mut self.ctx, image, self.lr0, &classify);
+            let event = match r {
+                Ok(Exit::Return) => Ok(Event::Return),
+                Ok(Exit::Cut(t)) => Ok(Event::Cut(t)),
+                Ok(Exit::Trap) => Err("the code traps".to_string()),
+                Ok(Exit::Hang) => Err("the code stays in a loop for ever".to_string()),
+                Ok(Exit::Call { name }) => Err(format!("the code calls {name}, which is not code of the image")),
+                Ok(Exit::Asm { name, .. }) => Err(format!("the code executes {name}")),
+                Err(Stop::Undefined) | Err(Stop::Halt) => Err("the path stops".to_string()),
+                Err(e) => Err(format!("{e:?}")),
+            }
+            .and_then(|ev| {
+                if !self.ctx.hazards.is_empty() {
+                    Err("the code accesses its stack below the stack pointer".to_string())
+                } else if !m.mem.exposed.is_empty() || !m.plain_state() {
+                    Err("a state the proof does not follow".to_string())
+                } else {
+                    Ok(ev)
+                }
+            });
+            match (event, probe) {
+                (Ok(ev), _) => {
+                    let hit = probe.is_some_and(|h| ev == Event::Cut(h));
+                    out.push(End {
+                        event: ev,
+                        regs: m.regs,
+                        fregs: m.fregs,
+                        mem: m.mem.clone(),
+                        accesses: m.accesses.take().unwrap_or_default(),
+                        pc: self.ctx.pc.clone(),
+                    });
+                    if hit {
+                        self.ctx.decisions.clear();
+                        return Ok(out);
+                    }
+                }
+                (Err(_), Some(_)) => {}
+                (Err(e), None) => return Err(e),
+            }
+            if !self.ctx.next_path() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let start = Start {
+            head: None,
+            regs: self.regs0,
+            fregs: self.fregs0,
+            mem: Mem::default(),
+            tag: String::new(),
+        };
+        let pre = self.pre.clone();
+        let ends = self.explore(&start, &pre, None)?;
+        let mut bases = Vec::new();
+        for e in ends {
+            self.ends(e, &[], &mut bases)?;
+        }
+        while let Some(b) = bases.pop() {
+            self.instances += 1;
+            if self.instances > MAX_INSTANCES {
+                return Err("too many loop instances".into());
+            }
+            self.instance(b, &mut bases)?;
+        }
+        Ok(())
+    }
+
+    /// The obligations of a path's end that is not an arrival at its own instance's cut
+    /// point: its accesses, and the contract at a return; an arrival at a cut point is a base.
+    fn ends(&mut self, e: End, foralls: &[Forall], bases: &mut Vec<Base>) -> Result<(), String> {
+        self.accesses(&e, foralls)?;
+        match e.event {
+            Event::Return => self.post(&e, foralls),
+            Event::Cut(t) => {
+                bases.push(Base {
+                    head: t,
+                    regs: e.regs,
+                    fregs: e.fregs,
+                    mem: e.mem,
+                    pc: e.pc,
+                    accesses: e.accesses,
+                    foralls: foralls.to_vec(),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Every load and store of the path is one the contract allows.
+    fn accesses(&mut self, e: &End, foralls: &[Forall]) -> Result<(), String> {
+        let r = self.regs0;
+        for &(a, size, write) in &e.accesses {
+            if self.ctx.region(a).is_some() {
+                continue; // the routine's own stack frame
+            }
+            if !write
+                && self
+                    .ctx
+                    .tm
+                    .as_const(a)
+                    .is_some_and(|c| self.image.read_const(c as u32, size as u32).is_some())
+            {
+                continue; // constants of the code
+            }
+            let mut assumptions = e.pc.clone();
+            assumptions.extend(self.instances_at_zero(foralls));
+            // (For a string: every byte before the one the load is allowed by is non-zero,
+            // for an unknown offset `o` of the string.)
+            let o = self.sym("o", 32);
+            let mut every = false;
+            // (A load of a block's own bytes is asked about first, as such: the question is
+            // smaller than that of the aligned words around them.)
+            let mut proved = false;
+            // (A load of a string within one aligned word, from a byte every byte before
+            // which is non-zero: the per-byte rule above with the load's first byte for `c`,
+            // asked in this form first, which spares the solver the arithmetic of `max`.)
+            if !proved && !write && self.contract == Contract::Strlen {
+                let s0 = r[0];
+                let m = self.k32(!3u64 & 0xffff_ffff);
+                let last = self.ctx.tm.add_const(a, size as u64 - 1);
+                let (wa, wl) = (self.ctx.tm.and(a, m), self.ctx.tm.and(last, m));
+                let same = self.ctx.tm.eq(wa, wl);
+                let upto = self.ctx.tm.sub(a, s0);
+                let nz = self.nonzero_before(o, upto);
+                let mut asm = assumptions.clone();
+                asm.extend(self.instances_at(foralls, o));
+                let points = self.load_points(&e.accesses);
+                proved = self.prove(&assumptions, same) && self.prove_every(&asm, o, nz, &points);
+            }
+            for wide in [false, true] {
+                if proved || (wide && !matches!((self.contract, write), (Contract::Copy { .. }, false))) {
+                    continue;
+                }
+                let mut goal = self.ctx.tm.tru();
+                for i in 0..size as u64 {
+                    let b = self.ctx.tm.add_const(a, i);
+                    let ok = match (self.contract, write) {
+                        (Contract::Copy { d, n, .. }, true) | (Contract::Fill { d, n, .. }, true) => {
+                            let off = self.ctx.tm.sub(b, r[d]);
+                            self.ctx.tm.ult(off, r[n])
+                        }
+                        (Contract::Copy { s, n, .. }, false) if !wide => {
+                            // A byte of [s, s + n).
+                            let off = self.ctx.tm.sub(b, r[s]);
+                            self.ctx.tm.ult(off, r[n])
+                        }
+                        (Contract::Copy { s, n, .. }, false) => {
+                            // An aligned word that holds a byte of [s, s + n): w < s + n and
+                            // s < w + 4 (64 bits: no wrap).
+                            let m = self.k32(!3u64 & 0xffff_ffff);
+                            let w = self.ctx.tm.and(b, m);
+                            let (w, s6, n6) = (self.z64(w), self.z64(r[s]), self.z64(r[n]));
+                            let end = self.ctx.tm.add(s6, n6);
+                            let below = self.ctx.tm.ult(w, end);
+                            let w4 = self.ctx.tm.add_const(w, 4);
+                            let above = self.ctx.tm.ult(s6, w4);
+                            self.ctx.tm.and(below, above)
+                        }
+                        (Contract::Fill { .. }, false) | (Contract::Strlen, true) => self.ctx.tm.fals(),
+                        (Contract::Strlen, false) => {
+                            // c = max(s, w) is in b's aligned word, and every byte of [s, c) is
+                            // non-zero.
+                            every = true;
+                            let s0 = r[0];
+                            let m = self.k32(!3u64 & 0xffff_ffff);
+                            let w = self.ctx.tm.and(b, m);
+                            let before = self.ctx.tm.ult(w, s0);
+                            let c = self.ctx.tm.ite(before, s0, w);
+                            let cw = self.ctx.tm.and(c, m);
+                            let same = self.ctx.tm.eq(cw, w);
+                            let upto = self.ctx.tm.sub(c, s0);
+                            let nz = self.nonzero_before(o, upto);
+                            self.ctx.tm.and(same, nz)
+                        }
+                    };
+                    goal = self.ctx.tm.and(goal, ok);
+                }
+                proved = if every {
+                    let mut a = assumptions.clone();
+                    a.extend(self.instances_at(foralls, o));
+                    let points = self.load_points(&e.accesses);
+                    self.prove_every(&a, o, goal, &points)
+                } else {
+                    self.prove(&assumptions, goal)
+                };
+            }
+            if !proved {
+                let what = if write { "stores" } else { "loads" };
+                return Err(format!(
+                    "the code {what} {size} byte(s) at {} where the contract does not allow it",
+                    self.ctx.tm.show(a).chars().take(200).collect::<String>()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The contract at a return.
+    fn post(&mut self, e: &End, foralls: &[Forall]) -> Result<(), String> {
+        let r = self.regs0;
+        let mut assumptions = e.pc.clone();
+        assumptions.extend(self.instances_at_zero(foralls));
+        // Registers the callee keeps.
+        let mut keep: Vec<(T, T, String)> = Vec::new();
+        keep.push((e.regs[13], self.sp0, "the stack pointer".into()));
+        for i in 4..12 {
+            keep.push((e.regs[i], r[i], format!("r{i}")));
+        }
+        if !self.fp_absent {
+            for i in 16..32 {
+                keep.push((e.fregs[i], self.fregs0[i], format!("s{i}")));
+            }
+        }
+        for (got, want, what) in keep {
+            if got != want {
+                let g = self.ctx.tm.eq(got, want);
+                if !self.prove(&assumptions, g) {
+                    return Err(format!("{what} is not kept"));
+                }
+            }
+        }
+        // The value returned.
+        match self.contract {
+            Contract::Copy { d, ret: true, .. } | Contract::Fill { d, ret: true, .. } => {
+                let g = self.ctx.tm.eq(e.regs[0], r[d]);
+                if !self.prove(&assumptions, g) {
+                    return Err("the value returned is not the destination".into());
+                }
+            }
+            Contract::Strlen => {
+                let l = e.regs[0];
+                let at = self.ctx.tm.add(r[0], l);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let zb = self.ctx.tm.konst(8, 0);
+                let ends = self.ctx.tm.eq(b, zb);
+                let o = self.sym("o", 32);
+                let nz = self.nonzero_before(o, l);
+                let mut a = assumptions.clone();
+                a.extend(self.instances_at(foralls, o));
+                let points = self.load_points(&e.accesses);
+                if !self.prove(&assumptions, ends) || !self.prove_every(&a, o, nz, &points) {
+                    return Err("the value returned is not the length of the string".into());
+                }
+            }
+            _ => {}
+        }
+        // Memory, at an unknown address.
+        let extra = self.instances_at_zero(foralls);
+        if !self.same_memory(&e.pc, &extra, &e.mem, None) {
+            return Err("memory after the return is not what the contract says".into());
+        }
+        Ok(())
+    }
+
+    /// Prove the run from a base: an instance of a loop, or the plain continuation.
+    fn instance(&mut self, b: Base, bases: &mut Vec<Base>) -> Result<(), String> {
+        let tag = format!("q.i{}", self.instances);
+        let start = Start {
+            head: Some(b.head),
+            regs: b.regs,
+            fregs: b.fregs,
+            mem: b.mem.clone(),
+            tag: tag.clone(),
+        };
+        let probe = self.explore(&start, &b.pc, Some(b.head))?;
+        let Some(second) = probe.into_iter().find(|e| e.event == Event::Cut(b.head)) else {
+            // Not a loop on any path: the run goes on from the base as it was.
+            let ends = self.explore(&start, &b.pc, None)?;
+            for e in ends {
+                if e.event == Event::Cut(b.head) {
+                    return Err(format!("a loop at {:#x} the probe did not find", b.head));
+                }
+                self.ends(e, &b.foralls, bases)?;
+            }
+            return Ok(());
+        };
+        let mut last = String::from("no invariant found");
+        for ov in self.overlays(&b, &second) {
+            match self.induct(&b, &second, ov, bases) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(format!("loop at {:#x}: {last}", b.head))
+    }
+
+    /// The constant each register changes by from `b` to `second` (one iteration).
+    fn deltas(&mut self, b: &Base, second: &End) -> [Option<u64>; 16] {
+        std::array::from_fn(|i| {
+            if i == 15 {
+                return None;
+            }
+            self.ctx.tm.const_diff(second.regs[i], b.regs[i])
+        })
+    }
+
+    /// The candidate ranges of memory the loop gives its final contents (see `Overlay`), as
+    /// functions of the iteration count to be built in `induct`: (register, offset, upwards).
+    /// `[None]` where the iteration stores nothing to world memory.
+    fn overlays(&mut self, b: &Base, second: &End) -> Vec<Option<(usize, T, bool)>> {
+        if matches!(self.contract, Contract::Strlen) {
+            return vec![None];
+        }
+        let before = b.mem.world.len();
+        if second.mem.world.len() < before {
+            return Vec::new();
+        }
+        let writes: Vec<Write> = second.mem.world[before..].to_vec();
+        if writes.is_empty() {
+            return vec![None];
+        }
+        if writes.iter().any(|w| w.havoc.is_some() || w.guard.is_some()) {
+            return Vec::new();
+        }
+        let bytes: u64 = writes.iter().map(|w| w.size as u64).sum();
+        let deltas = self.deltas(b, second);
+        let mut out = Vec::new();
+        for (r, dl) in deltas.iter().enumerate().take(13) {
+            let Some(dl) = *dl else { continue };
+            let signed = dl as u32 as i32 as i64;
+            if signed == 0 || signed.unsigned_abs() != bytes {
+                continue;
+            }
+            let up = signed > 0;
+            // The moving end relative to the register after the iteration: where the stores
+            // end (upwards) or start (downwards).
+            let ends: Vec<T> = (writes.iter())
+                .map(|w| {
+                    let edge = if up {
+                        self.ctx.tm.add_const(w.addr, w.size as u64)
+                    } else {
+                        w.addr
+                    };
+                    self.ctx.tm.sub(edge, second.regs[r])
+                })
+                .collect();
+            let consts: Option<Vec<i64>> = (ends.iter())
+                .map(|&t| self.ctx.tm.as_const(t).map(|c| c as u32 as i32 as i64))
+                .collect();
+            let off = match consts {
+                Some(cs) => {
+                    let c = if up { cs.iter().max() } else { cs.iter().min() };
+                    let c = *c.expect("a store");
+                    self.ctx.tm.konst(32, c as u64)
+                }
+                None if ends.len() == 1 => ends[0],
+                None => continue,
+            };
+            out.push(Some((r, off, up)));
+        }
+        out
+    }
+
+    /// The world memory of the invariant at iteration count `k`.
+    fn overlay_mem(&mut self, base: &Mem, ov: Option<Overlay>) -> Mem {
+        let Some(ov) = ov else {
+            return base.clone();
+        };
+        let r = self.regs0;
+        let mut mem = Mem {
+            epoch: E0,
+            private: base.private.clone(),
+            private_stores: base.private_stores.clone(),
+            stores: base.stores,
+            ..Mem::default()
+        };
+        let size = self.ctx.tm.sub(ov.hi, ov.lo);
+        match self.contract {
+            Contract::Copy { d, s, .. } => {
+                let off = self.ctx.tm.sub(ov.lo, r[d]);
+                let canon = self.ctx.tm.add(r[s], off);
+                mem.world.push(Write {
+                    addr: ov.lo,
+                    size: 0,
+                    val: size,
+                    guard: None,
+                    havoc: Some(Havoc { size, mem: E0, canon }),
+                    float: false,
+                });
+            }
+            Contract::Fill { c, .. } => {
+                let byte = match c {
+                    Some(c) => r[c],
+                    None => self.k32(0),
+                };
+                mem.fill = Some((E0, ov.lo, size, byte));
+            }
+            Contract::Strlen => return base.clone(),
+        }
+        mem
+    }
+
+    /// `t` with the iteration count `k` replaced by `by`.
+    fn at_k(&mut self, t: T, k: T, by: T) -> T {
+        let mut map = HashMap::new();
+        map.insert(k, by);
+        let mut memo = HashMap::new();
+        self.ctx.tm.subst_deep(t, &map, &mut memo)
+    }
+
+    /// Prove the loop from base `b` by induction, the memory the loop writes given by `ov`
+    /// (see `overlays`), and then the runs that leave it.
+    fn induct(
+        &mut self,
+        b: &Base,
+        second: &End,
+        ov: Option<(usize, T, bool)>,
+        bases: &mut Vec<Base>,
+    ) -> Result<(), String> {
+        let r0 = self.regs0;
+        let deltas = self.deltas(b, second);
+        if deltas[13] != Some(0) {
+            return Err("the stack pointer moves in the loop".into());
+        }
+        let k = self.sym("k", 32);
+        let one = self.k32(1);
+        let k1 = self.ctx.tm.add(k, one);
+        let zero = self.k32(0);
+        // The registers at iteration k.
+        let mut regs = b.regs;
+        let mut fixed = [false; 16];
+        for i in 0..15 {
+            match deltas[i] {
+                Some(0) => fixed[i] = true,
+                Some(dl) => {
+                    let step = self.ctx.tm.scale(k, dl);
+                    regs[i] = self.ctx.tm.add(b.regs[i], step);
+                    fixed[i] = true;
+                }
+                None => regs[i] = self.sym(&format!("r{i}"), 32),
+            }
+        }
+        // The overlaid range at iteration k.
+        let overlay = ov.map(|(reg, off, up)| {
+            let moving = self.ctx.tm.add(regs[reg], off);
+            match self.contract {
+                Contract::Copy { d, n, .. } | Contract::Fill { d, n, .. } => {
+                    if up {
+                        Overlay { lo: r0[d], hi: moving }
+                    } else {
+                        let end = self.ctx.tm.add(r0[d], r0[n]);
+                        Overlay { lo: moving, hi: end }
+                    }
+                }
+                Contract::Strlen => unreachable!("no stores in a string's length"),
+            }
+        });
+        // Candidate facts.
+        let mut facts: Vec<Fact> = Vec::new();
+        let mut no_wrap: Vec<u64> = Vec::new();
+        for i in 0..13 {
+            let Some(dl) = deltas[i] else { continue };
+            let sd = dl as u32 as i32 as i64;
+            if sd == 0 {
+                continue;
+            }
+            // A counter does not pass zero, a pointer does not pass an end: the distance
+            // covered, `|dl| k`, is at most the distance from `r(0)` to `e` (`e - r(0)` going
+            // up, `r(0) - e` going down), for `e` zero, a value the loop keeps or an end of a
+            // block of the contract; or less, where the test is at the loop's bottom (the
+            // head is entered with another iteration to make).  In 32 bits, with `|dl| k`
+            // not wrapping (below): the distances are offsets, which the solver compares with
+            // less work than the 64-bit sums they stand for.
+            let m = sd.unsigned_abs();
+            let gone = self.ctx.tm.scale(k, m);
+            if m > 1 && !no_wrap.contains(&m) {
+                no_wrap.push(m);
+                let most = self.k32(0xffff_ffff / m);
+                facts.push(Fact::Plain(self.ctx.tm.ule(k, most)));
+            }
+            // (Not the registers the routine has not touched, whose values have nothing to do
+            // with its arguments: each candidate costs questions.)
+            let mut ends: Vec<T> = (0..15)
+                .filter(|&j| j != 13 && deltas[j] == Some(0) && !r0[4..15].contains(&b.regs[j]))
+                .map(|j| b.regs[j])
+                .collect();
+            ends.push(zero);
+            ends.sort_unstable();
+            ends.dedup();
+            for e in ends {
+                if e == b.regs[i] {
+                    continue;
+                }
+                let room = if sd > 0 {
+                    self.ctx.tm.sub(e, b.regs[i])
+                } else {
+                    self.ctx.tm.sub(b.regs[i], e)
+                };
+                facts.push(Fact::Plain(self.ctx.tm.ule(gone, room)));
+                facts.push(Fact::Plain(self.ctx.tm.ult(gone, room)));
+            }
+        }
+        if let Some(o) = overlay {
+            // The range stays within the block: hi - lo <= n.
+            if let Contract::Copy { n, .. } | Contract::Fill { n, .. } = self.contract {
+                let size = self.ctx.tm.sub(o.hi, o.lo);
+                facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[n])));
+            }
+        }
+        if let (Contract::Strlen, Some(z)) = (self.contract, self.zero) {
+            // The bytes before a moving end are non-zero, and the end does not pass the
+            // terminator; the end where the iteration's loads end, relative to a register.
+            let loads: Vec<(T, u8)> = (second.accesses.iter())
+                .filter(|a| !a.2 && self.ctx.region(a.0).is_none())
+                .map(|a| (a.0, a.1))
+                .collect();
+            for i in 0..13 {
+                let Some(dl) = deltas[i] else { continue };
+                if dl == 0 || (dl as u32 as i32) < 0 {
+                    continue;
+                }
+                let mut offs: Vec<T> = Vec::new();
+                for &(a, size) in &loads {
+                    let end = self.ctx.tm.add_const(a, size as u64);
+                    offs.push(self.ctx.tm.sub(end, second.regs[i]));
+                    offs.push(self.ctx.tm.sub(a, second.regs[i]));
+                }
+                offs.sort_unstable();
+                offs.dedup();
+                for off in offs {
+                    let hi = self.ctx.tm.add(regs[i], off);
+                    let upto = self.ctx.tm.sub(hi, r0[0]);
+                    let o = self.sym("o", 32);
+                    let body = self.nonzero_before(o, upto);
+                    facts.push(Fact::Every(Forall { var: o, body }));
+                    facts.push(Fact::Plain(self.ctx.tm.ule(upto, z)));
+                }
+            }
+        }
+        let forall_of = |facts: &[Fact]| -> Vec<Forall> {
+            (facts.iter())
+                .filter_map(|f| match f {
+                    Fact::Every(a) => Some(*a),
+                    Fact::Plain(_) => None,
+                })
+                .collect()
+        };
+        // Base: the arrival is the invariant's state at k = 0.
+        let ov0 = overlay.map(|o| Overlay {
+            lo: self.at_k(o.lo, k, zero),
+            hi: self.at_k(o.hi, k, zero),
+        });
+        let mem0 = self.overlay_mem(&b.mem, ov0);
+        let extra = self.instances_at_zero(&b.foralls);
+        if !self.same_memory(&b.pc, &extra, &b.mem, Some(&mem0)) {
+            return Err("memory at the loop's first arrival is not the invariant's".into());
+        }
+        let mut alive = self.facts_holding(&b.pc, &b.accesses, &b.foralls, facts, k, zero);
+        // The state at iteration k.
+        let memk = self.overlay_mem(&b.mem, overlay);
+        let ov1 = overlay.map(|o| Overlay {
+            lo: self.at_k(o.lo, k, k1),
+            hi: self.at_k(o.hi, k, k1),
+        });
+        let mem1 = self.overlay_mem(&b.mem, ov1);
+        for _ in 0..MAX_ROUNDS {
+            let mut regs1 = regs;
+            for i in 0..15 {
+                if fixed[i] {
+                    regs1[i] = self.at_k(regs[i], k, k1);
+                }
+            }
+            let start = Start {
+                head: Some(b.head),
+                regs,
+                fregs: b.fregs,
+                mem: memk.clone(),
+                tag: format!("q.k{}", self.instances),
+            };
+            let mut pre = b.pc.clone();
+            pre.extend(alive.iter().filter_map(|f| match f {
+                Fact::Plain(t) => Some(*t),
+                Fact::Every(_) => None,
+            }));
+            let mut known = b.foralls.clone();
+            known.extend(forall_of(&alive));
+            let ends = self.explore(&start, &pre, None)?;
+            let mut dropped = false;
+            for e in ends.iter().filter(|e| e.event == Event::Cut(b.head)) {
+                // Registers, frame, floating-point registers and memory as the invariant says.
+                let mut a = e.pc.clone();
+                a.extend(self.instances_at_zero(&known));
+                for i in 0..15 {
+                    if fixed[i] && e.regs[i] != regs1[i] {
+                        let g = self.ctx.tm.eq(e.regs[i], regs1[i]);
+                        if !self.prove(&a, g) {
+                            // A register the guess got wrong (one the loop sets before it
+                            // reads it, a value the first arrival does not show): any value,
+                            // and the round again.  (The stack pointer is not let go: the
+                            // frame is placed by it.)
+                            if i == 13 {
+                                return Err("the stack pointer after an iteration is not the invariant's".into());
+                            }
+                            fixed[i] = false;
+                            regs[i] = self.sym(&format!("r{i}"), 32);
+                            dropped = true;
+                        }
+                    }
+                }
+                if e.fregs != b.fregs {
+                    return Err("the loop changes floating-point registers".into());
+                }
+                if e.mem.private_stores != b.mem.private_stores || e.mem.private.len() != b.mem.private.len() {
+                    return Err("the loop stores to its stack frame".into());
+                }
+                let extra = self.instances_at_zero(&known);
+                if !self.same_memory(&e.pc, &extra, &e.mem, Some(&mem1)) {
+                    return Err("memory after an iteration is not the invariant's".into());
+                }
+                // The facts at k + 1.
+                let before = alive.len();
+                alive = self.facts_holding(&e.pc, &e.accesses, &known, alive, k, k1);
+                dropped |= alive.len() != before;
+            }
+            if dropped {
+                continue;
+            }
+            if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+                eprintln!("qualify: instance at {:#x}: {} facts hold", b.head, alive.len());
+                for f in &alive {
+                    let t = match f {
+                        Fact::Plain(t) => *t,
+                        Fact::Every(a) => a.body,
+                    };
+                    eprintln!("  fact {}", self.ctx.tm.show(t).chars().take(300).collect::<String>());
+                }
+            }
+            // The invariant is inductive: the runs that leave the loop.
+            for e in ends {
+                if e.event == Event::Cut(b.head) {
+                    self.accesses(&e, &known)?;
+                } else {
+                    self.ends(e, &known, bases)?;
+                }
+            }
+            return Ok(());
+        }
+        Err("no inductive invariant within the rounds".into())
+    }
+
+    /// Those of `facts` that hold (see `fact_holds`).  A model the solver gives where one
+    /// fails is a model of the same assumptions: a plain fact false in it fails as well, and
+    /// is dropped without a question.  (Dropping a fact only weakens the invariant.)
+    fn facts_holding(
+        &mut self,
+        pc: &[T],
+        accesses: &[(T, u8, bool)],
+        known: &[Forall],
+        facts: Vec<Fact>,
+        k: T,
+        at: T,
+    ) -> Vec<Fact> {
+        let mut out = Vec::new();
+        let mut models: Vec<Box<crate::term::Env>> = Vec::new();
+        'facts: for f in facts {
+            if let Fact::Plain(t) = f {
+                let g = self.at_k(t, k, at);
+                for m in &models {
+                    let mut memo = HashMap::new();
+                    if self.ctx.tm.eval(g, m, &mut memo) & 1 == 0 {
+                        continue 'facts;
+                    }
+                }
+            }
+            match self.fact_holds(pc, accesses, known, f, k, at) {
+                Ok(()) => out.push(f),
+                Err(Some(m)) if matches!(f, Fact::Plain(_)) => models.push(m),
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Does fact `f` (of iteration count `k`) hold with `k` replaced by `at`, under `pc`
+    /// and the instances of `known` at the terminator and at the goal's variable?
+    fn fact_holds(
+        &mut self,
+        pc: &[T],
+        accesses: &[(T, u8, bool)],
+        known: &[Forall],
+        f: Fact,
+        k: T,
+        at: T,
+    ) -> Result<(), Option<Box<crate::term::Env>>> {
+        let mut a = pc.to_vec();
+        a.extend(self.instances_at_zero(known));
+        match f {
+            Fact::Plain(t) => {
+                let g = self.at_k(t, k, at);
+                self.check(&a, g)
+            }
+            Fact::Every(fa) => {
+                let o = self.sym("o", 32);
+                let body = self.at_k(fa.body, k, at);
+                let mut map = HashMap::new();
+                map.insert(fa.var, o);
+                let mut memo = HashMap::new();
+                let g = self.ctx.tm.subst_deep(body, &map, &mut memo);
+                a.extend(self.instances_at(known, o));
+                let points = self.load_points(accesses);
+                if self.prove_every(&a, o, g, &points) {
+                    Ok(())
+                } else {
+                    Err(None)
+                }
+            }
+        }
+    }
+}
+
+/// The operands of a term (for the debugging output of `Q::prove`).
+fn children(tm: &crate::term::Terms, t: T) -> Vec<T> {
+    use crate::term::Node;
+    match tm.node(t) {
+        Node::Const(_) | Node::Sym(_) => Vec::new(),
+        Node::Load(_, a) | Node::Not(a) | Node::Extract(a, _) | Node::ZExt(a) | Node::SExt(a) | Node::Clz(a) => {
+            vec![*a]
+        }
+        Node::Sum(ts, _) => ts.iter().map(|p| p.0).collect(),
+        Node::Mul(a, b)
+        | Node::UDiv(a, b)
+        | Node::SDiv(a, b)
+        | Node::And(a, b)
+        | Node::Or(a, b)
+        | Node::Xor(a, b)
+        | Node::Shl(a, b)
+        | Node::LShr(a, b)
+        | Node::AShr(a, b)
+        | Node::Eq(a, b)
+        | Node::Ult(a, b)
+        | Node::Slt(a, b)
+        | Node::Concat(a, b)
+        | Node::Fp(_, a, b) => vec![*a, *b],
+        Node::Ite(c, a, b) | Node::Fma(c, a, b) => vec![*c, *a, *b],
+    }
+}

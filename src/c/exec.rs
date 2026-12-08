@@ -125,6 +125,15 @@ pub struct CEnv<'a> {
     /// routines, when they are, whose code a call of one of them reaches (see
     /// `library_here`).
     pub lib_code: std::collections::BTreeSet<String>,
+    /// Functions the image calls without having their code (undefined symbols of an object
+    /// file not linked with them): a call of one of them is a call of an external function
+    /// (see `library_here`).
+    pub(crate) lib_unresolved: std::collections::BTreeSet<String>,
+    /// The calls of `lib_unresolved` are read as the library's functions on both sides, as
+    /// if their code were here and verified: only to tell whether a difference found where
+    /// they are read as calls stands with what the library promises (see
+    /// `verify::verify_attempt`), never for a proof.
+    pub(crate) unlinked_as_library: bool,
     /// How the compiler had the text of `asm` statements assembled.
     pub asm_target: crate::thumb::assembler::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
@@ -183,16 +192,31 @@ impl CEnv<'_> {
     /// call is then a call of the pure library function (`PURE_LIBRARY`), with all that says.
     /// What that assumes of the definition is what the result names, unless the definition is
     /// proved to be the library's (`verify::library_contract`).
-    /// May a call of `f` have the meaning the C library gives a function of its name?  Where
-    /// the call reaches code that is verified against that meaning: the program's own
-    /// definition its callers take for the library's (`library`, see `is_library`, checked
-    /// by `verify::library_contract`), or a routine of the image the program does not define
-    /// (`lib_code`, checked by `verify::library_routines`, and every result whose binary calls
-    /// it rests on it).  Elsewhere (an object file, whose calls reach no code), only under
-    /// [`UNLINKED_LIBRARY_MEANING`], and a result whose binary's call relied on it names that
-    /// (see `verify::library_meaning`).
+    /// Is a call of `f` in the source read as the C library's function of that name (its
+    /// effects on memory, its value), rather than as a call of an unknown function?
+    ///
+    /// The source's call means what the C standard says a hosted program's call of the
+    /// library function means; what is at stake is only how the binary is held to it.  Read
+    /// as the library's function, the binary must do what the function does: in its own
+    /// instructions, or by a call that reaches code verified against that meaning (the
+    /// program's own definition its callers take for the library's, `library`, see
+    /// `is_library`, checked by `verify::library_contracts`; a routine of the image the
+    /// program does not define, `lib_code`, checked by `verify::library_routines`, which every
+    /// result whose binary calls it rests on).  A binary call that reaches no such code is
+    /// given no meaning (`verify::library_meaning`), so a binary that leaves the work to it is
+    /// not verified.  Read as a call, the binary must make the same call, with the same
+    /// arguments, and nothing is taken of what it does.
+    ///
+    /// Both readings are sound; the one taken is the one the binary can meet: a call of a
+    /// function whose code the input lacks but refers to (an undefined symbol of an object
+    /// file not linked with the library, `lib_unresolved`) is read as a call, which is all an
+    /// object file says; any other, as the library's function.
     pub fn library_here(&self, f: &crate::c::ast::Func, library: bool) -> bool {
-        library || (f.body.is_none() && (UNLINKED_LIBRARY_MEANING || self.lib_code.contains(&*f.name)))
+        library
+            || (f.body.is_none()
+                && (self.lib_code.contains(&*f.name)
+                    || self.unlinked_as_library
+                    || !self.lib_unresolved.contains(&*f.name)))
     }
 
     pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
@@ -257,6 +281,8 @@ impl CEnv<'_> {
             library_differs,
             hosted,
             lib_code,
+            lib_unresolved,
+            unlinked_as_library,
             asm_target,
             profile,
             ghosts,
@@ -301,7 +327,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{lib_code:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{lib_code:?};{lib_unresolved:?};{unlinked_as_library:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2404,6 +2430,15 @@ impl<'a> CEnv<'a> {
                 })
                 .map(|s| s.name.clone())
                 .collect(),
+            lib_unresolved: (image.externals.values())
+                .filter(|n| {
+                    image
+                        .func(n)
+                        .is_none_or(|s| !image.segment_at(s.addr & !1).is_some_and(|g| g.exec))
+                })
+                .cloned()
+                .collect(),
+            unlinked_as_library: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
             asm_target: asm::asm_target(image),
@@ -3593,15 +3628,6 @@ fn access_offset(e: &Expr) -> Option<u32> {
     }
 }
 
-/// Whether a call of a C library function (or of a routine of the compiler's run-time
-/// library) whose code is not in the input (an object file not linked with the library) is
-/// given the meaning its name has, the results whose binary's call relied on it naming that
-/// it rests on code that was not verified (`verify::library_meaning`).  Without it, such a
-/// call is a call of an unknown function like any other: compared as a call where the source
-/// makes it, and not verified where the binary makes it for what the source does itself (a
-/// division, a copy).
-pub const UNLINKED_LIBRARY_MEANING: bool = true;
-
 /// Functions of the C library that compute a value from their arguments and the memory they
 /// read, and change nothing (what GCC declares them with, `pure` or `const`; clang knows
 /// them as `readonly`), each with what a result that relies on it says it assumes.
@@ -3624,6 +3650,18 @@ pub const UNLINKED_LIBRARY_MEANING: bool = true;
 /// binary that does call
 /// twice is given the first value for the second call on the same terms: see
 /// `verify::pure_repeat`.)
+/// Does the C side give a call of the library's function `name` a meaning of its own where
+/// the call is read as the library's (`CEnv::library_here`): its effects on memory, its
+/// value, a second call taken for the first?  (What a hosted program's compiler may rely
+/// on, whether or not the call is read so.)
+pub(crate) fn library_meaning_known(name: &str) -> bool {
+    PURE_LIBRARY.iter().any(|p| p.0 == name)
+        || matches!(
+            name,
+            "memcpy" | "memmove" | "memset" | "strncpy" | "strncat" | "strcpy" | "strcat" | "sprintf" | "snprintf"
+        )
+}
+
 pub const PURE_LIBRARY: &[(&str, &str)] = &[
     ("strlen", "strlen: the same length for the same unchanged string"),
     ("strnlen", "strnlen: the same length for the same unchanged string"),
@@ -7852,6 +7890,9 @@ impl<'a> CExec<'a> {
         }
         // (A name of the C library has its meaning only where its code is here.)
         let here = self.env.library_here(f, library);
+        if !here && self.env.hosted && f.body.is_none() && library_meaning_known(&f.name) {
+            ctx.unlinked_library.insert(f.name.to_string());
+        }
         // (What this call is given of the library's meaning: see `Event::library`.)
         self.pending_library = false;
         if f.body.is_some() && !opaque {
@@ -7886,14 +7927,10 @@ impl<'a> CExec<'a> {
                     None => v,
                 });
             }
-            // The program's own `strcmp` applied to two string literals, followed because the
-            // binary makes no such call: a compiler for a hosted implementation evaluates the
-            // library function itself.
-            if &*f.name == "strcmp"
-                && let Some(r) = self.literal_strcmp(ctx, &vals)
-            {
-                return Ok(r);
-            }
+            // (The program's own `strcmp` applied to two string literals, which a compiler for
+            // a hosted implementation evaluates itself, taking it for the library's, is
+            // followed like any other call: its value is the one the definition computes on
+            // those bytes, which the binary's constant must be.)
             // (Where the segment has cut points inside followed functions: which call this is.)
             let site = if self.cut_chains.len() > 1
                 && let (Some(fr), Some(&(block, op))) = (self.frames.last(), self.at.last())
@@ -7922,11 +7959,21 @@ impl<'a> CExec<'a> {
         // compiler of a hosted program makes no call there.  A binary that does call it
         // with the two literals is then a call the source does not make: rejected, not
         // proved.
+        // The program's own `strcmp` gives the value its definition computes on those bytes,
+        // as where it is followed; the library's, one of the sign the standard gives.
         if opaque
             && &*f.name == "strcmp"
             && vals.len() == 2
             && let Some(r) = self.literal_strcmp(ctx, &[vals[0].0, vals[1].0])
         {
+            if f.body.is_some() {
+                let args = [vals[0].0, vals[1].0];
+                let r = self.run_function(ctx, fid, &args, None)?;
+                return match r {
+                    Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
+                    None => Ok(void),
+                };
+            }
             return Ok(r);
         }
         // Built-ins with known semantics (a function the source defines is what its body says).
@@ -8369,9 +8416,9 @@ impl<'a> CExec<'a> {
         let ret = self.event_ret(e, ret_ty)?.filter(|_| !noreturn);
         // What the C library promises about the result, which a compiler of a hosted
         // program relies on whoever provides the function: the formatted length.
-        // (Whoever provides the function, a hosted compiler relies on it: where its code is
-        // not verified against that, the result names it, see `verify::note_meaning`.)
-        let at_least = match (&*f.name, self.env.hosted && (here || UNLINKED_LIBRARY_MEANING)) {
+        // (Whoever provides the function, a hosted compiler relies on it: only where the call
+        // reaches code verified against that, see `verify::library_meaning`.)
+        let at_least = match (&*f.name, self.env.hosted && here) {
             ("sprintf", true) => vals.get(1),
             ("snprintf", true) => vals.get(2),
             _ => None,
@@ -9376,18 +9423,16 @@ impl<'a> CExec<'a> {
         }
     }
 
-    /// The value of a call of the program's own `strcmp` (assumed to be the library's, under
-    /// the assumption recorded in `library_used`) on two string literals, which a compiler
+    /// The value of a call of the library's `strcmp` on two string literals, which a compiler
     /// for a hosted implementation computes itself.  Any value of the right sign is a correct
-    /// result; the proof accepts one of them (the one compilers produce), which can only make
-    /// it stricter.
+    /// result (C11 7.24.4.2); the proof accepts one of them (the one compilers produce), which
+    /// can only make it stricter.  (None unless both are literals.)
     fn literal_strcmp(&self, ctx: &mut Ctx, vals: &[T]) -> Option<T> {
         if !self.env.hosted || vals.len() != 2 {
             return None;
         }
         let (a, b) = (self.literal(ctx, vals[0])?, self.literal(ctx, vals[1])?);
         let (a, b) = (c_str(a)?, c_str(b)?);
-        ctx.library_used.insert(u32::MAX);
         Some(match a.cmp(b) {
             std::cmp::Ordering::Equal => ctx.tm.konst(32, 0),
             std::cmp::Ordering::Less => ctx.tm.konst(32, u32::MAX as u64),

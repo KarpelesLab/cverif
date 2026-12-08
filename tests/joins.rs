@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -84,7 +86,11 @@ fn build(tc: &Tc, level: &str, mutant: u32) -> Option<PathBuf> {
             .arg(&part),
         tc.name,
     )?;
-    std::fs::rename(&part, &out).unwrap();
+    // (With the library routines it calls, as a firmware has them: see `support/minilib.rs`.)
+    let linked = part.with_extension("linked.o");
+    minilib::link(tc.cc, tc.flags, &part, &linked).unwrap();
+    let _ = std::fs::remove_file(&part);
+    std::fs::rename(&linked, &out).unwrap();
     Some(out)
 }
 
@@ -101,7 +107,11 @@ fn check(obj: &Path, joins: bool, only: &[&str]) -> Report {
         built.only = only.iter().map(|n| n.to_string()).collect();
         built
     };
-    verify(&prog, &image, &opts)
+    // (The results of the library routines linked in are what the results that rest on them
+    // name, in `modulo`.)
+    let mut r = verify(&prog, &image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
@@ -352,6 +362,11 @@ fn a_local_exposed_after_refutations_is_no_internal_error() {
         if built.is_none() {
             return;
         }
+        // (With the library routines it calls, as a firmware has them: see
+        // `support/minilib.rs`; the assembly is GCC 13's for a Cortex-M3.)
+        let linked = obj.with_extension("linked.o");
+        minilib::link("arm-none-eabi-gcc", &["-mcpu=cortex-m3", "-mthumb"], &obj, &linked).unwrap();
+        std::fs::rename(&linked, &obj).unwrap();
         let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
         let copts = cverif::c::Options::for_image(&image);
         let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");

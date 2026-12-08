@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -45,7 +47,7 @@ fn compile(src: &Path, cpu: &str, level: &str) -> Image {
         "gcc failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
     let _ = std::fs::remove_file(&obj);
     image
 }
@@ -64,7 +66,11 @@ fn certified(image: Image, src: &Path) -> Report {
                 built.certify = true;
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

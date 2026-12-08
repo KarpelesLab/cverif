@@ -7,6 +7,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -100,7 +102,14 @@ fn corpus(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The object `src` compiles to, linked with the library routines it calls (see
+/// `support/minilib.rs`).
 fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
+    build_as(cc, src, flags, true)
+}
+
+/// The object `src` compiles to, linked with the library routines it calls or not.
+fn build_as(cc: &Cc, src: &Path, flags: &[&str], link: bool) -> Image {
     let obj = unique("o");
     let out = cc_cache::output(
         Command::new(cc.name)
@@ -113,8 +122,21 @@ fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
     )
     .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = if link {
+        linked(cc, &obj)
+    } else {
+        Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF")
+    };
     let _ = std::fs::remove_file(&obj);
+    image
+}
+
+/// The object `obj`, built by `cc`, linked with the library routines it calls.
+fn linked(cc: &Cc, obj: &Path) -> Image {
+    let with = unique("o");
+    minilib::link(cc.name, cc.flags, obj, &with).unwrap();
+    let image = Image::from_elf(&std::fs::read(&with).unwrap()).expect("load ELF");
+    let _ = std::fs::remove_file(&with);
     image
 }
 
@@ -153,7 +175,7 @@ fn build_edited(cc: &Cc, src: &Path, flags: &[&str], edit: impl Fn(&str) -> Stri
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = linked(cc, &obj);
     let _ = std::fs::remove_file(&obj);
     let _ = std::fs::remove_file(&asm);
     image
@@ -196,7 +218,16 @@ fn stored_reg(text: &str, addr: &str) -> String {
     line["\tstr\t".len()..line.len() - addr.len() - 2].to_string()
 }
 
+/// The results of the functions of `src` (those of the library routines linked in, see
+/// `build`, are what the results that rest on them name, in `modulo`).
 fn check(image: &Image, src: &Path) -> Report {
+    let mut r = check_all(image, src);
+    r.funcs.retain(|f| f.library.is_none());
+    r
+}
+
+/// `check`, with the results of the library routines.
+fn check_all(image: &Image, src: &Path) -> Report {
     let srcs = [src.to_path_buf()];
     let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
     let mut opts = Options::default();
@@ -213,7 +244,9 @@ fn check_merged(image: &Image, src: &Path) -> Report {
     opts.work_limit = 30_000;
     opts.jobs = 2;
     opts.merge_only = true;
-    verify(&prog, image, &opts)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn describe(r: &Report) -> String {
@@ -824,11 +857,10 @@ fn pure_library_calls() {
                         describe(&r)
                     );
                 }
-                // (The objects are not linked: what the binary's calls of strlen rely on is
-                // named, see `UNLINKED_LIBRARY_MEANING`.)
-                let strlen = "strlen does what its name says";
+                // (What the binary's calls of strlen rely on is the code of the routine
+                // linked in, verified: the result rests on it, proved.)
                 assert!(
-                    func(&r, "scrambled").assumes.iter().any(|a| a.starts_with(strlen)),
+                    (func(&r, "scrambled").modulo.iter()).any(|m| m.0 == "strlen" && m.1 == "PROVED"),
                     "{}",
                     describe(&r)
                 );
@@ -881,9 +913,8 @@ fn pure_library_calls_write_nothing() {
                     describe(&r)
                 );
             }
-            let what = "strlen does what its name says";
             assert!(
-                func(&r, "vendor_request").assumes.iter().any(|a| a.starts_with(what)),
+                (func(&r, "vendor_request").modulo.iter()).any(|m| m.0 == "strlen" && m.1 == "PROVED"),
                 "{}",
                 describe(&r)
             );
@@ -1216,6 +1247,14 @@ fn identical_code_folding() {
     }
 }
 
+/// Not verified because the binary calls a routine of the atomic library (GCC's code for a
+/// core without exclusive access) whose code is not in the input: nothing says what the call
+/// does.
+fn unlinked_atomic(f: &cverif::verify::FuncReport) -> bool {
+    matches!(&f.status, Status::Unsupported(m)
+        if (m.contains("__atomic_") || m.contains("__sync_")) && m.contains("whose code is not in the input"))
+}
+
 /// Atomic built-ins (GCC's `__atomic_*`, `__sync_*`, C11's `<stdatomic.h>`), with each
 /// compiler's barriers, exclusive-access loops and atomic library calls, are proved; a weaker
 /// memory order than the source's (a barrier missing), and code edited to drop a barrier,
@@ -1232,9 +1271,8 @@ fn atomics() {
         for opt in ["-Os", "-O2"] {
             let r = check(&build(cc, &src, &[opt]), &src);
             for f in &r.funcs {
-                assert_eq!(
-                    f.status,
-                    Status::Proved,
+                assert!(
+                    f.status == Status::Proved || unlinked_atomic(f),
                     "{} {:?} {opt}\n{}",
                     cc.name,
                     cc.flags,
@@ -1251,8 +1289,9 @@ fn atomics() {
             ] {
                 let d = format!("-DMUTANT={n}");
                 let r = check(&build(cc, &src, &[opt, &d]), &src);
+                let f = func(&r, victim);
                 assert!(
-                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    matches!(f.status, Status::Mismatch(_)) || unlinked_atomic(f),
                     "{} {:?} {opt} mutant {n}\n{}",
                     cc.name,
                     cc.flags,
@@ -1637,7 +1676,10 @@ fn string_copies_into_the_world() {
                     if wrong {
                         matches!(st, Status::Mismatch(_))
                     } else {
+                        // (Or not verified where it rests on what `snprintf` and `sprintf`
+                        // write, whose code the object is not linked with.)
                         *st == Status::Proved
+                            || matches!(st, Status::Inconclusive(m) if m.contains("whose code is not in the input"))
                     },
                     "{} {opt} mutant {n}\n{}",
                     cc.name,
@@ -1824,20 +1866,16 @@ fn library_calls_folded() {
                 );
             }
             if cc.name != "clang" {
-                // (Not linked: the routines' meanings the binary's calls rely on are named, see
-                // `UNLINKED_LIBRARY_MEANING`; `cmp_empty`'s binary makes no call.)
-                let as_copy = "strcpy does what its name says";
-                assert!(
-                    func(&r, "put_str").assumes.iter().any(|a| a.starts_with(as_copy)),
-                    "{what}\n{}",
-                    describe(&r)
-                );
-                let as_strcmp = "strcmp does what its name says";
-                assert!(
-                    func(&r, "ncmp_lit").assumes.iter().any(|a| a.starts_with(as_strcmp)),
-                    "{what}\n{}",
-                    describe(&r)
-                );
+                // (What the binary's calls rely on is the code of the routines linked in,
+                // verified: the results rest on them, proved; `cmp_empty`'s binary makes no
+                // call.)
+                for (f, routine) in [("put_str", "strcpy"), ("ncmp_lit", "strcmp")] {
+                    assert!(
+                        (func(&r, f).modulo.iter()).any(|m| m.0 == routine && m.1 == "PROVED"),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
+                }
             }
             for (n, victim) in mutants {
                 let d = format!("-DMUTANT={n}");
@@ -2168,7 +2206,7 @@ fn objects_do_not_wrap_around() {
                 let lib: &[&str] = &[opt, "-fno-builtin", "-fno-tree-loop-distribute-patterns", &d];
                 let units: [(&Cc, &str, &[&str]); 2] = [(cc, "wrap_use.c", &["-Os"]), (cc, "wrap_lib.c", lib)];
                 let image = link(&units);
-                check(&image, &src)
+                check_all(&image, &src)
             };
             let r = build("0");
             for name in ["memcpy", "memset"] {
@@ -2222,7 +2260,9 @@ fn memory_routines_return_their_destination() {
         let mut opts = Options::default();
         opts.work_limit = 30_000;
         opts.jobs = 2;
-        verify(&prog, image, &opts)
+        let mut r = verify(&prog, image, &opts);
+        r.funcs.retain(|f| f.library.is_none());
+        r
     };
     for cc in [&GCC_M0, &GCC_M3, &CLANG_M3] {
         if !have(cc) {
@@ -2243,14 +2283,13 @@ fn memory_routines_return_their_destination() {
                         describe(&r)
                     );
                 }
-                let assumed = (r.funcs.iter()).any(|f| f.assumes.iter().any(|a| a.contains("does what its name says")));
-                // (The objects are not linked: hosted or not, what a call of the library's
-                // routine relies on is named, see `UNLINKED_LIBRARY_MEANING`.)
-                assert!(
-                    assumed || cc.name == "clang",
-                    "the assumption is named where it is made only: {what}\n{}",
-                    describe(&r)
-                );
+                // (Hosted or not, what a call of the library's routine relies on is the code
+                // of the routine linked in, verified: the results rest on it, proved.)
+                for name in good {
+                    for m in &func(&r, name).modulo {
+                        assert_eq!(m.1, "PROVED", "{name} rests on {}: {what}\n{}", m.0, describe(&r));
+                    }
+                }
                 for (n, victim) in mutants {
                     let d = format!("-DMUTANT={n}");
                     let flags: Vec<&str> = [opt, &d].iter().chain(mode).copied().collect();
@@ -3150,11 +3189,19 @@ fn cmse_nonsecure_calls() {
         for opt in ["-Os", "-O2"] {
             let what = format!("{:?} {opt}", cc.flags);
             let flags = [opt, "-mcmse"];
-            let r = check(&build(cc, &src, &flags), &src);
+            // (Not linked with libgcc: the helper's code, which calls into the non-secure
+            // state with an instruction cverif does not run, is not in the object; nor then
+            // is that of the floating-point routines of a core without a unit, which leaves
+            // the functions that call them unverified.)
+            let r = check(&build_as(cc, &src, &flags, false), &src);
             // (Functions that make no non-secure call: the attribute applies to nothing in
             // the `ignored` ones.)
             let plain_fn = |n: &str| matches!(n, "ignored" | "ignored_param" | "ignored_member" | "set_cb");
             for f in &r.funcs {
+                if matches!(&f.status, Status::Unsupported(m) if m.contains("__aeabi_") && m.contains("whose code is not in the input"))
+                {
+                    continue;
+                }
                 assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
                 let ns = !plain_fn(&f.name);
                 assert_eq!(f.assumes.iter().any(|a| a == NS_HELPER), ns, "{what}\n{}", describe(&r));
@@ -3200,13 +3247,15 @@ fn cmse_nonsecure_calls() {
                 }
             }
             // The source and the binary disagree on which calls are non-secure.
-            let plain = build(cc, &src, &[opt, "-mcmse", "-DPLAIN"]);
-            let ns = build(cc, &src, &flags);
+            let plain = build_as(cc, &src, &[opt, "-mcmse", "-DPLAIN"], false);
+            let ns = build_as(cc, &src, &flags, false);
             for (image, defs) in [(&plain, &[][..]), (&ns, &["PLAIN"][..])] {
                 let r = check_with(image, &src, defs);
                 for f in r.funcs.iter().filter(|f| !plain_fn(&f.name)) {
+                    // (`callf` on a core without a floating-point unit: not verified, above.)
                     assert!(
-                        matches!(f.status, Status::Mismatch(_)),
+                        matches!(f.status, Status::Mismatch(_))
+                            || matches!(&f.status, Status::Unsupported(m) if m.contains("__aeabi_") && m.contains("whose code is not in the input")),
                         "{what} {defs:?}\n{}",
                         describe(&r)
                     );
@@ -4018,8 +4067,12 @@ fn float_builtins() {
                 let r = check(&build(cc, &src, &[flags.as_slice(), &[d.as_str()]].concat()), &src);
                 for f in &r.funcs {
                     if f.name == name {
+                        // (Or a call of a routine of the math library the object is not
+                        // linked with, which the mutant makes the compiler call: nothing
+                        // says what it does.)
                         assert!(
-                            matches!(f.status, Status::Mismatch(_)),
+                            matches!(&f.status, Status::Mismatch(_))
+                                || matches!(&f.status, Status::Unsupported(m) if m.contains("whose code is not in the input")),
                             "{what} mutant {m}\n{}",
                             describe(&r)
                         );
@@ -4554,7 +4607,11 @@ fn atomic_qualified_objects() {
                         describe(&r)
                     );
                 } else {
-                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                    assert!(
+                        f.status == Status::Proved || unlinked_atomic(f),
+                        "{what}\n{}",
+                        describe(&r)
+                    );
                 }
             }
         }
@@ -4625,7 +4682,9 @@ fn check_n(image: &Image, src: &Path, n: u32) -> Report {
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 2;
-    verify(&prog, image, &opts)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 /// Issue #97: a local GCC clears in part with a call of `memset` for its initialiser

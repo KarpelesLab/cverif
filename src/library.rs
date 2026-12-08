@@ -191,6 +191,14 @@ pub const SPECS: &[Spec] = &[
                else { while (n) { n--; p[n] = q[n]; } } return d; }",
     },
     Spec {
+        names: &["__aeabi_memmove", "__aeabi_memmove4", "__aeabi_memmove8"],
+        what: "memmove (run-time ABI)",
+        kind: Kind::Exact,
+        text: "void NAME(void *d, const void *s, size_t n) { u8 *p = d; const u8 *q = s; \
+               if ((u32)p - (u32)q >= n) { for (size_t i = 0; i != n; i++) p[i] = q[i]; } \
+               else { while (n) { n--; p[n] = q[n]; } } }",
+    },
+    Spec {
         names: &["strlen"],
         what: "strlen",
         kind: Kind::Exact,
@@ -204,11 +212,45 @@ pub const SPECS: &[Spec] = &[
                for (;;) { char c = s[i]; d[i] = c; if (!c) break; i++; } return d; }",
     },
     Spec {
+        names: &["strncpy"],
+        what: "strncpy",
+        kind: Kind::Exact,
+        text: "char *NAME(char *restrict d, const char *restrict s, size_t n) { size_t i = 0; \
+               for (; i != n && s[i]; i++) d[i] = s[i]; for (; i != n; i++) d[i] = 0; return d; }",
+    },
+    Spec {
+        names: &["strcat"],
+        what: "strcat",
+        kind: Kind::Exact,
+        text: "char *NAME(char *restrict d, const char *restrict s) { size_t i = 0, j = 0; while (d[i]) i++; \
+               for (;;) { char c = s[j]; d[i + j] = c; if (!c) break; j++; } return d; }",
+    },
+    Spec {
+        names: &["strncat"],
+        what: "strncat",
+        kind: Kind::Exact,
+        text: "char *NAME(char *restrict d, const char *restrict s, size_t n) { size_t i = 0, j = 0; \
+               while (d[i]) i++; for (; j != n && s[j]; j++) d[i + j] = s[j]; d[i + j] = 0; return d; }",
+    },
+    Spec {
         names: &["strchr"],
         what: "strchr",
         kind: Kind::Exact,
         text: "char *NAME(const char *s, int c) { for (;; s++) { if (*s == (char)c) return (char *)s; \
                if (!*s) return 0; } }",
+    },
+    Spec {
+        names: &["strrchr"],
+        what: "strrchr",
+        kind: Kind::Exact,
+        text: "char *NAME(const char *s, int c) { const char *r = 0; for (;; s++) { if (*s == (char)c) r = s; \
+               if (!*s) return (char *)r; } }",
+    },
+    Spec {
+        names: &["strnlen"],
+        what: "strnlen",
+        kind: Kind::Exact,
+        text: "size_t NAME(const char *s, size_t n) { size_t i = 0; while (i != n && s[i]) i++; return i; }",
     },
     Spec {
         names: &["memchr"],

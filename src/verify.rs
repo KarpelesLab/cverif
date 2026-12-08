@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod ct_hooks;
 mod loops;
+mod qualify;
 mod recursion;
 use ct_hooks::{ct_event, ct_helper};
 
@@ -522,9 +523,9 @@ struct Job<'a> {
     /// Library routines the image has code for and no source, whose meaning some path relied
     /// on (see `library`).
     lib_used: std::cell::RefCell<BTreeSet<String>>,
-    /// Library routines whose meaning some path took from their names where the call reached
-    /// no code verified against it (see `library_meaning`).
-    lib_unverified: std::cell::RefCell<BTreeSet<String>>,
+    /// A binary call was given the meaning of a routine whose code is not in the input, as
+    /// `CEnv::unlinked_as_library` has it (see `HYPOTHETICAL`).
+    hypothetical: std::cell::Cell<bool>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -4083,9 +4084,8 @@ fn is_followed_switch_helper(name: &str) -> bool {
 /// the image has the routine's code, the call is followed like a jump into the caller and its
 /// instructions are executed on the caller's path (see `is_followed_switch_helper`): what the
 /// dispatch does is what the code does, never what the name promises.  Without the code,
-/// only under `c::exec::UNLINKED_LIBRARY_MEANING`, as what its name says (and the result
-/// says so, see `library_meaning`); otherwise nothing says where the call continues, and the
-/// function is not verified.
+/// nothing says where the call continues, and the function is not verified (`library_meaning`
+/// holds only where the code is there, which is then followed before this is reached).
 fn unlinked_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
     if !name.starts_with("__gnu_thumb1_case_") {
         return Ok(false);
@@ -6456,6 +6456,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         "binary calls {name}, whose code is not in the input, for what the source does itself"
                     ))
                 };
+                // (A routine of the atomic library the source makes no call of, whose code
+                // is not here: nothing says what the call does.)
+                if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && !meaning
+                    && atomic_routine(&name).is_some()
+                    && !job.prog.funcs.iter().any(|f| *f.name == *name && f.body.is_some())
+                {
+                    return Err(no_code(&name));
+                }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && meaning
                     && model_atomic_call(
@@ -6752,8 +6761,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ev.library {
                     note_meaning(job, &entry);
                 }
+                // (Read again with the calls of routines the input has no code of taken for
+                // the library's, see `verify_attempt`: a call of one the binary makes is one
+                // whatever the source made of it may rest on, so the result is no proof.)
+                if job.env.unlinked_as_library && job.env.lib_unresolved.contains(&entry) {
+                    job.hypothetical.set(true);
+                }
                 if let Some(ct) = &job.ct {
-                    ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name);
+                    ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name, &entry);
                 }
                 if ev.keeps_world {
                     // (World memory as it was, on both sides.)
@@ -8140,9 +8155,8 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
 /// source means (see `c::idioms` for why), where the library function computes what the C
 /// standard says.  The result rests on the function's code in the image, verified against the
 /// function's text (`library::SPECS`, listed among what the result rests on as for any call
-/// of it).  Without it (an object file), only under `c::exec::UNLINKED_LIBRARY_MEANING`, and
-/// the result names it; otherwise the call the binary makes is one of an unknown function,
-/// which no loop of the source is.
+/// of it).  Without it (an object file), the call the binary makes is one of an unknown
+/// function, which no loop of the source is.
 ///
 /// Returns the outcome (a proof, else a bound, if either rewriting gives one) and the effort
 /// spent on the attempts it does not come from (milliseconds, solver calls, conflicts, work);
@@ -8155,7 +8169,7 @@ fn idiom_attempt(
     opts: &Options,
 ) -> Option<(Option<FuncOutcome>, Effort)> {
     let called: Vec<&'static str> = (idiom_calls(image, env, fid, opts).into_iter())
-        .filter(|n| library_code(image, env, n) || crate::c::exec::UNLINKED_LIBRARY_MEANING)
+        .filter(|n| library_code(image, env, n))
         .collect();
     let want = crate::c::idioms::rewritable(prog, &called);
     if want.is_empty() {
@@ -8208,13 +8222,6 @@ fn idiom_attempt(
     }
     if !tried {
         return None;
-    }
-    if let Some(o2) = &mut best {
-        for name in want.iter().filter(|n| !library_code(image, env, n)) {
-            o2.report.assumes.push(format!(
-                "{name} does what its name says (no code of it verified against that in the input)"
-            ));
-        }
     }
     Some((best, spent))
 }
@@ -8482,8 +8489,19 @@ fn verify_following(
             let o = settle(o, unsettled, &mut spent);
             return finish(with_culprit(o, &first_why), spent);
         };
+        let why_now = CULPRIT_WHY.with(|w| w.borrow_mut().take());
+        // A call the binary makes to a routine whose code is not in the input, for what the
+        // source does itself: no callee the source follows changes that, and nothing is
+        // proved (rather than the budget spent following them).
+        if let Some(why) = why_now.as_ref().filter(|w| NO_CODE.iter().any(|n| w.contains(n))) {
+            let mut o = o;
+            o.report.status = Status::Unsupported(why.split(" for ").next().unwrap_or(why).to_string());
+            o.cov.clear();
+            o.bytes.clear();
+            return finish(o, spent);
+        }
         if first_why.is_none() {
-            first_why = CULPRIT_WHY.with(|w| w.borrow_mut().take());
+            first_why = why_now;
         }
         if unsettled.is_none() && GAVE_UP.with(|g| g.get()) {
             unsettled = Some(opaque.clone());
@@ -8629,6 +8647,10 @@ const CALLS_COMPARED: &str = "; calls compared first: ";
 fn argument_differed(status: &Status) -> bool {
     matches!(status, Status::Bounded(d) if d.split(CALLS_COMPARED).nth(1).is_some_and(|w| w.starts_with("argument ")))
 }
+
+/// What the reason of a failure says where the binary calls a routine whose code is not in
+/// the input for what the source does (see `verify_modular`).
+const NO_CODE: [&str; 2] = ["and the input has no code of", "whose code is not in the input"];
 
 /// Callees followed one after the other before every callee is followed.
 const MODULAR_RETRIES: usize = 6;
@@ -9115,7 +9137,7 @@ fn verify_attempt(
         acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
-        lib_unverified: Default::default(),
+        hypothetical: Default::default(),
         call_map: Default::default(),
         result_unused,
         rt: Default::default(),
@@ -9596,6 +9618,39 @@ fn verify_attempt(
             prog.globals[g as usize].name
         ));
     }
+    // A difference found where the source called a function of the C library whose code the
+    // input lacks (an object file not linked with it): read as a call of an unknown function,
+    // which is all the input says of it, while the compiler may have relied on what the
+    // library promises (a value kept across `strncpy` past the bytes it writes).  Read again
+    // with those calls taken for the library's on both sides: a difference that is still
+    // there is one under what the library promises, which is the most a compiler may rely
+    // on, and stands; otherwise no difference is shown, and nothing is proved.
+    if let Status::Mismatch(why) = &out.report.status
+        && !ctx.unlinked_library.is_empty()
+        && !env.unlinked_as_library
+    {
+        let mut as_library = env.clone();
+        as_library.unlinked_as_library = true;
+        let again = verify_function(prog, image, &as_library, fid, opts);
+        let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
+        if let Status::Mismatch(_) = &again.report.status {
+            out.report.status = again.report.status;
+        } else if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied {
+            // The source's calls read as the library's (what the standard says they mean),
+            // and no binary call relied on code that is not here (the binary made none of
+            // them: it did the work itself): a result like any other.
+            out.report = again.report;
+            out.cov = again.cov;
+            out.bytes = again.bytes;
+        } else {
+            let names: Vec<&str> = ctx.unlinked_library.iter().map(|n| n.as_str()).collect();
+            out.report.status = Status::Inconclusive(format!(
+                "{why}; the binary may rely on what the C library promises of {}, whose code is not in the input",
+                names.join(", ")
+            ));
+        }
+        why_mismatch = None;
+    }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
         out.cov.clear();
@@ -9738,15 +9793,13 @@ fn verify_attempt(
         let name = copy_name(&prog.funcs[env.copies[&a] as usize].name, a);
         out.report.modulo.push((name, String::new()));
     }
+    if job.hypothetical.get() {
+        out.report.assumes.push(HYPOTHETICAL.into());
+    }
     for name in job.lib_used.borrow().iter() {
         if !out.report.modulo.iter().any(|m| m.0 == *name) && *name != *prog.funcs[fid as usize].name {
             out.report.modulo.push((name.clone(), String::new()));
         }
-    }
-    for name in job.lib_unverified.borrow().iter() {
-        out.report.assumes.push(format!(
-            "{name} does what its name says (no code of it verified against that in the input)"
-        ));
     }
     for name in job.one_name_used.borrow().iter() {
         out.report.assumes.push(format!(
@@ -10432,12 +10485,15 @@ const TRIAL_WORK: u64 = 100_000;
 
 /// The binary's call of `name` was given the meaning of the library routine of that name
 /// (see `library_meaning`): the result rests on the routine's code, where it is a routine of
-/// the image, and names the meaning where no code verified against it is in the input.
+/// the image.  (The program's own definition is settled by `library_contracts`.)
 fn note_meaning(job: &Job, name: &str) {
     if library_code(job.image, job.env, name) {
         job.lib_used.borrow_mut().insert(name.to_string());
-    } else if !library_verified(job, name) {
-        job.lib_unverified.borrow_mut().insert(name.to_string());
+    } else if job.env.unlinked_as_library && !library_verified(job, name) {
+        // (Only under `CEnv::unlinked_as_library`, whose results are never proofs: see
+        // `HYPOTHETICAL`.  Anywhere else the meaning is not given: `library_meaning`, and the
+        // source's reading of the call, `CEnv::library_here`.)
+        job.hypothetical.set(true);
     }
 }
 
@@ -10453,15 +10509,27 @@ fn library_verified(job: &Job, name: &str) -> bool {
 /// Where the call reaches code that is verified against that meaning: a routine of the image
 /// without source (`library_code`, verified by `library_routines`), or the program's own
 /// definition its callers take for the library's (`CEnv::is_library`, verified by
-/// `library_contract`).
+/// `library_contract`, or the code its calls reach by `qualify`).
 ///
-/// Elsewhere (no code: an object file; or the program's own definition of the name, which is
-/// verified against its source and not against the name), only under
-/// `c::exec::UNLINKED_LIBRARY_MEANING`, and the result names the routine among what it
-/// assumes (`note_meaning`, where the meaning is used).
+/// Nowhere else (no code: an object file; or the program's own definition of another name,
+/// which is verified against its source and not against the name): the call is a call of an
+/// unknown function, compared as a call where the source makes it, and a call the binary
+/// makes for what the source does itself (a division, a copy) is not verified.
 fn library_meaning(job: &Job, name: &str) -> bool {
-    library_verified(job, name) || crate::c::exec::UNLINKED_LIBRARY_MEANING
+    if library_verified(job, name) {
+        return true;
+    }
+    let hypothetical = job.env.unlinked_as_library && job.env.lib_unresolved.contains(name);
+    if hypothetical {
+        job.hypothetical.set(true);
+    }
+    hypothetical
 }
+
+/// What a result verified under `CEnv::unlinked_as_library` says where a binary call relied
+/// on a routine whose code is not in the input: such a result is never a proof (see
+/// `verify_attempt`), and this is never reported.
+const HYPOTHETICAL: &str = "(a routine whose code is not in the input taken for the library's)";
 
 /// Does the image have code under the name of a library routine, with no source for it in
 /// the program?  (An object file that only refers to the routine has no code to speak of.)
@@ -10580,6 +10648,21 @@ fn library_routines(
             ..opts.clone()
         };
         let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
+        // Not proved against the text (a loop of another shape: words where the text has
+        // bytes): the code against the routine's contract, by proof (see `qualify`).  Not
+        // for a constant-time claim, which the contract does not cover.
+        if !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
+            && opts.ct_spec.is_none()
+            && qualify::qualifies(
+                image,
+                known.addr,
+                &qualify::contracts_at(image, known.addr, None),
+                QUALIFY_WORK,
+            )
+        {
+            r.report.status = Status::Proved;
+            r.report.assumes.clear();
+        }
         r.cov.clear();
         r.report.library = Some(spec.what);
         r.report.detail = None;
@@ -10633,12 +10716,50 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
 /// assumption is a fact; a difference found is reported with every result that relied on the
 /// function; anything else leaves the assumption standing.  (No difference is claimed for
 /// `memcpy`, which may do as it likes with overlapping blocks.)
-fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) -> Vec<(u32, (bool, Vec<String>))> {
+fn library_contracts(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> Vec<(u32, (bool, Vec<String>))> {
     let fids = library_fids(prog, env);
-    let outcomes = library_outcomes(prog, &fids, env.aliasing, opts, true);
+    let code = library_code_of(env, &fids);
+    let outcomes = library_outcomes(prog, image, &code, &fids, env.aliasing, opts, true);
     let kept = fids.iter().copied().zip(outcomes.iter().cloned()).collect();
     record_library(prog, env, &fids, outcomes);
     kept
+}
+
+/// Where the image has code of each of `fids`: its address and those of its further copies.
+fn library_code_of(env: &CEnv, fids: &[u32]) -> HashMap<u32, Vec<u32>> {
+    (fids.iter())
+        .map(|&f| {
+            let mut at: Vec<u32> = env.func_addr.get(f as usize).copied().flatten().into_iter().collect();
+            let mut more: Vec<u32> = (env.copies.iter()).filter(|c| *c.1 == f).map(|c| *c.0).collect();
+            more.sort_unstable();
+            at.extend(more);
+            (f, at)
+        })
+        .collect()
+}
+
+/// Work units for proving that a routine of the image meets a library contract (see
+/// `qualify`): bounded in work, not in time, so that the outcome does not depend on the
+/// machine's load.
+const QUALIFY_WORK: u64 = 200_000;
+
+/// Is the code of the program's library function `fid` at every address the image has it
+/// (`at`) proved to meet the contract of the library function of its name (see `qualify`)?
+///
+/// Why that settles what `library_contract` settles.  The callers of the function were
+/// compiled for the library's meaning, and their calls are compared as the library's (see
+/// `CEnv::is_library`): what the binary's call does is what the code at the address it calls
+/// does, and that code is proved here to do what the library's function does for every
+/// argument the library's contract covers (a call outside it is undefined in the source as
+/// well).  So a caller compared under that meaning does in the binary what the comparison
+/// says, whatever the definition's source is.
+fn library_qualified(prog: &Program, image: &Image, fid: u32, at: &[u32]) -> bool {
+    let name = &*prog.funcs[fid as usize].name;
+    !at.is_empty()
+        && at.iter().all(|&a| {
+            let contracts = qualify::contracts_at(image, a, Some(name));
+            qualify::qualifies(image, a, &contracts, QUALIFY_WORK)
+        })
 }
 
 /// The functions `library_contracts` checks.
@@ -10652,6 +10773,8 @@ fn library_fids(prog: &Program, env: &CEnv) -> Vec<u32> {
 /// against the process-wide limit (see `Permit`).
 fn library_outcomes(
     prog: &Program,
+    image: &Image,
+    code: &HashMap<u32, Vec<u32>>,
     fids: &[u32],
     aliasing: crate::c::exec::Aliasing,
     opts: &Options,
@@ -10677,7 +10800,7 @@ fn library_outcomes(
             known_library: None,
             ..opts.clone()
         };
-        let mut computed = library_outcomes(prog, &rest, aliasing, &fresh, permits).into_iter();
+        let mut computed = library_outcomes(prog, image, code, &rest, aliasing, &fresh, permits).into_iter();
         return (fids.iter())
             .map(|&f| reuse(f).unwrap_or_else(|| computed.next().unwrap_or_default()))
             .collect();
@@ -10694,14 +10817,21 @@ fn library_outcomes(
         _ => None,
     };
     run_jobs_with(fids, opts.jobs, permits, |fid| {
-        if let Some(kept) = store.as_ref().and_then(|c| c.get(fid, aliasing)) {
-            return kept;
-        }
-        let (outcome, clocked) = library_contract(prog, fid, aliasing, opts);
-        if let Some(c) = &store
-            && !clocked
-        {
-            c.put(fid, aliasing, &outcome);
+        let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
+            Some(kept) => kept,
+            None => {
+                let (outcome, clocked) = library_contract(prog, fid, aliasing, opts);
+                if let Some(c) = &store
+                    && !clocked
+                {
+                    c.put(fid, aliasing, &outcome);
+                }
+                outcome
+            }
+        };
+        // Not proved from the source: the code the binary's calls reach, against the contract.
+        if !outcome.0 && library_qualified(prog, image, fid, code.get(&fid).map_or(&[], |v| v.as_slice())) {
+            return (true, Vec::new());
         }
         outcome
     })
@@ -10759,19 +10889,13 @@ fn settle_library(r: &mut FuncReport, env: &CEnv) {
 /// A result whose calls were compared as those of the library function of the name, where
 /// the program's own definition was not proved to be that function (`what`, from
 /// `library_assumption`): the result rests on a meaning no code was verified to have, which
-/// it names; it stands only under `UNPROVED_LIBRARY_DEFINITIONS`.
+/// it names; it is not established.
 fn unsettled_library(r: &mut FuncReport, what: String) {
-    if !UNPROVED_LIBRARY_DEFINITIONS && matches!(r.status, Status::Proved | Status::Bounded(_)) {
+    if matches!(r.status, Status::Proved | Status::Bounded(_)) {
         r.status = Status::Inconclusive(format!("rests on {what}"));
     }
     r.assumes.push(what);
 }
-
-/// Whether a result that compared calls of the program's own `memcpy` (`memmove`, `memset`,
-/// `strlen`) as the library's, where the definition was not proved to be the library's
-/// function, stands, naming that (see `unsettled_library`).  Without it, such a result is
-/// not established.
-const UNPROVED_LIBRARY_DEFINITIONS: bool = true;
 
 /// Whether the program's function `fid` is proved to be one of the library's reference
 /// routines of its name, and if not, how it differs from them; and whether a time limit
@@ -10981,9 +11105,12 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     if pending.is_empty() {
         return;
     }
+    // (The library contracts are not settled yet: what a trial rests on of them is the
+    // result's to state, not the trial's to judge.)
     let trial = Options {
         only: Vec::new(),
         work_limit: opts.work_limit.min(TRIAL_WORK),
+        defer_library: true,
         ..opts.clone()
     };
     // Per function: the candidates the short trial finds to be the function, and those it
@@ -11521,9 +11648,11 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let mut settled: Vec<(u32, (bool, Vec<String>))> = Vec::new();
     let concurrent = defer_library && opts.jobs != 1;
     if !defer_library {
-        settled = library_contracts(prog, &mut env, opts);
+        settled = library_contracts(prog, image, &mut env, opts);
     }
-    let first = (defer_library && !concurrent).then(|| library_outcomes(prog, &library, library_aliasing, opts, true));
+    let library_code_at = library_code_of(&env, &library);
+    let first = (defer_library && !concurrent)
+        .then(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true));
     crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
         env.replaceable = (prog.funcs.iter().zip(&events))
@@ -11598,9 +11727,12 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     bind_clones(prog, image, &mut env);
     // A clone that is the function under no interface tried stays what it was before:
     // code its callers follow, with no verdict of its own.
+    // (The library contracts may not be settled yet: what a trial rests on of them is the
+    // result's to state, not the trial's to judge.)
     let trial = Options {
         only: Vec::new(),
         work_limit: opts.work_limit.min(TRIAL_WORK),
+        defer_library: true,
         ..opts.clone()
     };
     let mut bound: Vec<u32> = env.clones.keys().copied().collect();
@@ -11768,7 +11900,9 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         None => code_size(image, &env, fid) as u64,
     };
     let (mut outs, contracts) = std::thread::scope(|s| {
-        let contracts = concurrent.then(|| s.spawn(|| library_outcomes(prog, &library, library_aliasing, opts, false)));
+        let contracts = concurrent.then(|| {
+            s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
+        });
         let outs = run_largest_first(&todo, opts.jobs, estimate, one);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts.or(first))

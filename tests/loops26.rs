@@ -21,6 +21,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -243,7 +245,7 @@ fn build(tag: &str, c: &str, asm: &str) -> Option<(PathBuf, PathBuf)> {
 
 /// The verdict on `f` of `obj` against `src`, cutting at joins or not.
 fn check(obj: &Path, src: &Path, joins: bool) -> Status {
-    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let image = cverif::inputs::load(&minilib::read(obj), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &copts).expect("parse C");
     let mut opts = Options::default();
@@ -252,7 +254,10 @@ fn check(obj: &Path, src: &Path, joins: bool) -> Status {
     opts.jobs = 1;
     opts.joins = joins;
     opts.only = vec!["f".to_string()];
-    let r = verify(&prog, &image, &opts);
+    let mut r = verify(&prog, &image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     let f = r.funcs.iter().find(|f| f.name == "f").expect("f verified");
     f.status.clone()
 }

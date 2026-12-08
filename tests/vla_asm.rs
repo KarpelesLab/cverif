@@ -8,6 +8,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -137,7 +139,7 @@ fn check_with(obj: &Path, src: &Path, strict_stack: bool) -> Report {
 }
 
 fn check_limit(obj: &Path, src: &Path, strict_stack: bool, work_limit: u64) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -151,7 +153,11 @@ fn check_limit(obj: &Path, src: &Path, strict_stack: bool, work_limit: u64) -> R
                 built
             };
             opts.limits.strict_stack = strict_stack;
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

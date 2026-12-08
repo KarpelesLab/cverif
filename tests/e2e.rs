@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -79,7 +81,11 @@ fn check(image: Image, src: &Path) -> Report {
                 built.time_limit = Duration::from_secs(900);
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -87,7 +93,7 @@ fn check(image: Image, src: &Path) -> Report {
 }
 
 fn check_obj(obj: &Path, src: &Path) -> Report {
-    check(Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF"), src)
+    check(Image::from_elf(&minilib::read(obj)).expect("load ELF"), src)
 }
 
 fn describe(r: &Report) -> String {
@@ -737,7 +743,7 @@ fn coverage_outputs() {
     }
     let src = corpus("mutants.c");
     let obj = compile(&src, "-O2", &["-DMUTANT=7"]);
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+    let image = Image::from_elf(&minilib::read(&obj)).unwrap();
     let r = check_obj(&obj, &src);
     assert!(r.has_mismatch());
 

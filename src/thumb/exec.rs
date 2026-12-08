@@ -328,6 +328,10 @@ pub struct Machine {
     pub asm_range: (u32, u32),
     /// How often each instruction was executed, when counted.
     pub visits: Option<std::collections::HashMap<u32, u32>>,
+    /// Every data access the code makes on the path, in order, when recorded: (address, size
+    /// in bytes, a store).  Only complete without merged regions (`Ctx::merge` off): the
+    /// accesses of a side run on a copy of the machine are not carried over.
+    pub accesses: Option<Vec<(T, u8, bool)>>,
     /// Address of the instruction being executed (of the call, at an `Exit::Call`).
     pub at: u32,
     /// Constant-time obligations of the function being verified (see `crate::ct`).
@@ -1185,6 +1189,7 @@ impl Machine {
             skip_stop: false,
             dag_ret: None,
             visits: None,
+            accesses: None,
             at: entry & !1,
             ct: None,
         }
@@ -2516,6 +2521,9 @@ impl Machine {
         self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
             format!("the address of a {size}-byte load depends on secrets")
         });
+        if let Some(acc) = &mut self.accesses {
+            acc.push((addr, size, false));
+        }
         if let Some(r) = self.remap.clone() {
             let (addr, io) = self.remapped(ctx, &r, addr, size);
             if io {
@@ -2565,6 +2573,9 @@ impl Machine {
         self.ct_require(ctx, addr, crate::ct::Show::Value, &|| {
             format!("the address of a {size}-byte store depends on secrets")
         });
+        if let Some(acc) = &mut self.accesses {
+            acc.push((addr, size, true));
+        }
         let mut addr = addr;
         if let Some(r) = self.remap.clone() {
             let (a, io) = self.remapped(ctx, &r, addr, size);

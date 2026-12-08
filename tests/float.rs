@@ -8,6 +8,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -233,7 +235,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 
 /// `check_obj` with or without the `no-snan` assumption.
 fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     // Term construction recurses deeply; use a generous stack like the CLI does.
     std::thread::Builder::new()
@@ -246,7 +248,11 @@ fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
                 built.no_snan = no_snan;
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -323,8 +329,13 @@ impl Toolchain {
             let unrolled = |f: &cverif::verify::FuncReport| {
                 matches!(f.status, Status::Bounded(_)) && self.cc == CLANG && UNROLLED.contains(&f.name.as_str())
             };
+            // (Nor a call of a routine of the mathematical library, which the object is not
+            // linked with: nothing says what it does, see `support/minilib.rs`.)
+            let unlinked = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Unsupported(m) if m.contains("whose code is not in the input"));
             assert!(
-                r.funcs.iter().all(|f| f.status == Status::Proved || unrolled(f)),
+                r.funcs
+                    .iter()
+                    .all(|f| f.status == Status::Proved || unrolled(f) || unlinked(f)),
                 "{ctx}: unexpected results\n{}",
                 describe(&r)
             );
@@ -343,24 +354,47 @@ impl Toolchain {
             return;
         }
         let src = corpus(file);
+        // (A function whose binary calls a routine of the mathematical library, which the
+        // object is not linked with, is not verified: nothing says what the call does.)
+        let unlinked = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Unsupported(m) if m.contains("whose code is not in the input"));
         for level in levels {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             assert!(
-                r.funcs.iter().all(|f| f.status == Status::Proved) && r.data_issues.is_empty(),
+                r.funcs.iter().all(|f| f.status == Status::Proved || unlinked(f)) && r.data_issues.is_empty(),
                 "{file} {} {level}: the original is not proved\n{}",
                 self.name,
                 describe(&r)
             );
+            let skipped: Vec<String> = r.funcs.iter().filter(|f| unlinked(f)).map(|f| f.name.clone()).collect();
             for &(n, func) in mutants {
+                if skipped.iter().any(|s| s == func) {
+                    continue;
+                }
                 let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
                 let ctx = format!("{file} mutant {n} ({func}) with {} at {level}", self.name);
-                assert!(r.has_mismatch(), "{ctx} was not detected\n{}", describe(&r));
+                // (Or, where the change makes the binary call a routine of the mathematical
+                // library, not verified.)
+                let victim_unlinked = r.funcs.iter().any(|f| f.name == func && unlinked(f));
+                assert!(
+                    r.has_mismatch() || victim_unlinked,
+                    "{ctx} was not detected\n{}",
+                    describe(&r)
+                );
                 for f in &r.funcs {
                     if f.name == func {
                         let data = !r.data_issues.is_empty();
-                        assert!(matches!(f.status, Status::Mismatch(_)) || data, "{ctx}: {:?}", f.status);
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)) || data || unlinked(f),
+                            "{ctx}: {:?}",
+                            f.status
+                        );
                     } else {
-                        assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                        assert!(
+                            f.status == Status::Proved || unlinked(f),
+                            "{ctx}: {} should be unaffected: {:?}",
+                            f.name,
+                            f.status
+                        );
                     }
                 }
             }
@@ -551,7 +585,7 @@ fn contraction_is_not_proved() {
 /// compiler its records name decides whether floating-point expressions may be contracted
 /// (GCC's default `fast` in the GNU modes, clang's `on`), unless `contract` says.
 fn check_obj_for_image(obj: &Path, src: &Path, contract: Option<cverif::c::FpContract>) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -561,7 +595,11 @@ fn check_obj_for_image(obj: &Path, src: &Path, contract: Option<cverif::c::FpCon
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let mut opts = Options::default();
             opts.time_limit = Duration::from_secs(10);
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()

@@ -12,6 +12,8 @@
 //!
 //! The test skips itself when `arm-none-eabi-gcc` or `qemu-system-arm` is not installed.
 
+#[path = "support/minilib.rs"]
+mod minilib;
 use cverif::image::Image;
 use cverif::sym::{Ctx, Limits};
 use cverif::term::{Env, Node, T};
@@ -470,7 +472,7 @@ fn vfp_semantics_match_qemu() {
     let elf = build(&dir, &inputs);
     let results = run_qemu(&elf);
     assert_eq!(results.len(), CASES.len() * VECTORS, "QEMU printed too little");
-    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).unwrap();
+    let image = Image::from_elf(&minilib::read(&elf)).unwrap();
     let mut failures = Vec::new();
     for (k, body) in CASES.iter().enumerate() {
         let entry = image

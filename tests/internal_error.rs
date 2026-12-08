@@ -3,6 +3,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -200,7 +202,7 @@ fn helper_verify_then_fail() {
     )
     .is_some();
     if built {
-        let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
+        let image = cverif::inputs::load(&minilib::read(&obj), 0, &[], &[], None).unwrap();
         let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).unwrap();
         let opts = {
             let mut built = cverif::verify::Options::default();

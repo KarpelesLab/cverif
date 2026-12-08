@@ -433,9 +433,9 @@ fn absolute_values_called_by_a_freestanding_unit() {
         assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
         assert_eq!(ct(func(&r, "ct_abs")), "violation", "{d}");
     }
-    // Without the routines in the image (an object file): a result that takes the call for
-    // the absolute value says that it rests on the name, and the secret may not be given to
-    // an `abs` that is not here.
+    // Without the routines in the image (an object file): the calls are calls of external
+    // functions, compared as the calls the source makes (with their arguments), and nothing
+    // is taken from the names; the secret may not be given to an `abs` that is not here.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
     let obj = dir.join(format!("absuse-{}.o", std::process::id()));
     if run(Command::new("arm-none-eabi-gcc")
@@ -446,14 +446,9 @@ fn absolute_values_called_by_a_freestanding_unit() {
     {
         let r = check(&obj);
         let d = describe(&r);
-        for (f, what) in [("sum2", "abs"), ("lsum", "labs"), ("lla", "llabs")] {
+        for f in ["sum2", "lsum", "lla"] {
             assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
-            let named = format!("{what} does what its name says");
-            assert!(
-                func(&r, f).assumes.iter().any(|a| a.starts_with(&named)),
-                "{f}: {:?}",
-                func(&r, f).assumes
-            );
+            assert!(func(&r, f).assumes.is_empty(), "{f}: {:?}", func(&r, f).assumes);
         }
         assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
     }
@@ -514,20 +509,13 @@ fn loops_the_binary_makes_library_calls_of() {
             assert!(func(&r, f).assumes.is_empty(), "{cpu} {f}:\n{d}");
             assert_eq!(rests_on(&r, f, routine), "PROVED", "{cpu} {f}:\n{d}");
         }
-        // An object file has no code of them: a result that takes the call for the loop
-        // says that it rests on the name.
+        // An object file has no code of them: the call is one of an external function,
+        // which no loop of the source is.
         if let Some(obj) = object(cpu, file) {
             let r = check(&obj, 0, true);
             let d = describe(&r);
             for f in ["USBD_GetString", "count"] {
-                let named = func(&r, f)
-                    .assumes
-                    .iter()
-                    .any(|a| a.starts_with("strlen does what its name says"));
-                assert!(
-                    func(&r, f).status != Status::Proved || named,
-                    "{cpu} {f} in an object file:\n{d}"
-                );
+                assert_ne!(func(&r, f).status, Status::Proved, "{cpu} {f} in an object file:\n{d}");
             }
         }
         // The source's loop stops at '\n', or after 64 bytes; the fill stores 1, the index,
@@ -576,8 +564,7 @@ fn loops_the_binary_makes_library_calls_of() {
 /// libgcc's switch dispatcher (`__gnu_thumb1_case_uqi`) is followed as code: its
 /// instructions run on the caller's path, so one that does more than dispatch (here, clears
 /// a global the caller reads back) is a difference in the caller, not trusted by its name.
-/// An object file that is not linked has no code for it: the caller is not verified, or
-/// (`UNLINKED_LIBRARY_MEANING`) says that it rests on the name.
+/// An object file that is not linked has no code for it: the caller is not verified.
 #[test]
 fn switch_dispatchers_are_code_not_names() {
     let cpu = "cortex-m0plus";
@@ -608,8 +595,7 @@ fn switch_dispatchers_are_code_not_names() {
     }
     let r = check(&obj, "switch.c");
     let d = describe(&r);
-    let named = (func(&r, "sw").assumes.iter()).any(|a| a.starts_with("__gnu_thumb1_case_uqi does what its name says"));
-    assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)) || named, "{d}");
+    assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)), "{d}");
 }
 
 /// A fortified copy (`__memcpy_chk`, what `memcpy` becomes under `_FORTIFY_SOURCE`) where the
@@ -701,4 +687,108 @@ fn memory_routines_given_secrets_are_checked() {
     let d = describe(&r);
     assert_eq!(ct(func(&r, "memcpy")), "violation", "{d}");
     assert_eq!(ct(func(&r, "ct_copy")), "violation", "{d}");
+}
+
+/// Link `units` (file, flags: each built with exactly the flags given) with `link.ld` and
+/// libgcc for `cpu`.
+fn link_plain(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uniq = format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let mcpu = format!("-mcpu={cpu}");
+    let mut objs = Vec::new();
+    for (i, (f, flags)) in units.iter().enumerate() {
+        let o = dir.join(format!("{tag}-{cpu}-{i}-{uniq}.o"));
+        if !run(Command::new("arm-none-eabi-gcc")
+            .args([&mcpu, "-mthumb", "-Os", "-c"])
+            .args(*flags)
+            .arg(corpus(f))
+            .arg("-o")
+            .arg(&o))
+        {
+            return None;
+        }
+        objs.push(o);
+    }
+    let out = dir.join(format!("{tag}-{cpu}-{uniq}.elf"));
+    if !run(Command::new("arm-none-eabi-gcc")
+        .args([&mcpu, "-mthumb", "-nostdlib"])
+        .arg(format!("-Wl,-T,{}", corpus("link.ld").display()))
+        .args(&objs)
+        .arg("-o")
+        .arg(&out)
+        .arg("-lgcc"))
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// Memory routines proved to meet the C library's contracts by their code (see
+/// `verify::qualify`), where it does not have the shape of the plain loops cverif's texts
+/// have: the program's own `memcpy`, `memmove` and `memset` a word at a time where the blocks
+/// are aligned (MicroPython's `string0.c`), and a `strlen` of the image (its source not
+/// given) that reads a word at a time.  Their callers, compiled for the library's meaning of
+/// the names, are proved and rest on nothing else.  A `memcpy` that stores past the block or
+/// copies a byte too few for one length, a `memset` that fills a byte too many, and a
+/// `strlen` that reads the word after the terminator's, stores to the string, or is one
+/// too many for one length, leave their callers unproved.
+#[test]
+fn routines_qualified_by_proof() {
+    let srcs = [corpus("qual_use.c"), corpus("qual_lib.c")];
+    let lib_flags: &[&str] = &["-ffreestanding", "-fno-tree-loop-distribute-patterns"];
+    let str_flags: &[&str] = &["-ffreestanding", "-fno-builtin"];
+    let check2 = |elf: &Path, mutant: u32| -> Report {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.defines.push(("MUTANT".into(), mutant.to_string()));
+        let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        verify(&prog, &image, &opts)
+    };
+    let callers = ["copy_rec", "copy_n", "move_n", "clear_rec", "fill_n", "len_plus"];
+    for cpu in ["cortex-m4", "cortex-m0plus"] {
+        let build = |lib: u32, wstr: u32| {
+            let (l, w) = (format!("-DMUTANT={lib}"), format!("-DMUTANT={wstr}"));
+            let lib: Vec<&str> = lib_flags.iter().copied().chain([l.as_str()]).collect();
+            let st: Vec<&str> = str_flags.iter().copied().chain([w.as_str()]).collect();
+            link_plain(
+                "qual",
+                cpu,
+                &[("qual_use.c", &[]), ("qual_lib.c", &lib), ("wstrlen.c", &st)],
+            )
+        };
+        let Some(good) = build(0, 0) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            return;
+        };
+        let r = check2(&good, 0);
+        let d = describe(&r);
+        for f in callers {
+            assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
+            assert!(func(&r, f).assumes.is_empty(), "{cpu} {f}:\n{d}");
+        }
+        assert_eq!(func(&r, "strlen").status, Status::Proved, "{cpu}:\n{d}");
+        assert_eq!(rests_on(&r, "len_plus", "strlen"), "PROVED", "{cpu}:\n{d}");
+        for (lib, wstr, victims) in [
+            (1, 0, &["copy_rec", "copy_n", "move_n"][..]),
+            (2, 0, &["copy_rec", "copy_n"][..]),
+            (3, 0, &["fill_n"][..]),
+            (0, 4, &["len_plus"][..]),
+            (0, 5, &["len_plus"][..]),
+            (0, 6, &["len_plus"][..]),
+        ] {
+            let Some(elf) = build(lib, wstr) else { return };
+            let r = check2(&elf, lib);
+            let d = describe(&r);
+            for f in victims {
+                let st = &func(&r, f).status;
+                let proved = *st == Status::Proved && func(&r, f).unconditional;
+                assert!(!proved, "{cpu} mutant {lib}/{wstr}: {f} proved:\n{d}");
+            }
+        }
+    }
 }

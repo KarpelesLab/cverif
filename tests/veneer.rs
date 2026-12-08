@@ -11,6 +11,8 @@
 //!
 //! The tests skip themselves when the cross toolchain is not installed.
 
+#[path = "support/minilib.rs"]
+mod minilib;
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
@@ -157,7 +159,7 @@ fn link(callee: &str, veneer: &str, global: bool) -> Image {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&elf)).expect("load ELF");
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&elf);
     image
@@ -180,7 +182,10 @@ fn check(image: &Image) -> Report {
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 2;
-    let r = verify(&prog, image, &opts);
+    let mut r = verify(&prog, image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     let _ = std::fs::remove_file(&src);
     r
 }

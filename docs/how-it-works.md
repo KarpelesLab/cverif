@@ -762,9 +762,8 @@ in short, nothing the loop writes is read by its test, and the test reads consec
 A loop that stops at another byte, after a bound, or stores anything else is not
 rewritten, and the binary's call remains a difference. The calls are then the library's: in
 a hosted program, the C standard's; in a freestanding one the result rests on the image's
-routine (verified against its contract, see below) or, in an object file, says
-`(assuming the library's strlen returns the length of the string (freestanding))` (or that
-`memset` does what the C standard says). A program that defines `strlen` or `memset` itself
+routine (verified against its contract, see below); in an object file that has no code of
+it, the binary's call is one of an unknown function, which no loop of the source is. A program that defines `strlen` or `memset` itself
 has none of its loops rewritten into calls of it.
 
 ### A program's own `memcpy`, `memmove`, `memset` and `strlen`
@@ -1460,18 +1459,41 @@ library trusted: __aeabi_fadd (1052 bytes) (results that rest on these names res
 * A routine cverif models at call sites but has no contract text for (soft-float
   arithmetic, 64-bit division) is listed as trusted, with its size.
 
-What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts)
-and library functions written as loops over bytes (the size-optimised C libraries).  Not
-proved: the division routines (libgcc's and compiler-rt's unrolled shift-and-subtract code
-against the quotient is beyond the solver), 64-bit multiplication on cores without a long
-multiply, and the word-at-a-time `memcpy`/`memset`/`strlen` of speed-optimised C libraries,
-whose loops do not pair with a loop over bytes.  `strcmp`, `strncmp` and `memcmp` promise
-only the sign of their result: they are compared with one conforming implementation, so they
-can be proved but are never reported as different on the returned value alone.
+What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts),
+library functions written as loops over bytes (the size-optimised C libraries), and memory
+routines whose loops do not pair with a loop over bytes (below).  Not proved: the division
+routines (libgcc's and compiler-rt's unrolled shift-and-subtract code against the quotient
+is beyond the solver) and 64-bit multiplication on cores without a long multiply.
+`strcmp`, `strncmp` and `memcmp` promise only the sign of their result: they are compared
+with one conforming implementation, so they can be proved but are never reported as
+different on the returned value alone.
 
 A routine the program defines itself (its own `memcpy`) is verified against its own source
-like any function; whether that source does what the library function does is a separate
-question, answered the same way (see the `library:` line of the summary).
+like any function; whether it does what the library function does is a separate question,
+answered by its source against a plain implementation, or by its code against the contract
+(see the `library:` line of the summary).  Until it is answered, a result that compared
+calls of it as the library's is not established (`INCONCLUSIVE`, "rests on the library's
+meaning for a function the program defines").
+
+### Memory routines proved against their contracts
+
+`memcpy`, `memmove`, `memset`, their run-time ABI forms (`__aeabi_memcpy4`,
+`__aeabi_memclr`, ...) and `strlen` a word at a time (MicroPython's `string0.c`, newlib's
+wrappers that call them) are proved by their code, at the address the binary calls, against
+a contract that states what a caller observes (`src/verify/qualify.rs`): the value returned,
+every byte of memory afterwards (the copy, the fill, nothing for `strlen`), the registers the
+callee keeps, and which memory it may touch at all: stores only into the destination block;
+loads only of bytes in an aligned word that holds a byte of the source block (of the string,
+its terminator included, for `strlen`, so that a word read past the terminator is allowed and
+nothing past that word is).  The code is run from its entry with every input unknown, and
+each loop is proved by induction over an invariant whose iteration count is unknown: the
+registers a step moves by a constant, the range of the destination given its final contents
+so far, and facts (a pointer does not pass an end; every byte of the string before it is
+non-zero) kept only where they hold at the first arrival and after any step.  A routine that
+stores one byte more, gets one length wrong, or reads a word past the string is not proved,
+and neither is what rests on it.  The name only says which contract to try; one routine
+with several names is proved against the contract of each (the plain `__aeabi_memcpy` for
+`__aeabi_memcpy4` at the same address).
 
 The name only proposes which contract to check; the meaning is given to a call only where it
 reaches code that is checked against it, and every meaning counts: a value computed for the
@@ -1482,9 +1504,13 @@ not return, a loop of the source taken for it, an entry point standing for anoth
 depend on the bytes it copies (the memory routine's code is checked as constant time for
 them).  A fortified call (`__memcpy_chk`) and a switch dispatcher (`__gnu_thumb1_case_uqi`)
 are not given a meaning at all: their code runs on the caller's path.  An object file that is
-not linked has no code for the routines it calls: a result whose binary's call relies on the
-meaning of one names it (`assuming strlen does what its name says (no code of it verified
-against that in the input)`); link the image with its libraries to have them checked.
+not linked has no code for the routines it calls: a call of one is a call of an external
+function, compared with the source's call of it (the same callee, the same arguments), which
+is all an object file says.  A binary that leaves to such a call something the source does
+itself (a copy, a division) is `UNSUPPORTED`; a difference found where the binary may rely
+on what the library promises of a function whose code is not there is shown only if it
+stands with those promises (`INCONCLUSIVE` otherwise).  Link the image with its libraries
+to have their routines checked.
 
 Thumb-1 `switch` dispatchers have no contract to state as C, because they jump into their
 caller. ARM Compiler 5 (armcc) puts the value in r3 and calls `__ARM_common_switch8` (or a

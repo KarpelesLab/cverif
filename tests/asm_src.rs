@@ -8,6 +8,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -54,7 +56,7 @@ fn build(text: &str, lang: &str, flags: &[&str]) -> Image {
     )
     .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&obj);
     image
@@ -69,7 +71,11 @@ fn check(image: &Image, c_sources: &[PathBuf], asm: &[(&str, &str)]) -> Report {
         built.asm_sources = asm.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
         built
     };
-    verify(&prog, image, &opts)
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn describe(r: &Report) -> String {
@@ -673,7 +679,7 @@ fn a_routine_whose_label_has_no_type() {
             return None;
         }
         assert!(o.status.success(), "{err}");
-        let image = Image::from_elf(&std::fs::read(&out).unwrap()).expect("load ELF");
+        let image = Image::from_elf(&minilib::read(&out)).expect("load ELF");
         for f in [&cs, &ss, &co, &so, &out] {
             let _ = std::fs::remove_file(f);
         }

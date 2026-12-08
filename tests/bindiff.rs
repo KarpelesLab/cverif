@@ -9,6 +9,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -176,7 +178,12 @@ impl Tc {
         )
         .map_err(|e| e.to_string())?;
         if out.status.success() {
-            std::fs::rename(&part, &obj).map_err(|e| e.to_string())?;
+            // With the library routines it calls, as a firmware has them (see
+            // `support/minilib.rs`).
+            let linked = part.with_extension("linked.o");
+            minilib::link(self.cc, self.flags, &part, &linked)?;
+            let _ = std::fs::remove_file(&part);
+            std::fs::rename(&linked, &obj).map_err(|e| e.to_string())?;
             Ok(obj)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).into_owned())
@@ -769,7 +776,33 @@ fn hard_float_mutants() {
     expect_mutants_found_with(GCC_M4F, "mutants_hf.c", "-O2", HF_MUTANTS);
     expect_mutants_found_with(GCC_M7, "mutants_hf.c", "-Os", HF_MUTANTS);
     expect_mutants_different_with(GCC_M7, "mutants_hf.c", "-O2", HF_MUTANTS);
-    expect_mutants_different_with(CLANG_M33, "mutants_hf.c", "-Os", HF_MUTANTS);
+    // (clang's code for a Cortex-M33 with a single-precision unit calls libgcc's routines for
+    // the doubles, which nothing verifies against what their names say: a changed function is
+    // not shown to differ from the source, only not to be the other's equal.)
+    expect_mutants_not_equivalent_with(CLANG_M33, "mutants_hf.c", "-Os", HF_MUTANTS);
+}
+
+fn expect_mutants_not_equivalent_with(tc: Tc, file: &str, level: &str, mutants: &[(u32, &str)]) {
+    if !tc.available() {
+        return;
+    }
+    let src = corpus(file);
+    let base = tc.build(&src, level, &[]);
+    for &(n, func) in mutants {
+        let c = run(&base, &tc.build(&src, level, &[&format!("-DMUTANT={n}")]), Some(&src));
+        let what = format!("{file} {level} mutant {n} ({func}) +source");
+        let f = c.func(func).unwrap_or_else(|| panic!("{what}: no such function"));
+        assert!(
+            !matches!(f.verdict, Verdict::Equivalent) || !c.data.is_empty(),
+            "{what}: taken for equivalent\n{}",
+            describe(&c)
+        );
+        assert!(
+            flagged(&c).iter().all(|&g| g == func),
+            "{what}: reported elsewhere\n{}",
+            describe(&c)
+        );
+    }
 }
 
 /// Builds that hold different NaNs (one applied `x * 1 = x` where the other multiplied):

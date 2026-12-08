@@ -19,6 +19,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -121,7 +123,7 @@ fn build_edited(edit: impl Fn(&str) -> Option<String>, tag: &str) -> Option<Path
 
 /// The function `start` verified against the unmodified source.
 fn check(obj: &Path) -> Status {
-    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let image = cverif::inputs::load(&minilib::read(obj), 0, &[], &[], None).unwrap();
     let copts = cverif::c::Options::for_image(&image);
     let prog = cverif::c::parse_files(&[corpus("emit_prelude.c")], &copts).expect("parse C");
     let opts = {

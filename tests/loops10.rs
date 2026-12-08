@@ -11,6 +11,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -96,7 +98,7 @@ impl Config {
 }
 
 fn check(obj: &Path, only: Option<&str>) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let prog = cverif::c::parse_files(&[src()], &Default::default()).expect("parse C");
     let opts = {
         let mut built = Options::default();
@@ -106,7 +108,10 @@ fn check(obj: &Path, only: Option<&str>) -> Report {
         built.only = only.map(|n| vec![n.to_string()]).unwrap_or_default();
         built
     };
-    let r = verify(&prog, &image, &opts);
+    let mut r = verify(&prog, &image, &opts);
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    r.funcs.retain(|f| f.library.is_none());
     let _ = std::fs::remove_file(obj);
     r
 }

@@ -4,6 +4,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::bv::{Prover, Verdict};
 use cverif::image::Image;
@@ -39,7 +41,7 @@ fn compile(test: &str, file: &str, level: &str) -> Image {
     )
     .expect("run gcc");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF")
+    Image::from_elf(&minilib::read(&obj)).expect("load ELF")
 }
 
 fn run(file: &str, image: &Image, opts: &Options) -> Report {

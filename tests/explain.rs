@@ -7,6 +7,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::explain::binary::{self, Budget};
 use cverif::explain::{Dag, Explanation, Names, Printer, Style};
@@ -641,7 +643,7 @@ fn compile(src: &Path, level: &str, extra: &[&str]) -> PathBuf {
 }
 
 fn load(obj: &Path) -> Image {
-    Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF")
+    Image::from_elf(&minilib::read(obj)).expect("load ELF")
 }
 
 /// Verify `only` (or everything) with a bounded effort, on a thread with a roomy stack.
@@ -661,7 +663,10 @@ fn run(obj: &Path, src: &Path, only: &[&str], dump: usize) -> (Report, Image, cv
                 built.dump = dump;
                 built
             };
-            let r = verify(&prog, &image, &opts);
+            let mut r = verify(&prog, &image, &opts);
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            r.funcs.retain(|f| f.library.is_none());
             (r, image, prog)
         })
         .unwrap()

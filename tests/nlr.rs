@@ -6,6 +6,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -54,8 +56,13 @@ fn build(src: &Path, config: &[&str], mutant: u32) -> Image {
     )
     .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    // (With the library routines it calls, as a firmware has them: see `support/minilib.rs`.)
+    let linked = obj.with_extension("linked.o");
+    let flags: Vec<&str> = config[1..].iter().copied().chain(["-mthumb"]).collect();
+    minilib::link(config[0], &flags, &obj, &linked).unwrap();
+    let image = Image::from_elf(&std::fs::read(&linked).unwrap()).expect("load ELF");
     let _ = std::fs::remove_file(&obj);
+    let _ = std::fs::remove_file(&linked);
     image
 }
 
@@ -78,7 +85,11 @@ fn check_only_with(image: &Image, src: &Path, only: &[&str], work_limit: u64) ->
         built.only = only.iter().map(|n| n.to_string()).collect();
         built
     };
-    verify(&prog, image, &opts)
+    // (The results of the library routines linked in are what the results that rest on them
+    // name, in `modulo`.)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
 }
 
 fn describe(r: &Report) -> String {

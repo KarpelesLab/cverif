@@ -9,6 +9,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -70,7 +72,7 @@ fn compile(cc: &str, src: &Path, cpu: &str, level: &str, extra: &[&str]) -> Path
 }
 
 fn check(obj: &Path, src: &Path) -> Report {
-    let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -84,7 +86,11 @@ fn check(obj: &Path, src: &Path) -> Report {
                 built.jobs = 2;
                 built
             };
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -284,7 +290,7 @@ fn json_has_lints_and_notes() {
     let src = corpus("asm_inline.c");
     let obj = compile(GCC, &src, "cortex-m3", "-O2", &[]);
     let r = check(&obj, &src);
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+    let image = Image::from_elf(&minilib::read(&obj)).unwrap();
     let j = cverif::report::json(&r, &image, "asm.o");
     assert!(j.contains("\"asm_lints\": ["), "{j}");
     assert!(j.contains("\"message\":\"inline asm could be written in C\""));
@@ -318,7 +324,7 @@ fn real_cmsis_header() {
     .unwrap();
     for cpu in ["cortex-m0", "cortex-m4"] {
         let obj = compile(GCC, &src, cpu, "-O2", &[&format!("-I{dir}")]);
-        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
         let mut copts = cverif::c::Options::default().with_target(&image);
         copts.include_dirs.push(PathBuf::from(&dir));
         let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse cmsis_gcc.h");

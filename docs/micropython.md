@@ -22,6 +22,16 @@ budget of 500000 proves a few percent more in ten times the time):
 | GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
 | clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 611 | 110 | 0 | 0 | 78.3% | 79.5% | 92 s at 4 jobs |
 
+The clang rows verify objects joined with `ld -r`: they have no code of the run-time
+library's routines, and a function whose binary leaves a copy, a clear or a division to an
+`__aeabi_*` routine the object only refers to is `UNSUPPORTED` there (a call of an external
+function is only compared with the source's call of it).  Linked as a firmware is (`main.c`
+built with GCC, whose start-up code clang refuses, newlib's and libgcc's archives for
+ARMv6-M, `--gc-sections`), the image has them: the memory routines (newlib's `__aeabi_mem*`
+wrappers around the port's own `memcpy`, `memmove` and `memset`) are proved against their
+contracts by their code, the division routines are not proved, and the functions that rest
+on them say so (`modulo __aeabi_uidiv: BOUNDED`).
+
 The two coverage columns count what
 [the coverage section](output.md#what-the-two-coverage-figures-count) says. In the
 linked GCC images about 12 KB of the proved bytes are constants in the text

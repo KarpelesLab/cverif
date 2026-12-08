@@ -13,6 +13,8 @@
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -145,7 +147,7 @@ fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report
 fn check_source(obj: &Path, src: &Path, cpu: &str, undefine: &[&str], defines: &[&str], opts: Options) -> Report {
     let src = src.to_path_buf();
     let defines: Vec<(String, String)> = defines.iter().map(|d| (d.to_string(), "1".to_string())).collect();
-    let mut image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let mut image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let core = cpu.strip_suffix("+hard").unwrap_or(cpu);
     image.profile = image.profile.declared(Some(core), None).expect("a known core");
     let undefines: Vec<String> = undefine.iter().map(|s| s.to_string()).collect();
@@ -157,7 +159,11 @@ fn check_source(obj: &Path, src: &Path, cpu: &str, undefine: &[&str], defines: &
             copts.undefines = undefines;
             copts.defines.extend(defines);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
-            verify(&prog, &image, &opts)
+            // (The results of the library routines linked in, see `support/minilib.rs`, are what
+            // the results that rest on them name, in `modulo`.)
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
         })
         .unwrap()
         .join()
@@ -1270,7 +1276,12 @@ fn memory_routines(cc: Cc) {
                 if !matches!(f.status, Status::CtViolation(_)) {
                     bad.push(format!("  expected a violation: {line}"));
                 }
-            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved") {
+            } else if n.starts_with("ct_")
+                && !(f.status == Status::Proved && claim(f) == "proved")
+                // (A wipe through `bzero`, whose code nothing verifies: the claim rests on it,
+                // and is not established.)
+                && !(claim(f) == "inconclusive" && f.status.detail().contains("bzero: not verified"))
+            {
                 bad.push(format!("  expected constant time: {line}"));
             }
         }
@@ -1306,7 +1317,7 @@ fn stack_protector(cc: Cc) {
             .try_compile_flags(&src, "cortex-m3", level, &[], &["-fstack-protector-all"])
             .unwrap();
         // The arm into the handler is recognised as one that does not return.
-        let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+        let mut image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
         image.profile = image.profile.declared(Some("cortex-m3"), None).expect("a known core");
         let mut copts = cverif::c::Options::for_image(&image);
         copts.include_dirs.push(include());
