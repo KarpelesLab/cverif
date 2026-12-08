@@ -1304,6 +1304,77 @@ fn file_names_as_the_build_gave_them() {
     );
 }
 
+/// A compilation database as a reproducible-build bundle writes it (Trezor's kernel through
+/// cverif-hww): the build ran in `embed/proj` on the absolute name of a file under a tree that
+/// `-ffile-prefix-map=ROOT/=/` renames, with relative `-I` directories, and a header that falls
+/// back to `__FILE__` where the compiler has no `__FILE_NAME__`.  `__FILE__` is the mapped
+/// absolute name, as GCC gives it.  Whether the compiler predefines `__FILE_NAME__` is not
+/// known (no compiler knowledge), and the fallback's reading, the mapped full name, is not what
+/// the binary holds: never PROVED, never MISMATCH.  A binary built under another map, or from
+/// a file of another name, holds other names: MISMATCH.
+#[test]
+fn file_names_through_an_absolute_file_prefix_map() {
+    let root = tmp("fw_fmap");
+    let _ = std::fs::remove_dir_all(&root);
+    write(
+        "fw_fmap/root/rb/core/embed/inc/eh.h",
+        "#ifndef __FILE_NAME__\n#define __FILE_NAME__ __FILE__\n#endif\n",
+    );
+    let text = "#include \"eh.h\"\n\
+         void sink(const char *a, const char *f, int line);\n\
+         void by_name(void) { sink(\"x\", __FILE_NAME__, __LINE__); }\n\
+         void by_file(void) { sink(\"y\", __FILE__, __LINE__); }\n";
+    let src = write("fw_fmap/root/rb/core/embed/sys/disp.c", text);
+    let other = write("fw_fmap/root/rb/core/embed/sys/disq.c", text);
+    let dir = root.join("root/rb/core/embed/proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let map = |to: &str| format!("-ffile-prefix-map={}/={to}", root.join("root").display());
+    let cc = |tag: &str, file: &Path, to: &str| -> Option<PathBuf> {
+        let o = root.join(format!("{tag}.o"));
+        let out = cc_cache::output(
+            Command::new(GCC[0])
+                .current_dir(&dir)
+                .args(&GCC[1..])
+                .arg(map(to))
+                .args(["-I", "../inc", "-Os", "-g", "-c", "-o"])
+                .arg(&o)
+                .arg(file),
+        )
+        .ok()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(o)
+    };
+    let (Some(good), Some(moved), Some(renamed)) = (
+        cc("good", &src, "/"),
+        cc("moved", &src, "/zz/"),
+        cc("renamed", &other, "/"),
+    ) else {
+        return;
+    };
+    let db = format!(
+        "[{{ \"directory\": {dir:?}, \"arguments\": [\"arm-none-eabi-gcc\", {map:?}, \"-I\", \"../inc\", \"-Os\", \"-g\", \"-c\", \"-o\", \"/x/disp.o\", {file:?}], \"file\": {file:?} }}]",
+        dir = dir.display().to_string(),
+        map = map("/"),
+        file = src.display().to_string(),
+    );
+    let run = |obj: &Path| {
+        let entry = cverif::c::ccdb::parse(&db, &dir).expect("database").remove(0);
+        let mut copts = cverif::c::Options::default();
+        copts.per_file.push((entry.path.clone(), entry.unit));
+        check(obj, &[entry.path], copts)
+    };
+    let r = run(&good);
+    assert_eq!(*status(&r, "by_file"), Status::Proved, "{}", describe(&r));
+    let s = status(&r, "by_name");
+    assert!(!matches!(s, Status::Mismatch(_) | Status::Proved), "{}", describe(&r));
+    let r = run(&moved);
+    assert!(matches!(status(&r, "by_file"), Status::Mismatch(_)), "{}", describe(&r));
+    assert_ne!(*status(&r, "by_name"), Status::Proved, "{}", describe(&r));
+    let r = run(&renamed);
+    assert!(matches!(status(&r, "by_file"), Status::Mismatch(_)), "{}", describe(&r));
+    assert!(matches!(status(&r, "by_name"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Arrays initialised from wide string literals (`u"..."`, `U"..."`, `L"..."`), as in USB
 /// descriptors (Trezor's `legacy/winusb.c`): designated, braced, concatenated, sized by the
 /// literal.  The data is compared with the image, and a binary holding another string differs.
