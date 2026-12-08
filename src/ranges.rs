@@ -552,7 +552,7 @@ struct State {
 }
 
 /// Lists of assumptions kept read (a path asks many questions under the same assumptions).
-const STATES: usize = 4;
+const STATES: usize = 16;
 
 /// Read assumptions, cached per term, and the states of the last few assumption lists.
 #[derive(Default)]
