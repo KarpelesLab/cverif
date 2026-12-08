@@ -1649,3 +1649,159 @@ fn loop_state_gcc() {
 fn loop_state_clang() {
     loop_state(CLANG);
 }
+
+// ----- every violation of a claim (`ct_all.c`) ------------------------------------------------
+
+/// Every distinct violation of a claim is reported, not only the first (#104): a branch on a
+/// secret (as a round count the spec does not yet declare public) and the table load indexed
+/// by a secret after it; a division of a secret after a call to a callee that is not constant
+/// time, and every such callee.  One instruction is reported once, whatever the number of
+/// paths or iterations that reach it.  The verdicts are as before: the first violation
+/// found is the verdict's, and a constant-time function stays PROVED.
+fn all_violations(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_all.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let Some(ct) = &f.constant_time else {
+                bad.push(format!("  no constant-time outcome: {line}"));
+                continue;
+            };
+            let own: Vec<&str> = ct.violations.iter().map(|v| v.0.reason.as_str()).collect();
+            let callees: Vec<&str> = ct.callee_violations.iter().map(|c| c.0.as_str()).collect();
+            let mut seen = std::collections::HashSet::new();
+            if !ct
+                .violations
+                .iter()
+                .all(|v| seen.insert((v.0.addr, v.0.reason.clone())))
+            {
+                bad.push(format!("  a violation reported twice: {line}: {own:?}"));
+            }
+            if ct.violations.first().map(|v| v.0.addr) != ct.violation.as_ref().map(|v| v.addr) {
+                bad.push(format!("  the first violation is not the verdict's: {line}"));
+            }
+            let load = |r: &&str| r.contains("the address of a 1-byte load depends on secrets");
+            let ok = match n {
+                "leak_branch_then_load" => {
+                    matches!(&f.status, Status::CtViolation(d) if d.starts_with(own[0]))
+                        && own.len() == 2
+                        && (own[0].contains("the condition of the branch") || own[0].contains("in an IT block"))
+                        && load(&own[1])
+                }
+                "leak_same_load" => own.len() == 1 && load(&own[0]),
+                // (Clang unrolls the loop at -O2: a load of its own per copy, each reported.)
+                "leak_loop_load" => !own.is_empty() && own.iter().all(load),
+                "leak_callee_then_div" => {
+                    own.len() == 1
+                        && own[0].contains("`udiv")
+                        && callees == ["h_branchy"]
+                        && matches!(&f.status, Status::CtViolation(d) if d.contains("`udiv"))
+                }
+                "leak_two_callees" => {
+                    own.is_empty()
+                        && callees.len() == 2
+                        && callees.contains(&"h_branchy")
+                        && callees.contains(&"h_divide")
+                        && matches!(&f.status, Status::CtViolation(d) if d.starts_with("gives secrets to h_"))
+                }
+                "h_branchy" | "h_divide" => matches!(f.status, Status::CtViolation(_)) && own.len() == 1,
+                "ct_table" => f.status == Status::Proved && claim(f) == "proved" && own.is_empty(),
+                _ => true,
+            };
+            if !ok {
+                bad.push(format!("  unexpected: {line}: {own:?}, callees {callees:?}"));
+            }
+        }
+        for want in [
+            "leak_branch_then_load",
+            "leak_same_load",
+            "leak_loop_load",
+            "leak_callee_then_div",
+            "leak_two_callees",
+            "ct_table",
+        ] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn all_violations_gcc() {
+    all_violations(GCC);
+}
+
+#[test]
+fn all_violations_clang() {
+    all_violations(CLANG);
+}
+
+/// The further violations in the text report (a line each, after the function's) and in the
+/// JSON report (`violations`, `callee_violations`).
+#[test]
+fn all_violations_reported() {
+    if !GCC.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_all.c");
+    let obj = GCC.try_compile_with(&src, "cortex-m3", "-Os", &[]).unwrap();
+    let json = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct").join("all.json");
+    let args: Vec<std::ffi::OsString> = vec![
+        "--cpu".into(),
+        "cortex-m3".into(),
+        "--jobs".into(),
+        "2".into(),
+        "--json".into(),
+        json.clone().into(),
+        "-I".into(),
+        include().into(),
+        obj.into(),
+        src.into(),
+    ];
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    let (_, out) = run_cverif(&args);
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.split_whitespace().nth(1) == Some("leak_branch_then_load"))
+        .unwrap_or_else(|| panic!("no line for leak_branch_then_load in\n{out}"));
+    let next = lines[at + 1].trim_start();
+    assert!(
+        next.starts_with("also: the address of a 1-byte load depends on secrets at"),
+        "{out}"
+    );
+    let at = lines
+        .iter()
+        .position(|l| l.split_whitespace().nth(1) == Some("leak_two_callees"))
+        .unwrap();
+    assert!(lines[at].contains("gives secrets to h_branchy"), "{out}");
+    assert!(
+        lines[at + 1]
+            .trim_start()
+            .starts_with("also: gives secrets to h_divide, "),
+        "{out}"
+    );
+    let j = std::fs::read_to_string(&json).unwrap();
+    let rec = j
+        .lines()
+        .find(|l| l.contains("\"name\":\"leak_branch_then_load\""))
+        .unwrap_or_else(|| panic!("{j}"));
+    assert!(rec.contains("\"violations\":[{\"reason\":"), "{rec}");
+    assert_eq!(rec.matches("\"witness\":").count(), 3, "{rec}");
+    let rec = j.lines().find(|l| l.contains("\"name\":\"leak_two_callees\"")).unwrap();
+    assert!(
+        rec.contains("\"callee_violations\":[{\"name\":\"h_branchy\",\"reason\":")
+            && rec.contains("{\"name\":\"h_divide\",\"reason\":"),
+        "{rec}"
+    );
+}

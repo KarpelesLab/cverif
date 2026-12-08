@@ -1040,6 +1040,20 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             line.push_str(&format!("  (hazard: {kind} below the stack pointer)"));
         }
         println!("{line}");
+        // The further violations of a constant-time claim, one line each: those of the
+        // function's own code past the first, then each callee given secrets that is not
+        // constant time (the first of these is the verdict's when the code has none).
+        if let Some(ct) = &f.constant_time
+            && matches!(f.status, Status::CtViolation(_))
+        {
+            let own = (ct.violations.iter().skip(1)).map(|(v, src)| v.text(image, src.as_ref()));
+            let skip = usize::from(ct.violations.is_empty());
+            let callees = (ct.callee_violations.iter().skip(skip))
+                .map(|(name, why)| format!("gives secrets to {name}, which is not constant time: {why}"));
+            for more in own.chain(callees) {
+                println!("{:<12} {:<width$}  also: {more}", "", "");
+            }
+        }
         if verbose {
             for h in &f.hazards {
                 println!(

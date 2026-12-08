@@ -202,15 +202,31 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   objects included), else that of the source branch on the same condition if there is one.  A
   violation sets the score to 0 and the exit status to 1, as a mismatch does.  A MISMATCH takes
   precedence: constant time is not checked on code that differs from its source.
+* Every violation of a function is reported, not only the first: the first found is on the
+  function's line, and each further one on a line of its own below it (`also: ...`, the same
+  form), followed by each callee given secrets that is not constant time.  So a first violation
+  that is harmless (a branch on a round count the marks do not yet declare public, a callee's
+  false alarm) does not hide a real leak after it, and the marks can be refined one violation at
+  a time.  An instruction is reported once for each reason, whatever the number of paths or loop
+  iterations that reach it, and at most 32 per function.  Past a violation the checks take the
+  value that failed (the branch condition, the address, the operand) as revealed at that point
+  on that path, so that each further violation is one of its own, not a consequence of the
+  first: two runs that branch apart differ in everything after the branch.  The further
+  obligations get a short try of the solver each (one it does not settle is not reported, and
+  after a few such the checks stop), so that the search costs little.  The verdict is the
+  first violation's, as before.
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
   "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
-  "symbol", "symbol_offset", "file", "line", "witness"}}` (`"checked_for"` only for a function
-  checked for the secrets its callers give it, `"public_return_of"` only for one that took
-  the value a callee returns as public; see below).
+  "symbol", "symbol_offset", "file", "line", "witness"}, "violations": [{...}],
+  "callee_violations": [{"name", "reason"}]}` (`"checked_for"` only for a function checked for
+  the secrets its callers give it, `"public_return_of"` only for one that took the value a
+  callee returns as public, see below; `"violations"`, every violation of the function's own
+  code in the form of `"violation"`, the first being it, and `"callee_violations"`, every
+  callee given secrets that is not constant time, only when there are some).
 
 A function given secrets by a marked caller that is itself a violation makes the caller one
 ("gives secrets to f, which is not constant time"); one that is only bounded or not established

@@ -433,6 +433,42 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 }
                 o.push('}');
             }
+            // Every violation of the function's own code (the first is `violation`), and every
+            // callee given secrets that is not constant time.
+            if !ct.violations.is_empty() {
+                o.push_str(",\"violations\":[");
+                for (j, (v, source)) in ct.violations.iter().enumerate() {
+                    let _ = write!(
+                        o,
+                        "{}{{\"reason\":{},\"address\":{},\"witness\":{}",
+                        if j > 0 { "," } else { "" },
+                        json_str(&v.reason),
+                        v.addr,
+                        json_str(&v.witness)
+                    );
+                    if let Some((name, off)) = locate(image, v.addr) {
+                        let _ = write!(o, ",\"symbol\":{},\"symbol_offset\":{off}", json_str(name));
+                    }
+                    if let Some((file, line)) = source {
+                        let _ = write!(o, ",\"file\":{},\"line\":{line}", json_str(file));
+                    }
+                    o.push('}');
+                }
+                o.push(']');
+            }
+            if !ct.callee_violations.is_empty() {
+                o.push_str(",\"callee_violations\":[");
+                for (j, (name, why)) in ct.callee_violations.iter().enumerate() {
+                    let _ = write!(
+                        o,
+                        "{}{{\"name\":{},\"reason\":{}}}",
+                        if j > 0 { "," } else { "" },
+                        json_str(name),
+                        json_str(why)
+                    );
+                }
+                o.push(']');
+            }
             o.push('}');
         }
         if !f.hazards.is_empty() {

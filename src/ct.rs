@@ -1120,6 +1120,11 @@ impl Spec {
             provisional: false,
             entry: (HashSet::new(), HashSet::new(), None),
             violation: None,
+            violations: Vec::new(),
+            continued: Vec::new(),
+            continued_hyp: Vec::new(),
+            past_unknown: 0,
+            past_prover: None,
             unknown: None,
             prov_fail: None,
             callees: BTreeSet::new(),
@@ -1288,6 +1293,24 @@ pub struct Violation {
     pub cov: Option<u32>,
 }
 
+impl Violation {
+    /// The violation as the report says it: the reason, where (the address, with the function
+    /// of `image` and the offset in it, and `source`, its source line), and the witness.
+    pub fn text(&self, image: &Image, source: Option<&(String, u32)>) -> String {
+        let at = match (image.symbols.iter())
+            .find(|s| s.kind == SymKind::Func && self.addr >= s.addr && self.addr - s.addr < s.size.max(1))
+        {
+            Some(s) => format!("{:#x} <{}+{:#x}>", self.addr, s.name, self.addr - s.addr),
+            None => format!("{:#x}", self.addr),
+        };
+        let src = match source {
+            Some((f, l)) => format!(" (source {f}:{l})"),
+            None => String::new(),
+        };
+        format!("{} at {at}{src}: {}", self.reason, self.witness)
+    }
+}
+
 /// How a value is shown in a witness.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -1331,7 +1354,20 @@ pub struct Checker {
     provisional: bool,
     /// The secrets of a path from the entry, kept while loop steps add their own.
     entry: (HashSet<T>, HashSet<u32>, Option<u32>),
+    /// The first violation found (the verdict's).
     pub violation: Option<Violation>,
+    /// Every distinct violation found, the first included, in the order found: at most
+    /// [`MAX_VIOLATIONS`], one per instruction and reason (see [`Checker::fail`]).
+    pub violations: Vec<Violation>,
+    /// The values whose obligations failed, with the path condition where they did: the checks
+    /// that follow take them as revealed there (see [`Checker::continue_past`]).
+    continued: Vec<(T, Vec<T>)>,
+    /// The hypotheses they give for the second copy.
+    continued_hyp: Vec<T>,
+    /// Obligations past a violation the solver left open (see [`PAST_UNKNOWN`]).
+    past_unknown: u32,
+    /// The solver of the obligations past a violation (see [`Checker::check_past`]).
+    past_prover: Option<Box<crate::bv::Prover>>,
     /// An obligation the prover gave up on.
     pub unknown: Option<String>,
     /// A failure in a loop step (the claim is then bounded).
@@ -1400,6 +1436,22 @@ pub struct Checker {
 
 const SHADOW_MEM: u32 = 0xc000_0000;
 
+/// Most violations recorded for one function (distinct by instruction and reason); the checks
+/// stop once there are this many.
+pub const MAX_VIOLATIONS: usize = 32;
+
+/// The solver's conflicts allowed for an obligation checked after a violation was found (see
+/// [`Checker::continue_past`]): the further violations cost a bounded amount of work.
+const PAST_CONFLICTS: u64 = 1_000;
+
+/// The work (thousands of propagations) the solver of the obligations past a violation may
+/// spend in all, for one function (see [`Checker::check_past`]); past it every one is open.
+const PAST_WORK: u64 = 3_000;
+
+/// Obligations past a violation the solver may leave open (within [`PAST_CONFLICTS`]) before
+/// the checks stop: the work spent on further violations is bounded.
+const PAST_UNKNOWN: u32 = 4;
+
 /// What is secret at the arrivals at a loop's cut point, joined over all of them (see
 /// [`Checker::arrived`]): the state a loop step from there starts in (see
 /// [`Checker::begin_step_from`]).
@@ -1439,8 +1491,14 @@ impl Checker {
         if self.provisional {
             self.prov_fail.is_some() || self.violation.is_some()
         } else {
-            self.violation.is_some()
+            self.violations.len() >= MAX_VIOLATIONS || self.past_unknown >= PAST_UNKNOWN
         }
+    }
+
+    /// A violation was found (not in a loop step): the obligations checked now are past it
+    /// (see [`Checker::continue_past`]).
+    fn past(&self) -> bool {
+        !self.provisional && self.violation.is_some()
     }
 
     /// The secret sets changed: forget what was derived from them.
@@ -1457,6 +1515,7 @@ impl Checker {
             }
         }
         self.release(ctx);
+        self.rebuild_continued(ctx);
     }
 
     /// The source declassifies values on this path (`DECLASSIFY(e)` of `cverif.h`): `items`
@@ -1951,6 +2010,12 @@ impl Checker {
     /// Is `t` the same for every two secret inputs (with the same public inputs) on this path?
     /// On failure, the counterexample and the second copy of `t`.
     fn indep(&mut self, ctx: &mut Ctx, t: T) -> Result<(), Option<(Box<Env>, T)>> {
+        self.indep_past(ctx, t, false)
+    }
+
+    /// [`Checker::indep`], with `past` the obligations that failed before taken as revealed
+    /// where they failed (see [`Checker::continue_past`]).
+    fn indep_past(&mut self, ctx: &mut Ctx, t: T, past: bool) -> Result<(), Option<(Box<Env>, T)>> {
         if !self.mentions(ctx, t) {
             return Ok(());
         }
@@ -1962,9 +2027,45 @@ impl Checker {
         let n = ctx.pc.len();
         ctx.pc.extend(self.pre.iter().copied());
         ctx.pc.extend(self.released.iter().copied());
-        let r = ctx.check(goal);
+        if past {
+            ctx.pc.extend(self.continued_hyp.iter().copied());
+        }
+        let r = if past && self.past() {
+            self.check_past(ctx, goal)
+        } else {
+            ctx.check(goal)
+        };
         ctx.pc.truncate(n);
         r.map_err(|e| e.map(|env| (env, s)))
+    }
+
+    /// Past the first violation the verdict is settled: a further obligation is asked of a
+    /// solver of its own (`past_prover`, kept from one to the next), not the function's, which
+    /// would then hold the circuits of the second copies and make every later question of the
+    /// equivalence proof pay for them; and with a short budget ([`PAST_CONFLICTS`]).  One it
+    /// does not settle is not reported, as nothing past the first violation was checked
+    /// before.  Its effort counts as the function's, and is at most [`PAST_WORK`] in all.
+    fn check_past(&mut self, ctx: &mut Ctx, goal: T) -> Result<(), Option<Box<Env>>> {
+        let mut own = match self.past_prover.take() {
+            Some(p) => *p,
+            None => {
+                let mut p = crate::bv::Prover::configured(false, false);
+                p.set_limits(PAST_WORK * 1000, None);
+                p
+            }
+        };
+        own.rom = std::mem::take(&mut ctx.prover.rom);
+        own.budget = PAST_CONFLICTS;
+        let since = own.counters();
+        let main = std::mem::replace(&mut ctx.prover, own);
+        let r = ctx.check(goal);
+        let mut own = std::mem::replace(&mut ctx.prover, main);
+        ctx.prover.rom = std::mem::take(&mut own.rom);
+        ctx.prover.absorb_since(&own, since);
+        if !own.overflowed() {
+            self.past_prover = Some(Box::new(own));
+        }
+        r
     }
 
     /// The function returns `v` (the bits of its return value, as the binary holds them where
@@ -2016,41 +2117,107 @@ impl Checker {
     /// Prove that `t`, used by the instruction at `at` in the way `what` says, is independent
     /// of the secrets; record a violation otherwise.
     pub fn require(&mut self, ctx: &mut Ctx, t: T, at: u32, show: Show, what: &dyn Fn() -> String) {
-        if self.done() {
+        if self.done() || (self.past() && !self.is_new(at, &what())) {
             return;
         }
-        match self.indep(ctx, t) {
+        match self.indep_past(ctx, t, true) {
             Ok(()) => {}
             Err(Some((env, s))) => {
-                let witness = self.witness(ctx, &env, t, s, show);
-                let cov = match show {
-                    Show::Cond => source_branch(ctx, t),
-                    Show::Value => None,
-                };
-                self.fail(what(), at, witness, cov);
+                let reason = what();
+                if self.provisional || self.is_new(at, &reason) {
+                    let witness = self.witness(ctx, &env, t, s, show);
+                    let cov = match show {
+                        Show::Cond => source_branch(ctx, t),
+                        Show::Value => None,
+                    };
+                    self.fail(reason, at, witness, cov);
+                }
+                self.continue_past(ctx, t, s);
             }
             Err(None) => {
                 if self.provisional {
                     self.prov_fail
                         .get_or_insert_with(|| format!("{} at {at:#x}: prover gave up", what()));
-                } else {
+                } else if self.violation.is_none() {
                     self.unknown
                         .get_or_insert_with(|| format!("{} at {at:#x}: prover gave up", what()));
+                } else {
+                    self.past_unknown += 1;
                 }
             }
         }
     }
 
+    /// Is no violation recorded yet for the instruction at `at` with this reason?
+    fn is_new(&self, at: u32, reason: &str) -> bool {
+        !(self.violations.iter()).any(|v| v.addr == at && v.reason == reason)
+    }
+
+    /// Record a violation: the first one is the verdict's; later ones are added to
+    /// `violations` when no violation of the same instruction with the same reason is there
+    /// already (a branch in a loop is reported once), up to [`MAX_VIOLATIONS`].
     fn fail(&mut self, reason: String, at: u32, witness: String, cov: Option<u32>) {
         if self.provisional {
             self.prov_fail.get_or_insert_with(|| format!("{reason} at {at:#x}"));
-        } else if self.violation.is_none() {
-            self.violation = Some(Violation {
+        } else if self.violations.len() < MAX_VIOLATIONS && self.is_new(at, &reason) {
+            let v = Violation {
                 reason,
                 addr: at,
                 witness,
                 cov,
-            });
+            };
+            if self.violation.is_none() {
+                self.violation = Some(v.clone());
+            }
+            self.violations.push(v);
+        }
+    }
+
+    /// The obligation that `t` (its second copy `s`) be independent of the secrets failed
+    /// here: the checks that follow take its value as revealed at this point, so that a later
+    /// violation is one of its own and not a consequence of this one (two runs that branch
+    /// apart here differ in everything after).
+    ///
+    /// Soundness.  This only bears on what is reported once a violation was found: the
+    /// verdict of the function is then CT-VIOLATION whatever follows, and nothing else of the
+    /// checker uses the hypotheses (the checks of `independent` that decide what callees are
+    /// given, whether the return value is public, and where secrets are stored, do not take
+    /// them).  A further violation is reported for the pairs of runs that agree on every value
+    /// revealed so: `A -> t = t'`, with `A` the path condition here, of the first copy (on
+    /// another path, which `A` excludes, nothing is assumed).  It is a real difference
+    /// between two such runs, as the claim with those values declassified would see it.
+    /// The path itself goes on as the equivalence proof explores it (both arms of a branch,
+    /// the access with the address as it is).
+    fn continue_past(&mut self, ctx: &mut Ctx, t: T, s: T) {
+        if self.provisional || self.continued.len() >= MAX_VIOLATIONS {
+            return;
+        }
+        let at = ctx.pc.clone();
+        let h = Self::revealed(ctx, t, s, &at);
+        self.continued.push((t, at));
+        self.continued_hyp.push(h);
+    }
+
+    /// `A -> t = s`, `A` the conjunction of `at`.
+    fn revealed(ctx: &mut Ctx, t: T, s: T, at: &[T]) -> T {
+        let mut reached = ctx.tm.tru();
+        for &c in at {
+            reached = ctx.tm.and(reached, c);
+        }
+        let same = ctx.tm.eq(t, s);
+        ctx.tm.implies(reached, same)
+    }
+
+    /// The hypotheses of [`Checker::continue_past`], for the current secrets.
+    fn rebuild_continued(&mut self, ctx: &mut Ctx) {
+        self.continued_hyp.clear();
+        for (t, at) in self.continued.clone() {
+            if !self.mentions(ctx, t) {
+                continue;
+            }
+            let s = self.shadow_of(ctx, t);
+            let h = Self::revealed(ctx, t, s, &at);
+            self.continued_hyp.push(h);
         }
     }
 
@@ -2060,29 +2227,48 @@ impl Checker {
         if self.done() {
             return false;
         }
-        match self.indep(ctx, c) {
+        let core = self.spec.timing.label();
+        let reason = || {
+            format!(
+                "`{}` in an IT block is conditional on secrets and does not take the same time executed or not on the {core}",
+                text()
+            )
+        };
+        if self.past() && !self.spec.timing.single_cycle(op) && !self.is_new(at, &reason()) {
+            return false;
+        }
+        match self.indep_past(ctx, c, true) {
             Ok(()) => false,
             Err(Some((env, s))) => {
                 if self.spec.timing.single_cycle(op) {
+                    if self.past() {
+                        // (Past a violation the instruction is branched on, as it was when
+                        // nothing past the first violation was checked, which the equivalence
+                        // proof follows best; the condition is taken as revealed, so that
+                        // both copies follow the arm the path takes.)
+                        self.continue_past(ctx, c, s);
+                        return false;
+                    }
                     self.predicated = true;
                     return true;
                 }
-                let witness = self.witness(ctx, &env, c, s, Show::Cond);
-                let reason = format!(
-                    "`{}` in an IT block is conditional on secrets and does not take the same time executed or not on the {}",
-                    text(),
-                    self.spec.timing.label()
-                );
-                let cov = source_branch(ctx, c);
-                self.fail(reason, at, witness, cov);
+                let reason = reason();
+                if self.provisional || self.is_new(at, &reason) {
+                    let witness = self.witness(ctx, &env, c, s, Show::Cond);
+                    let cov = source_branch(ctx, c);
+                    self.fail(reason, at, witness, cov);
+                }
+                self.continue_past(ctx, c, s);
                 false
             }
             Err(None) => {
                 let msg = format!("condition of `{}` at {at:#x}: prover gave up", text());
                 if self.provisional {
                     self.prov_fail.get_or_insert(msg);
-                } else {
+                } else if self.violation.is_none() {
                     self.unknown.get_or_insert(msg);
+                } else {
+                    self.past_unknown += 1;
                 }
                 false
             }
@@ -3007,6 +3193,13 @@ pub struct Outcome {
     pub violation: Option<Violation>,
     /// The source location of the violation, when known.
     pub source: Option<(String, u32)>,
+    /// Every distinct violation of the function's own code (the first is `violation`), at
+    /// most [`MAX_VIOLATIONS`], each with its source location when known.  Found past the
+    /// first by taking the values of the earlier ones as revealed (see
+    /// [`Checker::violations`]).
+    pub violations: Vec<(Violation, Option<(String, u32)>)>,
+    /// The callees given secrets that are not constant time, with the reason each is not.
+    pub callee_violations: Vec<(String, String)>,
     /// Constant-time functions this one gives secrets to: the claim rests on them.
     pub rests_on: Vec<(String, String)>,
     /// Functions with code in the image this one gives secrets to, with what it gives them

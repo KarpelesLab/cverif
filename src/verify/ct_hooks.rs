@@ -2,7 +2,7 @@
 //! the setting up of the checker of a function, and the verdict.
 
 use super::*;
-use crate::ct::{Arg, Checker, Outcome, Show};
+use crate::ct::{Arg, Checker, Outcome, Show, Violation};
 
 /// The binary calls a run-time helper (or a switch dispatcher) at this point.  `from_source`:
 /// the source calls a function of this name here, which `ct_event` checks instead.
@@ -378,6 +378,15 @@ pub(super) fn ct_setup(
     Some(std::rc::Rc::new(std::cell::RefCell::new(c)))
 }
 
+/// The source line of violation `v`: from the debug information, else the source branch that
+/// makes the same decision.
+fn ct_source(job: &Job, v: &Violation) -> Option<(String, u32)> {
+    job.image.lines.at(v.addr).map(|(f, l)| (f.to_string(), l)).or_else(|| {
+        let loc = job.prog.cov_info.get(v.cov? as usize)?.1;
+        Some((job.prog.files.get(loc.file as usize)?.clone(), loc.line))
+    })
+}
+
 /// Fold what the checker found into the result of the function.
 pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
     let Some(ct) = &job.ct else { return };
@@ -388,6 +397,8 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         note: "constant time".into(),
         violation: None,
         source: None,
+        violations: Vec::new(),
+        callee_violations: Vec::new(),
         rests_on,
         needs: c.needs.iter().map(|(n, d)| (n.clone(), d.clone())).collect(),
         checked_for: Vec::new(),
@@ -416,26 +427,9 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         outcome.claim = "inconclusive";
         outcome.note = "constant time not checked: the binary differs from the source".into();
     } else if let Some(v) = &c.violation {
-        let at = match job
-            .image
-            .symbols
-            .iter()
-            .find(|s| s.kind == SymKind::Func && v.addr >= s.addr && v.addr - s.addr < s.size.max(1))
-        {
-            Some(s) => format!("{:#x} <{}+{:#x}>", v.addr, s.name, v.addr - s.addr),
-            None => format!("{:#x}", v.addr),
-        };
-        // The line of the instruction (debug information), else the source branch that makes
-        // the same decision.
-        let source = job.image.lines.at(v.addr).map(|(f, l)| (f.to_string(), l)).or_else(|| {
-            let loc = job.prog.cov_info.get(v.cov? as usize)?.1;
-            Some((job.prog.files.get(loc.file as usize)?.clone(), loc.line))
-        });
-        let src = match &source {
-            Some((f, l)) => format!(" (source {f}:{l})"),
-            None => String::new(),
-        };
-        *status = Status::CtViolation(format!("{} at {at}{src}: {}", v.reason, v.witness));
+        let source = ct_source(job, v);
+        *status = Status::CtViolation(v.text(job.image, source.as_ref()));
+        outcome.violations = (c.violations.iter()).map(|v| (v.clone(), ct_source(job, v))).collect();
         outcome.claim = "violation";
         outcome.note = "not constant time".into();
         outcome.violation = Some(v.clone());
@@ -586,7 +580,22 @@ pub(super) fn ct_callees(report: &mut Report) {
         let mut changed = false;
         for f in &mut report.funcs {
             let Some(o) = &mut f.constant_time else { continue };
-            if matches!(f.status, Status::Mismatch(_) | Status::CtViolation(_)) {
+            if matches!(f.status, Status::Mismatch(_)) {
+                continue;
+            }
+            // (Every callee given secrets that is not constant time is reported, the first
+            // one the verdict's where the function's own code has no violation.)
+            let bad_callees: Vec<(String, String)> = (o.rests_on.iter())
+                .filter_map(|(name, _)| match verdict.get(name.as_str()) {
+                    Some((_, Some(why))) => Some((name.clone(), why.clone())),
+                    _ => None,
+                })
+                .collect();
+            if bad_callees != o.callee_violations {
+                o.callee_violations = bad_callees;
+                changed = true;
+            }
+            if matches!(f.status, Status::CtViolation(_)) {
                 continue;
             }
             let mut bad = None;
@@ -659,6 +668,8 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
             ct.note = "constant time not checked: the binary differs from the source".into();
             ct.violation = None;
             ct.source = None;
+            ct.violations.clear();
+            ct.callee_violations.clear();
         }
         (_, Some(_)) => e.report.status = o.report.status.clone(),
         (_, None) => {
@@ -917,6 +928,8 @@ pub(super) fn ct_auto(
                                 .into();
                             c.violation = None;
                             c.source = None;
+                            c.violations.clear();
+                            c.callee_violations.clear();
                         }
                         o = FuncOutcome {
                             report: FuncReport {
