@@ -1163,16 +1163,6 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             if r.asm_lints.len() == 1 { "" } else { "s" }
         );
     }
-    let aliasing = (r.funcs.iter())
-        .filter(|f| {
-            matches!(f.status, Status::Proved | Status::Bounded(_)) && f.assumes.iter().any(|a| a == "strict-aliasing")
-        })
-        .count();
-    if aliasing > 0 {
-        println!(
-            "                 {aliasing} results assume strict aliasing as compilers implement it (-fno-strict-aliasing, --standard-aliasing: see --help)"
-        );
-    }
     println!(
         "source coverage: {:5.1}%  ({} of {} statements and branches proved)",
         100.0 * r.src_coverage(),

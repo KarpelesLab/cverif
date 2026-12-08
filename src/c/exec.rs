@@ -390,6 +390,10 @@ pub(crate) const STRICT_NO_CONTRACT: u8 = 2;
 /// Nothing is assumed of which types may share memory, as under `-fno-strict-aliasing`
 /// (see `CExec::aliasing`).
 pub(crate) const STRICT_TYPELESS: u8 = 4;
+/// Only ISO C's effective-type rules (C11 6.5p6-7) hold, not the compilers' further
+/// reading of them (`Aliasing::Compiler` read as `Aliasing::Standard`): what a proof that
+/// needed that reading is verified under again, see `verify::verify_following`.
+pub(crate) const STRICT_ISO_ALIASING: u8 = 8;
 
 /// Run `f` with the build facts `what` (`STRICT_*` bits) read the way that asks most of the
 /// binary in the units whose options the image does not record: where a proof made under
@@ -411,6 +415,16 @@ pub(crate) fn under_strictest<R>(what: u8, f: impl FnOnce() -> R) -> R {
     note = "a library routine's meaning now rests only on its code; nothing reads this"
 )]
 pub const UNLINKED_LIBRARY_MEANING: bool = false;
+
+/// `a`, but ISO C's rules alone where the compilers' further reading is not to be relied on
+/// (`STRICT_ISO_ALIASING`).
+fn iso_only(a: Aliasing) -> Aliasing {
+    if a == Aliasing::Compiler && strictest(STRICT_ISO_ALIASING) {
+        Aliasing::Standard
+    } else {
+        a
+    }
+}
 
 fn strictest(what: u8) -> bool {
     STRICTEST.with(|w| w.get() & what != 0)
@@ -5043,7 +5057,7 @@ impl<'a> CExec<'a> {
         if strictest(STRICT_TYPELESS) && self.in_guessed_unit() {
             Aliasing::Off
         } else {
-            self.env.aliasing
+            iso_only(self.env.aliasing)
         }
     }
 
@@ -5066,7 +5080,7 @@ impl<'a> CExec<'a> {
         if strictest(STRICT_TYPELESS) && (x.guessed || y.guessed) {
             Aliasing::Off
         } else {
-            self.env.aliasing
+            iso_only(self.env.aliasing)
         }
     }
 

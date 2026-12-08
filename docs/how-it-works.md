@@ -215,8 +215,12 @@ default, in two tiers:
    structures of a type coincide or do not overlap, which is why
    `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
    on a path where the source provably accesses one object with both
-   types, and every result that needed it says `(assuming strict-aliasing)`
-   (`"assumes"` in the JSON, and a count in the summary).
+   types. It is not ISO C: a function whose proof needed it is verified
+   again with tier 1 only, and is proved only if proved so; otherwise it is
+   INCONCLUSIVE (`not_sure: proved where accesses through incompatible types
+   never meet (the compilers' aliasing rule beyond ISO C's effective types),
+   but where only ISO C's effective-type rules hold: ...`), never a
+   difference: the binary is not shown wrong, only not shown right by ISO C.
 
 A binary that exchanges accesses of the *same* type, of a character type,
 or of members of one union differs in every mode. `--standard-aliasing`
@@ -1023,8 +1027,10 @@ object is larger than half the address space, except a loop `i < n` over
 unsigned counters in which every way round the body (which may branch, but
 not call, leave the loop or loop itself) increments `i` once and computes
 some `p + i`: the iteration with `i == n - 1` then forms a pointer that far
-into an object, so `n` is small enough, and the result says `(assuming no
-object larger than PTRDIFF_MAX)`. An attempt that runs out of
+into an object, which lies with the address one past its end in the 32-bit
+address space, so `(n - 1)` elements fit in `2^32 - 1` bytes (nothing is
+assumed: an object larger than `PTRDIFF_MAX` is not undefined in C, and a loop
+that needs that limit is not proved). An attempt that runs out of
 budget is resumed once, with the prover's answers so far and as much again as
 the search for other cut points has, before that search (which keeps its whole
 allowance if the resumed attempt fails).

@@ -2202,10 +2202,7 @@ fn attempt_dirty(
             }
         }
     }
-    let mut proof = Proof {
-        object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
-        ..Proof::default()
-    };
+    let mut proof = Proof { ..Proof::default() };
     for (s, r) in results.into_iter().enumerate() {
         if let Some(e) = r.failed {
             // (The segment from this cut point fails from its relation: without the cut,

@@ -387,8 +387,6 @@ pub(super) struct Proof {
     pub cov: Vec<u32>,
     pub bytes: Vec<(u32, u8)>,
     pub paths: usize,
-    /// The proof rests on the size limit of objects (see `size_assumption`).
-    pub object_size: bool,
 }
 
 /// Why no proof by induction was found: a short stable code for the kind of obstacle and the
@@ -9049,10 +9047,7 @@ fn rounds(
             revive: revive.clone(),
             ..Lazy::default()
         };
-        let mut proof = Proof {
-            object_size: cuts.iter().any(|c| !c.assumed.is_empty()),
-            ..Proof::default()
-        };
+        let mut proof = Proof { ..Proof::default() };
         // A path of the step that fails outright while the relation is still being weakened:
         // it started from a state some wrong guess allowed (a register taken for a variable
         // that the one path explored did not change, as most arms of a dispatch loop leave
@@ -9823,10 +9818,15 @@ fn rounds(
 /// from any point of the loop where
 /// `i < n`, nothing can stop the loop before the iteration with `i == n - 1` has run (or it
 /// is running), and that iteration computes a pointer `(n - 1) * size` bytes or more into an
-/// object.  No object is larger than `PTRDIFF_MAX` bytes, so `(n - 1) * size < 2^31` or the
-/// behaviour is undefined: `i >= n || n <= (2^31 - 1) / size + 1`.  Compilers rely on this
-/// when they replace the test `i < n` by a comparison of a walking pointer with an end
-/// pointer, which is the same test only if `n * size` does not wrap.
+/// object, or the behaviour is undefined (C11 6.5.6p8).  An object lies in the address
+/// space with the address one past its end (which C requires to exist and compare above
+/// every element): on this ABI pointers are 32 bits (AAPCS), so it is at most `2^32 - 1`
+/// bytes and `(n - 1) * size <= 2^32 - 1`: `i >= n || n <= (2^32 - 1) / size + 1`.  That
+/// is what the address space allows, nothing assumed of the compiler (GCC's own limit,
+/// `PTRDIFF_MAX`, is not: an object larger than that is not undefined in C).  Compilers
+/// rely on a bound when they replace the test `i < n` by a comparison of a walking pointer
+/// with an end pointer, which is the same test only if `n * size` does not wrap: where
+/// this bound does not show it, such a loop is not proved.
 fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> {
     use crate::c::ast::OpKind;
     let Term::Br(cond, t, e) = &body.blocks[l.head].term else {
@@ -10000,7 +10000,7 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         loc: cond.loc,
     };
     let limit = Expr {
-        kind: EK::Const(((1u64 << 31) - 1) / size as u64 + 1),
+        kind: EK::Const(((1u64 << 32) - 1) / size as u64 + 1),
         ty: b.ty,
         loc: b.loc,
     };

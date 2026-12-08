@@ -7758,7 +7758,13 @@ fn locate_blocks(
 /// way that asks least of the binary first: (what the proof states it relied on, the
 /// `c::exec::STRICT_*` bit that reads it the way that asks most, the first reading, the
 /// other), see `verify_function`.
-const BUILD_GUESSES: [(&str, u8, &str, &str); 3] = [
+const BUILD_GUESSES: [(&str, u8, &str, &str); 4] = [
+    (
+        "strict-aliasing",
+        crate::c::exec::STRICT_ISO_ALIASING,
+        "accesses through incompatible types never meet (the compilers' aliasing rule beyond ISO C's effective types)",
+        "only ISO C's effective-type rules hold",
+    ),
     (
         OVERFLOW_ASSUMPTION,
         crate::c::exec::STRICT_WRAP,
@@ -9774,9 +9780,6 @@ fn verify_attempt(
             ctx.prover.forget_unknown();
             match proof {
                 Ok(proof) => {
-                    if proof.object_size {
-                        out.report.assumes.push("no object larger than PTRDIFF_MAX".into());
-                    }
                     out.report.paths += proof.paths;
                     out.cov.extend(proof.cov);
                     for (a, n) in proof.bytes {
@@ -9849,9 +9852,6 @@ fn verify_attempt(
         }
         match proof {
             Ok(proof) => {
-                if proof.object_size {
-                    out.report.assumes.push("no object larger than PTRDIFF_MAX".into());
-                }
                 out.report.paths = proof.paths;
                 out.cov.extend(proof.cov);
                 for (a, n) in proof.bytes {

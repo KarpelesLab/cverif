@@ -269,7 +269,6 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 |---|---|
 | `(modulo g: ...)` — rests on a callee's own verdict | [Calls are compared as calls](micropython.md#what-the-numbers-say) |
 | `(for flags in 0..3: all callers)` — fitted to its callers | [Internal functions fitted to their callers](how-it-works.md#internal-functions-fitted-to-their-callers) |
-| `(assuming strict-aliasing)` | [Strict aliasing](how-it-works.md#strict-aliasing) |
 | `the library's isdigit`, `the library's strcmp with an empty string returns ...`, `the library's strncmp with a bound beyond the end of a string literal ...` (and other functions a hosted compiler computes), `the library's memcpy returns its destination (freestanding)`, `the library's abs returns the absolute value (freestanding)` | [Library functions a hosted compiler computes itself](how-it-works.md#library-functions-a-hosted-compiler-computes-itself) |
 | `the library's strlen: the same length for the same unchanged string` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `the library's strlen writes no memory` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |

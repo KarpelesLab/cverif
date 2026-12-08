@@ -46,12 +46,11 @@ link back.
   such function, up to 16 values); a compiler that derives a range from
   computed arguments still gets a `MISMATCH`, or `INCONCLUSIVE` when the
   function could not be proved through its callers either.
-- Results marked `(assuming strict-aliasing)` hold for the semantics GCC and
-  clang implement, which is stricter on the program than ISO C for allocated
-  storage; `--standard-aliasing` shows what remains without it.
+- A function whose proof needs the compilers' aliasing rule beyond ISO C's
+  effective types (allocated storage never reused for another type) is
+  INCONCLUSIVE (`not_sure`), not proved: the semantics GCC and clang
+  implement are stricter on the program than ISO C.
 - Decided, and kept as they are:
-  - the aliasing rules a source is held to by default are the compilers'
-    (both tiers of [Strict aliasing](how-it-works.md#strict-aliasing)), not ISO C's alone;
   - a `static` function the linker folded with an identical one is verified
     for every argument, not for what the callers of either name pass;
   - comparing the addresses of two functions (`f1 == f2`) is taken to give
@@ -112,7 +111,7 @@ link back.
   the source loads from memory and compares with constants (the STM32 HAL's
   `IS_DMA_STREAM_INSTANCE(hdma->Instance)`) may be addressed by the binary with
   the constant on the path where the comparison holds. A result that needed the
-  compilers' aliasing rules for it says `(assuming strict-aliasing)`; a base
+  compilers' aliasing rules for it is not_sure (INCONCLUSIVE); a base
   address kept across a store that may change it is a difference.
 - A local whose address was given away stays reachable, as far as the binary
   side is concerned, until the next external call even if its scope has ended.
