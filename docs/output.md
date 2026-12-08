@@ -87,6 +87,22 @@ Three optional files describe exactly what the proofs cover:
 | `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
 | `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding`) with section, enclosing function and offsets, and the data comparison. |
 
+### Progress log
+
+`--progress <file>` (`-`: the standard error) writes one line of JSON per event, at
+once, as the run goes: `{"event":"start","name":...,"address":...}` when the
+verification of a function starts, `{"event":"done","name":...,"address":...,"status":...,
+"detail":...,"work":...,"ms":...,"cached":...}` when it ends, and `{"event":"end"}` once
+every function is done. A run that is stopped (killed for its memory, interrupted) leaves
+the results it reached, and the functions with a `start` and no `done` are those that were
+running. The lines come in the order the functions start and end, which depends on the
+threads; a run that verifies more than once (a relocatable object, in its two placements;
+`--discover`, in its rounds) has a round of lines, ending in `end`, for each. A `done` line
+is the function's result as its own verification gave it: what the run does once every
+function is done (the other readings of the source, the library's contracts, an internal
+function verified again as its callers call it) may still change it. The final report
+(`--json`, the text report) is the run's result.
+
 For a relocatable object, addresses are positions in cverif's own layout of the
 sections; use the section and symbol offsets in the JSON instead. (An object is
 verified in two layouts, see [how it works](how-it-works.md#relocatable-objects-two-placements):

@@ -362,6 +362,10 @@ unless one of them is reached: then every result the clock may have decided says
 the exploration), and the cache does not keep it. A proof or a difference found stands
 however long it took. Discovery (`--discover`) also stops trying further candidates once
 `--timeout` has passed; the functions it did not find then say so.
+`--progress <file>` writes a line of JSON to the file as each function's verification
+starts and as it ends (`-` for the standard error), so a run that is stopped (killed,
+interrupted) leaves what it established and shows which functions were still running
+(see [output.md](output.md#progress-log)).
 (The symbolic summaries of machine code, those of unproved code with `-v` and
 `--dump-binary`, have a short time budget of their own; they affect no status.) `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
 path, default 40) bound the exploration of each function. `--only <function>` (repeatable)
@@ -400,7 +404,10 @@ every function reachable from this one (the whole image when the code computes a
 takes a code address). Only `PROVED`, `BOUNDED` and `UNSUPPORTED` results are stored, never a
 result cut short by the time limit, a `MISMATCH` or an `INCONCLUSIVE`. A reused result is
 marked `(cached)` in the report and `"cached": true` in the JSON. `--explain` and `--dump`
-bypass the cache.
+bypass the cache. So do `--certify`, the `no-snan` assumption and constant-time
+obligations (functions marked constant time, on the command line or in a symbol table),
+whose results the cache does not record: the run then says on standard error that the
+cache is not used (`--progress` still keeps a stopped run's results).
 
 The outcomes of the library contracts (whether the program's own `memcpy`, `memmove`,
 `memset` or `strlen` is the library's) are kept as well, under a key that covers the tool,
@@ -449,6 +456,7 @@ binary is being checked.
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
 | `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |
 | `--lcov`, `--drcov`, `--json` | [output.md: Coverage output](output.md#coverage-output) |
+| `--progress` | [output.md: Progress log](output.md#progress-log) |
 | `--explain`, `--dump`, `--dump-all`, `--dump-binary`, `--full` | [output.md: symbolic representation](output.md#looking-at-the-symbolic-representation) |
 | `--assume`, `--no-assume` | [compare.md](compare.md) (all names), [floating-point.md](floating-point.md) (`no-snan`) |
 | `--compare`, `--old-*`, `--new-*`, `--old-root`, `--new-root`, `--old-source`, `--new-source` | [compare.md](compare.md) |

@@ -72,6 +72,9 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
+    --progress <FILE>      Write a line of JSON to FILE as each function's verification starts
+                           and as it ends (- for the standard error): a run that is stopped
+                           leaves what it established, and which functions were running
     --compiler <CC>        The compiler that built the image, gcc-X.Y.Z or clang-X.Y.Z (as
                            --version prints it): its predefined macros (__GNUC__...) are
                            the source's (__has_builtin() and the like are not_sure whatever
@@ -397,6 +400,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--lcov" => a.lcov = Some(it.next().ok_or("--lcov needs a file name")?.into()),
             "--drcov" => a.drcov = Some(it.next().ok_or("--drcov needs a file name")?.into()),
             "--json" => a.json = Some(it.next().ok_or("--json needs a file name")?.into()),
+            "--progress" => a.opts.progress = Some(it.next().ok_or("--progress needs a file name")?.into()),
             "--static-base" => {
                 let v = it.next().ok_or("--static-base needs an address")?;
                 a.static_base = Some(
@@ -670,6 +674,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         return run_compare(a);
     }
     cverif::timing::mark("start");
+    // (The progress log is the run's own: started empty, then appended to as functions are
+    // verified, by every round of verification the run makes.)
+    if let Some(p) = a.opts.progress.as_ref().filter(|p| p.as_os_str() != "-") {
+        std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
     let bytes = std::fs::read(&a.binary).map_err(|e| format!("{}: {e}", a.binary.display()))?;
     let mut extra = Vec::new();
     for (p, addr) in &a.loads {

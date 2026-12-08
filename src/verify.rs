@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod ct_hooks;
 mod euclid;
 mod loops;
+mod progress;
 mod qualify;
 mod recursion;
 use ct_hooks::{ct_event, ct_helper};
@@ -77,6 +78,10 @@ pub struct Options {
     pub order: u8,
     /// Keep results in this directory and reuse those whose key still fits (see `cache`).
     pub cache: Option<std::path::PathBuf>,
+    /// Append a line of JSON to this file as each function's verification starts and ends
+    /// (`-`: write them to the standard error), so that a run that is stopped leaves what it
+    /// established behind (see `progress`).  The order of the lines depends on the threads.
+    pub progress: Option<std::path::PathBuf>,
     /// Which type-based aliasing rules the source is held to (`-fno-strict-aliasing` turns
     /// them off).
     pub aliasing: crate::c::exec::Aliasing,
@@ -152,6 +157,7 @@ impl Default for Options {
             check_solver: false,
             certify: certify_by_default(),
             cache: None,
+            progress: None,
             mmio: DEFAULT_MMIO.to_vec(),
             no_snan: false,
             ct: Default::default(),
@@ -9963,6 +9969,8 @@ fn readings(
                 outcomes: known.clone(),
                 changed: changed.iter().map(|(n, u)| (n.to_string(), *u)).collect(),
             })),
+            // (The log has each function's result once, from the first reading.)
+            progress: None,
             ..opts.clone()
         };
         let other = verify_with(other_prog, image, &other_opts, &other_preset);
@@ -12608,6 +12616,24 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 }
             }
         }
+        // (Said once a run: a run may verify more than once, as discovery does.)
+        Some(dir) if opts.dump == 0 => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let why = if opts.certify {
+                    "certified answers"
+                } else if opts.no_snan {
+                    "the no-snan assumption"
+                } else {
+                    "constant-time obligations (functions marked constant time)"
+                };
+                eprintln!(
+                    "cverif: warning: cache {}: not used: the cache does not record results under {why}",
+                    dir.display()
+                );
+            });
+            None
+        }
         _ => None,
     };
     crate::timing::mark("cache keys");
@@ -12635,6 +12661,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             ..fopts.clone()
         })
     };
+    let progress = progress::Progress::open(opts.progress.as_deref());
     let one = |fid: u32| {
         let shared = fair_share();
         let fopts = shared.as_ref().unwrap_or(&fopts);
@@ -12710,6 +12737,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         None if millis > 0 && size > 0 => code_size(image, &env, fid) as u64 * millis * 1000 / size,
         None => code_size(image, &env, fid) as u64,
     };
+    // (Each function's start and end in the progress log, as they happen.)
+    let one = |fid: u32| {
+        if progress.on() {
+            progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+        }
+        let o = one(fid);
+        progress.done(&o.report);
+        o
+    };
     let (mut outs, contracts) = std::thread::scope(|s| {
         let contracts = concurrent.then(|| {
             s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
@@ -12746,20 +12782,27 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
     let copies = run_jobs(&addrs, opts.jobs, |a| {
         let fid = env.copies[&a];
+        if progress.on() {
+            progress.start(&copy_name(&prog.funcs[fid as usize].name, a), a);
+        }
         // (A routine written in assembly is compared with its text there as well.)
-        if let Some(text) = &prog.funcs[fid as usize].asm {
+        let o = if let Some(text) = &prog.funcs[fid as usize].asm {
             let name = copy_name(&prog.funcs[fid as usize].name, a);
-            return match crate::thumb::asm::parse(text) {
+            match crate::thumb::asm::parse(text) {
                 Ok(src) => assembly_outcome(image, &name, a, assembly_compare(image, a, &src)),
                 Err(e) => assembly_report(image, &name, a, Status::Unsupported(format!("assembly: {e}")), &[]),
+            }
+        } else {
+            let at = Options {
+                at: Some(a),
+                ..opts.clone()
             };
-        }
-        let at = Options {
-            at: Some(a),
-            ..opts.clone()
+            verify_function(prog, image, &env, fid, &at)
         };
-        verify_function(prog, image, &env, fid, &at)
+        progress.done(&o.report);
+        o
     });
+    progress.end();
     let mut fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
     outs.extend(copies);
     if opts.ct_spec.is_some() && !opts.ct.no_callees {
