@@ -55,10 +55,14 @@ fn build(src: &Path, flags: &[&str]) -> Image {
 }
 
 fn check(image: &Image, src: &Path) -> Report {
+    check_limit(image, src, 30_000)
+}
+
+fn check_limit(image: &Image, src: &Path, work_limit: u64) -> Report {
     let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
-        built.work_limit = 30_000;
+        built.work_limit = work_limit;
         built.jobs = 2;
         built
     };
@@ -325,7 +329,8 @@ fn local_statics_whose_address_is_taken() {
 
 /// GNU C nested functions whose address is never taken (issue #101): each call runs the
 /// body in place on the enclosing function's objects.  Compiled apart (`-O0`), reached
-/// through the static chain, or with their address taken, or recursive: not modelled.
+/// through the static chain: the calls are followed (#125).  With their address taken, or
+/// recursive: not modelled.
 #[test]
 fn nested_functions() {
     if !have_gcc() {
@@ -356,11 +361,12 @@ fn nested_functions() {
             );
         }
     }
-    // At -O0 GCC calls them through the static chain.
+    // At -O0 GCC calls them through the static chain: the calls are followed (#125).
     let r = check(&build(&src, &["-mcpu=cortex-m4", "-O0"]), &src);
     for f in funcs {
+        let s = status(&r, f);
         assert!(
-            matches!(status(&r, f), Status::Unsupported(w) if w.contains("static chain")),
+            *s == Status::Proved || (f == "scan2" && matches!(s, Status::Bounded(_))),
             "-O0: {f}\n{}",
             describe(&r)
         );
@@ -371,6 +377,82 @@ fn nested_functions() {
         assert!(
             matches!(status(&r, f), Status::Unsupported(w) if w.contains(why)),
             "{f}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// GNU C nested functions that GCC keeps out of line (issue #125): `put.0.isra.0` (`put.0` at
+/// -O1), called with the enclosing function's frame in the static chain register r12.  The
+/// call is followed, so its reads and writes through r12 are checked against the body the
+/// source runs in place: proved at -Os, -O2 (inlined, and kept apart with `APART`) and -O1,
+/// on Cortex-M3 and M0.  A callee that moves the wrong object of the enclosing frame, moves
+/// it twice, ignores the bound, or is off by one at the bound makes the caller a difference,
+/// and so does one kept apart that passes another one kept apart a wrong value.
+#[test]
+fn nested_functions_out_of_line() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("nested_fn_apart.c");
+    let apart = |r: &Image| r.symbols.iter().any(|s| s.name.starts_with("put.0"));
+    for cpu in ["-mcpu=cortex-m3", "-mcpu=cortex-m0"] {
+        for (opt, def) in [
+            ("-Os", "-DPLAIN"),
+            ("-O2", "-DPLAIN"),
+            ("-O2", "-DAPART"),
+            ("-O1", "-DPLAIN"),
+        ] {
+            let image = build(&src, &[cpu, opt, def]);
+            assert_eq!(
+                apart(&image),
+                opt != "-O2" || def == "-DAPART",
+                "{cpu} {opt} {def}: put.0 kept apart"
+            );
+            let r = check(&image, &src);
+            for f in ["fill", "fill_nl"] {
+                assert_eq!(
+                    *status(&r, f),
+                    Status::Proved,
+                    "{cpu} {opt} {def}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        for (opt, def) in [("-Os", "-DPLAIN"), ("-O2", "-DAPART")] {
+            for (mutant, f) in [(1, "fill"), (2, "fill"), (3, "fill"), (4, "fill_nl")] {
+                let m = format!("-DMUTANT={mutant}");
+                let image = build(&src, &[cpu, opt, def, &m]);
+                assert!(apart(&image), "{cpu} {opt} {def} mutant {mutant}: put.0 kept apart");
+                // (Without the bound the paths that differ are the ones that reach the end
+                // of the string: more work than the others.)
+                let r = check_limit(&image, &src, if mutant == 3 { 150_000 } else { 30_000 });
+                assert!(
+                    matches!(status(&r, f), Status::Mismatch(_)),
+                    "{cpu} {opt} {def} mutant {mutant}: {f}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        // Two kept apart, one calling the other: the inner call is followed too.  (A loop
+        // in a nested function called in a loop is proved as far as the paths go, as when
+        // it is inlined at -O2.)
+        let src = corpus("nested_fn_apart2.c");
+        let image = build(&src, &[cpu, "-Os"]);
+        assert!(
+            image.symbols.iter().any(|s| s.name.starts_with("_puts.0")),
+            "{cpu}: _puts kept apart"
+        );
+        let r = check(&image, &src);
+        assert!(
+            matches!(status(&r, "fill2"), Status::Proved | Status::Bounded(_)),
+            "{cpu}: fill2\n{}",
+            describe(&r)
+        );
+        let r = check(&build(&src, &[cpu, "-Os", "-DMUTANT=5"]), &src);
+        assert!(
+            matches!(status(&r, "fill2"), Status::Mismatch(_)),
+            "{cpu} mutant 5: fill2\n{}",
             describe(&r)
         );
     }

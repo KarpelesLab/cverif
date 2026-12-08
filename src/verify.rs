@@ -4157,6 +4157,36 @@ fn switch_helper_at(job: &Job, addr: u32) -> bool {
             .is_some_and(|&f| is_followed_switch_helper(&job.prog.funcs[f as usize].name))
 }
 
+/// Code that may be a GNU C nested function of the source kept out of line by GCC (`put.0`,
+/// `put.0.isra.0`, `_putc.1.constprop.0`, ...: the name of a nested function of some function
+/// of the source, then `.N`), which the enclosing function calls with its frame in the static
+/// chain register (r12).  The source runs a nested function's body in place at each call (see
+/// `c::parse`, `nested_call`), so such a call has no counterpart among the source's calls: it
+/// is followed like a jump into code of the caller, and the callee's instructions are executed
+/// on the caller's path with the machine's state as the caller left it, r12 included, so that
+/// its reads and writes through the static chain land in the caller's frame as the caller's
+/// stores put them there.
+///
+/// Why this is sound: the name only chooses to follow the call, nothing else.  What the call
+/// does is what the bytes at the address do, executed instruction by instruction like the
+/// caller's own (a callee that writes the wrong frame slot, ignores a bound, or does something
+/// else altogether is a difference in the caller like any other); whatever GCC did to the
+/// parameters (`.isra`, `.constprop`) is in those bytes too.  A call the followed code makes
+/// is compared as the caller's own call, so following cannot hide an event.  And a name that
+/// proposes code that is not that nested function (another function's nested function of the
+/// same name, or anything else) at worst gives a difference or no proof: following is never
+/// a reason for a proof by itself.
+fn is_nested_out_of_line(p: &Program, name: &str) -> bool {
+    let mut parts = name.split('.');
+    let (Some(stem), Some(n)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    !stem.is_empty()
+        && !n.is_empty()
+        && n.bytes().all(|c| c.is_ascii_digit())
+        && p.funcs.iter().any(|f| f.nested.iter().any(|x| **x == *stem))
+}
+
 /// A call of one of libgcc's Thumb-1 switch dispatchers (`__gnu_thumb1_case_uqi` and its
 /// siblings) that reaches no code of the input: an object file not linked with libgcc.  Where
 /// the call's target has code (libgcc's, or the program's own definition), the call is
@@ -5996,7 +6026,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // Discovery: which function of the source this is, is what is being found out.
                     return Callee::External(format!("?{addr:08x}"));
                 }
-                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
+                if has_body
+                    || s.name.starts_with("OUTLINED_FUNCTION_")
+                    || crate::discover::is_anonymous(&s.name)
+                    || (s.addr & !1 == addr && is_nested_out_of_line(p, &s.name))
+                {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
@@ -7736,13 +7770,6 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
 /// same values on the paths where it does not overflow there, and no others.)
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let mut o = clock_labelled(|| verify_aligned(prog, image, env, fid, opts));
-    if matches!(o.report.status, Status::Mismatch(_))
-        && let Some(name) = nested_out_of_line(prog, image, env, fid, opts)
-    {
-        o.report.status = Status::Unsupported(format!(
-            "the binary has nested function `{name}` as a function of its own, reached through a static chain: not modelled"
-        ));
-    }
     if matches!(o.report.status, Status::Proved | Status::Bounded(_))
         && o.report.assumes.iter().any(|a| a == OVERFLOW_ASSUMPTION)
     {
@@ -7753,43 +7780,6 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         }
     }
     o
-}
-
-/// A GNU C nested function of the source function that the binary's code calls as a
-/// function of its own (GCC's `name.N`, at `-O0` or where it is not inlined).  The source
-/// runs its body in place, which is its meaning; the binary's call, which reaches the
-/// enclosing frame through the static chain register, is not followed: a difference found
-/// then says nothing about the code.
-fn nested_out_of_line(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Option<String> {
-    use crate::thumb::decode::{Op, decode};
-    let nested = &prog.funcs[fid as usize].nested;
-    if nested.is_empty() {
-        return None;
-    }
-    let sym = (opts.at.or(env.func_addr[fid as usize])).and_then(|a| image.func_at(a))?;
-    let start = sym.addr & !1;
-    let end = start.saturating_add(sym.size.min(1 << 16));
-    let mut pc = start;
-    while pc < end {
-        let Some(bytes) = image.read(pc, 4).or_else(|| image.read(pc, 2)) else {
-            break;
-        };
-        let Some(insn) = decode(bytes, pc, false) else {
-            pc += 2;
-            continue;
-        };
-        pc += insn.len as u32;
-        if let Op::Bl { target } = insn.op
-            && let Some(callee) = image.func_at(target)
-            && let Some((stem, n)) = callee.name.rsplit_once('.')
-            && !n.is_empty()
-            && n.bytes().all(|c| c.is_ascii_digit())
-            && nested.iter().any(|x| **x == *stem)
-        {
-            return Some(stem.to_string());
-        }
-    }
-    None
 }
 
 /// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on

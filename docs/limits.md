@@ -194,9 +194,14 @@ link back.
 - GNU C nested functions (a function defined inside a block) are read when they
   are only called: each call runs the body in place, as a statement expression
   would, on the enclosing function's objects. A nested function whose address is
-  taken (GCC builds a trampoline on the stack), one that calls itself, or one
-  the binary compiles as a function of its own reached through the static chain
-  (`name.N`, as at `-O0`) leaves the enclosing function `UNSUPPORTED`.
+  taken (GCC builds a trampoline on the stack) or one that calls itself leaves
+  the enclosing function `UNSUPPORTED`. Where the binary compiles a nested
+  function as a function of its own (`name.N`, `name.N.isra.M`, ...), called with
+  the enclosing frame in the static chain register r12, the call is followed: the
+  callee's instructions run on the caller's path with the caller's state, so what
+  it reads and writes through r12 is checked against the body the source runs in
+  place. The name only chooses to follow the call; a callee that does something
+  else is a difference like any other.
 - C23 attributes (`[[...]]`): the standard ones are read (`noreturn` as
   `_Noreturn`; the others change nothing the program does), `gnu::name` as
   `__attribute__((name))`, a few `clang::` ones that only concern diagnostics or

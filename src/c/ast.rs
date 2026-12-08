@@ -245,7 +245,8 @@ pub struct Func {
     pub auto_filled: Vec<u32>,
     /// The GNU C nested functions defined in the body, by name: their calls are part of the
     /// body (see `parse::NestedFn`), but a binary may have compiled one apart, as a function
-    /// of its own (`name.N`) reached through a static chain.
+    /// of its own (`name.N`) reached through a static chain, whose calls are then followed
+    /// (see `verify::is_nested_out_of_line`).
     pub(crate) nested: Vec<Rc<str>>,
 }
 
