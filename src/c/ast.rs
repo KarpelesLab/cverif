@@ -904,6 +904,11 @@ pub struct Program {
     /// qualified id -> its unqualified type.
     atomic: HashMap<TypeId, TypeId>,
     atomic_unqualified: HashMap<TypeId, TypeId>,
+    /// Types a typedef gave another alignment (`typedef struct {...} T
+    /// __attribute__((aligned(1)))`, see [`Program::aligned_of`]): the variant's id -> (the
+    /// type it is a variant of, its alignment), and back.
+    aligned_types: HashMap<TypeId, (TypeId, u32)>,
+    aligned_variants: HashMap<(TypeId, u32), TypeId>,
 }
 
 impl Program {
@@ -1063,6 +1068,58 @@ impl Program {
             t = *e;
         }
         self.is_volatile(t)
+    }
+
+    /// The variant of structure, union or array type `t` that a typedef declared with the
+    /// attribute `aligned(align)` names: GCC's documented rule for `aligned` on a typedef
+    /// ("Common Type Attributes": as part of a typedef it can both increase and decrease
+    /// the alignment), which clang follows.  The variant is the same type in everything but
+    /// its alignment: the same structure (members, their offsets, `sizeof`), compatible with
+    /// it, an object of the one may be accessed through the other; only what places an
+    /// object of the type changes: its offset as a member of another structure, the stride
+    /// and alignment of an array of it, `_Alignof`, and the alignment an access through a
+    /// pointer to it may rely on (C11 6.3.2.3p7, see `c::exec`).  Not where the calling
+    /// convention puts an argument of the type: that is its natural alignment (see
+    /// [`Program::natural_align_of`]).
+    ///
+    /// A distinct id with the same `Type` (as the qualified variants): code that matches on
+    /// the type sees the structure, [`Program::align_of`] sees the alignment, and
+    /// [`Program::unaligned`] gives the type it is a variant of.  `t` must not be qualified.
+    pub(crate) fn aligned_of(&mut self, t: TypeId, align: u32) -> TypeId {
+        let base = self.unaligned(t);
+        if self.align_of(base) == align {
+            return base;
+        }
+        if let Some(&v) = self.aligned_variants.get(&(base, align)) {
+            return v;
+        }
+        let id = self.types.len() as TypeId;
+        self.types.push(self.ty(base).clone());
+        self.aligned_types.insert(id, (base, align));
+        self.aligned_variants.insert((base, align), id);
+        id
+    }
+
+    /// A new id for the structure of `t` that is no other type (see `parse::typedef_type`).
+    pub(crate) fn distinct_copy(&mut self, t: TypeId) -> TypeId {
+        let id = self.types.len() as TypeId;
+        self.types.push(self.ty(t).clone());
+        id
+    }
+
+    /// `t` (unqualified) without the alignment a typedef gave it (see [`Program::aligned_of`]).
+    pub(crate) fn unaligned(&self, t: TypeId) -> TypeId {
+        let t = self.unqual(t);
+        self.aligned_types.get(&t).map_or(t, |&(base, _)| base)
+    }
+
+    /// The alignment of `t` as the calling convention sees it: an argument of a type a
+    /// typedef gave another alignment is passed as one of the type itself (the AAPCS places
+    /// an argument by its natural alignment; GCC and clang both pass a structure of
+    /// alignment 4 that a typedef aligns to 8 in the next register, and one of alignment 8
+    /// that a typedef aligns to 1 in an even pair, and `va_arg` takes them so).
+    pub(crate) fn natural_align_of(&self, t: TypeId) -> u32 {
+        self.align_of(self.unaligned(t))
     }
 
     pub fn unqual(&self, t: TypeId) -> TypeId {
@@ -1252,6 +1309,9 @@ impl Program {
     }
 
     pub fn align_of(&self, t: TypeId) -> u32 {
+        if let Some(&(_, a)) = self.aligned_types.get(&self.unqual(t)) {
+            return a;
+        }
         match self.ty(t) {
             Type::Void | Type::Func(_) | Type::Bool => 1,
             Type::Int { size, .. } | Type::Float { size } => *size as u32,

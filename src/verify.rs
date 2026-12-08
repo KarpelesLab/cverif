@@ -8802,7 +8802,7 @@ fn verify_attempt(
             Ok(Some((elem, count))) if hard => classes.push(crate::hardfp::Class::Vfp { elem, count }),
             Ok(_) => classes.push(crate::hardfp::Class::Core {
                 words: prog.size_of(t).unwrap_or(4).div_ceil(4).max(1),
-                align8: prog.align_of(t) == 8,
+                align8: prog.natural_align_of(t) == 8,
             }),
             Err(crate::hardfp::UnionFp) if hard => {
                 out.report.status = Status::Unsupported(
@@ -8912,7 +8912,7 @@ fn verify_attempt(
     let dropped = opts.dropped.map(|d| d as usize);
     let shapes: Vec<(u32, bool)> = (f.ty.params.iter().enumerate())
         .filter(|(i, _)| Some(*i) != dropped)
-        .map(|(_, &t)| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
+        .map(|(_, &t)| (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8))
         .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();

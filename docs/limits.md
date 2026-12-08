@@ -199,7 +199,10 @@ link back.
   inlining; any other attribute makes the function `UNSUPPORTED`.
 - GNU attributes (`__attribute__((...))`): those the model represents are read
   (`packed` on a structure or on one member, `aligned` on a structure or member,
-  `may_alias`, `noreturn`, `weak`, `alias` of a function, `naked`, ...); those that
+  `aligned` on a typedef of a structure, union or array, which gives the type that
+  alignment, lower or higher, as GCC documents and clang does: it places the
+  objects and members of the type, an argument of it is passed by its natural
+  alignment; `may_alias`, `noreturn`, `weak`, `alias` of a function, `naked`, ...); those that
   change nothing a program does are dropped (diagnostics, inlining, placement,
   instrumentation, and assumptions such as `pure`, `const`, `nonnull`, `malloc`,
   which can only turn a binary that relies on them into a difference); `used`,
@@ -207,9 +210,10 @@ link back.
   unconstrained (code the source does not show may call it). Any other attribute
   — `mode`, `vector_size`, `cleanup`, `scalar_storage_order`, `transparent_union`,
   `pcs`, `noinit`, `alias` of an object, an `optimize` option other than a level or
-  code-generation choice, `aligned` on a typedef that changes its alignment, and
-  every attribute cverif does not know — is refused: in a function body it makes the
-  function `UNSUPPORTED`, elsewhere the unit is not read.
+  code-generation choice, `aligned` on a typedef of a scalar or pointer type that
+  changes its alignment (refused where the typedef is named), and every attribute
+  cverif does not know — is refused: in a function body it makes the function
+  `UNSUPPORTED`, elsewhere the unit is not read.
 - Constant time: see [below](#limits-of-the-constant-time-claim).
 
 ## Limits of the comparison

@@ -3066,7 +3066,9 @@ fn popcount(ctx: &mut Ctx, v: T) -> T {
 /// which are routinely reused as storage for anything.
 fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
     let outer = p.unqual(outer);
-    if outer == inner {
+    // (A typedef's variant of a type with another alignment is that type, see
+    // `Program::aligned_of`.)
+    if outer == inner || p.unaligned(outer) == p.unaligned(inner) {
         return true;
     }
     match p.ty(outer) {
@@ -7124,7 +7126,7 @@ impl<'a> CExec<'a> {
                 if size == 0 {
                     return self.unsupported("va_arg of an empty structure", e);
                 }
-                let wide = p.align_of(e.ty) == 8;
+                let wide = p.natural_align_of(e.ty) == 8;
                 let slot = size.div_ceil(4) * 4;
                 let area = ctx.region(cur).and_then(|b| self.va_areas.get(&b).map(|&v| (b, v)));
                 let at = if let Some((base, (start, words))) = area {
@@ -7926,7 +7928,11 @@ impl<'a> CExec<'a> {
                     let size = p.size_of(a.ty).unwrap_or(0);
                     let mut off = 0;
                     while off < size {
-                        let n = if off == 0 && p.align_of(a.ty) == 8 { 8 } else { 4 };
+                        let n = if off == 0 && p.natural_align_of(a.ty) == 8 {
+                            8
+                        } else {
+                            4
+                        };
                         let at = ctx.tm.add_const(v, off as u64);
                         let have = n.min(size - off);
                         let w = self.read(ctx, at, have as u8);
@@ -9171,7 +9177,11 @@ impl<'a> CExec<'a> {
                 let vm = p.value_mask(a.ty);
                 let mut off = 0;
                 while off < size {
-                    let n = if off == 0 && p.align_of(a.ty) == 8 { 8 } else { 4 };
+                    let n = if off == 0 && p.natural_align_of(a.ty) == 8 {
+                        8
+                    } else {
+                        4
+                    };
                     let have = n.min(size - off);
                     let w = ctx.tm.add_const(addr, off as u64);
                     let v = self.read(ctx, w, have as u8);
@@ -10560,7 +10570,7 @@ impl<'a> CExec<'a> {
             // arguments).  `start` is the position of its first word in that sequence.
             let shapes: Vec<(u32, bool)> = f.locals[..f.nparams]
                 .iter()
-                .map(|l| (p.size_of(l.ty).unwrap_or(4), p.align_of(l.ty) == 8))
+                .map(|l| (p.size_of(l.ty).unwrap_or(4), p.natural_align_of(l.ty) == 8))
                 .collect();
             let first = (matches!(p.ty(f.ty.ret), Type::Record(_)) && p.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
             let start = va_start_word(&shapes, first);

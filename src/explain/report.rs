@@ -414,7 +414,7 @@ fn aliases(prog: &Program, fid: u32) -> BTreeMap<String, String> {
     let shapes: Vec<(u32, bool)> =
         f.ty.params
             .iter()
-            .map(|&t| (prog.size_of(t).unwrap_or(4), prog.align_of(t) == 8))
+            .map(|&t| (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8))
             .collect();
     for (i, locs) in arg_words(&shapes, first).into_iter().enumerate() {
         let Some(l) = f.locals.get(i).filter(|_| i < f.nparams) else {

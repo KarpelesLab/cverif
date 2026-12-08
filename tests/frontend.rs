@@ -1406,11 +1406,8 @@ fn gnu_attributes_refused() {
         ("int b;\nextern int a __attribute__((alias(\"b\")));\n", "alias"),
         ("int x __attribute__((noinit));\n", "noinit"),
         ("int x __attribute__((frobnicate));\n", "frobnicate"),
-        ("typedef int T __attribute__((aligned(8)));\n", "aligned(8)"),
-        (
-            "typedef struct { char c; } T __attribute__((aligned(4)));\n",
-            "aligned(4)",
-        ),
+        // (The alignment of a scalar typedef: refused where it is named, issue #113.)
+        ("typedef int T __attribute__((aligned(8)));\nT x;\n", "aligned(8)"),
         ("[[gnu::vector_size(8)]] typedef int v2;\n", "gnu::vector_size"),
         ("int f(int a) __attribute__((overloadable));\n", "overloadable"),
     ];
@@ -1425,6 +1422,9 @@ fn gnu_attributes_refused() {
     let accepted = "\
         typedef int T8 __attribute__((aligned(4)));\n\
         typedef struct { long long v; } W __attribute__((aligned(8)));\n\
+        typedef struct { char c; } T4 __attribute__((aligned(4)));\n\
+        typedef struct { int v; } T1 __attribute__((aligned(1)));\n\
+        typedef int unused_int __attribute__((aligned(1)));\n\
         struct __attribute__((packed, aligned(2))) p { char c; int x; };\n\
         int f(int) __attribute__((pure, const, nonnull, leaf, nothrow, cold, hot, noinline, noclone, noipa));\n\
         void *m(unsigned) __attribute__((malloc, alloc_size(1), assume_aligned(8), returns_nonnull, warn_unused_result));\n\

@@ -169,6 +169,9 @@ pub struct Parser<'a> {
     in_naked: bool,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
+    /// Types of typedefs whose alignment the model does not represent (see `typedef_type`),
+    /// with why: a declaration that names the typedef is refused, not the one of the typedef.
+    unmodelled_typedefs: HashMap<TypeId, String>,
     /// Parameter types declared between the declarator and the body of an old-style definition.
     knr_types: HashMap<Rc<str>, TypeId>,
     /// The unit was built with `-ftrivial-auto-var-init=zero` or `=pattern`: the byte the
@@ -632,6 +635,7 @@ pub(crate) fn parse_unit_decls(
         local_regs: HashMap::new(),
         in_naked: false,
         aligned: 0,
+        unmodelled_typedefs: HashMap::new(),
         knr_types: HashMap::new(),
         auto_fill,
         uninit_seen: false,
@@ -1271,7 +1275,12 @@ impl<'a> Parser<'a> {
                         && !signed
                         && !unsigned;
                     match self.lookup(&id) {
-                        Some(Sym::Typedef(t)) if plain => base = Some(*t),
+                        Some(Sym::Typedef(t)) if plain => {
+                            if let Some(why) = self.unmodelled_typedefs.get(t) {
+                                return err(self.loc(), format!("{why} (typedef '{id}')"));
+                            }
+                            base = Some(*t)
+                        }
                         _ => break,
                     }
                 }
@@ -2167,7 +2176,11 @@ impl<'a> Parser<'a> {
         if self.eat(";") {
             return Ok(());
         }
+        // (The alignment the specifiers ask for applies to every declarator; one a
+        // declarator's own attributes ask for, to that one.)
+        let spec_aligned = self.aligned;
         loop {
+            self.aligned = spec_aligned;
             self.last_const = spec.is_const;
             self.asm_label = None;
             let d = self.declarator(base)?;
@@ -2184,9 +2197,11 @@ impl<'a> Parser<'a> {
                 );
             };
             if spec.typedef {
-                self.typedef_aligned(&d)?;
-                self.prog.typedefs.entry(name.clone()).or_default().insert(d.ty);
-                self.declare(name, Sym::Typedef(d.ty));
+                let ty = self.typedef_type(&d)?;
+                if !self.unmodelled_typedefs.contains_key(&ty) {
+                    self.prog.typedefs.entry(name.clone()).or_default().insert(ty);
+                }
+                self.declare(name, Sym::Typedef(ty));
             } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
                 self.knr_types.clear();
                 if !ft.proto && !ft.params.is_empty() && self.is_typename() {
@@ -2385,20 +2400,47 @@ impl<'a> Parser<'a> {
         self.expect(";")
     }
 
-    /// A typedef declared with an alignment (`aligned`, `_Alignas`) other than its type's:
-    /// GCC gives the new type that alignment, which changes the layout of what holds it; the
-    /// model's types have their natural alignment, so it is refused.
-    fn typedef_aligned(&self, d: &Declarator) -> Res<()> {
-        if self.aligned != 0 && self.aligned != self.prog.align_of(d.ty) {
-            return err(
-                d.loc,
+    /// The type a typedef declares: `d`'s, with the alignment `aligned` asks for where that
+    /// is another (`typedef struct {...} T __attribute__((aligned(1)));`).  GCC documents
+    /// that `aligned` on a typedef can both increase and decrease the alignment, and gives
+    /// the type nothing else (the members, their offsets and `sizeof` are those of the
+    /// structure; clang does the same): see [`Program::aligned_of`].  The attributes that
+    /// count are those of the declaration's specifiers and of this declarator, not the ones
+    /// after a structure's closing brace, which belong to the structure (and only increase
+    /// its alignment, see `record_spec1`).
+    ///
+    /// A structure, union or array type is given the alignment; for an array only a greater
+    /// one (a lesser alignment of the array would not be that of its elements, which an
+    /// access to one relies on).  The alignment of a scalar or pointer type, or of a
+    /// qualified type, is not modelled: their values and conversions are compared by type in
+    /// the model, which a variant of them would not be.  The typedef is then declared with a
+    /// type of its own that nothing else has, and what names it is refused (the function
+    /// whose body does; the unit where a declaration outside functions does): a typedef that
+    /// nothing uses changes nothing.
+    fn typedef_type(&mut self, d: &Declarator) -> Res<TypeId> {
+        if self.aligned == 0 || self.aligned == self.prog.align_of(d.ty) {
+            return Ok(d.ty);
+        }
+        let ok = !self.prog.is_volatile(d.ty)
+            && !self.prog.is_atomic(d.ty)
+            && self.aligned.is_power_of_two()
+            && match self.prog.ty(d.ty) {
+                Type::Record(_) => self.prog.size_of(d.ty).is_some(),
+                Type::Array(..) => self.aligned > self.prog.align_of(d.ty),
+                _ => false,
+            };
+        if !ok {
+            let t = self.prog.distinct_copy(d.ty);
+            self.unmodelled_typedefs.insert(
+                t,
                 format!(
-                    "the attribute aligned({}) of a typedef is not modelled: it changes the layout of what holds the type",
+                    "the attribute aligned({}) of a typedef of this type is not modelled: it changes the layout of what holds the type",
                     self.aligned
                 ),
             );
+            return Ok(t);
         }
-        Ok(())
+        Ok(self.prog.aligned_of(d.ty, self.aligned))
     }
 
     /// Skip a brace-enclosed body.
@@ -2887,6 +2929,10 @@ impl<'a> Parser<'a> {
         let (Type::Record(ra), Type::Record(rb)) = (self.prog.ty(a), self.prog.ty(b)) else {
             return false;
         };
+        // (A typedef's variant of the structure with another alignment is the structure.)
+        if ra == rb {
+            return true;
+        }
         let (ra, rb) = (&self.prog.records[*ra as usize], &self.prog.records[*rb as usize]);
         ra.name.is_some()
             && ra.name == rb.name
@@ -3572,7 +3618,9 @@ impl<'a> Parser<'a> {
         if self.eat(";") {
             return Ok(());
         }
+        let spec_aligned = self.aligned;
         loop {
+            self.aligned = spec_aligned;
             self.uninit_seen = spec_uninit;
             self.last_const = spec.is_const;
             self.vla_dim = None;
@@ -3672,8 +3720,8 @@ impl<'a> Parser<'a> {
                 }
             }
             if spec.typedef {
-                self.typedef_aligned(&d)?;
-                self.declare(name, Sym::Typedef(d.ty));
+                let ty = self.typedef_type(&d)?;
+                self.declare(name, Sym::Typedef(ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone()
                 && self.is("{")
                 && !spec.is_extern

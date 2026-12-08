@@ -4208,6 +4208,78 @@ fn c23_attributes() {
     }
 }
 
+/// `aligned` on a typedef (issue #113): the type has the structure's members, offsets and
+/// `sizeof` and the typedef's alignment, lower or higher, which places it as a member, an
+/// array element, a local and a global, and is what `_Alignof` says; an argument of the type
+/// is passed by its natural alignment; `packed` after a typedef's declarator is ignored; the
+/// keys of OneKey's `config.c`, offsets into such a typedef, are proved.  Proved with GCC and
+/// clang for ARMv6-M and ARMv7E-M.  Binaries built without the alignments (cverif 0.1.8's
+/// reading), with the typedef packed or with the keys at other offsets are differences in
+/// the functions where that changes something.  The alignment of a scalar typedef is not
+/// modelled: the function that names it is unsupported, not the unit.
+#[test]
+fn typedef_alignment() {
+    let src = corpus("typedef_aligned.c");
+    let layout = [
+        "holder_off",
+        "read_delay",
+        "write_delay",
+        "many_read",
+        "big_read",
+        "buf_read",
+        "both_layout",
+        "local_holder",
+        "global_holder",
+    ];
+    for cc in [&GCC_M0, &GCC_M4, &CLANG_M0, &CLANG_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-O0", "-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            for m in 0..=3 {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                assert_eq!(r.funcs.len(), 15, "{what} mutant {m}\n{}", describe(&r));
+                // (The table of sizes, alignments and offsets is the same as the binary's.)
+                if m == 0 || m == 3 {
+                    assert!(r.data_issues.is_empty(), "{what} mutant {m}: {:?}", r.data_issues);
+                }
+                for f in &r.funcs {
+                    let differs = match m {
+                        1 => layout.contains(&&*f.name),
+                        2 => f.name == "packed_ignored",
+                        3 => f.name == "config_get_flags",
+                        _ => false,
+                    };
+                    if f.name == "scalar_unaligned" {
+                        assert!(
+                            matches!(&f.status, Status::Unsupported(w) if w.contains("aligned(1) of a typedef")),
+                            "{what} mutant {m}\n{}",
+                            describe(&r)
+                        );
+                    } else if differs {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what} mutant {m}: {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    } else {
+                        assert_eq!(
+                            f.status,
+                            Status::Proved,
+                            "{what} mutant {m}: {}\n{}",
+                            f.name,
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// GNU attributes: `packed` on one member packs that member, wherever it is written in the
 /// member's declaration (structures, bit-fields); a function declared `used` is verified for
 /// every argument, not only for those of the calls the source makes (code the source does
