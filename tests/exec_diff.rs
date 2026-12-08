@@ -72,6 +72,8 @@ enum Mode {
 struct State {
     r: [u32; 15],
     flags: [bool; 4], // n z c v
+    /// The GE flags (DSP).
+    ge: u8,
     seed: u64,
 }
 
@@ -86,6 +88,7 @@ fn random_state(rng: &mut Rng) -> State {
     State {
         r,
         flags: [f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0],
+        ge: (f >> 4) as u8 & 15,
         seed: rng.next(),
     }
 }
@@ -135,6 +138,7 @@ fn run_reference(image: &Image, st: &State, mode: Mode) -> Result<(Outcome, Hash
     let mut cpu = Cpu::new();
     cpu.r[..15].copy_from_slice(&st.r);
     (cpu.n, cpu.z, cpu.c, cpu.v) = (st.flags[0], st.flags[1], st.flags[2], st.flags[3]);
+    cpu.ge = st.ge;
     cpu.pc = AT;
     let mut trace = Vec::new();
     let end = loop {
@@ -236,6 +240,13 @@ fn run_symbolic(image: &Image, st: &State, mode: Mode, reads: &HashMap<u32, u8>)
         let s = ctx.named_sym(name, 1);
         env.syms.insert(sym_id(&ctx, s), v as u64);
         let k = ctx.tm.konst(1, v as u64);
+        let e = ctx.tm.eq(s, k);
+        ctx.pc.push(e);
+    }
+    {
+        let s = ctx.named_sym("flag.ge", 4);
+        env.syms.insert(sym_id(&ctx, s), st.ge as u64);
+        let k = ctx.tm.konst(4, st.ge as u64);
         let e = ctx.tm.eq(s, k);
         ctx.pc.push(e);
     }
@@ -496,6 +507,40 @@ fn random_32bit_encodings() {
         check_insn(&code, &mut rng, 1, MODES, &mut stats);
     }
     report("32-bit", &stats);
+}
+
+/// The parallel additions and subtractions of the DSP extension and SEL: each alone, each
+/// followed by a SEL that shows the GE flags it set, and SEL of the flags the state starts
+/// with (newlib's `strlen` and `strcmp` for ARMv7E-M test bytes so).
+#[test]
+fn parallel_add_sub_and_sel() {
+    let mut rng = Rng(0x5e1e_c7ed_0bad_cafe);
+    let mut stats = Stats::default();
+    let reg = |rng: &mut Rng| loop {
+        let r = rng.below(15) as u16;
+        if r != 13 {
+            return r;
+        }
+    };
+    for _ in 0..400 * scale() {
+        let op1 = [0u16, 1, 2, 4, 5, 6][rng.below(6) as usize];
+        let unsigned = rng.below(2) as u16;
+        let (rd, rn, rm) = (reg(&mut rng), reg(&mut rng), reg(&mut rng));
+        let par = [0xfa80 | op1 << 4 | rn, 0xf000 | rd << 8 | unsigned << 6 | rm];
+        let (sd, sn, sm) = (reg(&mut rng), reg(&mut rng), reg(&mut rng));
+        let sel = [0xfaa0 | sn, 0xf080 | sd << 8 | sm];
+        let bytes = |hws: &[u16]| -> Vec<u8> { hws.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        check_insn(&bytes(&par), &mut rng, 2, MODES, &mut stats);
+        check_insn(&bytes(&sel), &mut rng, 2, MODES, &mut stats);
+        check_insn(
+            &bytes(&[par[0], par[1], sel[0], sel[1]]),
+            &mut rng,
+            2,
+            MODES,
+            &mut stats,
+        );
+    }
+    report("parallel add/sub and SEL", &stats);
 }
 
 /// 32-bit encodings one or two bits away from instructions compilers actually emit.
@@ -798,6 +843,7 @@ fn qemu_regressions() {
         let mut st = State {
             r: [0x100; 15],
             flags: [false; 4],
+            ge: 0,
             seed: 7,
         };
         st.r[13] = SP;

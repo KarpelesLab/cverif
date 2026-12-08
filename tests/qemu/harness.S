@@ -78,7 +78,11 @@ run_case:
     subs    r1, #4
     mov     sp, r1
     ldr     r1, [r0, #60]
+#ifdef HAS_DSP
+    .inst.w 0xf3818c00              @ msr APSR_nzcvqg, r1 (and the GE flags, bits 19:16)
+#else
     msr     APSR_nzcvq, r1          @ nothing below changes the flags
+#endif
     ldr     r1, [r0, #32]
     mov     r8, r1
     ldr     r1, [r0, #36]

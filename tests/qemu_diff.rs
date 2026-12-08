@@ -246,6 +246,8 @@ impl Rng {
 struct State {
     r: [u32; 15],
     flags: [bool; 4], // n z c v
+    /// The GE flags (set by the harness on the cores with the DSP extension).
+    ge: u8,
 }
 
 fn random_state(rng: &mut Rng, lay: &Layout) -> State {
@@ -259,6 +261,7 @@ fn random_state(rng: &mut Rng, lay: &Layout) -> State {
     State {
         r,
         flags: [f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0],
+        ge: (f >> 4) as u8 & 15,
     }
 }
 
@@ -830,6 +833,7 @@ fn run_armsim(lay: &Layout, seed: u32, field: &[u8], st: &State) -> Result<Optio
     let mut cpu = Cpu::new();
     cpu.r[..15].copy_from_slice(&st.r);
     (cpu.n, cpu.z, cpu.c, cpu.v) = (st.flags[0], st.flags[1], st.flags[2], st.flags[3]);
+    cpu.ge = st.ge;
     cpu.pc = lay.at;
     let mut steps = 0;
     let end = loop {
@@ -988,6 +992,13 @@ fn run_exec(
         let s = ctx.named_sym(name, 1);
         env.syms.insert(sym_id(&ctx, s), v as u64);
         let k = ctx.tm.konst(1, v as u64);
+        let e = ctx.tm.eq(s, k);
+        ctx.pc.push(e);
+    }
+    {
+        let s = ctx.named_sym("flag.ge", 4);
+        env.syms.insert(sym_id(&ctx, s), st.ge as u64);
+        let k = ctx.tm.konst(4, st.ge as u64);
         let e = ctx.tm.eq(s, k);
         ctx.pc.push(e);
     }
@@ -1155,6 +1166,9 @@ fn build_harness(t: &Target) -> PathBuf {
     if Layout::of(t).has_fpu() {
         cmd.arg("-DHAS_FPU");
     }
+    if matches!(t.arch, Arch::V7EM | Arch::V8MMain) {
+        cmd.arg("-DHAS_DSP");
+    }
     let out = cmd.output().expect("run arm-none-eabi-gcc");
     assert!(
         out.status.success(),
@@ -1196,7 +1210,8 @@ fn run_qemu(t: &Target, elf: &Path, batch: usize, seed: u32, cases: &[Case]) -> 
         let apsr = (c.st.flags[0] as u32) << 31
             | (c.st.flags[1] as u32) << 30
             | (c.st.flags[2] as u32) << 29
-            | (c.st.flags[3] as u32) << 28;
+            | (c.st.flags[3] as u32) << 28
+            | (c.st.ge as u32) << 16;
         input.extend(apsr.to_le_bytes());
         input.extend((c.code.len() as u32).to_le_bytes());
         let mut code = c.code.clone();

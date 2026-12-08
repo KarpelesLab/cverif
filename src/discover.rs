@@ -394,6 +394,11 @@ fn written(op: &Op) -> u16 {
         | Op::Rev { rd, .. }
         | Op::Rev16 { rd, .. }
         | Op::Revsh { rd, .. }
+        | Op::Extend16 { rd, .. }
+        | Op::Pack { rd, .. }
+        | Op::MulHigh { rd, .. }
+        | Op::Parallel { rd, .. }
+        | Op::Sel { rd, .. }
         | Op::Sat { rd, .. } => r(*rd),
         Op::MulLong { rdlo, rdhi, .. } => r(*rdlo) | r(*rdhi),
         Op::Load { rt, addr, .. } => r(*rt) | base(addr),

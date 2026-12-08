@@ -263,6 +263,37 @@ impl SysOp {
     }
 }
 
+/// The lanes of a parallel addition or subtraction (see [`Op::Parallel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParOp {
+    /// Four bytes added.
+    Add8,
+    /// Two halfwords added.
+    Add16,
+    /// The low halfword of `rn` less the high of `rm`; the high of `rn` plus the low of `rm`.
+    Asx,
+    /// The low halfword of `rn` plus the high of `rm`; the high of `rn` less the low of `rm`.
+    Sax,
+    /// Two halfwords subtracted.
+    Sub16,
+    /// Four bytes subtracted.
+    Sub8,
+}
+
+impl ParOp {
+    fn name(self) -> &'static str {
+        match self {
+            ParOp::Add8 => "add8",
+            ParOp::Add16 => "add16",
+            ParOp::Asx => "asx",
+            ParOp::Sax => "sax",
+            ParOp::Sub16 => "sub16",
+            ParOp::Sub8 => "sub8",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Op {
@@ -544,6 +575,24 @@ pub enum Op {
     /// Recognised as a valid length but not modelled (coprocessor, ldrex, etc). Holds raw encoding
     /// (16-bit: the halfword; 32-bit: first halfword in the high 16 bits).
     Unsupported(u32),
+    /// The parallel additions and subtractions of the DSP extension that set the GE flags
+    /// (SADD8 ... USUB8, ARMv7-M A7.7): `rn` and `rm` taken as bytes or halfwords (`op`),
+    /// signed or not, each lane's result in `rd` and whether it is non-negative (signed),
+    /// carries out (an unsigned addition) or does not borrow (an unsigned subtraction) in the
+    /// lane's GE flags.
+    Parallel {
+        op: ParOp,
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// SEL (DSP): each byte of `rd` is that of `rn` where its GE flag is set, of `rm` where not.
+    Sel {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1579,6 +1628,10 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
         }
         return None;
     }
+    // SEL (miscellaneous operations, op1 10 op2 00), whatever its registers.
+    if hw2 & 0xf0 == 0x80 && (hw1 >> 4) & 7 == 2 {
+        return Some(Op::Sel { rd, rn, rm });
+    }
     if hw2 & 0xc0 == 0x80 && rn == rm {
         let op2 = (hw2 >> 4) & 3;
         return match ((hw1 >> 4) & 7, op2) {
@@ -1590,7 +1643,28 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
             _ => None, // saturating arithmetic (DSP)
         };
     }
-    None // parallel add/sub (DSP)
+    // Parallel addition and subtraction (DSP), the forms that set GE (op2 00, bits 7:4 of
+    // the second halfword 0000 signed or 0100 unsigned; ARMv7-M A5.3.16, A5.3.17).  The
+    // saturating and halving forms are not decoded.
+    if hw2 & 0xb0 == 0 {
+        let op = match (hw1 >> 4) & 7 {
+            0b000 => ParOp::Add8,
+            0b001 => ParOp::Add16,
+            0b010 => ParOp::Asx,
+            0b110 => ParOp::Sax,
+            0b101 => ParOp::Sub16,
+            0b100 => ParOp::Sub8,
+            _ => return None,
+        };
+        return Some(Op::Parallel {
+            op,
+            signed: hw2 & 0x40 == 0,
+            rd,
+            rn,
+            rm,
+        });
+    }
+    None // saturating and halving parallel add/sub (DSP)
 }
 
 /// 1111 1011: multiplies and divides.
@@ -2063,6 +2137,16 @@ impl fmt::Display for Op {
             Op::Rbit { rd, rm } => write!(f, "rbit {}, {}", R(rd), R(rm)),
             Op::Rev { rd, rm } => write!(f, "rev {}, {}", R(rd), R(rm)),
             Op::Rev16 { rd, rm } => write!(f, "rev16 {}, {}", R(rd), R(rm)),
+            Op::Parallel { op, signed, rd, rn, rm } => write!(
+                f,
+                "{}{} {}, {}, {}",
+                if signed { "s" } else { "u" },
+                op.name(),
+                R(rd),
+                R(rn),
+                R(rm)
+            ),
+            Op::Sel { rd, rn, rm } => write!(f, "sel {}, {}, {}", R(rd), R(rn), R(rm)),
             Op::Revsh { rd, rm } => write!(f, "revsh {}, {}", R(rd), R(rm)),
             Op::Sat {
                 signed,

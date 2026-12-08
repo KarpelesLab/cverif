@@ -1218,6 +1218,18 @@ m4:
     sadd16 r0, r1, r2
     uqsub8 r0, r1, r2
     sel r0, r1, r2
+    sadd8 r3, r4, r5
+    sasx r0, r1, r2
+    ssax r0, r1, r2
+    ssub16 r8, r9, r10
+    ssub8 r0, r1, r2
+    uadd8 r2, r2, ip
+    uadd16 r0, r1, r2
+    uasx r0, r1, r2
+    usax r0, r1, r2
+    usub16 r0, r1, r2
+    usub8 r11, r12, r14
+    sel r3, r2, ip
     bx lr
 "#;
 

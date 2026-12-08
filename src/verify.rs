@@ -10610,6 +10610,8 @@ fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, 
             | Op::Extend { rd, .. }
             | Op::Extend16 { rd, .. }
             | Op::Pack { rd, .. }
+            | Op::Parallel { rd, .. }
+            | Op::Sel { rd, .. }
             | Op::Clz { rd, .. }
             | Op::Rbit { rd, .. }
             | Op::Rev { rd, .. }

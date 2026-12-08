@@ -5,7 +5,7 @@
 //! condition does not determine the outcome.
 
 use super::arch::{Arch, Need, Profile};
-use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
+use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, ParOp, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{Node, T, Terms};
@@ -162,6 +162,9 @@ pub struct Machine {
     /// Literal-pool / read-only bytes in executable segments that were read (address, length).
     pub data_covered: Vec<(u32, u8)>,
     flags: Flags,
+    /// The APSR's GE flags (bits 19:16) as a 4-bit term, bit `i` that of lane byte `i`: set by
+    /// the parallel additions and subtractions, read by SEL (DSP extension).
+    ge: T,
     itstate: u8,
     pc: u32,
     /// The pending jump is an interworking branch (BX, BLX, a load into the PC): its target must
@@ -1105,6 +1108,7 @@ impl Machine {
         let z = ctx.named_sym("flag.z", 1);
         let c = ctx.named_sym("flag.c", 1);
         let v = ctx.named_sym("flag.v", 1);
+        let ge = ctx.named_sym("flag.ge", 4);
         let fregs = std::array::from_fn(|i| ctx.named_sym(&format!("s{i}"), 32));
         let fpflags = fpu::FpFlags::Nzcv(
             ctx.named_sym("fpflag.n", 1),
@@ -1128,6 +1132,7 @@ impl Machine {
             covered: Vec::new(),
             data_covered: Vec::new(),
             flags: Flags::Nzcv(n, z, c, v),
+            ge,
             itstate: 0,
             exchange: false,
             pc: entry & !1,
@@ -1245,7 +1250,7 @@ impl Machine {
     /// Execute an instruction of an IT block whose condition `c` depends on secrets as a select:
     /// both outcomes take the same time, and the path does not fork on a secret.
     fn predicated(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn, c: T) -> R<()> {
-        let (regs, flags) = (self.regs, self.flags);
+        let (regs, flags, ge) = (self.regs, self.flags, self.ge);
         let flow = self.exec(ctx, image, insn)?;
         if let Some(e) = self.vol_err.take() {
             return Err(e);
@@ -1272,6 +1277,9 @@ impl Machine {
                 tm.ite(c, new.2, old.2),
                 tm.ite(c, new.3, old.3),
             );
+        }
+        if self.ge != ge {
+            self.ge = ctx.tm.ite(c, self.ge, ge);
         }
         Ok(())
     }
@@ -1305,6 +1313,7 @@ impl Machine {
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));
+        self.ge = ctx.named_sym(&format!("{tag}.flag.ge"), 4);
         if self.fp_absent {
             return;
         }
@@ -1398,6 +1407,7 @@ impl Machine {
     pub fn enter_generalised(&mut self, ctx: &mut Ctx, pc: u32, regs: [T; 16], mem: Mem, tag: &str) {
         let mut f = |what: &str, w: u8| ctx.named_sym(&format!("{tag}.{what}"), w);
         self.flags = Flags::Nzcv(f("n", 1), f("z", 1), f("c", 1), f("v", 1));
+        self.ge = f("ge", 4);
         if !self.fp_absent {
             self.fpflags = fpu::FpFlags::Nzcv(f("fpn", 1), f("fpz", 1), f("fpc", 1), f("fpv", 1));
             for (i, r) in self.fregs.iter_mut().enumerate() {
@@ -1435,6 +1445,7 @@ impl Machine {
             clob(ctx, "v", 1),
         );
         self.flags = Flags::Nzcv(n, z, c, v);
+        self.ge = clob(ctx, "ge", 4);
         self.resume_jump = None;
         self.pc = addr;
         self.forget_below_sp(ctx);
@@ -1456,6 +1467,8 @@ impl Machine {
             clob(ctx, "v", 1),
         );
         self.flags = Flags::Nzcv(n, z, c, v);
+        // (The GE flags too: the procedure call standard has no callee keep them.)
+        self.ge = clob(ctx, "ge", 4);
         self.clobber_fp(ctx, k);
         self.forget_below_sp(ctx);
         self.monitor = None;
@@ -3198,6 +3211,65 @@ impl Machine {
                 };
                 self.set(rd, v)
             }
+            // ARMv7-M A7.7 (SADD8 ... USUB8): each lane computed one bit wider than it is, its
+            // operands extended as the instruction's signedness says; the lane's GE flags are
+            // the result's sign (signed: >= 0) or its carry (unsigned addition: >= 2^w) or its
+            // absence of borrow (unsigned subtraction: >= 0), all three the top bit of the wide
+            // result, inverted where the result is to be non-negative.
+            Op::Parallel { op, signed, rd, rn, rm } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                // (width, lane of rn, lane of rm, subtract) per lane, low lane first.
+                let half = |lo_n: u8, lo_m: u8, sub: bool| (16u8, lo_n, lo_m, sub);
+                let lanes: Vec<(u8, u8, u8, bool)> = match op {
+                    ParOp::Add8 => (0..4).map(|i| (8, 8 * i, 8 * i, false)).collect(),
+                    ParOp::Sub8 => (0..4).map(|i| (8, 8 * i, 8 * i, true)).collect(),
+                    ParOp::Add16 => vec![half(0, 0, false), half(16, 16, false)],
+                    ParOp::Sub16 => vec![half(0, 0, true), half(16, 16, true)],
+                    ParOp::Asx => vec![half(0, 16, true), half(16, 0, false)],
+                    ParOp::Sax => vec![half(0, 16, false), half(16, 0, true)],
+                };
+                let mut result: Option<T> = None;
+                let mut ge: Option<T> = None;
+                for (w, ln, lm, sub) in lanes {
+                    let (x, y) = (ctx.tm.extract(a, ln, w), ctx.tm.extract(b, lm, w));
+                    let (x, y) = if signed {
+                        (ctx.tm.sext(x, w + 1), ctx.tm.sext(y, w + 1))
+                    } else {
+                        (ctx.tm.zext(x, w + 1), ctx.tm.zext(y, w + 1))
+                    };
+                    let r = if sub { ctx.tm.sub(x, y) } else { ctx.tm.add(x, y) };
+                    let top = ctx.tm.extract(r, w, 1);
+                    let flag = if !signed && !sub { top } else { ctx.tm.not(top) };
+                    let low = ctx.tm.extract(r, 0, w);
+                    result = Some(match result {
+                        None => low,
+                        Some(lo) => ctx.tm.concat(low, lo),
+                    });
+                    // (A halfword lane sets two GE flags.)
+                    for _ in 0..w / 8 {
+                        ge = Some(match ge {
+                            None => flag,
+                            Some(lo) => ctx.tm.concat(flag, lo),
+                        });
+                    }
+                }
+                self.ge = ge.expect("a lane");
+                self.set(rd, result.expect("a lane"))
+            }
+            Op::Sel { rd, rn, rm } => {
+                let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                let mut result: Option<T> = None;
+                for i in 0..4u8 {
+                    let g = ctx.tm.extract(self.ge, i, 1);
+                    let (x, y) = (ctx.tm.extract(a, 8 * i, 8), ctx.tm.extract(b, 8 * i, 8));
+                    let byte = ctx.tm.ite(g, x, y);
+                    result = Some(match result {
+                        None => byte,
+                        Some(lo) => ctx.tm.concat(byte, lo),
+                    });
+                }
+                self.set(rd, result.expect("four bytes"))
+            }
             Op::Extend16 {
                 signed,
                 rd,
@@ -4835,6 +4907,9 @@ impl Machine {
         self.regs = regs;
         self.fregs = fregs;
         self.flags = flags;
+        if self.ge != a.ge {
+            self.ge = ctx.tm.ite(cond, a.ge, self.ge);
+        }
         // What each side executed counts where some input takes that side.
         let n = ctx.tm.not(cond);
         let (ni, nd) = (base.covered.len(), base.data_covered.len());

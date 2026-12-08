@@ -150,7 +150,12 @@ fn wide(hw1: u32, hw2: u32, in_it: bool, mid_block: bool) -> bool {
                 if hw1 & 0x80 == 0 {
                     return hw2 & 0xf0 == 0 && rn == 15;
                 }
-                return hw2 & 0xc0 == 0x80 && rn != rm;
+                // SEL and the parallel additions and subtractions: three registers, none the
+                // PC; the other miscellaneous operations (REV, CLZ...) name `rm` twice.
+                if hw2 & 0xc0 != 0x80 || (hw2 & 0xf0 == 0x80 && (hw1 >> 4) & 7 == 2) {
+                    return rn == 15;
+                }
+                return rn != rm;
             }
             if sub >> 3 == 0b0110 {
                 // multiply (accumulate): MLS and SMMLS need a real accumulator

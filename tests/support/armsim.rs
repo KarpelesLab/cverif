@@ -104,6 +104,8 @@ pub struct Cpu {
     pub z: bool,
     pub c: bool,
     pub v: bool,
+    /// The APSR's GE flags (bits 19:16), bit `i` of lane byte `i`.
+    pub ge: u8,
     pub it: u8,
     /// The local exclusive monitor: the address and size the last LDREX marked.
     pub excl: Option<(u32, u32)>,
@@ -204,6 +206,7 @@ impl Cpu {
             z: false,
             c: false,
             v: false,
+            ge: 0,
             it: 0,
             excl: None,
         }
@@ -906,6 +909,82 @@ impl Cpu {
                     return Ok(());
                 }
                 return Err(Stop::Unsupported(enc));
+            }
+            if hw2 & 0xf0 == 0x80 && (hw1 >> 4) & 7 == 2 {
+                // SEL: each byte from Rn where its GE flag is set, else from Rm
+                if rn == 15 {
+                    return Err(Stop::Unpredictable(enc));
+                }
+                let (n, m) = (self.r[rn as usize], self.r[rm as usize]);
+                let mut r = 0;
+                for i in 0..4 {
+                    let from = if self.ge >> i & 1 != 0 { n } else { m };
+                    r |= from & 0xff << (8 * i);
+                }
+                self.r[rd as usize] = r;
+                return Ok(());
+            }
+            if hw2 & 0xb0 == 0 {
+                // Parallel addition and subtraction (the forms that set GE), as the ARM ARM's
+                // pseudocode has them: lanes as integers, GE from their range.
+                if rn == 15 {
+                    return Err(Stop::Unpredictable(enc));
+                }
+                let signed = hw2 & 0x40 == 0;
+                let (n, m) = (self.r[rn as usize], self.r[rm as usize]);
+                let lane = |v: u32, lo: u32, w: u32| -> i64 {
+                    let x = (v >> lo) & ((1u32 << w) - 1);
+                    if signed { sext(x, w) as i32 as i64 } else { x as i64 }
+                };
+                // (result, low bit, width, its GE flags set)
+                let sum_ge = |s: i64, w: u32| if signed { s >= 0 } else { s >= 1 << w };
+                let lanes: Vec<(i64, u32, u32, bool)> = match (hw1 >> 4) & 7 {
+                    0b000 => (0..4)
+                        .map(|i| {
+                            let s = lane(n, 8 * i, 8) + lane(m, 8 * i, 8);
+                            (s, 8 * i, 8, sum_ge(s, 8))
+                        })
+                        .collect(),
+                    0b100 => (0..4)
+                        .map(|i| {
+                            let d = lane(n, 8 * i, 8) - lane(m, 8 * i, 8);
+                            (d, 8 * i, 8, d >= 0)
+                        })
+                        .collect(),
+                    0b001 => (0..2)
+                        .map(|i| {
+                            let s = lane(n, 16 * i, 16) + lane(m, 16 * i, 16);
+                            (s, 16 * i, 16, sum_ge(s, 16))
+                        })
+                        .collect(),
+                    0b101 => (0..2)
+                        .map(|i| {
+                            let d = lane(n, 16 * i, 16) - lane(m, 16 * i, 16);
+                            (d, 16 * i, 16, d >= 0)
+                        })
+                        .collect(),
+                    0b010 => {
+                        let diff = lane(n, 0, 16) - lane(m, 16, 16);
+                        let sum = lane(n, 16, 16) + lane(m, 0, 16);
+                        vec![(diff, 0, 16, diff >= 0), (sum, 16, 16, sum_ge(sum, 16))]
+                    }
+                    0b110 => {
+                        let sum = lane(n, 0, 16) + lane(m, 16, 16);
+                        let diff = lane(n, 16, 16) - lane(m, 0, 16);
+                        vec![(sum, 0, 16, sum_ge(sum, 16)), (diff, 16, 16, diff >= 0)]
+                    }
+                    _ => return Err(Stop::Unsupported(enc)),
+                };
+                let (mut r, mut ge) = (0u32, 0u8);
+                for (v, lo, w, set) in lanes {
+                    r |= (v as u32 & ((1u32 << w) - 1)) << lo;
+                    if set {
+                        ge |= (((1u32 << (w / 8)) - 1) << (lo / 8)) as u8;
+                    }
+                }
+                self.r[rd as usize] = r;
+                self.ge = ge;
+                return Ok(());
             }
             if hw2 & 0xc0 == 0x80 {
                 let v = self.r[rm as usize];
