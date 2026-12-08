@@ -1576,6 +1576,76 @@ fn null_test_after_a_constant_step() {
     }
 }
 
+/// String copies, concatenations and formatting calls into global memory write only in a
+/// range of it (`strncpy` and `snprintf` in their `n` bytes, the others from the destination
+/// to the end of the global it is formed from), so what the function stored or loaded
+/// outside it holds its value after the call (clang keeps a count it loaded across `strncpy`
+/// into an element of the array before it: `subscript_of_an_inner_array`).  A binary that
+/// keeps a value the call may change is a difference; one that keeps a value it cannot
+/// change is proved (see the corpus file for each mutant).
+#[test]
+fn string_copies_into_the_world() {
+    let src = corpus("strcopy_world.c");
+    let all = [
+        "cpy_members",
+        "cpy_pointer",
+        "ncpy_bytes",
+        "snprintf_bytes",
+        "sprintf_members",
+        "stored",
+        "cat_other",
+        "with_n",
+    ];
+    let mutants = [
+        (1, "cpy_members", true),
+        (2, "cpy_members", false),
+        (3, "cpy_pointer", true),
+        (4, "ncpy_bytes", false),
+        (5, "ncpy_bytes", true),
+        (6, "snprintf_bytes", false),
+        (7, "snprintf_bytes", true),
+        (8, "sprintf_members", false),
+        (9, "sprintf_members", true),
+        (10, "stored", false),
+        (11, "stored", true),
+        (12, "cat_other", false),
+        (13, "with_n", true),
+    ];
+    for cc in [&GCC_M3, &GCC_M0, &CLANG_M3, &CLANG_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT=0"]), &src);
+            for name in all {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {opt} {name}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+            for (n, victim, wrong) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src);
+                let st = &func(&r, victim).status;
+                assert!(
+                    if wrong {
+                        matches!(st, Status::Mismatch(_))
+                    } else {
+                        *st == Status::Proved
+                    },
+                    "{} {opt} mutant {n}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Issue #84: `strcpy`, `strncpy`, `strcat`, `strncat`, `sprintf` and `snprintf` into a local
 /// write nothing outside it, so a global loaded before them is the same after them (KeepKey's
 /// `dsConfirm` tests `dschainId` twice around `strncat` into a local; GCC loads it once).
@@ -4519,7 +4589,6 @@ fn subscript_of_an_inner_array() {
             eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
             continue;
         }
-        let clang = cc.name == "clang";
         for opt in ["-Os", "-O2"] {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = check(&build(cc, &src, &[opt]), &src);
@@ -4528,17 +4597,14 @@ fn subscript_of_an_inner_array() {
                 assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
             }
             // (2: the call first, then the count, which the C standard allows as well.  clang
-            // then keeps the count across `strncpy` into the global, which the model of
-            // `strncpy` into memory of the world does not say it may.)
+            // then keeps the count it loaded across `strncpy` into an element of the array
+            // before it: see `world_outside`.)
             for (m, victim, wrong) in [
                 ("1", "add_item", true),
                 ("2", "add_item", false),
                 ("3", "put", true),
                 ("4", "poke", true),
             ] {
-                if m == "2" && clang {
-                    continue;
-                }
                 let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
                 let st = &func(&r, victim).status;
                 assert!(

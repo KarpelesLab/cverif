@@ -6628,8 +6628,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             ctx.mem_read(&m.mem, a, n, &mut init)
                         })
                         .collect();
-                    // So do the bytes the source stored outside the range a copy or fill
-                    // writes (see `CExec::world_outside`): the binary's own contents there,
+                    // So do the bytes the source stored or loaded outside the range a copy,
+                    // fill or string call writes (see `CExec::world_outside`): the binary's own contents there,
                     // under the same test of overlap, which its call obeys as the source's
                     // does.  (Not where the store may land in a local the binary exposed:
                     // memory after the call is read there, which is never wrong.)
@@ -6646,7 +6646,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // (After a fill, the range holds its byte: the binary's call is the one
                     // matched with the source's, its arguments compared, see `Ctx::filled`.)
                     m.mem.fill = ev.fill.map(|(d, n, b)| (m.mem.epoch, d, n, b));
-                    if let [(dst, _), _, (len, _), ..] = ev.args[..] {
+                    if let Some((dst, len)) = ev.range {
                         for (a, n, v) in outside {
                             let mut init = image_init(job.image, m.mem.epoch, None);
                             let after = ctx.mem_read(&m.mem, a, n, &mut init);

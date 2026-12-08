@@ -3538,6 +3538,9 @@ const MAX_FORWARD: usize = 16;
 /// Most pieces of world memory `CExec::world_outside` keeps across a copy into the world.
 const MAX_OUTSIDE: usize = 32;
 
+/// Most loads of world memory `CExec::loaded` remembers.
+const MAX_LOADED: usize = 16;
+
 /// What the `size` bytes at `a` hold after a call of `memcpy`, `memmove` or `memset` that
 /// writes the range [dst, dst + n), given what they held before it (`before`) and what
 /// memory after the call holds there (`after`): each byte the range covers is `after`'s,
@@ -3645,9 +3648,18 @@ pub struct CExec<'a> {
     /// The next event is a call of one of the C library's pure functions (see
     /// `PURE_WRITES_NOTHING`): it writes no memory at all.
     pending_pure: bool,
-    /// The next event is a call of `memcpy`, `memmove` or `memset` whose destination is
-    /// not in a local (see `world_copy`): (destination, length).
+    /// The next event is a call of `memcpy`, `memmove`, `memset` or `strncpy` whose
+    /// destination is not in a local (see `world_copy`): (destination, length).
     pending_world: Option<(T, T)>,
+    /// The next event is a call of a string copy, concatenation or formatting function into
+    /// memory of the world that writes only bytes of the range [start, start + length) (see
+    /// `string_into_world`): (start, length).
+    pending_string: Option<(T, T)>,
+    /// Pieces of world memory this path loaded through ordinary lvalues (see `note_access`):
+    /// (epoch of world memory at the load, address, size), the most recent `MAX_LOADED`.  A
+    /// copy into the world keeps those of the current epoch outside its range (see
+    /// `world_outside`), as it keeps the pieces stored to.
+    loaded: Vec<(u32, T, u8)>,
     /// Pointers formed on this path by a step forward of a constant from another (`p + 3`,
     /// `&p->m`): (the operand, the result), the most recent `MAX_FORWARD`.  Pointer
     /// arithmetic stays within an object that does not wrap around the end of the address
@@ -4442,6 +4454,8 @@ impl<'a> CExec<'a> {
             pending_range: None,
             pending_pure: false,
             pending_world: None,
+            pending_string: None,
+            loaded: Vec::new(),
             forward: Vec::new(),
             steps: Vec::new(),
             inline_mem: Vec::new(),
@@ -4869,6 +4883,15 @@ impl<'a> CExec<'a> {
             self.plain_terms.push((addr, size, store));
         }
         self.catch_up_volatile(ctx, addr, size);
+        if !store && (1..=8).contains(&size) {
+            let piece = (self.mem.epoch, addr, size as u8);
+            if !self.loaded.contains(&piece) {
+                if self.loaded.len() >= MAX_LOADED {
+                    self.loaded.remove(0);
+                }
+                self.loaded.push(piece);
+            }
+        }
         let p = self.prog();
         self.access_seq += 1;
         let x = Access {
@@ -6951,6 +6974,7 @@ impl<'a> CExec<'a> {
                         keeps_world: false,
                         kept: Vec::new(),
                         outside: Vec::new(),
+                        range: None,
                         fill: None,
                     });
                     ret.map(|r| r.0)
@@ -7004,6 +7028,7 @@ impl<'a> CExec<'a> {
                 keeps_world: false,
                 kept: Vec::new(),
                 outside: Vec::new(),
+                range: None,
                 fill: None,
             });
             ret.map(|r| r.0)
@@ -8143,11 +8168,11 @@ impl<'a> CExec<'a> {
                 } else if self.env.hosted
                     && (!opaque || library)
                     && vals.len() == 3
-                    && matches!(&*f.name, "memcpy" | "memmove" | "memset")
+                    && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "strncpy")
                     && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
                 {
                     // Into memory of the world: what it cannot reach keeps its value (see
-                    // `world_copy`).
+                    // `world_copy`; `strncpy` writes exactly its `n` bytes, as above).
                     self.pending_world = Some((vals[0].0, vals[2].0));
                     // A destination formed by a step forward lies above its operand (see
                     // `forward`): `memcpy(p + 3, s, n)` cannot reach `p[0]`.
@@ -8159,6 +8184,15 @@ impl<'a> CExec<'a> {
                             ctx.ub.push(ok);
                         }
                     }
+                } else if !opaque && let Some((range, fmt)) = self.string_into_world(ctx, &f.name, args, &vals) {
+                    // A string copy, concatenation or formatting call into memory of the world
+                    // writes only in a range of it (see `string_into_world`): what the path
+                    // stored or loaded outside it keeps its value (clang keeps a count it
+                    // loaded across `strncpy` into an element of an array beside it).
+                    if fmt {
+                        ctx.library_values.insert(PRINTF_INTO_LOCAL);
+                    }
+                    self.pending_string = Some(range);
                 }
                 // Of a character argument the C library converts, only the byte it is
                 // converted to is compared (see `byte_arg`).
@@ -8909,6 +8943,7 @@ impl<'a> CExec<'a> {
             self.pending_range = None;
             self.pending_pure = false;
             self.pending_world = None;
+            self.pending_string = None;
         }
         // A copy or fill into memory of the world: the statics it cannot reach, with their
         // values now (see `world_copy`).
@@ -8916,9 +8951,11 @@ impl<'a> CExec<'a> {
             Some((dst, n)) => self.world_copy(ctx, dst, n),
             None => Vec::new(),
         };
-        // And what this path stored in world memory, with its values now (see
+        // The range of world memory a copy, fill or string call writes in.
+        let range = self.pending_world.or(self.pending_string.take());
+        // And what this path stored or loaded in world memory, with its values now (see
         // `world_outside`).
-        let outside = match self.pending_world {
+        let outside = match range {
             Some(_) => self.world_outside(ctx),
             None => Vec::new(),
         };
@@ -8953,14 +8990,15 @@ impl<'a> CExec<'a> {
             keeps_world,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
+            range: range.filter(|_| !keeps_world),
             fill: fill.filter(|_| !keeps_world),
         });
         if !keeps_world {
             // The callee may have changed any world memory.
             self.mem.epoch += 1;
             self.mem.fill = fill.map(|(d, n, b)| (self.mem.epoch, d, n, b));
-            // But for the bytes outside the range a copy or fill writes.
-            if let Some((dst, n)) = dst_n {
+            // But for the bytes outside the range a copy, fill or string call writes.
+            if let Some((dst, n)) = range {
                 let loads = self.loads;
                 for (a, size, v, float) in outside {
                     let after = self.read(ctx, a, size);
@@ -9373,21 +9411,26 @@ impl<'a> CExec<'a> {
         self.forward.push((from, to));
     }
 
-    /// The pieces of world memory this path stored to since the last call that may have
-    /// changed all of it, before a call of `memcpy`, `memmove` or `memset` into memory of
-    /// the world (see `pending_world`), with their values now: (address, size, value,
-    /// stored as a floating-point type).  After the call, each byte of them holds that value
-    /// unless it is in the destination range (see `outside_value`).
+    /// The pieces of world memory this path stored to or loaded since the last call that
+    /// may have changed all of it, before a call of `memcpy`, `memmove`, `memset` or
+    /// `strncpy` into memory of the world (see `pending_world`), or of a string copy,
+    /// concatenation or formatting call into it (see `pending_string`), with their values
+    /// now: (address, size, value, stored as a floating-point type).  After the call, each
+    /// byte of them holds that value unless it is in the range the call writes in (see
+    /// `outside_value`).
     ///
     /// Sound because these functions write exactly the bytes [dst, dst + n) (C11 7.24.2.1,
-    /// 7.24.2.2, 7.24.6.1) and call no function of the program (`pending_world` is set for
-    /// the library's functions of a hosted program only): every other byte of memory holds
-    /// after the call what it held before it.  The test of overlap is exact for every value
+    /// 7.24.2.2, 7.24.6.1, 7.24.2.4), or only bytes of the range `string_into_world` gives,
+    /// and call no function of the program (they are set for the library's functions of a
+    /// hosted program only): every other byte of memory holds after the call what it held
+    /// before it.  Which pieces are kept takes nothing away either: a piece loaded and not
+    /// stored to holds memory as it was before the call, whose value the source reads now
+    /// as the binary does its own.  The test of overlap is exact for every value
     /// of `dst` and `n` (none is assumed): a byte that may be in the range for some of
     /// them reads, for those, memory after the call, an unknown both sides share, as every
     /// byte did before this rule.  The binary keeps its own contents of the same pieces
     /// under the same test (`verify`), which is as true of its call as of the source's.
-    /// Only plain stores of world memory are kept (not one through a pointer that may
+    /// Only plain stores and loads of world memory are kept (not one through a pointer that may
     /// point into a local made reachable from outside: the local's bytes are what `escapes`
     /// says), and at most `MAX_OUTSIDE` of them, the most recent: the others are read from
     /// memory after the call, which is never wrong.
@@ -9406,6 +9449,21 @@ impl<'a> CExec<'a> {
                 continue;
             }
             pieces.push((w.addr, w.size, w.float));
+        }
+        // Then what it loaded since that call (see `loaded`), under the same conditions.
+        let epoch = self.mem.epoch;
+        for &(e, a, size) in self.loaded.iter().rev() {
+            if pieces.len() >= MAX_OUTSIDE {
+                break;
+            }
+            if e != epoch
+                || ctx.region(a).is_some()
+                || pieces.iter().any(|p| p.0 == a && p.1 == size)
+                || self.mem.exposed.iter().any(|x| ctx.may_point_into(a, x))
+            {
+                continue;
+            }
+            pieces.push((a, size, false));
         }
         pieces.reverse();
         let loads = self.loads;
@@ -9558,6 +9616,117 @@ impl<'a> CExec<'a> {
             }
         }
         Some(fmt.is_some())
+    }
+
+    /// Is a call of `name` with arguments `args` (evaluated to `vals`) one of the C library's
+    /// string copies, concatenations or formatting calls (`strcpy`, `strcat`, `strncat`,
+    /// `sprintf`, `snprintf`, as in `string_into_local`) whose destination is in memory of
+    /// the world, of a hosted program, where the range it writes in is known?  The range
+    /// (start, length), and whether it is a formatting call, whose result then names
+    /// `PRINTF_INTO_LOCAL`.  The call keeps what the path stored or loaded outside the range
+    /// (see `world_outside`); every other byte of world memory is unknown after it, as after
+    /// any call.
+    ///
+    /// `snprintf(s, n, ...)` writes at most `n` bytes from `s`: "output characters beyond the
+    /// n-1st are discarded rather than being written to the array, and a null character is
+    /// written at the end", nothing if `n` is zero (C11 7.21.6.5p2): the range is [s, s + n),
+    /// whatever `s` points into.
+    ///
+    /// The others write from their destination on inside the array it points into (see
+    /// `string_into_local`: a write past its end is undefined), with no bound of their own:
+    /// the range is from the destination to the end of that object, where the object is
+    /// known from how the destination is formed (`dest_global`): from the address of a
+    /// global of known size by members, subscripts, steps of pointer arithmetic and
+    /// conversions between pointer types only, each of which stays within the object, or
+    /// one past its end (C11 6.5.6p8, 6.5.2.1p2, 6.5.2.3p3, 6.3.2.3p7).  That the destination
+    /// lies there, `0 <= dst - base <= size`, is assumed as a condition for defined behaviour.
+    /// A destination formed otherwise (a pointer loaded from memory, an integer converted to
+    /// a pointer) is a call that may change any memory, as before.
+    ///
+    /// For the formatting calls only with a string literal for a format that writes nothing
+    /// but the output (`printf_writes_output_only`), and with the assumption that they do
+    /// not set `errno` either, as into a local.
+    fn string_into_world(
+        &mut self,
+        ctx: &mut Ctx,
+        name: &str,
+        args: &[Expr],
+        vals: &[(T, bool)],
+    ) -> Option<((T, T), bool)> {
+        if !self.env.hosted {
+            return None;
+        }
+        let fmt = match (name, vals.len()) {
+            ("strcpy" | "strcat", 2) | ("strncat", 3) => None,
+            ("sprintf", 2..) => Some(1),
+            ("snprintf", 3..) => Some(2),
+            _ => return None,
+        };
+        let fixed = fmt.map_or(vals.len(), |i| i + 1);
+        if !vals[..fixed].iter().all(|v| ctx.tm.width(v.0) == 32) || args.is_empty() {
+            return None;
+        }
+        let dst = vals[0].0;
+        if ctx.region(dst).is_some() || ctx.mentions_private(dst) {
+            return None;
+        }
+        if let Some(i) = fmt {
+            let s = self.literal(ctx, vals[i].0)?;
+            if !printf_writes_output_only(s) {
+                return None;
+            }
+        }
+        if name == "snprintf" {
+            return Some(((dst, vals[1].0), true));
+        }
+        let (base, size) = self.dest_global(&args[0])?;
+        let base = ctx.tm.konst(32, base as u64);
+        let off = ctx.tm.sub(dst, base);
+        let size = ctx.tm.konst(32, size as u64);
+        let inside = ctx.tm.ule(off, size);
+        if ctx.tm.as_const(inside) == Some(0) {
+            return None;
+        }
+        if ctx.tm.as_const(inside).is_none() && !ctx.ub.contains(&inside) {
+            ctx.ub.push(inside);
+        }
+        let len = ctx.tm.sub(size, off);
+        Some(((dst, len), fmt.is_some()))
+    }
+
+    /// The global whose address the pointer `e` is formed from by members, subscripts, steps
+    /// of pointer arithmetic and conversions between pointer types only (see
+    /// `string_into_world`): (its address, its size), where both are known constants and the
+    /// global is not volatile.
+    fn dest_global(&self, e: &Expr) -> Option<(u32, u32)> {
+        let p = self.prog();
+        let mut e = e;
+        loop {
+            e = match &e.kind {
+                EK::Cast(x) if matches!(p.ty(x.ty), Type::Ptr(_)) => x,
+                EK::PtrAdd(x, _, _) => x,
+                EK::Addr(x) => {
+                    let mut lv: &Expr = x;
+                    loop {
+                        lv = match &lv.kind {
+                            EK::Member(x, _) => x,
+                            EK::Deref(x) => break x,
+                            EK::Global(g) => {
+                                let gl = &p.globals[*g as usize];
+                                if gl.is_volatile || p.is_volatile(gl.ty) {
+                                    return None;
+                                }
+                                let addr = self.env.global_addr.get(*g as usize).copied().flatten()?;
+                                let size = p.size_of(gl.ty).filter(|&s| s > 0)?;
+                                return Some((addr, size));
+                            }
+                            _ => return None,
+                        };
+                    }
+                }
+                _ => return None,
+            };
+        }
     }
 
     /// The bytes a call of `memcpy`, `memmove`, `memset` or `strncpy` with destination `dst`

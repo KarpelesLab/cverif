@@ -532,7 +532,20 @@ copied after it (`u->len = 3 + n; memcpy(u->url, s, n)`, KeepKey's
 `webusb_control_vendor_request`) keeps its bytes, which the compiler holds in a
 register. A copy that may reach the stored byte (from it, below it, through
 another pointer) leaves it unknown, and a binary that keeps it is a
-`MISMATCH`.
+`MISMATCH`. What the function loaded from world memory since the last call
+keeps its value the same way (clang loads `info.count` once and keeps it across
+`strncpy(info.items[info.count].version, s, 32)`).
+
+String copies, concatenations and formatting calls into memory of the world
+keep what lies outside the range they write in as well: `strncpy` and
+`snprintf(d, n, ...)` write in `[d, d + n)`; `strcpy`, `strcat`, `strncat` and
+`sprintf` from the destination to the end of the global it is formed from by
+members, subscripts and pointer arithmetic (a write past it is undefined, and
+the destination lying in it is a condition for defined behaviour), so the
+members before the destination and the other objects keep their values. For
+these four, a destination of unknown origin (a pointer loaded from memory or passed in) may
+point anywhere, and the call may change any memory, as before; so may a format
+that is not a literal or has `%n`.
 
 The ranges `memcpy` and `memmove` read and the ranges all four write lie in the
 object their pointer points into where that is a local of known size, as a
