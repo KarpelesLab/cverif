@@ -5165,8 +5165,14 @@ impl Machine {
                 need = super::arch::need(hw(0), (insn.len == 4).then(|| hw(2)));
                 // On a core without the instruction the encoding is UNDEFINED, whatever a
                 // larger core would make of it.
-                if self.profile.allows(need) == Some(true)
-                    && super::strict::unpredictable(hw(0), if insn.len == 4 { hw(2) } else { 0 }, self.itstate)
+                // Except BXNS / BLXNS (`0100 0111 x Rm 100`): before ARMv8-M that space is BX /
+                // BLX with its should-be-zero bits 2:0 not zero, which ARMv6-M and ARMv7-M
+                // leave UNPREDICTABLE (DDI0419 / DDI0403, BX and BLX (register) T1), not
+                // UNDEFINED: a core may branch, call or fault, so no outcome is the core's.
+                let older_bx = need == Need::V8M && insn.len == 2 && self.profile.allows(need) == Some(false);
+                if older_bx
+                    || self.profile.allows(need) == Some(true)
+                        && super::strict::unpredictable(hw(0), if insn.len == 4 { hw(2) } else { 0 }, self.itstate)
                 {
                     return Err(Stop::Unsupported(format!(
                         "instruction at {pc:#x} is architecturally unpredictable"

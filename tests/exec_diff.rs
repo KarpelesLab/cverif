@@ -338,13 +338,15 @@ fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
     // The reference models ARMv7-M; an encoding only ARMv8-M defines (load-acquire /
     // store-release, the stack limit registers) is refused by the profile check of a run for
     // an older core (see `thumb::arch`), not by the executor, so it is not compared here.
+    // So is BXNS / BLXNS (16-bit, the security extension), whose encodings are BX / BLX with
+    // should-be-zero bits set to ARMv7-M: the reference calls them unpredictable, and the
+    // executor refuses them on a core older than ARMv8-M (`older_bx` in `thumb::exec`, tested
+    // by `blxns_is_unpredictable_before_armv8m`).
     let hw1 = u16::from_le_bytes([code[0], code[1]]) as u32;
-    if is_wide(hw1 as u16) {
-        let hw2 = u16::from_le_bytes([code[2], code[3]]) as u32;
-        if arch::need(hw1, Some(hw2)) == arch::Need::V8M {
-            *stats.declined.entry("ARMv8-M only".into()).or_default() += 1;
-            return;
-        }
+    let hw2 = is_wide(hw1 as u16).then(|| u16::from_le_bytes([code[2], code[3]]) as u32);
+    if arch::need(hw1, hw2) == arch::Need::V8M {
+        *stats.declined.entry("ARMv8-M only".into()).or_default() += 1;
+        return;
     }
     let image = image_for(code);
     let (want, reads) = match run_reference(&image, st, mode) {
@@ -490,6 +492,40 @@ fn all_16bit_encodings() {
 }
 
 /// Random 32-bit encodings, biased towards the integer instruction space.
+/// BLXNS (`0x478c` r1, `0x47cc` r9, `0x47f4` lr), by the core: before ARMv8-M each is a BLX
+/// with should-be-zero bits set, which the architecture leaves UNPREDICTABLE, and which
+/// the executor refuses (it neither calls nor traps); on ARMv8-M BLXNS is a call.
+#[test]
+fn blxns_is_unpredictable_before_armv8m() {
+    let run = |hw: u16, cpu: &str| {
+        let image = image_for(&hw.to_le_bytes());
+        let mut ctx = Ctx::new(Limits::default());
+        let mut regs = [0 as T; 16];
+        for (i, r) in regs.iter_mut().enumerate() {
+            *r = ctx.tm.konst(32, if i == 1 { 0x2000_0001 } else { 0x100 + i as u64 });
+        }
+        let lr0 = ctx.tm.konst(32, RET as u64);
+        regs[14] = lr0;
+        let mut m = Machine::new(&mut ctx, AT, regs);
+        m.profile = arch::Profile::from_cpu(cpu).unwrap();
+        m.run(&mut ctx, &image, lr0, &|_| Callee::External("elsewhere".into()))
+    };
+    for cpu in ["cortex-m0", "cortex-m3", "cortex-m4"] {
+        for hw in [0x478cu16, 0x47cc, 0x47f4] {
+            match run(hw, cpu) {
+                Err(Stop::Unsupported(why)) => assert!(why.contains("unpredictable"), "{hw:04x} on {cpu}: {why}"),
+                Err(e) => panic!("{hw:04x} on {cpu}: {e:?}, want unpredictable"),
+                Ok(_) => panic!("{hw:04x} on {cpu} is run, want unpredictable"),
+            }
+        }
+    }
+    match run(0x478c, "cortex-m33") {
+        Ok(Exit::Call { .. }) => {}
+        Err(e) => panic!("blxns r1 on cortex-m33: {e:?}, want a call"),
+        Ok(_) => panic!("blxns r1 on cortex-m33: not a call"),
+    }
+}
+
 #[test]
 fn random_32bit_encodings() {
     let mut rng = Rng(0x0fed_cba9_8765_4321);
