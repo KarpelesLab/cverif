@@ -9571,6 +9571,16 @@ fn verify_attempt(
         out.cov.clear();
         out.bytes.clear();
     }
+    // A difference found by a function that uses a structure whose parts are placed by a
+    // choice the image does not confirm may come from that choice, not from the code.
+    if matches!(out.report.status, Status::Mismatch(_))
+        && let Some(g) = crate::c::exec::uses_unsure_split(prog, env, fid)
+    {
+        out.report.status = Status::Unsupported(format!(
+            "uses `{}`, which the binary holds as separate objects that its bytes do not tell apart (a difference was found under one placement of them)",
+            prog.globals[g as usize].name
+        ));
+    }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
         out.cov.clear();

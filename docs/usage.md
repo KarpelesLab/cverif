@@ -39,7 +39,18 @@ addresses it is in the source, and symbols defined by the linker script are
 constants. Static functions and objects with the same name in several source
 files are told apart by the file the symbol belongs to (ELF `FILE` symbols, or
 the object named in the map; build with `-ffunction-sections -fdata-sections`
-for a map to name statics at all). A local symbol of a file that is none of
+for a map to name statics at all). These name files by their base names only, so
+two sources with one base name (`board/usb.c`, `lib/usb.c`) are not told apart
+by them: a static object is then placed by its size and by the addresses the
+code of its own file's functions loads and stores, and stays unplaced
+(`UNSUPPORTED`) when those do not single one out. No object of the binary is
+taken for two static objects of the sources. The numbers compilers add to names
+(`name.0`, `name.1` for the members of a structure clang broke up, `name.N` for
+statics in functions) decide nothing either: sizes, initial contents and the
+addresses each function's code uses do. Where clang's parts of a structure stay
+alike under all of these, they are placed in the order of their numbers as a mere
+choice: proofs stand under any placement, and a difference found under it is
+reported as `UNSUPPORTED`, not `MISMATCH`. A local symbol of a file that is none of
 the sources given is never taken for a static of the sources: a static
 function the compiler inlined everywhere in its own file is reported as having
 no code, not compared with another file's static of the same name. Nor is a

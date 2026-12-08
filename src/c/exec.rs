@@ -19,6 +19,10 @@ pub struct CEnv<'a> {
     /// `name.1`, ...): (offset in the structure, size, address) of each part.  Such a structure
     /// has no address; only its members do.
     pub split: HashMap<u32, Vec<(u32, u32, u32)>>,
+    /// The structures of `split` whose parts are placed by a choice the image's bytes do
+    /// not confirm (several parts alike, see `split_globals`): sound for a proof, but a
+    /// difference found by a function that uses one is not reported as a difference.
+    pub(crate) split_unsure: Vec<u32>,
     pub func_addr: Vec<Option<u32>>,
     pub str_addr: Vec<Option<u32>>,
     /// Read-only data as the *source* defines it: (address, bytes).
@@ -217,6 +221,7 @@ impl CEnv<'_> {
             prog: _,
             global_addr,
             split,
+            split_unsure,
             func_addr,
             str_addr,
             rom,
@@ -267,7 +272,11 @@ impl CEnv<'_> {
         ghosts.sort();
         let mut unobservable: Vec<&u32> = unobservable.iter().collect();
         unobservable.sort();
-        write!(out, "{global_addr:?};{:?};{func_addr:?};{str_addr:?};", sorted(split))?;
+        write!(
+            out,
+            "{global_addr:?};{:?};{split_unsure:?};{func_addr:?};{str_addr:?};",
+            sorted(split)
+        )?;
         write!(
             out,
             "{rom:?};{rom_ranges:?};{no_store:?};{ro_segments:?};{rw_segments:?};"
@@ -385,6 +394,26 @@ fn file_stem(path: &str) -> &str {
     name
 }
 
+/// Whether the files the image records are named as the program's units are: some piece of
+/// the image comes from a file with a unit's name.  (Otherwise the code was built from files
+/// under other names, and a file's name says nothing.)
+fn files_named_alike(image: &Image, unit_stems: &[&str]) -> bool {
+    (image.owners.iter().map(|o| o.1.as_str()))
+        .chain(image.symbols.iter().filter_map(|s| s.file.as_deref()))
+        .any(|f| unit_stems.contains(&file_stem(f)))
+}
+
+/// The units a symbol may come from as far as the file the image records for it says:
+/// `None` where the image does not say (or its files are not named as the units are,
+/// `named_alike`); otherwise every unit whose file has that base name (none, for a file that
+/// is none of the units).  Base names only narrow: `board/usb.c` and `lib/usb.c` are both
+/// `usb`.
+fn symbol_units(unit_stems: &[&str], named_alike: bool, s: &crate::image::Symbol) -> Option<Vec<usize>> {
+    let stem = file_stem(s.file.as_deref()?);
+    let v: Vec<usize> = (0..unit_stems.len()).filter(|&u| unit_stems[u] == stem).collect();
+    (!v.is_empty() || named_alike).then_some(v)
+}
+
 /// Remove the suffixes link-time optimisation adds when it makes a local symbol unique
 /// (`.lto_priv.0`, `.llvm.123`, and for functions a bare `.1`).
 fn strip_unique(name: &str, bare_number: bool) -> &str {
@@ -413,14 +442,33 @@ fn strip_unique(name: &str, bare_number: bool) -> &str {
 /// Function-local statics are `name.N` (GCC, numbered in declaration order within the file)
 /// or `function.name` (clang).  What cannot be decided is left unbound: it is then reported as
 /// absent or unverified rather than checked against the wrong code.
+///
+/// Names only propose.  For an object with internal linkage (a `static` at file scope or in
+/// a function), the binding is a choice of where the source's object lives, and what makes a
+/// choice sound is not the name it came from: every function is compared with the binary's
+/// code at the bound addresses, so a function whose code uses another object than the one
+/// chosen for the source's is a difference, never an equivalence; the bound object's initial
+/// contents are compared with the source's (`verify::check_data`); and no object of the
+/// binary is two of the source's (the last step below), so that the source's objects stay
+/// distinct, as C makes them.  What decides between several candidates is evidence from the
+/// image's bytes, never the order or form of names:
+/// - the file the image records a symbol as coming from (ELF `FILE` symbols, link-map
+///   contributions) excludes the units whose file has another name.  These are base names,
+///   so they only narrow: two units with one base name (`board/usb.c`, `lib/usb.c`) are
+///   both still possible for a symbol of that file, and the symbol is a unit's for sure only
+///   if no other of those units defines a static of that name;
+/// - the candidate must be large enough to hold the object (it may be larger: an initialised
+///   flexible array member, as MicroPython's types have, is in the symbol's size, not the
+///   type's);
+/// - the addresses the code of the unit's own functions loads and stores (failing that,
+///   passes to callees or returns, failing that forms), for the functions whose source uses
+///   the object: if those hit candidates, they decide, and only when they hit one (or one
+///   of exactly the object's size);
+/// - the initial contents, when they are plain bytes and no other unit's object of that name
+///   has the same.
 pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     let unit_stems: Vec<&str> = prog.units.iter().map(|u| file_stem(u)).collect();
-    // Whether the files the image records are named as the program's units are: some
-    // piece of the image comes from a file with a unit's name.  (Otherwise the code was
-    // built from files under other names, and a file's name says nothing.)
-    let named_alike = (image.owners.iter().map(|o| o.1.as_str()))
-        .chain(image.symbols.iter().filter_map(|s| s.file.as_deref()))
-        .any(|f| unit_stems.contains(&file_stem(f)));
+    let named_alike = files_named_alike(image, &unit_stems);
     // The unit a symbol's file denotes, if it is one of the program's (and only one):
     // `Some(Some(unit))`; `Some(None)` for a file that is none of the program's units (a
     // static of a unit whose source was not given) in an image whose files are named as the
@@ -434,35 +482,44 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             _ => None,
         }
     };
-    // Choose among local symbols for an internal-linkage definition of unit `unit`;
-    // `rivals` says whether other units define the same static name.
-    //
-    // A symbol the image records as coming from another file is never this unit's: a
-    // function of internal linkage exists once per unit, and the compiler may have
-    // inlined this unit's everywhere (no symbol) while another unit's of the same name,
-    // given or not among the sources, has one (Trezor One's `erase_sector` of
-    // `flash_area.c` and of `norcow.c`).  The function is then absent from the image, which
-    // is what it is reported as.
-    let pick_static = |cands: &[&crate::image::Symbol], unit: usize, rivals: bool| -> Result<Option<u32>, Vec<u32>> {
-        let mut addrs: Vec<u32> = Vec::new();
+    let units_of = |s: &crate::image::Symbol| symbol_units(&unit_stems, named_alike, s);
+    // Sort the candidates for an internal-linkage definition of unit `unit` (`defs`: the
+    // units that define something of that name, `unit` among them) into those that are
+    // this unit's for sure (its file allows this unit and no other of `defs`) and those
+    // that may be (the image does not say, or another unit of `defs` has the same base
+    // name).  A symbol the image records as coming from another file is neither: a function
+    // of internal linkage exists once per unit, and the compiler may have inlined this
+    // unit's everywhere (no symbol) while another unit's of the same name, given or not
+    // among the sources, has one (Trezor One's `erase_sector` of `flash_area.c` and of
+    // `norcow.c`).  The function is then absent from the image, which is what it is
+    // reported as.
+    let classify = |cands: &[&'_ crate::image::Symbol], unit: usize, defs: &[usize]| {
+        let mut sure: Vec<u32> = Vec::new();
         let mut unknown: Vec<u32> = Vec::new();
         for s in cands {
-            match unit_of(s) {
-                Some(Some(u)) if u == unit => addrs.push(s.addr),
-                Some(_) => {}
-                None => unknown.push(s.addr),
+            match units_of(s) {
+                Some(v) if !v.contains(&unit) => {}
+                Some(v) if defs.iter().all(|d| *d == unit || !v.contains(d)) => sure.push(s.addr),
+                _ => unknown.push(s.addr),
             }
         }
-        addrs.sort_unstable();
-        addrs.dedup();
+        sure.sort_unstable();
+        sure.dedup();
         unknown.sort_unstable();
         unknown.dedup();
-        match (addrs.len(), unknown.len()) {
-            (1, _) => Ok(Some(addrs[0])),
+        (sure, unknown)
+    };
+    // Choose among them: the one that is this unit's for sure; or the one candidate there
+    // is, if no other unit defines that name; otherwise the candidates that remain.
+    let pick_static = |cands: &[&crate::image::Symbol], unit: usize, defs: &[usize]| -> Result<Option<u32>, Vec<u32>> {
+        let (sure, unknown) = classify(cands, unit, defs);
+        let rivals = defs.iter().any(|d| *d != unit);
+        match (sure.len(), unknown.len()) {
+            (1, _) => Ok(Some(sure[0])),
             (0, 0) => Ok(None),
             (0, 1) if !rivals => Ok(Some(unknown[0])),
             (0, _) => Err(unknown),
-            _ => Err(addrs),
+            _ => Err(sure),
         }
     };
     // A local symbol the image records as another unit's of the program is that unit's
@@ -502,17 +559,16 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         } else if cands.is_empty() {
             None
         } else {
-            let rivals = prog
-                .funcs
-                .iter()
-                .enumerate()
-                .any(|(j, g)| j != i && g.body.is_some() && g.name == f.name);
+            let defs: Vec<usize> = (0..prog.funcs.len())
+                .filter(|&j| j == i || (prog.funcs[j].body.is_some() && prog.funcs[j].name == f.name))
+                .map(|j| prog.func_unit.get(j).copied().unwrap_or(0) as usize)
+                .collect();
             let locals: Vec<&crate::image::Symbol> = if f.is_static && cands.iter().any(|s| !s.global) {
                 cands.iter().copied().filter(|s| !s.global).collect()
             } else {
                 cands.clone()
             };
-            match pick_static(&locals, unit, rivals) {
+            match pick_static(&locals, unit, &defs) {
                 Ok(a) => a,
                 Err(c) => {
                     out.ambiguous.push((i as u32, c));
@@ -530,12 +586,17 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             .max_by_key(|f| f.loc.line)
     };
     let digits = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
-    // Local statics bound by what their function's code accesses (see below).
-    let mut by_access: Vec<usize> = Vec::new();
     for (i, g) in prog.globals.iter().enumerate() {
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
         let objects = || image.symbols.iter().filter(|s| s.kind != SymKind::Func);
         let a = if g.is_local_static {
+            // The units that have a local static of that name, and whether a symbol's file
+            // allows this unit.
+            let local_defs: Vec<usize> = (0..prog.globals.len())
+                .filter(|&j| prog.globals[j].is_local_static && prog.globals[j].name == g.name)
+                .map(|j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
+                .collect();
+            let allowed = |s: &crate::image::Symbol| units_of(s).is_none_or(|v| v.contains(&unit));
             // clang: `function.name`, `function.name.N` for a second one of that name.
             let clang: Vec<&crate::image::Symbol> = enclosing(g)
                 .map(|f| {
@@ -548,22 +609,18 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                                     .and_then(|r| r.strip_prefix('.'))
                                     .is_some_and(digits)
                         })
-                        .filter(|s| unit_of(s).is_none_or(|u| u == Some(unit)))
+                        .filter(|s| allowed(s))
                         .collect()
                 })
                 .unwrap_or_default();
             // GCC: `name.N`.
             let prefix = format!("{}.", g.name);
-            let mut gcc: Vec<(u32, &crate::image::Symbol)> = objects()
-                .filter_map(|s| {
-                    let r = strip_unique(&s.name, false).strip_prefix(&prefix)?;
-                    digits(r).then(|| (r.parse().unwrap_or(u32::MAX), s))
-                })
-                .filter(|(_, s)| unit_of(s).is_none_or(|u| u == Some(unit)))
+            let gcc: Vec<&crate::image::Symbol> = objects()
+                .filter(|s| strip_unique(&s.name, false).strip_prefix(&prefix).is_some_and(digits))
+                .filter(|s| allowed(s))
                 .collect();
-            gcc.sort_by_key(|c| c.0);
-            // The local statics of that name this may be, in declaration order: within the
-            // function for clang, within the translation unit for GCC.
+            // The local statics of that name this may be: within the function for clang's
+            // names, within the translation unit for GCC's.
             let same_name = |same_fn: bool| -> Vec<usize> {
                 let me = enclosing(g).map(|f| &*f.name as *const str);
                 (0..prog.globals.len())
@@ -576,33 +633,32 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     })
                     .collect()
             };
-            if !clang.is_empty() {
-                let peers = same_name(true);
-                let mut c = clang;
-                c.sort_by_key(|s| (s.name.len(), s.name.clone()));
-                (c.len() == peers.len())
-                    .then(|| peers.iter().position(|&j| j == i).map(|k| c[k].addr))
-                    .flatten()
-            } else if gcc.len() == 1 && same_name(false).len() == 1 {
-                Some(gcc[0].1.addr)
+            let (named, peers) = if clang.is_empty() {
+                (gcc, same_name(false))
             } else {
-                // Several of that name: GCC numbers them in the order it emits them, which
-                // is not the order of their declarations (and what a function's literal
-                // pool points at may be a neighbour the object is reached from).  Only the
-                // size tells them apart: the one of this object's size, if the name has one
-                // object of that size.  Otherwise it stays unbound, and what uses it is
-                // reported as not verified.
-                let size = prog.size_of(g.ty);
-                let sized: Vec<u32> = (gcc.iter())
-                    .filter(|(_, s)| Some(s.size) == size)
-                    .map(|(_, s)| s.addr)
+                (clang, same_name(true))
+            };
+            let size = prog.size_of(g.ty);
+            let fits = |s: &crate::image::Symbol| s.size == 0 || size.is_none_or(|n| s.size >= n);
+            if named.len() == 1 && peers.len() == 1 && fits(named[0]) {
+                Some(named[0].addr)
+            } else {
+                // Several of that name.  The numbers in the names (GCC's `name.N`, clang's
+                // `function.name.N`) are the order the compiler emits them in, which says
+                // nothing the image's bytes show (GCC's is not the order of the
+                // declarations), so they decide nothing.  The size may: the one of this
+                // object's size, if the name has one object of that size.  Otherwise the
+                // code decides, below, or it stays unbound and what uses it is reported as
+                // not verified.
+                let sized: Vec<u32> = (named.iter())
+                    .filter(|s| Some(s.size) == size)
+                    .map(|s| s.addr)
                     .collect();
-                let peers = same_name(false);
                 let alike = (peers.iter())
                     .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                     .count();
-                let sure = gcc.iter().all(|(_, s)| unit_of(s) == Some(Some(unit))) || prog.units.len() == 1;
-                if sure && gcc.len() == peers.len() && alike == 1 && sized.len() == 1 {
+                let sure = classify(&named, unit, &local_defs).1.is_empty() || prog.units.len() == 1;
+                if sure && named.len() == peers.len() && alike == 1 && sized.len() == 1 {
                     Some(sized[0])
                 } else {
                     // Several of this name and size (`static int acc;` in two functions): the
@@ -616,47 +672,16 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     // function's code at one address that no other source function has) and
                     // made injective below; when it is not, the object stays unbound.
                     let me = enclosing(g).and_then(|f| prog.funcs.iter().position(|h| std::ptr::eq(h, f)));
-                    let here = me.and_then(|k| out.funcs.get(k).copied().flatten());
                     let in_fn = (same_name(true).iter())
                         .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                         .count();
-                    let shared = here.is_some_and(|a| out.funcs.iter().filter(|x| **x == Some(a)).count() > 1);
-                    match (here, sure && gcc.len() == peers.len() && in_fn == 1 && !shared) {
-                        (Some(fa), true) => {
-                            let len = image.func_at(fa).map_or(0, |s| s.size);
-                            let (seen, passed, formed) = constant_accesses(image, fa & !1, len);
-                            let within = |seen: &[u32]| -> Vec<u32> {
-                                (gcc.iter())
-                                    .filter(|(_, s)| Some(s.size) == size)
-                                    .filter(|(_, s)| seen.iter().any(|&a| a >= s.addr && a - s.addr < s.size))
-                                    .map(|(_, s)| s.addr)
-                                    .collect()
-                            };
-                            // An object the code only takes the address of (to pass it to a
-                            // callee or return it, as `static char version[16]` is passed to
-                            // a reader and returned) is not loaded or stored: then the one
-                            // whose address the code passes in an argument register or
-                            // returns, and failing that the one whose address it forms at
-                            // all (GCC 14 may form a neighbour's address and add to it, so the
-                            // neighbour's is formed too, but only the object's is passed).
-                            // Each is only the choice; what makes it sound is the injectivity
-                            // and the comparisons above.
-                            let mut mine = within(&seen);
-                            if mine.is_empty() {
-                                mine = within(&passed);
-                            }
-                            if mine.is_empty() {
-                                mine = within(&formed);
-                            }
-                            if mine.len() == 1 {
-                                by_access.push(i);
-                                Some(mine[0])
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
+                    let sized: Vec<&crate::image::Symbol> =
+                        named.iter().copied().filter(|s| Some(s.size) == size).collect();
+                    let mine = match (me, sure && named.len() == peers.len() && in_fn == 1) {
+                        (Some(k), true) => code_hits(image, &out.funcs, &[k], &sized),
+                        _ => Vec::new(),
+                    };
+                    (mine.len() == 1).then(|| mine[0])
                 }
             }
         } else {
@@ -673,17 +698,51 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             } else if cands.is_empty() || !g.is_static {
                 None
             } else {
-                let rivals = prog
-                    .globals
-                    .iter()
-                    .enumerate()
-                    .any(|(j, h)| j != i && h.is_static && !h.is_local_static && h.name == g.name);
-                let locals: Vec<&crate::image::Symbol> = if cands.iter().any(|s| !s.global) {
+                let defs: Vec<usize> = (0..prog.globals.len())
+                    .filter(|&j| {
+                        let h = &prog.globals[j];
+                        j == i || (h.is_static && !h.is_local_static && h.name == g.name)
+                    })
+                    .map(|j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
+                    .collect();
+                let size = prog.size_of(g.ty);
+                let locals: Vec<&crate::image::Symbol> = (if cands.iter().any(|s| !s.global) {
                     cands.iter().copied().filter(|s| !s.global).collect()
                 } else {
                     cands.clone()
+                })
+                .into_iter()
+                .filter(|s| s.size == 0 || size.is_none_or(|n| s.size >= n))
+                .collect();
+                // What the unit's code accesses decides, among the candidates its file and
+                // size leave, if it accesses any (see the comment of this function).
+                let (sure, unknown) = classify(&locals, unit, &defs);
+                let open: Vec<&crate::image::Symbol> = (locals.iter().copied())
+                    .filter(|s| sure.contains(&s.addr) || unknown.contains(&s.addr))
+                    .collect();
+                let users: Vec<usize> = if open.is_empty() {
+                    Vec::new()
+                } else {
+                    (0..prog.funcs.len())
+                        .filter(|&k| prog.func_unit.get(k).copied().unwrap_or(0) as usize == unit)
+                        .filter(|&k| {
+                            (prog.funcs[k].body.as_ref()).is_some_and(|b| b.exprs().any(|e| mentions(e, i as u32)))
+                        })
+                        .collect()
                 };
-                match pick_static(&locals, unit, rivals) {
+                let hits = code_hits(image, &out.funcs, &users, &open);
+                match pick_static(&locals, unit, &defs) {
+                    _ if !hits.is_empty() => {
+                        // Several: the one of exactly the object's size, if only one is.
+                        let exact: Vec<u32> = (hits.iter().copied())
+                            .filter(|&a| open.iter().any(|s| s.addr == a && Some(s.size) == size))
+                            .collect();
+                        match (hits.len(), exact.len()) {
+                            (1, _) => Some(hits[0]),
+                            (_, 1) => Some(exact[0]),
+                            _ => None,
+                        }
+                    }
                     Ok(a) => a,
                     Err(c) => {
                         // Tell them apart by their initial contents, if those are plain bytes.
@@ -716,15 +775,122 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         out.globals.push(a);
     }
     bind_literals(prog, image, &mut out.globals, &unit_of);
-    // No object of the binary is two of the source's: one bound by what its function
-    // accesses that another one is also bound to stays unbound.
-    // (All of them are found before any is unbound, so that two that are one object both go.)
-    let twice: Vec<usize> = (by_access.iter().copied())
-        .filter(|&i| (out.globals.iter().enumerate()).any(|(j, b)| j != i && b.is_some() && *b == out.globals[i]))
+    // No object of the binary is two of the source's: a static (at file scope or in a
+    // function) whose place overlaps the place of another object the source defines stays
+    // unbound.  (Every overlap is found before any is undone, so that two statics that are
+    // one object both go; the compound literals, which `bind_literals` places on these
+    // terms already, are left to it.)
+    let mut spans: Vec<(u32, u32, usize)> = (0..prog.globals.len())
+        .filter_map(|j| {
+            let h = &prog.globals[j];
+            let a = out.globals[j]?;
+            let n = prog.size_of(h.ty).filter(|&n| n > 0)?;
+            (h.defined && !h.literal).then_some((a, a.saturating_add(n), j))
+        })
         .collect();
-    for i in twice {
-        out.globals[i] = None;
+    spans.sort_unstable();
+    let mut clash: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < spans.len() {
+        // The objects that overlap one after the other from `k` on.
+        let (mut end, mut e) = (spans[k].1, k + 1);
+        while e < spans.len() && spans[e].0 < end {
+            end = end.max(spans[e].1);
+            e += 1;
+        }
+        if e - k > 1 {
+            clash.extend(spans[k..e].iter().map(|s| s.2));
+        }
+        k = e;
     }
+    for j in clash {
+        if prog.globals[j].is_static || prog.globals[j].is_local_static {
+            out.globals[j] = None;
+        }
+    }
+    out
+}
+
+/// A structure of `env.split_unsure` that function `fid` or a source function it calls,
+/// directly or not, names.
+pub(crate) fn uses_unsure_split(prog: &Program, env: &CEnv, fid: u32) -> Option<u32> {
+    if env.split_unsure.is_empty() {
+        return None;
+    }
+    fn walk(e: &Expr, unsure: &[u32], found: &mut Option<u32>, calls: &mut Vec<u32>) {
+        match e.kind {
+            EK::Global(g) if unsure.contains(&g) => *found = found.or(Some(g)),
+            EK::Func(f) => calls.push(f),
+            _ => {}
+        }
+        for x in e.children() {
+            walk(x, unsure, found, calls);
+        }
+    }
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut todo = vec![fid];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f) {
+            continue;
+        }
+        let Some(body) = prog.funcs.get(f as usize).and_then(|x| x.body.as_ref()) else {
+            continue;
+        };
+        let mut found = None;
+        for e in body.exprs() {
+            walk(e, &env.split_unsure, &mut found, &mut todo);
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Whether expression `e` names global `g`.
+fn mentions(e: &Expr, g: u32) -> bool {
+    matches!(e.kind, EK::Global(x) if x == g) || e.children().into_iter().any(|c| mentions(c, g))
+}
+
+/// The candidates (symbols for one source object) that the code of the source functions
+/// `users` is seen to access: for each function, those holding an address its code loads
+/// or stores at; failing that, one whose address it passes to a callee or returns (an object
+/// the code only takes the address of, as `static char version[16]` is passed to a reader and
+/// returned); failing that, one whose address it forms at all (GCC 14 may form a neighbour's
+/// address and add to it, so the neighbour's is formed too, but only the object's is passed).
+/// A function bound to no code, or to code that another source function is bound to as well
+/// (identical code folding: whose accesses those are is not known), says nothing.
+///
+/// This is only evidence for the choice; what makes the choice sound is that it is unique,
+/// injective and compared (see `bind_symbols`).
+fn code_hits(image: &Image, funcs: &[Option<u32>], users: &[usize], cands: &[&crate::image::Symbol]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for &k in users {
+        let Some(fa) = funcs.get(k).copied().flatten() else {
+            continue;
+        };
+        if funcs.iter().filter(|x| **x == Some(fa)).count() > 1 {
+            continue;
+        }
+        let len = image.func_at(fa).map_or(0, |s| s.size);
+        let (seen, passed, formed) = constant_accesses(image, fa & !1, len);
+        let within = |seen: &[u32]| -> Vec<u32> {
+            (cands.iter())
+                .filter(|s| seen.iter().any(|&a| a >= s.addr && a - s.addr < s.size.max(1)))
+                .map(|s| s.addr)
+                .collect()
+        };
+        let mut mine = within(&seen);
+        if mine.is_empty() {
+            mine = within(&passed);
+        }
+        if mine.is_empty() {
+            mine = within(&formed);
+        }
+        out.extend(mine);
+    }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -2183,6 +2349,7 @@ impl<'a> CEnv<'a> {
             })
             .collect();
         let unobservable: HashSet<u32> = ghosts.intersection(&write_only).copied().collect();
+        let (split, split_unsure) = split_globals(prog, image, &global_addr, &func_addr);
         let mut env = CEnv {
             prog,
             ghosts,
@@ -2190,7 +2357,8 @@ impl<'a> CEnv<'a> {
             sealed,
             holders,
             ranges,
-            split: split_globals(prog, image, &global_addr),
+            split,
+            split_unsure,
             global_addr,
             func_addr,
             str_addr,
@@ -11486,13 +11654,117 @@ fn element_slots(prog: &Program) -> HashMap<u32, Option<std::collections::BTreeS
     out
 }
 
+/// For each function of `unit` whose code is bound (at an address no other function has) and
+/// that accesses broken-up global `g`: (the members, indices into `fields`, its source
+/// accesses itself; those it or the functions of the unit it calls, transitively, access;
+/// the parts, indices into `syms`, its code loads or stores at or passes the address of).
+fn unit_evidence(
+    prog: &Program,
+    image: &Image,
+    func_addr: &[Option<u32>],
+    unit: usize,
+    g: u32,
+    fields: &[(u32, u32, Vec<u8>)],
+    syms: &[(u32, &crate::image::Symbol)],
+) -> Vec<(HashSet<usize>, HashSet<usize>, HashSet<usize>)> {
+    // The place within `g` that expression `e` designates (a member, or an element at a
+    // constant index): (byte offset, size).
+    fn place(p: &Program, e: &Expr, g: u32) -> Option<(u32, u32)> {
+        let size = p.size_of(e.ty)?;
+        match &e.kind {
+            EK::Member(b, off) => {
+                let (mut root, mut total) = (&**b, *off);
+                while let EK::Member(inner, o) = &root.kind {
+                    (root, total) = (&**inner, total.checked_add(*o)?);
+                }
+                matches!(root.kind, EK::Global(x) if x == g).then_some((total, size))
+            }
+            EK::Deref(ptr) => const_element(ptr).filter(|x| x.0 == g).map(|x| (x.1, size)),
+            _ => None,
+        }
+    }
+    fn walk(
+        p: &Program,
+        e: &Expr,
+        g: u32,
+        fields: &[(u32, u32, Vec<u8>)],
+        out: &mut HashSet<usize>,
+        calls: &mut Vec<u32>,
+    ) {
+        if let Some((off, n)) = place(p, e, g) {
+            out.extend((0..fields.len()).filter(|&f| fields[f].0 < off + n && off < fields[f].0 + fields[f].1));
+            return;
+        }
+        if let EK::Func(f) = e.kind {
+            calls.push(f);
+        }
+        for x in e.children() {
+            walk(p, x, g, fields, out, calls);
+        }
+    }
+    let in_unit = |k: usize| prog.func_unit.get(k).copied().unwrap_or(0) as usize == unit;
+    let mut direct: Vec<HashSet<usize>> = vec![HashSet::new(); prog.funcs.len()];
+    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); prog.funcs.len()];
+    for k in (0..prog.funcs.len()).filter(|&k| in_unit(k)) {
+        if let Some(body) = &prog.funcs[k].body {
+            for e in body.exprs() {
+                walk(prog, e, g, fields, &mut direct[k], &mut callees[k]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for k in (0..prog.funcs.len()).filter(|&k| in_unit(k)) {
+        let Some(fa) = func_addr.get(k).copied().flatten() else {
+            continue;
+        };
+        if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
+            continue;
+        }
+        let mut reach: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut todo = vec![k as u32];
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f) || !in_unit(f as usize) {
+                continue;
+            }
+            reach.extend(direct[f as usize].iter().copied());
+            todo.extend(callees[f as usize].iter().copied());
+        }
+        let len = image.func_at(fa).map_or(0, |s| s.size);
+        let (loads, passed, _) = constant_accesses(image, fa & !1, len);
+        let parts: HashSet<usize> = (0..syms.len())
+            .filter(|&m| {
+                let s = syms[m].1;
+                loads
+                    .iter()
+                    .chain(&passed)
+                    .any(|&a| a >= s.addr && a - s.addr < s.size.max(1))
+            })
+            .collect();
+        if direct[k].is_empty() && parts.is_empty() {
+            continue;
+        }
+        out.push((direct[k].clone(), reach, parts));
+    }
+    out
+}
+
+/// The parts of broken-up structures: (offset in the structure, size, address) of each.
+type Split = HashMap<u32, Vec<(u32, u32, u32)>>;
+
 /// Structures with static storage that have no symbol of their own but whose members do:
 /// LLVM replaces a structure whose address is never used as a whole by one object per member
-/// that the program uses, named `name.N` in the order of the members.  A part is bound to a
-/// member only if the sizes leave a single way to do it, and if its initial contents in the
-/// image are the member's in the source.
-fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> HashMap<u32, Vec<(u32, u32, u32)>> {
+/// that the program uses, named `name.N`.  A part is bound to a member only if the sizes and
+/// the initial contents leave a single way to do it (see below), and only parts of the
+/// object's own file are considered.
+fn split_globals(
+    prog: &Program,
+    image: &Image,
+    global_addr: &[Option<u32>],
+    func_addr: &[Option<u32>],
+) -> (Split, Vec<u32>) {
     let mut out = HashMap::new();
+    let mut unsure = Vec::new();
     let mut parts: HashMap<&str, Vec<(u32, &crate::image::Symbol)>> = HashMap::new();
     for s in image.symbols.iter().filter(|s| s.kind != crate::image::SymKind::Func) {
         if let Some((base, n)) = s.name.rsplit_once('.')
@@ -11502,8 +11774,10 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
         }
     }
     if parts.is_empty() {
-        return out;
+        return (out, unsure);
     }
+    let unit_stems: Vec<&str> = prog.units.iter().map(|u| file_stem(u)).collect();
+    let named_alike = files_named_alike(image, &unit_stems);
     let mut slots = None;
     for (i, g) in prog.globals.iter().enumerate() {
         if global_addr[i].is_some() || !g.defined || g.is_volatile || image.object(&g.name).is_some() {
@@ -11514,7 +11788,10 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
             continue;
         }
         let Some(syms) = parts.get(&*g.name) else { continue };
-        let mut syms = syms.clone();
+        let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
+        let mut syms: Vec<(u32, &crate::image::Symbol)> = (syms.iter().copied())
+            .filter(|s| symbol_units(&unit_stems, named_alike, s.1).is_none_or(|v| v.contains(&unit)))
+            .collect();
         syms.sort_by_key(|s| s.0);
         if syms.windows(2).any(|w| w[0].0 == w[1].0) {
             continue;
@@ -11542,53 +11819,109 @@ fn split_globals(prog: &Program, image: &Image, global_addr: &[Option<u32>]) -> 
             }
             _ => continue,
         }
-        // Order-preserving assignments of the parts to members of the same size: ways[k][j] =
-        // number of ways to place parts k.. on members j.. (capped at 2).
-        let (np, nf) = (syms.len(), fields.len());
-        if np > nf {
-            continue;
-        }
-        let mut ways = vec![vec![0u8; nf + 2]; np + 1];
-        ways[np] = vec![1; nf + 2];
-        for k in (0..np).rev() {
-            for j in (0..nf).rev() {
-                let here = if syms[k].1.size == fields[j].1 {
-                    ways[k + 1][j + 1]
-                } else {
-                    0
-                };
-                ways[k][j] = (here + ways[k][j + 1]).min(2);
-            }
-        }
-        if ways[0][0] != 1 {
-            continue;
-        }
-        let mut bound = Vec::new();
-        let mut j = 0;
-        for (k, (_, sym)) in syms.iter().enumerate() {
-            while !(sym.size == fields[j].1 && ways[k + 1][j + 1] == 1) {
-                j += 1;
-            }
-            bound.push((fields[j].0, fields[j].1, sym.addr));
-            j += 1;
-        }
         // Initial contents.  (An address in the initialiser is not compared here: refuse.)
         let init = g.init.as_ref();
-        if init.is_some_and(|x| !x.relocs.is_empty()) {
+        if init.is_some_and(|x| !x.relocs.is_empty()) || syms.len() > fields.len() {
             continue;
         }
-        let same = bound.iter().all(|&(off, size, addr)| {
-            let want: Vec<u8> = (off..off + size)
+        // Which part is which member: the numbers in the parts' names are the order the
+        // compiler emits them in, which nothing in the image's bytes shows, so they decide
+        // nothing.  The sizes and the initial contents do: a part is a member's only if it
+        // has the member's size and the member's initial contents, and the assignment is
+        // made only if it is the only one these leave (each part alone with one member of
+        // its size and contents).  Any assignment that keeps the parts distinct, with the
+        // members' contents, is sound (a function that uses another part than the one
+        // chosen for a member is a difference, never an equivalence); being the only one
+        // keeps a wrong choice from being reported as a difference that is none.
+        let want = |off: u32, size: u32| -> Vec<u8> {
+            (off..off + size)
                 .map(|o| init.and_then(|x| x.bytes.get(o as usize).copied()).unwrap_or(0))
-                .collect();
-            match image.read(addr, size) {
-                Some(have) => have == &want[..],
-                None => want.iter().all(|&b| b == 0),
+                .collect()
+        };
+        let have = |sym: &crate::image::Symbol| -> Vec<u8> {
+            match image.read(sym.addr, sym.size) {
+                Some(b) => b.to_vec(),
+                None => vec![0; sym.size as usize],
             }
-        });
-        if same {
+        };
+        let fields: Vec<(u32, u32, Vec<u8>)> = fields.iter().map(|&(o, n)| (o, n, want(o, n))).collect();
+        // The members each part may be by its size and contents.
+        let mut cands: Vec<Vec<usize>> = (syms.iter())
+            .map(|(_, sym)| {
+                let bytes = have(sym);
+                (0..fields.len())
+                    .filter(|&f| fields[f].1 == sym.size && fields[f].2 == bytes)
+                    .collect()
+            })
+            .collect();
+        let unique = |cands: &[Vec<usize>]| {
+            cands.iter().all(|c| c.len() == 1) && {
+                let mut m: Vec<usize> = cands.iter().map(|c| c[0]).collect();
+                m.sort_unstable();
+                m.windows(2).all(|w| w[0] != w[1])
+            }
+        };
+        // Several parts alike (`static struct { char *buf; int pos; int len; } rl;` all zero
+        // at first): what the unit's functions access tells them apart.  For a function
+        // whose code is bound (at an address no other source function has), the parts its
+        // code loads, stores or passes the address of must be among the members it or the
+        // functions of the unit it calls access, and a member it accesses itself must be
+        // among the parts its code touches.  A part is bound to a member only if that leaves
+        // one member for it, and each member to one part.
+        // (When the code contradicts every member for some part, a function's code is not
+        // what its source says, and the code decides nothing: the sizes and contents stay.)
+        if !unique(&cands) && cands.iter().all(|c| !c.is_empty()) {
+            let users = unit_evidence(prog, image, func_addr, unit, i as u32, &fields, &syms);
+            let mut told = cands.clone();
+            for (k, c) in told.iter_mut().enumerate() {
+                c.retain(|&m| {
+                    users.iter().all(|(direct, reach, parts)| {
+                        (!parts.contains(&k) || reach.contains(&m)) && (!direct.contains(&m) || parts.contains(&k))
+                    })
+                });
+            }
+            if told.iter().all(|c| !c.is_empty()) {
+                cands = told;
+            }
+        }
+        let sure = unique(&cands);
+        if !sure {
+            // Still several ways: the one that keeps the order of the parts' numbers, if it is
+            // the only such way.  That order is only a suggestion (LLVM numbers the parts in
+            // the order of the members, but nothing in the image shows it), so the placement
+            // is kept only as a choice: any placement that keeps the parts distinct and
+            // gives each member its own contents is sound for a proof, and a difference found
+            // by a function that uses the structure is not reported as one, since it may come
+            // from the choice (see `CEnv::split_unsure`).  ways[k][j]: the number of ways to
+            // place parts k.. on members j.. (capped at 2).
+            let (np, nf) = (syms.len(), fields.len());
+            let mut ways = vec![vec![0u8; nf + 2]; np + 1];
+            ways[np] = vec![1; nf + 2];
+            for k in (0..np).rev() {
+                for j in (0..nf).rev() {
+                    let here = if cands[k].contains(&j) { ways[k + 1][j + 1] } else { 0 };
+                    ways[k][j] = (here + ways[k][j + 1]).min(2);
+                }
+            }
+            if ways[0][0] != 1 {
+                continue;
+            }
+            let mut j = 0;
+            for (k, c) in cands.iter_mut().enumerate() {
+                while !(c.contains(&j) && ways[k + 1][j + 1] == 1) {
+                    j += 1;
+                }
+                *c = vec![j];
+                j += 1;
+            }
+            unsure.push(i as u32);
+        }
+        let bound: Vec<(u32, u32, u32)> = (syms.iter().zip(&cands))
+            .map(|((_, sym), c)| (fields[c[0]].0, fields[c[0]].1, sym.addr))
+            .collect();
+        if bound.len() == syms.len() {
             out.insert(i as u32, bound);
         }
     }
-    out
+    (out, unsure)
 }

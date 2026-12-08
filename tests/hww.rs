@@ -4827,3 +4827,152 @@ fn parenthesised_string_initializers() {
         }
     }
 }
+
+/// Link the three units of `iss108/` (two named `usb.c`, in two directories, and
+/// `usb_f107.c`) with `defs`, without the ELF `FILE` symbols if `strip_files`.
+fn link_usb(cc: &Cc, defs: &[&str], strip_files: bool) -> Image {
+    let mut objs = Vec::new();
+    for file in ["iss108/board/usb.c", "iss108/lib/usb.c", "iss108/usb_f107.c"] {
+        let obj = unique("o");
+        let out = cc_cache::output(
+            Command::new(cc.name)
+                .args(cc.flags)
+                .args(["-w", "-c"])
+                .args(defs)
+                .arg(corpus(file))
+                .arg("-o")
+                .arg(&obj),
+        )
+        .unwrap();
+        assert!(out.status.success(), "{file}: {}", String::from_utf8_lossy(&out.stderr));
+        objs.push(obj);
+    }
+    let elf = unique("elf");
+    let cpu = cc.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([cpu, "-mthumb", "-nostdlib", "-Wl,-Ttext=0x8000", "-Wl,-e,_start"])
+        .args(&objs)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+    if strip_files {
+        let out = Command::new("arm-none-eabi-objcopy")
+            .args(["-N", "usb.c", "-N", "usb_f107.c"])
+            .arg(&elf)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "objcopy: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    for o in objs.iter().chain([&elf]) {
+        let _ = std::fs::remove_file(o);
+    }
+    image
+}
+
+/// Issue #108: two units named `usb.c` (in two directories) and a third with a static of
+/// the same name as the first's.  The `FILE` symbols are base names and cannot tell the two
+/// `usb.c` apart; the size, the other file, and what each unit's code accesses decide which
+/// static is which, with or without `FILE` symbols.  A binary whose `usbPoll` uses the other
+/// unit's object is a difference when the evidence places the source's (or unsupported when
+/// the code itself is all there is and contradicts itself), never proved.
+#[test]
+fn statics_of_units_with_one_base_name() {
+    let srcs = [
+        corpus("iss108/board/usb.c"),
+        corpus("iss108/lib/usb.c"),
+        corpus("iss108/usb_f107.c"),
+    ];
+    let objcopy = Command::new("arm-none-eabi-objcopy").arg("--version").output().is_ok();
+    for cc in [&GCC_M3, &CLANG_M0] {
+        if !have(cc) || !have(&GCC_M3) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            // (defines, functions of the units whose statics share the name)
+            for (defs, names) in [
+                (&[][..], &["usbInit", "usbPoll", "usbReady"][..]),
+                (&["SAME_SIZE"][..], &["usbInit", "usbPoll", "usbReady"][..]),
+                (
+                    &["LIB_DEV"][..],
+                    &["usbInit", "usbPoll", "usbReady", "usbd_remember", "usbd_last"][..],
+                ),
+            ] {
+                for strip in [false, true] {
+                    if strip && !objcopy {
+                        continue;
+                    }
+                    for mutant in [false, true] {
+                        let mut flags: Vec<String> = defs.iter().map(|d| format!("-D{d}")).collect();
+                        flags.push(opt.into());
+                        if mutant {
+                            flags.push("-DMUTANT".into());
+                        }
+                        let flags: Vec<&str> = flags.iter().map(|s| s.as_str()).collect();
+                        let image = link_usb(cc, &flags, strip);
+                        let mut copts = cverif::c::Options::for_image(&image);
+                        copts
+                            .defines
+                            .extend(defs.iter().map(|d| (d.to_string(), "1".to_string())));
+                        let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+                        let mut opts = Options::default();
+                        opts.work_limit = 30_000;
+                        opts.jobs = 2;
+                        let r = verify(&prog, &image, &opts);
+                        let what = format!("{} {opt} {defs:?} strip={strip} mutant={mutant}", cc.name);
+                        if !mutant {
+                            for name in names {
+                                assert_eq!(func(&r, name).status, Status::Proved, "{name} {what}\n{}", describe(&r));
+                            }
+                            continue;
+                        }
+                        let poll = &func(&r, "usbPoll").status;
+                        assert!(*poll != Status::Proved, "{what}\n{}", describe(&r));
+                        // The other object is the third unit's, of another size or another
+                        // file: the source's is placed, and the wrong one is a difference.
+                        if defs.is_empty() || (defs == ["SAME_SIZE"] && !strip) {
+                            assert!(matches!(poll, Status::Mismatch(_)), "{what}\n{}", describe(&r));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A structure LLVM broke up into parts alike (same size, both zero at first) that every
+/// function uses together: nothing in the image tells which part is which member, so the
+/// numbers in the parts' names only suggest a placement.  Functions are proved under it (any
+/// placement that keeps the parts distinct is sound for a proof), and a binary that uses the
+/// members the other way round is not reported as a difference (under the other placement
+/// it is none): it is unsupported, never proved.
+#[test]
+fn structure_broken_up_into_alike_parts() {
+    let src = corpus("sra_alike.c");
+    for cc in [&CLANG_M0, &CLANG_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in ["swap", "diff"] {
+                assert_eq!(func(&r, name).status, Status::Proved, "{name} {what}\n{}", describe(&r));
+            }
+            let r = check(&build(cc, &src, &[opt, "-DMUTANT"]), &src);
+            assert!(
+                matches!(func(&r, "diff").status, Status::Unsupported(_)),
+                "{what} mutant\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
