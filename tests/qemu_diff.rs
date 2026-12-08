@@ -83,8 +83,15 @@ struct Target {
 impl Target {
     /// What QEMU's model of the core has: the M4 and M33 boards have the DSP extension and a
     /// single-precision unit (FPv4 and FPv5).
+    ///
+    /// On the Mainline boards QEMU runs with CCR.UNALIGN_TRP clear (its reset value, which the
+    /// harness never changes), so a misaligned LDR, LDRH, STR or STRH is performed: the core
+    /// a build declares with `Tag_CPU_unaligned_access` (`Profile::unaligned`).  Without it
+    /// the executor lets such an access fault (where nothing settles the bit) and the two
+    /// would part on every misaligned access by design, not by a defect.
     fn profile(&self) -> Profile {
-        let p = Profile::from_cpu(self.name).unwrap();
+        let mut p = Profile::from_cpu(self.name).unwrap();
+        p.unaligned = self.arch != Arch::V6M;
         match self.arch {
             Arch::V7EM => p.with_fpu("fpv4-sp-d16").unwrap(),
             Arch::V8MMain => p.with_fpu("fpv5-sp-d16").unwrap(),
