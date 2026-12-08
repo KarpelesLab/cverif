@@ -250,7 +250,8 @@ Even then, a pointer argument is a public value when the caller computes it from
 and the bytes it points to (as many as the parameter's type covers, up to 256) that hold public
 values in the caller's memory at the call stay public for the helper, word by word: a pointer to
 a hash context beside a padded key, or to a buffer next to secret bytes, gives the helper secret
-only the words the caller holds as secret.
+only the words the caller holds as secret.  Those words stay public for the helper after its
+own calls and across its loops, unless a call or an iteration may store a secret there.
 The helper's own calls are checked the same way, to any depth; a recursive helper rests on
 itself, by induction on the depth of the calls.  A marked function given more than its marks
 name is checked for that too.  When the program has secret objects, a helper may read them
@@ -275,26 +276,32 @@ its results are secret.  So does a callee that stores such values only into a se
 through its pointer parameters (a field routine writing its result into a big number, a hash
 updating its context), for a call that passes for each of those parameters memory it marks
 secret or a local object of the caller: the bytes it changed are in memory the caller already
-treats as secret, or in the local object, whose contents are secret after the call, and a
-public global read after the call (a clock, a round count) stays public.  The secrets the caller
+treats as secret, or in the local object, and a public global read after the call (a clock, a
+round count) stays public.  Where behind each such parameter the callee stores secrets is part
+of its check (its extent: the 4-byte words from the address the parameter holds, up to 256
+bytes, that some store of a secret may meet, the offsets bounded on each path).  After the
+call, only those words are secret: in a local object (the rest of it holds what it held, or
+what the callee stored there, public), behind a pointer parameter of the caller (which counts
+as the caller's own store there, at the same words), or in a static object (`sha256_Raw`
+writing its digest into the padded key buffer of `hmac_sha256_Init`); a callee with no bound
+on where it stores makes the whole local object secret, all of memory secret after a call
+passing a pointer parameter, and storing secrets anywhere otherwise.  The secrets the caller
 itself stored before such a call stay where they were, and only there: a later read is secret
 where its address may meet one of them (the same pointer at an overlapping offset, or any
-address the analysis cannot tell apart from them), public elsewhere.  A call that passes
-the memory of one of the caller's own pointer parameters is a store of the caller's through
-that parameter, as far as its own callers are concerned; the caller itself then takes all of
-memory as secret, since another pointer may alias that memory.  A call that passes anything
-else for such a parameter (an object of the image, a pointer loaded from memory) takes the
-callee as storing secrets anywhere, as below.  Bytes at a fixed address in a part of the
+address the analysis cannot tell apart from them), public elsewhere; a loop that stores
+secrets, or calls such a callee, makes secret in every iteration the places where it may
+(widened to a range from a parameter that covers every iteration), not all of memory.  Bytes at a fixed address in a part of the
 image that is not writable (constants in flash) are never secret.  A memory routine stores
 nothing but the bytes from its destination on: zeros, a public fill byte or bytes copied from
 public memory leave memory as it was (and what `memcpy` or `memset` returns is the
 destination, a public pointer); secret bytes stored into secret memory or a local object leave
-the rest public, and into the memory of a pointer parameter count as the function's own store
-there.  Bytes copied from memory that may hold secrets (secret memory, or memory this function
+the rest public, and into the memory of a pointer parameter, or of a static object, as many as
+the length can be on the path, make only those bytes secret (in the memory of a pointer
+parameter, as the function's own store there).  Bytes copied from memory that may hold secrets (secret memory, or memory this function
 or a call it gave secrets to stored secrets in, its local objects included) count as secret.
 Any other call given secrets (a callee that stores one in a public object or through a pointer
-it loaded, a function whose code is not here, `memcpy` copying secret bytes into a public
-object) makes all of memory secret from then on.  Which callees store secrets, and where, is
+it loaded, a function whose code is not here, `memcpy` copying secret bytes with no bound on
+the length) makes all of memory secret from then on.  Which callees store secrets, and where, is
 what their own checks say; a caller verified on the assumption that a callee does not is
 verified again if it does.
 

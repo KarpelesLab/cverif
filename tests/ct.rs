@@ -1593,6 +1593,66 @@ fn pointee_clang() {
     pointee(CLANG);
 }
 
+// ----- where a helper stores secrets behind a pointer (`ct_extent.c`) -------------------------
+
+/// Helpers that store secrets behind a pointer parameter at known places (#74): the caller
+/// takes as secret after the call only the bytes the helper may have made secret, in a static
+/// object, behind its own pointer parameter, in a local object, and across the iterations of
+/// a loop.  The mutants (`leak_*`) read a byte a helper really made secret (or give a helper a
+/// secret length): they stay violations (a leak in a later iteration of a loop: BOUNDED or a
+/// violation), never PROVED.
+fn extent(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_extent.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let mutant = n.starts_with("leak_")
+                || n.ends_with("_a")
+                || n.ends_with("_b")
+                || n.ends_with("_c")
+                || n.ends_with("_e");
+            if n.starts_with("leak_") {
+                let ok = match n {
+                    "leak_loop" => matches!(&f.status, Status::CtViolation(_) | Status::Bounded(_)),
+                    _ => matches!(&f.status, Status::CtViolation(_)),
+                };
+                if !ok || claim(f) == "proved" {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if !mutant
+                && (n.starts_with("ct_") || n.starts_with("h_"))
+                && !(f.status == Status::Proved && (claim(f) == "proved" || claim(f) == "none"))
+            {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+        for want in ["h_update", "h_final", "h_raw", "h_put", "ct_hinit", "ct_past"] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn extent_gcc() {
+    extent(GCC);
+}
+
+#[test]
+fn extent_clang() {
+    extent(CLANG);
+}
+
 // ----- what a loop step takes as secret (`ct_loopstate.c`) ------------------------------------
 
 /// A loop step starts from what was secret at the arrivals at the loop head: a secret that

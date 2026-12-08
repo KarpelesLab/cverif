@@ -280,6 +280,10 @@ impl Need {
 /// of memory secret (see [`Mark::public_words`]).
 pub const PUBLIC_WORDS: u32 = 64;
 
+/// The offsets from the address a pointer parameter holds that [`Checker::dirty_extents`]
+/// tracks, word by word: below this many bytes.
+pub const EXTENT_BYTES: u32 = 4 * PUBLIC_WORDS;
+
 /// What a program marks, located in the image.
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -294,6 +298,10 @@ pub struct Spec {
     /// Functions with code in the image that store secrets only into memory behind some of
     /// their pointer parameters marked secret (by position; see [`Checker::dirty_params`]).
     dirty_params: HashMap<String, BTreeSet<usize>>,
+    /// Where behind those parameters they may store them (see [`Checker::dirty_extents`]): by
+    /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
+    /// where no bound is known.  A parameter of `dirty_params` missing here has none.
+    dirty_extents: HashMap<String, BTreeMap<usize, Option<u64>>>,
     /// Functions with code in the image whose return value may depend on the secrets they are
     /// given (see [`Checker::returned`]); the others are taken to return a public value until
     /// their check says otherwise (see [`Spec::returns_public`]).
@@ -938,6 +946,7 @@ impl Spec {
             memory: HashSet::new(),
             dirty: HashSet::new(),
             dirty_params: HashMap::new(),
+            dirty_extents: HashMap::new(),
             secret_ret: HashSet::new(),
             bodies: None,
             objects,
@@ -1022,6 +1031,28 @@ impl Spec {
         self.dirty_params
             .get(name)
             .map_or_else(Vec::new, |s| s.iter().copied().collect())
+    }
+
+    /// Where behind its pointer parameter `i` (of [`Spec::dirty_params`]) a call to `name`,
+    /// given secrets, may store values that depend on them: a mask of the words from the
+    /// address the parameter holds on (see [`Checker::dirty_extents`]), `None` where no bound
+    /// is known.
+    pub fn dirty_extent(&self, name: &str, i: usize) -> Option<u64> {
+        self.dirty_extents.get(name).and_then(|e| e.get(&i).copied().flatten())
+    }
+
+    /// The same, with the functions of `extents` taken to store secrets behind those of their
+    /// pointer parameters at most in those words (see [`Spec::dirty_extent`]; the words
+    /// only grow, and `None` is every offset).
+    pub fn with_dirty_extents(&self, extents: &HashMap<String, BTreeMap<usize, Option<u64>>>) -> Spec {
+        let mut s = self.clone();
+        for (n, e) in extents {
+            let have = s.dirty_extents.entry(n.clone()).or_default();
+            for (&i, &w) in e {
+                join_extent(have, i, w);
+            }
+        }
+        s
     }
 
     /// The same, with the functions of `params` taken to store secrets behind those of their
@@ -1131,6 +1162,7 @@ impl Spec {
             needs: BTreeMap::new(),
             dirty: false,
             dirty_params: BTreeSet::new(),
+            dirty_extents: BTreeMap::new(),
             base_params: HashMap::new(),
             last_pointees: Vec::new(),
             fatal: BTreeSet::new(),
@@ -1148,6 +1180,7 @@ impl Spec {
             assumed_public_return: BTreeSet::new(),
             entry_public: HashMap::new(),
             footprint: Vec::new(),
+            entry_world: false,
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -1222,12 +1255,121 @@ impl Spec {
         // Checked for a caller that may have left secrets anywhere in memory: every byte the
         // function reads from memory it was not given (world memory from the entry on) is secret.
         if self.memory.contains(&*f.name) {
-            c.from = Some(0);
+            c.entry_world = true;
         }
         c.entry = (c.secret.clone(), c.epochs.clone(), c.from);
         c.refresh(ctx);
         Some(c)
     }
+}
+
+/// Add the words `w` (`None`: every offset) to what `extents` holds for parameter `i`.
+pub fn join_extent(extents: &mut BTreeMap<usize, Option<u64>>, i: usize, w: Option<u64>) {
+    let e = extents.entry(i).or_insert(Some(0));
+    *e = match (*e, w) {
+        (Some(a), Some(b)) => Some(a | b),
+        _ => None,
+    };
+}
+
+/// The words of a mask (bit `j`: bytes `4j` to `4j + 3`) that the bytes `lo` to `hi - 1`
+/// meet, if they all lie below [`EXTENT_BYTES`].
+fn word_mask(lo: u64, hi: u64) -> Option<u64> {
+    if hi > EXTENT_BYTES as u64 || lo > hi {
+        return None;
+    }
+    if lo == hi {
+        return Some(0);
+    }
+    Some((lo / 4..=(hi - 1) / 4).fold(0u64, |m, j| m | (1 << j)))
+}
+
+/// The runs of words a mask holds (see [`Checker::dirty_extents`]), as (first byte, byte
+/// count).
+pub fn word_runs_of(mask: u64) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < 64 {
+        if mask & (1 << j) == 0 {
+            j += 1;
+            continue;
+        }
+        let start = j;
+        while j < 64 && mask & (1 << j) != 0 {
+            j += 1;
+        }
+        out.push((4 * start, 4 * (j - start)));
+    }
+    out
+}
+
+/// The least `c` at most `max` such that the unsigned value of `t` is at most `c` on this
+/// path, if the path condition shows one (`implied_briefly`: a bound it proves).
+fn bound(ctx: &mut Ctx, t: T, max: u64) -> Option<u64> {
+    if let Some(k) = ctx.tm.as_const(t) {
+        return (k <= max).then_some(k);
+    }
+    let w = ctx.tm.width(t);
+    let mut hi = ctx.tm.ubound(t, 0).min(max);
+    let c = ctx.tm.konst(w, hi);
+    let g = ctx.tm.ule(t, c);
+    if !ctx.tm.is_true(g) && !ctx.implied_briefly(g) {
+        return None;
+    }
+    let mut lo = 0u64;
+    // (The least such `c` in [lo, hi]: `hi` is one.)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = ctx.tm.konst(w, mid);
+        let g = ctx.tm.ule(t, c);
+        if ctx.tm.is_true(g) || ctx.implied_briefly(g) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(hi)
+}
+
+/// The bytes from `addr` on (`size` of them, a term) as offsets from `base`, enclosed in
+/// [lo, hi) with both below `limit`, if the terms and the path condition show it: `addr` is
+/// `base` plus a constant `k` plus terms with positive factors whose sum `d` the path
+/// condition bounds (see [`bound`]), and the offsets are then `k` to `k + d + size - 1`.
+fn enclose(ctx: &mut Ctx, addr: T, base: T, size: T, limit: u64) -> Option<(u64, u64)> {
+    if ctx.tm.width(addr) != 32 || ctx.tm.width(base) != 32 {
+        return None;
+    }
+    let (ta, ka) = ctx.tm.linear(addr);
+    let (tb, kb) = ctx.tm.linear(base);
+    let mut rest: BTreeMap<T, i64> = BTreeMap::new();
+    // (Factors modulo 2^32, as signed numbers.)
+    for (t, c) in ta {
+        *rest.entry(t).or_default() += c as u32 as i32 as i64;
+    }
+    for (t, c) in tb {
+        *rest.entry(t).or_default() -= c as u32 as i32 as i64;
+    }
+    rest.retain(|_, c| *c != 0);
+    if rest.values().any(|&c| c < 0) {
+        return None;
+    }
+    let k = (ka as u32).wrapping_sub(kb as u32) as u64;
+    if k >= limit {
+        return None;
+    }
+    let mut d = ctx.tm.konst(32, 0);
+    for (&t, &c) in &rest {
+        if ctx.tm.width(t) != 32 {
+            return None;
+        }
+        let f = ctx.tm.konst(32, c as u32 as u64);
+        let x = ctx.tm.mul(t, f);
+        d = ctx.tm.add(d, x);
+    }
+    let bd = bound(ctx, d, limit)?;
+    let bs = bound(ctx, size, limit)?;
+    let hi = k + bd + bs;
+    (hi <= limit).then_some((k, hi))
 }
 
 /// Does the term `t` read memory?
@@ -1386,6 +1528,13 @@ pub struct Checker {
     /// secret, or a local object, for each of them has no new secret in the memory it treats
     /// as public after the call (see [`Checker::secret_store_to`]).
     pub dirty_params: BTreeSet<usize>,
+    /// For each parameter of `dirty_params`, where behind it the function stores values that
+    /// depend on the secrets: a mask of the 4-byte words from the address the parameter
+    /// holds on (bit `j`: bytes `4j` to `4j + 3`, offsets below [`EXTENT_BYTES`]), or `None`
+    /// where some such store is at an offset not known to lie there (see
+    /// [`Checker::secret_store_sized`]).  A caller uses it to know which bytes a call may have
+    /// made secret: only those (see `verify::ct_hooks::ct_event`).
+    pub dirty_extents: BTreeMap<usize, Option<u64>>,
     /// The parameter (position) each symbol of `bases` stands for.
     base_params: HashMap<T, usize>,
     /// What the last [`Checker::call_body_public`] marked as pointing to secret memory, by argument.
@@ -1432,6 +1581,11 @@ pub struct Checker {
     /// address, size).  Secret values this function stored before a call, which the call
     /// leaves where they are (see [`Checker::keep_secret_stores`]).
     footprint: Vec<(u32, T, u32)>,
+    /// Checked for a caller that may have left secrets anywhere in memory ([`Need::memory`]):
+    /// every byte of memory is secret, in every snapshot, but the words of `entry_public` and
+    /// what the function itself stores or a call leaves public (see
+    /// [`Checker::load_secret_undeclared`]).
+    entry_world: bool,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -1842,7 +1996,13 @@ impl Checker {
                 return false;
             }
         }
-        if (self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f)) && !self.entry_public_at(ctx, m, a, size) {
+        if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+            return true;
+        }
+        // (Checked with all of memory secret: but the words its callers show to be public,
+        // in any snapshot of memory, see `Checker::entry_public_at`; the places of `footprint`
+        // below are secret all the same.)
+        if self.entry_world && !self.entry_public_at(ctx, m, a, size) {
             return true;
         }
         if (self.footprint.iter().enumerate())
@@ -2504,11 +2664,24 @@ impl Checker {
     }
 
     /// Is the load of `size` bytes at `a` from snapshot `m` one of the words its callers show
-    /// to be public at the entry (see [`Checker::public_words`]): the entry snapshot, at an
-    /// address that is a pointer parameter plus a constant, every byte in a public word?
-    /// (Anything else a function checked with all of memory secret reads is secret.)
+    /// to be public at the entry (see [`Checker::public_words`]): at an address that is a
+    /// pointer parameter plus a constant, every byte in a public word?  (Anything else a
+    /// function checked with all of memory secret reads is secret.)
+    ///
+    /// In any snapshot of memory, not only the entry's.  Soundness: a snapshot is the memory
+    /// after an event that may change it (a call, the start of a loop step); every such event
+    /// that may leave a secret where memory held none makes the snapshot secret as a whole
+    /// (`from`, `epochs`) or records the places it may have left them at (`footprint`, which
+    /// [`Checker::load_secret_undeclared`] checks besides this).  A call that is not given
+    /// secrets is made only where memory holds none (see [`Checker::secret_in_memory`], true
+    /// throughout such a function), so every call is one of those.  The function's own
+    /// stores are in the memory the load reads (a store of a secret there makes the load a
+    /// term that mentions it), and before a call they become places of `footprint` (see
+    /// [`Checker::keep_secret_stores`]).  So a word the callers show to be public at the
+    /// entry, not at such a place, holds in every later snapshot what it held at the entry
+    /// or what a call stored there, a value that depends on no secret: the same in two runs.
     fn entry_public_at(&self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
-        if self.entry_public.is_empty() || m != 0 || self.epochs.contains(&m) {
+        if self.entry_public.is_empty() || self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
             return false;
         }
         let (terms, k) = ctx.tm.linear(a);
@@ -2553,7 +2726,17 @@ impl Checker {
     /// makes the function one that may leave secrets in memory for its callers.
     pub fn stored(&mut self, ctx: &mut Ctx, addr: T, val: T) {
         if !self.dirty && ctx.region(addr).is_none() && self.mentions(ctx, val) {
-            self.secret_store_to(ctx, addr);
+            let n = ctx.tm.width(val) as u64 / 8;
+            let size = ctx.tm.konst(32, n);
+            self.secret_store_sized(ctx, addr, size);
+        }
+    }
+
+    /// [`Checker::stored`] of `n` bytes, each of value `val`.
+    pub fn stored_bytes(&mut self, ctx: &mut Ctx, addr: T, val: T, n: u32) {
+        if !self.dirty && ctx.region(addr).is_none() && self.mentions(ctx, val) {
+            let size = ctx.tm.konst(32, n as u64);
+            self.secret_store_sized(ctx, addr, size);
         }
     }
 
@@ -2578,6 +2761,25 @@ impl Checker {
     /// Anything else (an argument pointing to an object of the image, a pointer loaded from
     /// memory) makes the callee `dirty` for that caller: all of memory secret after the call.
     pub fn secret_store_to(&mut self, ctx: &mut Ctx, addr: T) {
+        self.secret_store_extent(ctx, addr, None);
+    }
+
+    /// [`Checker::secret_store_to`] of the `size` bytes from `addr` on: where they land
+    /// behind a pointer parameter, they join [`Checker::dirty_extents`].
+    ///
+    /// Soundness.  The extent says where, from the address the parameter holds, the
+    /// function may store a value that depends on the secrets: every such store (of its own,
+    /// of a memory routine, of a callee given its memory, see `verify::ct_hooks::ct_event`)
+    /// comes here with its address and size, and the offsets of its bytes are enclosed in
+    /// the words recorded (see [`enclose`]: the address the parameter plus a constant plus
+    /// terms the path condition bounds, on this path) or the extent is unbounded.  A path
+    /// not explored (a bounded result) may store elsewhere: the claim of the function is then
+    /// not proved, and so neither is that of a caller that rests on it.
+    pub fn secret_store_sized(&mut self, ctx: &mut Ctx, addr: T, size: T) {
+        self.secret_store_extent(ctx, addr, Some(size));
+    }
+
+    fn secret_store_extent(&mut self, ctx: &mut Ctx, addr: T, size: Option<T>) {
         if self.dirty {
             return;
         }
@@ -2585,9 +2787,23 @@ impl Checker {
             Dest::Frame | Dest::Secret(None) => {}
             Dest::Secret(Some(p)) | Dest::Param(p) => {
                 self.dirty_params.insert(p);
+                let w = size.and_then(|n| self.param_extent(ctx, p, addr, n));
+                join_extent(&mut self.dirty_extents, p, w);
             }
             Dest::Other => self.dirty = true,
         }
+    }
+
+    /// The words behind pointer parameter `p` that the `size` bytes from `addr` (an address
+    /// built of the parameter, see [`Checker::dest_kind`]) meet, as a mask (see
+    /// [`Checker::dirty_extents`]), if the offsets are bounded.
+    fn param_extent(&mut self, ctx: &mut Ctx, p: usize, addr: T, size: T) -> Option<u64> {
+        let leaves = sym_leaves(ctx, addr);
+        let base = leaves
+            .into_iter()
+            .find(|l| self.ptr_params.get(l) == Some(&p) || self.base_params.get(l) == Some(&p))?;
+        let (lo, hi) = enclose(ctx, addr, base, size, EXTENT_BYTES as u64)?;
+        word_mask(lo, hi)
     }
 
     /// Where a store at `addr` lands (see [`Dest`]).
@@ -2732,10 +2948,51 @@ impl Checker {
     /// public before the call is unchanged elsewhere; what the routine read and may hold in
     /// registers is taken as secret.
     pub fn copied_to(&mut self, ctx: &mut Ctx, dest: T, results: &[T], havoc: &[u32], epoch: u32) {
+        self.copied_to_len(ctx, dest, None, results, havoc, epoch);
+    }
+
+    /// [`Checker::copied_to`], where the routine writes `len` bytes (if known) from `dest` on.
+    /// Into the memory of a pointer parameter, or anywhere else outside the frame, with a
+    /// length the path condition bounds: those bytes (as many as the bound) are secret from
+    /// snapshot `epoch` on, and nothing else is (a place of `footprint`); anywhere else the
+    /// function is `dirty` as before, and in the memory of a pointer parameter it stored
+    /// them there itself (see [`Checker::secret_store_sized`]).  Returns whether it took
+    /// that way: the caller must then keep what memory held secret before the call (see
+    /// [`Checker::keep_secret_stores`]), or take all of it as secret.
+    ///
+    /// Soundness.  The routine writes nothing but the `len` bytes from `dest` on (see
+    /// [`mem_write`]; its code is checked to, `verify::library_routines`), and `len` is at most
+    /// the bound on this path: the place covers every byte it wrote, wherever `dest` points
+    /// (a load not shown apart from it is secret, see [`Checker::keep_secret_stores`]).
+    pub fn copied_to_len(
+        &mut self,
+        ctx: &mut Ctx,
+        dest: T,
+        len: Option<T>,
+        results: &[T],
+        havoc: &[u32],
+        epoch: u32,
+    ) -> bool {
         let kind = self.dest_kind(ctx, dest);
+        let n = match kind {
+            Dest::Param(_) | Dest::Other => len.and_then(|l| bound(ctx, l, 1 << 16)),
+            _ => None,
+        };
+        if let (Some(n), Some(l)) = (n, len) {
+            self.secret_store_sized(ctx, dest, l);
+            for &r in results {
+                self.secret.extend(sym_leaves(ctx, r));
+            }
+            self.epochs.extend(havoc.iter().copied());
+            if n > 0 {
+                self.push_place(ctx, epoch, dest, l, n as u32);
+            }
+            self.refresh(ctx);
+            return true;
+        }
         if kind == Dest::Other {
             self.secret_results(ctx, results, epoch, havoc);
-            return;
+            return false;
         }
         self.secret_store_to(ctx, dest);
         for &r in results {
@@ -2746,6 +3003,7 @@ impl Checker {
             self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
         }
         self.refresh(ctx);
+        false
     }
 
     /// A call that leaves secrets in memory only where they were (a callee checked not to store
@@ -2767,14 +3025,15 @@ impl Checker {
     /// is public only where its address is apart from every place (see [`Checker::apart`]);
     /// any load it cannot tell apart is secret.  Memory snapshots only grow along a path.
     pub fn keep_secret_stores(&mut self, ctx: &mut Ctx, stores: &[(T, T)], havoc: bool, now: u32, epoch: u32) -> bool {
-        if havoc || self.world_secret() || self.epochs.contains(&now) {
+        if havoc || self.from.is_some() || self.epochs.contains(&now) {
             return false;
         }
         let mut grew = false;
         for &(a, v) in stores {
             if self.mentions(ctx, v) && !self.points_secret(ctx, a) {
                 let n = ctx.tm.width(v) as u32 / 8;
-                self.footprint.push((epoch, a, n));
+                let size = ctx.tm.konst(32, n as u64);
+                self.push_place(ctx, epoch, a, size, n);
                 grew = true;
             }
         }
@@ -2799,6 +3058,50 @@ impl Checker {
         let d = (ka as u32).wrapping_sub(kb as u32) as u64;
         let (na, nb) = (na as u64, nb as u64);
         d >= nb && d + na <= 1 << 32
+    }
+
+    /// After a call taken not to leave secrets in memory but behind its pointer parameters,
+    /// within the words its extents say (see [`Checker::dirty_extents`]): the bytes `places`
+    /// (address, size) may hold secrets from snapshot `epoch` on.
+    ///
+    /// Soundness.  The callee stores values that depend on the secrets this call gives it
+    /// (a subset of those it is checked for) only behind those parameters, at offsets within
+    /// the words of their extents, which these places cover, from the addresses this call
+    /// passes.  Every other byte holds what it held, or a value that depends on no secret
+    /// (see [`Checker::clean_results`]); a load not shown apart from every place is secret
+    /// (see [`Checker::keep_secret_stores`]).
+    pub fn secret_places_from(&mut self, ctx: &mut Ctx, epoch: u32, places: &[(T, u32)]) {
+        if places.is_empty() {
+            return;
+        }
+        for &(a, n) in places {
+            let size = ctx.tm.konst(32, n as u64);
+            self.push_place(ctx, epoch, a, size, n);
+        }
+        self.refresh(ctx);
+    }
+
+    /// The `size` bytes (at most `n`) from `a` on hold secrets from snapshot `epoch` on: a
+    /// place of `footprint`.  Where `a` is a term of the function's parameters at the entry
+    /// (see [`Checker::invariant`]) plus other terms the path condition bounds, the place is the
+    /// range from that term that covers every offset (see [`enclose`]): a load at a constant
+    /// offset from the same term is then told apart from it by the addresses alone (see
+    /// [`Checker::apart`]).  It covers every byte the raw place does, on this path.
+    fn push_place(&mut self, ctx: &mut Ctx, epoch: u32, a: T, size: T, n: u32) {
+        let (terms, _) = ctx.tm.linear(a);
+        if terms.len() > 1 {
+            for &(t, c) in &terms {
+                if c == 1
+                    && self.invariant(ctx, t)
+                    && let Some((lo, hi)) = enclose(ctx, a, t, size, EXTENT_BYTES as u64)
+                {
+                    let b = ctx.tm.add_const(t, lo);
+                    self.footprint.push((epoch, b, (hi - lo) as u32));
+                    return;
+                }
+            }
+        }
+        self.footprint.push((epoch, a, n));
     }
 
     /// Every byte of memory is secret from snapshot `epoch` on.
@@ -2925,6 +3228,100 @@ impl Checker {
         self.points_secret(ctx, addr) || self.independent(ctx, val)
     }
 
+    /// The path arrives at a loop's cut point with world memory at snapshot(s) `now` and the
+    /// stores `stores` (address and value) on top, and the loop does not keep world memory as
+    /// it was: must a step take the memory it starts from (a new snapshot) as secret as a
+    /// whole?  When not, the places where this memory may hold secrets are added to `seen`
+    /// (see [`Checker::arrived`]), as places of every snapshot, and a step takes them as
+    /// secret (see [`Checker::begin_step_from`]).
+    ///
+    /// Soundness.  The memory here holds secrets only at the places of `footprint` and those
+    /// of the stores of secrets, unless a snapshot it rests on is secret as a whole (`from`,
+    /// `epochs`: then the step takes it so) or, in a function checked with all of memory
+    /// secret, outside the words its callers show to be public (which a step takes as secret
+    /// in every snapshot, see [`Checker::entry_public_at`]).  A place joins `seen` only with
+    /// an address that means the same in every state of the loop: a term of the function's
+    /// parameters as they were at the entry, of memory at the entry and of constants, or one
+    /// such term plus offsets the path condition here bounds, the place then widened to
+    /// cover every offset (see [`enclose`]).  Any other place makes the step take all of
+    /// memory as secret.  A load in a step not shown apart from every place is secret.
+    pub fn arrival_world(&mut self, ctx: &mut Ctx, stores: &[(T, T)], now: &[u32], seen: &mut Secrets) -> bool {
+        if self.from.is_some() || now.iter().any(|m| self.epochs.contains(m)) {
+            return true;
+        }
+        let mut places = Vec::new();
+        for (_, a, n) in self.footprint.clone() {
+            let Some(p) = self.invariant_place(ctx, a, n) else {
+                return true;
+            };
+            places.push(p);
+        }
+        for &(a, v) in stores {
+            if !self.public_store(ctx, a, v) {
+                let n = ctx.tm.width(v) as u32 / 8;
+                let Some(p) = self.invariant_place(ctx, a, n) else {
+                    return true;
+                };
+                places.push(p);
+            }
+        }
+        seen.footprint.extend(places.into_iter().map(|(a, n)| (0, a, n)));
+        false
+    }
+
+    /// Is `t` a term of the function's parameters as they were at the entry, of memory at the
+    /// entry and of constants only (the same value in every state of a loop)?
+    fn invariant(&self, ctx: &Ctx, t: T) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match ctx.tm.node(x) {
+                Node::Sym(_) => {
+                    if !self.names.contains_key(&x) {
+                        return false;
+                    }
+                }
+                Node::Load(m, a) => {
+                    if *m != 0 {
+                        return false;
+                    }
+                    stack.push(*a);
+                }
+                n => stack.extend(crate::bv::Prover::children_of(n)),
+            }
+        }
+        true
+    }
+
+    /// The `n` bytes at `a` as a place whose address is invariant (see
+    /// [`Checker::invariant`]) and that covers them on this path: `a` itself, or a term of
+    /// it as base with the offsets the path condition bounds (see [`enclose`]).
+    fn invariant_place(&mut self, ctx: &mut Ctx, a: T, n: u32) -> Option<(T, u32)> {
+        let size = ctx.tm.konst(32, n as u64);
+        let (terms, k) = ctx.tm.linear(a);
+        // (Preferably one term plus a constant range: a load at a constant offset from the
+        // same term is then told apart from it by the addresses alone.)
+        if terms.len() > 1 {
+            for &(t, c) in &terms {
+                if c == 1
+                    && self.invariant(ctx, t)
+                    && let Some((lo, hi)) = enclose(ctx, a, t, size, EXTENT_BYTES as u64)
+                {
+                    return Some((ctx.tm.add_const(t, lo), (hi - lo) as u32));
+                }
+            }
+        }
+        if self.invariant(ctx, a) {
+            return Some((a, n));
+        }
+        let b = ctx.tm.konst(32, k as u32 as u64);
+        let (lo, hi) = enclose(ctx, a, b, size, 1 << 16)?;
+        Some((ctx.tm.add_const(b, lo), (hi - lo) as u32))
+    }
+
     /// Do places of memory hold secrets this function stored before a call (see
     /// [`Checker::keep_secret_stores`])?  A loop step that starts from an arbitrary state
     /// takes all of its memory as secret then, as after such a call.
@@ -2932,9 +3329,16 @@ impl Checker {
         !self.footprint.is_empty()
     }
 
-    /// Memory after a call that was given secrets is secret.
+    /// Checked with all of memory secret but the words its callers show to be public (see
+    /// [`Checker::entry_public_at`]).
+    pub fn entry_world(&self) -> bool {
+        self.entry_world
+    }
+
+    /// Every byte of memory may hold a secret: after a call that was given secrets and may
+    /// have left them anywhere, or in a function checked with all of memory secret.
     pub fn world_secret(&self) -> bool {
-        self.from.is_some()
+        self.from.is_some() || self.entry_world
     }
 
     // ----- explanations -----------------------------------------------------------------------
@@ -3212,6 +3616,8 @@ pub struct Outcome {
     pub dirty: bool,
     /// Pointer parameters behind which it may store secrets (see [`Checker::dirty_params`]).
     pub dirty_params: Vec<usize>,
+    /// Where behind each of them (see [`Checker::dirty_extents`]).
+    pub dirty_extents: Vec<(usize, Option<u64>)>,
     /// Functions declared not to return whose call may depend on the secrets (see
     /// [`Checker::fatal_condition`]): the claim is for the runs that do not end in them.
     pub fatal: Vec<String>,

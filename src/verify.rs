@@ -3924,13 +3924,14 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
             ct.store_declared_public(ctx, a, 1, v, m.at);
         }
         if fill {
-            ct.stored(ctx, dst, arg);
+            ct.stored_bytes(ctx, dst, arg, n);
         } else if ctx.region(dst).is_none() && !ct.dirty {
             for off in 0..n {
                 let a = ctx.tm.add_const(arg, off as u64);
                 let mut init = image_init(job.image, m.mem.epoch, None);
                 let v = ctx.mem_read(&m.mem, a, 1, &mut init);
-                ct.stored(ctx, dst, v);
+                let d = ctx.tm.add_const(dst, off as u64);
+                ct.stored(ctx, d, v);
             }
         }
     }

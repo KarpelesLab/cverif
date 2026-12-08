@@ -7248,7 +7248,9 @@ fn ct_arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T])
             .filter(|w| w.havoc.is_none())
             .map(|w| (w.addr, w.val))
             .collect();
-        if ct.world_secret() || ct.secret_places() || stores.into_iter().any(|(a, v)| !ct.public_store(ctx, a, v)) {
+        // (Secret as a whole, or at places a step can name: see `ct::Checker::arrival_world`.)
+        let now = [end.m.mem.epoch, end.cx.mem.epoch];
+        if ct.arrival_world(ctx, &stores, &now, &mut cut.ct_seen) {
             cut.ct_fail_world = true;
         }
     }
