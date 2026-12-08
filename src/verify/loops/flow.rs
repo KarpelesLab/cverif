@@ -251,3 +251,33 @@ pub(super) fn cycle_cut(image: &Image, range: Code, pc: u32) -> Vec<u32> {
         .filter(|&a| !cycle_without(&g, &part, a))
         .collect()
 }
+
+/// Does some cycle of the binary through `pc`'s part of the code avoid `pc`: may the binary go
+/// round a loop of its own there without ever arriving at `pc` (gcc -O2's digit loop split in
+/// two, one copy for the iterations without a separator, each going round without the other's
+/// head), with no address of that part passed by every cycle (where one is, `cycle_cut` names
+/// it)?  A cut point at `pc` alone then cannot end the segments of every execution, and its
+/// segments end where the binary has made the source's decisions instead (see `verify::loops`,
+/// "One loop of the source, several of the binary").  False where the code cannot be followed.
+/// Only a choice of where segments end: every path still has to arrive with the relation
+/// holding or leave as the source does.
+pub(super) fn cycle_avoids(image: &Image, range: Code, pc: u32) -> bool {
+    let Some((g, _)) = graph(image, range, false) else {
+        return false;
+    };
+    if !g.contains_key(&pc) {
+        return false;
+    }
+    let mut preds: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&a, ss) in &g {
+        for &s in ss {
+            preds.entry(s).or_default().push(a);
+        }
+    }
+    let fwd = reach(&g, &preds, pc, true);
+    let bwd = reach(&g, &preds, pc, false);
+    let part: BTreeSet<u32> = fwd.intersection(&bwd).copied().collect();
+    // (And no other address is passed by every cycle either: where one is, a cut point there
+    // cuts them all, see `cycle_cut`.)
+    part.len() <= MAX_PART && part.len() > 1 && part.iter().all(|&a| cycle_without(&g, &part, a))
+}

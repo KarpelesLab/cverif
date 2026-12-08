@@ -218,6 +218,49 @@
 //! once it has a copy; where it fails, it is made again from the same cut points with the
 //! copies' arrivals counted by their ways in alone (`attempt`).
 //!
+//! # One loop of the source, several of the binary
+//!
+//! gcc -O2 may split one loop of the source into several of the binary that share code:
+//! MicroPython's `mp_obj_int_formatted` has one digit loop with a separator test in it; the
+//! binary has one loop for the digits without separators and one for those with, the code
+//! of a digit above 9 shared by both and branching back on the separator into either.  No
+//! address of the binary is passed by every cycle: a cut point at one of them alone leaves
+//! a cycle that never arrives, which the base case or the step goes round until it runs out
+//! of budget.  One block of the source then has as many cut points as the binary has places
+//! where an iteration of it ends, each with its own relation, found the way copies of a loop
+//! head are: the segments from that block end where the binary has made the source's
+//! decisions (see above), at the first block it enters after that which lies on a cycle of
+//! the function (`flow::acyclic`; an iteration the compiler peeled off the front of the loop
+//! is no place an iteration ends), and the copy found there gets its cut point
+//! (`Lazy::add_dyn`).  So one cut point of the source is paired with a set of the binary's,
+//! one per way the binary's loops come back round, every cycle of the binary passing one.
+//!
+//! Where a cut point's address is one that some cycle of its part of the binary avoids, no
+//! address of that part being passed by every cycle (`flow::cycle_avoids`), its loop of the
+//! source has no loop inside it (`split_loop`), and a path of the base case failed with the
+//! source stopped at its block and the binary gone on round a loop of its own (`CopyMiss`),
+//! the attempt that failed is made once more so, with all that is left of the budget and
+//! before any other (`attempt`): the segments from that block end
+//! by the rule above, whatever the other loops' do (`SegCtl::dyn_copies` names the blocks),
+//! and the cut point the pairing chose is retired, its block staying where the source stops
+//! (a marker): no step starts from its address, which may lie half-way through an iteration,
+//! and no arrival is taken there but by the rule.  The pairings of such a loop are tried
+//! with a block that every cycle of the source passes, where the arms of the body join,
+//! first (`split_order`): the binary has its copies of the iteration's end right after the
+//! arms' decisions.  Where the cut points of several blocks are paired with different
+//! numbers of the source's arrivals (a peeled first iteration), the base case stops the
+//! source at each block's own (`CExec::cut_leads`).  A decision the binary makes on the same
+//! value as the source but not in the same words (`c >= 10` signed in the source, unsigned
+//! in the binary, on a remainder below 2^31) counts as made where the binary's decisions and
+//! what held at the start of the segment imply the source's (a question to the prover).
+//!
+//! This is sound as every choice of where segments end is: the rule is a function of the
+//! path (where the source stopped, what the binary decided, the code's own cycles), so it
+//! cuts every execution into segments, each covered by a path of the base case or of a
+//! step; every path still has to end at a cut point that is not retired with its relation
+//! holding, or leave the function as the source does.  A retired cut point is neither a
+//! start nor an arrival, so nothing is assumed of it.
+//!
 //! # Cells the binary stores late
 //!
 //! A compiler may keep a variable of memory in a register across a loop and store it only
@@ -491,7 +534,9 @@ enum Cand {
     /// A location holds `a * (source location .0) + sign * (source location .2) + d`: two
     /// variables of the source that both move, or a difference of them (an index kept as
     /// the distance between two pointers), plus a third that does not move when `.4` names
-    /// one (the end of an array as pointer - index + length).
+    /// one (the end of an array as pointer - index + length).  Location `.2` is zero-extended
+    /// where it is narrower (a `char` the source adds to a character, `c += base_char - 10`,
+    /// that the binary has yet to add).
     Two(usize, u64, usize, bool, Option<usize>, u64),
     /// A cell of the binary's frame holds the bytes of the source's object `.0` at offset
     /// `.1`: the object is visible to external code and the two are the same memory.  Bytes
@@ -683,6 +728,12 @@ struct Chains {
     /// has a copy entered by given ways (see `attempt`), and an attempt's did.
     dyn_ok: std::cell::Cell<bool>,
     saw_copy: std::cell::Cell<bool>,
+    /// Segments also end where the binary has made the source's decisions at a cut point whose
+    /// address the binary's loop may go round without passing (see `flow::cycle_avoids` and
+    /// "One loop of the source, several of the binary" in the module comment), and an
+    /// attempt had such a cut point.
+    split_ok: std::cell::Cell<bool>,
+    saw_split: std::cell::Cell<bool>,
     /// A cut point was not set up because the budget ran out while its values were read
     /// (see `build_cut_in`): the attempt that wanted it ran out of budget.
     cut_short: std::cell::Cell<bool>,
@@ -712,6 +763,8 @@ impl Chains {
             returned: Default::default(),
             dyn_ok: Default::default(),
             saw_copy: Default::default(),
+            split_ok: Default::default(),
+            saw_split: Default::default(),
             cut_short: Default::default(),
         }
     }
@@ -4551,6 +4604,74 @@ fn build_cut_in(
                 }
             }
         }
+        // A source variable that moves, plus or minus one that does not (zero-extended where
+        // narrower) and a constant, at both arrivals: a character before the compiler added
+        // the offset the source added in the arm the binary has yet to finish (`c +=
+        // base_char - 10`, the binary at its own add of `base_char - 10`).  (By value: the
+        // variable need not move by a constant.)
+        // (Guessed from one arrival alone, a copy of a loop head, see `Lazy::add_dyn`, with
+        // whatever pair fits it.)
+        // (Only in the attempt for a loop the binary may go round without passing the cut
+        // address, see `attempt`.)
+        if w == 32
+            && chains.split_ok.get()
+            && mv2.is_some() == cv2.is_some()
+            && ctx.tm.as_const(mv1[i]).is_none()
+            && !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)))
+        {
+            let c2 = cv2.clone().unwrap_or_else(|| cv1.clone());
+            let m2 = mv2.clone().unwrap_or_else(|| mv1.clone());
+            let one = cv2.is_none();
+            let mut more = Vec::new();
+            // (A pair is tried only where the terms of the one that does not move are among
+            // those of the binary's value or of the one that moves, each as its sum's: the
+            // sums are built for those pairs alone, not for every pair.)
+            let has = ctx.tm.linear(mv1[i]).0;
+            let mut fixed: Vec<(usize, Vec<(T, u64)>)> = Vec::new();
+            for k in 0..cv1.len() {
+                if cv1[k] != c2[k] || ctx.tm.as_const(cv1[k]).is_some() || ctx.tm.width(cv1[k]) > 32 {
+                    continue;
+                }
+                let k1 = ctx.tm.zext(cv1[k], 32);
+                let ts = ctx.tm.linear(k1).0;
+                if !ts.is_empty() {
+                    fixed.push((k, ts));
+                }
+            }
+            for j in 0..cv1.len() {
+                if fixed.is_empty() {
+                    break;
+                }
+                if ctx.tm.width(cv1[j]) != 32 || ctx.tm.as_const(cv1[j]).is_some() || (!one && cv1[j] == c2[j]) {
+                    continue;
+                }
+                let moves = ctx.tm.linear(cv1[j]).0;
+                for (k, ts) in &fixed {
+                    let k = *k;
+                    if more.len() >= 2 {
+                        break;
+                    }
+                    if k == j || !ts.iter().all(|t| has.iter().chain(&moves).any(|h| h.0 == t.0)) {
+                        continue;
+                    }
+                    let (k1, k2) = (ctx.tm.zext(cv1[k], 32), ctx.tm.zext(c2[k], 32));
+                    for neg in [false, true] {
+                        let (p1, p2) = if neg {
+                            (ctx.tm.sub(cv1[j], k1), ctx.tm.sub(c2[j], k2))
+                        } else {
+                            (ctx.tm.add(cv1[j], k1), ctx.tm.add(c2[j], k2))
+                        };
+                        if let Some(d) = ctx.tm.const_diff(mv1[i], p1)
+                            && ctx.tm.const_diff(m2[i], p2) == Some(d)
+                            && (d != 0 || !one)
+                        {
+                            more.push(Cand::Two(j, 1, k, neg, None, d));
+                        }
+                    }
+                }
+            }
+            l.cands.extend(more);
+        }
         // A combination of two source variables that move.
         if w == 32
             && let Some(m2) = &mv2
@@ -5973,15 +6094,13 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
             Some(ctx.tm.add(s, *b))
         }
         Cand::Two(j, a, k, neg, x, d) => {
-            if w != 32 || ctx.tm.width(cvals[*j]) != 32 || ctx.tm.width(cvals[*k]) != 32 {
+            if w != 32 || ctx.tm.width(cvals[*j]) != 32 || ctx.tm.width(cvals[*k]) > 32 {
                 return None;
             }
             let s = ctx.tm.scale(cvals[*j], *a);
-            let mut t = if *neg {
-                ctx.tm.sub(s, cvals[*k])
-            } else {
-                ctx.tm.add(s, cvals[*k])
-            };
+            // (the second variable zero-extended where it is narrower, see `Cand::Two`)
+            let k = ctx.tm.zext(cvals[*k], 32);
+            let mut t = if *neg { ctx.tm.sub(s, k) } else { ctx.tm.add(s, k) };
             if let Some(x) = x {
                 if ctx.tm.width(cvals[*x]) != 32 {
                     return None;
@@ -8462,6 +8581,7 @@ fn attempt(
     ctx.prof_enter(|| "attempt".into());
     chains.alternates.borrow_mut().clear();
     chains.saw_copy.set(false);
+    chains.saw_split.set(false);
     // (First with the segments ending where the binary has made the source's decisions once
     // the attempt has a copy of a loop head entered by given ways, see the module comment;
     // where that fails, once more without: only two choices of where segments end.)
@@ -8470,6 +8590,37 @@ fn attempt(
     let mut r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
     ctx.work_limit = limit;
     chains.dyn_ok.set(false);
+    // Once more where a path failed with the source stopped at the block of a cut point whose
+    // address the binary's loop may go round without passing (and the source's loop has none
+    // inside, see `rounds`): with the segments from that block ending where the binary has
+    // made the source's decisions (see "One loop of the source, several of the binary" in
+    // the module comment).  Before the attempt below, which such a path fails as well.  Only
+    // another choice of where segments end, made where the attempts before it failed (their
+    // results are left as they were where they succeed).
+    let mut split_done = false;
+    let mut split = |ctx: &mut Ctx, r: &mut R<Proof>, step: &mut bool, cuts: &mut Vec<Cut>| {
+        if split_done || r.is_ok() || !chains.saw_split.get() || ctx.check_deadline().is_err() {
+            return;
+        }
+        split_done = true;
+        let mut again = fresh.clone();
+        let mut step3 = false;
+        let alts = std::mem::take(&mut *chains.alternates.borrow_mut());
+        // (With all that is left of the budget: a path of the base case has shown what it is
+        // for, see `rounds`.)
+        crate::workprof::note(|| format!("split@{}", ctx.work()));
+        chains.dyn_ok.set(true);
+        chains.split_ok.set(true);
+        let r3 = attempt_in(ctx, job, chains, pre, &mut again, depth, &mut step3);
+        chains.split_ok.set(false);
+        chains.dyn_ok.set(false);
+        chains.alternates.borrow_mut().extend(alts);
+        if r3.is_ok() {
+            (*r, *step) = (r3, step3);
+            *cuts = again;
+        }
+    };
+    split(ctx, &mut r, &mut step, cuts);
     if r.is_err() && chains.saw_copy.get() && ctx.check_deadline().is_ok() {
         let mut again = fresh.clone();
         let mut step2 = false;
@@ -8482,6 +8633,7 @@ fn attempt(
             *cuts = again;
         }
     }
+    split(ctx, &mut r, &mut step, cuts);
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
         && (out_of_depth(w) || w.contains("too many paths"))
@@ -8690,6 +8842,13 @@ fn rounds(
     // copy of a loop head entered by given ways (see "Segments that end where the binary has
     // made the source's decisions" in the module comment).
     let mut dyn_mode = false;
+    // (at every cut block, or only at those with copies entered by given ways, see below)
+    let mut dyn_all = false;
+    // Whether the binary may go round without passing each cut address (`flow::cycle_avoids`).
+    let mut avoided: HashMap<u32, bool> = HashMap::new();
+    // The cut points of such addresses, retired once segments end where the binary has made
+    // the source's decisions: their blocks stay where the source stops (see below).
+    let mut markers: Vec<(usize, u32)> = Vec::new();
     // Facts `share_choices` gave a cut point already (by index into `cuts`).
     let mut shared: Vec<(usize, VFact)> = Vec::new();
     for _round in 0..60 {
@@ -8699,21 +8858,101 @@ fn rounds(
         // left to the copies alone.)
         // (And loops whose body branches on more than its test, the arms of a scanner: in a
         // plain loop a copy is a rotation or an unrolling, which the copies handle.)
-        let own = cuts
-            .iter()
-            .all(|c| cut_chain(c.c_block) == 0 && branchy(job, chains, c.c_block));
-        if copy && own && chains.dyn_ok.get() && !dyn_mode {
+        let scanner = |c: &Cut| cut_chain(c.c_block) == 0 && branchy(job, chains, c.c_block);
+        let own = cuts.iter().all(scanner);
+        // (Or, where another loop is plain (a loop copying a prefix after a loop of digits),
+        // only where the source stops at the blocks that have copies, those of such loops
+        // alone: the plain loop's segments end at its cut addresses as before.)
+        // (And the blocks of cut points whose address the binary's loop may go round without
+        // passing, in the attempt that allows it, see `attempt`.)
+        // (`avoidable`: the blocks of such cut points in any attempt, for the diagnosis below)
+        let mut avoidable: Vec<usize> = Vec::new();
+        if !eager {
+            for c in cuts.iter().filter(|c| !c.retired && c.m_from.is_empty() && scanner(c)) {
+                let away = *avoided
+                    .entry(c.m_pc)
+                    .or_insert_with(|| flow::cycle_avoids(job.image, chains.range, c.m_pc))
+                    && split_loop(job, chains, c.c_block);
+                if away {
+                    avoidable.push(c.c_block);
+                }
+            }
+        }
+        let split: Vec<usize> = if chains.split_ok.get() {
+            avoidable.clone()
+        } else {
+            Vec::new()
+        };
+        let copy = copy || !split.is_empty();
+        let copied: Vec<usize> = (cuts.iter())
+            .filter(|c| !c.retired && !c.m_from.is_empty())
+            .map(|c| c.c_block)
+            .chain(split.iter().copied())
+            .chain(markers.iter().map(|m| m.0))
+            .collect();
+        // (only in the attempt for addresses the binary's loop may go round without passing)
+        let own_copied = chains.split_ok.get()
+            && !copied.is_empty()
+            && cuts.iter().filter(|c| copied.contains(&c.c_block)).all(scanner);
+        if copy && (own || own_copied) && chains.dyn_ok.get() && !dyn_mode {
             dyn_mode = true;
+            dyn_all = own;
             chains.saw_copy.set(true);
             // (Leaving a third of what is left of the budget to the attempt without, see
-            // `attempt`: a cap on the work, which only ever proves less.)
+            // `attempt`: a cap on the work, which only ever proves less.  Not in the attempt
+            // for addresses the binary may go round without passing, the last one.)
             let (work, limit) = (ctx.work(), ctx.work_limit);
-            if limit != u64::MAX && limit > work {
+            if limit != u64::MAX && limit > work && !chains.split_ok.get() {
                 ctx.work_limit = work + (limit - work) * 2 / 3;
             }
         }
-        let blocks: Vec<usize> = cuts.iter().filter(|c| !c.retired).map(|c| c.c_block).collect();
-        let pcs: Vec<u32> = cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc).collect();
+        // The cut points whose address the binary's loop may go round without passing, once
+        // their segments end where the binary has made the source's decisions: retired, the
+        // source still stopping at their block, where the binary's arrival is at a copy that
+        // has a cut point of its own (`Lazy::add_dyn`, which adds it where there is none: the
+        // round then proves nothing).  So no step starts from the address the pairing chose,
+        // which may lie half-way through the binary's iteration, and no arrival is taken
+        // there but by the rule of the copies.  (A choice of where segments end and where
+        // they start, as every other: every segment still ends at a cut point that is not
+        // retired, with its relation holding, or leaves as the source does.)
+        if dyn_mode {
+            for c in cuts.iter_mut() {
+                if !c.retired && c.m_from.is_empty() && split.contains(&c.c_block) {
+                    c.retired = true;
+                    markers.push((c.c_block, c.m_pc));
+                }
+            }
+        }
+        let blocks: Vec<usize> = (cuts.iter().filter(|c| !c.retired).map(|c| c.c_block))
+            .chain(markers.iter().map(|m| m.0))
+            .collect();
+        let pcs: Vec<u32> = (cuts.iter().filter(|c| !c.retired).map(|c| c.m_pc))
+            .chain(markers.iter().map(|m| m.1))
+            .collect();
+        // The base case of cut points of several blocks paired with different numbers of the
+        // source's arrivals (a loop whose binary peeled its first iteration off, the loop after
+        // it not): the source stops at each block's own (see `CExec::cut_leads`), the lead of
+        // the first cut point at the block.  (In the attempt for addresses the binary's loop
+        // may go round without passing, whose cut points are found where the binary's
+        // iterations end.)
+        let mut leads: Vec<(usize, usize)> = Vec::new();
+        for c in cuts.iter().filter(|c| !c.retired) {
+            if !leads.iter().any(|l| l.0 == c.c_block) {
+                leads.push((c.c_block, c.lead));
+            }
+        }
+        if !chains.split_ok.get()
+            || cuts[0].sync
+            || cuts.iter().any(|c| c.ratio > 1)
+            || leads.iter().all(|l| l.1 == leads[0].1)
+        {
+            leads.clear();
+        }
+        let dyn_blocks: Vec<usize> = match (dyn_mode, dyn_all) {
+            (false, _) => Vec::new(),
+            (true, true) => blocks.clone(),
+            (true, false) => copied,
+        };
         let from = cut_edges(cuts);
         // Loops without a cut point, where one may be added (see `Lazy`).
         let watch = if eager || !lazy_ok(job, chains) || cuts.len() >= LAZY_MAX {
@@ -8831,7 +9070,7 @@ fn rounds(
                     m_cuts: &pcs,
                     m_from: &from,
                     stop: match start {
-                        None if cuts[0].sync => 1,
+                        None if cuts[0].sync || !leads.is_empty() => 1,
                         None => cuts[0].lead,
                         Some(j) => cuts[j].ratio,
                     },
@@ -8862,9 +9101,24 @@ fn rounds(
                     sample: false,
                     steer: None,
                     pass_on_return: dyn_mode,
-                    dyn_copies: dyn_mode,
+                    dyn_copies: &dyn_blocks,
+                    split: chains.split_ok.get(),
+                    leads: if start.is_none() { &leads } else { &[] },
                 };
                 let mut r = run_seg(ctx, job, &ctl);
+                // A path of the base case that failed where the source stopped at the block of
+                // a cut point whose address the binary's loop may go round without passing, and
+                // the binary went on and jumped back (`CopyMiss`): what the attempt with the
+                // segments from that block ending where the binary has made the source's
+                // decisions is for (see `attempt`).  Only which attempts are made.
+                if start.is_none()
+                    && r.is_err()
+                    && !avoidable.is_empty()
+                    && let Some(miss) = job.copy_miss.get()
+                    && avoidable.contains(&miss.block)
+                {
+                    chains.saw_split.set(true);
+                }
                 // A path that arrived at a loop this round has given a cut point (`Lazy::add`):
                 // left to the next round, which has the cut point and explores it again from
                 // the start.  Sound: a round that adds a cut point proves nothing (it changes
@@ -9040,6 +9294,7 @@ fn rounds(
                         // `Lazy::add_dyn`, and the round proves nothing.)
                         if dyn_mode
                             && let Some((b, pc)) = end.cut
+                            && dyn_blocks.contains(&b)
                             && let Some(via) = end.m.via()
                             && cut_at(cuts, b, pc, Some(via)).is_none()
                             && ctx.check_deadline().is_ok()
@@ -10072,6 +10327,92 @@ fn loop_pairs_scored(
     pairs
 }
 
+/// Is cut block `block` one of a loop of the function's own with no loop inside it (none of
+/// its own, none of a callee the source follows), the loop a compiler may split in several
+/// of the binary (see "One loop of the source, several of the binary" in the module comment)?
+/// A loop with one inside it is several loops of the binary already, one inside the other.
+fn split_loop(job: &Job, chains: &Chains, block: usize) -> bool {
+    if cut_chain(block) != 0 {
+        return false;
+    }
+    let Some((_, body)) = chains.body(job.prog, block) else {
+        return false;
+    };
+    let mut loops = c_loops(body);
+    loops.retain(|l| l.inside.contains(&block));
+    loops.sort_by_key(|l| l.inside.len());
+    loops.first().is_some_and(|l| innermost(job, chains, l))
+}
+
+/// The pairings of loop `l` (with their ranks, see `loop_pairs_scored`) in the order to try
+/// them where the binary's loop may go round without passing their address (gcc -O2's digit
+/// loop split in two, see `flow::cycle_avoids`): such a pairing is proved, if at all, with
+/// the segments from its block ending where the binary has made the source's decisions (see
+/// "One loop of the source, several of the binary" in the module comment), which needs a
+/// block that every cycle of the source's loop passes, best one where the arms of the body
+/// join (the binary's copies of the iteration are made where the arms' decisions are, and
+/// the source's join comes right after them).  Such a block comes first, one that some cycle
+/// of the source avoids last.  Only the order in which pairings are tried.
+fn split_order(job: &Job, chains: &Chains, l: &CLoop, pairs: &mut [(usize, Pair)]) {
+    if cut_chain(l.head) != 0 || !innermost(job, chains, l) {
+        return;
+    }
+    let Some((_, body)) = chains.body(job.prog, l.head) else {
+        return;
+    };
+    let succ = |b: usize| successors(&body.blocks[b].term);
+    // (is there a cycle among the loop's blocks other than `skip`?)
+    let cyclic_without = |skip: usize| {
+        let nodes: Vec<usize> = l.inside.iter().copied().filter(|&b| b != skip).collect();
+        let mut indeg: HashMap<usize, usize> = nodes.iter().map(|&b| (b, 0)).collect();
+        for &b in &nodes {
+            for t in succ(b) {
+                if let Some(d) = indeg.get_mut(&t) {
+                    *d += 1;
+                }
+            }
+        }
+        let mut work: Vec<usize> = nodes.iter().copied().filter(|b| indeg[b] == 0).collect();
+        let mut peeled = 0;
+        while let Some(b) = work.pop() {
+            peeled += 1;
+            for t in succ(b) {
+                if let Some(d) = indeg.get_mut(&t) {
+                    *d -= 1;
+                    if *d == 0 {
+                        work.push(t);
+                    }
+                }
+            }
+        }
+        peeled < nodes.len()
+    };
+    let mut avoided: HashMap<u32, bool> = HashMap::new();
+    let mut changed = false;
+    for (score, p) in pairs.iter_mut() {
+        let b = p.block & BLOCK_MASK;
+        if !l.inside.contains(&b)
+            || !*avoided
+                .entry(p.pc)
+                .or_insert_with(|| flow::cycle_avoids(job.image, chains.range, p.pc))
+        {
+            continue;
+        }
+        changed = true;
+        if cyclic_without(b) {
+            *score += 12;
+        } else {
+            let joins = (l.inside.iter()).filter(|&&q| succ(q).contains(&b)).count() >= 2;
+            if joins {
+                *score = score.saturating_sub(4);
+            }
+        }
+    }
+    if changed {
+        pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
+    }
+}
+
 /// How far apart the stores into objects of dynamic size (`alloca` blocks, variable-length
 /// arrays) are at the second arrivals of the pairing of `block` with `pc` (with `lead`) on the
 /// path explored: the source's into those objects, against the binary's at offsets of its
@@ -10952,7 +11293,11 @@ fn prove_loops(
             // (with the rank of each, see `loop_pairs_scored`)
             let mut scored: Vec<Vec<(usize, Pair)>> = loops
                 .iter()
-                .map(|l| loop_pairs_scored(ctx, job, &ex, l, true, stage))
+                .map(|l| {
+                    let mut v = loop_pairs_scored(ctx, job, &ex, l, true, stage);
+                    split_order(job, chains, l, &mut v);
+                    v
+                })
                 .collect();
             let mut by_loop: Vec<Vec<Pair>> = scored.iter().map(|v| v.iter().map(|p| p.1).collect()).collect();
             let by_loop0 = by_loop.clone();
@@ -11041,7 +11386,11 @@ fn prove_loops(
                     if let Ok(e) = r {
                         let alt_scored: Vec<Vec<(usize, Pair)>> = loops
                             .iter()
-                            .map(|l| loop_pairs_scored(ctx, job, &e, l, true, stage))
+                            .map(|l| {
+                                let mut v = loop_pairs_scored(ctx, job, &e, l, true, stage);
+                                split_order(job, chains, l, &mut v);
+                                v
+                            })
                             .collect();
                         let by_alt: Vec<Vec<Pair>> =
                             alt_scored.iter().map(|v| v.iter().map(|p| p.1).collect()).collect();

@@ -5528,9 +5528,19 @@ struct SegCtl<'s> {
     /// counts: the binary has to leave it as well (see `verify::loops`, "Copies of a loop
     /// head entered by jumps").
     pass_on_return: bool,
-    /// The binary's segment ends at the first block it enters once it has made the source's
-    /// decisions of the segment, wherever that is (`Machine::dyn_end`), and nowhere else.
-    dyn_copies: bool,
+    /// Where the source stopped at one of these cut blocks, the binary's segment ends at the
+    /// first block it enters once it has made the source's decisions of the segment, wherever
+    /// that is (`Machine::dyn_end`), and nowhere else.  (Empty: every segment ends at the cut
+    /// addresses.)
+    dyn_copies: &'s [usize],
+    /// The segments are those of an attempt where the binary's loop may go round without
+    /// passing a cut address (see `verify::loops`, "One loop of the source, several of the
+    /// binary"): where they end where the binary has made the source's decisions, a decision
+    /// may also be made in other words (`Machine::need_known`).
+    split: bool,
+    /// Cut blocks at which the source stops only at its arrival there of the number given
+    /// (with `stop` 1, see `CExec::cut_leads`); empty: `stop` alone says where.
+    leads: &'s [(usize, usize)],
 }
 
 /// Condition on both states at a cut point (see `SegCtl::sync`); None if there is none.
@@ -5541,6 +5551,7 @@ type SyncKey<'s> = dyn Fn(&mut Ctx, &CExec, &Machine) -> Option<T> + 's;
 fn c_resume(ctx: &mut Ctx, cx: &mut CExec, b: usize, upto: usize) -> R<(Option<T>, bool, Option<usize>)> {
     use crate::c::exec::BodyEnd;
     cx.cut_stop = upto;
+    cx.cut_leads.clear();
     match cx.resume(ctx, b) {
         Ok(BodyEnd::Ret(r)) => Ok((r, false, None)),
         Ok(BodyEnd::Cut(b)) => Ok((None, false, Some(b))),
@@ -5628,6 +5639,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     cx.cut_points = ctl.c_cuts.iter().any(|&c| crate::c::exec::point_parts(c).1 > 0);
     cx.cut_chains = ctl.chains.to_vec();
     cx.cut_stop = stop;
+    cx.cut_leads = ctl.leads.to_vec();
     if let Some(ct) = &job.ct {
         // (Whatever the last path or segment ended in.)
         ct.borrow_mut().begin_path();
@@ -5651,6 +5663,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         cx.rt_watch_all = ctl.init.is_some();
         cx.rt_probe = ctl.probe;
     }
+    // (the path condition at the start of the segment, before the source's decisions in it)
+    let mut seg_known = ctx.pc.len();
     let c_end = match ctl.init {
         None => {
             for (base, words) in &job.struct_args {
@@ -5663,6 +5677,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
         Some(init) => {
             ctx.pc.extend_from_slice(&init.also);
+            seg_known = ctx.pc.len();
             for &f in &init.model {
                 ctx.assume_model(f)?;
             }
@@ -5810,14 +5825,27 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         m.acyclic = a.clone();
     }
     m.src_known = ctx.pc.len();
-    m.cuts = if ctl.dyn_copies || (ctl.pass_on_return && c_cut.is_none() && !halted) {
+    // (the segment ends where the binary has made the source's decisions, see `dyn_copies`)
+    let dyn_here = c_cut.is_some_and(|b| ctl.dyn_copies.contains(&b));
+    m.cuts = if dyn_here || (ctl.pass_on_return && c_cut.is_none() && !halted) {
         Vec::new()
+    } else if !ctl.dyn_copies.is_empty() {
+        // (The addresses of the cut points of blocks whose segments end where the binary has
+        // made the source's decisions are arrived at only so: where the source stopped at
+        // another block, the binary passing one of them is no arrival.)
+        (ctl.m_cuts.iter().zip(ctl.c_cuts))
+            .filter(|(_, b)| !ctl.dyn_copies.contains(b))
+            .map(|(&pc, _)| pc)
+            .collect()
     } else {
         ctl.m_cuts.to_vec()
     };
     m.cut_from = ctl.m_from.to_vec();
-    if ctl.dyn_copies {
+    if dyn_here {
         m.need = cx.iter_lits.clone();
+        if ctl.split {
+            m.need_known = Some(seg_known);
+        }
     }
     if ctl.visits {
         m.visits = Some(HashMap::new());
@@ -5972,7 +6000,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             m.watch_back = Some(k as u32);
             m.watch_cond = cx.last_br.and(cx.last_cond);
             m.watch_also = cx.iter_conds.clone();
-            m.dyn_end = ctl.dyn_copies;
+            m.dyn_end = dyn_here;
             stop_pos = ctx.pos;
         }
         let run = m.run(ctx, job.image, job.lr0, &classify);

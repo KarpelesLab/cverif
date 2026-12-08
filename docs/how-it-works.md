@@ -1039,6 +1039,19 @@ every cycle of the binary passes (the small loop's head), its relation guessed
 from a path that skips a slot between the two arrivals. This only chooses
 where to cut: every path still has to arrive with the relation holding.
 
+gcc -O2 may also split one loop into several that share code, so that no
+address is passed by every cycle of the binary (a digit loop with a
+separator test: one loop for the digits without separators, one for those
+with, the code of a digit above 9 shared and branching back into either).
+Where an attempt with such an address fails in its base case, the source
+stopped at that block and the binary gone round a loop of its own, it is
+made again, before any other, with the segments from the source's block
+ending where the binary has made the source's decisions, on code the
+binary's loops come back to: the source's
+block gets a cut point per place the binary's iteration ends, each with its
+own relation, and the address first paired is dropped. Again only a choice of
+where segments end.
+
 A path prefix that a cut point is guessed from ends at the binary's first jump
 backwards, except a jump from code on no cycle of its control flow to code on
 no cycle: gcc -Os places a

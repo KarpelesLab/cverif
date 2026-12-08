@@ -3859,6 +3859,11 @@ pub struct CExec<'a> {
     pub cut_stop: usize,
     /// Only arrivals at this block count towards `cut_stop` (the others are recorded).
     pub cut_only: Option<usize>,
+    /// Where not empty (and `cut_stop` is 1): the source stops at an arrival at a cut block
+    /// once it has arrived at that block as many times as listed here (once for a block not
+    /// listed), not at the first arrival at any.  The base case of cut points paired with
+    /// different numbers of the source's arrivals (see `verify::loops::Cut::lead`).
+    pub cut_leads: Vec<(usize, usize)>,
     /// State at each arrival at a cut block.
     pub cut_snaps: Vec<CutSnap>,
     /// Blocks of loops without a cut point, named as `cut_blocks` (see `loops::attempt`): the
@@ -4556,6 +4561,7 @@ impl<'a> CExec<'a> {
             resume_call: None,
             cut_stop: usize::MAX,
             cut_only: None,
+            cut_leads: Vec::new(),
             cut_snaps: Vec::new(),
             revisit_watch: Vec::new(),
             revisit_seen: Vec::new(),
@@ -10735,6 +10741,12 @@ impl<'a> CExec<'a> {
         }
         let arrivals = match self.cut_only {
             Some(only) => self.cut_snaps.iter().filter(|s| s.block == only).count(),
+            None if !self.cut_leads.is_empty() => {
+                // (as many arrivals at this block as its cut points' lead, see `cut_leads`)
+                let lead = self.cut_leads.iter().find(|l| l.0 == at).map_or(1, |l| l.1);
+                let here = self.cut_snaps.iter().filter(|s| s.block == at).count();
+                if here >= lead { self.cut_stop } else { 0 }
+            }
             None => self.cut_snaps.len(),
         };
         if arrivals >= self.cut_stop && self.cut_only.is_none_or(|only| only == at) {

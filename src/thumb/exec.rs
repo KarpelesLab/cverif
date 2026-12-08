@@ -288,10 +288,24 @@ pub struct Machine {
     /// How many conditions of the path condition (`Ctx::pc`) the source's run of the
     /// segment left: the binary's own decisions come after them.
     pub src_known: usize,
+    /// How many conditions of the path condition (`Ctx::pc`) held where the segment started,
+    /// before the source's decisions in it: with the binary's own decisions (`bin_lits`),
+    /// what a decision of the source (`need`) may follow from (a question to the prover, and
+    /// a signed test of the source matched by the binary's unsigned ones).  None: only a
+    /// decision of the binary's in the same words, or on the same value with a constant,
+    /// counts (see `verify::loops`, "One loop of the source, several of the binary", where
+    /// it is set).
+    pub(crate) need_known: Option<usize>,
     /// The segment ends at the first block the binary enters (by a branch or a jump) once it
-    /// has made each of the source's decisions (`need`): an arrival at a copy of the loop
-    /// head, by that way (see `verify::loops`, "Copies of a loop head entered by jumps").
+    /// has made each of the source's decisions (`need`), or where that block lies on no cycle
+    /// of the function, at the first instruction after it that does (`dyn_pending`): an
+    /// arrival at a copy of the loop head, by that way (see `verify::loops`, "Copies of a
+    /// loop head entered by jumps").
     pub dyn_end: bool,
+    /// The binary has made the source's decisions and entered a block since, on code that
+    /// lies on no cycle of the function (`acyclic`): the segment ends at the next instruction
+    /// that does (see `dyn_end`).
+    dyn_pending: bool,
     /// The instruction executed last was a branch or a jump.
     entered: bool,
     /// The store being executed also moves the stack pointer (a push).
@@ -1156,7 +1170,9 @@ impl Machine {
             bin_lits: Vec::new(),
             branch_lits: Vec::new(),
             src_known: 0,
+            need_known: None,
             dyn_end: false,
+            dyn_pending: false,
             entered: false,
             first_back_pos: 0,
             sp_store: false,
@@ -4725,7 +4741,8 @@ impl Machine {
         let n = ctx.tm.not(c);
         let lit = if taken { c } else { n };
         self.bin_lits.push(lit);
-        let new = lit_set(ctx, lit);
+        let signed = self.need_known.is_some();
+        let new = lit_set(ctx, lit, signed);
         for k in 0..self.need.len() {
             let x = self.need[k];
             if self.need_made[k] {
@@ -4735,7 +4752,7 @@ impl Machine {
                 self.need_made[k] = true;
                 continue;
             }
-            let (Some((v, w, _)), Some((xv, _, want))) = (new.as_ref(), lit_set(ctx, x)) else {
+            let (Some((v, w, _)), Some((xv, _, want))) = (new.as_ref(), lit_set(ctx, x, signed)) else {
                 continue;
             };
             if *v != xv {
@@ -4744,13 +4761,34 @@ impl Machine {
             // (what the binary's decisions on that value leave of it)
             let mut have = vec![(0, mask(*w))];
             for &b in &self.bin_lits {
-                if let Some((bv, _, set)) = lit_set(ctx, b)
+                if let Some((bv, _, set)) = lit_set(ctx, b, signed)
                     && bv == xv
                 {
                     have = intersect(&have, &set);
                 }
             }
             if subset(&have, &want) {
+                self.need_made[k] = true;
+                continue;
+            }
+            // (Or what the path knows of the value besides: the source's `c >= 10` signed, the
+            // binary's unsigned, on a remainder the path bounds below 2^31.  A question to the
+            // prover, whose "unknown" leaves the decision to be made, as where it does not
+            // follow.)
+            let Some(known) = self.need_known else {
+                continue;
+            };
+            let mut known = ctx.pc[..known.min(ctx.pc.len())].to_vec();
+            known.extend_from_slice(&self.bin_lits);
+            let v = ctx.prove_in("need", &known, x);
+            if std::env::var_os("CVERIF_DEBUG_NEED").is_some() {
+                eprintln!(
+                    "    need asked: {} {:?}",
+                    ctx.tm.show(x),
+                    matches!(v, crate::bv::Verdict::Proved)
+                );
+            }
+            if matches!(v, crate::bv::Verdict::Proved) {
                 self.need_made[k] = true;
             }
         }
@@ -4866,7 +4904,14 @@ impl Machine {
                 }
                 self.at_start = false;
             }
+            // (A block entered once the decisions are made, on code outside every cycle of
+            // the function (the iteration a compiler peeled off the front of the loop, the
+            // code before it): the segment ends at the first instruction after it that is on
+            // a cycle, a place the binary's loop comes back to, see `dyn_end`.)
             if self.dyn_end && self.entered && !in_it && !resumed && self.made_all() {
+                self.dyn_pending = true;
+            }
+            if self.dyn_pending && !in_it && !resumed && self.acyclic.binary_search(&pc).is_err() {
                 self.cut_snaps.push(MachSnap {
                     pc,
                     regs: self.regs,
@@ -5085,8 +5130,8 @@ type Intervals = Vec<(u64, u64)>;
 
 /// The values (as unsigned, intervals of `lo..=hi` in order) that a comparison of a value with
 /// a constant (`v == k`, `v < k`, `k < v`, unsigned, or the negation of one) leaves the value:
-/// (the value, its width, the intervals).
-fn lit_set(ctx: &Ctx, lit: T) -> Option<(T, u8, Intervals)> {
+/// (the value, its width, the intervals).  A signed comparison only with `signed`.
+fn lit_set(ctx: &Ctx, lit: T, signed: bool) -> Option<(T, u8, Intervals)> {
     let (neg, e) = match *ctx.tm.node(lit) {
         Node::Not(e) => (true, e),
         _ => (false, lit),
@@ -5104,6 +5149,37 @@ fn lit_set(ctx: &Ctx, lit: T) -> Option<(T, u8, Intervals)> {
             (Some(k), None) => (b, vec![(k + 1, mask(ctx.tm.width(b)))]),
             _ => return None,
         },
+        // (signed: as unsigned values, the negative ones are the upper half)
+        Node::Slt(a, b) if signed => {
+            let (v, k, below) = match (ctx.tm.as_const(a), ctx.tm.as_const(b)) {
+                (None, Some(k)) => (a, k, true),
+                (Some(k), None) => (b, k, false),
+                _ => return None,
+            };
+            let m = mask(ctx.tm.width(v));
+            if m == 0 {
+                return None;
+            }
+            let half = (m >> 1) + 1;
+            // (the values of `v <s k`, as unsigned)
+            let lt = |k: u64| -> Intervals {
+                match k {
+                    k if k == half => Vec::new(),
+                    0 => vec![(half, m)],
+                    k if k < half => vec![(0, k - 1), (half, m)],
+                    k => vec![(half, k - 1)],
+                }
+            };
+            if below {
+                (v, lt(k))
+            } else if k == half - 1 {
+                // (`INT_MAX <s v`: never)
+                (v, Vec::new())
+            } else {
+                // (`k <s v` is `!(v <s k + 1)`)
+                (v, complement(&lt((k + 1) & m), m))
+            }
+        }
         _ => return None,
     };
     let w = ctx.tm.width(v);
