@@ -66,7 +66,8 @@ jobs:
           - { os: ubuntu-latest, shard: 3, of: 6 }
           - { os: ubuntu-latest, shard: 4, of: 6 }
           - { os: ubuntu-latest, shard: 5, of: 6 }
-          # Without an ARM cross compiler only clang's tests do real work there.
+          # Without the GNU ARM tools and libgcc, with which every ARM object a test verifies
+          # is linked (clang's too: tests/support/minilib.rs), the end-to-end tests skip there.
           - { os: windows-latest, shard: 0, of: 2 }
           - { os: windows-latest, shard: 1, of: 2 }
           - { os: macos-latest, shard: 0, of: 2 }
