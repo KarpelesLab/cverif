@@ -5708,3 +5708,67 @@ fn literal_of_a_program_with_another_program_embedded() {
         );
     }
 }
+
+/// Issue #123: a `memcpy` of a pointer GCC makes a call of the library's routine
+/// (`-mno-unaligned-access`), from a pointer that a callee cverif does not follow (one called
+/// through a pointer, or an external function without source) wrote into a local it was given.
+/// The call is matched to the copy the source makes itself, whichever of the two the callee
+/// left the pointer: proved with the routine's code linked in and proved, and not a
+/// difference without it.  A binary that copies three bytes, copies from one byte further, or
+/// copies into another place is a difference.
+#[test]
+fn copy_from_a_pointer_a_callee_wrote() {
+    let src = corpus("opaque_copy.c");
+    let funcs = ["call_cb", "call_ext"];
+    let flags = ["-Os", "-ffreestanding", "-mno-unaligned-access"];
+    for cc in [&GCC_M7, &GCC_M3] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let text = assembly(cc, &src, &flags);
+        if !function_text(&text, "call_cb").contains("\tbl\tmemcpy") {
+            eprintln!("skipping {what}: the copy is not a call of memcpy");
+            continue;
+        }
+        let r = check(&build(cc, &src, &flags), &src);
+        for name in funcs {
+            assert_eq!(
+                func(&r, name).status,
+                Status::Proved,
+                "{name}: {what}\n{}",
+                describe(&r)
+            );
+        }
+        // (Without the routine's code, in the object alone, the call is one of an unknown
+        // function, the source's call of it: no difference.)
+        let r = check(&build_as(cc, &src, &flags, false), &src);
+        for name in funcs {
+            let st = &func(&r, name).status;
+            assert!(
+                !matches!(st, Status::Mismatch(_)),
+                "{name} unlinked: {what}\n{}",
+                describe(&r)
+            );
+        }
+        let mutants: [(&str, &str, &str); 3] = [
+            ("three bytes", "\tbl\tmemcpy", "\tmovs\tr2, #3\n\tbl\tmemcpy"),
+            ("one byte further", "\tbl\tmemcpy", "\tadds\tr1, r1, #1\n\tbl\tmemcpy"),
+            ("another place", "\tbl\tmemcpy", "\tadds\tr0, r0, #4\n\tbl\tmemcpy"),
+        ];
+        for name in funcs {
+            for (m, from, to) in mutants {
+                let image = build_edited(cc, &src, &flags, |t| {
+                    in_function(t, name, |f| replace_nth(f, from, to, 0))
+                });
+                let r = check(&image, &src);
+                assert!(
+                    matches!(func(&r, name).status, Status::Mismatch(_)),
+                    "{name} mutant {m}: {what}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

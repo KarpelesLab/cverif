@@ -3916,7 +3916,43 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         let below = ctx.tm.ule(nk, down);
         let apart = ctx.tm.and(above, below);
         let same = ctx.tm.eq(dst, arg);
-        let ok = ctx.tm.or(same, apart);
+        let mut ok = ctx.tm.or(same, apart);
+        // (Or one block is in a private object and the other is an address of the world that
+        // may point into objects of that region that external code was given (#123: the
+        // pointer an unfollowed callee wrote into a local it was given, read after the
+        // call).  Where the world block lies wholly outside each of those objects, every
+        // byte of it is world memory, which the model keeps apart from private memory as
+        // `parted` does: a world address reaches an object of the frame only from inside one
+        // that was exposed (`Ctx::mem_read`, `Ctx::mem_write`).  Then no byte the model below
+        // reads is one it writes, which is all the order of reads and writes, `memmove`'s or
+        // `memcpy`'s, could change.  Only where the world block may touch such an object must
+        // the two blocks be apart as numbers, which the disjunction asks then.  (The
+        // source's copy lies wholly inside such an object or apart from it, as a condition
+        // for its defined behaviour: `CExec::range_in_object`.))
+        for (p, w) in [(dst, arg), (arg, dst)] {
+            let Some(r) = ctx.region(p).filter(|_| ctx.region(w).is_none()) else {
+                continue;
+            };
+            let reach: Vec<(T, Option<T>, u32)> = (m.mem.exposed.iter())
+                .filter(|e| ctx.region(e.base) == Some(r) && ctx.may_point_into(w, e))
+                .map(|e| (e.base, e.dyn_size, e.size))
+                .collect();
+            let mut outside = ctx.tm.tru();
+            for (base, dyn_size, fixed) in reach {
+                // [w, w + n) and [base, base + size) apart on the circle of addresses.
+                let size = match dyn_size {
+                    Some(s) => s,
+                    None => ctx.tm.konst(32, fixed as u64),
+                };
+                let off = ctx.tm.sub(w, base);
+                let back = ctx.tm.sub(base, w);
+                let after = ctx.tm.ule(size, off);
+                let before = ctx.tm.ule(nk, back);
+                let clear = ctx.tm.and(after, before);
+                outside = ctx.tm.and(outside, clear);
+            }
+            ok = ctx.tm.or(ok, outside);
+        }
         if !ctx.tm.is_true(ok) && ctx.check(ok).is_err() {
             return Ok(false);
         }

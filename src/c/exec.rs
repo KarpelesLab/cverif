@@ -5101,7 +5101,11 @@ impl<'a> CExec<'a> {
     /// defined behaviour of the source, which a binary may rely on; it restricts which
     /// executions are compared, never what the binary must do in one (#81).  A pointer that
     /// is not one private base plus an offset free of private addresses (see
-    /// `Ctx::private_split`) gives no condition.  A length that is not constant is bounded
+    /// `Ctx::private_split`) gives no condition, but for a constant length one of unknown
+    /// target gives the condition a load of that many characters through it has
+    /// (`whole_object_access`): the bytes lie inside a local the program gave away, or apart
+    /// from it (a pointer an unknown callee wrote cannot reach past the end of the local it
+    /// points into, #123).  A length that is not constant is bounded
     /// the same way: `len <= size` and the offset at most `size - len`.
     fn range_in_object(&mut self, ctx: &mut Ctx, addr: T, len: T) -> R<()> {
         if ctx.tm.width(addr) != 32 || ctx.tm.width(len) != 32 {
@@ -5113,7 +5117,10 @@ impl<'a> CExec<'a> {
             }
             let n = u32::try_from(n).unwrap_or(u32::MAX);
             self.check_bounds(ctx, addr, n, None)?;
-            return self.dyn_bounds(ctx, addr, n);
+            self.dyn_bounds(ctx, addr, n)?;
+            // (And through a pointer of unknown target, as an access of the bytes as
+            // characters: inside a local external code was given, or apart from it (#123).)
+            return self.whole_object_access(ctx, addr, n, UCHAR, None);
         }
         let Some((base, off)) = ctx.private_split(addr) else {
             return Ok(());
