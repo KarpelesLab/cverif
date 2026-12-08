@@ -936,7 +936,15 @@ impl Target {
         v.push(("__ARM_FEATURE_IDIV", flag(!v6m)));
         v.push((
             "__ARM_FEATURE_LDREX",
-            if v6m { Def::Undef } else { per(val(7), val("0x7")) },
+            if v6m {
+                Def::Undef
+            } else if clang && arch == Arch::V8MBase {
+                // clang's value for ARMv8-M Baseline differs between releases (0x7 in 22,
+                // 0xF in the clang of the CI's Ubuntu image): not known without its table.
+                Def::Unknown("clang's __ARM_FEATURE_LDREX for ARMv8-M Baseline differs between its releases")
+            } else {
+                per(val(7), val("0x7"))
+            },
         ));
         for n in ["__ARM_FEATURE_CLZ", "__ARM_FEATURE_QBIT", "__ARM_FEATURE_SAT"] {
             v.push((n, per(flag(main), flag(!v6m))));

@@ -672,7 +672,10 @@ fn derived_macros_are_the_compilers() {
             // is undecided.
             for u in &undecided {
                 assert!(
-                    matches!(*u, "__ARM_ACLE"),
+                    matches!(*u, "__ARM_ACLE")
+                        || (*u == "__ARM_FEATURE_LDREX"
+                            && cc == "clang"
+                            && flags.iter().any(|f| f.contains("cortex-m23"))),
                     "{u} undecided for {cc} {}: {:?}",
                     flags.join(" "),
                     target.undecided()
