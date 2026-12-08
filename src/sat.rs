@@ -450,6 +450,10 @@ pub struct Solver {
     /// Check the state (`state_error`) at every conflict and decision (testing aid).
     #[cfg(test)]
     paranoid: bool,
+    /// In a replay, the count of conflicts at which the recorded run's clock stopped the solve
+    /// (`Record::CLOCK`).
+    #[cfg(test)]
+    clock_at: Option<u64>,
     /// Minimise learnt clauses with `lit_redundant_classic` (tests compare the two).
     #[cfg(test)]
     classic_minimise: bool,
@@ -473,6 +477,9 @@ impl Record {
     const FOCUSED: u32 = 4;
     const CHECKING: u32 = 5;
     const PROOF: u32 = 6;
+    /// The wall-clock deadline stopped the solve just recorded, at this count of conflicts
+    /// (the one input that is not a call: with it, a replay stops where the run stopped).
+    const CLOCK: u32 = 7;
 
     fn dir() -> Option<&'static std::path::Path> {
         static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -546,11 +553,17 @@ impl Record {
                     let max = num(&mut i);
                     s.prop_limit = num(&mut i);
                     let a = lits(items(&mut i));
-                    out.push(if tag == Self::SOLVE {
-                        s.solve(&a, max)
-                    } else {
-                        let vars = items(&mut i).to_vec();
-                        s.solve_focused(&a, max, &vars)
+                    let vars = (tag == Self::FOCUSED).then(|| items(&mut i).to_vec());
+                    // (Where the clock stopped this solve, its record follows.)
+                    s.clock_at = None;
+                    if ops.get(i) == Some(&Self::CLOCK) {
+                        i += 1;
+                        s.clock_at = Some(num(&mut i));
+                        i += 1;
+                    }
+                    out.push(match vars {
+                        None => s.solve(&a, max),
+                        Some(vars) => s.solve_focused(&a, max, &vars),
                     });
                 }
                 Self::CHECKING => s.enable_checking(),
@@ -631,6 +644,8 @@ impl Solver {
             record: Record::start(),
             #[cfg(test)]
             paranoid: false,
+            #[cfg(test)]
+            clock_at: None,
             #[cfg(test)]
             classic_minimise: false,
         }
@@ -2113,7 +2128,7 @@ impl Solver {
         }
     }
 
-    fn out_of_budget(&self, at_conflict: bool) -> bool {
+    fn out_of_budget(&mut self, at_conflict: bool) -> bool {
         if self.propagations >= self.prop_limit {
             return true;
         }
@@ -2121,8 +2136,14 @@ impl Solver {
         // recorded, for the verdict it may decide to say `time limit`.)
         let late =
             at_conflict && self.conflicts & 0xff == 0 && self.deadline.is_some_and(|d| std::time::Instant::now() > d);
+        #[cfg(test)]
+        let late = late || at_conflict && self.clock_at == Some(self.conflicts);
         if late {
             crate::timing::clock_struck();
+            let conflicts = self.conflicts;
+            if let Some(r) = &mut self.record {
+                r.op(Record::CLOCK, &[conflicts], []);
+            }
         }
         late
     }
@@ -3634,6 +3655,29 @@ mod tests {
             assert_eq!(answers, replayed, "seed {seed}");
             assert_eq!(s.stats(), r.stats(), "seed {seed}");
         }
+    }
+
+    /// A solve the wall clock stopped replays as it ran: the record says at which count of
+    /// conflicts, and the replay stops there, so the calls after it meet the same state.
+    #[test]
+    fn a_clock_stop_replays() {
+        let mut s = Solver::new();
+        s.record = Some(Box::new(Record { ops: Vec::new() }));
+        pigeonhole(&mut s, 7, 6);
+        s.deadline = Some(Instant::now());
+        // (The deadline is looked at when the count of conflicts is a multiple of 256.)
+        let first = s.solve(&[], NO_LIMIT);
+        assert_eq!(first, SatResult::Unknown);
+        s.deadline = None;
+        let mut answers = vec![first];
+        answers.push(s.solve(&[Lit::new(0, false)], 300));
+        answers.push(s.solve(&[], NO_LIMIT));
+        assert_eq!(answers[2], SatResult::Unsat);
+        let ops = std::mem::take(&mut s.record.as_mut().expect("recorded").ops);
+        assert!(ops.contains(&Record::CLOCK));
+        let (r, replayed) = Record::replay(&ops, true);
+        assert_eq!(answers, replayed);
+        assert_eq!(s.stats(), r.stats());
     }
 
     /// Replay the record `CVERIF_SAT_REPLAY` names (written by a solver run with
