@@ -578,14 +578,17 @@ fn cache_is_not_reused_across_whole_program_facts() {
     let _ = std::fs::remove_dir_all(&dir);
     let run = |defs: &[(&str, &str)]| check_full("stale", true, Aliasing::Compiler, defs, Some(dir.clone()));
     let first = run(&[("ARG", "1")]);
-    assert_eq!(find(&first, "t5").status, Status::Proved, "{}", describe(&first));
+    // (The image records no options: t5, which needs strict aliasing, is not_sure where the
+    // build may have been made with -fno-strict-aliasing, see `verify::verify_following`.)
+    let not_sure = |s: &Status| matches!(s, Status::Inconclusive(w) if w.contains("-fno-strict-aliasing"));
+    assert!(not_sure(&find(&first, "t5").status), "{}", describe(&first));
     assert_eq!(find(&first, "c").status, Status::Proved, "{}", describe(&first));
     let again = run(&[("ARG", "1")]);
     assert!(
-        find(&again, "t5").cached && find(&again, "f").cached,
+        find(&again, "c").cached && find(&again, "f").cached,
         "an unchanged run is reused"
     );
-    assert!(find(&again, "t5").assumes.iter().any(|a| a == "strict-aliasing"));
+    assert!(not_sure(&find(&again, "t5").status));
     assert!(find(&again, "f").given.is_some());
     let alias = run(&[("ARG", "1"), ("WITH_MAY_ALIAS", "1")]);
     let t5 = find(&alias, "t5");

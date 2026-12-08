@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 309;
+const FORMAT: u32 = 310;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -564,10 +564,15 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Its types, and what is declared about functions by name.
     d.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
     // Whether each unit's floating-point expressions may be contracted.
-    d.debug(&prog.unit_fp_contract);
+    d.debug(&(&prog.unit_fp_contract, &prog.unit_fp_contract_guessed));
     // Whether each unit's signed overflow wraps, whether any was built without strict
-    // aliasing, and the stack protector each unit's options ask for.
-    d.debug(&(&prog.unit_wrapv, prog.strict_aliasing_off, &prog.unit_ssp));
+    // aliasing or may have been, and the stack protector each unit's options ask for.
+    d.debug(&(
+        &prog.unit_wrapv,
+        prog.strict_aliasing_off,
+        &prog.unit_aliasing_guessed,
+        &prog.unit_ssp,
+    ));
     // Where each coverage point is: a result carries the points it reached by number.
     d.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
     let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();

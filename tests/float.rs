@@ -249,7 +249,12 @@ fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            // (Every build here but those of the contraction tests is made with
+            // `-ffp-contract=off`, which nothing records without `-g`: told to cverif, which
+            // takes it as it asks the most of the binary.)
+            let mut copts = cverif::c::Options::default();
+            copts.fp_contract = Some(cverif::c::FpContract::Off);
+            let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let opts = {
                 let mut built = Options::default();
                 built.time_limit = Duration::from_secs(10);
@@ -573,8 +578,8 @@ fn hard_float_mutants_are_rejected_clang() {
 }
 
 /// The compilers' default contraction of `a * b + c` into a fused multiply-add changes the
-/// result: such builds are not proved where nothing says the compiler may contract (here no
-/// compiler is identified; see `contraction_where_the_build_allows_it`).
+/// result: such builds differ from the source where cverif is told `-ffp-contract=off` (see
+/// `contraction_where_the_build_allows_it` for builds where nothing says).
 #[test]
 fn contraction_is_not_proved() {
     let src = corpus("float.c");
@@ -659,12 +664,14 @@ fn edit_in(text: &str, func: &str, from: &str, to: &str) -> String {
 
 const CONTRACTION: &str = "floating-point contraction allowed";
 
-/// Where the build lets the compiler contract `a * b + c` within an expression (C11 6.5p8;
-/// GCC's default `-ffp-contract=fast`, clang's `on`), a fused multiply-add is one of the
-/// source's evaluations and the result says the proof relies on it; a build that does not
-/// fuse needs nothing.  Fusion across a statement or a cast is still a difference, as are a
-/// fused multiply-add of the wrong operands or with a sign wrong, and fusion in a unit built
-/// with `-ffp-contract=off` or under `#pragma STDC FP_CONTRACT OFF`.
+/// Where the build lets the compiler contract `a * b + c` within an expression (C11 6.5p8)
+/// and its records say so (GCC's with `-g`: `-ffp-contract=fast`), a fused multiply-add is
+/// one of the source's evaluations: proved, nothing assumed.  Where nothing records it
+/// (clang records no options; GCC without `-g`), whether the build allowed it is not known:
+/// a fused build is not_sure (proved where contraction is allowed, not where it is not); a
+/// build that does not fuse needs nothing.  Fusion across a statement or a cast is still a
+/// difference, as are a fused multiply-add of the wrong operands or with a sign wrong, and
+/// fusion in a unit built with `-ffp-contract=off` or under `#pragma STDC FP_CONTRACT OFF`.
 #[test]
 fn contraction_where_the_build_allows_it() {
     let src = corpus("fpcontract.c");
@@ -679,19 +686,43 @@ fn contraction_where_the_build_allows_it() {
         }
         for level in ["-O0", "-Os", "-O2"] {
             let ctx = format!("{} {flag} {level}", t.name);
-            let r = check_obj_for_image(&t.compile(&src, level, &[flag]), &src, None);
+            // (GCC records the flag with -g, clang does not.)
+            let r = check_obj_for_image(&t.compile(&src, level, &[flag, "-g"]), &src, None);
             let get = |name: &str| r.funcs.iter().find(|f| f.name == name).unwrap();
             for name in fused {
                 let f = get(name);
-                assert_eq!(f.status, Status::Proved, "{ctx}: {name}\n{}", describe(&r));
-            }
-            // (GCC does not fuse at -O0, clang does.)
-            if level != "-O0" || t.cc == CLANG {
-                let f = get("madd");
                 assert!(
-                    f.assumes.iter().any(|a| a.starts_with(CONTRACTION)),
+                    f.assumes.iter().all(|a| !a.starts_with(CONTRACTION)),
                     "{ctx}: {:?}",
                     f.assumes
+                );
+                if t.cc == GCC {
+                    assert_eq!(f.status, Status::Proved, "{ctx}: {name}\n{}", describe(&r));
+                } else {
+                    // (Proved where the binary did not fuse, not_sure where it did; never a
+                    // difference.)
+                    assert!(
+                        !matches!(f.status, Status::Mismatch(_)),
+                        "{ctx}: {name}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+            // (GCC does not fuse at -O0, clang does.)
+            if t.cc == CLANG {
+                assert!(
+                    matches!(&get("madd").status, Status::Inconclusive(why) if why.starts_with("not_sure")),
+                    "{ctx}: {}",
+                    describe(&r)
+                );
+            } else if level != "-O0" {
+                // Not recorded (no -g): not_sure.
+                let r = check_obj_for_image(&t.compile(&src, level, &[flag]), &src, None);
+                let f = r.funcs.iter().find(|f| f.name == "madd").unwrap();
+                assert!(
+                    matches!(&f.status, Status::Inconclusive(why) if why.starts_with("not_sure")),
+                    "{ctx} no records: {}",
+                    describe(&r)
                 );
             }
             if level != "-O0" && t.cc == GCC {
@@ -705,7 +736,7 @@ fn contraction_where_the_build_allows_it() {
             }
             // Contraction off, from the command line or by the pragma: the fused build differs.
             if level != "-O0" || t.cc == CLANG {
-                let obj = t.compile(&src, level, &[flag]);
+                let obj = t.compile(&src, level, &[flag, "-g"]);
                 let off = check_obj_for_image(&obj, &src, Some(cverif::c::FpContract::Off));
                 let pragma = check_obj_for_image(&obj, &corpus("fpcontract_off.c"), None);
                 for r in [&off, &pragma] {

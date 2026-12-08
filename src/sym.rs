@@ -529,8 +529,17 @@ pub struct Ctx {
     /// or difference with a product operand, `CONTRACT_SEEN_TWO` one whose operands are both
     /// products.
     pub contract_seen: u8,
-    /// A product was fused under the plan, in a unit built with this option.
+    /// No longer set: a product fused in a unit whose options record that contraction is
+    /// allowed is the build's own meaning, and one fused where nothing records it sets
+    /// `contract_guessed`.
     pub contract_used: Option<crate::c::FpContract>,
+    /// A product was fused under the plan in a unit where nothing records whether
+    /// contraction is allowed (see `c::exec::CExec::contraction`).
+    pub(crate) contract_guessed: bool,
+    /// A condition was assumed because of the types of the accesses (strict aliasing) in a
+    /// program some of whose units' options are not recorded (see
+    /// `c::exec::CExec::typed_rule`).
+    pub(crate) aliasing_guessed: bool,
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
@@ -691,6 +700,8 @@ impl Ctx {
             contract: CONTRACT_NONE,
             contract_seen: 0,
             contract_used: None,
+            contract_guessed: false,
+            aliasing_guessed: false,
             order_seen: 0,
             order_trail: Vec::new(),
             abandon: false,

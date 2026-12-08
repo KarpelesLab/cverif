@@ -85,9 +85,13 @@ OPTIONS:
                            -g, clang without -grecord-command-line) were compiled with, as one
                            argument (e.g. --options '-Os -std=gnu11'): they decide the macros
                            that depend on them (__OPTIMIZE__, __STDC_VERSION__,
-                           __STRICT_ANSI__, __STDC_HOSTED__...).  Without it, an #if that
-                           depends on them is not_sure: read both ways.  An assumption the
-                           results name
+                           __STRICT_ANSI__, __STDC_HOSTED__...), as -D does.  Without it, an
+                           #if that depends on them is not_sure: read both ways.  How the
+                           source is read is named in the results.  What the image does not
+                           record of the meaning (-fwrapv, strict aliasing, -ffp-contract) is
+                           verified both ways whatever --options says; of these, only
+                           -fwrapv and -fno-strict-aliasing, which ask more of the binary,
+                           are taken from it
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
@@ -176,8 +180,10 @@ OPTIONS:
                            Whether the compiler may contract a floating-point expression,
                            a * b + c into a fused multiply-add (within an expression only,
                            with on or fast).  Default: what each unit's debug information
-                           records, else the compiler's default (GCC: fast, off with an ISO
-                           -std=c..; clang: on)
+                           records; where nothing records it, not known: a function proved
+                           where contraction is allowed is verified again where it is not,
+                           and proved only if proved both ways.  Only off is taken from
+                           here (it asks the most of the binary; on and fast are not)
     -ftrivial-auto-var-init=<uninitialized|zero|pattern>
                            What the compiler stored in each local declared without an
                            initialiser: nothing, zero bytes, or its pattern (0xFE for GCC,
@@ -1165,17 +1171,6 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     if aliasing > 0 {
         println!(
             "                 {aliasing} results assume strict aliasing as compilers implement it (-fno-strict-aliasing, --standard-aliasing: see --help)"
-        );
-    }
-    let overflow = (r.funcs.iter())
-        .filter(|f| {
-            matches!(f.status, Status::Proved | Status::Bounded(_))
-                && f.assumes.iter().any(|a| a == cverif::verify::OVERFLOW_ASSUMPTION)
-        })
-        .count();
-    if overflow > 0 {
-        println!(
-            "                 {overflow} results assume signed overflow is undefined: their units' options are not recorded (--options, with -fwrapv if they were built with it)"
         );
     }
     println!(

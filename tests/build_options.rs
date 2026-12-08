@@ -95,6 +95,21 @@ fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
         .unwrap_or_else(|| panic!("{name} missing\n{}", describe(r)))
 }
 
+/// Every function of `names` is INCONCLUSIVE, not_sure: proved under one reading of the
+/// build, not under another.
+fn expect_not_sure(r: &Report, names: &[&str], what: &str) {
+    for n in names {
+        let s = &func(r, n).status;
+        assert!(
+            matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure")),
+            "{what}: {n} is {} {}\n{}",
+            s.label(),
+            s.detail(),
+            describe(r)
+        );
+    }
+}
+
 /// Every function of `names` has the verdict `proved` asks (PROVED, or MISMATCH).
 fn expect(r: &Report, names: &[&str], proved: bool, what: &str) {
     for n in names {
@@ -135,8 +150,11 @@ const OVERFLOW_FUNCS: &[&str] = &["inc_gt", "add", "sub", "mul", "neg", "quo", "
 /// Built with `-fwrapv` (recorded), the source's signed arithmetic wraps around: the
 /// binary is proved, and binaries that saturate or fold where the sum would overflow (right
 /// for a source whose overflow is undefined) are rejected.  Without `-fwrapv` those are
-/// proved, and with no records a result that holds only if overflow is undefined names that
-/// assumption; `--options -fwrapv` gives the option.
+/// proved.  With no records, whether the unit was built with `-fwrapv` is not known: a
+/// function is proved only if proved both ways (overflow undefined, and wrapping around),
+/// and one proved only where overflow is undefined is not_sure (INCONCLUSIVE), never a
+/// MISMATCH and never proved.  `--options` without `-fwrapv`, which the image does not back,
+/// changes nothing of that; with it, it asks more of the binary than any build, and is taken.
 #[test]
 fn signed_overflow_wraps_with_fwrapv() {
     let src = write("overflow.c", OVERFLOW);
@@ -156,18 +174,12 @@ fn signed_overflow_wraps_with_fwrapv() {
     let r = check(&bad, &src, None).unwrap();
     expect(&r, OVERFLOW_FUNCS, false, "-fwrapv, saturating mutants");
 
-    // The same binaries, the options not recorded: the source's overflow is taken to be
-    // undefined, and the results say so.
+    // The same binaries, the options not recorded: right where overflow is undefined, wrong
+    // where it wraps: not_sure.
     let bad = compile(&src, "wrapv-mutant", &["-Os", "-fwrapv", "-DMUTANT=1"]).unwrap();
     let r = check(&bad, &src, None).unwrap();
-    for n in OVERFLOW_FUNCS {
-        let f = func(&r, n);
-        assert!(
-            matches!(f.status, Status::Proved) && f.assumes.iter().any(|a| a == OVERFLOW_ASSUMPTION),
-            "{n}\n{}",
-            describe(&r)
-        );
-    }
+    expect_not_sure(&r, OVERFLOW_FUNCS, "saturating mutants, no records");
+    // `--options -fwrapv` asks more of the binary than any build: taken.
     let r = check(&bad, &src, Some("-Os -fwrapv")).unwrap();
     expect(&r, OVERFLOW_FUNCS, false, "--options -fwrapv, saturating mutants");
     let good = compile(&src, "wrapv", &["-Os", "-fwrapv"]).unwrap();
@@ -184,15 +196,14 @@ fn signed_overflow_wraps_with_fwrapv() {
         "{}",
         describe(&r)
     );
-    // Code that relies on overflow being undefined (`x + 1 > x` is 1): the result says so.
+    // Code that relies on overflow being undefined (`x + 1 > x` is 1): not_sure, with or
+    // without `--options -Os` (which does not say how the image was built).
     let ub = compile(&src, "ub", &["-Os"]).unwrap();
-    let r = check(&ub, &src, None).unwrap();
-    let f = func(&r, "inc_gt");
-    assert!(
-        matches!(f.status, Status::Proved) && f.assumes.iter().any(|a| a == OVERFLOW_ASSUMPTION),
-        "{}",
-        describe(&r)
-    );
+    for given in [None, Some("-Os")] {
+        let r = check(&ub, &src, given).unwrap();
+        expect_not_sure(&r, &["inc_gt"], "folded x + 1 > x, no records");
+        expect(&r, &["add", "sub", "mul", "neg", "quo", "ab"], true, "no records");
+    }
 
     // Built without -fwrapv (recorded): overflow is undefined, the mutants are right, and
     // nothing is assumed of the options.
@@ -296,6 +307,35 @@ fn recorded_no_strict_aliasing() {
         let r = check(&bad, &src, None).unwrap();
         expect(&r, &["pun"], strict, &format!("{tag}, mutant"));
     }
+}
+
+/// Where the unit's options are not recorded, whether it was built with strict aliasing is
+/// not known: a binary that relies on it (returns the `int` it stored though a `float` was
+/// stored in between) is not_sure, never proved, with or without `--options -O2` (which the
+/// image does not back); one that reads the `int` again is proved whichever way it was
+/// built, nothing assumed.  (`-fno-strict-aliasing` given to cverif asks more of the
+/// binary than any build: the first is then a difference.)
+#[test]
+fn unrecorded_strict_aliasing_is_not_sure() {
+    let src = write("aliasing-nog.c", ALIASING);
+    let Some(strict) = compile(&src, "nog-O2", &["-O2"]) else {
+        return;
+    };
+    for given in [None, Some("-O2")] {
+        let r = check(&strict, &src, given).unwrap();
+        expect_not_sure(&r, &["pun"], "strict-aliasing code, no records");
+    }
+    let off = compile(&src, "nog-O2-nsa", &["-O2", "-fno-strict-aliasing"]).unwrap();
+    let r = check(&off, &src, None).unwrap();
+    expect(&r, &["pun"], true, "reloading code, no records");
+    assert!(func(&r, "pun").assumes.is_empty(), "{}", describe(&r));
+    let r = check(&strict, &src, Some("-O2 -fno-strict-aliasing")).unwrap();
+    expect(
+        &r,
+        &["pun"],
+        false,
+        "strict-aliasing code, --options -fno-strict-aliasing",
+    );
 }
 
 const CHARS: &str = r#"

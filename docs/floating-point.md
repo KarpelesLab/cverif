@@ -66,19 +66,22 @@ the same type fused with it: `a * b + c` as `fma(a, b, c)`, `a * b - c` as
 `fma(a, b, -c)`, `c - a * b` as `fma(-a, b, c)`, `acc += a * b` likewise, and
 where both operands are products first the left one fused (as GCC and clang do),
 then the right one. The compiler chose, and a binary that is the source under
-one of these choices is the source: the result then says
-`(assuming floating-point contraction allowed (-ffp-contract=fast))` (or `on`).
+one of these choices is the source, where the build allowed contraction.
 Contraction never crosses a statement or a cast: a product stored in a variable
 and added in the next statement, `(float)(a * b) + c`, or a product inside a
 function the compiler inlined, is rounded, and GCC's `fast`, which fuses those
 too, is then reported as a mismatch (build with `-ffp-contract=on` or `off`).
 Whether contraction is allowed is taken, per translation unit, from
 `-ffp-contract=` (or `-ffast-math`, `-Ofast`) on the unit's line of a
-compilation database, else from cverif's own `-ffp-contract=`, else from the
-unit's records (the flags GCC records in the debug information), else from the
-compiler's default for the unit's language: GCC's is `off` in the ISO modes
-(`-std=c11`) and `fast` in the GNU ones, clang's is `on`; of a compiler the
-image does not name nothing is assumed (`off`). `#pragma STDC FP_CONTRACT OFF`
+compilation database, else from cverif's own `-ffp-contract=off` (only `off`,
+which asks the most of the binary: `on` and `fast` given to cverif are not
+taken), else from the unit's records (the flags GCC records in the debug
+information). Where nothing says, it is not known (the C standard leaves the
+default to the implementation, and what a compiler chooses is not something the
+image shows): a function proved with a product fused is verified again with
+contraction off, and is proved only if proved both ways; otherwise it is
+INCONCLUSIVE (`not_sure`), never a difference. A build that does not fuse
+needs nothing. `#pragma STDC FP_CONTRACT OFF`
 anywhere in a unit turns it off for the whole unit. With contraction off a
 fused multiply-add is a mismatch (with an input whose result differs).
 `sqrt`, `fma`, `fmin`, `fmax`,

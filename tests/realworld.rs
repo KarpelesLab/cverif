@@ -170,6 +170,7 @@ fn try_compile(tc: Toolchain, src: &Path, level: &str) -> Result<PathBuf, String
     let out = cc_cache::output(
         Command::new(tc.cc)
             .args(tc.flags)
+            .args(cc_cache::records(tc.cc))
             .args(["-ffreestanding", "-w", "-c", level])
             .arg(src)
             .arg("-o")

@@ -315,24 +315,23 @@ fn storage_reused_for_another_structure_type() {
             }
             if aliasing != Aliasing::Off {
                 // An `int` read where a `float` was stored: undefined by the standard.
+                // (The image records no options: proved only if also proved where the build
+                // may have been made with -fno-strict-aliasing, which it is not.)
                 let x = f("h1");
-                assert_eq!(x.status, Status::Proved, "{ctx}: the control h1\n{d}");
                 assert!(
-                    x.assumes.is_empty(),
-                    "{ctx}: h1 needs no assumption beyond the standard\n{d}"
+                    matches!(&x.status, Status::Inconclusive(w) if w.contains("-fno-strict-aliasing")),
+                    "{ctx}: the control h1\n{d}"
                 );
             }
             // Character members of two structure types: any lvalue of character type may
             // read the bytes by the standard; only the compilers tell them apart.
             let x = f("h2");
             match aliasing {
-                Aliasing::Compiler => {
-                    assert_eq!(x.status, Status::Proved, "{ctx}: the control h2\n{d}");
-                    assert!(
-                        x.assumes.iter().any(|a| a == "strict-aliasing"),
-                        "{ctx}: h2 rests on the compilers' reading and must say so\n{d}"
-                    );
-                }
+                // (Not proved either way: no records, see h1.)
+                Aliasing::Compiler => assert!(
+                    matches!(&x.status, Status::Inconclusive(w) if w.contains("-fno-strict-aliasing")),
+                    "{ctx}: the control h2\n{d}"
+                ),
                 _ => assert!(!accepted(&x.status), "{ctx}: h2 is accepted\n{d}"),
             }
             assert!(r.score() < 100.0, "{ctx}: perfect score\n{d}");

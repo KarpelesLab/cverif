@@ -377,17 +377,28 @@ pub fn effective_aliasing(prog: &Program, given: Aliasing) -> Aliasing {
 }
 
 thread_local! {
-    /// Signed overflow wraps around in every unit whose options are not known, as under
-    /// `-fwrapv` (see `overflow_wrapping`).
-    static WRAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The build facts read the way that asks most of the binary in every unit where the
+    /// image does not record them (`STRICT_*` bits; see `under_strictest`).
+    static STRICTEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Run `f` with signed overflow wrapping around in the units whose options are not known, as
-/// if they were built with `-fwrapv` (see `CExec::no_overflow`).
-pub(crate) fn overflow_wrapping<R>(f: impl FnOnce() -> R) -> R {
-    let before = WRAPPING.with(|w| w.replace(true));
+/// Signed overflow wraps around, as under `-fwrapv` (see `CExec::no_overflow`).
+pub(crate) const STRICT_WRAP: u8 = 1;
+/// Floating-point expressions are not contracted, as under `-ffp-contract=off` (see
+/// `CExec::contraction`).
+pub(crate) const STRICT_NO_CONTRACT: u8 = 2;
+/// Nothing is assumed of which types may share memory, as under `-fno-strict-aliasing`
+/// (see `CExec::aliasing`).
+pub(crate) const STRICT_TYPELESS: u8 = 4;
+
+/// Run `f` with the build facts `what` (`STRICT_*` bits) read the way that asks most of the
+/// binary in the units whose options the image does not record: where a proof made under
+/// the reading that asks least relied on it, the function is verified again so (see
+/// `verify::verify_function`).
+pub(crate) fn under_strictest<R>(what: u8, f: impl FnOnce() -> R) -> R {
+    let before = STRICTEST.with(|w| w.replace(w.get() | what));
     let r = f();
-    WRAPPING.with(|w| w.set(before));
+    STRICTEST.with(|w| w.set(before));
     r
 }
 
@@ -400,6 +411,10 @@ pub(crate) fn overflow_wrapping<R>(f: impl FnOnce() -> R) -> R {
     note = "a library routine's meaning now rests only on its code; nothing reads this"
 )]
 pub const UNLINKED_LIBRARY_MEANING: bool = false;
+
+fn strictest(what: u8) -> bool {
+    STRICTEST.with(|w| w.get() & what != 0)
+}
 
 /// Addresses given to source functions the binary does not contain.
 pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..FROZEN_BASE;
@@ -3507,6 +3522,8 @@ struct Access {
     sp: u64,
     /// The access was made in an arm of a merged region: only where this condition holds.
     guard: Option<T>,
+    /// Made in code of a unit whose options are not recorded (see `CExec::in_guessed_unit`).
+    guessed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5017,6 +5034,59 @@ impl<'a> CExec<'a> {
     /// A structure of type `ty` at `a` (implied by a member access through a pointer) does not
     /// overlap a declared object that cannot contain one: a variable's effective type is its
     /// declared type (C11 6.5p6), and compilers rely on it.
+    /// The aliasing rules the source is held to (see `Aliasing`): `env.aliasing`, but none
+    /// in a program some of whose units' options the image does not record, when the build
+    /// facts are read the way that asks most (`STRICT_TYPELESS`, see
+    /// `verify::verify_function`): such a unit may have been built with
+    /// `-fno-strict-aliasing`, where accesses through incompatible types may meet.
+    fn aliasing(&self) -> Aliasing {
+        if strictest(STRICT_TYPELESS) && self.in_guessed_unit() {
+            Aliasing::Off
+        } else {
+            self.env.aliasing
+        }
+    }
+
+    /// Whether code of a unit whose options are not recorded is running: the function of
+    /// some frame (the innermost, or one it was called or inlined from) is defined there.
+    fn in_guessed_unit(&self) -> bool {
+        let p = self.prog();
+        (self.frames.iter()).any(|f| {
+            let fid = f.func as usize;
+            (p.func_def_unit.get(fid).copied().flatten())
+                .or_else(|| p.func_unit.get(fid).copied())
+                .is_some_and(|u| p.unit_aliasing_guessed.get(u as usize).copied().unwrap_or(false))
+        })
+    }
+
+    /// The aliasing rules that hold between the access being made, `x`, and an earlier one,
+    /// `y`: none where either was made in code of a unit whose options are not recorded,
+    /// when the build facts are read the way that asks most (see `aliasing`).
+    fn pair_aliasing(&self, x: &Access, y: &Access) -> Aliasing {
+        if strictest(STRICT_TYPELESS) && (x.guessed || y.guessed) {
+            Aliasing::Off
+        } else {
+            self.env.aliasing
+        }
+    }
+
+    /// `typed_rule` for a rule between the accesses `x` and `y`.
+    fn pair_rule(&self, ctx: &mut Ctx, x: &Access, y: &Access) {
+        if x.guessed || y.guessed {
+            ctx.aliasing_guessed = true;
+        }
+    }
+
+    /// A condition is about to be assumed because of the types of two accesses (or of an
+    /// access and an object): where some unit's options are not recorded, that rests on its
+    /// having been built with strict aliasing, and a proof that relies on it is verified
+    /// again without (`Ctx::aliasing_guessed`).
+    fn typed_rule(&self, ctx: &mut Ctx) {
+        if self.in_guessed_unit() {
+            ctx.aliasing_guessed = true;
+        }
+    }
+
     /// May the local pointer `holder` point into global `g`?
     fn holds(&self, holder: Holder, g: u32) -> bool {
         holder.is_some_and(|k| self.env.holders.get(&k).is_some_and(|gs| gs.contains(&g)))
@@ -5024,7 +5094,7 @@ impl<'a> CExec<'a> {
 
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
-        if self.env.aliasing == Aliasing::Off || p.may_alias {
+        if self.aliasing() == Aliasing::Off || p.may_alias {
             return;
         }
         let gty = p.globals[g as usize].ty;
@@ -5043,6 +5113,7 @@ impl<'a> CExec<'a> {
         let any = ctx.tm.or(in1, in2);
         let ok = ctx.tm.not(any);
         if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            self.typed_rule(ctx);
             ctx.ub.push(ok);
         }
     }
@@ -5195,7 +5266,7 @@ impl<'a> CExec<'a> {
                     return false;
                 };
                 e.dyn_size.is_none()
-                    && x.env.aliasing != Aliasing::Off
+                    && x.aliasing() != Aliasing::Off
                     && !p.may_alias
                     && (x.claims.iter()).any(|&(a, ty)| {
                         a == r
@@ -5203,6 +5274,10 @@ impl<'a> CExec<'a> {
                             && !(e.size >= p.size_of(ty).unwrap_or(0) && may_contain(p, decl, p.unqual(ty)))
                     })
                     && ahead(ctx, r).is_some()
+                    && {
+                        x.typed_rule(ctx);
+                        true
+                    }
             };
             if let Some(r) = root
                 && ctx.region(r).is_none()
@@ -5222,10 +5297,11 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if let Some(&decl) = self.obj_types.get(&e.base)
-                && self.env.aliasing != Aliasing::Off
+                && self.aliasing() != Aliasing::Off
                 && !self.prog().may_alias
                 && !may_hold(self.prog(), decl, ty)
             {
+                self.typed_rule(ctx);
                 self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
                 continue;
             }
@@ -5335,12 +5411,16 @@ impl<'a> CExec<'a> {
         sealed: bool,
     ) -> R<()> {
         let p = self.prog();
-        let typed = self.env.aliasing != Aliasing::Off && !p.may_alias;
+        let typed = self.aliasing() != Aliasing::Off && !p.may_alias;
         if sealed || (typed && !may_hold(p, gty, lty)) {
+            if !sealed {
+                self.typed_rule(ctx);
+            }
             return inside_or_apart(ctx, a, n, base, size, true, false);
         }
         if matches!(p.ty(p.unqual(lty)), Type::Record(_) | Type::Array(..)) {
-            if self.env.aliasing == Aliasing::Compiler && !p.may_alias {
+            if self.aliasing() == Aliasing::Compiler && !p.may_alias {
+                self.typed_rule(ctx);
                 return inside_or_apart(ctx, a, n, base, size, false, true);
             }
             return Ok(());
@@ -5387,20 +5467,23 @@ impl<'a> CExec<'a> {
             store,
             sp: self.seq_points,
             guard: None,
+            guessed: self.in_guessed_unit(),
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
-        let typed = self.env.aliasing != Aliasing::Off;
         'outer: for (i, y) in earlier.iter().enumerate() {
             if y.addr == x.addr || ctx.tm.const_diff(x.addr, y.addr).is_some() {
                 continue;
             }
+            let aliasing = self.pair_aliasing(&x, y);
+            let typed = aliasing != Aliasing::Off;
             // Type-based rule: this load against an earlier store.
             if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
                 let superseded = earlier[i + 1..]
                     .iter()
                     .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
                 if !superseded {
+                    self.pair_rule(ctx, &x, y);
                     result = self.assume_apart(ctx, &x, y, false);
                     if result.is_err() {
                         break 'outer;
@@ -5420,6 +5503,7 @@ impl<'a> CExec<'a> {
                     z.guard.is_none() && z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
                 })
             {
+                self.pair_rule(ctx, &x, y);
                 result = self.assume_apart(ctx, &x, y, false);
                 if result.is_err() {
                     break 'outer;
@@ -5431,7 +5515,8 @@ impl<'a> CExec<'a> {
             // standard states; the rest (a store after a load or after another store, which
             // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
             // means in GCC and clang, and is kept apart so that a proof resting on it says so.
-            if self.env.aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+            if aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+                self.pair_rule(ctx, &x, y);
                 result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;
@@ -5447,7 +5532,7 @@ impl<'a> CExec<'a> {
             // (Used for a load against a store where one of them has a character type,
             // which is where the types say nothing and a compiler's reordering shows: for
             // every pair of members it made the conditions of a path several times larger.)
-            if self.env.aliasing == Aliasing::Compiler
+            if aliasing == Aliasing::Compiler
                 && x.store != y.store
                 && [x.refty, y.refty]
                     .iter()
@@ -5458,6 +5543,7 @@ impl<'a> CExec<'a> {
                 && a == b
                 && (ox + x.size <= oy || oy + y.size <= ox)
             {
+                self.pair_rule(ctx, &x, y);
                 result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
                     break 'outer;
@@ -6475,7 +6561,7 @@ impl<'a> CExec<'a> {
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
-                        } else if self.env.aliasing == Aliasing::Compiler
+                        } else if self.aliasing() == Aliasing::Compiler
                             && !p.may_alias
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
@@ -6495,6 +6581,7 @@ impl<'a> CExec<'a> {
                             let in2 = ctx.tm.ult(d2, n2);
                             let any = ctx.tm.or(in1, in2);
                             let ok = ctx.tm.not(any);
+                            self.typed_rule(ctx);
                             ctx.assume_model(ok)?;
                         }
                     }
@@ -7642,7 +7729,10 @@ impl<'a> CExec<'a> {
         let fid = self.frames.last()?.func;
         let unit = *p.func_unit.get(fid as usize)? as usize;
         let mode = p.unit_fp_contract.get(unit).copied()?;
-        if mode == crate::c::FpContract::Off {
+        // (Nothing records whether the unit's expressions may be contracted: read as allowed,
+        // and again as not, see `verify::verify_function`.)
+        let guessed = p.unit_fp_contract_guessed.get(unit).copied().unwrap_or(false);
+        if mode == crate::c::FpContract::Off || (guessed && strictest(STRICT_NO_CONTRACT)) {
             return None;
         }
         ctx.contract_seen |= if left && right {
@@ -7655,10 +7745,9 @@ impl<'a> CExec<'a> {
             crate::sym::CONTRACT_RIGHT => right,
             _ => return None,
         };
-        ctx.contract_used = Some(match ctx.contract_used {
-            Some(crate::c::FpContract::Fast) => crate::c::FpContract::Fast,
-            _ => mode,
-        });
+        if guessed {
+            ctx.contract_guessed = true;
+        }
         Some(fuse_right)
     }
 
@@ -7736,7 +7825,7 @@ impl<'a> CExec<'a> {
     fn no_overflow(&mut self, ctx: &mut Ctx, ok: T) -> R<()> {
         match self.overflow_wraps() {
             Some(true) => Ok(()),
-            None if WRAPPING.with(|w| w.get()) => Ok(()),
+            None if strictest(STRICT_WRAP) => Ok(()),
             known => {
                 if known.is_none() && ctx.tm.as_const(ok).is_none() {
                     ctx.overflow_guessed = true;

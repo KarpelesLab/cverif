@@ -55,6 +55,7 @@ fn build(src: &Path, config: &[&str], mutant: u32) -> Image {
     let out = cc_cache::output(
         Command::new(config[0])
             .args(&config[1..])
+            .args(cc_cache::records(config[0]))
             .args(["-mthumb", "-ffreestanding", "-c"])
             .arg(format!("-DMUTANT={mutant}"))
             .arg(src)

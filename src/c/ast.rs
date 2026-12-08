@@ -785,6 +785,10 @@ pub struct Program {
     /// For each translation unit, whether its floating-point expressions may be contracted
     /// (see [`crate::c::FpContract`]).
     pub unit_fp_contract: Vec<crate::c::FpContract>,
+    /// For each translation unit, whether nothing says whether its floating-point
+    /// expressions may be contracted (its `unit_fp_contract` is then `Fast`, and a proof
+    /// that fused a product there is verified again with contraction off).
+    pub(crate) unit_fp_contract_guessed: Vec<bool>,
     /// For each translation unit, what its options say about signed overflow: `Some(true)`
     /// where it was built with `-fwrapv` (signed `+`, `-`, `*` and negation wrap around),
     /// `Some(false)` where its options are known and do not say so (overflow is undefined),
@@ -807,6 +811,9 @@ pub struct Program {
     /// GCC below `-O2`, which does not turn it on): the whole program is held to no
     /// type-based aliasing rule (see `exec::effective_aliasing`).
     pub(crate) strict_aliasing_off: bool,
+    /// For each translation unit, whether its options are not recorded: whether it was
+    /// built with strict aliasing is not known (see `exec::CExec::aliasing`).
+    pub(crate) unit_aliasing_guessed: Vec<bool>,
     /// Plain `char` is signed in the unit being parsed (`-fsigned-char`); otherwise it is
     /// the ARM ABI's, unsigned.  Plain `char` is then `signed char` (`SCHAR`) or `unsigned
     /// char` (`UCHAR`): the same representation, value and conversions (C11 6.2.5p15).

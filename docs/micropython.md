@@ -95,9 +95,14 @@ read: [strict aliasing](how-it-works.md#strict-aliasing) and
   include directories); the macros a compiler predefines (`__GNUC__`,
   `__INT32_TYPE__`, `__OPTIMIZE__`, the architecture) are derived from the
   binary. clang records no options in its debug information: its row is run with
-  `--options "-Os -std=c99"` (the port's), without which every unit that tests
-  `__OPTIMIZE__`, `__STDC_VERSION__` or `__STRICT_ANSI__` (newlib's headers do) is
-  refused. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
+  `--options "-Os -std=c99"` (the port's), which decides how the source is read
+  (without it, every unit that tests `__OPTIMIZE__`, `__STDC_VERSION__` or
+  `__STRICT_ANSI__`, as newlib's headers do, is read both ways, and most functions
+  depend on more answers than cverif reads them under). What the options mean is
+  not taken from it: with nothing recorded, a function whose proof relied on
+  signed overflow being undefined or on strict aliasing is verified again with
+  `-fwrapv` and `-fno-strict-aliasing`, and some thirty functions the clang build
+  compiles relying on strict aliasing are not_sure. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
   has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
   compiler); a fortified copy or fill (`__memcpy_chk`) where the source makes
   the plain call runs the routine's code on the caller's path (its check of

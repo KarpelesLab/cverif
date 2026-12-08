@@ -70,8 +70,12 @@ pub struct Options {
     /// -std=gnu11"`), for every unit whose options the image does not record (a unit's own
     /// records come first, and so do its options in `per_file`).  They decide the predefined
     /// macros that depend on the options (`__OPTIMIZE__`, `__STDC_VERSION__`,
-    /// `__STRICT_ANSI__`...), which are otherwise not known there.  An assumption the
-    /// results name.
+    /// `__STRICT_ANSI__`...), which are otherwise not known there: how the source is read,
+    /// as `-D` does, which the results name.  Not what it means: whether signed overflow
+    /// wraps, strict aliasing and floating-point contraction are verified both ways where
+    /// the image does not record them, and of those only `-fwrapv` and
+    /// `-fno-strict-aliasing`, which ask more of the binary than any build, are taken from
+    /// here.
     pub command_line: Option<Vec<String>>,
     /// `-std=c..` / `-std=gnu..` given to cverif (with `std`): `__STRICT_ANSI__`.
     pub strict_ansi: Option<bool>,
@@ -245,7 +249,7 @@ impl Options {
             v.push((
                 "options".to_string(),
                 format!(
-                    "every unit whose options the image does not record was compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like",
+                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does; not what it means: -fwrapv, strict aliasing and contraction are verified both ways where not recorded)",
                     cl.join(" ")
                 ),
             ));
@@ -343,13 +347,37 @@ impl Options {
     }
 }
 
+/// Whether a unit's floating-point expressions may be contracted (`a * b + c` computed as a
+/// fused multiply-add, rounded once), where something other than a belief about the
+/// compiler says: the unit's own command line (a compilation database), else what its
+/// debug information records (`-ffp-contract=`, `-ffast-math`), or `-ffp-contract=off`
+/// given to cverif (which asks more of the binary than any build: whatever the build did,
+/// a proof under it holds).  Otherwise None: the C standard leaves the default to the
+/// implementation (C11 6.5p8, 7.12.2), and what GCC or clang choose is not something the
+/// image shows.  Such a unit is read as allowing contraction, and a proof that relied on it
+/// is verified again with contraction off (see `verify::verify_function`): proved only if
+/// proved both ways.  (A value other than `off` given to cverif would let a proof rest on
+/// it: it is not taken.)
+fn given_contract(unit: Option<FpContract>, opts: &Options, target: &target::Target) -> Option<FpContract> {
+    unit.or(opts.fp_contract.filter(|c| *c == FpContract::Off))
+        .or(target.fp_contract_flag)
+}
+
 /// What a unit's options say about the meaning of its source beyond the predefined macros:
-/// whether signed overflow wraps (`-fwrapv`; None where the options are not known), and
-/// whether the compiler relies on type-based aliasing.
+/// whether signed overflow wraps (`-fwrapv`), and whether the compiler relies on type-based
+/// aliasing, where the unit's own records say (`recorded`: its debug information, or its
+/// command line in a compilation database); None / not known where they do not.  What
+/// cverif was told of every unit (`--options`, in `told`) decides the predefined macros
+/// (how the source is read, as `-D` does), but of these only what asks more of the binary
+/// (`-fwrapv`, `-fno-strict-aliasing`): they are facts about the build that a proof would
+/// rest on, and where nothing in the build's records says, the function is verified under
+/// each (see `verify::verify_following`).
 #[derive(Clone, Copy, Debug)]
 struct Semantics {
     wrapv: Option<bool>,
     strict_aliasing: bool,
+    /// Whether `strict_aliasing` is recorded (else it is true, as a first reading).
+    aliasing_known: bool,
     /// Plain `char` is signed (`-fsigned-char`); where the options are not known, it is the
     /// ABI's, unsigned.
     signed_char: bool,
@@ -358,25 +386,36 @@ struct Semantics {
     ssp: Option<u8>,
 }
 
-fn semantics(t: &target::Target) -> Semantics {
-    match &t.flags {
-        // (Where the options are not known, strict aliasing is what results that rely on it
-        // say they assume: see `verify::Options::aliasing`.)
+fn semantics(t: &target::Target, recorded: &target::Target) -> Semantics {
+    // (Plain char's signedness changes how the source reads, as the predefined macros do:
+    // from every option cverif knows of.)
+    let signed_char = t.flags.as_ref().is_some_and(|f| f.signed_char);
+    // What cverif was told that asks more of the binary than any build (`-fwrapv`,
+    // `-fno-strict-aliasing`: every path is then held to one meaning) is taken: a proof
+    // under it holds whatever the build did.  What would ask less is not.
+    let given_wrapv = t.flags.as_ref().is_some_and(|f| f.wrapv);
+    // Only an explicit -fno-strict-aliasing takes the effective-type rules (C11 6.5p7) out
+    // of the language.  At -O1 or -Og GCC does not exploit them, but a program that breaks
+    // them still has undefined behaviour there: excluding such paths is sound whatever the
+    // binary does on them, as for any undefined behaviour.
+    let off = |t: &target::Target| t.flags.as_ref().is_some_and(|f| f.strict_aliasing == Some(false));
+    let strict_aliasing = !off(t) && !off(recorded);
+    match &recorded.flags {
         None => Semantics {
-            wrapv: None,
-            strict_aliasing: true,
-            signed_char: false,
+            wrapv: given_wrapv.then_some(true),
+            strict_aliasing,
+            aliasing_known: !strict_aliasing,
+            signed_char,
             ssp: None,
         },
         Some(f) => Semantics {
-            wrapv: Some(f.wrapv),
-            signed_char: f.signed_char,
+            wrapv: Some(f.wrapv || given_wrapv),
+            signed_char,
+            // (The stack protector is what the unit's own records say: what --options says
+            // of it is a claim about the build, not taken.)
             ssp: Some(f.stack_protector),
-            // Only an explicit -fno-strict-aliasing takes the effective-type rules (C11 6.5p7)
-            // out of the language.  At -O1 or -Og GCC does not exploit them, but a program
-            // that breaks them still has undefined behaviour there: excluding such paths is
-            // sound whatever the binary does on them, as for any undefined behaviour.
-            strict_aliasing: f.strict_aliasing.unwrap_or(true),
+            strict_aliasing,
+            aliasing_known: true,
         },
     }
 }
@@ -405,6 +444,7 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let target = opts.told(&opts.target);
+    let sem = semantics(&target, &opts.target);
     unsupported_options(&target)?;
     let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| Fail {
@@ -421,16 +461,16 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             infeasible: pp.infeasible(),
         })?;
         let contract = if pp.fp_contract_off {
-            FpContract::Off
+            Some(FpContract::Off)
         } else {
-            opts.fp_contract.unwrap_or_else(|| opts.target.fp_contract())
+            given_contract(None, opts, &target)
         };
         Ok(Pre {
             toks,
             files: pp.files.clone(),
             auto_fill: None,
             contract,
-            sem: semantics(&target),
+            sem,
             atoms: pp.atoms().clone(),
             name_dep: pp.name_deps().clone(),
             unit_dep: pp.unit_dep(),
@@ -453,10 +493,12 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.clone(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
         prog.units.push(name.to_string());
-        prog.unit_fp_contract.push(pre.contract);
+        prog.unit_fp_contract.push(pre.contract.unwrap_or(FpContract::Fast));
+        prog.unit_fp_contract_guessed.push(pre.contract.is_none());
         prog.unit_wrapv.push(pre.sem.wrapv);
         prog.unit_ssp.push(pre.sem.ssp);
         prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
+        prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
         prog.func_unit.resize(prog.funcs.len(), 0);
         prog.global_unit.resize(prog.globals.len(), 0);
         Ok((prog, vec![decls]))
@@ -522,6 +564,11 @@ fn parse_units_collect(
         {
             names.main = Some((path.clone(), given.to_string()));
         }
+        // (What the unit's own records say, before what cverif was told of every unit.)
+        let recorded = match &unit.command_line {
+            Some(cl) => target.with_command_line(cl),
+            None => target.clone(),
+        };
         let mut target = opts.told(&target);
         let mut defs: Vec<(String, Option<String>)> = Vec::new();
         if let Some(cl) = &unit.command_line {
@@ -550,11 +597,9 @@ fn parse_units_collect(
             .or(opts.auto_var_init.as_ref())
             .or(target.auto_var_init.as_ref());
         let auto_fill = auto_init.and_then(|i| target.auto_fill(i));
-        // Whether the compiler may contract floating-point expressions: likewise, else the
-        // compiler's default for the unit's language (see `Target::fp_contract`).
-        let contract = (unit.fp_contract)
-            .or(opts.fp_contract)
-            .unwrap_or_else(|| target.fp_contract());
+        // Whether the compiler may contract floating-point expressions: likewise, else not
+        // known (see `given_contract`).
+        let contract = given_contract(unit.fp_contract, opts, &target);
         defs.extend(unit.defines.iter().cloned());
         // (cverif's own -D and -U override everything.)
         defs.extend(global_defs.iter().cloned());
@@ -591,13 +636,17 @@ fn parse_units_collect(
             .map_err(|e| pfail(&pp, &e))?;
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
-        let contract = if pp.fp_contract_off { FpContract::Off } else { contract };
+        let contract = if pp.fp_contract_off {
+            Some(FpContract::Off)
+        } else {
+            contract
+        };
         Ok(Pre {
             toks,
             files: pp.files.clone(),
             auto_fill,
             contract,
-            sem: semantics(&target),
+            sem: semantics(&target, &recorded),
             atoms: pp.atoms().clone(),
             name_dep: pp.name_deps().clone(),
             unit_dep: pp.unit_dep(),
@@ -826,7 +875,9 @@ struct Pre {
     toks: Vec<lex::Token>,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
-    contract: FpContract,
+    /// Whether the unit's floating-point expressions may be contracted, where something
+    /// says (see `given_contract`).
+    contract: Option<FpContract>,
     sem: Semantics,
     /// The not_sure answers of the unit met so far (see `lex::Atoms`), what names depend on
     /// beyond their tokens, and what the whole unit depends on.
@@ -896,10 +947,12 @@ fn assemble(
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
-        prog.unit_fp_contract.push(contract);
+        prog.unit_fp_contract.push(contract.unwrap_or(FpContract::Fast));
+        prog.unit_fp_contract_guessed.push(contract.is_none());
         prog.unit_wrapv.push(sem.wrapv);
         prog.unit_ssp.push(sem.ssp);
         prog.strict_aliasing_off |= !sem.strict_aliasing;
+        prog.unit_aliasing_guessed.push(!sem.aliasing_known);
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }

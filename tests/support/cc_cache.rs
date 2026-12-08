@@ -497,3 +497,15 @@ pub fn entry(cmd: &Command) -> Option<PathBuf> {
 pub fn output(cmd: &mut Command) -> io::Result<Output> {
     cmd.output()
 }
+
+/// The options that make a C compiler record its own options in the debug information
+/// (`-g`; clang only with `-grecord-command-line`): what they mean (signed overflow,
+/// strict aliasing, contraction) is then known to cverif rather than verified both ways,
+/// as for a real build that records them.
+pub fn records(cc: &str) -> &'static [&'static str] {
+    if cc.contains("clang") {
+        &["-g", "-grecord-command-line"]
+    } else {
+        &["-g"]
+    }
+}

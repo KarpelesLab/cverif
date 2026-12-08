@@ -7754,32 +7754,81 @@ fn locate_blocks(
 /// compared as events; where that fails because the compiler did not treat a callee as a
 /// black box (it inlined it, or relied on what it does), that callee is followed on both
 /// sides instead, and as a last resort every callee is, as far as the budget goes.
-/// The assumption a proof that fused products under a contraction plan states.
-fn contraction_assumption(mode: crate::c::FpContract) -> String {
-    format!("floating-point contraction allowed ({})", mode.flag())
-}
+/// The build facts a proof may rely on where the image does not record them, each read the
+/// way that asks least of the binary first: (what the proof states it relied on, the
+/// `c::exec::STRICT_*` bit that reads it the way that asks most, the first reading, the
+/// other), see `verify_function`.
+const BUILD_GUESSES: [(&str, u8, &str, &str); 3] = [
+    (
+        OVERFLOW_ASSUMPTION,
+        crate::c::exec::STRICT_WRAP,
+        "signed overflow is undefined",
+        "signed overflow wraps around (-fwrapv)",
+    ),
+    (
+        CONTRACTION_GUESS,
+        crate::c::exec::STRICT_NO_CONTRACT,
+        "floating-point expressions may be contracted",
+        "they may not (-ffp-contract=off)",
+    ),
+    (
+        ALIASING_GUESS,
+        crate::c::exec::STRICT_TYPELESS,
+        "accesses through incompatible types do not meet (strict aliasing)",
+        "they may (-fno-strict-aliasing)",
+    ),
+];
+
+/// What a proof that assumed something because of the types of accesses (strict aliasing),
+/// in a program some of whose units' options are not recorded, relied on: it is verified
+/// again without any type-based rule (see `verify_function`), and the result never states
+/// it.
+const ALIASING_GUESS: &str = "strict aliasing (options not recorded)";
+
+/// What a proof that fused products in a unit where nothing records whether contraction is
+/// allowed relied on: it is verified again with contraction off there (see
+/// `verify_function`), and the result never states it.
+const CONTRACTION_GUESS: &str = "floating-point contraction allowed";
 
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
-///
-/// A result that relied on signed overflow being undefined in a unit whose options are not
-/// known (see `OVERFLOW_ASSUMPTION`) is verified again with signed overflow wrapping around,
-/// as under `-fwrapv`: where that proves it too, the binary is the source's whatever the
-/// units' options say, and nothing is assumed of them.  (The second proof covers every path,
-/// with every overflow defined; a reading where overflow is undefined in some units has the
-/// same values on the paths where it does not overflow there, and no others.)
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    let mut o = clock_labelled(|| verify_aligned(prog, image, env, fid, opts));
-    if matches!(o.report.status, Status::Proved | Status::Bounded(_))
-        && o.report.assumes.iter().any(|a| a == OVERFLOW_ASSUMPTION)
-    {
-        let again =
-            crate::c::exec::overflow_wrapping(|| clock_labelled(|| verify_aligned(prog, image, env, fid, opts)));
-        if again.report.status == o.report.status {
-            o.report.assumes.retain(|a| a != OVERFLOW_ASSUMPTION);
+    clock_labelled(|| verify_aligned(prog, image, env, fid, opts))
+}
+
+/// `o` was verified under the reading of an unknown build fact that asks least of the binary
+/// (signed overflow undefined, ...), and relied on it (`assumption`, which it names); `again`
+/// is the same function verified under the reading that asks most (`-fwrapv`, ...), whose
+/// paths include every path of the first with the same values, and more (what the first
+/// excludes as undefined behaviour the second gives a meaning): what proves the second proves
+/// the first.  cverif does not know which reading the build made (the image does not record
+/// it), so the result is the weaker of the two, as for the readings of the source (see
+/// `readings`): proved only if proved under both, and then nothing is assumed of the build.
+/// Proved under the first only, it is INCONCLUSIVE (not_sure), naming both.
+fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], first: &str, other: &str) {
+    o.report.assumes.retain(|a| !assumptions.contains(&a.as_str()));
+    let a = &again.report.status;
+    if *a == o.report.status || (matches!(a, Status::Proved) && matches!(o.report.status, Status::Bounded(_))) {
+        for x in &again.report.assumes {
+            if !assumptions.contains(&x.as_str()) && !o.report.assumes.contains(x) {
+                o.report.assumes.push(x.clone());
+            }
         }
+        return;
     }
-    o
+    // (No difference found within the bounds under the second, none at all or within its
+    // own under the first: the weaker, bounded.)
+    if matches!(a, Status::Bounded(_)) && matches!(o.report.status, Status::Proved | Status::Bounded(_)) {
+        o.report.status = a.clone();
+        return;
+    }
+    o.report.status = Status::Inconclusive(format!(
+        "not_sure: proved where {first}, but where {other}: {}: {}",
+        a.label(),
+        a.detail()
+    ));
+    o.cov.clear();
+    o.bytes.clear();
 }
 
 /// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on
@@ -8595,7 +8644,43 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
 /// A function that calls itself is proved by induction over the depth of recursion in the
 /// same way: its recursive calls are events, assumed to compute what the source function
 /// computes, which is what the proof establishes (partial correctness, as for loops).
+///
+/// A result that relied on a build fact the image does not record, read the way that asks
+/// least of the binary (signed overflow undefined: no `-fwrapv`; floating-point
+/// contraction allowed; strict aliasing: see `BUILD_GUESSES`), is verified again with every
+/// such fact read the way that asks most (`-fwrapv`, `-ffp-contract=off`,
+/// `-fno-strict-aliasing`), and is the weaker of the two (`both_ways`).  The second reading's
+/// paths are the first's with the same values, and more: what the first excludes as
+/// undefined, or lets the binary compute otherwise, the second gives one meaning.  So what
+/// proves the second proves every combination of the readings, and where it does, nothing is
+/// assumed of the build.  (Every verification goes through here, whatever it is part of.)
 fn verify_following(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    follow: &[u32],
+) -> FuncOutcome {
+    let mut o = verify_following_once(prog, image, env, fid, opts, follow);
+    let guessed: Vec<&(&'static str, u8, &'static str, &'static str)> = (BUILD_GUESSES.iter())
+        .filter(|g| o.report.assumes.iter().any(|a| a == g.0))
+        .collect();
+    if matches!(o.report.status, Status::Proved | Status::Bounded(_)) && !guessed.is_empty() {
+        // (All of them, whichever the first proof relied on: a build may have been made
+        // with every one of them so, and the second proof then meets no other guess.)
+        let bits = BUILD_GUESSES.iter().fold(0, |b, g| b | g.1);
+        let again =
+            crate::c::exec::under_strictest(bits, || verify_following_once(prog, image, env, fid, opts, follow));
+        let first: Vec<&str> = guessed.iter().map(|g| g.2).collect();
+        let other: Vec<&str> = guessed.iter().map(|g| g.3).collect();
+        let all: Vec<&str> = BUILD_GUESSES.iter().map(|g| g.0).collect();
+        both_ways(&mut o, again, &all, &first.join(" and "), &other.join(" and "));
+    }
+    o
+}
+
+fn verify_following_once(
     prog: &Program,
     image: &Image,
     env: &CEnv,
@@ -10002,10 +10087,11 @@ fn verify_attempt(
     MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
     ORDER_SEEN.with(|m| m.set(m.get() | ctx.order_seen));
     CONTRACT_SEEN.with(|m| m.set(m.get() | ctx.contract_seen));
-    if let Some(mode) = ctx.contract_used
-        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
-    {
-        out.report.assumes.push(contraction_assumption(mode));
+    if ctx.contract_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(CONTRACTION_GUESS.into());
+    }
+    if ctx.aliasing_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(ALIASING_GUESS.into());
     }
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
