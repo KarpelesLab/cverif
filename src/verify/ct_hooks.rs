@@ -202,7 +202,7 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
                 public.push(ct.public_words(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
             }
         }
-        if !ct.call_body(ctx, m.at, name, &vals, nparams, memory, &public) {
+        if !ct.call_body_public(ctx, m.at, name, &vals, nparams, memory, &public) {
             return;
         }
         pointees = ct.last_pointees().to_vec();
@@ -681,7 +681,7 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
 }
 
 /// The functions a call giving them secrets checks as constant time (see
-/// [`crate::ct::Checker::call_body`]): those of the source whose code is in the image and is
+/// [`crate::ct::Checker::call_body_public`]): those of the source whose code is in the image and is
 /// verified against it, by name with their number of parameters.  Not: a routine written in
 /// assembly, one the linker may replace (weak) or that is not part of this image, and a name
 /// that several functions share (which one a call reaches is not told by the name).

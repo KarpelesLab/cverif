@@ -875,7 +875,7 @@ struct Cut {
     ct_fail_world: bool,
     /// Constant time: what was secret at the arrivals seen so far, joined (symbols, memory
     /// snapshots, places of memory: see `ct::Checker::arrived`), and the join the steps of the
-    /// current round started from (see `ct::Checker::begin_step`).  A round in which the
+    /// current round started from (see `ct::Checker::begin_step_from`).  A round in which the
     /// arrivals took more as secret than its steps started with proves nothing.
     ct_seen: crate::ct::Secrets,
     ct_start: crate::ct::Secrets,
@@ -7161,7 +7161,7 @@ fn ct_step(ctx: &mut Ctx, job: &Job, cut: &Cut) {
         fresh.push(ctx.named_sym(&format!("{tag}.fpflag.{f}"), 1));
     }
     let world = (!cut.world_same && cut.ct_world).then(|| fresh_epoch(cut));
-    ct.borrow_mut().begin_step(ctx, &fresh, world, &cut.ct_start);
+    ct.borrow_mut().begin_step_from(ctx, &fresh, world, &cut.ct_start);
 }
 
 /// Is location `i` of the source (`m`: of the machine code) one whose value at the start of a
@@ -9440,7 +9440,7 @@ fn rounds(
                 changed = true;
             }
             // An arrival of a step took more as secret than the steps started with: the
-            // steps again from the larger join (see `ct::Checker::begin_step`).
+            // steps again from the larger join (see `ct::Checker::begin_step_from`).
             if stepped && !cut.ct_start.covers(&cut.ct_seen) {
                 changed = true;
             }

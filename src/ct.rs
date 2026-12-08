@@ -17,7 +17,7 @@
 //!    the parameters receiving them, or to `memcpy`/`memmove`/`memset` (contents only), and
 //!    leaves no secret in memory the callee can read unless the callee is constant time with
 //!    all of memory secret.  A callee whose code is in the image is checked for exactly that,
-//!    with the secrets the call gives it (see [`Checker::call_body`]; the driver checks it,
+//!    with the secrets the call gives it (see [`Checker::call_body_public`]; the driver checks it,
 //!    `verify::ct_hooks::ct_auto`).
 //!
 //! "Independent" is proved exactly, by self-composition: a second copy of every secret input
@@ -981,7 +981,7 @@ impl Spec {
     }
 
     /// The number of parameters of `name` if it is a function a call giving it secrets checks
-    /// as constant time (see [`Checker::call_body`]).
+    /// as constant time (see [`Checker::call_body_public`]).
     pub fn body(&self, name: &str) -> Option<usize> {
         self.bodies.as_ref()?.get(name).copied()
     }
@@ -1352,7 +1352,7 @@ pub struct Checker {
     pub dirty_params: BTreeSet<usize>,
     /// The parameter (position) each symbol of `bases` stands for.
     base_params: HashMap<T, usize>,
-    /// What the last [`Checker::call_body`] marked as pointing to secret memory, by argument.
+    /// What the last [`Checker::call_body_public`] marked as pointing to secret memory, by argument.
     last_pointees: Vec<bool>,
     /// Functions declared not to return that the code calls after a branch on a condition
     /// that may depend on the secrets (see [`Checker::fatal_condition`]): the claim is for
@@ -1402,7 +1402,7 @@ const SHADOW_MEM: u32 = 0xc000_0000;
 
 /// What is secret at the arrivals at a loop's cut point, joined over all of them (see
 /// [`Checker::arrived`]): the state a loop step from there starts in (see
-/// [`Checker::begin_step`]).
+/// [`Checker::begin_step_from`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Secrets {
@@ -2156,6 +2156,25 @@ impl Checker {
         passed
     }
 
+    /// A call to `callee` as [`Checker::call_body_public`] with no word behind any argument
+    /// known to hold a public value: with `memory`, the callee is checked with every byte of
+    /// memory secret (the strictest check, and what this did before `public` was added).
+    #[deprecated(
+        since = "0.1.9",
+        note = "use `call_body_public`, which takes the public words behind each argument"
+    )]
+    pub fn call_body(
+        &mut self,
+        ctx: &mut Ctx,
+        at: u32,
+        callee: &str,
+        args: &[T],
+        nparams: usize,
+        memory: bool,
+    ) -> bool {
+        self.call_body_public(ctx, at, callee, args, nparams, memory, &[])
+    }
+
     /// A call to `callee`, a function whose code is in the image and has `nparams` parameters:
     /// what the call gives it is recorded (see [`Need`]) instead of being required to be
     /// public, and the result rests on `callee` being constant time for that.  `memory`: the
@@ -2183,7 +2202,7 @@ impl Checker {
     /// values (see [`Checker::public_words`]): the callee is checked with every byte of memory
     /// secret but those.
     #[allow(clippy::too_many_arguments)]
-    pub fn call_body(
+    pub fn call_body_public(
         &mut self,
         ctx: &mut Ctx,
         at: u32,
@@ -2486,7 +2505,7 @@ impl Checker {
         self.refresh(ctx);
     }
 
-    /// A call to a function whose code is checked here (see [`Checker::call_body`]) was
+    /// A call to a function whose code is checked here (see [`Checker::call_body_public`]) was
     /// given secrets, and the function is taken not to leave secrets in memory: what it
     /// returns (`results`) is secret, memory is not (unless it was already).
     ///
@@ -2635,7 +2654,7 @@ impl Checker {
     }
 
     /// The path arrives at a loop's cut point: add what is secret here to `seen`, the join of
-    /// the arrivals there (see [`Checker::begin_step`]).
+    /// the arrivals there (see [`Checker::begin_step_from`]).
     pub fn arrived(&self, seen: &mut Secrets) {
         seen.secret.extend(self.secret.iter().copied());
         seen.epochs.extend(self.epochs.iter().copied());
@@ -2643,6 +2662,19 @@ impl Checker {
             seen.from = Some(seen.from.map_or(f, |g| g.min(f)));
         }
         seen.footprint.extend(self.footprint.iter().copied());
+    }
+
+    /// A loop step as [`Checker::begin_step_from`] with nothing taken as secret at the
+    /// arrivals beyond the entry's.  This is what a step started from before the arrivals
+    /// were joined, and it is not enough for a secret that reaches the loop from code before
+    /// it (a call's result or memory a call made secret): callers must use
+    /// [`Checker::begin_step_from`] with the join of the arrivals ([`Checker::arrived`]).
+    #[deprecated(
+        since = "0.1.9",
+        note = "use `begin_step_from` with the join of what the arrivals at the cut point took as secret; without it a secret from before the loop is missed"
+    )]
+    pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>) {
+        self.begin_step_from(ctx, fresh, world, &Secrets::default())
     }
 
     /// A loop step starts from an arbitrary state of the loop relation, in which the symbols
@@ -2666,7 +2698,7 @@ impl Checker {
     /// larger join), so that in the round that proves the loop, every state the relation
     /// admits at every arrival is covered by what the steps took as secret.  Taking more as
     /// secret than an arrival did only adds obligations.
-    pub fn begin_step(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>, start: &Secrets) {
+    pub fn begin_step_from(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>, start: &Secrets) {
         self.provisional = true;
         self.failing = false;
         self.steps = true;
