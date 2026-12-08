@@ -100,11 +100,10 @@ pub(super) fn ct_value_results(ctx: &mut Ctx, ct: &mut Checker, k: usize, wide: 
     ct.value_results(ctx, &results);
 }
 
-/// May the callee of `ev` read secrets in memory: what this function stored in memory, where
-/// the callee can find it (world memory, and the local objects whose addresses it may know),
-/// or memory a call it gave secrets to may have left them in (see
-/// `ct::Checker::secret_in_memory`).
-fn secret_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) -> bool {
+/// What the callee of `ev` can read in memory that this function may have put there: the
+/// stores to world memory (address and value), and the contents of the local objects whose
+/// addresses it may know.
+fn memory_view(m: &Machine, ev: &Event) -> (Vec<(T, T)>, Vec<T>) {
     let writes: Vec<(T, T)> = (m.mem.world.iter().chain(&ev.writes))
         .filter(|w| w.havoc.is_none())
         .map(|w| (w.addr, w.val))
@@ -116,7 +115,23 @@ fn secret_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) ->
             contents.extend(d.log.iter().filter(|w| w.havoc.is_none()).map(|w| w.val));
         }
     }
+    (writes, contents)
+}
+
+/// May the callee of `ev` read secrets in memory: what this function stored in memory, where
+/// the callee can find it (world memory, and the local objects whose addresses it may know),
+/// or memory a call it gave secrets to may have left them in (see
+/// `ct::Checker::secret_in_memory`).
+fn secret_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) -> bool {
+    let (writes, contents) = memory_view(m, ev);
     ct.secret_in_memory(ctx, &writes, &contents)
+}
+
+/// Where the callee of `ev` may read secrets in memory (see `secret_in_memory`): only in these
+/// words at fixed addresses, or anywhere (`None`); see `ct::Checker::secret_words_in_memory`.
+fn secret_words_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Event) -> Option<BTreeSet<u32>> {
+    let (writes, contents) = memory_view(m, ev);
+    ct.secret_words_in_memory(ctx, &writes, &contents)
 }
 
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
@@ -220,9 +235,22 @@ pub(super) fn ct_event(
         // A function whose code is here: checked as constant time for what it is given.
         // (With secrets in memory, all of memory is secret for it but the words behind its
         // pointer arguments, up to the size of what its parameter points to, that hold public
-        // values here: see `ct::Checker::public_words`.)
+        // values here: see `ct::Checker::public_words`.  Or, where the secrets in memory can
+        // only be at fixed places, only those words: see
+        // `ct::Checker::secret_words_in_memory`.)
+        let places = if memory {
+            secret_words_in_memory(ctx, ct, m, ev)
+        } else {
+            None
+        };
+        let (all, places) = match places {
+            Some(p) => (false, p),
+            None => (memory, BTreeSet::new()),
+        };
         let mut public = Vec::new();
-        if memory && let Some(fid) = body_of(job.prog, job.env, name) {
+        if (all || !places.is_empty())
+            && let Some(fid) = body_of(job.prog, job.env, name)
+        {
             let f = &job.prog.funcs[fid as usize];
             for (i, &v) in vals.iter().enumerate().take(nparams) {
                 let n = (f.ty.params.get(i).copied())
@@ -233,7 +261,7 @@ pub(super) fn ct_event(
                 public.push(ct.public_words(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
             }
         }
-        if !ct.call_body_public(ctx, m.at, name, &vals, nparams, memory, &public) {
+        if !ct.call_body_places(ctx, m.at, name, &vals, nparams, all, &public, &places) {
             return;
         }
         pointees = ct.last_pointees().to_vec();

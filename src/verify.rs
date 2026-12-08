@@ -11456,7 +11456,10 @@ fn library_routine(
                         ..Default::default()
                     })
                     .collect();
-                let need = crate::ct::Need { marks, memory: false };
+                let need = crate::ct::Need {
+                    marks,
+                    ..Default::default()
+                };
                 let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
                 Some(std::sync::Arc::new(spec.with_callees(&need)))
             }
@@ -11469,7 +11472,7 @@ fn library_routine(
                         };
                         lib.funcs[fid].ty.params.len()
                     ],
-                    memory: false,
+                    ..Default::default()
                 };
                 let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
                 Some(std::sync::Arc::new(spec.with_callees(&need)))

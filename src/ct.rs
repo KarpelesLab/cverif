@@ -227,13 +227,21 @@ impl Mark {
 pub struct Need {
     pub marks: Vec<Mark>,
     pub memory: bool,
+    /// Without [`Need::memory`]: the 4-byte words of memory, by address (a multiple of 4),
+    /// that may hold secrets the callers left there at fixed places (see
+    /// [`Checker::secret_words_in_memory`]); the callee is checked with those words secret in
+    /// every snapshot of memory, and the rest of memory as public as for a call that left no
+    /// secret in memory.  At most [`PLACE_WORDS`] of them; beyond, [`Need::memory`].  (The
+    /// marks' [`Mark::public_words`] then hold the words behind each parameter the call
+    /// showed to be public, for a union with a need of all of memory.)
+    pub places: BTreeSet<u32>,
 }
 
 impl Need {
     /// The words public behind parameter `i` (see [`Mark::public_words`]): all of them where
     /// memory is not secret.
     fn public_words(&self, i: usize) -> u64 {
-        if self.memory {
+        if self.memory || !self.places.is_empty() {
             self.marks.get(i).map_or(0, |m| m.public_words)
         } else {
             u64::MAX
@@ -241,14 +249,20 @@ impl Need {
     }
 
     /// Add what `o` gives.  (With memory secret, a word stays public only where both say
-    /// so.)
+    /// so; secret only at places, at the places of either, or all of memory past
+    /// [`PLACE_WORDS`] of them.)
     pub fn union(&mut self, o: &Need) {
         if self.marks.len() < o.marks.len() {
             self.marks.resize(o.marks.len(), Mark::default());
         }
-        let memory = self.memory || o.memory;
+        let mut places: BTreeSet<u32> = self.places.union(&o.places).copied().collect();
+        let memory = self.memory || o.memory || places.len() > PLACE_WORDS as usize;
+        if memory {
+            places.clear();
+        }
+        let words = memory || !places.is_empty();
         for i in 0..self.marks.len() {
-            let public = if memory {
+            let public = if words {
                 self.public_words(i) & o.public_words(i)
             } else {
                 0
@@ -260,6 +274,7 @@ impl Need {
             m.public_words = public;
         }
         self.memory = memory;
+        self.places = places;
     }
 
     /// Is everything `o` gives secret here as well?
@@ -268,13 +283,18 @@ impl Need {
             && (o.marks.iter().enumerate()).all(|(i, &n)| self.marks.get(i).copied().unwrap_or_default().covers(n))
             && (!self.memory
                 || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
+            && (self.memory || o.places.is_subset(&self.places))
     }
 
     /// Nothing secret.
     pub fn is_empty(&self) -> bool {
-        !self.memory && self.marks.iter().all(|m| !m.value && !m.pointee)
+        !self.memory && self.places.is_empty() && self.marks.iter().all(|m| !m.value && !m.pointee)
     }
 }
+
+/// Most words of memory at fixed addresses a call shows to be all that may hold secrets in
+/// memory (see [`Need::places`]); a call with more checks its callee with all of memory secret.
+pub const PLACE_WORDS: u32 = 256;
 
 /// Most words behind a pointer argument a call shows to be public to a callee checked with all
 /// of memory secret (see [`Mark::public_words`]).
@@ -292,6 +312,9 @@ pub struct Spec {
     funcs: HashMap<String, Vec<Mark>>,
     /// Functions checked with every byte of memory secret (see [`Need`]).
     memory: HashSet<String>,
+    /// Functions checked with the words of memory at these addresses secret (see
+    /// [`Need::places`]), and not in `memory`.
+    places: HashMap<String, BTreeSet<u32>>,
     /// Functions with code in the image that may leave secrets in memory (see
     /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
     dirty: HashSet<String>,
@@ -943,6 +966,7 @@ impl Spec {
             timing: Timing::of(&image.profile),
             funcs,
             memory: HashSet::new(),
+            places: HashMap::new(),
             dirty: HashSet::new(),
             dirty_params: HashMap::new(),
             dirty_extents: HashMap::new(),
@@ -979,6 +1003,7 @@ impl Spec {
         Some(Need {
             marks,
             memory: self.memory.contains(name),
+            places: self.places.get(name).cloned().unwrap_or_default(),
         })
     }
 
@@ -1110,11 +1135,14 @@ impl Spec {
             let mut have = Need {
                 marks: std::mem::take(marks),
                 memory: s.memory.contains(name),
+                places: s.places.remove(name).unwrap_or_default(),
             };
             have.union(n);
             *marks = have.marks;
-            if n.memory {
+            if have.memory {
                 s.memory.insert(name.clone());
+            } else if !have.places.is_empty() {
+                s.places.insert(name.clone(), have.places);
             }
         }
         s
@@ -1184,6 +1212,7 @@ impl Spec {
             entry_public: HashMap::new(),
             footprint: Vec::new(),
             entry_world: false,
+            entry_places: Vec::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -1259,6 +1288,16 @@ impl Spec {
         // function reads from memory it was not given (world memory from the entry on) is secret.
         if self.memory.contains(&*f.name) {
             c.entry_world = true;
+        } else if let Some(words) = self.places.get(&*f.name) {
+            // Checked for callers that left secrets in memory only at these words: they are
+            // secret in every snapshot (see `Checker::meets_entry_places`), as runs of bytes.
+            for &w in words {
+                let (lo, hi) = (w as u64, w as u64 + 4);
+                match c.entry_places.last_mut() {
+                    Some(r) if r.1 == lo => r.1 = hi,
+                    _ => c.entry_places.push((lo, hi)),
+                }
+            }
         }
         c.entry = (c.secret.clone(), c.epochs.clone(), c.from);
         c.refresh(ctx);
@@ -1603,6 +1642,10 @@ pub struct Checker {
     /// what the function itself stores or a call leaves public (see
     /// [`Checker::load_secret_undeclared`]).
     entry_world: bool,
+    /// Checked for callers that left secrets in memory only at fixed places ([`Need::places`]):
+    /// those bytes, as ranges [start, end) of addresses, secret in every snapshot (see
+    /// [`Checker::meets_entry_places`]).
+    entry_places: Vec<(u64, u64)>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -2075,6 +2118,9 @@ impl Checker {
         // in any snapshot of memory, see `Checker::entry_public_at`; the places of `footprint`
         // below are secret all the same.)
         if self.entry_world && !self.entry_public_at(ctx, m, a, size) {
+            return true;
+        }
+        if self.meets_entry_places(ctx, a, size) {
             return true;
         }
         if (self.footprint.iter().enumerate())
@@ -3002,9 +3048,34 @@ impl Checker {
         memory: bool,
         public: &[u64],
     ) -> bool {
+        self.call_body_places(ctx, at, callee, args, nparams, memory, public, &BTreeSet::new())
+    }
+
+    /// [`Checker::call_body_public`], where (without `memory`) the callee may find secrets in
+    /// memory at the 4-byte words `places` (by address, see
+    /// [`Checker::secret_words_in_memory`]) and nowhere else but secret memory: it is checked
+    /// with those words secret ([`Need::places`]).  `public[i]` then holds the words behind
+    /// argument `i` that hold public values, as with `memory` (for a union with a need of all
+    /// of memory, see [`Need::union`]).  More than [`PLACE_WORDS`] places: as `memory`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_body_places(
+        &mut self,
+        ctx: &mut Ctx,
+        at: u32,
+        callee: &str,
+        args: &[T],
+        nparams: usize,
+        memory: bool,
+        public: &[u64],
+        places: &BTreeSet<u32>,
+    ) -> bool {
+        let memory = memory || places.len() > PLACE_WORDS as usize;
+        let places = if memory { BTreeSet::new() } else { places.clone() };
+        let words = memory || !places.is_empty();
         let mut need = Need {
             marks: vec![Mark::default(); nparams],
             memory,
+            places,
         };
         // (Secret memory given for a parameter whose memory is declared public is a violation
         // of this call, `arg_declared_public`: the callee is not checked for it.)
@@ -3020,7 +3091,7 @@ impl Checker {
             need.marks[i] = Mark {
                 value: !self.independent(ctx, v),
                 pointee: !declared.contains(&i) && self.points_secret(ctx, v),
-                public_words: if memory { public.get(i).copied().unwrap_or(0) } else { 0 },
+                public_words: if words { public.get(i).copied().unwrap_or(0) } else { 0 },
             };
         }
         self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
@@ -3143,14 +3214,121 @@ impl Checker {
     /// in secret memory (where a pointer marked secret shows it).  `contents`: other values the
     /// callee can read (the contents of the local objects whose addresses it can know).
     pub fn secret_in_memory(&mut self, ctx: &mut Ctx, writes: &[(T, T)], contents: &[T]) -> bool {
-        // (Including a snapshot made secret by a loop step that stores secrets.)
-        if self.world_secret() || !self.epochs.is_empty() || !self.footprint.is_empty() {
+        // (Including a snapshot made secret by a loop step that stores secrets, and the places
+        // this function's callers left secrets at.)
+        if self.world_secret() || !self.epochs.is_empty() || !self.footprint.is_empty() || !self.entry_places.is_empty()
+        {
             return true;
         }
         writes
             .iter()
             .any(|&(a, v)| self.mentions(ctx, v) && !self.points_secret(ctx, a))
             || contents.iter().any(|&v| self.mentions(ctx, v))
+    }
+
+    /// Where a callee may find secrets in memory (the same `writes` and `contents` as for
+    /// [`Checker::secret_in_memory`]): `Some(words)` when they can only be in these 4-byte
+    /// words of memory at fixed addresses (by address; empty where memory holds none),
+    /// `None` when they may be anywhere (the callee is then checked with all of memory secret,
+    /// [`Need::memory`]).  The words cover the places of `footprint`, the bytes of `writes`
+    /// of a value that depends on the secrets outside secret memory, and the places this
+    /// function's own callers left secrets at (`entry_places`); each must be at a fixed
+    /// address, or at one the path condition encloses in a range from a fixed address (see
+    /// [`enclose`]), itself independent of the secrets.  At most [`PLACE_WORDS`] words.
+    ///
+    /// Soundness.  The bytes of memory that may differ between two runs of this function on
+    /// the same path, at the call, are the ones [`Checker::secret_in_memory`] looks at: those of
+    /// secret memory (told by their address, in the callee as here: a secret object, or
+    /// memory behind a pointer argument the call marks), those of a snapshot secret as a whole
+    /// (`from`, `entry_world`, `epochs`: then `None`), those of the local objects whose
+    /// addresses the callee may know (`contents`: `None` if any mentions a secret, their
+    /// addresses being the frame's, which the callee does not see as fixed), the places of
+    /// `footprint` (secret values stored before an earlier call, kept for every later
+    /// snapshot), the places of `entry_places` (secret in every snapshot) and the bytes the
+    /// function stored since the last snapshot (`writes`; a store of a value that depends on
+    /// no secret leaves the same byte in both runs, at the same address: its address is
+    /// checked independent of the secrets).  A place whose address is not a constant (or a
+    /// constant plus terms the path condition bounds, with every byte the store may reach
+    /// covered) gives `None`; so does a place whose address mentions a secret, which the two
+    /// runs may put at different bytes.  So every byte outside the words returned holds the
+    /// same value in both runs, or is secret memory, and the callee checked with these words
+    /// secret (and secret memory secret) is given inputs it treats as equal in both runs.
+    pub fn secret_words_in_memory(
+        &mut self,
+        ctx: &mut Ctx,
+        writes: &[(T, T)],
+        contents: &[T],
+    ) -> Option<BTreeSet<u32>> {
+        if self.world_secret() || !self.epochs.is_empty() || contents.iter().any(|&v| self.mentions(ctx, v)) {
+            return None;
+        }
+        let mut words: BTreeSet<u32> = BTreeSet::new();
+        let add = |lo: u64, hi: u64, words: &mut BTreeSet<u32>| -> Option<()> {
+            if hi > 1 << 32 || lo >= hi {
+                return (lo == hi).then_some(());
+            }
+            let (first, last) = (lo / 4, (hi - 1) / 4);
+            if last - first >= PLACE_WORDS as u64 {
+                return None;
+            }
+            words.extend((first..=last).map(|j| (4 * j) as u32));
+            (words.len() <= PLACE_WORDS as usize).then_some(())
+        };
+        for &(lo, hi) in &self.entry_places {
+            add(lo, hi, &mut words)?;
+        }
+        let mut places: Vec<(T, u32)> = (self.footprint.iter()).map(|&(_, a, n)| (a, n)).collect();
+        for &(a, v) in writes {
+            if self.mentions(ctx, v) && !self.points_secret(ctx, a) {
+                places.push((a, ctx.tm.width(v) as u32 / 8));
+            }
+        }
+        for (a, n) in places {
+            if ctx.tm.width(a) != 32 || self.mentions(ctx, a) {
+                return None;
+            }
+            if let Some(k) = ctx.tm.as_const(a) {
+                add(k, k + n as u64, &mut words)?;
+                continue;
+            }
+            // (A constant plus terms the path condition bounds.)
+            let (_, k) = ctx.tm.linear(a);
+            let k = k as u32 as u64;
+            let base = ctx.tm.konst(32, k);
+            let size = ctx.tm.konst(32, n as u64);
+            let (lo, hi) = enclose(ctx, a, base, size, 4 * PLACE_WORDS as u64)?;
+            add(k + lo, k + hi, &mut words)?;
+        }
+        Some(words)
+    }
+
+    /// May the load of `size` bytes at `a` meet the places this function's callers left
+    /// secrets at (`entry_places`, see [`Need::places`])?  Unless the address is a constant,
+    /// or a constant plus terms with factors whose bounds (see [`crate::term::Terms::ubound`])
+    /// keep the sum below 2^32, and its range then meets none of them, it may.
+    ///
+    /// Soundness.  The range is [`k`, `k + sum of factor * bound`]: every value the address
+    /// takes, the sum not wrapping around (each term at most its bound, each factor counted as
+    /// the unsigned number it is).  A load whose bytes lie outside every place reads memory
+    /// the callers left as public as a function checked with no memory secret takes it to be.
+    fn meets_entry_places(&self, ctx: &Ctx, a: T, size: u32) -> bool {
+        if self.entry_places.is_empty() {
+            return false;
+        }
+        if ctx.tm.width(a) != 32 {
+            return true;
+        }
+        let (terms, k) = ctx.tm.linear(a);
+        let k = k as u32 as u128;
+        let mut hi = k;
+        for &(t, c) in &terms {
+            hi += (c as u32 as u128) * ctx.tm.ubound(t, 0) as u128;
+            if hi > u32::MAX as u128 {
+                return true;
+            }
+        }
+        let (lo, end) = (k as u64, hi as u64 + size as u64);
+        self.entry_places.iter().any(|&(plo, phi)| lo < phi && plo < end)
     }
 
     /// The call to `callee` at `at`, which reads memory that may hold secrets (see

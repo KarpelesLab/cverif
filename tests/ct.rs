@@ -2187,3 +2187,98 @@ fn path_fixed_values() {
         "{out}"
     );
 }
+
+// ----- secrets left in memory at fixed places (`ct_places.c`, #114) ----------------------------
+
+/// A caller that stores a secret into a global at a fixed address (`buf[40] = len`) gives its
+/// callee secrets in memory only at that word: the callee reads every other global as public
+/// (`name` on the UI language `lang`, `next` on `buf[44]`), to any depth (`mid_ok`), as for a
+/// secret stored into a local (`f3`).  The callees that read the secret word stay violations:
+/// directly, through a pointer parameter, through a pointer loaded from memory, at an index
+/// they cannot bound, and one level down (`mid`, where `name` stays constant time).  A secret
+/// stored at an address that depends on the secrets leaves no fixed place: `name` is then
+/// checked with all of memory secret.  With and without section anchors.
+#[test]
+fn secrets_at_fixed_places() {
+    if !GCC.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_places.c");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    let os = |s: &Path| s.as_os_str().to_owned();
+    for anchors in ["-fsection-anchors", "-fno-section-anchors"] {
+        let obj = GCC
+            .try_compile_flags(&src, "cortex-m4", "-O2", &[], &[anchors])
+            .expect("compile");
+        let elf = dir.join(format!("ct_places{anchors}-{}.elf", std::process::id()));
+        tool(
+            "arm-none-eabi-gcc",
+            &[
+                "-mthumb".as_ref(),
+                "-mcpu=cortex-m4".as_ref(),
+                "-nostdlib".as_ref(),
+                "-Wl,-Ttext=0x8000".as_ref(),
+                "-Wl,-e,_start".as_ref(),
+                "-o".as_ref(),
+                &os(&elf),
+                &os(&obj),
+            ],
+        );
+        let go = |f: &str, others: &[&str]| -> String {
+            let mut v: Vec<std::ffi::OsString> = vec!["--cpu".into(), "cortex-m4".into(), os(&elf), os(&src)];
+            for o in std::iter::once(&f).chain(others) {
+                v.extend(["--only".into(), (*o).into()]);
+            }
+            v.extend(["--constant-time".into(), format!("{f}:0").into()]);
+            let refs: Vec<&std::ffi::OsStr> = v.iter().map(|s| s.as_os_str()).collect();
+            run_cverif(&refs).1
+        };
+        let ct = |out: &str, f: &str| {
+            let l = line_for(out, f);
+            assert!(
+                l.starts_with("PROVED") && l.contains("[constant time"),
+                "{anchors}: {f}\n{out}"
+            );
+        };
+        let leak = |out: &str, f: &str| {
+            assert!(line_for(out, f).starts_with("CT-VIOLATION"), "{anchors}: {f}\n{out}");
+        };
+        // The issue's case, and the next word of the buffer.
+        for (f, callees) in [
+            ("f1", &["name"][..]),
+            ("f3", &["name"]),
+            ("f_next", &["next"]),
+            ("f_mid_ok", &["mid_ok", "next", "name"]),
+        ] {
+            let out = go(f, callees);
+            ct(&out, f);
+            for c in callees {
+                assert!(line_for(&out, c).starts_with("PROVED"), "{anchors}: {c}\n{out}");
+            }
+        }
+        // Mutants: the secret word read.
+        for (f, callee) in [
+            ("m_direct", "leak_direct"),
+            ("m_ptr", "leak_ptr"),
+            ("m_loaded", "leak_loaded"),
+            ("m_index", "leak_index"),
+        ] {
+            let out = go(f, &[callee]);
+            leak(&out, callee);
+            leak(&out, f);
+            assert!(
+                out.contains(&format!("gives secrets to {callee}, which is not constant time")),
+                "{out}"
+            );
+        }
+        let out = go("m_mid", &["mid", "leak_direct", "name"]);
+        for f in ["m_mid", "mid", "leak_direct"] {
+            leak(&out, f);
+        }
+        ct(&out, "name");
+        // A secret stored at a secret address: all of memory secret for the callee.
+        let out = go("m_secret_addr", &["name"]);
+        leak(&out, "m_secret_addr");
+        leak(&out, "name");
+    }
+}

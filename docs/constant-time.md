@@ -266,6 +266,14 @@ values in the caller's memory at the call stay public for the helper, word by wo
 a hash context beside a padded key, or to a buffer next to secret bytes, gives the helper secret
 only the words the caller holds as secret.  Those words stay public for the helper after its
 own calls and across its loops, unless a call or an iteration may store a secret there.
+Where every secret the caller left in memory is at a fixed address (a global object written at
+a constant index, or at an index the path bounds), the helper is not checked with all of
+memory secret but with those words secret (up to 256 of them), every other global public: a
+helper that reads a UI language or a busy flag after its caller stored a secret into a buffer
+is not reported for it, and one that reads the buffer's secret word (directly, through a
+pointer, or through an index it cannot bound) still is.  A secret stored at an address that
+depends on the secrets, or into a local object the helper can reach, still makes all of
+memory secret for it.
 The helper's own calls are checked the same way, to any depth; a recursive helper rests on
 itself, by induction on the depth of the calls.  A marked function given more than its marks
 name is checked for that too.  When the program has secret objects, a helper may read them
