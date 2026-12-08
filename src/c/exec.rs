@@ -1954,6 +1954,43 @@ fn static_ranges(
 type Holder = Option<(u32, u32)>;
 
 /// The local pointer an access path dereferences, if its pointer is one: `l->m`, `l[i]`.
+/// The alignment the address `ptr` computes is sure to have where it is the address of a
+/// member of a structure aligned below that member's type (`packed`), an element of such a
+/// member array, or within one (`s->v[i]` for an array `v` of a packed structure): the
+/// alignment of the structure, or of the member's offset in it if lower.  None where `ptr`
+/// is not formed so (then the type it points to gives the alignment).  GCC and clang make
+/// such an access through bytes, or as an unaligned one where the core has them: the
+/// expression, not its pointer type, tells them it may be misaligned, and so the source
+/// promises nothing more of it.  (A pointer to the member kept in a variable, or converted
+/// by a cast to another type, is an ordinary pointer of its type: an access through it
+/// promises the type's alignment, C11 6.3.2.3p7.)
+fn packed_bound(p: &Program, ptr: &Expr) -> Option<u32> {
+    match &ptr.kind {
+        EK::PtrAdd(b, _, scale) => packed_bound(p, b).map(|a| a.min(1 << scale.trailing_zeros().min(16))),
+        EK::Cast(x) if x.ty == ptr.ty => packed_bound(p, x),
+        EK::Addr(lv) => place_bound(p, lv),
+        _ => None,
+    }
+}
+
+/// The alignment the place of lvalue `lv` is sure to have, where its own type's alignment
+/// may say more than its container's (see `packed_bound`).
+fn place_bound(p: &Program, lv: &Expr) -> Option<u32> {
+    match &lv.kind {
+        EK::Member(c, off) => {
+            let outer = p.align_of(c.ty).min(place_bound(p, c).unwrap_or(u32::MAX)).max(1);
+            let at = if *off == 0 {
+                outer
+            } else {
+                outer.min(1 << off.trailing_zeros().min(16))
+            };
+            (at < p.align_of(lv.ty)).then_some(at).or_else(|| place_bound(p, c))
+        }
+        EK::Deref(ptr) => packed_bound(p, ptr),
+        _ => None,
+    }
+}
+
 fn root_local(ptr: &Expr) -> Option<u32> {
     let mut q = ptr;
     while let EK::Cast(x) | EK::PtrAdd(x, ..) = &q.kind {
@@ -6369,7 +6406,7 @@ impl<'a> CExec<'a> {
                 }
                 // Accessing an object through a pointer that is not suitably aligned for its
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
-                let align = p.align_of(e.ty);
+                let align = p.align_of(e.ty).min(packed_bound(p, ptr).unwrap_or(u32::MAX));
                 if align > 1 && align.is_power_of_two() {
                     let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
                     let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
@@ -7221,6 +7258,18 @@ impl<'a> CExec<'a> {
                 let wide = p.natural_align_of(e.ty) == 8;
                 let slot = size.div_ceil(4) * 4;
                 let area = ctx.region(cur).and_then(|b| self.va_areas.get(&b).map(|&v| (b, v)));
+                if area.is_none() {
+                    // A va_list from the caller points at a word of the argument word sequence
+                    // (the registers' save area or the stacked arguments, both on the
+                    // word-aligned stack): every value a va_list can be given (by `va_start`,
+                    // `va_copy` and `va_arg` itself, which moves it by whole words) is a
+                    // multiple of 4, and `va_arg` of any other is undefined (C11 7.16.1).  The
+                    // binary's word load of the argument (`ldm r1!, {r6}`) relies on it.
+                    let low = ctx.tm.extract(cur, 0, 2);
+                    let zero = ctx.tm.konst(2, 0);
+                    let ok = ctx.tm.eq(low, zero);
+                    ctx.assume(ok)?;
+                }
                 let at = if let Some((base, (start, words))) = area {
                     let (ts, c) = ctx.tm.linear(cur);
                     if ts.len() != 1 {

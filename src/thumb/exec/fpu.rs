@@ -186,7 +186,7 @@ impl Machine {
             // address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1), like LDM / STM.
             VfpOp::Ldr { vd, addr } => {
                 let (a, _) = self.address(ctx, addr)?;
-                if self.misaligned_word(ctx, a) {
+                if self.align_fault(ctx, a, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let lo = self.rd_mem(ctx, image, a, 4)?;
@@ -201,7 +201,7 @@ impl Machine {
             }
             VfpOp::Str { vd, addr } => {
                 let (a, _) = self.address(ctx, addr)?;
-                if self.misaligned_word(ctx, a) {
+                if self.align_fault(ctx, a, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let s = vd.first_single() as usize;
@@ -235,7 +235,7 @@ impl Machine {
                 } else {
                     base
                 };
-                if self.misaligned_word(ctx, start) {
+                if self.align_fault(ctx, start, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let s0 = first.first_single() as usize;

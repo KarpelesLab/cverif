@@ -4,7 +4,7 @@
 //! decided through [`Ctx::branch`], so a path forks exactly where the path
 //! condition does not determine the outcome.
 
-use super::arch::{Need, Profile};
+use super::arch::{Arch, Need, Profile};
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, Reg, Shift, SysOp, decode};
 use crate::image::Image;
 use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
@@ -147,6 +147,10 @@ pub struct Machine {
     pub profile: Profile,
     /// Why the last [`Exit::Trap`] happened when it was not a UDF: an instruction the core lacks.
     pub trap_why: Option<String>,
+    /// Where the last [`Exit::Trap`] was an access the path condition holds misaligned
+    /// though it does not fix its address: the condition that it is aligned (see
+    /// `align_fault`), which the source's later accesses may yet promise.
+    pub(crate) align_trap: Option<T>,
     /// Registers the code read before writing them since this machine started (bit per
     /// register), and those it has written.  Reads made outside the instruction semantics
     /// (arguments of a call, the result) are not recorded.
@@ -1089,6 +1093,14 @@ pub(crate) fn fp_absent(image: &Image) -> bool {
 
 impl Machine {
     pub fn new(ctx: &mut Ctx, entry: u32, regs: [T; 16]) -> Machine {
+        // The stack pointer is a multiple of 4 on every M-profile core, whoever ran before:
+        // its bits [1:0] are zero (ARMv6-M, ARMv7-M B1.4.1; ARMv8-M RES0).  Where the entry
+        // stack pointer is an input of its own, it is so (a push or pop does not fault, see
+        // `align_fault`); a caller that knows more (the procedure call standard's 8 bytes at a
+        // public interface) has said so already.
+        if matches!(ctx.tm.node(regs[13]), Node::Sym(_)) && ctx.tm.known_zero(regs[13], 0) & 3 != 3 {
+            ctx.tm.set_aligned(regs[13], 2);
+        }
         let n = ctx.named_sym("flag.n", 1);
         let z = ctx.named_sym("flag.z", 1);
         let c = ctx.named_sym("flag.c", 1);
@@ -1109,6 +1121,7 @@ impl Machine {
             fp_absent: false,
             profile: Profile::ANY,
             trap_why: None,
+            align_trap: None,
             first_reads: std::cell::Cell::new(0),
             written: 0,
             mem: Mem::default(),
@@ -2824,6 +2837,9 @@ impl Machine {
             }
             Op::Load { rt, size, signed, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
+                if self.align_fault(ctx, a, size, false)? {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let v = self.rd_mem(ctx, image, a, size)?;
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
@@ -2834,6 +2850,9 @@ impl Machine {
             }
             Op::Store { rt, size, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
+                if self.align_fault(ctx, a, size, false)? {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
                 let v = self.reg(ctx, rt);
                 let v = ctx.tm.trunc(v, size * 8);
                 self.sp_store = matches!(wb, Some((13, _)));
@@ -2848,7 +2867,7 @@ impl Machine {
                 let base = self.reg(ctx, rn);
                 let a = ctx.tm.add_const(base, imm as u64);
                 // (An exclusive access always faults where it is not aligned.)
-                if self.misaligned(ctx, a, size) {
+                if self.align_fault(ctx, a, size, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let v = self.rd_mem(ctx, image, a, size)?;
@@ -2866,7 +2885,7 @@ impl Machine {
             Op::StoreExcl { rd, rt, rn, imm, size } => {
                 let base = self.reg(ctx, rn);
                 let a = ctx.tm.add_const(base, imm as u64);
-                if self.misaligned(ctx, a, size) {
+                if self.align_fault(ctx, a, size, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 return self.store_exclusive(ctx, rd, rt, a, size);
@@ -2884,7 +2903,7 @@ impl Machine {
             Op::LoadAcq { rt, rn, size, excl } => {
                 let a = self.reg(ctx, rn);
                 // (These accesses always fault where they are not aligned.)
-                if self.misaligned(ctx, a, size) {
+                if self.align_fault(ctx, a, size, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let v = self.rd_mem(ctx, image, a, size)?;
@@ -2913,7 +2932,7 @@ impl Machine {
                 }
                 self.released = None;
                 let a = self.reg(ctx, rn);
-                if self.misaligned(ctx, a, size) {
+                if self.align_fault(ctx, a, size, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let Some(rd) = status else {
@@ -2926,7 +2945,7 @@ impl Machine {
             }
             Op::LoadDual { rt, rt2, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
-                if self.misaligned_word(ctx, a) {
+                if self.align_fault(ctx, a, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let a2 = ctx.tm.add_const(a, 4);
@@ -2941,7 +2960,7 @@ impl Machine {
             }
             Op::StoreDual { rt, rt2, addr } => {
                 let (a, wb) = self.address(ctx, addr)?;
-                if self.misaligned_word(ctx, a) {
+                if self.align_fault(ctx, a, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let a2 = ctx.tm.add_const(a, 4);
@@ -2964,7 +2983,7 @@ impl Machine {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
                 let base = ctx.settle(base)?;
-                if self.misaligned_word(ctx, base) {
+                if self.align_fault(ctx, base, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let start = if before {
@@ -3003,7 +3022,7 @@ impl Machine {
                 let n = regs.count_ones() as u64;
                 let base = self.reg(ctx, rn);
                 let base = ctx.settle(base)?;
-                if self.misaligned_word(ctx, base) {
+                if self.align_fault(ctx, base, 4, true)? {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let start = if before {
@@ -3956,11 +3975,6 @@ impl Machine {
         }
     }
 
-    /// Is `addr` known not to be a multiple of four?  LDRD/STRD and LDM/STM/PUSH/POP fault on
-    /// such an address whatever CCR.UNALIGN_TRP says (ARMv7-M A3.2.1; ARMv6-M and ARMv8-M
-    /// likewise), so executing one is a trap, not an access.  Only constant addresses and
-    /// constant offsets from the (8-byte aligned) entry stack pointer are decided here.
-    /// `addr` is known not to be a multiple of `size`.
     /// The store of a store-exclusive (STREX, STLEX) at `a`: made where the monitor marks
     /// that address and size; `rd` = 0 if it stored, 1 if not.
     fn store_exclusive(&mut self, ctx: &mut Ctx, rd: Reg, rt: Reg, a: T, size: u8) -> R<Flow> {
@@ -3984,14 +3998,92 @@ impl Machine {
         Ok(self.set(rd, v))
     }
 
-    fn misaligned(&self, ctx: &mut Ctx, addr: T, size: u8) -> bool {
-        let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
-        v.is_some_and(|v| v & (size as u64 - 1) != 0)
-    }
-
-    fn misaligned_word(&self, ctx: &mut Ctx, addr: T) -> bool {
-        let v = ctx.tm.as_const(addr).or_else(|| ctx.tm.const_diff(addr, self.sp0));
-        v.is_some_and(|v| v & 3 != 0)
+    /// Does the access of an instruction at `addr`, which must be a multiple of `align` (a
+    /// power of two) for the instruction not to fault, fault on this path?  Forks the path
+    /// where the path condition does not decide it: the misaligned way is a trap (a
+    /// UsageFault or, on ARMv6-M, a HardFault), which the source must then make too.
+    ///
+    /// Which accesses fault where (ARMv7-M A3.2.1, ARMv6-M A3.2, ARMv8-M B6.3, "Alignment
+    /// behavior"): LDM, STM, PUSH, POP, LDRD, STRD, the exclusive and acquire / release
+    /// accesses and the floating-point loads and stores fault at an address that is not a
+    /// multiple of their element size on every M-profile core (`always`).  A halfword or word
+    /// LDR, STR, LDRH, STRH (`always` false) faults on ARMv6-M and ARMv8-M Baseline, which
+    /// have no unaligned access at all, and on ARMv7-M and ARMv8-M Mainline where
+    /// CCR.UNALIGN_TRP is set.  The image's build attributes may say that its code makes
+    /// such accesses (`Profile::unaligned`, `Tag_CPU_unaligned_access`, which GCC and clang
+    /// record unless `-mno-unaligned-access`): they declare a core that makes them, as they
+    /// declare its architecture, and the access does not fault there.  Nothing else in the
+    /// image shows that bit: it resets to 0, but start-up code, a boot loader that ran before
+    /// the image, or a debugger may set it, and whether code of the image writes it (a store
+    /// to 0xE000ED14, through an address it may compute in any way) is not something a
+    /// reading of the image settles.  So without the attribute both are possible, and the
+    /// access may fault on every core.  A function is proved only where its accesses that
+    /// may fault are aligned on every path the source defines.
+    ///
+    /// Why the cheap answers are exact: the low bits of `addr` are a term (`low`); where it is
+    /// a constant (a constant address, a constant distance from the entry stack pointer,
+    /// whose low three bits are zero under the AAPCS, see `Terms::set_aligned`, or a sum of
+    /// multiples of `align`, see `Terms::known_zero`) it is the answer.  Otherwise `low == 0`
+    /// is looked for among the path's conditions and the source's conditions of definedness
+    /// (`Ctx::ub`, where an access through a pointer to a type of alignment `a` puts that the
+    /// address is a multiple of `a`, C11 6.3.2.3p7): one there, or one that says that a
+    /// wider field of the same term is zero, implies it; this is what `Ctx::branch` would find
+    /// with the solver.  Anything else is the branch.  Only a path the source defines is
+    /// compared at all, so a misaligned way the source's conditions rule out is never taken.
+    pub(crate) fn align_fault(&mut self, ctx: &mut Ctx, addr: T, align: u8, always: bool) -> R<bool> {
+        self.align_trap = None;
+        if align <= 1 || !always && self.profile.unaligned && self.profile.arch.is_some_and(Arch::mainline) {
+            return Ok(false);
+        }
+        let bits = align.trailing_zeros() as u8;
+        let mask = align as u64 - 1;
+        if ctx.tm.known_zero(addr, 0) & mask == mask {
+            return Ok(false);
+        }
+        let low = ctx.tm.extract(addr, 0, bits);
+        let mut open = None;
+        let aligned = match ctx.tm.as_const(low) {
+            Some(v) => v == 0,
+            None => {
+                let zero = ctx.tm.konst(bits, 0);
+                let ok = ctx.tm.eq(low, zero);
+                if ctx.tm.is_true(ok) || known_fact(ctx, ok) || field_zero(ctx, low) {
+                    true
+                } else {
+                    ctx.fork_kind = 0;
+                    let r = ctx.branch(ok)?;
+                    if std::env::var_os("CVERIF_DEBUG_ALIGN").is_some() {
+                        eprintln!("align {:#x}: {} -> {r}", self.pc, ctx.tm.show(addr));
+                    }
+                    // (A way chosen after a sample of the inputs, see `Ctx::branch`, which
+                    // need not meet the source's conditions of definedness: where they hold
+                    // the address aligned, no input the source defines takes it.)
+                    if !r && ctx.implied(ok) {
+                        return Err(Stop::Undefined);
+                    }
+                    open = Some(ok);
+                    r
+                }
+            }
+        };
+        if aligned {
+            return Ok(false);
+        }
+        self.align_trap = open;
+        let core = match self.profile.arch {
+            _ if always => "on every M-profile core".to_string(),
+            Some(a @ (Arch::V6M | Arch::V8MBase)) => format!("on {}", a.name()),
+            Some(a) => format!(
+                "on {} where CCR.UNALIGN_TRP is set (the build attributes do not declare unaligned accesses)",
+                a.name()
+            ),
+            None => "on ARMv6-M, and elsewhere where CCR.UNALIGN_TRP is set".to_string(),
+        };
+        self.trap_why = Some(format!(
+            "the access at {:#x} is at an address that is not a multiple of {align}, which faults {core}",
+            self.pc
+        ));
+        Ok(true)
     }
 
     /// Bits [1:0] of SP are SBZP: writing a non-zero value to them is UNPREDICTABLE (ARMv7-M
@@ -5213,6 +5305,32 @@ impl Machine {
             }
         }
     }
+}
+
+/// `low` is the low `w` bits of a term `x` (`x[0..w]`), and the path's conditions or the
+/// source's conditions of definedness hold that a wider low field of `x` is zero, which
+/// holds that `low` is (each of its bits is one of that field's).
+fn field_zero(ctx: &mut Ctx, low: T) -> bool {
+    let Node::Extract(x, 0) = *ctx.tm.node(low) else {
+        return false;
+    };
+    let w = ctx.tm.width(low);
+    for k in w + 1..=w.saturating_add(4).min(ctx.tm.width(x)) {
+        let f = ctx.tm.extract(x, 0, k);
+        let zero = ctx.tm.konst(k, 0);
+        let ok = ctx.tm.eq(f, zero);
+        if known_fact(ctx, ok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `c` is one of the path's conditions, or of the source's conditions of definedness by the
+/// letter of the standard (not one of the compilers' model, `Ctx::model`, which a proof uses
+/// only last and says so).
+fn known_fact(ctx: &Ctx, c: T) -> bool {
+    ctx.pc.contains(&c) || ctx.ub.contains(&c) && !ctx.model.contains(&c)
 }
 
 /// Sets of unsigned values: intervals `lo..=hi`, in order and apart.

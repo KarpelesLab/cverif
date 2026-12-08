@@ -81,6 +81,11 @@ struct Mem<'a> {
     io: usize,
     /// The frame of the function: [lowest stack pointer seen, stack pointer at entry).
     frame: (u32, u32),
+    /// The instruction being executed faults at an address that is not a multiple of the
+    /// size of each of its accesses (see `thumb::exec::Machine::align_fault`), and one was
+    /// not: it is made nowhere, and the run traps.
+    strict: bool,
+    misaligned: bool,
 }
 
 impl Mem<'_> {
@@ -155,9 +160,23 @@ impl Bus for Mem<'_> {
         self.written.insert(k, v);
     }
 
+    fn write(&mut self, a: u32, size: u32, v: u32) {
+        if self.strict && size > 1 && !a.is_multiple_of(size) {
+            self.misaligned = true;
+            return;
+        }
+        for i in 0..size {
+            self.write8(a.wrapping_add(i), (v >> (8 * i)) as u8);
+        }
+    }
+
     fn read(&mut self, a: u32, size: u32) -> u32 {
         if a.wrapping_sub(self.fetch.0) < self.fetch.1 {
             return (0..size).fold(0, |v, i| v | (self.read8(a.wrapping_add(i)) as u32) << (8 * i));
+        }
+        if self.strict && size > 1 && !a.is_multiple_of(size) {
+            self.misaligned = true;
+            return 0;
         }
         if self.sp.mmio.iter().any(|&(lo, hi)| a >= lo && a <= hi) {
             let v = self.model.syms.get(&format!("io{}", self.io)).copied().unwrap_or(0) as u32;
@@ -192,6 +211,8 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model) -> Result<Run, String
         fetch: (0, 0),
         io: 0,
         frame: (sp0, sp0),
+        strict: false,
+        misaligned: false,
     };
     for (i, r) in cpu.r.iter_mut().enumerate().take(13) {
         *r = mem.to_new(sym(&format!("r{i}")).unwrap_or(0));
@@ -322,9 +343,32 @@ fn run(sp: &Space, side: usize, entry: u32, model: &Model) -> Result<Run, String
             cpu.pc = target & !1;
             Ok(())
         } else {
+            // Which accesses fault where they are not aligned (as `Machine::align_fault`
+            // says): those of LDM, STM, LDRD, STRD and the exclusive, acquire and release
+            // accesses everywhere; a halfword or word LDR, STR where the build attributes do
+            // not declare unaligned accesses on a core that makes them.
+            let declared = img.profile.unaligned && img.profile.arch.is_some_and(crate::thumb::arch::Arch::mainline);
+            let insn = img
+                .read(pc, 4)
+                .or_else(|| img.read(pc, 2))
+                .and_then(|b| crate::thumb::decode::decode(b, pc, cpu.it != 0));
+            mem.strict = !declared
+                || !matches!(
+                    insn.map(|i| i.op),
+                    Some(crate::thumb::decode::Op::Load { .. } | crate::thumb::decode::Op::Store { .. })
+                );
+            mem.misaligned = false;
             cpu.step(&mut mem)
         };
         mem.fetch = (0, 0);
+        mem.strict = false;
+        if mem.misaligned {
+            return Ok(Run {
+                events,
+                end: End::Trap,
+                written: world(&mem, &entry_writes),
+            });
+        }
         match r {
             Ok(()) => {}
             Err(Stop::Udf) => {

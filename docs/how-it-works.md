@@ -1369,6 +1369,40 @@ per function. `--strict-stack` turns every such access into a `MISMATCH`
 stack pointer survives a call, and an object whose address the function
 passes to a callee must lie above it.
 
+## Accesses that must be aligned
+
+`ldm`, `stm`, `push`, `pop`, `ldrd`, `strd`, the exclusive and acquire/release
+accesses and the floating-point loads and stores fault on every Cortex-M core
+at an address that is not a multiple of their element size. A halfword or word
+`ldr`/`str` faults so on ARMv6-M (Cortex-M0, M0+, M1) and ARMv8-M Baseline
+(M23), and on ARMv7-M and ARMv8-M Mainline where CCR.UNALIGN_TRP is set. That
+bit resets to 0, but start-up code, a boot loader or a debugger may set it,
+and nothing in the image settles whether its own code does: it is taken to be
+clear only where the build attributes declare unaligned accesses
+(`Tag_CPU_unaligned_access`, recorded by GCC and clang unless
+`-mno-unaligned-access`), as they declare the core.
+
+Every access that may fault must be aligned on every path the source defines;
+where it may not be, the binary traps where the source does not:
+
+    MISMATCH  packed_get  6 bytes  binary traps (the access at 0x10002 is at an address that is not a multiple of 4, which faults on ARMv6-M) where the source does not
+
+The source gives the alignment: an access through a pointer to a type is
+undefined where the pointer is not aligned for it, so `p->x` for an `int`
+member of an ordinary structure promises that `p + 4` is a multiple of 4,
+while a member of a packed structure (or an element of an array member of
+one, `s->v[i]`), of a structure of alignment 1 or a byte of a character buffer
+promises nothing; `va_arg` of a `va_list` received from the caller promises
+that it points at a word, as every `va_list` value does under the AAPCS. The answer is mostly found without the
+solver: the low bits of the address are a constant (a constant address, an
+offset from the 8-byte aligned entry stack pointer, a sum of multiples) or the
+very condition the source's access put among its conditions of definedness;
+the solver is asked only about the rest. Where the binary makes the access
+before the source does (a load hoisted out of a loop, a loop unrolled by four),
+the source runs on from its loop head until it has made it; and the low bits of
+registers that the source's accesses hold aligned are guessed as facts of a
+loop head, which the base case and the step check like any other.
+
 ## Endless loops and functions that do not return
 
 A loop that never ends and does nothing (`for (;;) {}`, the usual body of a

@@ -145,8 +145,12 @@ link back.
   Images without attributes need `--cpu` for anything beyond ARMv6-M
   (`UNSUPPORTED` otherwise). ARMv8.1-M (Cortex-M55, M85) is not known: its
   images are treated as having no attributes, and `--cpu` does not accept it.
-  Misaligned halfword and word accesses, which fault on ARMv6-M, are not
-  detected (only those of `ldm`/`stm`/`ldrd`/`strd` at constant addresses).
+  A misaligned halfword or word `ldr`/`str` is taken to fault on ARMv6-M and
+  ARMv8-M Baseline, and on ARMv7-M and ARMv8-M Mainline unless the build
+  attributes declare unaligned accesses (`Tag_CPU_unaligned_access`, which GCC
+  and clang record unless `-mno-unaligned-access`): CCR.UNALIGN_TRP is not
+  otherwise known. Such code run with the bit set traps where cverif says it
+  does not (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with

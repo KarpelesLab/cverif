@@ -1182,6 +1182,9 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
         return k;
     }
     let k = code_keeps_run(image, memo, addr, certify, depth);
+    if std::env::var_os("CVERIF_DEBUG_KEEPS").is_some() {
+        eprintln!("keeps {addr:#x} depth {depth}: {k:#06x}");
+    }
     memo.lock().unwrap_or_else(|e| e.into_inner()).insert(key, k);
     k
 }
@@ -1278,8 +1281,10 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
                         }
                         break;
                     }
-                    // (A run that stays here for ever never returns.)
-                    Ok(Exit::Hang) => break,
+                    // (A run that stays here for ever never returns, nor one that traps: a UDF,
+                    // or an access that may be misaligned on the way, see
+                    // `Machine::align_fault`, whose other way is a run of its own.)
+                    Ok(Exit::Hang | Exit::Trap) => break,
                     Ok(Exit::Cut(t)) => {
                         let Some(arrival) = head_arrival(&mut ctx, image, &m, sp0, &heads, t) else {
                             return 0;
@@ -7008,6 +7013,30 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     _ => ("loops for ever", "<hang>"),
                 };
                 check_result_slot(ctx, job, &m)?;
+                // A binary's access the path holds misaligned (`Machine::align_fault`) where
+                // the source, stopped at a loop head, has not yet made the access that promises
+                // the address aligned (the binary's segment may do the work of several of the
+                // source's iterations, or the source make its access later): the source runs
+                // on, a few arrivals at loop heads at most, until its conditions of
+                // definedness hold the address aligned (the path is then one no input the
+                // source defines takes: dropped) or it returns.  Its decisions on the way are
+                // the path's, as with `SegCtl::finish`; the other ways are other paths.
+                if matches!(e, Exit::Trap)
+                    && let Some(ok) = m.align_trap
+                {
+                    let mut more = 0;
+                    while let Some(b) = c_cut
+                        && more < 2
+                        && !ctx.implied(ok)
+                    {
+                        let upto = cx.cut_snaps.len() + 1;
+                        c_cut = c_resume(ctx, &mut cx, b, upto)?.2;
+                        more += 1;
+                    }
+                    if ctx.implied(ok) {
+                        return Err(Stop::Undefined);
+                    }
+                }
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
@@ -12241,6 +12270,18 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .filter(|g| !g.defined && !g.is_static && image.object(&g.name).is_none())
         .map(|g| (&*g.name, prog.size_of(g.ty).filter(|&s| s > 0)))
         .collect();
+    // So is the stack protector's guard of a unit built with one, which the option names (see
+    // `stack_guard`): a global variable of a pointer's size and alignment that the canary is
+    // copied from, an object of the option's meaning as `extern int x;` is of the source's.
+    // (Left at the loader's slot, it would have a function's Thumb bit, and the binary's
+    // word load of it would be misaligned: see `Machine::align_fault`.)
+    let mut externs = externs;
+    if stack_guard(image).is_some()
+        && image.object("__stack_chk_guard").is_none()
+        && !externs.iter().any(|e| e.0 == "__stack_chk_guard")
+    {
+        externs.push(("__stack_chk_guard", Some(4)));
+    }
     let relocated = image.with_extern_objects(&externs);
     let image = relocated.as_ref().unwrap_or(image);
     // Routines of hand-written assembly whose labels have no type: the functions the source

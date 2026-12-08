@@ -592,6 +592,12 @@ impl<'a> Q<'a> {
     /// The path condition of every run: the contract's domain.
     fn domain(&mut self) {
         let r = self.regs0;
+        // The stack pointer is a multiple of 4 on every M-profile core, whoever calls the
+        // routine (see `Machine::new`); not 8, which is the procedure call standard's promise
+        // at a public interface, and which a routine the compiler calls on its own need not
+        // be given.
+        let word = self.aligned(r[13], 4);
+        self.pre.push(word);
         match self.contract {
             Contract::Copy {
                 d,

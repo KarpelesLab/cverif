@@ -134,6 +134,12 @@ pub struct Profile {
     /// The DSP extension.
     pub dsp: bool,
     pub fpu: Fpu,
+    /// The build attributes record that the code may make unaligned accesses
+    /// (`Tag_CPU_unaligned_access` 1, "v6-style unaligned data accesses"), on a core that can
+    /// make them (ARMv7-M, ARMv8-M Mainline): they declare a core that makes a misaligned
+    /// LDR, LDRH, STR or STRH (CCR.UNALIGN_TRP clear), as `arch` declares its instructions.
+    /// Otherwise such an access may fault (see `thumb::exec::Machine::align_fault`).
+    pub unaligned: bool,
     /// Where the description comes from, for messages: "build attributes", "--cpu", ...
     pub source: &'static str,
 }
@@ -184,16 +190,19 @@ impl Profile {
         core: None,
         dsp: false,
         fpu: Fpu::Unknown,
+        unaligned: false,
         source: "no build attributes: give --cpu",
     };
 
     /// Every instruction the decoder knows: ARMv8-M Mainline with the DSP extension and a
-    /// double-precision FPv5 unit.  For tests and tools that run code on no particular core.
+    /// double-precision FPv5 unit, which makes unaligned accesses.  For tests and tools that
+    /// run code on no particular core; a verification runs on the image's profile.
     pub const ANY: Profile = Profile {
         arch: Some(Arch::V8MMain),
         core: None,
         dsp: true,
         fpu: Fpu::Present { double: true, v8: true },
+        unaligned: true,
         source: "any core",
     };
 
@@ -234,11 +243,14 @@ impl Profile {
             .find(|a| a.0 == "Tag_CPU_name")
             .and_then(|a| Core::from_name(&a.1))
             .filter(|c| c.arch() == arch);
+        // Tag_CPU_unaligned_access: 1 = v6-style unaligned accesses.
+        let unaligned = arch.mainline() && attr(34) == Some(1);
         Profile {
             arch: Some(arch),
             core,
             dsp,
             fpu,
+            unaligned,
             source: "build attributes",
         }
     }
@@ -288,6 +300,7 @@ impl Profile {
             core: Core::from_name(&lower),
             dsp,
             fpu,
+            unaligned: false,
             source: "--cpu",
         })
     }
@@ -334,6 +347,9 @@ impl Profile {
             if q.fpu == Fpu::Unknown && self.arch.is_some() {
                 q.fpu = self.fpu;
             }
+            // (What the image's attributes record of its accesses stands too, on a core
+            // that can make them.)
+            q.unaligned = self.unaligned && q.arch.is_some_and(Arch::mainline);
             p = q;
         }
         if let Some(f) = fpu {

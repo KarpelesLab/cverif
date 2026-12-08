@@ -5194,6 +5194,11 @@ fn build_cut_in(
         }
     }
     vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
+    for f in guess_aligned(ctx, ex, &m_locs, &mv1, mv2.as_deref()) {
+        if !vfacts.contains(&f) {
+            vfacts.push(f);
+        }
+    }
     vfacts.extend(guess_sums(
         ctx,
         job,
@@ -5758,6 +5763,74 @@ fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T]
     }
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!("tags: {out:?}");
+    }
+    out
+}
+
+/// The low bits of registers that hold, at every arrival of the explored path, an address
+/// the source's accesses promise to be aligned: the source's conditions of definedness on
+/// the path (`Explored::known` past the path condition, not those of the compilers' model)
+/// say that the low one to three bits of the value are zero.  A binary's word or halfword
+/// access through the register may fault where it is not aligned (`Machine::align_fault`),
+/// and in a step that starts from the loop head the source has not yet made the access
+/// that promises it (the binary's loop may do several of the source's iterations at once,
+/// or the source make its access later in the iteration).  Like every fact, a guess the
+/// base case and the step check (see `VFact`).
+fn guess_aligned(ctx: &mut Ctx, ex: &Explored, m_locs: &[Loc], mv1: &[T], mv2: Option<&[T]>) -> Vec<VFact> {
+    let mut out = Vec::new();
+    // The values whose low field the source's assumptions hold to be zero, with its width.
+    let mut zero: HashMap<T, u8> = HashMap::new();
+    for &u in &ex.known[ex.pc_len..] {
+        if ex.model.contains(&u) {
+            continue;
+        }
+        let Node::Eq(a, b) = *ctx.tm.node(u) else { continue };
+        let (f, k) = if ctx.tm.as_const(b) == Some(0) { (a, b) } else { (b, a) };
+        if ctx.tm.as_const(k) != Some(0) {
+            continue;
+        }
+        if let Node::Extract(x, 0) = *ctx.tm.node(f) {
+            let w = ctx.tm.width(f);
+            if w <= 3 && ctx.tm.width(x) == 32 {
+                let e = zero.entry(x).or_insert(0);
+                *e = (*e).max(w);
+            }
+        }
+    }
+    if zero.is_empty() {
+        return out;
+    }
+    for (i, l) in m_locs.iter().enumerate() {
+        if out.len() >= 4 {
+            break;
+        }
+        let Place::Reg(0..=12) = l.place else { continue };
+        let vals: Vec<T> = std::iter::once(mv1[i]).chain(mv2.map(|v| v[i])).collect();
+        if vals
+            .iter()
+            .any(|&v| ctx.tm.as_const(v).is_some() || ctx.tm.width(v) != 32)
+        {
+            continue;
+        }
+        // (The value itself, or the base of a constant offset from one: `p + 8` where the
+        // source read `p->a`; the low bits of the sum are those of the constant.)
+        let bits = vals
+            .iter()
+            .map(|&v| {
+                let (ts, c) = ctx.tm.linear(v);
+                match ts.as_slice() {
+                    [(x, 1)] => zero.get(x).copied().unwrap_or(0).min(c.trailing_zeros().min(3) as u8),
+                    _ => zero.get(&v).copied().unwrap_or(0),
+                }
+            })
+            .min()
+            .unwrap_or(0);
+        if bits > 0 {
+            out.push(VFact::Low(VRef::M(i), (1u64 << bits) - 1, 0));
+        }
+    }
+    if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+        eprintln!("aligned: {out:?}");
     }
     out
 }
@@ -8471,6 +8544,8 @@ fn falls_into(ctx: &mut Ctx, job: &Job, from: u32, to: u32) -> bool {
         return false;
     }
     let mut m = Machine::new(ctx, from, job.regs);
+    // (A misaligned access, which faults, leaves the line too.)
+    m.set_profile(job.image);
     m.blocks = job.blocks.clone();
     m.cuts = vec![to];
     m.cut_stop = 1;
