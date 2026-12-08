@@ -4212,6 +4212,11 @@ pub struct Env {
 }
 
 impl Env {
+    /// The byte of memory snapshot `mem` at `addr`, as evaluation reads it.
+    pub(crate) fn byte(&self, mem: u32, addr: u64) -> u8 {
+        (self.mem.get(&(mem, addr)).copied()).unwrap_or_else(|| self.filler(addr, mem as u64 + 1) as u8)
+    }
+
     fn filler(&self, what: u64, kind: u64) -> u64 {
         if self.seed == 0 {
             return 0;

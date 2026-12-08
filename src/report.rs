@@ -456,6 +456,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 }
                 o.push(']');
             }
+            if let Some(cut) = &ct.cut_short {
+                let _ = write!(o, ",\"violations_cut_short\":{}", json_str(cut));
+            }
             if !ct.callee_violations.is_empty() {
                 o.push_str(",\"callee_violations\":[");
                 for (j, (name, why)) in ct.callee_violations.iter().enumerate() {

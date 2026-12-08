@@ -208,13 +208,20 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   that is harmless (a branch on a round count the marks do not yet declare public, a callee's
   false alarm) does not hide a real leak after it, and the marks can be refined one violation at
   a time.  An instruction is reported once for each reason, whatever the number of paths or loop
-  iterations that reach it, and at most 32 per function.  Past a violation the checks take the
+  iterations that reach it, and at most 1024 per function.  Past a violation the checks take the
   value that failed (the branch condition, the address, the operand) as revealed at that point
   on that path, so that each further violation is one of its own, not a consequence of the
-  first: two runs that branch apart differ in everything after the branch.  The further
-  obligations get a short try of the solver each (one it does not settle is not reported, and
-  after a few such the checks stop), so that the search costs little.  The verdict is the
-  first violation's, as before.
+  first: two runs that branch apart differ in everything after the branch.  A further
+  obligation is first tried on pairs of runs made from a counterexample found before (the
+  second run the first with one bit of one secret input changed, each pair checked by exact
+  evaluation against everything the solver would assume), which finds most further violations
+  at once, however long the function (every table load of an unrolled AES); the others get a
+  short try of the solver each.  When the checks do not all settle (the solver gives up on a
+  few, after which they stop, or the list reaches its most), the list is cut short and the
+  report says so, on a last line of its own: `also: further violations not checked: <why> (N
+  instructions not checked)`, and the count of violations says how many functions' lists are
+  incomplete (`1 violations (1 not all listed)`).  The verdict is the first violation's, as
+  before.
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
@@ -226,7 +233,8 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   the secrets its callers give it, `"public_return_of"` only for one that took the value a
   callee returns as public, see below; `"violations"`, every violation of the function's own
   code in the form of `"violation"`, the first being it, and `"callee_violations"`, every
-  callee given secrets that is not constant time, only when there are some).
+  callee given secrets that is not constant time, only when there are some; and
+  `"violations_cut_short"`, the line that says why the list is incomplete, only when it is).
 
 A function given secrets by a marked caller that is itself a violation makes the caller one
 ("gives secrets to f, which is not constant time"); one that is only bounded or not established

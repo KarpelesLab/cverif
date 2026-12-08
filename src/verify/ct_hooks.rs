@@ -593,6 +593,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         assumed_public_return: c.assumed_public_return.iter().cloned().collect(),
         assumed_public: c.assumed_public.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
+        cut_short: None,
     };
     let status = &mut out.report.status;
     if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -617,6 +618,17 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         outcome.note = "not constant time".into();
         outcome.violation = Some(v.clone());
         outcome.source = source;
+        // (The instructions not checked, past those listed for another reason.)
+        outcome.cut_short = c.cut.map(|why| {
+            let n = (c.unchecked.iter())
+                .filter(|&&a| !c.violations.iter().any(|v| v.addr == a))
+                .count();
+            match n {
+                0 => format!("further violations not checked: {why}"),
+                1 => format!("further violations not checked: {why} (1 instruction not checked)"),
+                n => format!("further violations not checked: {why} ({n} instructions not checked)"),
+            }
+        });
     } else {
         match status {
             Status::Proved => {
@@ -855,6 +867,7 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
             ct.source = None;
             ct.violations.clear();
             ct.callee_violations.clear();
+            ct.cut_short = None;
         }
         (_, Some(_)) => e.report.status = o.report.status.clone(),
         (_, None) => {
@@ -1131,6 +1144,7 @@ pub(super) fn ct_auto(
                             c.source = None;
                             c.violations.clear();
                             c.callee_violations.clear();
+                            c.cut_short = None;
                         }
                         o = FuncOutcome {
                             report: FuncReport {

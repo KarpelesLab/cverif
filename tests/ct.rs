@@ -1876,3 +1876,147 @@ fn all_violations_reported() {
         "{rec}"
     );
 }
+
+/// Every violation of a long straight-line function is listed (#111): the table loads of
+/// three AES rounds, 48 of them, each indexed by the state (secret); in Gladman's shape, each
+/// test of the secret round count and every table load of every case of the switch on it
+/// (the list stopped at the first violation, or a few, before, and said nothing).  Nothing
+/// says the list is cut short, since it is not.
+fn long_violation_lists(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_rounds.c");
+    let mut bad = Vec::new();
+    for level in ["-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for want in ["leak_rounds3", "leak_gladman"] {
+            let Some(f) = r.funcs.iter().find(|f| f.name == want) else {
+                bad.push(format!("  {tag}: {want} was not verified"));
+                continue;
+            };
+            let line = format!(
+                "{tag}: {} {want} [{}]: {}",
+                f.status.label(),
+                claim(f),
+                f.status.detail()
+            );
+            let Some(ct) = &f.constant_time else {
+                bad.push(format!("  no constant-time outcome: {line}"));
+                continue;
+            };
+            let own: Vec<&str> = ct.violations.iter().map(|v| v.0.reason.as_str()).collect();
+            let loads = own
+                .iter()
+                .filter(|r| r.contains("the address of a 4-byte load depends on secrets"))
+                .count();
+            let tests = own
+                .iter()
+                .filter(|r| r.contains("the condition of the branch") || r.contains("in an IT block"))
+                .count();
+            // (Each table access of the source is a load of its own in the binary; the
+            // switch's cases may be copied, each copy's loads listed.)
+            let ok = matches!(f.status, Status::CtViolation(_))
+                && ct.cut_short.is_none()
+                && match want {
+                    "leak_rounds3" => loads == 48 && own.len() == 48,
+                    _ => loads >= 64 && tests >= 2 && loads + tests == own.len(),
+                };
+            if !ok {
+                bad.push(format!(
+                    "  unexpected: {line}: {} violations ({loads} loads, {tests} tests), cut short: {:?}",
+                    own.len(),
+                    ct.cut_short
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn long_violation_lists_gcc() {
+    long_violation_lists(GCC);
+}
+
+#[test]
+fn long_violation_lists_clang() {
+    long_violation_lists(CLANG);
+}
+
+/// A list of violations cut short says so (#111): with the checks past the first violation
+/// left to the solver alone (`CVERIF_NO_CANDIDATES`, a setting for measurements), its budget
+/// for them runs out in these long functions, and the report says that further violations
+/// were not checked and how many instructions were not, on a line of its own, in the JSON
+/// report (`violations_cut_short`), and in the count of violations.  Without it, the lists
+/// are whole and nothing of the kind is said.
+#[test]
+fn cut_short_lists_say_so() {
+    if !GCC.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_rounds.c");
+    let obj = GCC.try_compile_with(&src, "cortex-m3", "-O2", &[]).unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    std::fs::create_dir_all(&dir).unwrap();
+    for solver_only in [true, false] {
+        let json = dir.join(format!("rounds-{solver_only}.json"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        cmd.args(["--cpu", "cortex-m3", "--jobs", "2", "--json"])
+            .arg(&json)
+            .arg("-I")
+            .arg(include())
+            .arg(&obj)
+            .arg(&src);
+        if solver_only {
+            cmd.env("CVERIF_NO_CANDIDATES", "1");
+        } else {
+            cmd.env_remove("CVERIF_NO_CANDIDATES");
+        }
+        let out = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.split_whitespace().nth(1) == Some("leak_rounds3"))
+            .unwrap_or_else(|| panic!("no line for leak_rounds3 in\n{out}"));
+        let last = lines[at + 1..]
+            .iter()
+            .take_while(|l| l.trim_start().starts_with("also: "))
+            .last()
+            .map(|l| l.trim_start())
+            .unwrap_or("");
+        let cut =
+            "also: further violations not checked: the solver's budget for checks past the first violation ran out (";
+        let summary = lines
+            .iter()
+            .find(|l| l.starts_with("constant time:"))
+            .copied()
+            .unwrap_or("");
+        let j = std::fs::read_to_string(&json).unwrap();
+        let rec = j
+            .lines()
+            .find(|l| l.contains("\"name\":\"leak_rounds3\""))
+            .unwrap_or_else(|| panic!("{j}"));
+        if solver_only {
+            assert!(
+                last.starts_with(cut) && last.ends_with(" instructions not checked)"),
+                "{out}"
+            );
+            assert!(summary.contains(" violations (2 not all listed), "), "{out}");
+            assert!(
+                rec.contains("\"violations_cut_short\":\"further violations not checked: "),
+                "{rec}"
+            );
+        } else {
+            assert!(
+                !out.contains("not checked") && !summary.contains("not all listed"),
+                "{out}"
+            );
+            assert!(!rec.contains("violations_cut_short"), "{rec}");
+            assert_eq!(rec.matches("\"witness\":").count(), 49, "{rec}");
+        }
+    }
+}

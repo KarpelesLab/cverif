@@ -1820,6 +1820,30 @@ impl Prover {
         }
     }
 
+    /// Are candidate counterexamples left out (`CVERIF_NO_CANDIDATES`; for measurements)?
+    pub(crate) fn no_candidates(&self) -> bool {
+        self.no_candidates
+    }
+
+    /// The models kept as candidates (counterexamples to earlier questions), most recently
+    /// useful first.
+    pub(crate) fn models(&self) -> impl Iterator<Item = &Env> {
+        (self.cands.iter()).filter(|c| c.seed.is_none()).map(|c| &c.env)
+    }
+
+    /// The byte the image holds at `addr` in read-only memory, if it is there.
+    pub(crate) fn rom_value(&self, addr: u64) -> Option<u8> {
+        self.rom_byte(addr)
+    }
+
+    /// Is `env`, an assignment made outside the prover, a counterexample to `assumptions =>
+    /// goal`, as every candidate is checked (see `genuine`): every assumption holds and the
+    /// goal does not, evaluated exactly, and every byte a load reads from read-only memory is
+    /// what the image holds there.
+    pub(crate) fn refutes(&self, tm: &Terms, assumptions: &[T], goal: T, env: &Env) -> bool {
+        self.genuine(tm, assumptions, goal, env)
+    }
+
     fn rom_byte(&self, addr: u64) -> Option<u8> {
         let addr = u32::try_from(addr).ok()?;
         self.rom

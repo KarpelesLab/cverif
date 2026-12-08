@@ -1052,6 +1052,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             for more in own.chain(callees) {
                 println!("{:<12} {:<width$}  also: {more}", "", "");
             }
+            // (Said when the list is not complete: checks past the first were not all made.)
+            if let Some(cut) = &ct.cut_short {
+                println!("{:<12} {:<width$}  also: {cut}", "", "");
+            }
         }
         if verbose {
             for h in &f.hazards {
@@ -1105,8 +1109,18 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
                 .filter(|f| f.constant_time.as_ref().is_some_and(|o| o.claim == c))
                 .count()
         };
+        // (The violations whose list is cut short are said apart: they are violations, but
+        // what else in them is one was not all checked.)
+        let cut = (r.funcs.iter())
+            .filter(|f| f.constant_time.as_ref().is_some_and(|o| o.cut_short.is_some()))
+            .count();
+        let cut = if cut > 0 {
+            format!(" ({cut} not all listed)")
+        } else {
+            String::new()
+        };
         println!(
-            "constant time:   {} proved, {} bounded, {} violations, {} not established",
+            "constant time:   {} proved, {} bounded, {} violations{cut}, {} not established",
             claim("proved"),
             claim("bounded"),
             claim("violation"),

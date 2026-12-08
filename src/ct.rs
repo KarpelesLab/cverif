@@ -1156,6 +1156,10 @@ impl Spec {
             continued_hyp: Vec::new(),
             past_unknown: 0,
             past_prover: None,
+            past_models: Vec::new(),
+            hyp_inputs: HashMap::new(),
+            unchecked: BTreeSet::new(),
+            cut: None,
             unknown: None,
             prov_fail: None,
             callees: BTreeSet::new(),
@@ -1504,12 +1508,25 @@ pub struct Checker {
     /// The values whose obligations failed, with the path condition where they did: the checks
     /// that follow take them as revealed there (see [`Checker::continue_past`]).
     continued: Vec<(T, Vec<T>)>,
-    /// The hypotheses they give for the second copy.
-    continued_hyp: Vec<T>,
+    /// The hypotheses they give for the second copy, each with its place in `continued`.
+    continued_hyp: Vec<(T, usize)>,
     /// Obligations past a violation the solver left open (see [`PAST_UNKNOWN`]).
     past_unknown: u32,
     /// The solver of the obligations past a violation (see [`Checker::check_past`]).
     past_prover: Option<Box<crate::bv::Prover>>,
+    /// The last counterexamples found (two runs that differ), most recent first, from which
+    /// the obligations past a violation are first tried without the solver (see
+    /// [`Checker::pair_witness`]).
+    past_models: Vec<Env>,
+    /// The secret inputs of the second copy each hypothesis of `continued_hyp` reads (see
+    /// [`Checker::pair_witness`]).
+    hyp_inputs: HashMap<T, Vec<T>>,
+    /// The instructions past the first violation whose obligations were not settled: the
+    /// solver gave up on them, or the checks had stopped (see [`Checker::stopped`]).  The
+    /// list of violations is then cut short, which the report says.
+    pub(crate) unchecked: BTreeSet<u32>,
+    /// Why the checks past the first violation stopped or left some open (the first reason).
+    pub(crate) cut: Option<&'static str>,
     /// An obligation the prover gave up on.
     pub unknown: Option<String>,
     /// A failure in a loop step (the claim is then bounded).
@@ -1590,9 +1607,16 @@ pub struct Checker {
 
 const SHADOW_MEM: u32 = 0xc000_0000;
 
+/// A byte of memory: (snapshot, address).
+type Byte = (u32, u64);
+
+/// The secret inputs of the second copy: its memories (each with the memory of the first
+/// copy it is the second copy of) and its symbols.
+type Second = (HashMap<u32, u32>, HashSet<T>);
+
 /// Most violations recorded for one function (distinct by instruction and reason); the checks
 /// stop once there are this many.
-pub const MAX_VIOLATIONS: usize = 32;
+pub const MAX_VIOLATIONS: usize = 1024;
 
 /// The solver's conflicts allowed for an obligation checked after a violation was found (see
 /// [`Checker::continue_past`]): the further violations cost a bounded amount of work.
@@ -1601,6 +1625,17 @@ const PAST_CONFLICTS: u64 = 1_000;
 /// The work (thousands of propagations) the solver of the obligations past a violation may
 /// spend in all, for one function (see [`Checker::check_past`]); past it every one is open.
 const PAST_WORK: u64 = 3_000;
+
+/// Most terms in a question past a violation tried without the solver (see
+/// [`Checker::pair_witness`]); a larger one goes to the solver directly.
+const PAIR_CONE: usize = 200_000;
+
+/// Most counterexamples of the path's solver tried as the first run of the pairs for one
+/// question past a violation (see [`Checker::pair_witness`]).
+const PAIR_BASES: usize = 4;
+
+/// Most pairs of runs tried for one question past a violation (see [`Checker::pair_witness`]).
+const PAIR_TRIES: u32 = 64;
 
 /// Obligations past a violation the solver may leave open (within [`PAST_CONFLICTS`]) before
 /// the checks stop: the work spent on further violations is bounded.
@@ -1649,6 +1684,33 @@ impl Checker {
         }
     }
 
+    /// [`Checker::done`], for an obligation of the instruction at `at`: when the checks past
+    /// the first violation have stopped, the instruction is one not checked (the list of
+    /// violations is cut short there, see [`Checker::unchecked`]).
+    fn stopped(&mut self, at: u32) -> bool {
+        if !self.done() {
+            return false;
+        }
+        if !self.failing && !self.provisional && self.violation.is_some() {
+            self.cut.get_or_insert(if self.violations.len() >= MAX_VIOLATIONS {
+                "the list holds its most violations"
+            } else {
+                "the solver's budget for checks past the first violation ran out"
+            });
+            self.unchecked.insert(at);
+        }
+        true
+    }
+
+    /// An obligation past the first violation (of the instruction at `at`) the solver did not
+    /// settle: one not checked.
+    fn past_open(&mut self, at: u32) {
+        self.past_unknown += 1;
+        self.cut
+            .get_or_insert("the solver's budget for checks past the first violation ran out");
+        self.unchecked.insert(at);
+    }
+
     /// A violation was found (not in a loop step): the obligations checked now are past it
     /// (see [`Checker::continue_past`]).
     fn past(&self) -> bool {
@@ -1657,6 +1719,7 @@ impl Checker {
 
     /// The secret sets changed: forget what was derived from them.
     fn refresh(&mut self, ctx: &mut Ctx) {
+        self.hyp_inputs.clear();
         self.mention.clear();
         self.base_mention.clear();
         self.shadow.clear();
@@ -1926,7 +1989,7 @@ impl Checker {
         };
         for &(off, size, v) in pre {
             let Some(v) = v else { continue };
-            if self.done() || !self.mentions(ctx, v) {
+            if !self.mentions(ctx, v) || self.stopped(at) {
                 continue;
             }
             if let Some(label) = self.spec.declared.member(r, off, size as u32).map(str::to_string) {
@@ -1947,7 +2010,13 @@ impl Checker {
     /// memory declared public (see [`Checker::public_at`]), a value that depends on the
     /// secrets is a violation.
     pub fn store_declared_public(&mut self, ctx: &mut Ctx, addr: T, size: u32, val: T, at: u32) {
-        if self.done() || !self.mentions(ctx, val) {
+        if !self.mentions(ctx, val) {
+            return;
+        }
+        if self.done() {
+            if self.public_at(ctx, addr, size).is_some() {
+                self.stopped(at);
+            }
             return;
         }
         if let Some(label) = self.public_at(ctx, addr, size) {
@@ -1963,6 +2032,9 @@ impl Checker {
     /// public, a violation.
     pub fn copy_into_declared_public(&mut self, ctx: &mut Ctx, dest: T, at: u32, callee: &str) {
         if self.done() {
+            if self.public_at(ctx, dest, 1).is_some() {
+                self.stopped(at);
+            }
             return;
         }
         if let Some(label) = self.public_at(ctx, dest, 1) {
@@ -1974,7 +2046,7 @@ impl Checker {
     /// A call at `at` passes `v` for a parameter of `callee` whose memory `callee` declares
     /// public (argument `n`): a pointer into secret memory there is a violation.
     pub fn arg_declared_public(&mut self, ctx: &mut Ctx, v: T, n: usize, at: u32, callee: &str) {
-        if !self.done() && self.points_secret(ctx, v) {
+        if self.points_secret(ctx, v) && !self.stopped(at) {
             let reason = format!(
                 "argument {n} of the call to {callee} points to secret memory, and {callee} declares the memory it points to public"
             );
@@ -2188,15 +2260,299 @@ impl Checker {
         ctx.pc.extend(self.pre.iter().copied());
         ctx.pc.extend(self.released.iter().copied());
         if past {
-            ctx.pc.extend(self.continued_hyp.iter().copied());
+            // (A hypothesis of a value revealed on another path, one whose path condition
+            // has a condition this one negates, is left out: it holds wherever this path
+            // condition does, since its premise is false there, so the question has the same
+            // answers without it; but the solver would build the circuits of its values.)
+            let here: HashSet<T> = ctx.pc[..n].iter().copied().collect();
+            for &(h, i) in &self.continued_hyp {
+                let elsewhere = (self.continued[i].1.iter()).any(|&c| {
+                    let not_c = ctx.tm.not(c);
+                    here.contains(&not_c)
+                });
+                if !elsewhere {
+                    ctx.pc.push(h);
+                }
+            }
         }
         let r = if past && self.past() {
-            self.check_past(ctx, goal)
+            match self.pair_witness(ctx, s, goal) {
+                Some(env) => Err(Some(env)),
+                None => self.check_past(ctx, goal),
+            }
         } else {
             ctx.check(goal)
         };
         ctx.pc.truncate(n);
+        if let Err(Some(env)) = &r {
+            self.past_models.insert(0, (**env).clone());
+            self.past_models.truncate(PAIR_BASES);
+        }
         r.map_err(|e| e.map(|env| (env, s)))
+    }
+
+    /// Past the first violation, a counterexample to `goal` (`t == s`, `s` the second copy of
+    /// `t`) without the solver, if one of a few pairs of runs is one: the first run that of a
+    /// counterexample found before (the last one of the checker, or a recent model of the
+    /// path's solver) under which the path condition holds, the second the same run with one
+    /// bit of one secret input of `t` changed (of a symbol, or of a byte of secret memory it
+    /// reads), every other secret input of the second run the first's.  Most obligations
+    /// past a violation fail (a value computed from one that depends on the secrets does
+    /// too), and for each the solver would be asked a question that grows with the path: the
+    /// second runs made so differ from the first only where one input reaches, which is
+    /// what keeps the values revealed so far (see [`Checker::continue_past`]) the same in
+    /// both.  (Not with `CVERIF_NO_CANDIDATES`, for measurements.)
+    ///
+    /// Soundness.  The pair is a counterexample only if [`crate::bv::Prover::refutes`]
+    /// accepts it: every assumption of the question (the path condition with the hypotheses
+    /// of the checker, and the conditions for defined behaviour) holds under it and the goal
+    /// does not, evaluated exactly, with every byte read from read-only memory the image's.
+    /// An assignment is a pair of runs with the same public inputs by construction (the
+    /// symbols and memory of the public inputs are shared by the two copies).  So what it
+    /// reports is a difference the solver would have reported too; and it only bears on the
+    /// list of violations past the first (the verdict is settled by the first, which the
+    /// solver found): when no pair is found, the solver is asked as before.
+    fn pair_witness(&mut self, ctx: &mut Ctx, s: T, goal: T) -> Option<Box<Env>> {
+        if ctx.prover.no_candidates() {
+            return None;
+        }
+        let mut bases: Vec<Env> = self.past_models.clone();
+        bases.extend(ctx.prover.models().take(PAIR_BASES).cloned());
+        if bases.is_empty() {
+            return None;
+        }
+        let facts: Vec<T> = ctx.pc.iter().chain(ctx.ub.iter()).copied().collect();
+        let shadow_mems: HashMap<u32, u32> = self.shadow_mem.iter().map(|(&m, &m2)| (m2, m)).collect();
+        // The loads of the question (in the order of their terms, which is one where a load
+        // in the address of another comes first) and its symbols.
+        let mut loads: Vec<(T, u32, T)> = Vec::new();
+        let mut syms: HashSet<T> = HashSet::new();
+        let mut seen: HashSet<T> = HashSet::new();
+        let mut stack: Vec<T> = facts.clone();
+        stack.push(goal);
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > PAIR_CONE {
+                return None;
+            }
+            match *ctx.tm.node(x) {
+                Node::Sym(_) => {
+                    syms.insert(x);
+                }
+                Node::Load(m, a) => {
+                    loads.push((x, m, a));
+                    stack.push(a);
+                }
+                ref n => crate::bv::Prover::push_children(n, &mut stack),
+            }
+        }
+        loads.sort_unstable();
+        // The secret symbols of the second copy, with their first copy.
+        let mut pairs: Vec<(T, T)> = (self.shadow.iter())
+            .filter(|&(&x, &y)| x != y && syms.contains(&y) && matches!(ctx.tm.node(x), Node::Sym(_)))
+            .map(|(&x, &y)| (x, y))
+            .collect();
+        pairs.sort_unstable();
+        // The secret inputs of the second copy of `t`: first those the fewest values revealed
+        // so far read (changing one of these is the likeliest to keep them all the same in
+        // the two runs), then the newest.
+        let second = (shadow_mems.clone(), pairs.iter().map(|p| p.1).collect::<HashSet<T>>());
+        let mut leaves = Self::second_inputs(&ctx.tm, s, &second);
+        let hyps: HashSet<T> = self.continued_hyp.iter().map(|h| h.0).collect();
+        let mut reads: HashMap<T, usize> = HashMap::new();
+        for &f in ctx.pc.iter().filter(|f| hyps.contains(f)) {
+            let ins = (self.hyp_inputs.entry(f)).or_insert_with(|| Self::second_inputs(&ctx.tm, f, &second));
+            for &x in ins.iter() {
+                *reads.entry(x).or_default() += 1;
+            }
+        }
+        leaves.sort_unstable_by_key(|x| (reads.get(x).copied().unwrap_or(0), std::cmp::Reverse(*x)));
+        let prover = &ctx.prover;
+        let tm = &ctx.tm;
+        let fill = |env: &mut Env| {
+            // The secret bytes the second copy reads are the first's (where not set already),
+            // and every byte read from read-only memory is the image's.
+            let mut memo = HashMap::new();
+            for &(x, m, a) in &loads {
+                let addr = tm.eval(a, env, &mut memo);
+                let amask = crate::term::mask(tm.width(a));
+                for i in 0..(tm.width(x) / 8) as u64 {
+                    let b = addr.wrapping_add(i) & amask;
+                    if let Some(&m1) = shadow_mems.get(&m) {
+                        if !env.mem.contains_key(&(m, b)) {
+                            let v = match prover.rom_value(b) {
+                                Some(v) if m1 < UNINIT_EPOCH => v,
+                                _ => env.byte(m1, b),
+                            };
+                            env.mem.insert((m, b), v);
+                        }
+                    } else if m < UNINIT_EPOCH
+                        && let Some(v) = prover.rom_value(b)
+                    {
+                        env.mem.insert((m, b), v);
+                    }
+                }
+            }
+        };
+        // The two runs the same: the second copy's secret symbols set to the first's (its
+        // secret bytes are, by `fill`).
+        let copy = |first: &mut Env| {
+            let mut memo = HashMap::new();
+            for &(x, y) in &pairs {
+                let v = tm.eval(x, first, &mut memo);
+                first.syms.insert(Self::sym_id(tm, y), v);
+            }
+            let mut same = first.clone();
+            fill(&mut same);
+            same
+        };
+        let mut tries = PAIR_TRIES;
+        for mut first in bases {
+            // The first run, with the second copy's secret inputs left to be the first's.
+            first.mem.retain(|&(m, _), _| !shadow_mems.contains_key(&m));
+            let mut same = copy(&mut first);
+            // (A run that does not take the path is no use; one that a test of a value
+            // against a constant keeps off it is moved to where the test holds, see `onto`.)
+            let mut memo = HashMap::new();
+            let failed: Vec<T> = (facts.iter().copied())
+                .filter(|&f| tm.eval(f, &same, &mut memo) & 1 == 0)
+                .collect();
+            if !failed.is_empty() {
+                if !failed.iter().all(|&f| Self::onto(tm, f, &second, &mut first, &memo)) {
+                    continue;
+                }
+                same = copy(&mut first);
+                memo.clear();
+                if !facts.iter().all(|&f| tm.eval(f, &same, &mut memo) & 1 == 1) {
+                    continue;
+                }
+            }
+            // Each change: (snapshot and address of a byte, or the symbol) and the bit
+            // flipped; the lowest bit of each byte of each input first, then the others.
+            let mut changes: Vec<(T, Option<Byte>, u64)> = Vec::new();
+            for bits in [&[0u64][..], &[7, 1, 2, 3, 4, 5, 6][..]] {
+                for &x in &leaves {
+                    let w = tm.width(x) as u64;
+                    let place = match *tm.node(x) {
+                        Node::Load(m, a) => {
+                            let addr = tm.eval(a, &same, &mut memo);
+                            Some((m, addr, crate::term::mask(tm.width(a))))
+                        }
+                        _ => None,
+                    };
+                    for &bit in bits {
+                        for byte in 0..(w / 8).max(1) {
+                            match place {
+                                Some((m, addr, amask)) => {
+                                    changes.push((x, Some((m, addr.wrapping_add(byte) & amask)), 1 << bit))
+                                }
+                                None if 8 * byte + bit < w => changes.push((x, None, 1 << (8 * byte + bit))),
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            for (x, place, flip) in changes {
+                let w = tm.width(x) as u32;
+                if tries == 0 {
+                    return None;
+                }
+                tries -= 1;
+                let mut env = first.clone();
+                match place {
+                    Some((m, b)) => {
+                        let v = same.byte(m, b) ^ flip as u8;
+                        env.mem.insert((m, b), v);
+                    }
+                    None => {
+                        let id = Self::sym_id(tm, x);
+                        let v = same.syms.get(&id).copied().unwrap_or(0) ^ flip;
+                        env.syms.insert(id, v & crate::term::mask(w as u8));
+                    }
+                }
+                fill(&mut env);
+                if prover.refutes(tm, &facts, goal, &env) {
+                    return Some(Box::new(env));
+                }
+            }
+        }
+        None
+    }
+
+    /// Change `env` (a first run) so that the test `f` of a value of the first copy against a
+    /// constant (`x == c`, or `!(x == c)`), which fails under it, holds: `x` a symbol, or a
+    /// load from memory other than the second copy's, at the address `memo` has for it.
+    /// False if `f` is not such a test.  (Only a way to make a candidate: whether it is a
+    /// counterexample is decided by evaluation, see [`Checker::pair_witness`].)
+    fn onto(tm: &crate::term::Terms, f: T, second: &Second, env: &mut Env, memo: &HashMap<T, u64>) -> bool {
+        let (shadow_mems, shadow_syms) = second;
+        let (e, pos) = match *tm.node(f) {
+            Node::Not(e) => (e, false),
+            _ => (f, true),
+        };
+        let Node::Eq(x, k) = *tm.node(e) else {
+            return false;
+        };
+        let Some(c) = tm.as_const(k) else {
+            return false;
+        };
+        let w = tm.width(x);
+        let v = if pos { c } else { c ^ 1 } & crate::term::mask(w);
+        match *tm.node(x) {
+            Node::Sym(id) if !shadow_syms.contains(&x) => {
+                env.syms.insert(id, v);
+            }
+            Node::Load(m, a) if !shadow_mems.contains_key(&m) => {
+                let Some(addr) = tm.as_const(a).or_else(|| memo.get(&a).copied()) else {
+                    return false;
+                };
+                let amask = crate::term::mask(tm.width(a));
+                for i in 0..(w / 8) as u64 {
+                    env.mem.insert((m, addr.wrapping_add(i) & amask), (v >> (8 * i)) as u8);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The secret inputs of the second copy that `t` reads: the symbols of `second.1`, and
+    /// the loads from the memories of `second.0`.
+    fn second_inputs(tm: &crate::term::Terms, t: T, second: &Second) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<T> = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match *tm.node(x) {
+                Node::Sym(_) => {
+                    if second.1.contains(&x) {
+                        out.push(x);
+                    }
+                }
+                Node::Load(m, a) => {
+                    if second.0.contains_key(&m) {
+                        out.push(x);
+                    }
+                    stack.push(a);
+                }
+                ref n => crate::bv::Prover::push_children(n, &mut stack),
+            }
+        }
+        out
+    }
+
+    /// The number of symbol `x`.
+    fn sym_id(tm: &crate::term::Terms, x: T) -> u32 {
+        match *tm.node(x) {
+            Node::Sym(id) => id,
+            _ => unreachable!("a symbol"),
+        }
     }
 
     /// Past the first violation the verdict is settled: a further obligation is asked of a
@@ -2277,7 +2633,13 @@ impl Checker {
     /// Prove that `t`, used by the instruction at `at` in the way `what` says, is independent
     /// of the secrets; record a violation otherwise.
     pub fn require(&mut self, ctx: &mut Ctx, t: T, at: u32, show: Show, what: &dyn Fn() -> String) {
-        if self.done() || (self.past() && !self.is_new(at, &what())) {
+        if self.done() {
+            if self.mentions(ctx, t) {
+                self.stopped(at);
+            }
+            return;
+        }
+        if self.past() && !self.is_new(at, &what()) {
             return;
         }
         match self.indep_past(ctx, t, true) {
@@ -2302,7 +2664,7 @@ impl Checker {
                     self.unknown
                         .get_or_insert_with(|| format!("{} at {at:#x}: prover gave up", what()));
                 } else {
-                    self.past_unknown += 1;
+                    self.past_open(at);
                 }
             }
         }
@@ -2354,8 +2716,8 @@ impl Checker {
         }
         let at = ctx.pc.clone();
         let h = Self::revealed(ctx, t, s, &at);
+        self.continued_hyp.push((h, self.continued.len()));
         self.continued.push((t, at));
-        self.continued_hyp.push(h);
     }
 
     /// `A -> t = s`, `A` the conjunction of `at`.
@@ -2371,13 +2733,13 @@ impl Checker {
     /// The hypotheses of [`Checker::continue_past`], for the current secrets.
     fn rebuild_continued(&mut self, ctx: &mut Ctx) {
         self.continued_hyp.clear();
-        for (t, at) in self.continued.clone() {
+        for (i, (t, at)) in self.continued.clone().into_iter().enumerate() {
             if !self.mentions(ctx, t) {
                 continue;
             }
             let s = self.shadow_of(ctx, t);
             let h = Self::revealed(ctx, t, s, &at);
-            self.continued_hyp.push(h);
+            self.continued_hyp.push((h, i));
         }
     }
 
@@ -2385,6 +2747,9 @@ impl Checker {
     /// secrets and the instruction is to be executed as a select; Ok(false): branch as usual.
     pub fn it_condition(&mut self, ctx: &mut Ctx, c: T, at: u32, op: &Op, text: &dyn Fn() -> String) -> bool {
         if self.done() {
+            if !self.spec.timing.single_cycle(op) && self.mentions(ctx, c) {
+                self.stopped(at);
+            }
             return false;
         }
         let core = self.spec.timing.label();
@@ -2428,7 +2793,7 @@ impl Checker {
                 } else if self.violation.is_none() {
                     self.unknown.get_or_insert(msg);
                 } else {
-                    self.past_unknown += 1;
+                    self.past_open(at);
                 }
                 false
             }
@@ -2483,7 +2848,7 @@ impl Checker {
                     self.require(ctx, v, at, Show::Value, &|| {
                         format!("argument {n} of the call to {callee} depends on secrets")
                     });
-                    if !self.done() && self.points_secret(ctx, v) {
+                    if self.points_secret(ctx, v) && !self.stopped(at) {
                         let reason = format!(
                             "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
                         );
@@ -2712,7 +3077,7 @@ impl Checker {
     /// The call to `callee` at `at`, which reads memory that may hold secrets (see
     /// [`Checker::secret_in_memory`]), cannot be relied on: `callee` is not checked for that.
     pub fn memory_to(&mut self, at: u32, callee: &str) {
-        if self.done() {
+        if self.stopped(at) {
             return;
         }
         let reason = format!(
@@ -3635,4 +4000,7 @@ pub struct Outcome {
     /// Instructions were executed as selects and the equivalence proof did not succeed: its
     /// verdict is to be taken from a run without them.
     pub perturbed: bool,
+    /// The list `violations` is cut short: some checks past the first violation were not
+    /// made, or not settled (see [`Checker::unchecked`]).  Why, with how many instructions.
+    pub cut_short: Option<String>,
 }
