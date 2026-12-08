@@ -559,3 +559,40 @@ fn loops_the_binary_makes_library_calls_of() {
         );
     }
 }
+
+/// libgcc's switch dispatcher (`__gnu_thumb1_case_uqi`) is followed as code: its
+/// instructions run on the caller's path, so one that does more than dispatch (here, clears
+/// a global the caller reads back) is a difference in the caller, not trusted by its name.
+/// An object file that is not linked has no code for it: the caller is not verified.
+#[test]
+fn switch_dispatchers_are_code_not_names() {
+    let cpu = "cortex-m0plus";
+    let Some(good) = link("switch", cpu, &[("switch.c", &[])]) else {
+        eprintln!("skipping: cannot build for {cpu}");
+        return;
+    };
+    let r = check(&good, "switch.c");
+    let d = describe(&r);
+    assert_eq!(func(&r, "sw").status, Status::Proved, "{d}");
+    assert!(func(&r, "sw").unconditional, "{d}");
+    let Some(evil) = link("switch-bad", cpu, &[("switch.c", &[]), ("bad.S", &["-DBAD=3"])]) else {
+        return;
+    };
+    let r = check(&evil, "switch.c");
+    let d = describe(&r);
+    assert!(matches!(func(&r, "sw").status, Status::Mismatch(_)), "{d}");
+    // Not linked: nothing says where the dispatcher continues.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    let obj = dir.join(format!("switch-{}.o", std::process::id()));
+    if !run(Command::new("arm-none-eabi-gcc")
+        .args([&format!("-mcpu={cpu}"), "-mthumb", "-Os", "-ffreestanding", "-c"])
+        .arg(corpus("switch.c"))
+        .arg("-o")
+        .arg(&obj))
+    {
+        return;
+    }
+    let r = check(&obj, "switch.c");
+    let d = describe(&r);
+    assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)), "{d}");
+}

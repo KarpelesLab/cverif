@@ -1483,7 +1483,8 @@ dispatch does comes from the code in the image. If the helper picks the wrong en
 wrong default, or leaves a register changed, the caller is a `MISMATCH` (or, for a jump into
 bytes that are not code, `UNSUPPORTED`). Nothing is assumed about the table's layout, and the
 helper's bytes count as proved with the caller. libgcc's `__gnu_thumb1_case_*` dispatchers
-(GCC at `-Os`) are modelled by name at the call site.
+(GCC at `-Os`) are followed the same way. An object file that is not linked has no code for
+the dispatcher: nothing says where the call continues, and the caller is `UNSUPPORTED`.
 
 ## Linker stubs
 

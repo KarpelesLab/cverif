@@ -4057,58 +4057,23 @@ fn model_printf_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
 /// nothing is assumed of the helper or of the layout of its table.  (The helper has no source
 /// counterpart and makes no call the source could see: following it cannot hide an event.)
 fn is_followed_switch_helper(name: &str) -> bool {
-    name.starts_with("__ARM_common_switch")
+    name.starts_with("__ARM_common_switch") || name.starts_with("__gnu_thumb1_case_")
 }
 
-/// libgcc's Thumb-1 switch dispatchers: the jump table follows the call instruction and the
-/// routine continues at the selected entry, preserving every register but LR.
-fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
-    let (esize, signed) = match name {
-        "__gnu_thumb1_case_sqi" => (1u32, true),
-        "__gnu_thumb1_case_uqi" => (1, false),
-        "__gnu_thumb1_case_shi" => (2, true),
-        "__gnu_thumb1_case_uhi" => (2, false),
-        "__gnu_thumb1_case_si" => (4, true),
-        _ => return Ok(false),
-    };
-    let ret = m.resume_pc();
-    let idx = m.regs[0];
-    let mut found = None;
-    for i in 0..1024u32 {
-        let k = ctx.tm.konst(32, i as u64);
-        let e = ctx.tm.eq(idx, k);
-        if ctx.branch(e)? {
-            found = Some(i);
-            break;
-        }
-    }
-    let Some(i) = found else {
+/// A call of one of libgcc's Thumb-1 switch dispatchers (`__gnu_thumb1_case_uqi` and its
+/// siblings) that reaches no code of the input: an object file not linked with libgcc.  Where
+/// the image has the routine's code, the call is followed like a jump into the caller and its
+/// instructions are executed on the caller's path (see `is_followed_switch_helper`): what the
+/// dispatch does is what the code does, never what the name promises.  Without the code
+/// nothing says where the call continues, so the path cannot be followed: the function is
+/// not verified (the name only chooses the words of the message).
+fn unlinked_switch_helper(name: &str) -> R<()> {
+    if name.starts_with("__gnu_thumb1_case_") {
         return Err(Stop::Unsupported(format!(
-            "switch table with more than 1024 entries at {ret:#x}"
+            "switch dispatch through {name}, whose code is not in the input (link the image with libgcc)"
         )));
-    };
-    // Word tables are aligned and hold offsets from the table; the others hold half the offset from the return address.
-    let base = if esize == 4 { (ret + 3) & !3 } else { ret };
-    let eaddr = base + esize * i;
-    let Some(bytes) = job.image.read_const(eaddr, esize) else {
-        return Err(Stop::Unsupported(format!(
-            "switch table entry outside the image at {eaddr:#x}"
-        )));
-    };
-    let mut v = 0u32;
-    for (j, &b) in bytes.iter().enumerate() {
-        v |= (b as u32) << (8 * j);
     }
-    let target = match (esize, signed) {
-        (4, _) => base.wrapping_add(v),
-        (1, true) => ret.wrapping_add((v as u8 as i8 as i32 as u32) << 1),
-        (2, true) => ret.wrapping_add((v as u16 as i16 as i32 as u32) << 1),
-        _ => ret.wrapping_add(v << 1),
-    };
-    m.data_covered.push((eaddr, esize as u8));
-    *count += 1;
-    m.resume_at(ctx, 1000 + *count, target);
-    Ok(true)
+    Ok(())
 }
 
 /// The binary calls a library string function on read-only constants where the source side
@@ -6344,9 +6309,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         _ => ct_helper(ctx, &mut ct.borrow_mut(), &m, &name, from_source),
                     }
                 }
-                if model_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
-                    continue;
-                }
+                unlinked_switch_helper(&name)?;
                 // The meaning of a library routine is taken from its name: the result rests
                 // on the code the image has under that name.
                 if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
