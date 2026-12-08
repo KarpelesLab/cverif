@@ -387,6 +387,16 @@ pub(crate) fn overflow_wrapping<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether a call of a library routine whose code is not in the input was given the meaning its
+/// name has.  It no longer is: such a call is a call of an external function like any other,
+/// and a library routine's meaning rests only on its code, proved against its contract.  Kept
+/// (always `false`) for the API of 0.1.10; nothing reads it.
+#[deprecated(
+    since = "0.1.11",
+    note = "a library routine's meaning now rests only on its code; nothing reads this"
+)]
+pub const UNLINKED_LIBRARY_MEANING: bool = false;
+
 /// Addresses given to source functions the binary does not contain.
 pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..FROZEN_BASE;
 
