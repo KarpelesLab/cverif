@@ -45,7 +45,7 @@ fn compile(test: &str, file: &str, level: &str) -> Image {
 }
 
 fn run(file: &str, image: &Image, opts: &Options) -> Report {
-    let prog = cverif::c::parse_files(&[corpus(file)], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[corpus(file)], &cverif::c::Options::for_image(image)).expect("parse C");
     verify(&prog, image, opts)
 }
 

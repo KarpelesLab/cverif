@@ -50,6 +50,9 @@ const CLANG_FW: Toolchain = Toolchain {
         "--target=armv6m-none-eabi",
         "-fropi",
         "-fno-jump-tables",
+        // (clang records its options only when told to: the tests verify builds whose
+        // images say what they were built with.)
+        "-grecord-command-line",
     ],
 };
 
@@ -214,11 +217,27 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
 
 /// Every function is proved except those listed, which must not be worse than bounded.
 fn all_proved(r: &Report, ctx: &str, bounded: &[&str]) {
+    all_proved_but(r, ctx, bounded, &[]);
+}
+
+/// The start of the reason of a function proved only where accesses through incompatible
+/// types never meet: the compilers' aliasing rule beyond ISO C, which is not assumed.
+const ALIASING_NOT_SURE: &str = "not_sure: proved where accesses through incompatible types never meet (the compilers' aliasing rule beyond ISO C's effective types)";
+
+/// Not proved only because it needs the compilers' aliasing rule beyond ISO C.
+fn aliasing_not_sure(s: &Status) -> bool {
+    matches!(s, Status::Inconclusive(w) if w.starts_with(ALIASING_NOT_SURE))
+}
+
+/// `all_proved`, where the functions of `aliasing` may also be not_sure for want of the
+/// compilers' aliasing rule beyond ISO C.
+fn all_proved_but(r: &Report, ctx: &str, bounded: &[&str], aliasing: &[&str]) {
     assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
     for f in &r.funcs {
         let ok = match &f.status {
             Status::Proved => true,
             Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+            s if aliasing_not_sure(s) => aliasing.contains(&f.name.as_str()),
             _ => false,
         };
         assert!(ok, "{ctx}: unexpected results\n{}", describe(r));
@@ -430,19 +449,19 @@ fn strict_aliasing_as_compilers_implement_it() {
             let ctx = format!("aliasing.c {} {level}", tc.name);
             let obj = tc.compile("aliasing.c", level);
             let r = check(&obj, &["aliasing.c"], budget());
+            eprintln!("{ctx}:\n{}", describe(&r));
+            // Only reordered accesses of different types rest on the compilers' model, which
+            // is no longer assumed: those are not_sure (the difference shown where only ISO
+            // C's effective-type rules hold), the others proved.
             for name in FUNCS {
-                assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
-            }
-            // Only reordered accesses of different types rest on the compilers' model.
-            for f in &r.funcs {
-                let relies = f.assumes.iter().any(|a| a == "strict-aliasing");
+                let s = status(&r, name);
                 assert!(
-                    !relies || ["trace_get", "bind", "transfer"].contains(&f.name.as_str()),
-                    "{ctx}: {} needs strict aliasing\n{}",
-                    f.name,
+                    *s == Status::Proved || (["trace_get", "bind", "transfer"].contains(&name) && aliasing_not_sure(s)),
+                    "{ctx}: {name}\n{}",
                     describe(&r)
                 );
             }
+            assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx}\n{}", describe(&r));
             // Without it nothing is proved that should not be, and the unordered side
             // effects are still no difference: that is the standard's own rule.
             for aliasing in [Aliasing::Standard, Aliasing::Off] {
@@ -862,7 +881,10 @@ fn what_the_inputs_are_holds_in_every_round() {
                 (CLANG, "-O2") => &["stats_static", "stats_local"],
                 _ => &[],
             };
-            all_proved(&r, &ctx, bounded);
+            eprintln!("{ctx}:\n{}", describe(&r));
+            // (`stats_param` stores through a parameter between reads of bytes that may be
+            // its own: told apart only by the compilers' aliasing rule beyond ISO C.)
+            all_proved_but(&r, &ctx, bounded, &["stats_param"]);
             for (n, name, modes, found) in MUTANTS {
                 let found = found && !bounded.contains(&name);
                 let obj = tc.compile_with("inputs.c", level, &format!("MUTANT={n}"));

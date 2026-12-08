@@ -368,7 +368,13 @@ fn compiled(cc: Cc, cpu: &str) {
             }
             // Never a mismatch, never undecided: the corpus is correct C, compiled.
             let decided = violation(f) || ct_proved(f);
+            // (GCC -Os for ARMv6-M walks `bb_ccopy_mask`'s loop with an end pointer, the
+            // same test as the source's only if `n * 4` does not wrap: it was proved assuming
+            // no object larger than PTRDIFF_MAX, a limit of GCC's, not C's, no longer assumed.
+            // The address space alone does not exclude the wrap: explored to a bound.)
+            let gcc_m0_os = cc.name == "gcc" && cpu == "cortex-m0" && level == "-Os";
             let ok = match n {
+                "bb_ccopy_mask" if gcc_m0_os && matches!(f.status, Status::Bounded(_)) => true,
                 // A branch on a secret in the source.
                 "dc_point_add_nd" => violation(f),
                 _ if measured => decided && (violation(f) == leaks.contains(&n)),

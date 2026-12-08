@@ -232,7 +232,7 @@ fn run_images(a: Image, b: Image, src: Option<Vec<PathBuf>>, assume: Assumptions
             let progs = src.map(|files| {
                 let parse = |image: &Image| {
                     let copts = {
-                        let mut built = cverif::c::Options::default();
+                        let mut built = cverif::c::Options::for_image(image);
                         built.include_dirs = vec![corpus("include")];
                         built.short_enums = image.short_enums;
                         built
@@ -379,9 +379,26 @@ fn expect_same_with_source_as(a: (Tc, &str), b: (Tc, &str), files: &[&str], most
         let c = run(&a.0.build(&src, a.1, &[]), &b.0.build(&src, b.1, &[]), Some(&src));
         let what = format!("{file} {}{} / {}{}", a.0.name, a.1, b.0.name, b.1);
         eprintln!("{}", row(&format!("{what} +source"), &c));
-        assert!(flagged(&c).is_empty(), "{what}: false difference\n{}", describe(&c));
+        // (GCC and clang give `uint32_t` and the like different types (`long unsigned int`
+        // and `unsigned int`), which each image's records say: the source of a function that
+        // names them reads differently for each build.  Such a function, proved against its
+        // own reading in both images, is compared as machine code only, where a dead register
+        // may differ: MAY-DIFFER, never DIFFERENT.)
+        let typed_apart = |f: &&cverif::bindiff::FuncDiff| {
+            a.0.cc != b.0.cc
+                && matches!(f.verdict, Verdict::MayDiffer(_))
+                && f.detail().ends_with(
+                    "[CHANGED IN SOURCE; against its own source the old image is PROVED, the new image is PROVED]",
+                )
+        };
+        let false_diff: Vec<&str> = (c.funcs.iter())
+            .filter(|f| matches!(f.verdict, Verdict::Different(_) | Verdict::MayDiffer(_)))
+            .filter(|f| !typed_apart(f))
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(false_diff.is_empty(), "{what}: false difference\n{}", describe(&c));
         assert!(c.data.is_empty(), "{what}\n{}", describe(&c));
-        assert!(!c.differs() && !c.may_differ(), "{what}");
+        assert!(!c.differs(), "{what}");
         assert!(
             (!most || equivalent(&c) * 5 >= paired(&c) * 4) && paired(&c) > 0,
             "{what}: too little proved\n{}",
@@ -1130,7 +1147,7 @@ fn two_sources() {
         .spawn(move || {
             let parse = |image: &Image, defs: &[&str]| {
                 let copts = {
-                    let mut built = cverif::c::Options::default();
+                    let mut built = cverif::c::Options::for_image(image);
                     built.include_dirs = vec![corpus("include")];
                     built.defines = defs.iter().map(|d| (d.to_string(), "1".to_string())).collect();
                     built.short_enums = image.short_enums;
@@ -1224,7 +1241,7 @@ fn two_source_review() {
             .spawn(move || {
                 let parse = |image: &Image, file: &Path| {
                     let copts = {
-                        let mut built = cverif::c::Options::default();
+                        let mut built = cverif::c::Options::for_image(image);
                         built.include_dirs = vec![corpus("include")];
                         built.short_enums = image.short_enums;
                         built

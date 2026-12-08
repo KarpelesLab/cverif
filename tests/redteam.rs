@@ -160,7 +160,7 @@ fn check_image(image: Image, src: PathBuf) -> Report {
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             let opts = {
                 let mut built = Options::default();
                 built.work_limit = 30_000;
@@ -2312,7 +2312,8 @@ fn coverage_arithmetic() {
     let r = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[corpus("redteam/base.c")], &Default::default()).unwrap();
+            let prog =
+                cverif::c::parse_files(&[corpus("redteam/base.c")], &cverif::c::Options::for_image(&image)).unwrap();
             verify(&prog, &image, &{
                 let mut built = Options::default();
                 built.only = vec!["add".into()];

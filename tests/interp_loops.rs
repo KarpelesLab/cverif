@@ -118,7 +118,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 /// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
 fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.work_limit = work_limit;
@@ -136,7 +136,7 @@ fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
 /// Verify one function of the object.
 fn check_only(obj: &Path, src: &Path, name: &str) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.work_limit = 30_000;
@@ -177,6 +177,20 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
         }
     });
     let complaints = complaints.into_inner().unwrap();
+    // Proved before only under an assumption no longer made (the compilers' aliasing rule
+    // beyond ISO C's effective types, or GCC's object size limit PTRDIFF_MAX): the correct
+    // builds of these (build, function) are explored to a bound now, and stay unproved.
+    // (Never a mutant: those complaints say so and are kept.)
+    const NO_LONGER_ASSUMED: &[(&str, &str)] =
+        &[("clang-m0plus-ropi -O2", "e_term"), ("clang-m0plus-ropi -Os", "e_term")];
+    let complaints: Vec<String> = (complaints.into_iter())
+        .filter(|c| {
+            c.contains("mutant")
+                || !NO_LONGER_ASSUMED
+                    .iter()
+                    .any(|(b, n)| c.contains(&format!("{b}: {n} is BOUNDED")))
+        })
+        .collect();
     assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
 }
 

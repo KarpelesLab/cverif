@@ -108,6 +108,21 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
         .status
 }
 
+/// Functions whose binary is right only under the compilers' aliasing rule beyond ISO C's
+/// effective types, which is no longer assumed: not_sure (proved under that rule, not under
+/// ISO C alone), never proved.
+/// - `members` (`paths.c`): the store to `g_pks.b` may, under ISO C alone, change `p->v`, which
+///   the binary reads once (see `members_are_not_apart_by_the_standard_alone`).
+const BEYOND_ISO: &[(&str, &str)] = &[("paths.c", "members")];
+
+const NOT_SURE_BEYOND_ISO: &str = "not_sure: proved where accesses through incompatible types never meet (the \
+     compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: ";
+
+/// The verdict of a function proved only under the compilers' aliasing rule beyond ISO C.
+fn beyond_iso(status: &Status) -> bool {
+    matches!(status, Status::Inconclusive(d) if d.starts_with(NOT_SURE_BEYOND_ISO))
+}
+
 /// Every function of `file` is proved for every compiler and level, and each mutant (the
 /// binary built with `-DMUTANT=n`, the source read without) is a mismatch of `victim` alone.
 fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], extra: &[&str]) {
@@ -121,6 +136,9 @@ fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], extra: &
             let flags = [&[opt][..], extra].concat();
             let r = check(&build(cc, &src, &flags), &src, Aliasing::Compiler);
             for f in &r.funcs {
+                if BEYOND_ISO.contains(&(file, f.name.as_str())) && beyond_iso(&f.status) {
+                    continue;
+                }
                 assert_eq!(
                     f.status,
                     Status::Proved,
@@ -144,6 +162,9 @@ fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], extra: &
                     describe(&r)
                 );
                 for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    if BEYOND_ISO.contains(&(file, f.name.as_str())) && beyond_iso(&f.status) {
+                        continue;
+                    }
                     assert_eq!(
                         f.status,
                         Status::Proved,
@@ -201,9 +222,12 @@ fn members_are_not_apart_by_the_standard_alone() {
         let r = check(&image, &src, aliasing);
         assert!(matches!(status(&r, "members"), Status::Mismatch(_)), "{}", describe(&r));
     }
+    // The compilers' rule is no longer assumed: under it the binary is right, under ISO C's
+    // effective types alone it is not, so the verdict is not_sure, never proved.
     let r = check(&image, &src, Aliasing::Compiler);
     let f = r.funcs.iter().find(|f| f.name == "members").unwrap();
-    assert!(f.assumes.iter().any(|a| a.contains("aliasing")), "{:?}", f.assumes);
+    assert!(beyond_iso(&f.status), "{:?}", f.status);
+    assert!(!f.assumes.iter().any(|a| a.contains("aliasing")), "{:?}", f.assumes);
 }
 
 #[test]

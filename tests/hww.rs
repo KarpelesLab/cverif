@@ -400,7 +400,8 @@ fn stack_protector_guard_written() {
                 describe(&r)
             );
         }
-        let r = check(&build(cc, &src, &["-Os", "-fstack-protector-all"]), &src);
+        // (Nothing recorded: see `cc_cache::output`.)
+        let r = check(&build(cc, &src, &["-Os", "-fstack-protector-all", "-g0"]), &src);
         for f in &r.funcs {
             assert!(
                 matches!(f.status, Status::Inconclusive(_)),
@@ -4797,7 +4798,7 @@ fn atomic_qualified_objects() {
     }
     let layout = unique("c");
     std::fs::write(&layout, "struct two { short a, b; };\n_Atomic struct two pair;\n").unwrap();
-    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&layout), &cverif::c::Options::default()) else {
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&layout), &Default::default()) else {
         panic!("an atomic structure of 4 bytes aligned to 2 was read");
     };
     assert!(e.contains("layout"), "{e}");
@@ -5022,7 +5023,7 @@ fn byte_order_mark() {
         format!("int f(int x) {{ return x; }}\n{bom}int g(int x) {{ return x; }}\n"),
     )
     .unwrap();
-    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&inside), &cverif::c::Options::default()) else {
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&inside), &Default::default()) else {
         panic!("a byte-order mark after the start of the file was skipped");
     };
     assert!(e.contains("stray"), "{e}");
@@ -5414,6 +5415,9 @@ fn stack_protector_fill_through_argument() {
                         let mut flags = vec![opt, prot];
                         if rec {
                             flags.extend(recorded(cc));
+                        } else {
+                            // (Nothing recorded: see `cc_cache::output`.)
+                            flags.push("-g0");
                         }
                         let mut rt = vec!["-Os", "-ffreestanding", "-fno-tree-loop-distribute-patterns"];
                         if guard == "c" {

@@ -72,7 +72,7 @@ fn check(image: Image, src: &Path) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             // A work budget, not a time limit: the outcome must not depend on how fast or how
             // loaded the machine is.  The largest proof in the corpus needs about a third of it.
             let opts = {

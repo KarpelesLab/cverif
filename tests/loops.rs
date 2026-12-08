@@ -118,7 +118,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 /// A work budget, not a time limit: the outcome must not depend on the speed of the machine.
 fn check_with(obj: &Path, src: &Path, work_limit: u64) -> Report {
     let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.work_limit = work_limit;

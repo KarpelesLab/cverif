@@ -103,7 +103,7 @@ fn check(image: Image) -> Report {
         .stack_size(256 << 20)
         .spawn(move || {
             let files = cverif::c::collect_sources(&fw()).expect("sources");
-            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = {
                 let mut built = Options::default();
                 built.work_limit = 30_000;

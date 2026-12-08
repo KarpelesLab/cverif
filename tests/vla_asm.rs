@@ -144,7 +144,7 @@ fn check_limit(obj: &Path, src: &Path, strict_stack: bool, work_limit: u64) -> R
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = {
                 let mut built = Options::default();
                 built.jobs = 2;
@@ -434,7 +434,16 @@ fn alloca_live_across_two_loops() {
     // attempt runs)
     let check = |obj: &Path| check_limit(obj, &c, false, 120_000);
     let r = check(&tc.compile(&s, "-O2", &["-DMUTANT=0"]));
-    assert_eq!(*status(&r, "import_name"), Status::Proved, "{}", describe(&r));
+    // The binary is assembled from `vla_import.S`, which records nothing of the options its
+    // code was compiled with: the code relies on strict aliasing (it keeps a value across a
+    // store through another type), which the image does not say the build allowed, so the
+    // verdict is not_sure (proved with strict aliasing, a difference without), never proved.
+    assert!(
+        matches!(status(&r, "import_name"), Status::Inconclusive(d)
+            if d.starts_with("not_sure: proved where") && d.contains("they may (-fno-strict-aliasing): ")),
+        "{}",
+        describe(&r)
+    );
     for (n, why) in [(1, "not aligned"), (2, "")] {
         let r = check(&tc.compile(&s, "-O2", &[&format!("-DMUTANT={n}")]));
         let st = status(&r, "import_name");

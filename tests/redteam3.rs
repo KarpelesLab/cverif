@@ -96,15 +96,13 @@ fn check_jobs(
     let mut objs = Vec::new();
     for (i, b) in files(case, "bin").iter().enumerate() {
         let obj = scratch(&tmp.join(format!("{case}-{i}")));
+        // (A case whose FLAGS say `-fhosted` is built hosted only: the build records its
+        // options, and the image then says what it was built as.)
+        let hosted = extra.iter().any(|f| f == "-fhosted");
         run(Command::new(GCC)
-            .args([
-                "-mcpu=cortex-m3",
-                "-mthumb",
-                "-Os",
-                "-ffreestanding",
-                "-fno-inline",
-                "-c",
-            ])
+            .args(["-mcpu=cortex-m3", "-mthumb", "-Os"])
+            .args((!hosted).then_some("-ffreestanding"))
+            .args(["-fno-inline", "-c"])
             .args(&extra)
             .arg(b)
             .arg("-o")

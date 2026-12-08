@@ -95,7 +95,7 @@ impl Config {
 
 fn check(obj: &Path, only: Option<&str>) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         // A work budget, not a time limit: the outcome must not depend on the machine.

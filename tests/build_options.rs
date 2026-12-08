@@ -176,13 +176,13 @@ fn signed_overflow_wraps_with_fwrapv() {
 
     // The same binaries, the options not recorded: right where overflow is undefined, wrong
     // where it wraps: not_sure.
-    let bad = compile(&src, "wrapv-mutant", &["-Os", "-fwrapv", "-DMUTANT=1"]).unwrap();
+    let bad = compile(&src, "wrapv-mutant", &["-Os", "-g0", "-fwrapv", "-DMUTANT=1"]).unwrap();
     let r = check(&bad, &src, None).unwrap();
     expect_not_sure(&r, OVERFLOW_FUNCS, "saturating mutants, no records");
     // `--options -fwrapv` asks more of the binary than any build: taken.
     let r = check(&bad, &src, Some("-Os -fwrapv")).unwrap();
     expect(&r, OVERFLOW_FUNCS, false, "--options -fwrapv, saturating mutants");
-    let good = compile(&src, "wrapv", &["-Os", "-fwrapv"]).unwrap();
+    let good = compile(&src, "wrapv", &["-Os", "-g0", "-fwrapv"]).unwrap();
     let r = check(&good, &src, Some("-Os -fwrapv")).unwrap();
     expect(&r, OVERFLOW_FUNCS, true, "--options -fwrapv");
     // Code that wraps is the source's whether or not the unit was built with -fwrapv:
@@ -198,7 +198,7 @@ fn signed_overflow_wraps_with_fwrapv() {
     );
     // Code that relies on overflow being undefined (`x + 1 > x` is 1): not_sure, with or
     // without `--options -Os` (which does not say how the image was built).
-    let ub = compile(&src, "ub", &["-Os"]).unwrap();
+    let ub = compile(&src, "ub", &["-Os", "-g0"]).unwrap();
     for given in [None, Some("-Os")] {
         let r = check(&ub, &src, given).unwrap();
         expect_not_sure(&r, &["inc_gt"], "folded x + 1 > x, no records");
@@ -251,7 +251,7 @@ fn unmodelled_options_refuse_the_unit() {
             .err()
             .unwrap_or_else(|| panic!("{tag} not refused"));
         assert!(e.contains(says), "{tag}: {e}");
-        let obj = compile(&src, &format!("{tag}-nog"), &[&["-Os"][..], flags].concat()).unwrap();
+        let obj = compile(&src, &format!("{tag}-nog"), &[&["-Os", "-g0"][..], flags].concat()).unwrap();
         let e = (check(&obj, &src, Some(&format!("-Os {}", flags.join(" ")))).err())
             .unwrap_or_else(|| panic!("{tag} given with --options not refused"));
         assert!(e.contains(says), "{tag}: {e}");
@@ -318,14 +318,14 @@ fn recorded_no_strict_aliasing() {
 #[test]
 fn unrecorded_strict_aliasing_is_not_sure() {
     let src = write("aliasing-nog.c", ALIASING);
-    let Some(strict) = compile(&src, "nog-O2", &["-O2"]) else {
+    let Some(strict) = compile(&src, "nog-O2", &["-O2", "-g0"]) else {
         return;
     };
     for given in [None, Some("-O2")] {
         let r = check(&strict, &src, given).unwrap();
         expect_not_sure(&r, &["pun"], "strict-aliasing code, no records");
     }
-    let off = compile(&src, "nog-O2-nsa", &["-O2", "-fno-strict-aliasing"]).unwrap();
+    let off = compile(&src, "nog-O2-nsa", &["-O2", "-g0", "-fno-strict-aliasing"]).unwrap();
     let r = check(&off, &src, None).unwrap();
     expect(&r, &["pun"], true, "reloading code, no records");
     assert!(func(&r, "pun").assumes.is_empty(), "{}", describe(&r));

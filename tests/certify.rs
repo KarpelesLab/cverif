@@ -57,7 +57,7 @@ fn certified(image: Image, src: &Path) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             let opts = {
                 let mut built = Options::default();
                 built.work_limit = 30_000;

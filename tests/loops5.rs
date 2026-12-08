@@ -159,7 +159,7 @@ fn check(obj: &Path, only: Option<&str>) -> Report {
 
 fn check_src(obj: &Path, src: &Path, only: Option<&str>) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src.to_path_buf()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         // A work budget, not a time limit: the outcome must not depend on the machine.
@@ -198,6 +198,19 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
         }
     });
     let complaints = complaints.into_inner().unwrap();
+    // Proved before only under an assumption no longer made (the compilers' aliasing rule
+    // beyond ISO C's effective types, or GCC's object size limit PTRDIFF_MAX): the correct
+    // builds of these (build, function) are explored to a bound now, and stay unproved.
+    // (Never a mutant: those complaints say so and are kept.)
+    const NO_LONGER_ASSUMED: &[(&str, &str)] = &[("gcc-m3-Os", "block_runs"), ("gcc-m4-Os", "block_runs")];
+    let complaints: Vec<String> = (complaints.into_iter())
+        .filter(|c| {
+            c.contains("mutant")
+                || !NO_LONGER_ASSUMED
+                    .iter()
+                    .any(|(b, n)| c.contains(&format!("{b}: {n} is BOUNDED")))
+        })
+        .collect();
     assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
 }
 
@@ -377,9 +390,41 @@ fn dotted_join_memcpy_is_proved() {
         let Some(obj) = c.compile_src(&src, 0) else {
             return Vec::new();
         };
+        // (The build records its options, -ffreestanding among them: as in
+        // `dotted_join_memcpy_freestanding_recorded`, a GCC binary that keeps the length across
+        // the copy relies on the library's meaning of the call, which a freestanding program's
+        // call is not given: INCONCLUSIVE "freestanding" unless its code is that of a call of
+        // a function nothing is known of, `OPAQUE_COPY`, which relies on nothing.)
+        let opaque = (c.cc != "clang").then(|| {
+            let other = c
+                .compile_src_with(&src, 0, &["-DOPAQUE_COPY"])
+                .expect("the same compiler");
+            let text = |o: &Path| {
+                let bin = o.with_extension("text");
+                let out = Command::new("arm-none-eabi-objcopy")
+                    .args(["-O", "binary", "-j", ".text"])
+                    .arg(o)
+                    .arg(&bin)
+                    .output()
+                    .expect("arm-none-eabi-objcopy");
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                let code = std::fs::read(&bin).unwrap();
+                let _ = std::fs::remove_file(&bin);
+                code
+            };
+            let same = text(&obj) == text(&other);
+            let _ = std::fs::remove_file(&other);
+            same
+        });
         let r = check_src(&obj, &src, Some("dotted_join"));
         match r.funcs.iter().find(|f| f.name == "dotted_join") {
-            Some(f) if matches!(f.status, Status::Proved) => Vec::new(),
+            Some(f) if matches!(f.status, Status::Proved) && opaque != Some(false) => Vec::new(),
+            Some(f)
+                if opaque == Some(false)
+                    && matches!(&f.status, Status::Inconclusive(why) if why.contains("freestanding")) =>
+            {
+                Vec::new()
+            }
             Some(f) => vec![format!(
                 "{}: dotted_join (memcpy) is {} {}",
                 c.name,

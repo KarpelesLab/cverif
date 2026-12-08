@@ -152,6 +152,17 @@ const CLANG_M35P_RWPI: Toolchain = Toolchain {
     ],
 };
 
+/// (file, function) whose binary, where the compiler moves a load through one structure type
+/// past a store through another (`hdr_parse` and `hdr_build`, between `wire_hdr_t` and
+/// `msg_info_t`, which may meet in storage with no declared type), is right only under the
+/// compilers' aliasing rule beyond ISO C's effective types, which is no longer assumed:
+/// not_sure (proved under that rule, a difference where only ISO C's effective types hold),
+/// never proved, and never a mismatch.
+const BEYOND_ISO: &[(&str, &str)] = &[("rw_proto.c", "hdr_parse"), ("rw_proto.c", "hdr_build")];
+
+const NOT_SURE_BEYOND_ISO: &str = "not_sure: proved where accesses through incompatible types never meet (the \
+     compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: ";
+
 const ALL_LEVELS: &[&str] = &["-Oz", "-Os", "-O0", "-O1", "-O2", "-O3"];
 const MAIN_LEVELS: &[&str] = &["-Os", "-O2"];
 
@@ -197,8 +208,8 @@ fn check(obj: &Path, src: &Path) -> Report {
             // GCC and Clang disagree on the size of enumerated types; the binary says which.
             let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             // clang moves a load through one structure type past a store through another
-            // (rw_proto.c `hdr_parse`): the default holds the source to strict aliasing as
-            // compilers implement it, and says which results needed that.
+            // (rw_proto.c `hdr_parse`): proved under strict aliasing as compilers implement
+            // it, not under ISO C's effective types alone, so not_sure (see `BEYOND_ISO`).
             let opts = {
                 let mut built = Options::default();
                 built.work_limit = 30_000;
@@ -237,6 +248,7 @@ fn run(tc: Toolchain, levels: &[&str]) {
                     // division where the core has neither.)
                     Status::Inconclusive(why) => {
                         m.gaps.contains(&name)
+                            || (BEYOND_ISO.contains(&(m.file, name)) && why.starts_with(NOT_SURE_BEYOND_ISO))
                             || (why.starts_with("rests on what the run-time routine")
                                 && ["__aeabi_lmul", "__aeabi_uldivmod", "__aeabi_ldivmod"]
                                     .iter()

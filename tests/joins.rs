@@ -406,7 +406,12 @@ fn a_local_exposed_after_refutations_is_no_internal_error() {
         let f = func(&r, "sign_digest");
         let detail = f.status.detail();
         let ok = match mutant {
-            None => matches!(f.status, Status::Proved | Status::Bounded(..)),
+            // (The assembly records nothing, and what --options says of the stack protector
+            // is not taken: whether one is part of the build is not known.)
+            None => {
+                matches!(f.status, Status::Proved | Status::Bounded(..))
+                    || matches!(&f.status, Status::Inconclusive(d) if d.contains("whether a stack protector is part of the build is not known"))
+            }
             Some(_) => matches!(f.status, Status::Mismatch(..)),
         };
         if !ok || detail.contains("internal error") {

@@ -97,12 +97,21 @@ const CLANG_M0_ROPI: Toolchain = Toolchain {
     static_base: None,
 };
 /// Data addressed through r9.  GNU ld resolves the SB-relative relocations against a static
-/// base of zero, which nothing in the image records.
+/// base of zero, which nothing in the image records.  The options are recorded with line
+/// tables only: full debug information locates the variables SB-relatively too, relocations
+/// GNU ld refuses in `.debug_info`.
 const CLANG_M3_RWPI: Toolchain = Toolchain {
     name: "clang-m3-rwpi",
     cc: CLANG,
     cpu: "cortex-m3",
-    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb", "-frwpi"],
+    flags: &[
+        "--target=armv7m-none-eabi",
+        "-mcpu=cortex-m3",
+        "-mthumb",
+        "-frwpi",
+        "-gline-tables-only",
+        "-grecord-command-line",
+    ],
     link: &[],
     static_base: Some(0),
 };
@@ -208,7 +217,7 @@ fn check(image: Image) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             let files = cverif::c::collect_sources(&fw()).expect("sources");
-            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = {
                 let mut built = Options::default();
                 built.time_limit = Duration::from_secs(2);

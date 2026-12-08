@@ -654,7 +654,7 @@ fn run(obj: &Path, src: &Path, only: &[&str], dump: usize) -> (Report, Image, cv
         .stack_size(32 << 20)
         .spawn(move || {
             let image = load(&obj);
-            let prog = cverif::c::parse_files(&[src], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
             let opts = {
                 let mut built = Options::default();
                 built.jobs = 2;
@@ -954,7 +954,7 @@ fn bounded_results_name_the_limit() {
         .stack_size(32 << 20)
         .spawn(move || {
             let image = load(&obj2);
-            let prog = cverif::c::parse_files(&[src2], &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&[src2], &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = {
                 let mut built = Options::default();
                 built.jobs = 2;

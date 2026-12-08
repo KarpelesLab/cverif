@@ -716,8 +716,8 @@ fn contraction_where_the_build_allows_it() {
                     describe(&r)
                 );
             } else if level != "-O0" {
-                // Not recorded (no -g): not_sure.
-                let r = check_obj_for_image(&t.compile(&src, level, &[flag]), &src, None);
+                // Not recorded (-g0): not_sure.
+                let r = check_obj_for_image(&t.compile(&src, level, &[flag, "-g0"]), &src, None);
                 let f = r.funcs.iter().find(|f| f.name == "madd").unwrap();
                 assert!(
                     matches!(&f.status, Status::Inconclusive(why) if why.starts_with("not_sure")),

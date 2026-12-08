@@ -166,6 +166,19 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
         }
     });
     let complaints = complaints.into_inner().unwrap();
+    // Proved before only under an assumption no longer made (the compilers' aliasing rule
+    // beyond ISO C's effective types, or GCC's object size limit PTRDIFF_MAX): the correct
+    // builds of these (build, function) are explored to a bound now, and stay unproved.
+    // (Never a mutant: those complaints say so and are kept.)
+    const NO_LONGER_ASSUMED: &[(&str, &str)] = &[("gcc-m4-O2", "start")];
+    let complaints: Vec<String> = (complaints.into_iter())
+        .filter(|c| {
+            c.contains("mutant")
+                || !NO_LONGER_ASSUMED
+                    .iter()
+                    .any(|(b, n)| c.contains(&format!("{b}: {n} is BOUNDED")))
+        })
+        .collect();
     assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
 }
 

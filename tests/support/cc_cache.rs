@@ -426,6 +426,7 @@ fn place(out: &Path, object: &[u8]) -> io::Result<()> {
 /// before.  Commands the cache cannot serve (see the module comment) just run.
 #[cfg(unix)]
 pub fn output(cmd: &mut Command) -> io::Result<Output> {
+    record_options(cmd);
     if !enabled() {
         return cmd.output();
     }
@@ -495,7 +496,31 @@ pub fn entry(cmd: &Command) -> Option<PathBuf> {
 
 #[cfg(not(unix))]
 pub fn output(cmd: &mut Command) -> io::Result<Output> {
+    record_options(cmd);
     cmd.output()
+}
+
+/// A compile of C with GCC or clang that says nothing of debug information (no `-g...`
+/// option) is made with its options recorded in it (see `records`): the tests verify images
+/// that carry the facts of their build, as a real build that records them does.  A test of
+/// a build that records nothing says so with `-g0`.
+fn record_options(cmd: &mut Command) {
+    let prog = cmd.get_program().to_string_lossy().to_string();
+    let base = Path::new(&prog)
+        .file_name()
+        .map(|b| b.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !(base.contains("gcc") || base.contains("clang")) {
+        return;
+    }
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+    if !args.iter().any(|a| a == "-c")
+        || args.iter().any(|a| a.starts_with("-g"))
+        || !args.iter().any(|a| a.ends_with(".c") || a == "-xc" || a == "c")
+    {
+        return;
+    }
+    cmd.args(records(&base));
 }
 
 /// The options that make a C compiler record its own options in the debug information

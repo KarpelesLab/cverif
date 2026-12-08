@@ -147,7 +147,7 @@ fn check(image: Image, dir: &Path, sources: &[(&str, &str)]) -> Report {
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = Options::default();
             opts.work_limit = 30_000;
             opts.jobs = 1;
@@ -239,9 +239,20 @@ fn constant_object_at_address_zero() {
         ("ELF", elf(&l)),
     ] {
         let r = check(image, &d, &sources);
-        assert_eq!(*status(&r, "write_words"), Status::Proved, "{what}:\n{}", describe(&r));
+        eprintln!("{what}:\n{}", describe(&r));
+        // (The store through `st.dst` is told apart from `st.dst` itself only by the
+        // compilers' aliasing rule beyond ISO C's effective types, which is no longer
+        // assumed: not_sure, the difference shown where only ISO C's rules hold.)
+        assert!(
+            matches!(status(&r, "write_words"), Status::Inconclusive(w) if w.starts_with(ALIASING_NOT_SURE)),
+            "{what}:\n{}",
+            describe(&r)
+        );
     }
 }
+
+/// The start of the reason of a function proved only under the compilers' aliasing rule.
+const ALIASING_NOT_SURE: &str = "not_sure: proved where accesses through incompatible types never meet (the compilers' aliasing rule beyond ISO C's effective types)";
 
 /// A value read through a pointer before a call that may change it must be read again
 /// after it.  The pointer's constant offset (4) lies in the constant table at address 0:

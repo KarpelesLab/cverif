@@ -890,7 +890,10 @@ fn hosted_unless_recorded_freestanding() {
         all_proved(&r, &format!("fw_hosted.c {tag}"));
     }
     // Builds that record nothing: the user says which.
-    for (tag, flags, hosted) in [("plain", &[][..], true), ("free", &["-ffreestanding"][..], false)] {
+    for (tag, flags, hosted) in [
+        ("plain", &["-g0"][..], true),
+        ("free", &["-g0", "-ffreestanding"][..], false),
+    ] {
         let Some(obj) = build(tag, flags) else {
             return;
         };
@@ -1246,7 +1249,7 @@ fn file_names_as_the_build_gave_them() {
     };
     let (Some(plain), Some(nodebug), Some(mapped)) = (
         cc("plain", &["-g"]),
-        cc("nodebug", &[]),
+        cc("nodebug", &["-g0"]),
         cc("mapped", &["-g", "-fmacro-prefix-map=vendor/=v/"]),
     ) else {
         return;

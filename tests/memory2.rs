@@ -96,7 +96,7 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
         .stack_size(32 << 20)
         .spawn(move || {
             let copts = {
-                let mut built = cverif::c::Options::default();
+                let mut built = cverif::c::Options::for_image(&image);
                 built.include_dirs = vec![corpus("include")];
                 built
             };
@@ -125,6 +125,28 @@ fn describe(r: &Report) -> String {
         s.push_str(&format!("  DATA {d}\n"));
     }
     s
+}
+
+/// Functions of `alias.c` whose binary is right only under the compilers' aliasing rule beyond
+/// ISO C (stores through one type never change an object read through an unrelated one, even in
+/// storage with no declared type).  That rule is no longer assumed: built with strict aliasing,
+/// they are not_sure (proved under the rule, not under ISO C's effective types alone), never
+/// proved.  Built with `-fno-strict-aliasing` the compiler may not rely on it, and they must be
+/// proved.
+/// - `tb_char_member`: `uint32_t` stores through `d` may, under ISO C alone, change the `uint8_t`
+///   member `b->shift` (a character type, which may read any object), which the binary reads once.
+/// - `mm_blit_off` (`mutants_m.c` built without a mutant): the same reads as `tb_char_member`.
+const BEYOND_ISO: &[(&str, &str)] = &[
+    ("memory/alias.c", "tb_char_member"),
+    ("memory/mutants_m.c", "mm_blit_off"),
+];
+
+/// The verdict of a function proved only under the compilers' aliasing rule beyond ISO C.
+fn beyond_iso(status: &Status) -> bool {
+    matches!(status, Status::Inconclusive(d) if d.starts_with(
+        "not_sure: proved where accesses through incompatible types never meet (the compilers' \
+         aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: "
+    ))
 }
 
 impl Toolchain {
@@ -169,15 +191,21 @@ impl Toolchain {
             return;
         }
         let src = corpus(file);
+        let compilers_rule = !extra.contains(&"-fno-strict-aliasing");
+        let mut failures = String::new();
         for level in ALL_LEVELS {
             let r = check_obj(&self.compile(&src, level, extra), &src);
             let ctx = format!("{file} {} {level} {extra:?}", self.name);
             assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
-            for f in &r.funcs {
-                assert_eq!(f.status, Status::Proved, "{ctx}: unexpected results\n{}", describe(&r));
+            let expected = |f: &cverif::verify::FuncReport| {
+                f.status == Status::Proved
+                    || (compilers_rule && BEYOND_ISO.contains(&(file, f.name.as_str())) && beyond_iso(&f.status))
+            };
+            if !r.funcs.iter().all(expected) || !r.data_issues.is_empty() {
+                failures.push_str(&format!("{ctx}: unexpected results\n{}", describe(&r)));
             }
-            assert!(r.data_issues.is_empty(), "{ctx}:\n{}", describe(&r));
         }
+        assert!(failures.is_empty(), "{failures}");
     }
 
     /// Every mutant of `mutants_m.c` is rejected at every level: its function is reported as

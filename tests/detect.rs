@@ -167,7 +167,7 @@ fn compile(name: &str, src: &str, flag: &str, extra: &[&str]) -> Image {
     let o = dir.join(format!("{name}{flag}{}.o", extra.join("")));
     let out = cc_cache::output(
         Command::new("arm-none-eabi-gcc")
-            .args(["-mthumb", "-mcpu=cortex-m3", "-std=gnu11", "-c", flag])
+            .args(["-g0", "-mthumb", "-mcpu=cortex-m3", "-std=gnu11", "-c", flag])
             .args(extra)
             .arg(&c)
             .arg("-o")
@@ -552,7 +552,10 @@ fn built(c: &Config, level: &str, extra: &[&str]) -> Built {
         for src in corpus() {
             let o = dir.join(src.file_stem().unwrap()).with_extension("o");
             let mut cmd = Command::new(if c.cc == Cc::Gcc { "arm-none-eabi-gcc" } else { "clang" });
-            cmd.args(c.flags)
+            // (-g0 first: the binary as the build makes it, no records added, see
+            // `cc_cache::output`; a -g among the flags still wins.)
+            cmd.arg("-g0")
+                .args(c.flags)
                 .arg(level)
                 .args(extra)
                 .args(["-ffreestanding", "-w", "-c", "-I"])

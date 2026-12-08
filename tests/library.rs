@@ -39,15 +39,12 @@ fn link_with(tag: &str, cpu: &str, units: &[(&str, &[&str])], script: &str) -> O
     let mut objs = Vec::new();
     for (i, (f, flags)) in units.iter().enumerate() {
         let o = dir.join(format!("{tag}-{cpu}-{i}-{uniq}.o"));
+        // (A unit given `-fhosted` is built hosted only: its records then say so.)
+        let hosted = flags.contains(&"-fhosted");
         let ok = run(Command::new("arm-none-eabi-gcc")
-            .args([
-                &mcpu,
-                "-mthumb",
-                "-Os",
-                "-ffreestanding",
-                "-fno-tree-loop-distribute-patterns",
-                "-c",
-            ])
+            .args([&mcpu, "-mthumb", "-Os"])
+            .args((!hosted).then_some("-ffreestanding"))
+            .args(["-fno-tree-loop-distribute-patterns", "-c"])
             .args(*flags)
             .arg(corpus(f))
             .arg("-o")
@@ -933,12 +930,14 @@ fn fortified_calls_run_the_routine() {
     let cpu = "cortex-m3";
     let cases: &[(&str, bool)] = &[("", true), ("-DEVIL", false), ("-DSMALL", false)];
     for &(flag, proved) in cases {
-        let flags: &[&str] = if flag.is_empty() {
-            &[]
-        } else {
-            std::slice::from_ref(&flag)
-        };
-        let Some(elf) = link(&format!("fortify{flag}"), cpu, &[("fortify.c", flags)]) else {
+        // (Built hosted, as code that uses `_FORTIFY_SOURCE` is, and the build records it.
+        // Read as freestanding, `local` returns bytes of `t` that the program's `memcpy` may
+        // not have written, which is not proved either way.)
+        let flags: Vec<&str> = ["-fhosted"]
+            .into_iter()
+            .chain((!flag.is_empty()).then_some(flag))
+            .collect();
+        let Some(elf) = link(&format!("fortify{flag}"), cpu, &[("fortify.c", &flags)]) else {
             eprintln!("skipping: cannot build for {cpu}");
             return;
         };

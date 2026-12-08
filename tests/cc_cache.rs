@@ -43,7 +43,8 @@ fn fresh(test: &str) -> PathBuf {
 
 fn compile(dir: &Path, src: &str, obj: &str) -> Command {
     let mut cmd = Command::new(GCC);
-    cmd.args(["-mthumb", "-mcpu=cortex-m3", "-Os", "-c", "-I"])
+    // (-g0: the command as given, without the records `output` adds to a bare compile.)
+    cmd.args(["-mthumb", "-mcpu=cortex-m3", "-Os", "-g0", "-c", "-I"])
         .arg(dir.join("inc"))
         .arg(dir.join(src))
         .arg("-o")

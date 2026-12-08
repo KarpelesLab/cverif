@@ -24,6 +24,11 @@ const CONFIGS: [&[&str]; 4] = [
     &["clang", "--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-O2"],
 ];
 
+/// The verdict of a function whose binary is right only under the compilers' aliasing rule
+/// beyond ISO C's effective types (no longer assumed).
+const NOT_SURE_BEYOND_ISO: &str = "not_sure: proved where accesses through incompatible types never meet (the \
+     compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: ";
+
 fn have(cc: &str) -> bool {
     // (Every ARM object is linked with the GNU ARM tools and libgcc: `support/minilib.rs`.)
     if let Some(why) = toolchain::arm_link_missing() {
@@ -429,8 +434,15 @@ fn protected_loops(config: &[&str]) {
     }
     let r = check(&build(&src, config, 0), &src);
     for f in ["interp", "plain", "counted_loop"] {
+        // (Where clang reads a member of `*s` once across stores through `sp`/`hp`, the
+        // binary is right only under the compilers' aliasing rule beyond ISO C, which is no
+        // longer assumed: not_sure, never proved.)
+        let beyond_iso = (config[0] == "clang" && f == "interp" && config.contains(&"-Os"))
+            || (config[0] == "clang" && f == "plain" && config.contains(&"-O2"));
         assert!(
-            matches!(status(&r, f), Status::Proved | Status::Bounded(_)),
+            matches!(status(&r, f), Status::Proved | Status::Bounded(_))
+                || (beyond_iso
+                    && matches!(status(&r, f), Status::Inconclusive(d) if d.starts_with(NOT_SURE_BEYOND_ISO))),
             "{config:?}: {f}\n{}",
             describe(&r)
         );

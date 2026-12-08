@@ -546,6 +546,21 @@ fn generator_is_deterministic_and_clean() {
     }
 }
 
+/// (file, function) of `tests/corpus/randprog` whose binary is right only under the compilers'
+/// aliasing rule beyond ISO C's effective types, which is no longer assumed: where the build
+/// relies on it they are not_sure (proved under that rule, a difference where only ISO C's
+/// effective types hold), never proved.  `member_path.c` `f5`: the character member `a1->f1`
+/// is read once across stores through `unsigned long *`; `bitfield_alias.c` `store_bf` and
+/// `store_bf_uint`: `*a0` is read once across a store to a bit-field.
+const BEYOND_ISO: &[(&str, &str)] = &[
+    ("member_path.c", "f5"),
+    ("bitfield_alias.c", "store_bf"),
+    ("bitfield_alias.c", "store_bf_uint"),
+];
+
+const NOT_SURE_BEYOND_ISO: &str = "not_sure: proved where accesses through incompatible types never meet (the \
+     compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: ";
+
 /// Reduced programs of the bugs random testing found (`tests/corpus/randprog`), under every
 /// build: every function proved, except those listed, which may be inconclusive (a static
 /// function the compiler specialised to its callers is verified through them; `*`: any
@@ -613,8 +628,11 @@ fn corpus_regressions(target: &str) {
                             // A function that rests on such an unproved routine (`__aeabi_lmul`,
                             // the 64-bit and soft-float ones) is not PROVED, and says so.
                             Status::Inconclusive(why) if why.starts_with("rests on what the run-time routine") => true,
-                            Status::Inconclusive(_) => {
-                                inconclusive.contains(&f.name.as_str()) || inconclusive.contains(&"*")
+                            Status::Inconclusive(d) => {
+                                inconclusive.contains(&f.name.as_str())
+                                    || inconclusive.contains(&"*")
+                                    || (BEYOND_ISO.contains(&(*file, f.name.as_str()))
+                                        && d.starts_with(NOT_SURE_BEYOND_ISO))
                             }
                             Status::Bounded(_) => inconclusive.contains(&"*"),
                             Status::Unsupported(d) => {

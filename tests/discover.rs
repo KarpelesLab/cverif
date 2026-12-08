@@ -266,7 +266,7 @@ fn analyse_on(bin: &[u8], symtabs: &[String], sources: &[PathBuf], no_vectors: b
             for s in &sources {
                 files.extend(cverif::c::collect_sources(s).expect("sources"));
             }
-            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let (mut found, mut preset) = discover::discover_with_source(&image, &prog, &dopts, &vopts());
             // As the command line does: verify, take back the names verification refutes.
             let (report, _) = discover::settle(&prog, &mut found, &mut preset, &vopts());
@@ -288,7 +288,7 @@ fn plain(bin: &[u8], nm: &str) -> Report {
         .stack_size(256 << 20)
         .spawn(move || {
             let files = cverif::c::collect_sources(&corpus().join("link/fw")).expect("sources");
-            let prog = cverif::c::parse_files(&files, &Default::default()).expect("parse C");
+            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let _ = Preset::default();
             verify(&prog, &image, &vopts())
         })

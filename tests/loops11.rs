@@ -60,6 +60,23 @@ const FUNCTIONS: &[&str] = &["unpack_rest", "base_flags", "new_type", "push_rule
 /// `(function, config)`: not proved there.
 const MAY_BE_BOUNDED: &[(&str, &str)] = &[];
 
+/// (function, build) whose binary is right only under the compilers' aliasing rule beyond ISO
+/// C's effective types, which is no longer assumed: not_sure (proved under that rule, a
+/// difference where only ISO C's effective types hold), never proved.  gcc keeps values across
+/// stores through other types into storage with no declared type: in `push_rule`, the node
+/// `parser_alloc` returned (its header and its pointers); in `popitem`, the map's flag and
+/// count word and the entry's pointers.
+const BEYOND_ISO: &[(&str, &str)] = &[
+    ("push_rule", "gcc-m0-O2"),
+    ("push_rule", "gcc-m4-O2"),
+    ("popitem", "gcc-m3-Os"),
+    ("popitem", "gcc-m0-O2"),
+    ("popitem", "gcc-m4-O2"),
+];
+
+const NOT_SURE_BEYOND_ISO: &str = "not_sure: proved where accesses through incompatible types never meet (the \
+     compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: ";
+
 /// `(n, function)`: building with `-DMUTANT=n` changes `function`.
 const MUTANTS: &[(u32, &str)] = &[
     (1, "unpack_rest"),
@@ -101,7 +118,7 @@ impl Config {
 
 fn check(obj: &Path, only: Option<&str>) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src()], &Default::default()).expect("parse C");
+    let prog = cverif::c::parse_files(&[src()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let opts = {
         let mut built = Options::default();
         // A work budget, not a time limit: the outcome must not depend on the machine.
@@ -143,6 +160,25 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
         }
     });
     let complaints = complaints.into_inner().unwrap();
+    // Proved before only under an assumption no longer made (the compilers' aliasing rule
+    // beyond ISO C's effective types, or GCC's object size limit PTRDIFF_MAX): the correct
+    // builds of these (build, function) are explored to a bound now, and stay unproved.
+    // (Never a mutant: those complaints say so and are kept.)
+    const NO_LONGER_ASSUMED: &[(&str, &str)] = &[
+        ("gcc-m4-O2", "unpack_rest"),
+        ("gcc-m0-O2", "unpack_rest"),
+        ("clang-m0plus-Os", "unpack_rest"),
+        ("gcc-m3-Os", "unpack_rest"),
+        ("clang-m0plus-Os", "push_rule"),
+    ];
+    let complaints: Vec<String> = (complaints.into_iter())
+        .filter(|c| {
+            c.contains("mutant")
+                || !NO_LONGER_ASSUMED
+                    .iter()
+                    .any(|(b, n)| c.contains(&format!("{b}: {n} is BOUNDED")))
+        })
+        .collect();
     assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
 }
 
@@ -161,6 +197,9 @@ fn loops_are_proved() {
             let ok = match &f.status {
                 Status::Proved => true,
                 Status::Bounded(_) => MAY_BE_BOUNDED.contains(&(f.name.as_str(), c.name)),
+                Status::Inconclusive(d) => {
+                    BEYOND_ISO.contains(&(f.name.as_str(), c.name)) && d.starts_with(NOT_SURE_BEYOND_ISO)
+                }
                 _ => false,
             };
             if !ok {
