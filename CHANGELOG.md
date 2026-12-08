@@ -7,6 +7,138 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/KarpelesLab/cverif/compare/v0.1.8...v0.1.9) - 2026-12-08
+
+### Added
+
+- *(loops)* a loop of the source that the binary splits into several sharing code gets a cut point per place the binary's iteration ends
+- *(ct)* every violation of a constant-time claim is reported, not only the first
+- *(c)* GNU C nested functions that are only called run their body in place on the enclosing function's objects
+- *(library)* a loop GCC makes a call of strlen or memset is that call, where the binary of the function makes it
+- *(c)* a GNU statement expression may contain control flow: its statements are placed in the control-flow graph where the expression is evaluated, its value that of its last expression statement
+- *(c)* C23 attribute specifier sequences are read: [[fallthrough]] and the attributes that change nothing the program does are dropped, [[gnu::...]] means what __attribute__ does, an unknown one is unsupported
+- *(loops)* a register may hold the value a pure library call has in the source's state, across a loop head
+- *(loops)* an 8- or 16-bit variable may be the low bits of a register, and a byte the path pins to 0 or 1 a constant, in a loop relation
+- *(sat)* a broken solver state found by conflict analysis is described in full, and the calls that led to it can be recorded and replayed
+- *(inputs)* a static function every caller of which passes an object's address is verified for non-null pointers
+- *(c)* a volatile 64-bit integer is accessed as two word events, made one right after the other in either order
+- *(loops)* an int counter going up from a constant that is not negative is guessed to stay below 2^31
+- *(loops)* a pointer the binary walks as a base and a counter is guessed to be their sum
+- *(c)* the address of a member reached through an integer cast to a pointer (`&PERIPH->REG`) is a constant
+- *(loops)* the plans of a whole path the budget ran out before are tried after the attempt resumed fails
+- *(loops)* a bool kept as the low bit of a word, and which of two constants a variable holds by a test of the inputs, are guessed at loop heads
+- *(loops)* a register may hold two narrow source variables side by side, or a byte the source holds as a bool
+- *(loops)* a variable set to one of two constants before a loop is guessed to hold one of them at the loop head
+- *(loops)* a loop the binary splits into a skipping loop inside another is paired with the skipping loop's head, which every cycle passes
+
+### Fixed
+
+- *(c)* only an explicit -fno-strict-aliasing takes the effective-type rules away, and clang's __ARM_FEATURE_LDREX for any ARMv8-M is not known
+- *(c)* a unit's -fwrapv, -fsigned-char and -fno-strict-aliasing are read as recorded or given, and -ftrapv, -fwrapv-pointer, -fno-strict-overflow and -fno-delete-null-pointer-checks refuse it
+- *(c)* clang's __ARM_FEATURE_LDREX for ARMv8-M Baseline is not known, as its releases define it differently
+- *(c)* a local static only passed or returned is the one whose address its function passes or returns, before any other address it forms
+- *(c)* of a build whose options the image does not record, an #if that depends on __OPTIMIZE__, __STDC_VERSION__, __STRICT_ANSI__ and the like refuses the unit; --options gives them, and the core's macros are the compiler's
+- *(ct)* call_body and begin_step keep their parameters and are deprecated; the forms that take the public words and the arrivals' secrets are call_body_public and begin_step_from
+- *(library)* a string copy, concatenation or formatting call into global memory keeps what lies outside the range it writes
+- *(c)* a string literal in parentheses initialises a character array as the bare literal does
+- *(c)* a UTF-8 byte-order mark at the start of a source file or header is skipped, as GCC and clang skip it
+- *(library)* a long memset, memcpy or memmove next to a local cleared for its initialiser is proved, in time linear in its length, and what a long fill leaves is known after it
+- *(c)* a local static of a name several functions of a unit use is the one whose address its function's code forms, when it only passes or returns that address
+- *(c)* an element of an array that is a member of a structure, accessed through a subscript, lies within that array
+- *(c)* conditional directives among a function-like macro's arguments belong to the conditionals around the call, as GCC and clang process them
+- *(c)* of a compiler the image does not identify, an #if that depends on __GNUC__, __clang__ and the like refuses the unit, as does a __has_include of a header cverif does not find; --compiler and --include-paths-complete name what to assume
+- *(loops)* a pure call the binary leaves out of the first round of a loop, testing what decides its result instead, is not compared with the binary's first call after the round's stores
+- *(c)* a static array of which clang keeps only the elements the unit accesses at constant indices (`args.0`) is bound element by element
+- *(c)* an access to an _Atomic object other than by an atomic built-in is UNSUPPORTED, and an atomic structure the compilers lay out differently refuses the unit
+- *(c)* __has_builtin, __has_attribute, __has_feature and the like are answered as the compiler of the image answers them, and a query cverif cannot answer refuses the unit
+- *(asm)* the section's literal pool after a routine that runs on into it is the source's
+- *(c)* every GNU attribute is read by name: those that change what the program means and that the model does not represent (`mode`, `cleanup`, `vector_size`, `scalar_storage_order`, an object's `alias`, ...) and unknown ones are refused, `packed` on a member packs it, and a `used` function is verified for every argument
+- *(loops)* a fact at a cut point holds where evaluating it assumes only what the path implies
+- *(c)* a static its unit only stores to, never reads and whose address it never takes is unobservable: its stores are not compared where a linked image does not contain it
+- *(c)* a designator reaches a bit-field through its structure, the initializers after a designation continue in the member it reaches into, and a braced initializer of a member replaces what came before
+- *(library)* GCC's fill of an uninitialised local under -ftrivial-auto-var-init is a call of memset before the source's own memset
+- *(c)* `cmse_nonsecure_call` in the declaration of a typedef, object or type name of a function pointer applies to the function type pointed to
+- no result depends on the order of a hashed map, and every environment variable that changes a result is in the cache key
+- *(verify)* a result the wall clock may have decided says `time limit`, wherever the clock struck
+- *(c)* an object is in scope in its own initializer, and elements assigned their own value there are the same initialization in every order
+- *(fp)* copysign is the IEEE operation whether the binary calls it or has it inline, and newlib's signbit, isinf, isnan, isfinite, INFINITY and NAN built-ins are known
+- *(library)* a local cleared by its initialiser with a call of memset is paired with that call, before the source's own memset
+- *(library)* a freestanding unit's call of abs, labs or llabs is the absolute value, resting on the image's routine
+- *(memory)* a pointer formed by pointer arithmetic is null exactly when its operand is
+- *(calls)* a function whose parameter types are not the pointer's is no target of a call through it, and a store into a string literal is undefined
+- *(volatile)* an ordinary access to an object also stored to through a volatile lvalue is an ordinary access
+- *(library)* a string copy, concatenation or formatting call into a local leaves global memory as it was
+- *(ct)* a segment from a join's cut point is checked as a loop step is, with its unknowns and its arrivals' secrets
+- *(ct)* a loop step takes as secret what was secret at every arrival at the loop head, not only at the entry
+- *(loops)* a base-and-counter sum is guessed at an arrival only for a counter that moved from a constant
+- *(verify)* a missing volatile access is a difference only with an input where the binary's unmatched accesses are elsewhere
+- *(c)* a constant table of pointers to volatile registers is not itself a volatile object
+- *(loops)* an attempt with too many paths through a loop body is followed at once by the stage that cuts at path prefixes, and no one plan's attempt takes the budget of the plans after it
+- *(c)* a strcmp, strlen or memcmp on literals that the source folded is the same computation where the binary calls it before another call
+- *(c)* a memcpy, memmove or memset whose range would leave the local its pointer points into is undefined, not a counterexample
+- *(ct)* a callee checked for its caller's secrets finds secret only the bytes its caller holds as secret
+- *(ct)* a static function of a header several units include is checked for its callers' secrets in the unit that keeps it out of line
+- *(library)* a store kept across a memcpy or memset into the world that cannot reach it
+- *(library)* a pure call the binary makes again is the earlier value also where the source's next call is to the same function
+- *(image)* a call to an assembly routine whose label has no type is compared as a call, and the routine is verified
+- *(sym)* calls through pointers returning different types on different paths no longer share one result
+- *(loops)* a pointer to a local paired again with the register that holds it ties every source copy of the pointer, not the first alone
+- *(loops)* a loop's cut point added while an attempt runs assumes what the size limit of objects says about the loop, as the plans' cut points do
+- *(loops)* the orders of evaluation a failed attempt turned round on its steps' differences no longer carry over to the next attempt and the exploration after the induction
+- *(workprof)* a callee verified, or a run with a context of its own, in the same thread no longer resets or skews the caller's profile
+- *(loops)* a jump backwards from code on no cycle to code on no cycle no longer ends a path prefix
+- *(loops)* loops gcc -O2 enters one from the exit of the other, storing a value the test that left it forced, are proved
+- *(calls)* a call through a linker veneer is compared as a call of its target when the callee has loops
+- *(loops)* loops one after the other that count to the same bound are all gone round by the path explored
+- *(exec)* a store through a pointer misses an object the source only declares const, however many pieces read-only memory is in
+- *(keeps)* a callee's loops and calls are taken into account when what it leaves in caller-saved registers is proved
+- *(order)* a step path on which the binary leaves the function where the source goes round again is explored again in the other order of evaluation
+
+### Other
+
+- a shift right of a sum whose top bits are known zero is the same term as its quotient by the power of two
+
+### Performance
+
+- *(term)* a bounded sum divided by a power of two is the same term as its shift right, so the machine's `lsr` and the source's `/ 4` need no question
+- *(term)* a shift right of a sum whose top bits are known zero is the same term as its quotient by the power of two, so the machine's `lsr` and the source's `/ 4` of a bounded size need no question to be equal
+- *(loops)* an attempt whose step differs inside a segment, in a round that only drops facts, fails at once
+- *(c)* the bytes of a string literal the binary does not hold are read from the literal where a read reaches them, not stored up front
+- *(sym)* a store's conditions for missing each read-only object are asked of the solver only once a counterexample breaks one
+- *(bv)* a focused query's model is read and refined on the inputs of its own circuits, not on every input blasted in the function
+- *(sym)* a store drops the older writes it covers by comparing linear forms, without building the difference with every entry of the log
+- *(thumb)* whether a computed call's target is in the code is first asked of the span of all code segments, not built as a test per segment
+- *(thumb)* on a core without a floating-point unit, with soft-float calls, the floating-point state is constants, not twenty unknowns made at every call
+- *(loops)* the plans of the steered and the blind path round the loops are both tried, ranked by their pairings
+- *(loops)* the samples of a function share one solver, which answers again what an earlier sample asked
+- *(bv)* every query is decided in the function's solver, which keeps what it learnt, instead of in a throw-away solver of its own
+- *(keeps)* what a routine leaves in caller-saved registers is worked out once per image, not again at every call to it
+- *(term)* evaluation leaves constant operands out of its table, substitution and the candidate search reuse their buffers, and a recycled prover keeps the range reasoning's tables
+- *(loops)* the depth of a function's frame is read off its code once per job, not at every arrival of a cut
+- *(sym)* a question looks its conditions up in a copy of the compilers' model with the fast hasher, and the tables of its equalities and substitutions are kept for the next one
+- *(joins)* a local byte one way of a merged region writes and the other leaves uninitialised is compared at a call only on the way that wrote it
+- *(thumb)* the ways of a branch through a region without cycles are merged as a whole
+- *(term)* a choice on tests of one term against constants comes out the same in whatever order its cases were added
+- *(bv)* a goal the solver proved from some of a question's assumptions is proved again without it
+- *(bv)* a load of read-only memory at an address the path's facts fix is read as the image's bytes
+- *(loops)* an attempt that ran out of budget is resumed with the allowance the loops had to begin with
+- *(loops)* a value compared along an explored path is compared with what the path's facts say of one-bit terms put in
+- *(bv)* models of facts about products are found from candidates, changed one input at a time over every binade or pinned on the inputs the question does not mention
+- *(bv)* a quotient by a variable is the restoring division circuit, whose remainder gives the product of quotient and divisor, and a 64-bit product of words takes its low half from their 32-bit product
+- *(term)* a signed division by a power of two is written as compilers compute it, a shift of the dividend biased where negative, and 0 divided by anything is 0
+- *(thumb)* the ways of a computed jump or table branch that meet again are merged
+- *(c)* the cases of a switch that meet again after it are merged into a choice on its value
+
+### Testing
+
+- *(hww)* the atomic-qualified test lets clang compile the member access it is about, which some releases reject by default
+- *(hww)* the write-only static test skips where there is no arm-none-eabi-gcc to link with, as on the macOS and Windows runners
+- *(hww)* the volatile mutants find their instructions in GCC 14's code as in GCC 16's
+- *(hww)* the fitted static function also names that its array argument is an object's address
+- *(determinism)* each compile writes its own object, so tests running in parallel never read one another's half-written file
+- *(upy)* the MicroPython floor is 626 proved functions
+- *(upy)* the MicroPython floor is 625 proved functions
+
 ## [0.1.8](https://github.com/KarpelesLab/cverif/compare/v0.1.7...v0.1.8) - 2026-12-07
 
 ### Added
