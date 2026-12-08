@@ -53,6 +53,20 @@ const MAX_SAMPLES: usize = 160;
 /// The solver's effort on one question while sampling (conflicts).
 pub(super) const SAMPLE_CONFLICTS: u64 = 1_000;
 
+/// Steps (source blocks and machine instructions) that all the paths sampled for one function
+/// may take together, in paths as long as the step limit allows one path (`Limits::max_steps`).
+///
+/// The work limit alone does not bound sampling: a sample builds few or no new terms once
+/// paths like it have been run (terms are shared, and the samples' solver keeps what it
+/// learnt), yet each step costs time, evaluating and simplifying the terms it meets.  Where
+/// every path runs to the step limit through terms of thousands of nodes (a mutant that
+/// loops through a table read at an address read from the table), samples that cost nothing
+/// in work took seconds each, and only the clock stopped the stage.  A count of steps is as
+/// deterministic as the work: the samples taken, and so the verdict, depend on the inputs and
+/// the options only.  (The MicroPython functions that sample take a few thousand steps in
+/// all, at most about half of this.)
+const SAMPLE_STEP_PATHS: u64 = 3;
+
 /// Directed paths tried for one point.
 const DIRECTED_TRIES: usize = 8;
 
@@ -515,6 +529,9 @@ struct Sampling<'w> {
     /// (point, block before it) of the arrivals seen.
     froms: HashSet<(usize, usize)>,
     runs: u64,
+    /// Steps the samples have taken, and that they may take in all (`SAMPLE_STEP_PATHS`).
+    steps: u64,
+    max_steps: u64,
 }
 
 impl Sampling<'_> {
@@ -569,7 +586,13 @@ impl Sampling<'_> {
             ..Default::default()
         };
         let (t0, p0, q0) = (ctx.tm.len(), ctx.prover.counters().3, ctx.prover.counters());
+        // (No more steps than are left of the samples' allowance: a path cut short by it is
+        // truncated, and not kept.)
+        let max_steps = ctx.limits.max_steps;
+        ctx.limits.max_steps = max_steps.min(self.max_steps.saturating_sub(self.steps));
         let r = run_seg(ctx, job, &ctl);
+        ctx.limits.max_steps = max_steps;
+        self.steps += ctx.steps;
         let last_model = ctx.sample_model.take();
         if std::env::var_os("CVERIF_DEBUG_JOINS").is_some() {
             eprintln!(
@@ -763,14 +786,22 @@ fn sample(
         visits: HashMap::new(),
         froms: HashSet::new(),
         runs: 0,
+        steps: 0,
+        max_steps: ctx.limits.max_steps.saturating_mul(SAMPLE_STEP_PATHS),
     };
+    let steps_left = |st: &Sampling| st.steps < st.max_steps;
     // At most half of what is left of the budget; one path at most a tenth of that, or a
     // quarter for a directed one (it goes where the random ones did not get to).
     let w0 = ctx.work();
     let share = ctx.work_limit.saturating_sub(w0) / 2;
     let used = |ctx: &Ctx| ctx.work() - w0;
     let mut i = 0;
-    while i < MAX_SAMPLES && st.out.len() < SAMPLES * 8 && used(ctx) < share / 3 && ctx.check_deadline().is_ok() {
+    while i < MAX_SAMPLES
+        && st.out.len() < SAMPLES * 8
+        && used(ctx) < share / 3
+        && steps_left(&st)
+        && ctx.check_deadline().is_ok()
+    {
         st.random(ctx, job, pre, i, share / 4);
         i += 1;
     }
@@ -845,7 +876,7 @@ fn sample(
             if runs >= DIRECTED_TRIES || done(&st) {
                 break;
             }
-            if used(ctx) >= share || ctx.check_deadline().is_err() {
+            if used(ctx) >= share || !steps_left(&st) || ctx.check_deadline().is_err() {
                 break;
             }
             runs += 1;
