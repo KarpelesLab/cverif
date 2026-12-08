@@ -598,6 +598,8 @@ pub struct Ctx {
     model_buf: FxHashSet<T>,
     eq_buf: FxHashMap<T, T>,
     memo_buf: FxHashMap<T, T>,
+    /// The terms met by a walk of `nodes` or `loads`.
+    walk_buf: FxHashSet<T>,
 }
 
 impl Ctx {
@@ -699,6 +701,7 @@ impl Ctx {
             model_buf: FxHashSet::default(),
             eq_buf: FxHashMap::default(),
             memo_buf: FxHashMap::default(),
+            walk_buf: FxHashSet::default(),
         }
     }
 
@@ -1941,8 +1944,9 @@ impl Ctx {
     }
 
     /// Number of distinct subterms of a term (up to a few thousand).
-    fn nodes(&self, t: T) -> usize {
-        let mut seen = FxHashSet::default();
+    fn nodes(&mut self, t: T) -> usize {
+        let mut seen = std::mem::take(&mut self.walk_buf);
+        seen.clear();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if seen.len() > 4096 || !seen.insert(x) {
@@ -1950,12 +1954,15 @@ impl Ctx {
             }
             Prover::push_children(self.tm.node(x), &mut stack);
         }
-        seen.len()
+        let n = seen.len();
+        self.walk_buf = seen;
+        n
     }
 
     /// Number of distinct reads of memory in a term (up to a few thousand nodes).
-    fn loads(&self, t: T) -> usize {
-        let mut seen = FxHashSet::default();
+    fn loads(&mut self, t: T) -> usize {
+        let mut seen = std::mem::take(&mut self.walk_buf);
+        seen.clear();
         let mut stack = vec![t];
         let mut n = 0;
         while let Some(x) = stack.pop() {
@@ -1968,6 +1975,7 @@ impl Ctx {
             }
             Prover::push_children(node, &mut stack);
         }
+        self.walk_buf = seen;
         n
     }
 
