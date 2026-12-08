@@ -2571,6 +2571,7 @@ impl<'a> CEnv<'a> {
                 .collect();
             self.no_store = merged;
             self.no_store.extend(outside);
+            self.declared_const_ranges();
             return;
         }
         for i in 0..self.rom_ranges.len() {
@@ -2581,15 +2582,28 @@ impl<'a> CEnv<'a> {
                 self.no_store.push(r);
             }
         }
-        // Objects the source only declares `const` (defined in a unit not given) are no more
-        // modifiable than those it defines: a store into one is undefined (C11 6.7.3p6), and a
-        // declaration whose type is not the definition's (a `const` the definition lacks) is
-        // undefined too (6.2.7p2).  Where the symbol table places one wholly in a read-only
-        // segment of the image (a piece with no object the program may modify, see above),
-        // that segment is excluded as for a constant the source defines.  Without this, a
-        // store through a pointer could land on the constant on the source side while the
-        // binary reads the image's bytes there (#66).  (Not `volatile` ones: the image may
-        // change those under the program, and they are cut out of read-only memory anyway.)
+        self.declared_const_ranges();
+    }
+
+    /// Objects the source only declares `const` (defined in a unit not given) are no more
+    /// modifiable than those it defines: a store into one is undefined (C11 6.7.3p6), and a
+    /// declaration whose type is not the definition's (a `const` the definition lacks) is
+    /// undefined too (6.2.7p2).  Where the symbol table places one wholly in a read-only
+    /// segment of the image (a piece with no object the program may modify, see above),
+    /// that segment is excluded as for a constant the source defines.  Without this, a
+    /// store through a pointer could land on the constant on the source side while the
+    /// binary reads the image's bytes there (#66).  Anywhere else (in a writable segment, or
+    /// outside the image: the storage an unlinked object's undefined symbol is given, see
+    /// `Image::with_extern_objects`) the object's own bytes are excluded, the size its
+    /// declared type gives: only they are known not to be modified.  Without that, a store
+    /// through a pointer the source makes after its reads of a table defined elsewhere could
+    /// land in the table, so that a binary that reads the table after its stores (as it
+    /// may: the table cannot change) was reported to differ.  (Not `volatile` ones: the
+    /// image may change those under the program, and they are cut out of read-only memory
+    /// anyway.  Not one of unknown size, `extern const char t[];`: its extent is unknown.)
+    fn declared_const_ranges(&mut self) {
+        let rw = self.rw_segments.clone();
+        let writable = |lo: u32, hi: u32| rw.iter().any(|&(a, b)| a < hi && lo < b);
         let prog = self.prog;
         for (i, g) in prog.globals.iter().enumerate() {
             if !g.is_const || g.is_volatile || g.defined {
@@ -2601,15 +2615,14 @@ impl<'a> CEnv<'a> {
             let Some(hi) = addr.checked_add(size).filter(|_| size > 0) else {
                 continue;
             };
-            let Some(&r) = self.ro_segments.iter().find(|s| addr >= s.0 && hi <= s.1) else {
-                continue;
+            let r = match self.ro_segments.iter().find(|s| addr >= s.0 && hi <= s.1) {
+                Some(&r) if !writable(r.0, r.1) => r,
+                _ => (addr, hi),
             };
-            if writable(r.0, r.1) {
+            if self.no_store.iter().any(|&(lo, up)| lo <= r.0 && r.1 <= up) {
                 continue;
             }
-            if !self.no_store.contains(&r) {
-                self.no_store.push(r);
-            }
+            self.no_store.push(r);
         }
     }
 

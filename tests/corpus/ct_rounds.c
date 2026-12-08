@@ -16,14 +16,28 @@
 #define V16(i) V4(i), V4((i) + 4), V4((i) + 8), V4((i) + 12)
 #define V64(i) V16(i), V16((i) + 16), V16((i) + 32), V16((i) + 48)
 #define V256(i) V64(i), V64((i) + 64), V64((i) + 128), V64((i) + 192)
+#if defined EXTERN_TABLE
+/* Defined in another unit (`long_violation_lists_extern_table`): its contents are unknown, and
+   it cannot change, so that the binary may read it after its stores through `out`. */
+extern const uint32_t T[1024];
+#elif defined MODIFIABLE_TABLE
+/* The same table, modifiable: a store through `out` may land in it. */
+extern uint32_t T[1024];
+#else
 static const uint32_t T[1024] = {V256(0), V256(256), V256(512), V256(768)};
+#endif
 
 typedef struct {
     uint32_t ks[60];
 } ctx_t;
 
+/* A wrong binary (`extern_table_mutants_are_rejected`) is built with SHIFT 23. */
+#ifndef SHIFT
+#define SHIFT 24
+#endif
+
 #define ROUND(K, k)                                                                                 \
-    e = T[a & 255] ^ T[256 + ((b >> 8) & 255)] ^ T[512 + ((c >> 16) & 255)] ^ T[768 + (d >> 24)] ^  \
+    e = T[a & 255] ^ T[256 + ((b >> 8) & 255)] ^ T[512 + ((c >> 16) & 255)] ^ T[768 + (d >> SHIFT)] ^\
         (K)[4 * (k)];                                                                           \
     f = T[b & 255] ^ T[256 + ((c >> 8) & 255)] ^ T[512 + ((d >> 16) & 255)] ^ T[768 + (a >> 24)] ^  \
         (K)[4 * (k) + 1];                                                                       \

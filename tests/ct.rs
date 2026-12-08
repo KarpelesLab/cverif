@@ -1893,16 +1893,18 @@ fn all_violations_reported() {
 /// test of the secret round count and every table load of every case of the switch on it
 /// (the list stopped at the first violation, or a few, before, and said nothing).  Nothing
 /// says the list is cut short, since it is not.
-fn long_violation_lists(cc: Cc) {
+///
+/// With `defines`, the source read with those macros, as the binary is built.
+fn long_violation_lists(cc: Cc, defines: &[&str]) {
     if !cc.available() {
         return;
     }
     let src = root().join("tests/corpus/ct_rounds.c");
     let mut bad = Vec::new();
     for level in ["-O2", "-Os"] {
-        let tag = format!("{} {level}", cc.name);
-        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
-        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        let tag = format!("{} {level} {defines:?}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, defines).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], defines, options());
         for want in ["leak_rounds3", "leak_gladman"] {
             let Some(f) = r.funcs.iter().find(|f| f.name == want) else {
                 bad.push(format!("  {tag}: {want} was not verified"));
@@ -1949,12 +1951,73 @@ fn long_violation_lists(cc: Cc) {
 
 #[test]
 fn long_violation_lists_gcc() {
-    long_violation_lists(GCC);
+    long_violation_lists(GCC, &[]);
 }
 
 #[test]
 fn long_violation_lists_clang() {
-    long_violation_lists(CLANG);
+    long_violation_lists(CLANG, &[]);
+}
+
+/// The same with the table declared `extern const` and defined in a unit not given, the
+/// object file verified unlinked: the table's contents are unknown, and a store through `out`
+/// cannot land in it (modifying a `const` object is undefined, C11 6.7.3p6, and so is a
+/// definition without the `const` of the declaration, 6.2.7p2), so GCC -O2 may load from it
+/// after the stores of `leak_gladman`'s first words.  It was a MISMATCH ("memory at return:
+/// 4-byte value stored at (r1 + 8)"): `out` was let point into the table.
+#[test]
+fn long_violation_lists_extern_table_gcc() {
+    long_violation_lists(GCC, &["EXTERN_TABLE"]);
+}
+
+#[test]
+fn long_violation_lists_extern_table_clang() {
+    long_violation_lists(CLANG, &["EXTERN_TABLE"]);
+}
+
+/// The binaries of `long_violation_lists_extern_table_*` that are wrong: one built with a
+/// wrong table index (`SHIFT=23`), and, against a source whose table is modifiable (`extern
+/// uint32_t T[1024]`, so that `out` may point into it), GCC -O2's, which loads from the table
+/// after storing through `out`.  Neither may be found equivalent to its source.
+#[test]
+fn extern_table_mutants_are_rejected() {
+    let mut bad = Vec::new();
+    let src = root().join("tests/corpus/ct_rounds.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for level in ["-O2", "-Os"] {
+            let obj = cc
+                .try_compile_with(&src, "cortex-m3", level, &["EXTERN_TABLE", "SHIFT=23"])
+                .unwrap();
+            let r = check_source(&obj, &src, "cortex-m3", &[], &["EXTERN_TABLE"], options());
+            for want in ["leak_rounds3", "leak_gladman"] {
+                match r.funcs.iter().find(|f| f.name == want) {
+                    Some(f) if matches!(f.status, Status::Mismatch(_)) => {}
+                    f => bad.push(format!(
+                        "  {} {level} SHIFT=23 {want}: {:?}",
+                        cc.name,
+                        f.map(|f| (f.status.label(), f.status.detail()))
+                    )),
+                }
+            }
+        }
+    }
+    if GCC.available() {
+        let obj = GCC
+            .try_compile_with(&src, "cortex-m3", "-O2", &["EXTERN_TABLE"])
+            .unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &["MODIFIABLE_TABLE"], options());
+        match r.funcs.iter().find(|f| f.name == "leak_gladman") {
+            Some(f) if matches!(f.status, Status::Mismatch(_)) => {}
+            f => bad.push(format!(
+                "  gcc -O2 modifiable table leak_gladman: {:?}",
+                f.map(|f| (f.status.label(), f.status.detail()))
+            )),
+        }
+    }
+    assert!(bad.is_empty(), "wrong binaries not rejected:\n{}", bad.join("\n"));
 }
 
 /// A list of violations cut short says so (#111): with the checks past the first violation
