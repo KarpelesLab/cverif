@@ -221,7 +221,13 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   report says so, on a last line of its own: `also: further violations not checked: <why> (N
   instructions not checked)`, and the count of violations says how many functions' lists are
   incomplete (`1 violations (1 not all listed)`).  The verdict is the first violation's, as
-  before.
+  before.  What a callee is given past a violation is decided for two runs that both reach the
+  call, on the same path: the conditions of the branches that depend on secrets are taken as
+  the same in both runs (not the other values revealed, an address or an operand), so a value
+  the path fixes is public there.  After `cmp r5, #0; bne` taken on a secret, `r5` passed as a
+  NULL argument on the arm where it is 0 (GCC reuses the register instead of loading `#0`) is
+  given as public, and the callee is checked for that; a value the path does not fix (`r5`
+  where only `r5 != 0` is known) is still secret.
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.

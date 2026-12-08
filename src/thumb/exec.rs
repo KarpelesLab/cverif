@@ -1204,7 +1204,7 @@ impl Machine {
             .or_else(|| spec.leads_to_noreturn(image, next).map(|n| (false, n)));
         match &fatal {
             Some((_, name)) if ct.borrow_mut().fatal_condition(ctx, c, name) => {}
-            _ => ct.borrow_mut().require(ctx, c, self.pc, crate::ct::Show::Cond, what),
+            _ => ct.borrow_mut().require_branch(ctx, c, self.pc, what),
         }
         fatal.map(|f| f.0)
     }

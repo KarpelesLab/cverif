@@ -1505,8 +1505,9 @@ pub struct Checker {
     /// [`MAX_VIOLATIONS`], one per instruction and reason (see [`Checker::fail`]).
     pub violations: Vec<Violation>,
     /// The values whose obligations failed, with the path condition where they did: the checks
-    /// that follow take them as revealed there (see [`Checker::continue_past`]).
-    continued: Vec<(T, Vec<T>)>,
+    /// that follow take them as revealed there (see [`Checker::continue_past`]); and whether
+    /// the value is the condition of a branch the path takes (see [`Checker::independent`]).
+    continued: Vec<(T, Vec<T>, bool)>,
     /// The hypotheses they give for the second copy, each with its place in `continued`.
     continued_hyp: Vec<(T, usize)>,
     /// Obligations past a violation the solver left open (see [`PAST_UNKNOWN`]).
@@ -2259,20 +2260,8 @@ impl Checker {
         ctx.pc.extend(self.pre.iter().copied());
         ctx.pc.extend(self.released.iter().copied());
         if past {
-            // (A hypothesis of a value revealed on another path, one whose path condition
-            // has a condition this one negates, is left out: it holds wherever this path
-            // condition does, since its premise is false there, so the question has the same
-            // answers without it; but the solver would build the circuits of its values.)
             let here: HashSet<T> = ctx.pc[..n].iter().copied().collect();
-            for &(h, i) in &self.continued_hyp {
-                let elsewhere = (self.continued[i].1.iter()).any(|&c| {
-                    let not_c = ctx.tm.not(c);
-                    here.contains(&not_c)
-                });
-                if !elsewhere {
-                    ctx.pc.push(h);
-                }
-            }
+            self.push_continued(ctx, &here, false);
         }
         let r = if past && self.past() {
             match self.pair_witness(ctx, s, goal) {
@@ -2288,6 +2277,28 @@ impl Checker {
             self.past_models.truncate(PAIR_BASES);
         }
         r.map_err(|e| e.map(|env| (env, s)))
+    }
+
+    /// Push the hypotheses of `continued_hyp` (only those of branch conditions with
+    /// `branches_only`) onto the path condition, but those of a value revealed on another
+    /// path, one whose path condition has a condition this one (`here`) negates: such a
+    /// hypothesis holds wherever this path condition does, since its premise is false there,
+    /// so the question has the same answers without it; but the solver would build the
+    /// circuits of its values.
+    fn push_continued(&self, ctx: &mut Ctx, here: &HashSet<T>, branches_only: bool) {
+        for &(h, i) in &self.continued_hyp {
+            let (_, at, branch) = &self.continued[i];
+            if branches_only && !branch {
+                continue;
+            }
+            let elsewhere = at.iter().any(|&c| {
+                let not_c = ctx.tm.not(c);
+                here.contains(&not_c)
+            });
+            if !elsewhere {
+                ctx.pc.push(h);
+            }
+        }
     }
 
     /// Past the first violation, a counterexample to `goal` (`t == s`, `s` the second copy of
@@ -2624,14 +2635,80 @@ impl Checker {
         self.assumed_public_return.insert(callee.to_string());
     }
 
-    /// Quietly: is `t` independent of the secrets?  (False when the prover gives up.)
+    /// Quietly: is `t` independent of the secrets, for two runs on this path?  (False when the
+    /// prover gives up.)
+    ///
+    /// Past a violation, two runs need not be on the same path any more: a branch on a
+    /// condition that depends on the secrets was found before.  The question asked first is
+    /// whether `t` is the same in two runs that take the binary's earlier branches as the
+    /// first copy does, the second unconstrained, which then fails for a value the path
+    /// condition fixes: after `cmp r5, #0; bne` (taken on a secret) `r5` is 0 on the arm
+    /// that falls through, but only the first copy is known to be there.  When it fails,
+    /// it is asked again with the second copy on the same path too: each branch condition
+    /// `c` found to depend on the secrets is taken as the same in both copies where the path
+    /// reached it, `A -> c = c'` ([`Checker::continue_past`], with `branch`).  So `r5` is 0
+    /// in both copies, the same value.
+    ///
+    /// Soundness.  What this decides (what a callee is given as secret, whether a store
+    /// leaves secrets in memory, ...) is about two runs that arrive here together, on the same
+    /// path: the time of the code that follows is compared for those.  Two runs that went
+    /// apart at an earlier branch are already a difference, the violation recorded there
+    /// (the function's verdict is CT-VIOLATION, whatever follows), and its callers that give
+    /// it secrets are violations in turn.  For two runs on the same path every branch
+    /// condition of the path is the same in both, which is all the hypotheses say: `c`, the
+    /// term of the branch's condition as the first copy computes it, equals its second copy
+    /// `c'` where the path condition `A` of the branch holds (on another path nothing is
+    /// assumed).  The hypotheses of other values revealed past a violation (an address, an
+    /// operand) are not taken: two runs on the same path may differ in those.  So a callee
+    /// given a value that is public on this path only is checked for runs of this function
+    /// that both reach the call, which is when the time spent in it matters to the claim:
+    /// what it is given is what the claim for those runs needs.  A value the path does not
+    /// fix (`r5` where only `r5 != 0` is known) still differs in two such runs, and is secret.
+    /// A loop step from an arbitrary state, or a check before any violation, asks the first
+    /// question only.  The second question goes to the solver of the obligations past a
+    /// violation, with its budget ([`Checker::check_past`]): when it gives up, `t` is secret.
     pub fn independent(&mut self, ctx: &mut Ctx, t: T) -> bool {
-        self.indep(ctx, t).is_ok()
+        match self.indep(ctx, t) {
+            Ok(()) => true,
+            Err(Some(_)) if self.past() && self.continued.iter().any(|c| c.2) => self.same_path_independent(ctx, t),
+            Err(_) => false,
+        }
+    }
+
+    /// [`Checker::independent`]'s second question: is `t` the same in two runs on this path,
+    /// every earlier branch condition that depends on the secrets the same in both?
+    fn same_path_independent(&mut self, ctx: &mut Ctx, t: T) -> bool {
+        let s = self.shadow_of(ctx, t);
+        let goal = ctx.tm.eq(t, s);
+        let n = ctx.pc.len();
+        let here: HashSet<T> = ctx.pc.iter().copied().collect();
+        ctx.pc.extend(self.pre.iter().copied());
+        ctx.pc.extend(self.released.iter().copied());
+        self.push_continued(ctx, &here, true);
+        // (A pair of runs that differ, found without the solver, settles it first: see
+        // `pair_witness`, whose pairs are checked against every assumption of the question.)
+        let r = match self.pair_witness(ctx, s, goal) {
+            Some(_) => false,
+            None => self.check_past(ctx, goal).is_ok(),
+        };
+        ctx.pc.truncate(n);
+        r
     }
 
     /// Prove that `t`, used by the instruction at `at` in the way `what` says, is independent
     /// of the secrets; record a violation otherwise.
     pub fn require(&mut self, ctx: &mut Ctx, t: T, at: u32, show: Show, what: &dyn Fn() -> String) {
+        self.require_as(ctx, t, at, show, false, what);
+    }
+
+    /// [`Checker::require`] for `c`, the condition of the conditional branch at `at`: the path
+    /// goes on along one of its arms (see [`Checker::independent`] for what that gives past a
+    /// violation).
+    pub(crate) fn require_branch(&mut self, ctx: &mut Ctx, c: T, at: u32, what: &dyn Fn() -> String) {
+        self.require_as(ctx, c, at, Show::Cond, true, what);
+    }
+
+    fn require_as(&mut self, ctx: &mut Ctx, t: T, at: u32, show: Show, branch: bool, what: &dyn Fn() -> String) {
         if self.done() {
             if self.mentions(ctx, t) {
                 self.stopped(at);
@@ -2653,7 +2730,7 @@ impl Checker {
                     };
                     self.fail(reason, at, witness, cov);
                 }
-                self.continue_past(ctx, t, s);
+                self.continue_past(ctx, t, s, branch);
             }
             Err(None) => {
                 if self.provisional {
@@ -2709,14 +2786,17 @@ impl Checker {
     /// between two such runs, as the claim with those values declassified would see it.
     /// The path itself goes on as the equivalence proof explores it (both arms of a branch,
     /// the access with the address as it is).
-    fn continue_past(&mut self, ctx: &mut Ctx, t: T, s: T) {
+    ///
+    /// `branch`: `t` is the condition of a branch whose arms the path goes on along (each arm
+    /// a path of its own, with the condition or its negation in its path condition).
+    fn continue_past(&mut self, ctx: &mut Ctx, t: T, s: T, branch: bool) {
         if self.provisional || self.continued.len() >= MAX_VIOLATIONS {
             return;
         }
         let at = ctx.pc.clone();
         let h = Self::revealed(ctx, t, s, &at);
         self.continued_hyp.push((h, self.continued.len()));
-        self.continued.push((t, at));
+        self.continued.push((t, at, branch));
     }
 
     /// `A -> t = s`, `A` the conjunction of `at`.
@@ -2732,7 +2812,7 @@ impl Checker {
     /// The hypotheses of [`Checker::continue_past`], for the current secrets.
     fn rebuild_continued(&mut self, ctx: &mut Ctx) {
         self.continued_hyp.clear();
-        for (i, (t, at)) in self.continued.clone().into_iter().enumerate() {
+        for (i, (t, at, _)) in self.continued.clone().into_iter().enumerate() {
             if !self.mentions(ctx, t) {
                 continue;
             }
@@ -2770,7 +2850,7 @@ impl Checker {
                         // nothing past the first violation was checked, which the equivalence
                         // proof follows best; the condition is taken as revealed, so that
                         // both copies follow the arm the path takes.)
-                        self.continue_past(ctx, c, s);
+                        self.continue_past(ctx, c, s, true);
                         return false;
                     }
                     self.predicated = true;
@@ -2782,7 +2862,7 @@ impl Checker {
                     let cov = source_branch(ctx, c);
                     self.fail(reason, at, witness, cov);
                 }
-                self.continue_past(ctx, c, s);
+                self.continue_past(ctx, c, s, true);
                 false
             }
             Err(None) => {

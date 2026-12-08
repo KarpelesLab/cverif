@@ -2031,3 +2031,101 @@ fn cut_short_lists_say_so() {
         }
     }
 }
+
+// ----- a value the path condition fixes (`ct_pathfixed.c`, #112) ------------------------------
+
+/// A register computed from a secret, fixed to 0 by the branch the path takes on it (itself a
+/// violation), passed as a NULL argument (`mov r1, r5`, as GCC reuses it): public on that
+/// path, so the callee is checked with it public and is constant time for its caller (#112).
+/// The mutants stay violations: the register passed where the path only says it is not 0
+/// (`f`, MUTANT 1), and a value only a load's address revealed (`g`).
+#[test]
+fn path_fixed_values() {
+    if !GCC.available() {
+        return;
+    }
+    let dir = root().join("tests/corpus");
+    let src = dir.join("ct_pathfixed.c");
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    let c = GCC.try_compile_with(&src, "cortex-m3", "-Os", &["NO_F"]).unwrap();
+    let run = |obj: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .args(["--cpu", "cortex-m3"])
+            .args(args)
+            .arg(obj)
+            .arg(&src)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut objs = Vec::new();
+    for mutant in [0, 1] {
+        let asm = tmp.join(format!("ct_pathfixed-{mutant}.s.o"));
+        let linked = tmp.join(format!("ct_pathfixed-{mutant}.o"));
+        let assembled = Command::new("arm-none-eabi-as")
+            .args(["-mcpu=cortex-m3", "-mthumb", "--defsym", &format!("MUTANT={mutant}")])
+            .arg(dir.join("ct_pathfixed.s"))
+            .arg("-o")
+            .arg(&asm)
+            .status()
+            .is_ok_and(|s| s.success());
+        let ok = assembled
+            && Command::new("arm-none-eabi-ld")
+                .arg("-r")
+                .arg(&c)
+                .arg(&asm)
+                .arg("-o")
+                .arg(&linked)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipping: arm-none-eabi-as or -ld cannot build");
+            return;
+        }
+        objs.push(linked);
+    }
+    let only = [
+        "--only",
+        "f",
+        "--only",
+        "get",
+        "--only",
+        "valid",
+        "--constant-time",
+        "f:*0",
+    ];
+    // The fixed register: `get` is constant time for `f`, whose only violation is its branch.
+    let out = run(&objs[0], &only);
+    let (f, get) = (line_for(&out, "f"), line_for(&out, "get"));
+    assert!(
+        get.starts_with("PROVED") && get.contains("[constant time, checked for caller f]"),
+        "{out}"
+    );
+    assert!(
+        f.starts_with("CT-VIOLATION") && f.contains("the condition of the branch `bne "),
+        "{out}"
+    );
+    assert!(!out.contains("gives secrets to get"), "{out}");
+    // Mutant: `r5` where the path says only `r5 != 0`.
+    let out = run(&objs[1], &[&only[..], &["-DMUTANT=1"]].concat());
+    let (f, get) = (line_for(&out, "f"), line_for(&out, "get"));
+    assert!(
+        get.starts_with("CT-VIOLATION") && get.contains("secret parity"),
+        "{out}"
+    );
+    assert!(
+        f.starts_with("CT-VIOLATION") && out.contains("gives secrets to get, which is not constant time"),
+        "{out}"
+    );
+    // Mutant: a value revealed by a load's address, not by a branch.
+    let out = run(&objs[0], &["--only", "g", "--only", "get", "--constant-time", "g:*0"]);
+    let (g, get) = (line_for(&out, "g"), line_for(&out, "get"));
+    assert!(
+        get.starts_with("CT-VIOLATION") && get.contains("secret parity"),
+        "{out}"
+    );
+    assert!(
+        g.starts_with("CT-VIOLATION") && out.contains("gives secrets to get, which is not constant time"),
+        "{out}"
+    );
+}
