@@ -9655,6 +9655,161 @@ fn verify_attempt(
     (out, retry)
 }
 
+/// The other readings of the program (`Program::readings`): a unit with a feature query
+/// whose answer cverif does not know (`__has_builtin(x)` of a name its tables do not have)
+/// was read under each answer, and the compiler read it under one of them, which cverif does
+/// not know.  A result holds of the source only if it holds under every reading, so each
+/// function whose source may differ between them is verified again under each other
+/// reading, and its result is the weaker of the two: proved only if proved under both (the
+/// branches mean the same: the binary is the source's whichever the compiler took), a
+/// difference only if a difference under both; otherwise INCONCLUSIVE (or UNSUPPORTED where
+/// cverif cannot verify the other reading), naming both readings, and nothing of it counts
+/// as proved.
+///
+/// Which functions may differ: those of the unit whose definition overlaps an `#if` group
+/// whose branch depended on such a query (all of the unit's, where a group lies outside
+/// every function: a declaration, a macro or an object may differ), and every function that
+/// calls one of them, directly or not (its code may have been followed as the caller's
+/// own).  The others are the same tokens read the same way in both programs.  Where a group
+/// lies outside every function, the initial values of the objects are compared under the
+/// other reading as well.
+#[allow(clippy::too_many_arguments)]
+fn readings(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    preset: &Preset,
+    outs: &mut [FuncOutcome],
+    fids: &[u32],
+    report: &mut Report,
+) {
+    for r in &prog.readings {
+        let file = |l: crate::c::lex::Loc| prog.files.get(l.file as usize).map_or("", |f| f.as_str());
+        let unit_funcs: Vec<u32> = (0..prog.funcs.len() as u32)
+            .filter(|&f| prog.funcs[f as usize].body.is_some())
+            .filter(|&f| prog.func_def_unit.get(f as usize).copied().flatten() == Some(r.unit))
+            .collect();
+        let known_span = |f: &crate::c::ast::Func| f.end.line != 0 && f.end.file == f.loc.file;
+        let inside = |(rf, a, b): &(String, u32, u32)| {
+            unit_funcs.iter().any(|&f| {
+                let f = &prog.funcs[f as usize];
+                known_span(f) && file(f.loc) == rf && f.loc.line <= *a && *b <= f.end.line
+            })
+        };
+        let outside = r.regions.iter().any(|g| !inside(g));
+        let mut differ: HashSet<u32> = (unit_funcs.iter().copied())
+            .filter(|&f| {
+                let f = &prog.funcs[f as usize];
+                outside
+                    || !known_span(f)
+                    || (r.regions.iter()).any(|(rf, a, b)| file(f.loc) == rf && *a <= f.end.line && f.loc.line <= *b)
+            })
+            .collect();
+        let mut stack: Vec<u32> = differ.iter().copied().collect();
+        while let Some(c) = stack.pop() {
+            for &caller in env.callers.callers.get(c as usize).into_iter().flatten() {
+                if differ.insert(caller) {
+                    stack.push(caller);
+                }
+            }
+        }
+        let names: BTreeSet<String> = (fids.iter())
+            .filter(|f| differ.contains(f))
+            .map(|&f| prog.funcs[f as usize].name.to_string())
+            .collect();
+        if names.is_empty() && !outside {
+            continue;
+        }
+        // (Discovery's placements, by name and unit in the other program.)
+        let place = |fid: u32| {
+            let f = &prog.funcs[fid as usize];
+            let unit = prog.func_unit.get(fid as usize);
+            (r.prog.funcs.iter().enumerate())
+                .position(|(i, g)| g.name == f.name && r.prog.func_unit.get(i) == unit)
+                .map(|i| i as u32)
+        };
+        let other_preset = Preset {
+            funcs: (preset.funcs.iter())
+                .filter_map(|&(f, a)| Some((place(f)?, a)))
+                .collect(),
+            globals: Vec::new(),
+        };
+        let other_opts = Options {
+            only: if names.is_empty() {
+                // (Only the objects are compared again: a name no function has.)
+                vec![String::from("\u{0}")]
+            } else {
+                names.into_iter().collect()
+            },
+            ..opts.clone()
+        };
+        let other = verify_with(&r.prog, image, &other_opts, &other_preset);
+        if outside {
+            for d in &other.data_issues {
+                if !report.data_issues.contains(d) {
+                    report.data_issues.push(format!("where {}: {d}", r.what));
+                }
+            }
+        }
+        for (o, fid) in outs.iter_mut().zip(fids) {
+            if !differ.contains(fid) {
+                continue;
+            }
+            let alt = (other.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
+            let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+            let first = format!("{} ({})", r.first, o.report.status.label());
+            let status = match alt {
+                None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
+                    "proved where {first}, but where {} the source does not define it",
+                    r.what
+                ))),
+                None => None,
+                Some(a) => match (&o.report.status, &a.status) {
+                    (Status::Proved, Status::Proved) => None,
+                    (Status::Proved, Status::Bounded(_)) => Some(a.status.clone()),
+                    (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
+                        "where {}: {why} (proved where {})",
+                        r.what, r.first
+                    ))),
+                    (s, t) if ok(s) && !ok(t) => Some(Status::Inconclusive(format!(
+                        "proved where {}, but where {}: {}: {}",
+                        r.first,
+                        r.what,
+                        t.label(),
+                        t.detail()
+                    ))),
+                    (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
+                        "where {}: MISMATCH: {why}; but proved where {}",
+                        r.first, r.what
+                    ))),
+                    _ => None,
+                },
+            };
+            if let Some(a) = alt {
+                for m in &a.modulo {
+                    if !o.report.modulo.iter().any(|x| x.0 == m.0) {
+                        o.report.modulo.push(m.clone());
+                    }
+                }
+                for x in &a.assumes {
+                    if !o.report.assumes.contains(x) {
+                        o.report.assumes.push(x.clone());
+                    }
+                }
+            }
+            if let Some(s) = status {
+                if !ok(&s) {
+                    // (Nothing of it is proved.)
+                    o.cov.clear();
+                    o.bytes.clear();
+                }
+                o.report.status = s;
+            }
+        }
+    }
+}
+
 /// Where the code reads the stack protector's guard, in an image built with one (that calls
 /// `__stack_chk_fail`): the address of the object `__stack_chk_guard`, or in a relocatable
 /// object where it is undefined, the address the loader gave its symbol (with bit 0 set, as
@@ -11369,6 +11524,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             }
         }
     }
+    readings(prog, image, &env, opts, preset, &mut outs, &fids, &mut report);
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);

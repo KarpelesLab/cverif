@@ -247,6 +247,8 @@ pub struct Func {
     /// body (see `parse::NestedFn`), but a binary may have compiled one apart, as a function
     /// of its own (`name.N`) reached through a static chain.
     pub(crate) nested: Vec<Rc<str>>,
+    /// Where the definition's body ends (its closing brace); line 0 where not known.
+    pub(crate) end: Loc,
 }
 
 /// An inline assembly statement that the front end has no meaning for, but whose place in
@@ -721,6 +723,24 @@ pub enum Term {
     Unreachable,
 }
 
+/// The program read with other answers to the feature queries of one unit whose answer
+/// cverif does not know: a function whose source may differ between the readings is proved
+/// only if it is proved under each (see `verify::readings`).
+#[derive(Clone)]
+pub(crate) struct Reading {
+    /// The whole program, read so.
+    pub prog: Program,
+    /// The unit (an index of `units`, the same in both programs).
+    pub unit: u16,
+    /// The answers of this reading, in words (`__has_builtin(x) is 1`), and of the first.
+    pub what: String,
+    pub first: String,
+    /// The `#if` groups of the unit whose branch differs between readings, as (file name,
+    /// first line, last line): a function whose definition lies outside them is read alike,
+    /// unless a group lies outside every function (a declaration or macro may differ).
+    pub regions: Vec<(String, u32, u32)>,
+}
+
 #[derive(Clone, Default)]
 pub struct Program {
     pub types: Vec<Type>,
@@ -744,6 +764,10 @@ pub struct Program {
     /// None where they are not known (overflow is taken to be undefined, which a proof that
     /// relies on it then says: see `exec::CExec::no_overflow`).
     pub(crate) unit_wrapv: Vec<Option<bool>>,
+    /// The other readings of the program: for a unit with a feature query whose answer
+    /// cverif does not know (`__has_builtin(x)` of a name its tables do not have), the
+    /// program read with each other answer (see [`Reading`]).  Empty in those programs.
+    pub(crate) readings: Vec<Reading>,
     /// Some translation unit was built without strict aliasing (`-fno-strict-aliasing`, or
     /// GCC below `-O2`, which does not turn it on): the whole program is held to no
     /// type-based aliasing rule (see `exec::effective_aliasing`).

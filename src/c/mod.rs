@@ -377,6 +377,13 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     let toks = pp
         .preprocess_text(Path::new(name), src)
         .map_err(|e| fmt_err(&pp.files, &e))?;
+    if let Some((op, name)) = pp.split_queries().first() {
+        // (One unit given as text is read once: a query whose answer is not known refuses
+        // it, as `parse_files` would read it twice.)
+        return Err(format!(
+            "{name}: {op}({name}): cverif does not know what the compiler answers (parse_files reads such a unit under both answers)"
+        ));
+    }
     prog.files = pp.files.iter().map(|f| f.display().to_string()).collect();
     parse::parse_unit(&mut prog, &mut externs, toks).map_err(|e| fmt_err(&pp.files, &e))?;
     prog.units.push(name.to_string());
@@ -406,13 +413,6 @@ fn parse_units_collect(
     opts: &Options,
     all: bool,
 ) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
-    let mut prog = ast::Program::new();
-    prog.int_enums = opts.short_enums == Some(false);
-    prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
-    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
-    prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
-    prog.hosted = opts.hosted;
-    let mut externs = parse::Externs::default();
     let global_defs: Vec<(String, Option<String>)> = opts
         .defines
         .iter()
@@ -422,9 +422,8 @@ fn parse_units_collect(
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
-    type Pre =
-        Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>, FpContract, Semantics), (Option<usize>, String)>;
-    let preprocess = |index: usize| -> Pre {
+    type Answers = Vec<(String, String, has::Answer)>;
+    let preprocess = |index: usize, reading: &Answers| -> Result<Pre, (Option<usize>, String)> {
         let path = &paths[index];
         let unit = (opts.per_file.iter())
             .find(|(p, _)| p == path)
@@ -506,6 +505,7 @@ fn parse_units_collect(
         pp.set_file_name_macro(target.has_file_name_macro());
         pp.set_target_queries(&target);
         pp.set_include_paths_complete(opts.include_paths_complete);
+        pp.set_reading(reading.clone());
         pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
         if let Some(d) = &unit.directory {
@@ -519,14 +519,98 @@ fn parse_units_collect(
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
         let contract = if pp.fp_contract_off { FpContract::Off } else { contract };
-        Ok((toks, pp.files.clone(), auto_fill, contract, semantics(&target)))
+        let regions = (pp.split_regions().iter())
+            .map(|&(f, a, b)| {
+                (
+                    pp.files
+                        .get(f as usize)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    a,
+                    b,
+                )
+            })
+            .collect();
+        Ok(Pre {
+            toks,
+            files: pp.files.clone(),
+            auto_fill,
+            contract,
+            sem: semantics(&target),
+            split: pp.split_queries().to_vec(),
+            regions,
+        })
+    };
+    // A unit with feature queries whose answer cverif does not know (see
+    // `lex::Preprocessor::query_token`) is read under every combination of their answers:
+    // the first reading (all absent) and the others, with the `#if` groups that differ.
+    // (A query met only in another reading joins the set, and the readings start again.)
+    let read_unit = |index: usize| -> Result<Unit, (Option<usize>, String)> {
+        let first = preprocess(index, &Vec::new())?;
+        let mut queries = first.split.clone();
+        'again: loop {
+            if queries.len() > MAX_SPLIT {
+                let names: Vec<String> = queries.iter().map(|q| format!("{}({})", q.0, q.1)).collect();
+                return Err((
+                    Some(index),
+                    format!(
+                        "{}: cverif does not know what the compiler answers to {}: a unit is read under every combination of the answers of at most {MAX_SPLIT} such queries",
+                        paths[index].display(),
+                        names.join(", ")
+                    ),
+                ));
+            }
+            let mut others = Vec::new();
+            let mut regions = first.regions.clone();
+            for mask in 1..(1usize << queries.len()) {
+                let answers: Answers = (queries.iter().enumerate())
+                    .map(|(k, (op, name))| {
+                        let present = match op.as_str() {
+                            // (A built-in the compiler has gives 1, GCC's and clang's alike.)
+                            "__has_builtin" => has::Answer::Value(1),
+                            _ => has::Answer::NonZero,
+                        };
+                        let a = if mask >> k & 1 == 1 {
+                            present
+                        } else {
+                            has::Answer::Value(0)
+                        };
+                        (op.clone(), name.clone(), a)
+                    })
+                    .collect();
+                let what = describe_answers(&answers);
+                let p = preprocess(index, &answers).map_err(|(i, e)| (i, format!("{e} (read with {what})")))?;
+                if p.split.iter().any(|q| !queries.contains(q)) {
+                    for q in &p.split {
+                        if !queries.contains(q) {
+                            queries.push(q.clone());
+                        }
+                    }
+                    continue 'again;
+                }
+                regions.extend(p.regions.iter().cloned());
+                others.push((what, p));
+            }
+            let first_what = describe_answers(
+                &(queries.iter())
+                    .map(|(op, name)| (op.clone(), name.clone(), has::Answer::Value(0)))
+                    .collect::<Answers>(),
+            );
+            return Ok(Unit {
+                first,
+                first_what,
+                others,
+                regions,
+            });
+        }
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(8)
         .min(paths.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<std::sync::Mutex<Option<Pre>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    type Read = Result<Unit, (Option<usize>, String)>;
+    let done: Vec<std::sync::Mutex<Option<Read>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -535,29 +619,101 @@ fn parse_units_collect(
                     if i >= paths.len() {
                         break;
                     }
-                    *done[i].lock().unwrap() = Some(preprocess(i));
+                    *done[i].lock().unwrap() = Some(read_unit(i));
                 }
             });
         }
     });
-    let mut done: Vec<Pre> = (done.into_iter())
+    let done: Vec<Read> = (done.into_iter())
         .map(|d| d.into_inner().unwrap().expect("every unit was preprocessed"))
         .collect();
-    if all {
-        let fails: Vec<(Option<usize>, String)> = done.iter().filter_map(|d| d.as_ref().err().cloned()).collect();
-        if !fails.is_empty() {
-            return Err(fails);
+    let fails: Vec<(Option<usize>, String)> = done.iter().filter_map(|d| d.as_ref().err().cloned()).collect();
+    if !fails.is_empty() {
+        return Err(if all { fails } else { vec![fails[0].clone()] });
+    }
+    let units: Vec<&Unit> = done.iter().filter_map(|d| d.as_ref().ok()).collect();
+    let firsts: Vec<&Pre> = units.iter().map(|u| &u.first).collect();
+    let mut prog = assemble(paths, opts, &firsts)?;
+    for (index, unit) in units.iter().enumerate() {
+        for (what, other) in &unit.others {
+            let mut these = firsts.clone();
+            these[index] = other;
+            let mut reading = assemble(paths, opts, &these).map_err(|mut e| {
+                for f in &mut e {
+                    f.1 = format!("{} (read with {what})", f.1);
+                }
+                e
+            })?;
+            reading.readings.clear();
+            prog.readings.push(ast::Reading {
+                prog: reading,
+                unit: index as u16,
+                what: what.clone(),
+                first: unit.first_what.clone(),
+                regions: unit.regions.clone(),
+            });
         }
     }
+    Ok(prog)
+}
+
+/// At most this many feature queries of one unit whose answer cverif does not know: the
+/// unit is read under every combination of their answers.
+const MAX_SPLIT: usize = 3;
+
+/// One preprocessed unit: its tokens and what the reading found.
+struct Pre {
+    toks: Vec<lex::Token>,
+    files: Vec<PathBuf>,
+    auto_fill: Option<(u8, bool)>,
+    contract: FpContract,
+    sem: Semantics,
+    /// The queries whose answer cverif does not know that this reading did not answer.
+    split: Vec<(String, String)>,
+    /// The `#if` groups whose branch depended on such a query: (file, first line, last line).
+    regions: Vec<(String, u32, u32)>,
+}
+
+/// One unit, preprocessed under every reading.
+struct Unit {
+    first: Pre,
+    /// The answers of the first reading, in words.
+    first_what: String,
+    /// The other readings: (the answers in words, the unit read so).
+    others: Vec<(String, Pre)>,
+    /// The `#if` groups whose branch differs between readings.
+    regions: Vec<(String, u32, u32)>,
+}
+
+/// `__has_builtin(x) is 1, __has_attribute(y) is 0`.
+fn describe_answers(answers: &[(String, String, has::Answer)]) -> String {
+    let words: Vec<String> = (answers.iter())
+        .map(|(op, name, a)| match a {
+            has::Answer::Value(v) => format!("{op}({name}) is {v}"),
+            _ => format!("{op}({name}) is nonzero"),
+        })
+        .collect();
+    words.join(", ")
+}
+
+/// The program of the units `pres` (preprocessed, in the order of `paths`).
+fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre]) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
+    let mut prog = ast::Program::new();
+    prog.int_enums = opts.short_enums == Some(false);
+    prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
+    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
+    prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
+    prog.hosted = opts.hosted;
+    let mut externs = parse::Externs::default();
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
-        let (toks, files, auto_fill, contract, sem) =
-            std::mem::replace(&mut done[index], Err((None, String::new()))).map_err(|e| vec![e])?;
+        let pre = pres[index];
+        let (files, auto_fill, contract, sem) = (&pre.files, pre.auto_fill, pre.contract, &pre.sem);
         // File ids are per translation unit; map them onto the program-wide table, in which a
         // file has one id however many units include it.
         let mut ids: Vec<u16> = Vec::with_capacity(files.len());
-        for f in &files {
+        for f in files {
             let name = f.display().to_string();
             let id = match file_ids.get(&name) {
                 Some(id) => *id,
@@ -573,8 +729,7 @@ fn parse_units_collect(
             };
             ids.push(id);
         }
-        let toks = toks
-            .into_iter()
+        let toks = (pre.toks.iter().cloned())
             .map(|mut t| {
                 t.loc.file = ids[t.loc.file as usize];
                 t
@@ -584,7 +739,7 @@ fn parse_units_collect(
         parse::parse_unit_filling(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
             // (Back to the unit's own numbering, for its file table.)
             e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
-            vec![(at, fmt_err(&files, &e))]
+            vec![(at, fmt_err(files, &e))]
         })?;
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;

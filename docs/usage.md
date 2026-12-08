@@ -150,12 +150,26 @@ The feature queries `__has_builtin(x)`, `__has_attribute(x)`, `__has_c_attribute
 `__has_feature(x)` and `__has_extension(x)`, and whether `defined(__has_builtin)` and
 the like hold, are answered as the recorded compiler answers them, from tables checked
 against GCC 16 and clang 18 to 22 (exact values for those; for later releases a
-built-in or attribute those have is taken to stay). A query cverif cannot answer (a
-name not in its tables, a library function's plain name, which `-fno-builtin` changes,
-a sanitizer feature where no options are recorded, an operand that is an object-like
-macro of the source's, which GCC expands and clang does not, any query of a compiler not
-identified) refuses the unit, unless the `#if` does not
-depend on it (`X || 1`).
+built-in or attribute those have is taken to stay). The tables cover the generic
+built-ins and GCC's and clang's ARM ones (`__builtin_arm_get_fpscr`, the ACLE DSP and
+coprocessor built-ins, clang's `__builtin_arm_ldrex`...); GCC has
+`__builtin_arm_get_fpscr` and its other floating-point built-ins only where the float ABI
+is not soft (the image's hard-float ABI, or a recorded `-mfloat-abi=`), and
+`__builtin_arm_cmse_nonsecure_caller` only with `-mcmse`. The answers only decide which
+branch of the source is read: they give no built-in a meaning (a function that uses one
+cverif does not model is `UNSUPPORTED`).
+A query of a name whose answer is not known (a name not in the tables, a release not
+checked, a float ABI not recorded) is not guessed, and does not refuse the unit: the unit
+is read under both answers (absent, 0, and present; every combination, for up to 3 such
+queries in a unit), and a function whose source may differ between the readings (its
+definition overlaps an `#if` that depended on the query, or calls such a function) is
+verified under each. It is `PROVED` only if proved under both (the branches mean the
+same thing), a `MISMATCH` only if a difference under both, and otherwise `INCONCLUSIVE`
+(`proved where __has_builtin(x) is 0, but where __has_builtin(x) is 1: MISMATCH ...`) or
+`UNSUPPORTED`, with nothing of it counted as proved. A query cverif cannot answer at all
+(an operand that is an object-like macro of the source's, which GCC expands and clang
+does not, or not a single name; any query of a compiler not identified) refuses the
+unit, unless the `#if` does not depend on it (`X || 1`).
 **A compiler the image does not identify** (a raw image, an ELF file without debug
 information or `.comment`): of the macros that say which compiler built the code or
 with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,

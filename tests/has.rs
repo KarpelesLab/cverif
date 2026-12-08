@@ -104,58 +104,89 @@ fn tables_agree_with_the_compilers() {
         eprintln!("skipping: no compiler");
         return;
     }
+    // The float ABI and `-mcmse`, which GCC's ARM built-ins depend on: as the image says
+    // them (the hard-float ABI) or the unit's options (`-mfloat-abi=`, `-mcmse`).
+    type Variant = (&'static [&'static str], fn(&mut Target));
+    let variants: [Variant; 5] = [
+        (&[], |_| {}),
+        (&["-mfloat-abi=hard", "-mfpu=fpv4-sp-d16"], |t| t.hard_float = true),
+        (&["-mfloat-abi=soft"], |t| {
+            t.flags = Some(cverif::c::target::Flags::parse(&["-mfloat-abi=soft"]));
+            t.cmse = Some(false);
+        }),
+        (&["-mcpu=cortex-m33", "-mcmse", "-mfloat-abi=softfp"], |t| {
+            t.flags = Some(cverif::c::target::Flags::parse(&["-mfloat-abi=softfp"]));
+            t.cmse = Some(true);
+        }),
+        (&["-mcpu=cortex-m0plus", "-mfloat-abi=soft"], |t| {
+            t.flags = Some(cverif::c::target::Flags::parse(&["-mfloat-abi=soft"]));
+        }),
+    ];
     for (cc, flags, compiler) in found {
         for (std, value) in [("c99", 199901), ("c11", 201112)] {
-            let mut t = Target::default();
-            t.compiler = compiler;
-            t.stdc_version = Some(value);
-            t.sanitize = Some(false);
-            let mut text = String::new();
-            let mut checked = 0;
-            for (i, op) in ops.iter().enumerate() {
-                if let Some(d) = t.has_defined(op) {
-                    let not = if d { "" } else { "!" };
-                    text.push_str(&format!("#if {not}defined({op})\nOK d{i}\n#else\nBAD d{i}\n#endif\n"));
+            for (extra, adjust) in variants {
+                // (clang's targets are named by --target: a core of another architecture is not
+                // one of them.)
+                if cc.contains("clang") && extra.iter().any(|f| f.starts_with("-mcpu")) {
+                    continue;
+                }
+                let mut t = Target::default();
+                t.compiler = compiler;
+                t.stdc_version = Some(value);
+                t.sanitize = Some(false);
+                adjust(&mut t);
+                let mut text = String::new();
+                let mut checked = 0;
+                for (i, op) in ops.iter().enumerate() {
+                    if let Some(d) = t.has_defined(op) {
+                        let not = if d { "" } else { "!" };
+                        text.push_str(&format!("#if {not}defined({op})\nOK d{i}\n#else\nBAD d{i}\n#endif\n"));
+                        checked += 1;
+                    }
+                }
+                for (i, (op, name)) in queries.iter().enumerate() {
+                    let test = match t.has_query(op, Some(name)) {
+                        Answer::Value(v) => format!("{op}({name}) == {v}"),
+                        Answer::NonZero => format!("{op}({name})"),
+                        Answer::Unknown(_) => continue,
+                    };
+                    text.push_str(&format!("#if {test}\nOK q{i}\n#else\nBAD q{i}\n#endif\n"));
                     checked += 1;
                 }
+                let src = unique("c");
+                std::fs::write(&src, &text).unwrap();
+                let out = Command::new(&cc)
+                    .args(&flags)
+                    .args(extra)
+                    .arg(format!("-std={std}"))
+                    .args(["-E", "-P"])
+                    .arg(&src)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&src);
+                let out = String::from_utf8_lossy(&out.stdout);
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|l| l.starts_with("OK") || l.starts_with("BAD"))
+                    .collect();
+                assert_eq!(lines.len(), checked, "{cc} -std={std}: {out}");
+                let bad: Vec<String> = (lines.iter())
+                    .filter_map(|l| l.strip_prefix("BAD "))
+                    .map(|w| match w.split_at(1) {
+                        ("d", i) => format!("defined({})", ops[i.parse::<usize>().unwrap()]),
+                        (_, i) => {
+                            let (op, name) = queries[i.parse::<usize>().unwrap()];
+                            format!("{op}({name}): cverif says {:?}", t.has_query(op, Some(name)))
+                        }
+                    })
+                    .collect();
+                assert!(
+                    bad.is_empty(),
+                    "{cc} ({compiler:?}) -std={std} {extra:?}:\n{}",
+                    bad.join("\n")
+                );
+                eprintln!("{cc} ({compiler:?}) -std={std} {extra:?}: {checked} answers agree");
             }
-            for (i, (op, name)) in queries.iter().enumerate() {
-                let test = match t.has_query(op, Some(name)) {
-                    Answer::Value(v) => format!("{op}({name}) == {v}"),
-                    Answer::NonZero => format!("{op}({name})"),
-                    Answer::Unknown(_) => continue,
-                };
-                text.push_str(&format!("#if {test}\nOK q{i}\n#else\nBAD q{i}\n#endif\n"));
-                checked += 1;
-            }
-            let src = unique("c");
-            std::fs::write(&src, &text).unwrap();
-            let out = Command::new(&cc)
-                .args(&flags)
-                .arg(format!("-std={std}"))
-                .args(["-E", "-P"])
-                .arg(&src)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_file(&src);
-            let out = String::from_utf8_lossy(&out.stdout);
-            let lines: Vec<&str> = out
-                .lines()
-                .filter(|l| l.starts_with("OK") || l.starts_with("BAD"))
-                .collect();
-            assert_eq!(lines.len(), checked, "{cc} -std={std}: {out}");
-            let bad: Vec<String> = (lines.iter())
-                .filter_map(|l| l.strip_prefix("BAD "))
-                .map(|w| match w.split_at(1) {
-                    ("d", i) => format!("defined({})", ops[i.parse::<usize>().unwrap()]),
-                    (_, i) => {
-                        let (op, name) = queries[i.parse::<usize>().unwrap()];
-                        format!("{op}({name}): cverif says {:?}", t.has_query(op, Some(name)))
-                    }
-                })
-                .collect();
-            assert!(bad.is_empty(), "{cc} ({compiler:?}) -std={std}:\n{}", bad.join("\n"));
-            eprintln!("{cc} ({compiler:?}) -std={std}: {checked} answers agree");
         }
     }
 }
@@ -245,19 +276,17 @@ fn built_in_or_fallback() {
     }
 }
 
-/// A query cverif cannot answer (a name its tables do not have; any query of a compiler not
-/// identified) refuses the unit rather than read as 0; so does a guarded one (`#ifndef
-/// __has_builtin`) of a compiler not identified, as `#ifdef __GNUC__` does: whether the
-/// compiler has the operator is not known either.
+/// A query of a compiler not identified refuses the unit rather than read as 0; so does a
+/// guarded one (`#ifndef __has_builtin`), as `#ifdef __GNUC__` does: whether the compiler
+/// has the operator is not known either.  A name the tables do not have (of a compiler
+/// identified) neither refuses the unit nor is guessed: the unit is read under both answers
+/// (issue #107), where the `#if` depends on it.
 #[test]
-fn unknown_queries_refuse_the_unit() {
+fn unknown_queries() {
     let mut gcc = cverif::c::Options::default();
     gcc.target.compiler = Compiler::Gcc(16, 1, 0);
     let unguarded = corpus("unguarded.c");
-    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&unguarded), &gcc) else {
-        panic!("read")
-    };
-    assert!(e.contains("not in cverif's tables"), "{e}");
+    cverif::c::parse_files(std::slice::from_ref(&unguarded), &gcc).expect("read");
     let unknown = cverif::c::Options::default();
     let Err(e) = cverif::c::parse_files(std::slice::from_ref(&unguarded), &unknown) else {
         panic!("read")
@@ -268,12 +297,35 @@ fn unknown_queries_refuse_the_unit() {
     };
     assert!(e.contains("--compiler"), "{e}");
     // `X || 1` does not depend on X; `X && 1` does; a nonzero value of a version whose
-    // exact value is not known decides `#if X` but not `#if X == 1`.
+    // exact value is not known decides `#if X` but not `#if X == 1`.  (A unit given as
+    // text is read once: one that would need two readings is refused.)
     let text = |s: &str, o: &cverif::c::Options| cverif::c::parse_text("t.c", s, o);
     let ok = "#if __has_builtin(__builtin_nope) || 1\nint x;\n#else\n#error\n#endif\n";
     text(ok, &gcc).expect("short-circuited");
-    let bad = "#if __has_builtin(__builtin_nope) && 1\nint x;\n#endif\n";
-    assert!(text(bad, &gcc).is_err());
+    let two = "#if __has_builtin(__builtin_nope) && 1\nint y;\n#endif\nint x;\n";
+    let Err(e) = text(two, &gcc) else {
+        panic!("two readings")
+    };
+    assert!(e.contains("both answers"), "{e}");
+    let file = unique("c");
+    std::fs::write(&file, two).unwrap();
+    cverif::c::parse_files(std::slice::from_ref(&file), &gcc).expect("read under both answers");
+    // More than 3 such queries in one unit: refused (8 readings at most).
+    let many = "#if __has_builtin(__a1) + __has_builtin(__a2) + __has_builtin(__a3) + __has_builtin(__a4)\nint y;\n#endif\nint x;\n";
+    std::fs::write(&file, many).unwrap();
+    let Err(e) = cverif::c::parse_files(std::slice::from_ref(&file), &gcc) else {
+        panic!("16 readings")
+    };
+    assert!(e.contains("at most 3"), "{e}");
+    let _ = std::fs::remove_file(&file);
+    // Not when the operand is not a name, nor of an operator the compiler does not have.
+    assert!(text("#if __has_builtin(__builtin_nope + 1)\nint x;\n#endif\n", &gcc).is_err());
+    let mut gcc9 = cverif::c::Options::default();
+    gcc9.target.compiler = Compiler::Gcc(9, 3, 0);
+    let Err(e) = text("#if __has_builtin(__builtin_nope)\nint x;\n#endif\n", &gcc9) else {
+        panic!("GCC 9")
+    };
+    assert!(e.contains("does not define"), "{e}");
     let mut gcc13 = cverif::c::Options::default();
     gcc13.target.compiler = Compiler::Gcc(13, 2, 0);
     text(
@@ -424,4 +476,128 @@ fn a_built_in_cverif_models_with_a_macro_is_answered() {
     // asks of the name (GCC and clang say 1 here).
     text("#define __builtin_popcount(x) 0\n#if __has_builtin(__builtin_popcount)\nint x;\n#else\n#error\n#endif\n")
         .expect("a function-like macro is not expanded");
+}
+
+/// Issue #107: CMSIS 5's `cmsis_gcc.h` asks `__has_builtin(__builtin_arm_get_fpscr)` in
+/// every STM32 unit.  GCC has it where the float ABI is not soft, clang everywhere: the
+/// unit is read (it was refused) as the compiler read it where the image says so (a
+/// hard-float image, a unit whose options are recorded), and under both answers where it
+/// does not.  `__builtin_arm_get_fpscr` itself is not modelled (nor is the `vmrs` of the
+/// other branch): a function that uses it is UNSUPPORTED; the rest of the unit is proved.
+#[test]
+fn cmsis_fpscr() {
+    let src = corpus("cmsis.c");
+    let read = |compiler: Compiler, hard: bool, opts: Option<&str>| {
+        let mut o = cverif::c::Options::default();
+        o.target.compiler = compiler;
+        o.target.hard_float = hard;
+        o.command_line = opts.map(|s| s.split_whitespace().map(String::from).collect());
+        cverif::c::parse_files(std::slice::from_ref(&src), &o).map(|_| ())
+    };
+    for c in [
+        Compiler::Gcc(16, 2, 1),
+        Compiler::Gcc(13, 3, 1),
+        Compiler::Gcc(10, 3, 1),
+        Compiler::Clang(22, 1, 0),
+    ] {
+        assert_eq!(read(c, true, None), Ok(()), "{c:?}");
+        assert_eq!(read(c, false, None), Ok(()), "{c:?}");
+    }
+    assert_eq!(
+        read(
+            Compiler::Gcc(13, 3, 1),
+            false,
+            Some("-Os -std=gnu11 -mfloat-abi=softfp")
+        ),
+        Ok(())
+    );
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        return;
+    }
+    let image = build(
+        "arm-none-eabi-gcc",
+        &["-mthumb", "-mcpu=cortex-m33", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard"],
+        &src,
+    );
+    // As recorded (GCC 16, hard float), and as a GCC 13 whose float ABI is not known (both
+    // readings).
+    for r in [check(&image, &src), check_as(&image, &src, Compiler::Gcc(13, 3, 1))] {
+        let status = |n: &str| &r.funcs.iter().find(|f| f.name == n).expect("verified").status;
+        assert_eq!(*status("add"), Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(status("read_fpscr"), Status::Unsupported(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
+/// A built-in no table has: the unit is read under both answers, and a function whose
+/// source differs between them is proved only if it is proved under both.  Where the
+/// branches mean the same, it is (and so is its caller); where they do not, the binary of
+/// either branch is INCONCLUSIVE (it is the source's under one reading only), and a binary
+/// of neither is a difference.
+#[test]
+fn a_built_in_no_table_has_is_read_both_ways() {
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    }
+    let flags = ["-mthumb", "-mcpu=cortex-m4"];
+    let compiled = |text: &str| {
+        let f = unique("c");
+        std::fs::write(&f, text).unwrap();
+        let image = build("arm-none-eabi-gcc", &flags, &f);
+        let _ = std::fs::remove_file(&f);
+        image
+    };
+    let src = corpus("unguarded.c");
+    for (binary, what) in [("return -x;", "absent"), ("return x;", "present")] {
+        let r = check(&compiled(&format!("int f(int x) {{ {binary} }}\n")), &src);
+        assert!(
+            matches!(&r.funcs[0].status, Status::Inconclusive(why) if why.contains("is 1")),
+            "{what}\n{}",
+            describe(&r)
+        );
+        assert_eq!(r.bin.0, 0, "{what}: nothing proved\n{}", describe(&r));
+    }
+    let r = check(&compiled("int f(int x) { return x + 1; }\n"), &src);
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{}", describe(&r));
+    let same = corpus("same.c");
+    let r = check(&build("arm-none-eabi-gcc", &flags, &same), &same);
+    assert_eq!(r.funcs.len(), 3, "{}", describe(&r));
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+    }
+    // A caller of a function whose source differs (here inlined into it) is verified under
+    // both readings too, though its own definition is outside the `#if`.
+    let callee = unique("c");
+    std::fs::write(
+        &callee,
+        "static inline int k(int x) {\n#if __has_builtin(__builtin_not_in_any_table)\n  return x;\n\
+         #else\n  return -x;\n#endif\n}\nint caller(int x) { return k(x) + 1; }\n",
+    )
+    .unwrap();
+    let r = check(&build("arm-none-eabi-gcc", &flags, &callee), &callee);
+    let _ = std::fs::remove_file(&callee);
+    let c = r.funcs.iter().find(|f| f.name == "caller").expect("caller");
+    assert!(matches!(c.status, Status::Inconclusive(_)), "{}", describe(&r));
+}
+
+/// The tables only decide which branch of the source is read: they give no built-in a
+/// meaning.  A function that uses one cverif does not model (GCC's ARM built-ins among
+/// them, whose `__has_builtin` is now answered) is UNSUPPORTED, never proved by its name.
+#[test]
+fn answered_built_ins_are_not_given_a_meaning() {
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    }
+    let src = corpus("uses.c");
+    let flags = ["-mthumb", "-mcpu=cortex-m33", "-mcmse", "-mfloat-abi=hard"];
+    let r = check(&build("arm-none-eabi-gcc", &flags, &src), &src);
+    assert_eq!(r.funcs.len(), 14, "{}", describe(&r));
+    for f in &r.funcs {
+        assert!(matches!(f.status, Status::Unsupported(_)), "{}", describe(&r));
+    }
 }

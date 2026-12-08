@@ -444,6 +444,18 @@ pub struct Preprocessor {
     /// The definitions of cverif's [`MODEL`] macros: a name still defined so is no macro of
     /// the compiler's.
     model: HashMap<Rc<str>, Rc<Macro>>,
+    /// The reading of the unit: answers to queries whose answer cverif does not know, as
+    /// (operator, name, answer) (see `Preprocessor::query_token`).
+    reading: Vec<(String, String, super::has::Answer)>,
+    /// The queries whose answer cverif does not know that an `#if` depended on, read as 0
+    /// here: (operator, name).  The unit is read again with each other answer.
+    split: Vec<(String, String)>,
+    /// The `#if` being evaluated depended on a query of `split` or of `reading`.
+    split_if: bool,
+    /// The `#if` groups whose branch depended on such a query, as (file, line of the first
+    /// such `#if` or `#elif`, line of the `#endif`; `u32::MAX` where it is in another file):
+    /// what differs between the readings of the unit is in them.
+    regions: Vec<(u16, u32, u32)>,
 }
 
 /// Macros whose definition depends on which compiler built the unit (`__GNUC__`,
@@ -612,6 +624,9 @@ struct Cond {
     active: bool,
     /// The enclosing region is active.
     parent: bool,
+    /// Where an `#if` or `#elif` of the chain depended on a query whose answer cverif does
+    /// not know (see `Preprocessor::regions`).
+    split: Option<Loc>,
 }
 
 const BUILTIN_HEADERS: &[(&str, &str)] = &[
@@ -796,6 +811,10 @@ impl Preprocessor {
             include_paths_complete: false,
             undecided: HashMap::new(),
             model: HashMap::new(),
+            reading: Vec::new(),
+            split: Vec::new(),
+            split_if: false,
+            regions: Vec::new(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -842,6 +861,24 @@ impl Preprocessor {
     pub fn set_target_queries(&mut self, target: &super::target::Target) {
         self.queries = target.clone();
         self.undecided = target.undecided().into_iter().collect();
+    }
+
+    /// Read the unit with these answers to queries whose answer cverif does not know, as
+    /// (operator, name, answer): one of the readings of the unit (see `query_token`).
+    pub(crate) fn set_reading(&mut self, reading: Vec<(String, String, super::has::Answer)>) {
+        self.reading = reading;
+    }
+
+    /// The queries whose answer cverif does not know that an `#if` of the unit depended on
+    /// and that the reading does not answer (read as 0), as (operator, name).
+    pub(crate) fn split_queries(&self) -> &[(String, String)] {
+        &self.split
+    }
+
+    /// The `#if` groups whose branch depended on a query whose answer cverif does not know,
+    /// as (file, first line, last line): see `regions`.
+    pub(crate) fn split_regions(&self) -> &[(u16, u32, u32)] {
+        &self.regions
     }
 
     /// The include directories are all the compiler searched (its own system directories
@@ -1408,10 +1445,12 @@ impl Preprocessor {
                     };
                     d == (&*name == "ifdef")
                 };
+                let split = std::mem::take(&mut self.split_if).then_some(loc);
                 conds.push(Cond {
                     taken: v,
                     active: v,
                     parent: active,
+                    split,
                 });
             }
             "elif" => {
@@ -1420,9 +1459,13 @@ impl Preprocessor {
                 };
                 let (taken, parent) = (c.taken, c.parent);
                 let v = parent && !taken && self.eval_if(loc, rest, cur)?;
+                let split = std::mem::take(&mut self.split_if);
                 let c = conds.last_mut().unwrap();
                 c.active = v;
                 c.taken |= v;
+                if split && c.split.is_none() {
+                    c.split = Some(loc);
+                }
             }
             "else" => {
                 let Some(c) = conds.last_mut() else {
@@ -1432,8 +1475,12 @@ impl Preprocessor {
                 c.taken = true;
             }
             "endif" => {
-                if conds.pop().is_none() {
+                let Some(c) = conds.pop() else {
                     return err(loc, "#endif without #if");
+                };
+                if let Some(at) = c.split {
+                    let end = if at.file == loc.file { loc.line } else { u32::MAX };
+                    self.regions.push((at.file, at.line, end));
                 }
             }
             _ if !active => {}
@@ -1638,11 +1685,28 @@ impl Preprocessor {
     /// (`UNKNOWN`, the reason pushed on `whys`; the `#if` is refused if its value depends
     /// on it).  `expanded`: the query came out of a macro expansion, so its operand has been
     /// macro-expanded, as GCC expands it and clang does not (but for `__has_attribute`).
-    fn query_token(&self, which: &str, inner: &[Token], expanded: bool, t: &Token, whys: &mut Vec<String>) -> Token {
+    ///
+    /// A query whose answer alone is not known (a name the tables do not have, a release not
+    /// checked, an option not recorded: see `Target::has_query_or_split`) is not guessed
+    /// either: the unit is read under each answer (absent, 0; present), and a function is
+    /// proved only where it is proved under every reading (see `verify::readings`).  Here it
+    /// gives the answer of the reading, or (one the reading does not answer) the marker
+    /// `ASSUMED0`, read as 0 where the value of the `#if` depends on it; either is pushed
+    /// on `split`.
+    fn query_token(
+        &self,
+        which: &str,
+        inner: &[Token],
+        expanded: bool,
+        t: &Token,
+        whys: &mut Vec<String>,
+        split: &mut Vec<(String, String, bool)>,
+    ) -> Token {
         let arg = match inner {
             [a] => a.ident().map(|s| &**s),
             _ => None,
         };
+        let mut assumable = false;
         let answer = if arg.is_some_and(|a| self.operand_is_macro(a)) {
             // GCC expands the operand, clang (but for `__has_attribute`) does not.
             super::has::Answer::Unknown(format!("{which}({}): the operand is a macro", arg.unwrap_or_default()))
@@ -1656,12 +1720,30 @@ impl Preprocessor {
                 arg.unwrap_or("...")
             ))
         } else {
-            self.queries.has_query(which, arg)
+            let (answer, may) = self.queries.has_query_or_split(which, arg);
+            assumable = may;
+            answer
         };
-        let tok = match answer {
-            super::has::Answer::Value(v) => Tok::Num(v.to_string().into()),
-            super::has::Answer::NonZero => Tok::Ident(NONZERO.into()),
-            super::has::Answer::Unknown(why) => {
+        let name = arg.unwrap_or_default();
+        let given = (self.reading.iter())
+            .find(|g| g.0 == which && g.1 == name)
+            .map(|g| g.2.clone());
+        let tok = match (answer, given) {
+            (super::has::Answer::Unknown(_), Some(given)) if assumable => {
+                split.push((which.to_string(), name.to_string(), true));
+                match given {
+                    super::has::Answer::Value(v) => Tok::Num(v.to_string().into()),
+                    super::has::Answer::NonZero => Tok::Ident(NONZERO.into()),
+                    super::has::Answer::Unknown(_) => Tok::Ident(UNKNOWN.into()),
+                }
+            }
+            (super::has::Answer::Value(v), _) => Tok::Num(v.to_string().into()),
+            (super::has::Answer::NonZero, _) => Tok::Ident(NONZERO.into()),
+            (super::has::Answer::Unknown(_), None) if assumable => {
+                split.push((which.to_string(), name.to_string(), false));
+                Tok::Ident(ASSUMED0.into())
+            }
+            (super::has::Answer::Unknown(why), _) => {
                 whys.push(why);
                 Tok::Ident(UNKNOWN.into())
             }
@@ -1673,6 +1755,7 @@ impl Preprocessor {
         // Replace defined(X) before expansion.
         let mut pre = Vec::new();
         let mut whys = Vec::new();
+        let mut split = Vec::new();
         let mut i = 0;
         let num = |v: bool, t: &Token| Token {
             tok: Tok::Num(if v { "1" } else { "0" }.into()),
@@ -1769,7 +1852,7 @@ impl Preprocessor {
                 // `__has_builtin(x)`, `__has_attribute(x)`...: as the compiler answers.
                 let end = close(toks, i + 1);
                 let inner = toks.get(i + 2..end).unwrap_or(&[]);
-                pre.push(self.query_token(which, inner, false, t, &mut whys));
+                pre.push(self.query_token(which, inner, false, t, &mut whys, &mut split));
                 i = (end + 1).min(toks.len());
             } else {
                 pre.push(t.clone());
@@ -1793,7 +1876,7 @@ impl Preprocessor {
                     whys.push(format!("{which} from a macro expansion"));
                     unknown(t)
                 } else {
-                    self.query_token(which, inner, true, t, &mut whys)
+                    self.query_token(which, inner, true, t, &mut whys, &mut split)
                 };
                 post.push(q);
                 i = (end + 1).min(exp.len());
@@ -1808,19 +1891,42 @@ impl Preprocessor {
                 i += 1;
             }
         }
-        let mut e = IfEval {
-            toks: &post,
-            pos: 0,
-            loc,
-            uns: false,
-            kind: Known::Value,
-            signed_char: self.queries.flags.as_ref().is_some_and(|f| f.signed_char),
+        let signed_char = self.queries.flags.as_ref().is_some_and(|f| f.signed_char);
+        let eval = |assume0: bool| -> Res<(i64, Known)> {
+            let mut e = IfEval {
+                toks: &post,
+                pos: 0,
+                loc,
+                uns: false,
+                kind: Known::Value,
+                signed_char,
+                assume0,
+            };
+            let v = e.ternary()?;
+            if e.pos != post.len() {
+                return err(loc, "junk at end of #if expression");
+            }
+            Ok((v, e.kind))
         };
-        let v = e.ternary()?;
-        if e.pos != post.len() {
-            return err(loc, "junk at end of #if expression");
+        let (mut v, mut kind) = eval(false)?;
+        // A query whose answer alone is not known and that this reading does not answer is
+        // read as 0 where the value depends on it (and only there: `X || 1` does not); the
+        // unit is read again with the other answer.  The group is one whose branch may
+        // differ between the readings, as it may where the reading answered such a query.
+        self.split_if = split.iter().any(|q| q.2);
+        if kind == Known::Unknown && split.iter().any(|q| !q.2) {
+            let (v0, k0) = eval(true)?;
+            if k0 != Known::Unknown {
+                (v, kind) = (v0, k0);
+                self.split_if = true;
+                for (op, name, _) in split.into_iter().filter(|q| !q.2) {
+                    if !self.split.iter().any(|q| q.0 == op && q.1 == name) {
+                        self.split.push((op, name));
+                    }
+                }
+            }
         }
-        match e.kind {
+        match kind {
             Known::Value => Ok(v != 0),
             Known::NonZero => Ok(true),
             Known::Unknown => err(
@@ -1838,6 +1944,8 @@ impl Preprocessor {
 /// source can spell.
 const NONZERO: &str = "#nonzero";
 const UNKNOWN: &str = "#unknown";
+/// A query whose answer is not known, which may be read as 0 under a named assumption.
+const ASSUMED0: &str = "#assumed0";
 
 /// What is known of a value in an `#if` expression.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1863,6 +1971,8 @@ struct IfEval<'a> {
     /// Plain `char` is signed (`-fsigned-char`): a character constant such as `'\xff'` is
     /// negative.
     signed_char: bool,
+    /// `ASSUMED0` is 0 (else unknown, as `UNKNOWN`).
+    assume0: bool,
 }
 
 impl IfEval<'_> {
@@ -2068,7 +2178,7 @@ impl IfEval<'_> {
                 if &**s == NONZERO {
                     self.kind = Known::NonZero;
                     Ok(1)
-                } else if &**s == UNKNOWN {
+                } else if &**s == UNKNOWN || (&**s == ASSUMED0 && !self.assume0) {
                     self.kind = Known::Unknown;
                     Ok(0)
                 } else {

@@ -6,8 +6,12 @@
 //! ... `#else` a hand-written version `#endif`).  The source must be read as the compiler
 //! read it: verifying the binary against the branch the compiler did not take could prove a
 //! binary that differs from what was compiled.  So a query is answered only as the compiler
-//! named in the image answers it, and where cverif does not know that answer the `#if` that
-//! depends on it is refused (the unit is not read), never guessed.
+//! named in the image answers it.  Where cverif does not know that answer it is never
+//! guessed: either the `#if` that depends on it is refused (the unit is not read: the
+//! compiler is not identified, the operand is not a plain name), or, for a name whose answer
+//! alone is not known, the unit is read under both answers and a function is proved only if
+//! it is proved under both.  The tables only choose the branch of the source that is read:
+//! they give no built-in a meaning.
 //!
 //! The answers come from the tables below.  Each was checked against the compilers
 //! themselves (arm-none-eabi GCC 16; clang 18, 19, 20 and 22 for armv6m / armv7m / armv7em /
@@ -16,9 +20,14 @@
 //! whatever compilers are installed.  For other versions: a built-in or attribute is taken
 //! to stay once a compiler has it (from the release that introduced it, or a later one where
 //! the first is not certain); that one is absent is claimed only for the releases checked or
-//! known.  What depends on the compiler's flags is not in the tables (a library function's
-//! plain name, `memcpy`, which `-fno-builtin` takes away; `__builtin_arm_get_fpscr`, which
-//! needs an FPU; the sanitizers, see [`sanitizer`]).
+//! known.  What depends on the compiler's flags is answered only where the flags are known
+//! (GCC's `__builtin_arm_get_fpscr`, which needs a float ABI other than soft; the
+//! sanitizers) or not at all (a library function's plain name, `memcpy`, which
+//! `-fno-builtin` takes away).
+//!
+//! A name whose answer is not known (not in the tables, of a release not checked, of flags
+//! not recorded) is not guessed: the unit is read under both answers, and a function is
+//! proved only where it is proved under both (see `lex::Preprocessor::query_token`).
 //!
 //! Where the version checked is the compiler's, the value is the compiler's own (GCC 16
 //! gives 202311 for a standard attribute); elsewhere a feature that is present is only
@@ -188,6 +197,173 @@ const ROWS: &[Row] = &[
         absent(10, 16),
         absent(18, 22),
     ),
+    // Library functions' built-in forms, the atomic and `__sync` families (GCC 4 at the
+    // latest), checked against GCC 16 and clang 18 to 22.
+    (
+        Kind::Builtin,
+        "__atomic_and_fetch __atomic_compare_exchange __atomic_exchange __atomic_fetch_and \
+         __atomic_fetch_nand __atomic_fetch_or __atomic_fetch_sub __atomic_fetch_xor __atomic_load \
+         __atomic_nand_fetch __atomic_or_fetch __atomic_store __atomic_sub_fetch __atomic_xor_fetch \
+         __builtin___memcpy_chk __builtin___memmove_chk __builtin___memset_chk __builtin___snprintf_chk \
+         __builtin___sprintf_chk __builtin___strcat_chk __builtin___strcpy_chk __builtin___strncpy_chk \
+         __builtin___vsnprintf_chk __builtin_abort __builtin_bcmp __builtin_bzero __builtin_calloc \
+         __builtin_ceil __builtin_ceilf __builtin_cos __builtin_dwarf_cfa __builtin_exp __builtin_floor \
+         __builtin_floorf __builtin_fmod __builtin_free __builtin_frexp __builtin_isgreaterequal \
+         __builtin_islessequal __builtin_ldexp __builtin_log __builtin_lrint __builtin_lround \
+         __builtin_malloc __builtin_memchr __builtin_nans __builtin_nansf __builtin_nearbyint \
+         __builtin_pow __builtin_printf __builtin_realloc __builtin_rint __builtin_round \
+         __builtin_roundf __builtin_scalbn __builtin_signbitl __builtin_sin __builtin_snprintf \
+         __builtin_stpcpy __builtin_strcat __builtin_strdup __builtin_strncat __builtin_strncpy \
+         __builtin_strndup __builtin_strrchr __builtin_strstr __builtin_trunc __builtin_truncf \
+         __builtin_unwind_init __builtin_vsnprintf __sync_add_and_fetch __sync_and_and_fetch \
+         __sync_fetch_and_and __sync_fetch_and_nand __sync_fetch_and_or __sync_fetch_and_sub \
+         __sync_fetch_and_xor __sync_nand_and_fetch __sync_or_and_fetch __sync_sub_and_fetch \
+         __sync_xor_and_fetch",
+        from(10),
+        from(18),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_addc __builtin_addcl __builtin_subc",
+        from(14),
+        from(18),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_alloca_with_align __builtin_thread_pointer",
+        from(16),
+        from(18),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_aggregate_incoming_address __builtin_apply_args __builtin_return __builtin_exit \
+         __builtin_putchar __builtin_puts __builtin_strnlen __builtin_va_arg_pack \
+         __builtin_va_arg_pack_len",
+        from(10),
+        absent(18, 22),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_clrsbg __builtin_ffsg __builtin_parityg __builtin_stdc_bit_ceil \
+         __builtin_stdc_bit_floor __builtin_stdc_count_zeros __builtin_stdc_first_leading_one \
+         __builtin_stdc_first_leading_zero __builtin_stdc_first_trailing_one \
+         __builtin_stdc_first_trailing_zero __builtin_stdc_leading_ones __builtin_stdc_trailing_ones",
+        from(14),
+        absent(18, 22),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_assoc_barrier __builtin_set_thread_pointer",
+        from(16),
+        absent(18, 22),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_COLUMN __builtin_addcb __builtin_addcs __builtin_addressof \
+         __builtin_alloca_uninitialized __builtin_assume_separate_storage __builtin_bitreverse8 \
+         __builtin_bitreverse16 __builtin_bitreverse64 __builtin_char_memchr __builtin_clzs \
+         __builtin_complex __builtin_ctzs __builtin_debugtrap __builtin_elementwise_max \
+         __builtin_function_start __builtin_isfpclass __builtin_memset_inline __builtin_ms_va_start \
+         __builtin_nondeterministic_value __builtin_preserve_access_index \
+         __builtin_readcyclecounter __builtin_reduce_add __builtin_rotateleft8 __builtin_rotateleft16 \
+         __builtin_rotateleft64 __builtin_rotateright8 __builtin_rotateright16 __builtin_rotateright32 \
+         __builtin_rotateright64 __builtin_subcb __builtin_unpredictable __builtin_wmemcpy \
+         __c11_atomic_compare_exchange_strong __c11_atomic_exchange __c11_atomic_fetch_add \
+         __c11_atomic_init __c11_atomic_is_lock_free __c11_atomic_store __c11_atomic_thread_fence",
+        absent(16, 16),
+        from(18),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_allow_runtime_check",
+        absent(16, 16),
+        both(19, 18, 18),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_infer_alloc_token",
+        absent(16, 16),
+        both(22, 18, 20),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_bswap128 __builtin_cpu_init __builtin_inffrac __builtin_tgmath",
+        absent(16, 16),
+        absent(18, 22),
+    ),
+    // The ARM built-ins (GCC's arm-builtins / arm_acle_builtins, clang's BuiltinsARM), as
+    // GCC 16 and clang 18 to 22 answer them for armv6m, armv7m, armv7em, armv8m.base,
+    // armv8m.main and armv8.1m.main, with every float ABI.  GCC's coprocessor intrinsics
+    // (GCC 8) and its DSP, SIMD32 and saturation ones (GCC 10) are there from 10, where its
+    // `__has_builtin` starts; `__builtin_arm_get_fpscr` and `__builtin_arm_set_fpscr` (GCC 5)
+    // likewise, but only where the float ABI is not soft, and
+    // `__builtin_arm_cmse_nonsecure_caller` (GCC 7) only with `-mcmse` (see [`GCC_FLOAT`],
+    // [`GCC_CMSE`]).  The others are claimed from the release checked.  Of these clang has
+    // every one in every release checked, whatever the core and float ABI.
+    (
+        Kind::Builtin,
+        "__builtin_arm_cdp __builtin_arm_cdp2 __builtin_arm_ldc __builtin_arm_ldc2 \
+         __builtin_arm_ldc2l __builtin_arm_ldcl __builtin_arm_mcr __builtin_arm_mcr2 \
+         __builtin_arm_mcrr __builtin_arm_mcrr2 __builtin_arm_mrc __builtin_arm_mrc2 \
+         __builtin_arm_mrrc __builtin_arm_mrrc2 __builtin_arm_stc __builtin_arm_stc2 \
+         __builtin_arm_stc2l __builtin_arm_stcl __builtin_arm_qadd __builtin_arm_qadd16 \
+         __builtin_arm_qadd8 __builtin_arm_qasx __builtin_arm_qsax __builtin_arm_qsub \
+         __builtin_arm_qsub16 __builtin_arm_qsub8 __builtin_arm_sadd16 __builtin_arm_sadd8 \
+         __builtin_arm_sasx __builtin_arm_sel __builtin_arm_shadd16 __builtin_arm_shadd8 \
+         __builtin_arm_shasx __builtin_arm_shsax __builtin_arm_shsub16 __builtin_arm_shsub8 \
+         __builtin_arm_smlabb __builtin_arm_smlad __builtin_arm_smladx __builtin_arm_smlald \
+         __builtin_arm_smlaldx __builtin_arm_smlatb __builtin_arm_smlatt __builtin_arm_smlawb \
+         __builtin_arm_smlawt __builtin_arm_smlsd __builtin_arm_smlsdx __builtin_arm_smlsld \
+         __builtin_arm_smlsldx __builtin_arm_smuad __builtin_arm_smuadx __builtin_arm_smusd \
+         __builtin_arm_smusdx __builtin_arm_ssat __builtin_arm_ssat16 __builtin_arm_ssax \
+         __builtin_arm_ssub16 __builtin_arm_ssub8 __builtin_arm_sxtab16 __builtin_arm_sxtb16 \
+         __builtin_arm_uadd16 __builtin_arm_uadd8 __builtin_arm_uasx __builtin_arm_uhadd16 \
+         __builtin_arm_uhadd8 __builtin_arm_uhasx __builtin_arm_uhsax __builtin_arm_uhsub16 \
+         __builtin_arm_uhsub8 __builtin_arm_uqadd16 __builtin_arm_uqadd8 __builtin_arm_uqasx \
+         __builtin_arm_uqsax __builtin_arm_uqsub16 __builtin_arm_uqsub8 __builtin_arm_usad8 \
+         __builtin_arm_usada8 __builtin_arm_usat __builtin_arm_usat16 __builtin_arm_usax \
+         __builtin_arm_usub16 __builtin_arm_usub8 __builtin_arm_uxtab16 __builtin_arm_uxtb16 \
+         __builtin_arm_get_fpscr __builtin_arm_set_fpscr",
+        from(10),
+        from(18),
+    ),
+    (Kind::Builtin, "__builtin_arm_rbit", from(16), from(18)),
+    (
+        Kind::Builtin,
+        "__builtin_arm_saturation_occurred __builtin_arm_set_saturation \
+         __builtin_arm_cmse_nonsecure_caller",
+        from(10),
+        absent(18, 22),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_arm_crc32b __builtin_arm_crc32cb __builtin_arm_crc32ch __builtin_arm_crc32cw \
+         __builtin_arm_crc32h __builtin_arm_crc32w __builtin_arm_crypto_aesd __builtin_arm_crypto_aese \
+         __builtin_arm_crypto_aesimc __builtin_arm_crypto_aesmc __builtin_arm_crypto_sha1c \
+         __builtin_arm_crypto_sha1h __builtin_arm_crypto_sha1m __builtin_arm_crypto_sha1p \
+         __builtin_arm_crypto_sha1su0 __builtin_arm_crypto_sha1su1 __builtin_arm_crypto_sha256h \
+         __builtin_arm_crypto_sha256h2 __builtin_arm_crypto_sha256su0 __builtin_arm_crypto_sha256su1 \
+         __builtin_arm_crypto_vmullp64 __builtin_arm_get_fpscr_nzcvqc __builtin_arm_set_fpscr_nzcvqc \
+         __builtin_arm_lane_check",
+        from(16),
+        absent(18, 22),
+    ),
+    (
+        Kind::Builtin,
+        "__builtin_arm_clrex __builtin_arm_ldrex __builtin_arm_strex __builtin_arm_ldrexd \
+         __builtin_arm_strexd __builtin_arm_ldaex __builtin_arm_stlex __builtin_arm_cls \
+         __builtin_arm_cls64 __builtin_arm_clz __builtin_arm_clz64 __builtin_arm_cmse_TT \
+         __builtin_arm_cmse_TTA __builtin_arm_cmse_TTAT __builtin_arm_cmse_TTT __builtin_arm_dbg \
+         __builtin_arm_dmb __builtin_arm_dsb __builtin_arm_isb __builtin_arm_nop \
+         __builtin_arm_prefetch __builtin_arm_qdbl __builtin_arm_rsr __builtin_arm_rsr64 \
+         __builtin_arm_rsrp __builtin_arm_wsr __builtin_arm_wsr64 __builtin_arm_wsrp \
+         __builtin_arm_sev __builtin_arm_sevl __builtin_arm_wfe __builtin_arm_wfi __builtin_arm_yield \
+         __builtin_arm_smlabt __builtin_arm_smulbb __builtin_arm_smulbt __builtin_arm_smultb \
+         __builtin_arm_smultt __builtin_arm_smulwb __builtin_arm_smulwt __builtin_arm_vcvtr_d \
+         __builtin_arm_vcvtr_f",
+        absent(10, 16),
+        from(18),
+    ),
     // Attributes (`__has_attribute`: GCC from 5).
     (
         Kind::Attribute,
@@ -307,6 +483,18 @@ const ROWS: &[Row] = &[
     ),
 ];
 
+/// GCC's built-ins it has only where the float ABI is not soft (`-mfloat-abi=softfp` or
+/// `hard`, whatever the core: GCC registers them under `TARGET_MAYBE_HARD_FLOAT`).
+const GCC_FLOAT: &str = "__builtin_arm_get_fpscr __builtin_arm_set_fpscr __builtin_arm_get_fpscr_nzcvqc \
+     __builtin_arm_set_fpscr_nzcvqc __builtin_arm_lane_check __builtin_arm_crypto_aesd __builtin_arm_crypto_aese \
+     __builtin_arm_crypto_aesimc __builtin_arm_crypto_aesmc __builtin_arm_crypto_sha1c __builtin_arm_crypto_sha1h \
+     __builtin_arm_crypto_sha1m __builtin_arm_crypto_sha1p __builtin_arm_crypto_sha1su0 __builtin_arm_crypto_sha1su1 \
+     __builtin_arm_crypto_sha256h __builtin_arm_crypto_sha256h2 __builtin_arm_crypto_sha256su0 \
+     __builtin_arm_crypto_sha256su1 __builtin_arm_crypto_vmullp64";
+
+/// GCC's built-ins it has only with `-mcmse`.
+const GCC_CMSE: &str = "__builtin_arm_cmse_nonsecure_caller";
+
 /// Feature names whose answer is whether the unit was built with a sanitizer
 /// (`-fsanitize=`): known to be 0 only where its recorded flags have none.
 const SANITIZERS: &str = "address_sanitizer thread_sanitizer hwaddress_sanitizer undefined_behavior_sanitizer \
@@ -396,16 +584,39 @@ impl Target {
     /// What `op(arg)` gives in an `#if` of a unit this compiler built, `arg` being the
     /// single identifier between the parentheses (None: anything else).
     pub fn has_query(&self, op: &str, arg: Option<&str>) -> Answer {
+        self.has_query_or_split(op, arg).0
+    }
+
+    /// [`has_query`](Self::has_query), and whether an unknown answer is one the unit may be
+    /// read under both answers for (see `lex::Preprocessor::query_token`): the compiler is
+    /// identified and has the operator, the operand is a name, and only what the compiler
+    /// says of that name is not known (not in the tables, a release not checked, an option
+    /// not recorded).
+    pub(crate) fn has_query_or_split(&self, op: &str, arg: Option<&str>) -> (Answer, bool) {
         let unknown = |why: &str| Answer::Unknown(format!("{op}({}): {why}", arg.unwrap_or("...")));
         if self.compiler == Compiler::Unknown {
-            return unknown("the image does not identify the compiler (name it with --compiler)");
+            return (
+                unknown("the image does not identify the compiler (name it with --compiler)"),
+                false,
+            );
         }
         if self.has_defined(op) != Some(true) {
-            return unknown(&format!(
-                "{} does not define {op}, or cverif does not know whether it does",
-                self.compiler_name()
-            ));
+            return (
+                unknown(&format!(
+                    "{} does not define {op}, or cverif does not know whether it does",
+                    self.compiler_name()
+                )),
+                false,
+            );
         }
+        let answer = self.answer(op, arg);
+        let assumable = matches!(answer, Answer::Unknown(_)) && arg.is_some() && op != "__has_cpp_attribute";
+        (answer, assumable)
+    }
+
+    /// The answer of an identified compiler that has the operator `op`.
+    fn answer(&self, op: &str, arg: Option<&str>) -> Answer {
+        let unknown = |why: &str| Answer::Unknown(format!("{op}({}): {why}", arg.unwrap_or("...")));
         let kind = match op {
             "__has_builtin" => Kind::Builtin,
             "__has_attribute" => Kind::Attribute,
@@ -451,6 +662,27 @@ impl Target {
             false
         } else {
             return unknown(&format!("cverif does not know the answer of {}", self.compiler_name()));
+        };
+        // GCC's built-ins of the floating-point unit and of the security extension: as the
+        // unit's float ABI (which `-mfloat-abi=hard` records in the image as a whole) and
+        // `-mcmse` say.
+        let present = present && {
+            let float = gcc && kind == Kind::Builtin && GCC_FLOAT.split_whitespace().any(|n| n == name);
+            let cmse = gcc && kind == Kind::Builtin && GCC_CMSE.split_whitespace().any(|n| n == name);
+            if float {
+                match (self.hard_float, self.flags.as_ref().map(|f| f.float_abi.as_deref())) {
+                    (true, _) | (_, Some(Some("softfp" | "hard"))) => true,
+                    (_, Some(Some("soft"))) => false,
+                    _ => return unknown("the unit's float ABI (-mfloat-abi=) is not recorded"),
+                }
+            } else if cmse {
+                match self.cmse {
+                    Some(c) => c,
+                    None => return unknown("whether the unit was built with -mcmse is not recorded"),
+                }
+            } else {
+                true
+            }
         };
         // The C11 features are features in C11 and later only (extensions in every mode).
         let c11 = matches!(

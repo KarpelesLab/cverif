@@ -531,6 +531,7 @@ fn library_function(
         naked: false,
         auto_filled: Vec::new(),
         nested: Vec::new(),
+        end: super::lex::Loc::default(),
     });
     p.func_unit.push(unit);
     Some(p.funcs.len() as u32 - 1)

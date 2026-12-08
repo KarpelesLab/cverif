@@ -2450,6 +2450,7 @@ impl<'a> Parser<'a> {
                     naked: false,
                     auto_filled: Vec::new(),
                     nested: Vec::new(),
+                    end: Loc::default(),
                 });
                 id
             }
@@ -3103,8 +3104,10 @@ impl<'a> Parser<'a> {
         }
         let loc = self.loc();
         let body = self.block()?;
+        let end = self.toks[self.pos.saturating_sub(1).min(self.toks.len() - 1)].loc;
         self.leave();
         let f = &mut self.prog.funcs[id as usize];
+        f.end = end;
         f.ty = ft.clone();
         f.nparams = ft.params.len();
         f.locals = std::mem::take(&mut self.locals);
