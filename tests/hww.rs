@@ -9,6 +9,8 @@
 mod cc_cache;
 #[path = "support/minilib.rs"]
 mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -81,6 +83,11 @@ fn unique(ext: &str) -> PathBuf {
 }
 
 fn have(cc: &Cc) -> bool {
+    // (Every ARM object is linked with the GNU ARM tools and libgcc: `support/minilib.rs`.)
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping {}: {why}", cc.name);
+        return false;
+    }
     let probe = corpus("protector.c");
     let out = unique("o");
     let ok = cc_cache::output(

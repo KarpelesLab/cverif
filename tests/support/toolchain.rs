@@ -14,6 +14,12 @@
 //!   sources, outputs, include paths and macros): the compiler does not support this
 //!   configuration, and the skip line names its version and the first error.
 //!
+//! - for a C compiler building for ARM (clang's too), the GNU ARM binary utilities and GCC's
+//!   libgcc are not there ([`arm_link_missing`]): every test links the ARM objects it
+//!   verifies with them (`minilib.rs`: a call of a library or run-time routine gets the
+//!   routine's meaning only from its code), so without them a clang object that divides on the
+//!   M0 or copies a structure has calls of routines whose code is not in the input.
+//!
 //! Each probe runs once per process.  When the toolchain passes both checks and the compile
 //! still fails, the test panics with the command and the compiler's diagnostics.
 #![allow(dead_code)]
@@ -103,6 +109,56 @@ fn target_options(args: &[OsString]) -> Vec<OsString> {
     kept
 }
 
+/// Whether the C compiler `program` with `args` builds for ARM: GCC's ARM cross compiler, or
+/// a compiler given an ARM target or Thumb code.
+fn builds_for_arm(program: &OsStr, args: &[OsString]) -> bool {
+    let name = Path::new(program)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let arm = |t: &str| t.starts_with("arm") || t.starts_with("thumb");
+    name.starts_with("arm-")
+        || args.windows(2).any(|w| {
+            let (a, b) = (w[0].to_string_lossy(), w[1].to_string_lossy());
+            (a == "-target" || a == "--target") && arm(&b)
+        })
+        || args.iter().any(|a| {
+            let a = a.to_string_lossy();
+            a == "-mthumb" || a.strip_prefix("--target=").is_some_and(arm)
+        })
+}
+
+/// Why the ARM objects the tests verify cannot be linked here (see `minilib.rs`), or None:
+/// one of the GNU ARM tools the link uses is not installed, or GCC has no libgcc.  Probed once.
+pub fn arm_link_missing() -> Option<String> {
+    static SEEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| {
+        for tool in [
+            "arm-none-eabi-gcc",
+            "arm-none-eabi-ld",
+            "arm-none-eabi-ar",
+            "arm-none-eabi-objcopy",
+            "arm-none-eabi-readelf",
+        ] {
+            if !installed(tool) {
+                return Some(format!(
+                    "{tool}, with which its objects are linked (with libgcc), is not installed"
+                ));
+            }
+        }
+        let libgcc = Command::new("arm-none-eabi-gcc")
+            .args(["-mthumb", "-print-libgcc-file-name"])
+            .output()
+            .ok()
+            .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        match libgcc {
+            Some(p) if p.is_absolute() && p.exists() => None,
+            _ => Some("arm-none-eabi-gcc has no libgcc to link its objects with".to_string()),
+        }
+    })
+    .clone()
+}
+
 /// Why `program` with `args` cannot be expected to work here, or None when it can: the tool
 /// does not run, or (a C compiler) it does not compile a trivial file with the same target
 /// options.  Cached per tool and options.
@@ -112,6 +168,14 @@ pub fn unsupported(program: &OsStr, args: &[OsString]) -> Option<String> {
     };
     if !is_compiler(program) {
         return None;
+    }
+    if builds_for_arm(program, args)
+        && let Some(why) = arm_link_missing()
+    {
+        return Some(format!(
+            "{} ({version}) builds for ARM, but {why}",
+            program.to_string_lossy()
+        ));
     }
     let opts = target_options(args);
     let key: Vec<OsString> = std::iter::once(program.to_owned())

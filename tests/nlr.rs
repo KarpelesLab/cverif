@@ -8,6 +8,8 @@
 mod cc_cache;
 #[path = "support/minilib.rs"]
 mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -23,6 +25,11 @@ const CONFIGS: [&[&str]; 4] = [
 ];
 
 fn have(cc: &str) -> bool {
+    // (Every ARM object is linked with the GNU ARM tools and libgcc: `support/minilib.rs`.)
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping {cc}: {why}");
+        return false;
+    }
     Command::new(cc)
         .arg("--version")
         .output()
