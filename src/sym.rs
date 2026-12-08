@@ -598,8 +598,27 @@ pub struct Ctx {
     model_buf: FxHashSet<T>,
     eq_buf: FxHashMap<T, T>,
     memo_buf: FxHashMap<T, T>,
-    /// The terms met by a walk of `nodes` or `loads`.
+    /// The terms met by a walk of `nodes`, `loads`, `subterms` or `has_ite`.
     walk_buf: FxHashSet<T>,
+    /// What `equal_form` read from the conditions it was last given.
+    eq_memo: EqMemo,
+}
+
+/// The replacements `equal_form` found in a list of conditions, in the order it found them,
+/// with the list: the path condition, and the conditions for defined behaviour it used.
+#[derive(Default)]
+struct EqMemo {
+    valid: bool,
+    pc: Vec<T>,
+    ub: Vec<T>,
+    entries: Vec<EqEntry>,
+}
+
+/// A replacement of `equal_form`: a term by another, or a symbol or load `x` of a longer
+/// sum by the sum `ts + k` of `w` bits, which is made only for a goal that has `x`.
+enum EqEntry {
+    Put(T, T),
+    Long { x: T, w: u8, ts: Vec<(T, u64)>, k: u64 },
 }
 
 impl Ctx {
@@ -702,6 +721,7 @@ impl Ctx {
             eq_buf: FxHashMap::default(),
             memo_buf: FxHashMap::default(),
             walk_buf: FxHashSet::default(),
+            eq_memo: EqMemo::default(),
         }
     }
 
@@ -1103,8 +1123,10 @@ impl Ctx {
     }
 
     /// The terms `t` is made of, itself included, up to `cap` of them.
-    fn subterms(&self, t: T, cap: usize) -> FxHashSet<T> {
-        let mut seen = FxHashSet::default();
+    /// (In the table `walk_buf` holds, emptied first: give it back when done.)
+    fn subterms(&mut self, t: T, cap: usize) -> FxHashSet<T> {
+        let mut seen = std::mem::take(&mut self.walk_buf);
+        seen.clear();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
             if seen.len() >= cap {
@@ -1188,6 +1210,7 @@ impl Ctx {
                     facts.push(u);
                 }
             }
+            self.walk_buf = near;
             loop {
                 // (Without them, at most `LAZY_CONFLICTS` conflicts: a question that needs
                 // them for its proof, and has no counterexample the solver finds at once,
@@ -1449,7 +1472,8 @@ impl Ctx {
         if let Some(&b) = self.has_choice.get(&t) {
             return b;
         }
-        let mut seen = FxHashSet::default();
+        let mut seen = std::mem::take(&mut self.walk_buf);
+        seen.clear();
         let mut stack = vec![t];
         let mut found = false;
         while let Some(x) = stack.pop() {
@@ -1465,6 +1489,7 @@ impl Ctx {
             }
             stack.extend(Prover::children_of(self.tm.node(x)));
         }
+        self.walk_buf = seen;
         self.has_choice.insert(t, found);
         found
     }
@@ -1801,18 +1826,52 @@ impl Ctx {
     /// the conditions say `SP0 - &buf - 8*n == 0x30`, is the binary's `SP0 - 8*n - 0x30`.  The
     /// replacements are applied at most a few times.
     /// (With whether an equality of a longer sum was used.)
+    ///
+    /// (What the conditions give is read from them once for a list of conditions, and kept
+    /// as the replacements in the order they were found, `EqMemo`: a path asks many
+    /// questions under the same conditions.  Put back in that order, each only where no
+    /// earlier one has its term, they make the same table; the replacement of a longer sum's
+    /// term is made again, where the goal has the term, as it was made the first time.)
     fn equal_form(&mut self, goal: T, model: &FxHashSet<T>) -> (T, bool) {
         let mut map = std::mem::take(&mut self.eq_buf);
         map.clear();
         let mut long = false;
+        // (A store's missing a read-only object (`lazy_plain`) is no equality.)
+        let used = |ctx: &Ctx, u: T| !ctx.lazy_plain.has(u) && !model.contains(&u);
+        let known = {
+            let m = &self.eq_memo;
+            m.valid
+                && m.pc == self.pc
+                && m.ub
+                    .iter()
+                    .copied()
+                    .eq(self.ub.iter().copied().filter(|&u| used(self, u)))
+        };
+        if known {
+            let entries = std::mem::take(&mut self.eq_memo.entries);
+            for e in &entries {
+                match e {
+                    EqEntry::Put(from, to) => {
+                        map.entry(*from).or_insert(*to);
+                    }
+                    EqEntry::Long { x, w, ts, k } => {
+                        if !self.mentions(goal, *x) {
+                            continue;
+                        }
+                        long = true;
+                        let to = self.tm.mk_sum(*w, ts.clone(), *k);
+                        map.entry(*x).or_insert(to);
+                    }
+                }
+            }
+            self.eq_memo.entries = entries;
+            return self.equal_form_put(goal, map, long);
+        }
+        let mut entries: Vec<EqEntry> = Vec::new();
         let mut stack: Vec<(T, bool)> = Vec::with_capacity(self.pc.len() + self.ub.len());
         stack.extend(self.pc.iter().map(|&h| (h, true)));
-        // (A store's missing a read-only object (`lazy_plain`) is no equality.)
-        stack.extend(
-            (self.ub.iter())
-                .filter(|&&u| !self.lazy_plain.has(u) && !model.contains(&u))
-                .map(|&h| (h, true)),
-        );
+        let ub: Vec<T> = self.ub.iter().copied().filter(|&u| used(self, u)).collect();
+        stack.extend(ub.iter().map(|&h| (h, true)));
         let mut steps = 0;
         while let Some((h, val)) = stack.pop() {
             steps += 1;
@@ -1836,12 +1895,14 @@ impl Ctx {
             }
             let k = self.tm.konst(1, val as u64);
             map.entry(h).or_insert(k);
+            entries.push(EqEntry::Put(h, k));
             if !val {
                 continue;
             }
             let Node::Eq(a, b) = *self.tm.node(h) else { continue };
             if let Some(c) = self.tm.as_const(b) {
                 map.entry(a).or_insert(b);
+                entries.push(EqEntry::Put(a, b));
                 // x - y + k == c
                 let Node::Sum(ts, k) = self.tm.node(a) else { continue };
                 let m = crate::term::mask(self.tm.width(a));
@@ -1857,21 +1918,28 @@ impl Ctx {
                     }) else {
                         continue;
                     };
-                    // (Only for a goal that has x: the replacement is a new term.)
-                    if !self.mentions(goal, x) {
-                        continue;
-                    }
-                    long = true;
                     let w = self.tm.width(a);
                     let rest: Vec<(T, u64)> = ts.iter().copied().filter(|&(t, _)| t != x).collect();
                     let neg: Vec<(T, u64)> = rest.iter().map(|&(t, ct)| (t, ct.wrapping_neg() & m)).collect();
                     let d = c.wrapping_sub(k) & m;
                     // x == d - rest; -x == d - rest gives x == rest - d.
-                    let to = if cx == 1 {
-                        self.tm.mk_sum(w, neg, d)
+                    let (ts, k) = if cx == 1 {
+                        (neg, d)
                     } else {
-                        self.tm.mk_sum(w, rest, d.wrapping_neg() & m)
+                        (rest, d.wrapping_neg() & m)
                     };
+                    entries.push(EqEntry::Long {
+                        x,
+                        w,
+                        ts: ts.clone(),
+                        k,
+                    });
+                    // (Only for a goal that has x: the replacement is a new term.)
+                    if !self.mentions(goal, x) {
+                        continue;
+                    }
+                    long = true;
+                    let to = self.tm.mk_sum(w, ts, k);
                     map.entry(x).or_insert(to);
                     continue;
                 }
@@ -1895,16 +1963,30 @@ impl Ctx {
                 };
                 if self.is_leaf(from) {
                     map.entry(from).or_insert(to);
+                    entries.push(EqEntry::Put(from, to));
                 }
             } else if self.tm.as_const(a).is_some() {
                 map.entry(b).or_insert(a);
+                entries.push(EqEntry::Put(b, a));
             } else {
                 let (from, to) = if a > b { (a, b) } else { (b, a) };
                 if self.is_leaf(from) {
                     map.entry(from).or_insert(to);
+                    entries.push(EqEntry::Put(from, to));
                 }
             }
         }
+        self.eq_memo = EqMemo {
+            valid: true,
+            pc: self.pc.clone(),
+            ub,
+            entries,
+        };
+        self.equal_form_put(goal, map, long)
+    }
+
+    /// The rest of `equal_form`: the goal with the replacements of `map` put in.
+    fn equal_form_put(&mut self, goal: T, map: FxHashMap<T, T>, long: bool) -> (T, bool) {
         if map.is_empty() {
             self.eq_buf = map;
             return (goal, false);
