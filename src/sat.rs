@@ -416,7 +416,7 @@ pub struct Solver {
     // Scratch space for conflict analysis.
     seen: Vec<u8>,
     learnt_buf: Vec<Lit>,
-    stack: Vec<Lit>,
+    stack: Vec<(u32, Lit)>,
     toclear: Vec<Lit>,
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
@@ -448,6 +448,9 @@ pub struct Solver {
     /// Check the state (`state_error`) at every conflict and decision (testing aid).
     #[cfg(test)]
     paranoid: bool,
+    /// Minimise learnt clauses with `lit_redundant_classic` (tests compare the two).
+    #[cfg(test)]
+    classic_minimise: bool,
 }
 
 /// Debugging aid: with `CVERIF_SAT_RECORD` set to a directory, every solver records the calls
@@ -625,6 +628,8 @@ impl Solver {
             record: Record::start(),
             #[cfg(test)]
             paranoid: false,
+            #[cfg(test)]
+            classic_minimise: false,
         }
     }
 
@@ -1348,7 +1353,17 @@ impl Solver {
         let mut j = 1;
         for i in 1..learnt.len() {
             let l = learnt[i];
-            if self.vardata[l.var() as usize].reason == NO_REF || !self.lit_redundant(l, abstract_levels) {
+            #[cfg(test)]
+            let redundant = |s: &mut Self| {
+                if s.classic_minimise {
+                    s.lit_redundant_classic(l, abstract_levels)
+                } else {
+                    s.lit_redundant(l, abstract_levels)
+                }
+            };
+            #[cfg(not(test))]
+            let redundant = |s: &mut Self| s.lit_redundant(l, abstract_levels);
+            if self.vardata[l.var() as usize].reason == NO_REF || !redundant(self) {
                 learnt[j] = l;
                 j += 1;
             }
@@ -1390,13 +1405,83 @@ impl Solver {
         (bt, lbd)
     }
 
-    /// Is `p` implied by literals already marked `seen`? Explicit stack, no
-    /// recursion. Newly marked variables are appended to `toclear`.
+    /// Is `p` implied by literals already marked `seen`?  Depth first, with an explicit
+    /// stack: the path from `p` to the literal at hand, each with the position in its
+    /// reason of the next literal to look at.  Marks go to `toclear`: `seen` 1 for a
+    /// literal found implied (every literal of its reason is of the clause, implied, or of
+    /// level 0), `FAILED` for one found not to be.
+    ///
+    /// (Whether a literal is implied does not depend on what earlier calls found: the
+    /// reasons, levels and the clause's literals do not change during one analysis, and a
+    /// literal marked implied stops a walk only where the walk past it would have found no
+    /// obstacle either.  So a literal found implied stays so, and one found not to be, on
+    /// the path to an obstacle (a decision or a literal of a level the clause does not
+    /// have), stays not: later calls stop at it rather than walk its reasons again.  The
+    /// answers, and so the learnt clause, are those of a walk that remembers nothing.)
     fn lit_redundant(&mut self, p: Lit, abstract_levels: u32) -> bool {
+        const FAILED: u8 = 2;
         self.stack.clear();
-        self.stack.push(p);
+        let mut q = p;
+        let mut k = 0usize;
+        loop {
+            let qv = q.var();
+            let c = self.vardata[qv as usize].reason as usize;
+            let len = self.arena[c] as usize;
+            let mut next = None;
+            while k < len {
+                let l = Lit(self.arena[c + HDR + k]);
+                k += 1;
+                let v = l.var() as usize;
+                if l.var() == qv || self.seen[v] == 1 || self.vardata[v].level == 0 {
+                    continue;
+                }
+                if self.seen[v] == FAILED
+                    || self.vardata[v].reason == NO_REF
+                    || (1u32 << (self.vardata[v].level & 31)) & abstract_levels == 0
+                {
+                    // `q`, and every literal on the path to it, depends on an obstacle.
+                    for x in self.stack.iter().map(|e| e.1).chain([q]) {
+                        let xv = x.var() as usize;
+                        if self.seen[xv] == 0 {
+                            self.seen[xv] = FAILED;
+                            self.toclear.push(x);
+                        }
+                    }
+                    return false;
+                }
+                next = Some(l);
+                break;
+            }
+            match next {
+                Some(l) => {
+                    self.stack.push((k as u32, q));
+                    q = l;
+                    k = 0;
+                }
+                None => {
+                    if self.seen[qv as usize] == 0 {
+                        self.seen[qv as usize] = 1;
+                        self.toclear.push(q);
+                    }
+                    match self.stack.pop() {
+                        Some((at, up)) => {
+                            q = up;
+                            k = at as usize;
+                        }
+                        None => return true,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The walk `lit_redundant` stands for: breadth of a stack of literals, every mark of a
+    /// failed call taken back (tests check the two learn the same clauses).
+    #[cfg(test)]
+    fn lit_redundant_classic(&mut self, p: Lit, abstract_levels: u32) -> bool {
+        let mut stack = vec![p];
         let top = self.toclear.len();
-        while let Some(q) = self.stack.pop() {
+        while let Some(q) = stack.pop() {
             let qv = q.var();
             let c = self.vardata[qv as usize].reason as usize;
             let len = self.arena[c] as usize;
@@ -1408,7 +1493,7 @@ impl Solver {
                 }
                 if self.vardata[v].reason != NO_REF && (1u32 << (self.vardata[v].level & 31)) & abstract_levels != 0 {
                     self.seen[v] = 1;
-                    self.stack.push(l);
+                    stack.push(l);
                     self.toclear.push(l);
                 } else {
                     for j in top..self.toclear.len() {
@@ -2519,6 +2604,51 @@ mod tests {
         }
         // Make sure the generator really straddles the phase transition.
         assert!(sat > 500 && unsat > 500, "sat {sat} unsat {unsat}");
+    }
+
+    /// Clause minimisation that remembers what earlier walks found (`lit_redundant`) learns
+    /// the clauses a walk that remembers nothing learns (`lit_redundant_classic`): two
+    /// solvers given the same calls, one with each, answer alike, with the same counts of
+    /// conflicts, decisions and propagations and the same clauses, call after call.
+    #[test]
+    fn minimisation_learns_the_classic_clauses() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut conflicts = 0;
+        for iter in 0..40 {
+            let nvars = 60 + rng.below(140) as u32;
+            let mixed = iter % 2 == 0;
+            let ratio = if mixed { 25 + rng.below(15) } else { 40 + rng.below(6) };
+            let nclauses = (nvars as u64 * ratio / 10) as usize;
+            let clauses: Vec<Vec<Lit>> = (0..nclauses).map(|_| random_clause(&mut rng, nvars, mixed)).collect();
+            let (mut a, mut b) = (Solver::new(), Solver::new());
+            b.classic_minimise = true;
+            for s in [&mut a, &mut b] {
+                for _ in 0..nvars {
+                    s.new_var();
+                }
+                for c in &clauses {
+                    s.add_clause(c);
+                }
+            }
+            for round in 0..8 {
+                let na = rng.below(6);
+                let assumptions: Vec<Lit> = (0..na).map(|_| rng.lit(nvars)).collect();
+                let (ra, rb) = if round % 3 == 2 {
+                    let vars: Vec<u32> = (0..nvars).filter(|_| rng.below(3) != 0).collect();
+                    (
+                        a.solve_focused(&assumptions, 5000, &vars),
+                        b.solve_focused(&assumptions, 5000, &vars),
+                    )
+                } else {
+                    (a.solve(&assumptions, 5000), b.solve(&assumptions, 5000))
+                };
+                assert_eq!(ra, rb, "iter {iter} round {round}");
+                assert_eq!(a.stats(), b.stats(), "iter {iter} round {round}");
+                assert!(a.arena == b.arena, "iter {iter} round {round}");
+            }
+            conflicts += a.stats().0;
+        }
+        assert!(conflicts > 10_000, "{conflicts} conflicts");
     }
 
     /// Focused solves (`solve_focused`) interleaved with ordinary ones on one solver: an
