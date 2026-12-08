@@ -399,6 +399,23 @@ fn a_query_is_read_both_ways() {
     }
     let r = check(&compiled("int f(int x) { return x + 1; }\n"), &src);
     assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{}", describe(&r));
+    // A difference under one reading where the other is not decided (here a built-in
+    // cverif does not model: UNSUPPORTED) is no difference: it does not stand under every
+    // reading.
+    let half = unique("c");
+    std::fs::write(
+        &half,
+        "int f(int x) {\n#if __has_builtin(__builtin_not_in_any_table)\n  return x + (int)__builtin_arm_get_fpscr();\n\
+         #else\n  return x;\n#endif\n}\n",
+    )
+    .unwrap();
+    let r = check(&compiled("int f(int x) { return -x; }\n"), &half);
+    let _ = std::fs::remove_file(&half);
+    assert!(
+        matches!(&r.funcs[0].status, Status::Inconclusive(why) if why.contains("MISMATCH")),
+        "{}",
+        describe(&r)
+    );
     let same = corpus("same.c");
     let r = check(&build("arm-none-eabi-gcc", &flags, &same), &same);
     assert_eq!(r.funcs.len(), 3, "{}", describe(&r));
