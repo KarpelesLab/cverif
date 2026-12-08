@@ -58,6 +58,21 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
     ("b_cond", "clang-m0plus-Os"),
 ];
 
+/// `(function, config, routine)`: rests on the run-time routine `routine`, whose code no
+/// contract is proved against, and so is not PROVED but INCONCLUSIVE naming the routine.
+/// `b_neg_div` divides 64-bit values, which every one of these cores does with libgcc's
+/// `__aeabi_ldivmod` (clang: `__aeabi_uldivmod` of the magnitudes) and its `__udivmoddi4`, some
+/// 220 instructions of normalising loops that no contract of cverif is proved against yet.  A
+/// call gets the meaning of a division only where the routine's code is PROVED to divide (no
+/// result may rest on a routine's name: the no-assumption rule), so the function's verdict
+/// is not PROVED.  (Its mutant is still a MISMATCH: `body_mutants_are_rejected`.)
+const RESTS_ON_UNPROVED: &[(&str, &str, &str)] = &[
+    ("b_neg_div", "gcc-m3-Os", "__aeabi_ldivmod"),
+    ("b_neg_div", "gcc-m0-O2", "__aeabi_ldivmod"),
+    ("b_neg_div", "gcc-m4-O2", "__aeabi_ldivmod"),
+    ("b_neg_div", "clang-m0plus-Os", "__aeabi_uldivmod"),
+];
+
 /// Mutants that differ only past what the bounded exploration reaches: not proved is all
 /// there is.
 const BEYOND_BOUNDS: &[u32] = &[];
@@ -162,6 +177,11 @@ fn bodies_are_proved() {
             let ok = match &f.status {
                 Status::Proved => true,
                 Status::Bounded(_) => MAY_BE_BOUNDED.contains(&(f.name.as_str(), c.name)),
+                Status::Inconclusive(why) => (RESTS_ON_UNPROVED.iter()).any(|&(n, conf, routine)| {
+                    n == f.name
+                        && conf == c.name
+                        && why.contains(&format!("{routine} (no contract its code is proved against)"))
+                }),
                 _ => false,
             };
             if !ok {
