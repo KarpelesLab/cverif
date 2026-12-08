@@ -973,6 +973,50 @@ fn fortified_calls_run_the_routine() {
     assert!(matches!(func(&r, "put").status, Status::Unsupported(_)), "{d}");
 }
 
+/// In a constant-time run, the division routine a function divides public operands with is
+/// proved by its steps as in any run: libgcc's for ARMv6-M (`bad.S`, BAD=9) is proved, and the
+/// function with it; one wrong for the divisor 7 (BAD=5) or dropping the last quotient bit
+/// (BAD=7) is not, and nor is the function.
+#[test]
+fn division_routines_are_proved_in_a_constant_time_run() {
+    let cpu = "cortex-m0plus";
+    let inc = format!("-I{}", Path::new(env!("CARGO_MANIFEST_DIR")).join("include").display());
+    for bad in [9, 5, 7] {
+        let flag = format!("-DBAD={bad}");
+        let Some(elf) = link(
+            &format!("ctdiv-{bad}"),
+            cpu,
+            &[("ctdiv.c", &[&inc]), ("bad.S", &[flag.as_str()])],
+        ) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            return;
+        };
+        let image = cverif::inputs::load(&std::fs::read(&elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts
+            .include_dirs
+            .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"));
+        let prog = cverif::c::parse_files(&[corpus("ctdiv.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        let r = verify(&prog, &image, &opts);
+        let d = describe(&r);
+        let caller = func(&r, "ct_skip_div");
+        assert!(caller.constant_time.is_some(), "BAD={bad}\n{d}");
+        if bad == 9 {
+            assert_eq!(func(&r, "__aeabi_uidiv").status, Status::Proved, "{d}");
+            assert_eq!(caller.status, Status::Proved, "{d}");
+        } else {
+            assert!(
+                !matches!(func(&r, "__aeabi_uidiv").status, Status::Proved),
+                "BAD={bad}\n{d}"
+            );
+            assert!(!matches!(caller.status, Status::Proved), "BAD={bad}\n{d}");
+        }
+    }
+}
+
 /// A constant-time function that gives `memcpy` secret bytes rests on the image's `memcpy`,
 /// which is checked as constant time for them: one that takes longer for some bytes makes the
 /// caller a violation, not a proof taken from the routine's name.

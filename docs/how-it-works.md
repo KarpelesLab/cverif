@@ -1567,6 +1567,9 @@ are the unsigned division of the magnitudes, with the signs C gives the quotient
 remainder.  The domain is C's (a zero divisor and `INT_MIN / -1` are undefined), and the
 routine may touch no memory but its own stack.  A routine that is wrong for one divisor,
 subtracts at a wrong shift or drops a quotient bit is not proved, and nor is any caller.
+The proof is made in a constant-time run as well: it is of the value returned, which is what
+a caller's result rests on; a caller's constant-time claim never rests on a division
+routine's, since the operands of a division helper must be public at every call.
 
 A routine the program defines itself (its own `memcpy`) is verified against its own source
 like any function; whether it does what the library function does is a separate question,

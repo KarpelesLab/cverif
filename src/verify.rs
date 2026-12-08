@@ -11202,14 +11202,27 @@ fn library_routine(
     };
     // A division routine without a divide instruction: unrolled steps of long division,
     // which the comparison with the text's quotient cannot prove (the equivalence of two
-    // divider circuits), proved against the contract step by step (`euclid`).  (Not for
-    // a constant-time claim, which the contract does not cover.)
+    // divider circuits), proved against the contract step by step (`euclid`).
     // Where that is not proved, the comparison with the text all the same: it finds the
     // inputs a wrong routine differs on.
+    //
+    // In a constant-time run as well, for a routine whose own constant-time claim no claim
+    // rests on.  Soundness: the proof is of what the routine returns, which is all a result
+    // that rests on its meaning (`unproved_library`) asks of it; it gives the report no
+    // constant-time claim.  A caller's claim rests on a routine's claim only where the
+    // caller gives it secrets, which `ct_hooks` allows of a memory routine (`ct::mem_policy`)
+    // and an absolute-value routine (`abs_routine`) alone, and those are excluded here; a
+    // division helper's arguments are required to be public at every call (`ct_hooks::
+    // ct_helper`), whatever its report says.  (And a report without a claim counts as not
+    // checked, `ct_hooks::ct_callees`: the weaker side, were one to rest on it.)
     let contracts = qualify::contracts_at(image, known.addr, None);
     let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
+    let ct_relied = |n: &str| crate::ct::mem_policy(n).is_some() || abs_routine(n).is_some();
+    let names_ct_relied = (image.symbols.iter())
+        .filter(|s| s.kind == SymKind::Func && s.addr & !1 == known.addr & !1)
+        .any(|s| ct_relied(&s.name));
     let mut unproved = None;
-    if opts.ct_spec.is_none() && divides {
+    if divides && (opts.ct_spec.is_none() || !names_ct_relied) {
         let t0 = Instant::now();
         let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, kept).err();
         let Some(why) = why else {
