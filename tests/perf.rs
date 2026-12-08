@@ -173,10 +173,11 @@ fn term_cap_is_a_bound_not_a_failure() {
         built
     };
     let r = run("inner_loop.c", &image, &opts);
+    // (The cap is looked at as each term is built, "memory limit (N term nodes)", and between
+    // steps of the exploration, "term limit": whichever the run meets first.)
     assert!(
-        r.funcs
-            .iter()
-            .any(|f| matches!(&f.status, Status::Bounded(why) if why.starts_with("term limit"))),
+        r.funcs.iter().any(|f| matches!(&f.status,
+            Status::Bounded(why) if why.starts_with("memory limit") || why.starts_with("term limit"))),
         "{:?}",
         r.funcs.iter().map(|f| (&f.name, &f.status)).collect::<Vec<_>>()
     );
