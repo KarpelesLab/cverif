@@ -1355,6 +1355,20 @@ impl Terms {
             // Narrow to the bits the dividend can actually occupy.
             let ub = self.ubound(a, 0);
             let bl = (64 - ub.leading_zeros()).max(1) as u8;
+            // A sum by a power of two 2^k is the shift right by k, a field from bit k
+            // zero-extended (`lshr_c`), narrowed or not: the bits above `bl` are zero, so
+            // floor(a / 2^k) is a[k..] whatever width the field is taken at.  Taken in the
+            // form `lsr` gives (not the narrowed one) so that the machine's shift and the
+            // source's `/ 4` of a bounded sum are the same term and no question has to prove
+            // them equal.  (Only a choice between two equal forms, made here and not in
+            // `extract`, so no rule of `extract` turns one into the other and back.)
+            if bl < w && c.is_power_of_two() && matches!(self.node(a), Node::Sum(..)) {
+                let k = c.trailing_zeros();
+                if bl as u32 <= k {
+                    return self.konst(w, 0);
+                }
+                return self.lshr_c(a, k);
+            }
             if bl < w {
                 let lowpart = self.extract(a, 0, bl);
                 if c > mask(bl) {
@@ -4319,6 +4333,60 @@ mod tests {
             found += fast.is_some() as u32;
         }
         assert!(found > 100);
+    }
+
+    #[test]
+    fn shift_of_a_bounded_sum_is_its_quotient() {
+        // (32 / y + 1) >> 2 as a field (a machine's `lsr`) and as a division by 4 (the
+        // source's `/ 4`) are the same term, with the value of both.
+        let mut tm = Terms::new();
+        let y = tm.sym("y", 8);
+        let y32 = tm.zext(y, 32);
+        let k32 = tm.konst(32, 32);
+        let q = tm.udiv(k32, y32);
+        let s = tm.add_const(q, 1);
+        let f = tm.extract(s, 2, 30);
+        let shifted = tm.zext(f, 32);
+        let four = tm.konst(32, 4);
+        let divided = tm.udiv(s, four);
+        assert_eq!(shifted, divided, "{} vs {}", tm.show(shifted), tm.show(divided));
+        // A quotient wholly above the bits the sum can occupy is zero.
+        let big = tm.konst(32, 64);
+        let zero = tm.udiv(s, big);
+        assert_eq!(tm.as_const(zero), Some(0));
+        for v in 0..256u64 {
+            let env = Env {
+                syms: [(0, v)].into_iter().collect(),
+                ..Default::default()
+            };
+            let want = (32u64.checked_div(v).unwrap_or(0) + 1) >> 2;
+            assert_eq!(tm.eval(shifted, &env, &mut HashMap::new()), want, "y = {v}");
+        }
+    }
+
+    /// A bounded sum divided by every power of two, against its value, for every 8-bit
+    /// input: the shift form `udiv` takes is the quotient.
+    #[test]
+    fn quotient_of_a_bounded_sum_by_powers_of_two() {
+        for (m, c) in [(3u64, 1u64), (7, 5), (31, 1), (63, 200), (15, 0xf3), (127, 127)] {
+            let mut tm = Terms::new();
+            let x = tm.sym("x", 8);
+            let mk = tm.konst(8, m);
+            let xm = tm.and(x, mk);
+            let s = tm.add_const(xm, c);
+            for k in 1..8u32 {
+                let d = tm.konst(8, 1 << k);
+                let q = tm.udiv(s, d);
+                for v in 0..256u64 {
+                    let env = Env {
+                        syms: [(0, v)].into_iter().collect(),
+                        ..Default::default()
+                    };
+                    let want = (((v & m) + c) & 0xff) >> k;
+                    assert_eq!(tm.eval(q, &env, &mut HashMap::new()), want, "m {m} c {c} k {k} x {v}");
+                }
+            }
+        }
     }
 
     /// Signed division by 2^k is a shift of the dividend plus 2^k - 1 where it is negative:
