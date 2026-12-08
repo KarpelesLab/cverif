@@ -711,13 +711,24 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     // made unique (one candidate, one such static in the function, the
                     // function's code at one address that no other source function has) and
                     // made injective below; when it is not, the object stays unbound.
+                    //
+                    // The image may hold fewer objects of that name than the unit defines
+                    // (`--gc-sections` drops a function that nothing calls together with its
+                    // static: OneKey's `se0N_get_version`, of which one is kept).  A static
+                    // without a candidate stays unbound, and what uses it is not verified;
+                    // the others are bound as above, by what their own function's code
+                    // accesses.  Nothing of the argument above needs every static of the
+                    // name to have a place: the place of one is chosen from its own
+                    // function's code, compared like any, and two of the source's that come
+                    // to one object are both undone below.  (More candidates than statics
+                    // still binds nothing: the image is not what these sources build.)
                     let me = enclosing(g).and_then(|f| prog.funcs.iter().position(|h| std::ptr::eq(h, f)));
                     let in_fn = (same_name(true).iter())
                         .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                         .count();
                     let sized: Vec<&crate::image::Symbol> =
                         named.iter().copied().filter(|s| Some(s.size) == size).collect();
-                    let mine = match (me, sure && named.len() == peers.len() && in_fn == 1) {
+                    let mine = match (me, sure && named.len() <= peers.len() && in_fn == 1) {
                         (Some(k), true) => code_hits(image, &out.funcs, &[k], &sized),
                         _ => Vec::new(),
                     };

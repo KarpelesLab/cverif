@@ -245,6 +245,10 @@ fn local_statics_whose_address_is_taken() {
             for f in funcs {
                 assert_eq!(*status(&r, f), Status::Proved, "{flags:?}: {f}\n{}", describe(&r));
             }
+            for (only, f) in [("-DONLY=1", funcs[0]), ("-DONLY=2", funcs[1])] {
+                let r = check(&build(&src, &[flags[0], flags[1], only]), &src);
+                assert_eq!(*status(&r, f), Status::Proved, "{flags:?} {only}\n{}", describe(&r));
+            }
             continue;
         }
         for mutant in [0, 1, 2] {
@@ -275,6 +279,47 @@ fn local_statics_whose_address_is_taken() {
         // An object chosen this way has its initial contents compared.
         let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=4"]), &src);
         assert!(r.has_mismatch(), "{flags:?} mutant 4\n{}", describe(&r));
+        // Filling another object than the one read and returned is a difference.
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=6"]), &src);
+        assert!(
+            matches!(status(&r, funcs[1]), Status::Mismatch(_)),
+            "{flags:?} mutant 6\n{}",
+            describe(&r)
+        );
+        // One function alone in the image with its static, the other and its static
+        // discarded (`--gc-sections`, issue #122): the one left is its function's.
+        for (only, f) in [(1, funcs[0]), (2, funcs[1])] {
+            let o = format!("-DONLY={only}");
+            for mutant in [0, 1, 3] {
+                let m = format!("-DMUTANT={mutant}");
+                let r = check(&build(&src, &[flags[0], flags[1], &m, &o]), &src);
+                assert_eq!(
+                    *status(&r, f),
+                    Status::Proved,
+                    "{flags:?} only {only} mutant {mutant}\n{}",
+                    describe(&r)
+                );
+                assert!(
+                    r.data_issues.is_empty(),
+                    "{flags:?} {only} {mutant}: {:?}",
+                    r.data_issues
+                );
+            }
+        }
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=4", "-DONLY=2"]), &src);
+        assert!(r.has_mismatch(), "{flags:?} only 2 mutant 4\n{}", describe(&r));
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=5", "-DONLY=1"]), &src);
+        assert!(
+            !matches!(status(&r, funcs[0]), Status::Proved | Status::Bounded(_)),
+            "{flags:?} only 1 mutant 5\n{}",
+            describe(&r)
+        );
+        let r = check(&build(&src, &[flags[0], flags[1], "-DMUTANT=6", "-DONLY=2"]), &src);
+        assert!(
+            matches!(status(&r, funcs[1]), Status::Mismatch(_)),
+            "{flags:?} only 2 mutant 6\n{}",
+            describe(&r)
+        );
     }
 }
 
