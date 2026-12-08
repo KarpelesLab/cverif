@@ -1,6 +1,7 @@
 /* Run-time routines that do not do what their names say (linked before the real ones).
    BAD=1: __aeabi_llsl loses the high word; BAD=2: __aeabi_uidiv returns the dividend;
-   BAD=3: __gnu_thumb1_case_uqi clears a global as it dispatches. */
+   BAD=3: __gnu_thumb1_case_uqi clears a global as it dispatches; BAD=4: memcpy takes longer
+   for zero bytes. */
 	.syntax unified
 	.thumb
 	.text
@@ -42,4 +43,25 @@ __gnu_thumb1_case_uqi:
 	bx	lr
 	.ltorg
 	.size __gnu_thumb1_case_uqi, . - __gnu_thumb1_case_uqi
+#endif
+#if BAD == 4
+/* memcpy that copies what it should, taking longer for each zero byte: not constant time. */
+	.global memcpy
+	.thumb_func
+	.type memcpy, %function
+memcpy:
+	push	{r4, lr}
+	movs	r3, #0
+1:	cmp	r3, r2
+	beq	3f
+	ldrb	r4, [r1, r3]
+	cmp	r4, #0
+	bne	2f
+	nop
+	nop
+2:	strb	r4, [r0, r3]
+	adds	r3, r3, #1
+	b	1b
+3:	pop	{r4, pc}
+	.size memcpy, . - memcpy
 #endif

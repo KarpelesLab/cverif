@@ -433,8 +433,9 @@ fn absolute_values_called_by_a_freestanding_unit() {
         assert!(matches!(func(&r, "ct_abs").status, Status::CtViolation(_)), "{d}");
         assert_eq!(ct(func(&r, "ct_abs")), "violation", "{d}");
     }
-    // Without the routines in the image (an object file): the freestanding unit's results
-    // name the assumption, and the secret may not be given to an `abs` that is not here.
+    // Without the routines in the image (an object file): a result that takes the call for
+    // the absolute value says that it rests on the name, and the secret may not be given to
+    // an `abs` that is not here.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
     let obj = dir.join(format!("absuse-{}.o", std::process::id()));
     if run(Command::new("arm-none-eabi-gcc")
@@ -447,9 +448,9 @@ fn absolute_values_called_by_a_freestanding_unit() {
         let d = describe(&r);
         for (f, what) in [("sum2", "abs"), ("lsum", "labs"), ("lla", "llabs")] {
             assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
-            let named = format!("{what} returns the absolute value (freestanding)");
+            let named = format!("{what} does what its name says");
             assert!(
-                func(&r, f).assumes.iter().any(|a| a.contains(&named)),
+                func(&r, f).assumes.iter().any(|a| a.starts_with(&named)),
                 "{f}: {:?}",
                 func(&r, f).assumes
             );
@@ -468,10 +469,15 @@ fn absolute_values_called_by_a_freestanding_unit() {
 fn loops_the_binary_makes_library_calls_of() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
     std::fs::create_dir_all(&dir).unwrap();
+    // (Linked with the small C library, whose strlen and memset the calls reach.)
     let build = |cpu: &str, file: &str, bad: u32| -> Option<PathBuf> {
-        let obj = dir.join(format!("{file}-{bad}-{}.o", std::process::id()));
+        let b = format!("-DBAD={bad}");
+        link(&format!("{file}-{bad}"), cpu, &[(file, &[b.as_str()]), ("mini.c", &[])])
+    };
+    let object = |cpu: &str, file: &str| -> Option<PathBuf> {
+        let obj = dir.join(format!("{file}-{}.o", std::process::id()));
         run(Command::new("arm-none-eabi-gcc")
-            .args([&format!("-mcpu={cpu}"), "-mthumb", &format!("-DBAD={bad}"), "-c"])
+            .args([&format!("-mcpu={cpu}"), "-mthumb", "-DBAD=0", "-c"])
             .arg(corpus(file))
             .arg("-o")
             .arg(&obj))
@@ -499,23 +505,30 @@ fn loops_the_binary_makes_library_calls_of() {
         for f in ALL {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
         }
-        // Freestanding, the library's strlen and memset are not the standard's: the results
-        // that rely on them say so.
+        // Freestanding as hosted: the results rest on the image's strlen and memset, which
+        // are verified against what the names promise, and assume nothing.
         let r = check(&obj, 0, false);
         let d = describe(&r);
-        for (f, named) in [
-            (
-                "USBD_GetString",
-                "strlen returns the length of the string (freestanding)",
-            ),
-            ("count", "strlen returns the length of the string (freestanding)"),
-        ] {
+        for (f, routine) in [("USBD_GetString", "strlen"), ("count", "strlen")] {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
-            assert!(
-                func(&r, f).assumes.iter().any(|a| a.contains(named)),
-                "{cpu} {f}: {:?}",
-                func(&r, f).assumes
-            );
+            assert!(func(&r, f).assumes.is_empty(), "{cpu} {f}:\n{d}");
+            assert_eq!(rests_on(&r, f, routine), "PROVED", "{cpu} {f}:\n{d}");
+        }
+        // An object file has no code of them: a result that takes the call for the loop
+        // says that it rests on the name.
+        if let Some(obj) = object(cpu, file) {
+            let r = check(&obj, 0, true);
+            let d = describe(&r);
+            for f in ["USBD_GetString", "count"] {
+                let named = func(&r, f)
+                    .assumes
+                    .iter()
+                    .any(|a| a.starts_with("strlen does what its name says"));
+                assert!(
+                    func(&r, f).status != Status::Proved || named,
+                    "{cpu} {f} in an object file:\n{d}"
+                );
+            }
         }
         // The source's loop stops at '\n', or after 64 bytes; the fill stores 1, the index,
         // one byte more; the words are filled with 1; the index counted is a byte.
@@ -563,7 +576,8 @@ fn loops_the_binary_makes_library_calls_of() {
 /// libgcc's switch dispatcher (`__gnu_thumb1_case_uqi`) is followed as code: its
 /// instructions run on the caller's path, so one that does more than dispatch (here, clears
 /// a global the caller reads back) is a difference in the caller, not trusted by its name.
-/// An object file that is not linked has no code for it: the caller is not verified.
+/// An object file that is not linked has no code for it: the caller is not verified, or
+/// (`UNLINKED_LIBRARY_MEANING`) says that it rests on the name.
 #[test]
 fn switch_dispatchers_are_code_not_names() {
     let cpu = "cortex-m0plus";
@@ -594,7 +608,8 @@ fn switch_dispatchers_are_code_not_names() {
     }
     let r = check(&obj, "switch.c");
     let d = describe(&r);
-    assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)), "{d}");
+    let named = (func(&r, "sw").assumes.iter()).any(|a| a.starts_with("__gnu_thumb1_case_uqi does what its name says"));
+    assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)) || named, "{d}");
 }
 
 /// A fortified copy (`__memcpy_chk`, what `memcpy` becomes under `_FORTIFY_SOURCE`) where the
@@ -645,4 +660,45 @@ fn fortified_calls_run_the_routine() {
     let r = check_with(&obj, "fortify.c", &["CALLER_ONLY"]);
     let d = describe(&r);
     assert!(matches!(func(&r, "put").status, Status::Unsupported(_)), "{d}");
+}
+
+/// A constant-time function that gives `memcpy` secret bytes rests on the image's `memcpy`,
+/// which is checked as constant time for them: one that takes longer for some bytes makes the
+/// caller a violation, not a proof taken from the routine's name.
+#[test]
+fn memory_routines_given_secrets_are_checked() {
+    let cpu = "cortex-m3";
+    let inc = format!("-I{}", Path::new(env!("CARGO_MANIFEST_DIR")).join("include").display());
+    let check = |elf: &Path| {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts
+            .include_dirs
+            .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"));
+        let prog = cverif::c::parse_files(&[corpus("ctcopy.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        verify(&prog, &image, &opts)
+    };
+    let ct = |f: &cverif::verify::FuncReport| f.constant_time.as_ref().map_or("none", |c| c.claim);
+    let Some(good) = link("ctcopy", cpu, &[("ctcopy.c", &[&inc, "-g"]), ("mini.c", &[])]) else {
+        eprintln!("skipping: cannot build for {cpu}");
+        return;
+    };
+    let r = check(&good);
+    let d = describe(&r);
+    assert_eq!(ct(func(&r, "ct_copy")), "proved", "{d}");
+    assert_eq!(ct(func(&r, "memcpy")), "proved", "{d}");
+    let Some(evil) = link(
+        "ctcopy-bad",
+        cpu,
+        &[("ctcopy.c", &[&inc, "-g"]), ("bad.S", &["-DBAD=4"]), ("mini.c", &[])],
+    ) else {
+        return;
+    };
+    let r = check(&evil);
+    let d = describe(&r);
+    assert_eq!(ct(func(&r, "memcpy")), "violation", "{d}");
+    assert_eq!(ct(func(&r, "ct_copy")), "violation", "{d}");
 }

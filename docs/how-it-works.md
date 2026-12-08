@@ -1473,6 +1473,19 @@ A routine the program defines itself (its own `memcpy`) is verified against its 
 like any function; whether that source does what the library function does is a separate
 question, answered the same way (see the `library:` line of the summary).
 
+The name only proposes which contract to check; the meaning is given to a call only where it
+reaches code that is checked against it, and every meaning counts: a value computed for the
+call, what it writes and does not write (a pure function called again, a copy that leaves
+the rest of memory alone, a fill of a range), the byte of a character argument, that it does
+not return, a loop of the source taken for it, an entry point standing for another function
+(`strcpy` for `sprintf(d, "%s", s)`), and, for a constant-time caller, that its time does not
+depend on the bytes it copies (the memory routine's code is checked as constant time for
+them).  A fortified call (`__memcpy_chk`) and a switch dispatcher (`__gnu_thumb1_case_uqi`)
+are not given a meaning at all: their code runs on the caller's path.  An object file that is
+not linked has no code for the routines it calls: a result whose binary's call relies on the
+meaning of one names it (`assuming strlen does what its name says (no code of it verified
+against that in the input)`); link the image with its libraries to have them checked.
+
 Thumb-1 `switch` dispatchers have no contract to state as C, because they jump into their
 caller. ARM Compiler 5 (armcc) puts the value in r3 and calls `__ARM_common_switch8` (or a
 sibling: any `__ARM_common_switch*`). The call is followed instead: the helper's

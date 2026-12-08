@@ -231,8 +231,12 @@ verdict:         CT-VIOLATION - a function marked constant time is not
 A function given secrets by a marked caller that is itself a violation makes the caller one
 ("gives secrets to f, which is not constant time"); one that is only bounded or not established
 makes the caller's verdict as weak (`BOUNDED ... constant time provided f: bounded is`,
-`INCONCLUSIVE`), repeated along chains of calls.  A callee marked constant time whose code is
-not in the image is named on the caller's line (`[constant time, provided f: not verified is]`).
+`INCONCLUSIVE`), repeated along chains of calls.  So does a callee marked constant time whose
+code is not in the image, or was not checked: nothing is established of its time, and the
+caller's claim is `INCONCLUSIVE` (`it rests on f: not verified`).  The C library's memory
+routines (`memcpy`, `memset`, ...) given secret bytes are such callees: their code in the image
+is checked as constant time with the bytes behind their pointers secret, and a call that
+reaches no code (an object file) is one of an unknown function.
 
 ## Functions given secrets
 

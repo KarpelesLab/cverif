@@ -508,6 +508,9 @@ struct Job<'a> {
     /// Library routines the image has code for and no source, whose meaning some path relied
     /// on (see `library`).
     lib_used: std::cell::RefCell<BTreeSet<String>>,
+    /// Library routines whose meaning some path took from their names where the call reached
+    /// no code verified against it (see `library_meaning`).
+    lib_unverified: std::cell::RefCell<BTreeSet<String>>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -4064,16 +4067,73 @@ fn is_followed_switch_helper(name: &str) -> bool {
 /// siblings) that reaches no code of the input: an object file not linked with libgcc.  Where
 /// the image has the routine's code, the call is followed like a jump into the caller and its
 /// instructions are executed on the caller's path (see `is_followed_switch_helper`): what the
-/// dispatch does is what the code does, never what the name promises.  Without the code
-/// nothing says where the call continues, so the path cannot be followed: the function is
-/// not verified (the name only chooses the words of the message).
-fn unlinked_switch_helper(name: &str) -> R<()> {
-    if name.starts_with("__gnu_thumb1_case_") {
+/// dispatch does is what the code does, never what the name promises.  Without the code,
+/// only under `c::exec::UNLINKED_LIBRARY_MEANING`, as what its name says (and the result
+/// says so, see `library_meaning`); otherwise nothing says where the call continues, and the
+/// function is not verified.
+fn unlinked_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
+    if !name.starts_with("__gnu_thumb1_case_") {
+        return Ok(false);
+    }
+    if !library_meaning(job, name) {
         return Err(Stop::Unsupported(format!(
             "switch dispatch through {name}, whose code is not in the input (link the image with libgcc)"
         )));
     }
-    Ok(())
+    note_meaning(job, name);
+    model_switch_helper(ctx, job, m, name, count)
+}
+
+/// What libgcc's Thumb-1 switch dispatchers do, by their names: the jump table follows the
+/// call instruction and the routine continues at the selected entry, preserving every
+/// register but LR.  (Only for a call that reaches no code: see `unlinked_switch_helper`.)
+fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
+    let (esize, signed) = match name {
+        "__gnu_thumb1_case_sqi" => (1u32, true),
+        "__gnu_thumb1_case_uqi" => (1, false),
+        "__gnu_thumb1_case_shi" => (2, true),
+        "__gnu_thumb1_case_uhi" => (2, false),
+        "__gnu_thumb1_case_si" => (4, true),
+        _ => return Ok(false),
+    };
+    let ret = m.resume_pc();
+    let idx = m.regs[0];
+    let mut found = None;
+    for i in 0..1024u32 {
+        let k = ctx.tm.konst(32, i as u64);
+        let e = ctx.tm.eq(idx, k);
+        if ctx.branch(e)? {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(i) = found else {
+        return Err(Stop::Unsupported(format!(
+            "switch table with more than 1024 entries at {ret:#x}"
+        )));
+    };
+    // Word tables are aligned and hold offsets from the table; the others hold half the offset from the return address.
+    let base = if esize == 4 { (ret + 3) & !3 } else { ret };
+    let eaddr = base + esize * i;
+    let Some(bytes) = job.image.read_const(eaddr, esize) else {
+        return Err(Stop::Unsupported(format!(
+            "switch table entry outside the image at {eaddr:#x}"
+        )));
+    };
+    let mut v = 0u32;
+    for (j, &b) in bytes.iter().enumerate() {
+        v |= (b as u32) << (8 * j);
+    }
+    let target = match (esize, signed) {
+        (4, _) => base.wrapping_add(v),
+        (1, true) => ret.wrapping_add((v as u8 as i8 as i32 as u32) << 1),
+        (2, true) => ret.wrapping_add((v as u16 as i16 as i32 as u32) << 1),
+        _ => ret.wrapping_add(v << 1),
+    };
+    m.data_covered.push((eaddr, esize as u8));
+    *count += 1;
+    m.resume_at(ctx, 1000 + *count, target);
+    Ok(true)
 }
 
 /// The binary calls a library string function on read-only constants where the source side
@@ -6259,6 +6319,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.follow_call(at);
                     continue;
                 }
+                // An entry point of the library in place of the function the source calls is
+                // that function only by what the two names mean: the meaning of the entry point
+                // is taken from the code the call reaches, verified against it, which the result
+                // rests on.  Without that code (an object file) the call is another function's.
+                if map.is_some() {
+                    if !library_meaning(job, &name) {
+                        return Err(Stop::Unsupported(format!(
+                            "binary calls {name} where the source calls {}, and the input has no code of {name} to verify",
+                            cx.events[k].name
+                        )));
+                    }
+                    note_meaning(job, &name);
+                }
                 // (The entry point the binary calls, where it stands for the source's function.)
                 let entry = name.clone();
                 let name = match (differs, &map) {
@@ -6335,16 +6408,41 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             let passed = ct_hooks::ct_value_routine(ctx, &mut ct.borrow_mut(), &m, &name, wide);
                             value_routine = passed.then_some(wide);
                         }
-                        _ => ct_helper(ctx, &mut ct.borrow_mut(), &m, &name, from_source),
+                        _ => ct_helper(
+                            ctx,
+                            &mut ct.borrow_mut(),
+                            &m,
+                            &name,
+                            from_source,
+                            (
+                                library_code(job.image, job.env, &name),
+                                crate::ct::mem_policy(&name).is_some() && library_meaning(job, &name),
+                            ),
+                        ),
                     }
                 }
-                unlinked_switch_helper(&name)?;
-                // The meaning of a library routine is taken from its name: the result rests
-                // on the code the image has under that name.
+                if unlinked_switch_helper(ctx, job, &mut m, &name, &mut helper_calls)? {
+                    continue;
+                }
+                // What follows may give the call the meaning of a library routine of its name
+                // (a value, a memory effect): only where the call reaches code of that routine,
+                // which is verified against the meaning (`library_routines`) and listed among
+                // what the result rests on.  Without it (an object file), the call is one of
+                // an unknown function: where the source makes no call of it, the function is
+                // not verified.
+                let meaning = library_meaning(job, &name);
+                // (A routine with a text in `library` that the binary calls is listed among what
+                // the result rests on, whatever is made of the call.)
                 if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
                     job.lib_used.borrow_mut().insert(name.clone());
                 }
+                let no_code = |name: &str| {
+                    Stop::Unsupported(format!(
+                        "binary calls {name}, whose code is not in the input, for what the source does itself"
+                    ))
+                };
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && meaning
                     && model_atomic_call(
                         ctx,
                         job,
@@ -6355,6 +6453,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         &mut helper_calls,
                     )?
                 {
+                    note_meaning(job, &name);
                     continue;
                 }
                 let other = match cx.events.get(k) {
@@ -6374,6 +6473,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     _ => true,
                 };
                 if other
+                    && meaning
                     && pure_repeat(
                         ctx,
                         job,
@@ -6384,6 +6484,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         (&mut helper_calls, &mut pure_repeats),
                     )
                 {
+                    note_meaning(job, &name);
                     continue;
                 }
                 // A call of `memcpy`, `memmove` or `memset` of a known length that the source
@@ -6448,19 +6549,21 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         })
                 })
                 .flatten();
+                if inlined.is_some() && !library_meaning(job, &routine) {
+                    return Err(no_code(&routine));
+                }
                 if let Some(i) = inlined
                     && model_mem_call(ctx, job, &mut m, &routine, &mut helper_calls)?
                 {
                     inline_taken.push(i);
-                    if library_code(job.image, job.env, &routine) {
-                        job.lib_used.borrow_mut().insert(routine.clone());
-                    }
+                    note_meaning(job, &routine);
                     continue;
                 }
+                if folded && !meaning {
+                    return Err(no_code(&name));
+                }
                 if folded && model_string_call(ctx, job, &mut m, &name, &mut helper_calls) {
-                    if library_code(job.image, job.env, &name) {
-                        job.lib_used.borrow_mut().insert(name.clone());
-                    }
+                    note_meaning(job, &name);
                     continue;
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
@@ -6471,12 +6574,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         || model_printf_call(ctx, job, &mut m, &name, &mut helper_calls)
                         || model_value_call(ctx, job, &mut m, &name, &mut helper_calls))
                 {
+                    if !meaning {
+                        return Err(no_code(&name));
+                    }
                     if let (Some(ct), Some(wide)) = (&job.ct, value_routine) {
                         ct_hooks::ct_value_results(ctx, &mut ct.borrow_mut(), 1000 + helper_calls, wide);
                     }
-                    if library_code(job.image, job.env, &name) {
-                        job.lib_used.borrow_mut().insert(name.clone());
-                    }
+                    note_meaning(job, &name);
                     continue;
                 }
                 // The call belongs to an iteration of the source beyond the cut point.
@@ -6627,6 +6731,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 }
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
+                // (A call the source gave a meaning of the library rests on the code it
+                // reaches: the source gives none where there is none, see
+                // `CEnv::library_here`.)
+                if ev.library {
+                    note_meaning(job, &entry);
+                }
                 if let Some(ct) = &job.ct {
                     ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name);
                 }
@@ -8013,10 +8123,11 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
 /// (`c::idioms`) is verified against the source with such loops rewritten into the call,
 /// before it is verified against the source as it is.  The rewritten source means what the
 /// source means (see `c::idioms` for why), where the library function computes what the C
-/// standard says.  That is the standard's promise in a hosted program; in a freestanding one,
-/// the result rests on the code the image has under that name, verified against the
+/// standard says.  The result rests on the function's code in the image, verified against the
 /// function's text (`library::SPECS`, listed among what the result rests on as for any call
-/// of it), or, without code in the image, it names the assumption.
+/// of it).  Without it (an object file), only under `c::exec::UNLINKED_LIBRARY_MEANING`, and
+/// the result names it; otherwise the call the binary makes is one of an unknown function,
+/// which no loop of the source is.
 ///
 /// Returns the outcome (a proof, else a bound, if either rewriting gives one) and the effort
 /// spent on the attempts it does not come from (milliseconds, solver calls, conflicts, work);
@@ -8028,7 +8139,10 @@ fn idiom_attempt(
     fid: u32,
     opts: &Options,
 ) -> Option<(Option<FuncOutcome>, Effort)> {
-    let want = crate::c::idioms::rewritable(prog, &idiom_calls(image, env, fid, opts));
+    let called: Vec<&'static str> = (idiom_calls(image, env, fid, opts).into_iter())
+        .filter(|n| library_code(image, env, n) || crate::c::exec::UNLINKED_LIBRARY_MEANING)
+        .collect();
+    let want = crate::c::idioms::rewritable(prog, &called);
     if want.is_empty() {
         return None;
     }
@@ -8080,16 +8194,11 @@ fn idiom_attempt(
     if !tried {
         return None;
     }
-    if let Some(o2) = &mut best
-        && !env.hosted
-    {
-        for name in &want {
-            if !library_code(image, env, name) {
-                o2.report.assumes.push(match *name {
-                    "strlen" => "the library's strlen returns the length of the string (freestanding)".into(),
-                    _ => format!("the library's {name} does what the C standard says (freestanding)"),
-                });
-            }
+    if let Some(o2) = &mut best {
+        for name in want.iter().filter(|n| !library_code(image, env, n)) {
+            o2.report.assumes.push(format!(
+                "{name} does what its name says (no code of it verified against that in the input)"
+            ));
         }
     }
     Some((best, spent))
@@ -8991,6 +9100,7 @@ fn verify_attempt(
         acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
+        lib_unverified: Default::default(),
         call_map: Default::default(),
         result_unused,
         rt: Default::default(),
@@ -9526,7 +9636,7 @@ fn verify_attempt(
             out.report.library_pending = Some((out.report.assumes.len(), used));
         }
     } else if let Some(what) = library_assumption(env, &ctx.library_used) {
-        out.report.assumes.push(what);
+        unsettled_library(&mut out.report, what);
     }
     if !ctx.abi_calls.is_empty() {
         let names: Vec<&str> = ctx.abi_calls.iter().map(|n| n.as_str()).collect();
@@ -9535,9 +9645,9 @@ fn verify_attempt(
             names.join(", ")
         ));
     }
-    for what in &ctx.library_values {
-        out.report.assumes.push(format!("the library's {what}"));
-    }
+    // (What `ctx.library_values` records of the library's routines is no assumption: the
+    // binary's call that relied on it reaches the routine's code, which the result rests on
+    // (`modulo`), or the program's own definition, which `library_assumption` covers.)
     if ctx.guard_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report
             .assumes
@@ -9607,6 +9717,11 @@ fn verify_attempt(
         if !out.report.modulo.iter().any(|m| m.0 == *name) && *name != *prog.funcs[fid as usize].name {
             out.report.modulo.push((name.clone(), String::new()));
         }
+    }
+    for name in job.lib_unverified.borrow().iter() {
+        out.report.assumes.push(format!(
+            "{name} does what its name says (no code of it verified against that in the input)"
+        ));
     }
     for name in job.one_name_used.borrow().iter() {
         out.report.assumes.push(format!(
@@ -10174,6 +10289,39 @@ const LIBRARY_WORK: u64 = 4_000;
 /// gave, at the median rate of some 20 units per millisecond measured on MicroPython.)
 const TRIAL_WORK: u64 = 100_000;
 
+/// The binary's call of `name` was given the meaning of the library routine of that name
+/// (see `library_meaning`): the result rests on the routine's code, where it is a routine of
+/// the image, and names the meaning where no code verified against it is in the input.
+fn note_meaning(job: &Job, name: &str) {
+    if library_code(job.image, job.env, name) {
+        job.lib_used.borrow_mut().insert(name.to_string());
+    } else if !library_verified(job, name) {
+        job.lib_unverified.borrow_mut().insert(name.to_string());
+    }
+}
+
+/// Does the binary's call of `name` reach code verified against the meaning of the library
+/// routine of that name (see `library_meaning`)?
+fn library_verified(job: &Job, name: &str) -> bool {
+    library_code(job.image, job.env, name)
+        || (job.prog.funcs.iter().enumerate())
+            .any(|(i, f)| *f.name == *name && job.env.library.get(i).copied().unwrap_or(false))
+}
+
+/// May the binary's call of `name` be given the meaning of the library routine of that name?
+/// Where the call reaches code that is verified against that meaning: a routine of the image
+/// without source (`library_code`, verified by `library_routines`), or the program's own
+/// definition its callers take for the library's (`CEnv::is_library`, verified by
+/// `library_contract`).
+///
+/// Elsewhere (no code: an object file; or the program's own definition of the name, which is
+/// verified against its source and not against the name), only under
+/// `c::exec::UNLINKED_LIBRARY_MEANING`, and the result names the routine among what it
+/// assumes (`note_meaning`, where the meaning is used).
+fn library_meaning(job: &Job, name: &str) -> bool {
+    library_verified(job, name) || crate::c::exec::UNLINKED_LIBRARY_MEANING
+}
+
 /// Does the image have code under the name of a library routine, with no source for it in
 /// the program?  (An object file that only refers to the routine has no code to speak of.)
 fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
@@ -10257,6 +10405,21 @@ fn library_routines(
             // secret: a constant-time caller may give it secrets (see
             // `ct_hooks::ct_value_routine`), and its claim rests on this one.
             ct_spec: match &opts.ct_spec {
+                // A memory routine is checked as constant time with the bytes behind its
+                // pointers (and its fill byte) secret: a constant-time caller may give it
+                // secrets that way (`ct::mem_policy`), and its claim rests on this one.
+                Some(spec) if let Some(policy) = crate::ct::mem_policy(name) => {
+                    let marks = (0..lib.funcs[fid].ty.params.len())
+                        .map(|i| crate::ct::Mark {
+                            value: policy.get(i) == Some(&crate::ct::Arg::Value),
+                            pointee: policy.get(i) == Some(&crate::ct::Arg::Pointee),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let need = crate::ct::Need { marks, memory: false };
+                    let need: HashMap<String, crate::ct::Need> = [(name.to_string(), need)].into();
+                    Some(std::sync::Arc::new(spec.with_callees(&need)))
+                }
                 Some(spec) if abs_routine(name).is_some() => {
                     let need = crate::ct::Need {
                         marks: vec![
@@ -10416,9 +10579,31 @@ fn settle_library(r: &mut FuncReport, env: &CEnv) {
     if let Some((at, used)) = r.library_pending.take()
         && let Some(what) = library_assumption(env, &used)
     {
-        r.assumes.insert(at, what);
+        unsettled_library(r, what.clone());
+        // (In the place `verify_attempt` would have put it.)
+        if let Some(i) = r.assumes.iter().rposition(|a| *a == what) {
+            let a = r.assumes.remove(i);
+            r.assumes.insert(at.min(r.assumes.len()), a);
+        }
     }
 }
+
+/// A result whose calls were compared as those of the library function of the name, where
+/// the program's own definition was not proved to be that function (`what`, from
+/// `library_assumption`): the result rests on a meaning no code was verified to have, which
+/// it names; it stands only under `UNPROVED_LIBRARY_DEFINITIONS`.
+fn unsettled_library(r: &mut FuncReport, what: String) {
+    if !UNPROVED_LIBRARY_DEFINITIONS && matches!(r.status, Status::Proved | Status::Bounded(_)) {
+        r.status = Status::Inconclusive(format!("rests on {what}"));
+    }
+    r.assumes.push(what);
+}
+
+/// Whether a result that compared calls of the program's own `memcpy` (`memmove`, `memset`,
+/// `strlen`) as the library's, where the definition was not proved to be the library's
+/// function, stands, naming that (see `unsettled_library`).  Without it, such a result is
+/// not established.
+const UNPROVED_LIBRARY_DEFINITIONS: bool = true;
 
 /// Whether the program's function `fid` is proved to be one of the library's reference
 /// routines of its name, and if not, how it differs from them; and whether a time limit

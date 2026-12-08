@@ -824,9 +824,11 @@ fn pure_library_calls() {
                         describe(&r)
                     );
                 }
-                let strlen = "strlen: the same length for the same unchanged string";
+                // (The objects are not linked: what the binary's calls of strlen rely on is
+                // named, see `UNLINKED_LIBRARY_MEANING`.)
+                let strlen = "strlen does what its name says";
                 assert!(
-                    func(&r, "scrambled").assumes.iter().any(|a| a.ends_with(strlen)),
+                    func(&r, "scrambled").assumes.iter().any(|a| a.starts_with(strlen)),
                     "{}",
                     describe(&r)
                 );
@@ -879,9 +881,9 @@ fn pure_library_calls_write_nothing() {
                     describe(&r)
                 );
             }
-            let what = "the library's strlen writes no memory";
+            let what = "strlen does what its name says";
             assert!(
-                func(&r, "vendor_request").assumes.iter().any(|a| a == what),
+                func(&r, "vendor_request").assumes.iter().any(|a| a.starts_with(what)),
                 "{}",
                 describe(&r)
             );
@@ -1822,22 +1824,17 @@ fn library_calls_folded() {
                 );
             }
             if cc.name != "clang" {
-                let empty = "the library's strcmp with an empty string returns the first byte of the other, negated when the empty one comes first";
+                // (Not linked: the routines' meanings the binary's calls rely on are named, see
+                // `UNLINKED_LIBRARY_MEANING`; `cmp_empty`'s binary makes no call.)
+                let as_copy = "strcpy does what its name says";
                 assert!(
-                    func(&r, "cmp_empty").assumes.iter().any(|a| a == empty),
+                    func(&r, "put_str").assumes.iter().any(|a| a.starts_with(as_copy)),
                     "{what}\n{}",
                     describe(&r)
                 );
-                let as_copy = "the library's sprintf and snprintf with a format of \"%s\" alone, or without conversions, write what strcpy writes when the string fits";
+                let as_strcmp = "strcmp does what its name says";
                 assert!(
-                    func(&r, "put_str").assumes.iter().any(|a| a == as_copy),
-                    "{what}\n{}",
-                    describe(&r)
-                );
-                let as_strcmp =
-                    "the library's strncmp with a bound beyond the end of a string literal returns what strcmp returns";
-                assert!(
-                    func(&r, "ncmp_lit").assumes.iter().any(|a| a == as_strcmp),
+                    func(&r, "ncmp_lit").assumes.iter().any(|a| a.starts_with(as_strcmp)),
                     "{what}\n{}",
                     describe(&r)
                 );
@@ -2246,13 +2243,11 @@ fn memory_routines_return_their_destination() {
                         describe(&r)
                     );
                 }
-                let assumed = (r.funcs.iter()).any(|f| {
-                    f.assumes
-                        .iter()
-                        .any(|a| a.contains("returns its destination (freestanding)"))
-                });
+                let assumed = (r.funcs.iter()).any(|f| f.assumes.iter().any(|a| a.contains("does what its name says")));
+                // (The objects are not linked: hosted or not, what a call of the library's
+                // routine relies on is named, see `UNLINKED_LIBRARY_MEANING`.)
                 assert!(
-                    assumed != hosted || cc.name == "clang",
+                    assumed || cc.name == "clang",
                     "the assumption is named where it is made only: {what}\n{}",
                     describe(&r)
                 );

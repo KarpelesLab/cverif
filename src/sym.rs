@@ -4173,6 +4173,9 @@ pub struct Event {
     /// byte), what the world memory after the call holds in the range it writes (see
     /// `Mem::fill`).
     pub fill: Option<(T, T, T)>,
+    /// The source gave the call a meaning of the C library (its value, what it writes, that
+    /// it does not return): the binary's call rests on the code it reaches doing that.
+    pub library: bool,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

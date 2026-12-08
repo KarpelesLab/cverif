@@ -5,8 +5,17 @@ use super::*;
 use crate::ct::{Arg, Checker, Outcome, Show, Violation};
 
 /// The binary calls a run-time helper (or a switch dispatcher) at this point.  `from_source`:
-/// the source calls a function of this name here, which `ct_event` checks instead.
-pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str, from_source: bool) {
+/// the source calls a function of this name here, which `ct_event` checks instead.  `code`:
+/// the call reaches the routine's code in the image (see `verify::library_code`); `meaning`:
+/// a memory routine's policy may be taken (see `verify::library_meaning`).
+pub(super) fn ct_helper(
+    ctx: &mut Ctx,
+    ct: &mut Checker,
+    m: &Machine,
+    name: &str,
+    from_source: bool,
+    (code, meaning): (bool, bool),
+) {
     if ct.failing() {
         return;
     }
@@ -26,9 +35,13 @@ pub(super) fn ct_helper(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, name: &str
         ct.set_failing();
         return;
     }
-    if let Some(policy) = crate::ct::mem_policy(name) {
+    if let Some(policy) = crate::ct::mem_policy(name).filter(|_| meaning) {
         let args: Vec<(T, Arg)> = policy.iter().enumerate().map(|(i, &p)| (m.regs[i], p)).collect();
-        ct.call(ctx, at, name, &args);
+        if ct.call(ctx, at, name, &args) && code {
+            // Given secrets: the claim rests on the routine's code taking a time that does
+            // not depend on them (`verify::library_routines` checks it).
+            ct.callees.insert(name.to_string());
+        }
         return;
     }
     // Division, 64-bit arithmetic, soft float, bit counts: variable time in libgcc.
@@ -207,7 +220,19 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
         }
         pointees = ct.last_pointees().to_vec();
     } else {
-        let (policy, is_ct) = crate::ct::call_policy(&spec, name, vals.len());
+        // (A memory routine's policy, that its time depends on its addresses and length only,
+        // is what its code is checked for (`verify::library_routines`): where the call reaches no
+        // code, the routine is an unknown function like any other.)
+        let code = library_code(job.image, job.env, name);
+        let mem = crate::ct::mem_policy(name).is_some();
+        let (policy, is_ct) = if mem && !code && !library_meaning(job, name) {
+            (vec![Arg::Public; vals.len()], false)
+        } else {
+            if mem && !code {
+                note_meaning(job, name);
+            }
+            crate::ct::call_policy(&spec, name, vals.len())
+        };
         let args: Vec<(T, Arg)> = vals.iter().copied().zip(policy).collect();
         let passed = ct.call(ctx, m.at, name, &args);
         if memory {
@@ -225,6 +250,12 @@ pub(super) fn ct_event(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &mut Machi
                 crate::ct::MemWrite::Fill(Some(i)) => vals.get(i).is_some_and(|&v| !ct.independent(ctx, v)),
                 crate::ct::MemWrite::Fill(None) => false,
             };
+            if !secret && !passed {
+                return;
+            }
+            if code {
+                ct.callees.insert(name.to_string());
+            }
             if !secret {
                 return;
             }
@@ -615,7 +646,9 @@ pub(super) fn ct_callees(report: &mut Report) {
                     Some((claim, None)) => *state = claim.clone(),
                     None => *state = "not verified".into(),
                 }
-                let r = if *state == "not verified" { 0 } else { rank(state) };
+                // (A callee whose code was not checked, absent from the image or not
+                // verified, establishes nothing: the claim is not established either.)
+                let r = if *state == "not verified" { 3 } else { rank(state) };
                 if r > 0 {
                     open.push(format!("{name}: {state}"));
                 }
