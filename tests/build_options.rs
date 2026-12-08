@@ -405,3 +405,60 @@ fn signed_plain_char() {
     let r = check(&ok, &src, None).unwrap();
     expect(&r, all, true, "unsigned, unsigned code");
 }
+
+const TYPES: &str = r#"
+#include <stdint.h>
+int pick(int32_t x) { return _Generic(x, long: 1, int: 2, default: 3); }
+#ifdef LONGY
+typedef long my_t;
+#else
+typedef int my_t;
+#endif
+my_t same(my_t x) { return x; }
+"#;
+
+/// The types behind the standard's type names (`int32_t` is `long` for GCC, `int` for
+/// clang) are what the image's debug information records, not what the compiler is believed
+/// to choose: told the image was built by clang (whose choice is `int`), the GCC build is
+/// still read with `int32_t` a `long`, as its records say.  And where the records name a type
+/// the source as read gives another (here a header built with `-DLONGY`, read without), no
+/// function is proved.
+#[test]
+fn recorded_types_decide() {
+    let src = write("types.c", TYPES);
+    let Some(obj) = compile(&src, "types-g", &["-Os", "-g", "-std=c11", "-DLONGY"]) else {
+        return;
+    };
+    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+    let run = |defines: &[(&str, &str)]| {
+        let (image, src) = (image.clone(), src.clone());
+        let defines: Vec<(String, String)> = defines.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || {
+                let mut copts = cverif::c::Options::for_image(&image).with_target(&image);
+                copts.compiler = cverif::c::target::Compiler::parse("clang-22.1.8");
+                copts = copts.with_target(&image);
+                copts.defines = defines;
+                let prog = cverif::c::parse_files(&[src], &copts).unwrap();
+                let mut opts = Options::default();
+                opts.work_limit = 30_000;
+                opts.jobs = 1;
+                verify(&prog, &image, &opts)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let r = run(&[("LONGY", "1")]);
+    expect(&r, &["pick", "same"], true, "int32_t as recorded");
+    let r = run(&[]);
+    for n in ["pick", "same"] {
+        let f = func(&r, n);
+        assert!(
+            matches!(&f.status, Status::Unsupported(why) if why.contains("debug information says `my_t`")),
+            "{n}: {}",
+            describe(&r)
+        );
+    }
+}

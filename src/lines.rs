@@ -311,6 +311,13 @@ pub struct CompUnit {
     pub name: String,
     pub comp_dir: String,
     pub producer: String,
+    /// `DW_AT_language` (`DW_LANG_C99` is 0x0c...), where recorded.
+    pub language: Option<u16>,
+    /// The unit's file-scope type names (`DW_TAG_typedef`) that name an integer type, each
+    /// with what it names (through other type names and qualifiers): the base type's name
+    /// as the compiler wrote it (`long int`, `unsigned int`), its size in bytes and its
+    /// `DW_AT_encoding` (5 signed, 7 unsigned, 6 and 8 the character ones, 2 boolean).
+    pub typedefs: Vec<(String, String, u8, u8)>,
 }
 
 /// The sections a compile-unit entry refers to, relocations applied.
@@ -364,6 +371,8 @@ pub fn compile_units(s: &UnitSections) -> Vec<CompUnit> {
 }
 
 fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
+    // (Offsets of `DW_FORM_ref*` are from the start of the unit, its length included.)
+    let unit_start = r.p.checked_sub(4)?;
     let version = r.u16()?;
     let (abbrev_off, addr_size) = match version {
         2..=4 => {
@@ -380,19 +389,20 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
         }
         _ => return None,
     };
-    let code = r.uleb()?;
-    // Find the abbreviation of the first entry.
+    // The unit's abbreviations: code -> (tag, has children, (attribute, form, implicit value)).
+    type Specs = Vec<(u64, u64, i64)>;
+    let mut abbrevs: std::collections::HashMap<u64, (u64, bool, Specs)> = std::collections::HashMap::new();
     let mut a = Reader {
         d: s.abbrev,
         p: abbrev_off,
     };
-    let specs: Vec<(u64, u64, i64)> = loop {
+    loop {
         let c = a.uleb()?;
         if c == 0 {
-            return None;
+            break;
         }
-        let _tag = a.uleb()?;
-        a.u8()?;
+        let tag = a.uleb()?;
+        let children = a.u8()? != 0;
         let mut specs = Vec::new();
         loop {
             let (at, form) = (a.uleb()?, a.uleb()?);
@@ -402,86 +412,91 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
             let imp = if form == 0x21 { a.sleb()? } else { 0 };
             specs.push((at, form, imp));
         }
-        if c == code {
-            break specs;
-        }
-    };
+        abbrevs.insert(c, (tag, children, specs));
+    }
     enum V {
         Str(String),
         Strx(u64),
         Num(u64),
+        /// A reference from the start of the section (`DW_FORM_ref_addr`): not resolved.
+        Addr,
     }
-    let mut vals: Vec<(u64, V)> = Vec::new();
-    for (at, mut form, _) in specs {
-        if form == 0x16 {
-            form = r.uleb()?; // DW_FORM_indirect
-        }
-        let v = match form {
-            0x08 => V::Str(r.cstr()?),
-            0x0e => V::Str(cstr_at(s.str, r.u32()? as usize)?),
-            0x1f => V::Str(cstr_at(s.line_str, r.u32()? as usize)?),
-            0x1a => V::Strx(r.uleb()?),
-            0x25 => V::Strx(u64::from(r.u8()?)),
-            0x26 => V::Strx(u64::from(r.u16()?)),
-            0x27 => {
-                let lo = u64::from(r.u16()?);
-                V::Strx(lo | u64::from(r.u8()?) << 16)
+    // One entry's attributes, or None where a form is not understood.
+    let entry = |r: &mut Reader, specs: &Specs| -> Option<Vec<(u64, V)>> {
+        let mut vals: Vec<(u64, V)> = Vec::new();
+        for &(at, mut form, imp) in specs {
+            if form == 0x16 {
+                form = r.uleb()?; // DW_FORM_indirect
             }
-            0x28 => V::Strx(u64::from(r.u32()?)),
-            0x01 => {
-                r.skip(addr_size as usize)?;
-                V::Num(0)
-            }
-            0x0b | 0x11 | 0x0c | 0x29 => V::Num(u64::from(r.u8()?)),
-            0x05 | 0x12 | 0x2a => V::Num(u64::from(r.u16()?)),
-            0x2b => {
-                r.skip(3)?;
-                V::Num(0)
-            }
-            0x06 | 0x13 | 0x17 | 0x1c | 0x1d | 0x2c => V::Num(u64::from(r.u32()?)),
-            0x10 => {
-                if version == 2 {
+            let v = match form {
+                0x08 => V::Str(r.cstr()?),
+                0x0e => V::Str(cstr_at(s.str, r.u32()? as usize)?),
+                0x1f => V::Str(cstr_at(s.line_str, r.u32()? as usize)?),
+                0x1a => V::Strx(r.uleb()?),
+                0x25 => V::Strx(u64::from(r.u8()?)),
+                0x26 => V::Strx(u64::from(r.u16()?)),
+                0x27 => {
+                    let lo = u64::from(r.u16()?);
+                    V::Strx(lo | u64::from(r.u8()?) << 16)
+                }
+                0x28 => V::Strx(u64::from(r.u32()?)),
+                0x01 => {
                     r.skip(addr_size as usize)?;
                     V::Num(0)
-                } else {
-                    V::Num(u64::from(r.u32()?))
                 }
-            }
-            0x07 | 0x14 | 0x20 | 0x24 => {
-                r.skip(8)?;
-                V::Num(0)
-            }
-            0x1e => {
-                r.skip(16)?;
-                V::Num(0)
-            }
-            0x0d => V::Num(r.sleb()? as u64),
-            0x0f | 0x15 | 0x1b | 0x22 | 0x23 => V::Num(r.uleb()?),
-            0x19 | 0x21 => V::Num(0),
-            0x0a => {
-                let n = r.u8()? as usize;
-                r.skip(n)?;
-                V::Num(0)
-            }
-            0x03 => {
-                let n = r.u16()? as usize;
-                r.skip(n)?;
-                V::Num(0)
-            }
-            0x04 => {
-                let n = r.u32()? as usize;
-                r.skip(n)?;
-                V::Num(0)
-            }
-            0x09 | 0x18 => {
-                let n = r.uleb()? as usize;
-                r.skip(n)?;
-                V::Num(0)
-            }
-            _ => return None,
-        };
-        vals.push((at, v));
-    }
+                0x0b | 0x11 | 0x0c | 0x29 => V::Num(u64::from(r.u8()?)),
+                0x05 | 0x12 | 0x2a => V::Num(u64::from(r.u16()?)),
+                0x2b => {
+                    r.skip(3)?;
+                    V::Num(0)
+                }
+                0x06 | 0x13 | 0x17 | 0x1c | 0x1d | 0x2c => V::Num(u64::from(r.u32()?)),
+                0x10 => {
+                    r.skip(if version == 2 { addr_size as usize } else { 4 })?;
+                    V::Addr
+                }
+                0x14 => V::Num(u64::from(r.u32()?) | u64::from(r.u32()?) << 32),
+                0x07 | 0x20 | 0x24 => {
+                    r.skip(8)?;
+                    V::Num(0)
+                }
+                0x1e => {
+                    r.skip(16)?;
+                    V::Num(0)
+                }
+                0x0d => V::Num(r.sleb()? as u64),
+                0x0f | 0x15 | 0x1b | 0x22 | 0x23 => V::Num(r.uleb()?),
+                0x19 => V::Num(1),
+                0x21 => V::Num(imp as u64),
+                0x0a => {
+                    let n = r.u8()? as usize;
+                    r.skip(n)?;
+                    V::Num(0)
+                }
+                0x03 => {
+                    let n = r.u16()? as usize;
+                    r.skip(n)?;
+                    V::Num(0)
+                }
+                0x04 => {
+                    let n = r.u32()? as usize;
+                    r.skip(n)?;
+                    V::Num(0)
+                }
+                0x09 | 0x18 => {
+                    let n = r.uleb()? as usize;
+                    r.skip(n)?;
+                    V::Num(0)
+                }
+                _ => return None,
+            };
+            vals.push((at, v));
+        }
+        Some(vals)
+    };
+    let code = r.uleb()?;
+    let (_, unit_children, specs) = abbrevs.get(&code)?;
+    let vals = entry(r, specs)?;
     // DW_AT_str_offsets_base: where the unit's string offsets start (after the 8-byte header
     // of the first contribution when the attribute is absent).
     let base = vals
@@ -491,7 +506,7 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
             _ => None,
         })
         .unwrap_or(8);
-    let text = |at: u64| -> Option<String> {
+    let text_of = |vals: &[(u64, V)], at: u64| -> Option<String> {
         vals.iter().find(|(a, _)| *a == at).and_then(|(_, v)| match v {
             V::Str(t) => Some(t.clone()),
             V::Strx(i) => {
@@ -499,12 +514,85 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
                 let off = Reader { d: s.str_offsets, p: o }.u32()?;
                 cstr_at(s.str, off as usize)
             }
-            V::Num(_) => None,
+            V::Num(_) | V::Addr => None,
         })
     };
-    Some(CompUnit {
-        name: text(0x03)?,
-        comp_dir: text(0x1b).unwrap_or_default(),
-        producer: text(0x25).unwrap_or_default(),
-    })
+    let num_of = |vals: &[(u64, V)], at: u64| {
+        vals.iter().find_map(|(a, v)| match v {
+            V::Num(n) if *a == at => Some(*n),
+            _ => None,
+        })
+    };
+    let mut unit = CompUnit {
+        name: text_of(&vals, 0x03)?,
+        comp_dir: text_of(&vals, 0x1b).unwrap_or_default(),
+        producer: text_of(&vals, 0x25).unwrap_or_default(),
+        language: num_of(&vals, 0x13).map(|l| l as u16),
+        typedefs: Vec::new(),
+    };
+    // The entries at file scope (the unit's children): its type names and the types they
+    // name, as far as an integer type (`unit.typedefs`).  Anything not understood ends the
+    // walk: what was read so far stands (each entry is what the compiler recorded).
+    if !*unit_children {
+        return Some(unit);
+    }
+    // (offset in the unit) -> (tag, name, type reference, byte size, encoding)
+    type Die = (u64, Option<String>, Option<u64>, Option<u64>, Option<u64>);
+    let mut dies: std::collections::HashMap<u64, Die> = std::collections::HashMap::new();
+    let mut depth = 1usize;
+    while depth > 0 && r.p < r.d.len() {
+        let at = (r.p - unit_start) as u64;
+        let Some(code) = r.uleb() else { break };
+        if code == 0 {
+            depth -= 1;
+            continue;
+        }
+        let Some((tag, children, specs)) = abbrevs.get(&code) else {
+            break;
+        };
+        let Some(vals) = entry(r, specs) else { break };
+        // Base types, type names and qualifiers, wherever they are (a type a typedef names
+        // may be declared at any depth, though compilers put them at file scope).
+        if matches!(tag, 0x24 | 0x16 | 0x26 | 0x35) {
+            let reference = vals.iter().find_map(|(a, v)| match v {
+                V::Num(n) if *a == 0x49 => Some(*n),
+                _ => None,
+            });
+            let named = if depth == 1 || *tag == 0x24 {
+                text_of(&vals, 0x03)
+            } else {
+                None
+            };
+            dies.insert(at, (*tag, named, reference, num_of(&vals, 0x0b), num_of(&vals, 0x3e)));
+        }
+        if *children {
+            depth += 1;
+        }
+    }
+    // Each file-scope typedef that names, through typedefs and qualifiers, a base type of
+    // the integer encodings (signed, unsigned, the character ones, boolean).
+    let mut names: Vec<(u64, String)> = (dies.iter())
+        .filter(|(_, d)| d.0 == 0x16)
+        .filter_map(|(at, d)| Some((*at, d.1.clone()?)))
+        .collect();
+    names.sort();
+    for (at, name) in names {
+        let mut cur = at;
+        let mut base = None;
+        for _ in 0..16 {
+            let Some(d) = dies.get(&cur) else { break };
+            if d.0 == 0x24 {
+                base = Some(d);
+                break;
+            }
+            let Some(next) = d.2 else { break };
+            cur = next;
+        }
+        if let Some((_, Some(bname), _, Some(size), Some(enc))) = base
+            && matches!(enc, 0x02 | 0x05 | 0x06 | 0x07 | 0x08)
+        {
+            unit.typedefs.push((name, bname.clone(), *size as u8, *enc as u8));
+        }
+    }
+    Some(unit)
 }

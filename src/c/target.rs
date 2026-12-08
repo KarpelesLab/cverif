@@ -104,6 +104,12 @@ pub struct Target {
     /// Enumerations take the smallest type that fits (`__ARM_SIZEOF_MINIMAL_ENUM`), as the
     /// build attributes record; None where not known.
     pub short_enums: Option<bool>,
+    /// The integer types the image's debug information records under the standard's type
+    /// names (`int32_t`, `size_t`, newlib's `__int32_t`...), where every unit that records
+    /// one agrees: (name, the type as C spells it).  They decide the type macros
+    /// (`__INT32_TYPE__`...) instead of what the compiler is believed to choose (see
+    /// `dwarf_types`).
+    pub(crate) recorded_types: Vec<(String, &'static str)>,
 }
 
 /// What a unit's command-line options say beyond optimisation and the standard: the options
@@ -521,6 +527,204 @@ const CLANG_TYPES: &str = "\
 #define __WINT_MAX__ 2147483647\n\
 #define __WINT_MIN__ (-__WINT_MAX__ - 1)\n";
 
+/// The type macros (`__INT32_TYPE__`, `__SIZE_TYPE__`...) of each family, and the standard's
+/// type names (with newlib's spelling) that name the type it defines.
+const TYPE_FAMILIES: &[(&str, &[&str])] = &[
+    ("INT8", &["int8_t", "__int8_t"]),
+    ("UINT8", &["uint8_t", "__uint8_t"]),
+    ("INT16", &["int16_t", "__int16_t"]),
+    ("UINT16", &["uint16_t", "__uint16_t"]),
+    ("INT32", &["int32_t", "__int32_t"]),
+    ("UINT32", &["uint32_t", "__uint32_t"]),
+    ("INT64", &["int64_t", "__int64_t"]),
+    ("UINT64", &["uint64_t", "__uint64_t"]),
+    ("INT_LEAST8", &["int_least8_t", "__int_least8_t"]),
+    ("UINT_LEAST8", &["uint_least8_t", "__uint_least8_t"]),
+    ("INT_LEAST16", &["int_least16_t", "__int_least16_t"]),
+    ("UINT_LEAST16", &["uint_least16_t", "__uint_least16_t"]),
+    ("INT_LEAST32", &["int_least32_t", "__int_least32_t"]),
+    ("UINT_LEAST32", &["uint_least32_t", "__uint_least32_t"]),
+    ("INT_LEAST64", &["int_least64_t", "__int_least64_t"]),
+    ("UINT_LEAST64", &["uint_least64_t", "__uint_least64_t"]),
+    ("INT_FAST8", &["int_fast8_t", "__int_fast8_t"]),
+    ("UINT_FAST8", &["uint_fast8_t", "__uint_fast8_t"]),
+    ("INT_FAST16", &["int_fast16_t", "__int_fast16_t"]),
+    ("UINT_FAST16", &["uint_fast16_t", "__uint_fast16_t"]),
+    ("INT_FAST32", &["int_fast32_t", "__int_fast32_t"]),
+    ("UINT_FAST32", &["uint_fast32_t", "__uint_fast32_t"]),
+    ("INT_FAST64", &["int_fast64_t", "__int_fast64_t"]),
+    ("UINT_FAST64", &["uint_fast64_t", "__uint_fast64_t"]),
+    ("INTPTR", &["intptr_t", "__intptr_t"]),
+    ("UINTPTR", &["uintptr_t", "__uintptr_t"]),
+    ("INTMAX", &["intmax_t", "__intmax_t"]),
+    ("UINTMAX", &["uintmax_t", "__uintmax_t"]),
+    ("SIZE", &["size_t"]),
+    ("PTRDIFF", &["ptrdiff_t"]),
+    ("WCHAR", &["wchar_t"]),
+    ("WINT", &["wint_t"]),
+    ("CHAR16", &["char16_t"]),
+    ("CHAR32", &["char32_t"]),
+];
+
+/// An integer type as the debug information names it (`long int`, `unsigned`, `long long
+/// unsigned int`), checked against its size and encoding on this ABI (char 1 byte, short 2,
+/// int and long 4, long long 8; plain char unsigned): the type as C spells it, or None
+/// where the record is not one of the standard integer types or does not fit.
+pub(crate) fn c_integer_type(name: &str, size: u8, encoding: u8) -> Option<&'static str> {
+    let (mut unsigned, mut signed, mut short, mut long, mut int, mut char) = (0, 0, 0, 0, 0, 0);
+    for w in name.split_whitespace() {
+        match w {
+            "unsigned" => unsigned += 1,
+            "signed" => signed += 1,
+            "short" => short += 1,
+            "long" => long += 1,
+            "int" => int += 1,
+            "char" => char += 1,
+            _ => return None,
+        }
+    }
+    if unsigned + signed > 1 || int > 1 || char > 1 || short > 1 || long > 2 || (short > 0 && long > 0) {
+        return None;
+    }
+    let (spelled, bytes, is_unsigned) = match (char, short, long) {
+        (1, 0, 0) if int == 0 => match (signed, unsigned) {
+            (1, 0) => ("signed char", 1, false),
+            (0, 1) => ("unsigned char", 1, true),
+            _ => ("char", 1, true),
+        },
+        (0, 1, 0) => (
+            if unsigned == 1 {
+                "short unsigned int"
+            } else {
+                "short int"
+            },
+            2,
+            unsigned == 1,
+        ),
+        (0, 0, 1) => (
+            if unsigned == 1 { "long unsigned int" } else { "long int" },
+            4,
+            unsigned == 1,
+        ),
+        (0, 0, 2) => (
+            if unsigned == 1 {
+                "long long unsigned int"
+            } else {
+                "long long int"
+            },
+            8,
+            unsigned == 1,
+        ),
+        (0, 0, 0) if int + signed + unsigned > 0 => {
+            (if unsigned == 1 { "unsigned int" } else { "int" }, 4, unsigned == 1)
+        }
+        _ => return None,
+    };
+    let enc_unsigned = match encoding {
+        0x07 | 0x08 => true,
+        0x05 | 0x06 => false,
+        _ => return None,
+    };
+    (bytes == size && enc_unsigned == is_unsigned).then_some(spelled)
+}
+
+/// The integer types the compile units record under the standard's type names, where every
+/// unit that records the name agrees (see `Target::recorded_types`).
+fn recorded_types(units: &[crate::lines::CompUnit]) -> Vec<(String, &'static str)> {
+    let wanted: std::collections::HashSet<&str> = TYPE_FAMILIES.iter().flat_map(|f| f.1.iter().copied()).collect();
+    let mut seen: std::collections::BTreeMap<String, Option<&'static str>> = std::collections::BTreeMap::new();
+    for u in units {
+        for (name, base, size, enc) in &u.typedefs {
+            if !wanted.contains(name.as_str()) {
+                continue;
+            }
+            let t = c_integer_type(base, *size, *enc);
+            let e = seen.entry(name.clone()).or_insert(t);
+            if *e != t {
+                *e = None;
+            }
+        }
+    }
+    seen.into_iter().filter_map(|(n, t)| Some((n, t?))).collect()
+}
+
+/// The type macros of each family whose type the image records (`recorded`), with the
+/// macros that go with them where `defined` (the predefined text so far) has them: the
+/// maximum (and minimum), the width, the constant macro.  As preprocessor text.
+fn dwarf_types(recorded: &[(String, &'static str)], defined: &str) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    for (family, names) in TYPE_FAMILIES {
+        let Some(ty) = names
+            .iter()
+            .find_map(|n| recorded.iter().find(|r| r.0 == *n).map(|r| r.1))
+        else {
+            continue;
+        };
+        let unsigned = ty.contains("unsigned") || ty == "char";
+        let bits: u32 = match ty {
+            "char" | "signed char" | "unsigned char" => 8,
+            "short int" | "short unsigned int" => 16,
+            "long long int" | "long long unsigned int" => 64,
+            _ => 32,
+        };
+        let suffix = match ty {
+            "unsigned int" => "U",
+            "long int" => "L",
+            "long unsigned int" => "UL",
+            "long long int" => "LL",
+            "long long unsigned int" => "ULL",
+            _ => "",
+        };
+        let max: u64 = if unsigned {
+            u64::MAX >> (64 - bits)
+        } else {
+            u64::MAX >> (65 - bits)
+        };
+        let has = |m: &str| defined.contains(&format!("#define {m} ")) || defined.contains(&format!("#define {m}("));
+        let mut def = |m: String, v: String| {
+            let _ = writeln!(o, "#undef {m}\n#define {m} {v}");
+        };
+        def(format!("__{family}_TYPE__"), ty.to_string());
+        let mx = if *family == "SIZE" {
+            "__SIZE_MAX__".to_string()
+        } else {
+            format!("__{family}_MAX__")
+        };
+        if has(&mx) {
+            def(mx.clone(), format!("{max:#x}{suffix}"));
+        }
+        let mn = format!("__{family}_MIN__");
+        if has(&mn) {
+            def(
+                mn,
+                if unsigned {
+                    format!("0{}", if suffix.is_empty() { "U" } else { suffix })
+                } else {
+                    format!("(-{mx} - 1)")
+                },
+            );
+        }
+        let w = format!("__{family}_WIDTH__");
+        if has(&w) {
+            def(w, bits.to_string());
+        }
+        let c = format!("__{family}_C");
+        if has(&c) {
+            let _ = writeln!(
+                o,
+                "#undef {c}\n#define {c}(c) {}",
+                if suffix.is_empty() {
+                    "c".to_string()
+                } else {
+                    format!("c ## {suffix}")
+                }
+            );
+        }
+    }
+    o
+}
+
 /// The first `a.b.c` version number in `s`.
 fn version(s: &str) -> Option<(u32, u32, u32)> {
     s.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
@@ -606,6 +810,7 @@ impl Target {
                 Some(crate::image::aeabi_attribute(&image.meta.attributes, 34).is_some_and(|v| v != 0));
         }
         t.short_enums = image.short_enums;
+        t.recorded_types = recorded_types(&image.units);
         t
     }
 
@@ -788,6 +993,9 @@ impl Target {
                 let _ = writeln!(o, "#undef {name}\n{line}");
             }
         }
+        // What the image records of the types beats what the compiler is believed to choose.
+        let recorded = dwarf_types(&self.recorded_types, &o);
+        o.push_str(&recorded);
         // What the unit's options and its core decide: as the compiler defines them, not
         // defined, or (where nothing says) not defined here and named by `undecided`, so that
         // an #if that depends on one is read both ways (not_sure) rather than one way.

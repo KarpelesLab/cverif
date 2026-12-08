@@ -186,6 +186,16 @@ build). Give the directory that holds the header with `-I` to have it read. (`#i
 a header not found is an error, as before; `--include-paths-complete` is ignored.)
 `__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9); whether it is,
 `defined(__FILE_NAME__)`, is not_sure.
+**The types behind the standard's type names.** Which type `int32_t`, `intptr_t`,
+`int_fast8_t`, `size_t`, `wchar_t`... is (`__INT32_TYPE__` and the like: `long` for GCC,
+`int` for clang, of the same size but not compatible types, which decides which accesses
+may meet) is what the image's debug information records (a `DW_TAG_typedef` of that name,
+newlib's `__int32_t` too, naming a base type of a size and encoding that fit the ABI),
+where every unit that records it agrees; only a type no unit records comes from what the
+compiler is known to choose. Whatever decided it, where the debug information records a
+file-scope type name (`int32_t`, `mp_int_t`...) as an integer type the source as read gives
+another type, the source was not read as the compiler read it, and no function is proved
+(`UNSUPPORTED`, saying which name).
 **A compiler the image does not identify** (a raw image, an ELF file without debug
 information or `.comment`): of the macros that say which compiler built the code or
 with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,

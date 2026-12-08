@@ -799,7 +799,7 @@ fn unrecorded_options_do_not_prove_the_guessed_branch() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("assumptions:     options (every unit whose options the image does not record was compiled with -O0 -std=c99"), "{stdout}");
+    assert!(stdout.contains("assumptions:     options (every unit whose options the image does not record is read as compiled with -O0 -std=c99"), "{stdout}");
     let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
         .arg(&real)
         .arg(&src)

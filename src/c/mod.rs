@@ -673,14 +673,85 @@ fn parse_units_collect(
     let names = opts.image_names.clone();
     let (paths_owned, opts_owned) = (paths.to_vec(), opts.clone());
     let assemble = move |pres: &[&Pre]| assemble(&paths_owned, &opts_owned, pres);
-    with_readings(
+    let mut prog = with_readings(
         paths.len(),
         &preprocess,
         std::sync::Arc::new(assemble),
         &groups,
         names.as_deref(),
     )
-    .map_err(|e| if all { e } else { vec![e[0].clone()] })
+    .map_err(|e| if all { e } else { vec![e[0].clone()] })?;
+    if let Some(why) = recorded_types_differ(&prog, &opts.units) {
+        for (f, func) in prog.funcs.iter().enumerate() {
+            if func.body.is_some() {
+                prog.not_sure.push((f as u32, why.clone()));
+            }
+        }
+    }
+    Ok(prog)
+}
+
+/// Where the image's debug information records a file-scope type name (`int32_t`,
+/// `mp_int_t`...) as an integer type that the source, as read, gives another type (`long`
+/// where it reads `int`, another size or signedness), and every unit that records the name
+/// agrees: the source was not read as the compiler read it (its type macros, a header):
+/// what says so.  Then no function is proved (each is UNSUPPORTED): the types decide which
+/// accesses may meet, the conversions, the arithmetic.
+fn recorded_types_differ(prog: &ast::Program, units: &[crate::lines::CompUnit]) -> Option<String> {
+    use std::collections::BTreeMap;
+    // name -> (size, unsigned, a 4-byte long), where every unit that records it agrees.
+    let mut rec: BTreeMap<&str, Option<(u32, bool, bool)>> = BTreeMap::new();
+    for u in units {
+        for (name, base, size, enc) in &u.typedefs {
+            let t = target::c_integer_type(base, *size, *enc).map(|s| {
+                (
+                    u32::from(*size),
+                    s.contains("unsigned") || s == "char",
+                    *size == 4 && s.starts_with("long"),
+                )
+            });
+            let e = rec.entry(name.as_str()).or_insert(t);
+            if *e != t {
+                *e = None;
+            }
+        }
+    }
+    for (name, want) in rec {
+        let Some((size, unsigned, long)) = want else { continue };
+        let Some(types) = prog.typedefs.get(name) else { continue };
+        // (One type for the name in every unit: a name units define otherwise is not
+        // compared.)
+        let [t] = types.iter().copied().collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let got = match prog.ty(prog.unqual(t)) {
+            ast::Type::Int {
+                size: s,
+                signed,
+                long: l,
+            } => (u32::from(*s), !*signed, *s == 4 && *l),
+            _ => continue,
+        };
+        if got != (size, unsigned, long) {
+            let say = |(s, u, l): (u32, bool, bool)| {
+                format!(
+                    "{}{}",
+                    if u { "an unsigned " } else { "a signed " },
+                    match (s, l) {
+                        (4, true) => "long".to_string(),
+                        (4, false) => "int".to_string(),
+                        _ => format!("{}-byte integer", s),
+                    }
+                )
+            };
+            return Some(format!(
+                "the image's debug information says `{name}` is {}, the source as read says {}: it was not read as the compiler read it",
+                say((size, unsigned, long)),
+                say(got)
+            ));
+        }
+    }
+    None
 }
 
 /// What [`assemble`] gives: the program, and each unit's external declarations.
