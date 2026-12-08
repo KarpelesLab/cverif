@@ -168,6 +168,15 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Exact,
         text: "void NAME(void *d, size_t n) { u8 *p = d; for (size_t i = 0; i != n; i++) p[i] = 0; }",
     },
+    // `bzero` (POSIX.1-2001, removed in 2008) and `explicit_bzero` (BSD, glibc 2.25, newlib):
+    // `n` zero bytes at `d`; the second only differs in that the compiler may not leave out a
+    // call of it, which says nothing of what the code does.
+    Spec {
+        names: &["bzero", "explicit_bzero"],
+        what: "clearing memory (bzero)",
+        kind: Kind::Exact,
+        text: "void NAME(void *d, size_t n) { u8 *p = d; for (size_t i = 0; i != n; i++) p[i] = 0; }",
+    },
     Spec {
         names: &["memcpy"],
         what: "memcpy",

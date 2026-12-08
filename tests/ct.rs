@@ -1276,12 +1276,7 @@ fn memory_routines(cc: Cc) {
                 if !matches!(f.status, Status::CtViolation(_)) {
                     bad.push(format!("  expected a violation: {line}"));
                 }
-            } else if n.starts_with("ct_")
-                && !(f.status == Status::Proved && claim(f) == "proved")
-                // (A wipe through `bzero`, whose code nothing verifies: the claim rests on it,
-                // and is not established.)
-                && !(claim(f) == "inconclusive" && f.status.detail().contains("bzero: not verified"))
-            {
+            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved") {
                 bad.push(format!("  expected constant time: {line}"));
             }
         }

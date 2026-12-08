@@ -559,6 +559,18 @@ fn calls_through_tail_call_wrappers() {
                     describe(&r)
                 );
             }
+            // (The branch to the weak memset as the assembler misencodes it for ARMv6-M, see
+            // thunks.S: the image's bzero does not clear the block, and nothing resting on it
+            // is proved.)
+            if rt.flags.contains(&"-mcpu=cortex-m0plus") {
+                let r = build("4");
+                assert!(
+                    matches!(func(&r, "explicit_bzero").status, Status::Mismatch(_))
+                        && !matches!(func(&r, "wipe").status, Status::Proved),
+                    "{what} mutant 4\n{}",
+                    describe(&r)
+                );
+            }
         }
     }
 }
