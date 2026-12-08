@@ -285,6 +285,15 @@ impl Set {
 struct Con {
     lin: Lin,
     set: Set,
+    /// `canon(&lin, &set)`, made with the constraint (see `con`).
+    canon: (Lin, Set),
+}
+
+/// The constraint `lin in set`, with its canonical form: made once for an assumption that
+/// is read once and used in many lists of assumptions.
+fn con(lin: Lin, set: Set) -> Con {
+    let canon = canon(&lin, &set);
+    Con { lin, set, canon }
 }
 
 /// What an assumption says, as far as it is read: a conjunction of constraints.
@@ -377,28 +386,16 @@ fn read(tm: &Terms, t: T, neg: bool, depth: u32, strict: bool) -> Option<Conj> {
             let y = read(tm, b, neg, depth + 1, true)?;
             match (x.as_slice(), y.as_slice()) {
                 ([p], [q]) => {
-                    let (lp, sp) = canon(&p.lin, &p.set);
-                    let (lq, sq) = canon(&q.lin, &q.set);
-                    (lp == lq).then(|| {
-                        vec![Con {
-                            lin: lp,
-                            set: sp.union(&sq),
-                        }]
-                    })
+                    let (lp, sp) = &p.canon;
+                    let (lq, sq) = &q.canon;
+                    (lp == lq).then(|| vec![con(lp.clone(), sp.union(sq))])
                 }
                 _ => None,
             }
         }
         _ => {
             let c = atom(tm, t)?;
-            Some(vec![if neg {
-                Con {
-                    set: c.set.complement(),
-                    lin: c.lin,
-                }
-            } else {
-                c
-            }])
+            Some(vec![if neg { con(c.lin, c.set.complement()) } else { c }])
         }
     }
 }
@@ -418,10 +415,7 @@ fn atom(tm: &Terms, t: T) -> Option<Con> {
         Node::Eq(a, b) if tm.width(a) >= 2 => {
             let lin = lin_sub(tm, a, b)?;
             let w = lin.w;
-            Some(Con {
-                lin,
-                set: Set::range(w, 0, 1),
-            })
+            Some(con(lin, Set::range(w, 0, 1)))
         }
         Node::Ult(a, b) => {
             let w = tm.width(a);
@@ -429,16 +423,13 @@ fn atom(tm: &Terms, t: T) -> Option<Con> {
                 return None;
             }
             if let Some(n) = tm.as_const(b) {
-                Some(Con {
-                    lin: lin_of(tm, a)?,
-                    set: Set::range(w, 0, n as u128),
-                })
+                Some(con(lin_of(tm, a)?, Set::range(w, 0, n as u128)))
             } else if let Some(n) = tm.as_const(a) {
                 // n < b: b in [n + 1, 2^w)
-                Some(Con {
-                    lin: lin_of(tm, b)?,
-                    set: Set::range(w, n.wrapping_add(1), (1u128 << w) - n as u128 - 1),
-                })
+                Some(con(
+                    lin_of(tm, b)?,
+                    Set::range(w, n.wrapping_add(1), (1u128 << w) - n as u128 - 1),
+                ))
             } else {
                 None
             }
@@ -454,18 +445,12 @@ fn atom(tm: &Terms, t: T) -> Option<Con> {
                 let lin = lin_of(tm, a)?;
                 let bound = (n.wrapping_add(h) & mask(w)) as u128;
                 // lin + h in [0, bound)  <=>  lin in [-h, -h + bound)
-                Some(Con {
-                    lin,
-                    set: Set::range(w, h.wrapping_neg(), bound),
-                })
+                Some(con(lin, Set::range(w, h.wrapping_neg(), bound)))
             } else if let Some(n) = tm.as_const(a) {
                 let lin = lin_of(tm, b)?;
                 let lo = (n.wrapping_add(h) & mask(w)) as u128 + 1;
                 // lin + h in [lo, 2^w)  <=>  lin in [lo - h, ...)
-                Some(Con {
-                    lin,
-                    set: Set::range(w, (lo as u64).wrapping_sub(h), (1u128 << w) - lo),
-                })
+                Some(con(lin, Set::range(w, (lo as u64).wrapping_sub(h), (1u128 << w) - lo)))
             } else {
                 None
             }
@@ -474,10 +459,7 @@ fn atom(tm: &Terms, t: T) -> Option<Con> {
         Node::Extract(x, lo) if tm.width(t) == 1 && lo + 1 == tm.width(x) && lo >= 1 => {
             let w = tm.width(x);
             let lin = lin_of(tm, x)?;
-            Some(Con {
-                lin,
-                set: Set::range(w, 1u64 << (w - 1), 1u128 << (w - 1)),
-            })
+            Some(con(lin, Set::range(w, 1u64 << (w - 1), 1u128 << (w - 1))))
         }
         _ => None,
     }
@@ -641,10 +623,29 @@ fn build(facts: &[Arc<Conj>]) -> State {
             }
             continue;
         }
-        let (base, s) = canon(&lin, &c.set);
-        let e = by.entry(base).or_insert_with(|| Set::full(lin.w));
-        *e = e.intersect(&s);
-        if e.is_empty() {
+        // (The form made with the constraint where nothing in it is eliminated; the key
+        // copied only when it is new.)
+        let made;
+        let (base, s) = match &lin {
+            std::borrow::Cow::Borrowed(_) => (&c.canon.0, &c.canon.1),
+            std::borrow::Cow::Owned(l) => {
+                made = canon(l, &c.set);
+                (&made.0, &made.1)
+            }
+        };
+        let empty = match by.get_mut(base) {
+            Some(e) => {
+                *e = e.intersect(s);
+                e.is_empty()
+            }
+            None => {
+                let e = Set::full(lin.w).intersect(s);
+                let empty = e.is_empty();
+                by.insert(base.clone(), e);
+                empty
+            }
+        };
+        if empty {
             return State {
                 subst,
                 by,
@@ -725,15 +726,22 @@ pub fn implies(tm: &Terms, cache: &mut Cache, assumptions: &[T], goal: T) -> boo
         if lin.ts.is_empty() {
             return Set::range(lin.w, lin.k, 1).subset(&g.set);
         }
-        let (base, need) = canon(&lin, &g.set);
-        let mut have = st.by.get(&base).cloned().unwrap_or_else(|| Set::full(lin.w));
+        let made;
+        let (base, need) = match &lin {
+            std::borrow::Cow::Borrowed(_) => (&g.canon.0, &g.canon.1),
+            std::borrow::Cow::Owned(l) => {
+                made = canon(l, &g.set);
+                (&made.0, &made.1)
+            }
+        };
+        let mut have = st.by.get(base).cloned().unwrap_or_else(|| Set::full(lin.w));
         // A zero-extended atom by itself has the range of its operand.
         if let [(x, 1)] = base.ts.as_slice()
             && let Node::ZExt(y) = *tm.node(*x)
         {
             have = have.intersect(&Set::range(lin.w, 0, 1u128 << tm.width(y)));
         }
-        have.subset(&need)
+        have.subset(need)
     })
 }
 
