@@ -196,8 +196,11 @@ pub struct Machine {
     /// A branch to a pointer that is not pinned to one address is a call to unknown code
     /// (the source side does the same) instead of a case split over `targets`.
     pub modular: bool,
-    /// Target of the pending call through a pointer to unknown code (`Exit::Call` named `INDIRECT`).
+    /// Target of the pending call through a pointer to unknown code (`Exit::Call` named
+    /// `INDIRECT`, or `NONSECURE` for BLXNS).
     pub indirect: Option<T>,
+    /// The floating-point registers a VLSTM saved, for the VLLDM after it.
+    pub(crate) vlstm: Option<[T; 32]>,
     /// Binary-to-binary comparison (see `bindiff`): data addresses are translated and data is
     /// read from another image; accesses to peripheral registers are recorded in `io`.
     pub remap: Option<Remap>,
@@ -1076,6 +1079,10 @@ fn load(ctx: &mut Ctx, image: &Image, mem: &Mem, dc: &mut Vec<(u32, u8)>, addr: 
 
 /// The image's core has no floating-point unit and its calls follow the soft-float
 /// standard: the floating-point state is constant (see [`Machine::set_core`]).
+/// The value BLXNS leaves in the link register (`FNC_RETURN`): the return address itself is
+/// kept on the secure stack, where the non-secure code cannot reach it.
+pub(crate) const FNC_RETURN: u32 = 0xfeff_ffff;
+
 pub(crate) fn fp_absent(image: &Image) -> bool {
     image.profile.allows(Need::Fp) == Some(false) && !image.hard_float
 }
@@ -1129,6 +1136,7 @@ impl Machine {
             known_indirect: Vec::new(),
             modular: false,
             indirect: None,
+            vlstm: None,
             blocks: Default::default(),
             cuts: Vec::new(),
             cut_from: Vec::new(),
@@ -1767,6 +1775,12 @@ impl Machine {
             (false, true) | (true, false) => self.compared(ctx, x, y),
             _ => (x, y),
         }
+    }
+
+    /// The condition flags N, Z, C, V as terms.
+    pub(crate) fn flag_terms(&self, ctx: &mut Ctx) -> [T; 4] {
+        let (n, z, c, v) = self.nzcv(ctx);
+        [n, z, c, v]
     }
 
     fn nzcv(&self, ctx: &mut Ctx) -> (T, T, T, T) {
@@ -3291,6 +3305,56 @@ impl Machine {
                     arg: None,
                     out: None,
                 })
+            }
+            // BLXNS: a call of the address in the register (into the non-secure state where
+            // its bit 0 is clear), returning to the next instruction: the call is an exit of
+            // its own name, with the target as for a call through a pointer, which the driver
+            // finishes as any call (see `qualify`, which proves libgcc's routine making it).
+            Op::Sys(SysOp::Blxns { rm }) => {
+                self.entered = true;
+                self.indirect = Some(self.reg(ctx, rm));
+                self.call_addr = None;
+                self.regs[14] = ctx.tm.konst(32, FNC_RETURN as u64);
+                self.pc = next;
+                return Ok(Flow::Exit(Exit::Call {
+                    name: crate::c::exec::NONSECURE.to_string(),
+                }));
+            }
+            // VLSTM / VLLDM.  Without a floating-point unit (the core's records) both are no
+            // operations (ARMv8-M).  With one, VLSTM stores the secure floating-point state (if
+            // the secure state has one) and clears the registers, so that the non-secure code
+            // called next finds none of it; VLLDM brings it back.  Modelled so: the registers
+            // are kept by the machine, not in the frame, and are zero until VLLDM, which
+            // restores them.  (Where the secure state has no floating-point context the
+            // instructions do nothing, and the registers hold nothing of it to find or keep.)
+            Op::Sys(SysOp::Vlsm { load, .. }) => {
+                if self.profile.allows(Need::V8M) == Some(false) {
+                    return Ok(Flow::Exit(Exit::Trap));
+                }
+                if !self.fp_absent && self.profile.allows(Need::Fp) != Some(false) {
+                    if load {
+                        let Some(saved) = self.vlstm.take() else {
+                            return Err(Stop::Unsupported(format!(
+                                "instruction `{insn}` at {:#x} with no VLSTM before it",
+                                self.pc
+                            )));
+                        };
+                        self.fregs = saved;
+                    } else {
+                        self.vlstm = Some(self.fregs);
+                        let zero = ctx.tm.konst(32, 0);
+                        self.fregs = [zero; 32];
+                    }
+                }
+                Flow::Next
+            }
+            // MSR APSR_nzcvq: N, Z, C, V from bits 31 to 28.  (Q, bit 27, is not modelled: no
+            // instruction the executor runs reads it.)
+            Op::Sys(SysOp::MsrApsr { rn }) => {
+                let v = self.reg(ctx, rn);
+                let bit = |ctx: &mut Ctx, i: u8| ctx.tm.extract(v, i, 1);
+                self.flags = Flags::Nzcv(bit(ctx, 31), bit(ctx, 30), bit(ctx, 29), bit(ctx, 28));
+                Flow::Next
             }
             Op::Sys(op) => {
                 let Some(name) = op.event_name() else {

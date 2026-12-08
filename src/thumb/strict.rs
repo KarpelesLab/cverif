@@ -31,8 +31,8 @@ fn narrow(w: u32, in_it: bool, mid_block: bool) -> bool {
                 // CMP: both registers low, or the pc
                 1 => rdn == 15 || rm == 15 || (rdn < 8 && rm < 8),
                 2 => rdn == 15 && mid_block,
-                // BX / BLX
-                _ => w & 7 != 0 || mid_block || (w & 0x80 != 0 && rm == 15),
+                // BX / BLX (and BXNS / BLXNS, low bits 100)
+                _ => (w & 7 != 0 && w & 7 != 4) || mid_block || (w & 0x80 != 0 && rm == 15),
             }
         }
         // STMIA / LDMIA

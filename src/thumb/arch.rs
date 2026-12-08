@@ -426,8 +426,17 @@ pub fn need(hw1: u32, hw2: Option<u32>) -> Need {
         if hw1 & 0xff00 == 0xbf00 && hw1 & 0xf != 0 {
             return Need::Main;
         }
+        // BXNS / BLXNS: the security extension of ARMv8-M.
+        if hw1 & 0xff07 == 0x4704 {
+            return Need::V8M;
+        }
         return Need::V6M;
     };
+    // VLSTM / VLLDM: ARMv8-M Mainline, with or without a floating-point unit (without one
+    // they do nothing).
+    if hw1 & 0xffe0 == 0xec20 && hw2 == 0x0a00 {
+        return Need::Main;
+    }
     let op2 = (hw2 >> 4) & 0xf;
     // ARMv8-M only: load-acquire / store-release, and MSR / MRS of MSPLIM and PSPLIM
     // (SYSm 10 and 11, reserved before ARMv8-M).

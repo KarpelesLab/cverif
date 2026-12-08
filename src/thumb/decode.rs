@@ -203,6 +203,21 @@ pub enum SysOp {
         rn: Reg,
         sysm: u8,
     },
+    /// BLXNS: a call of the address in `rm`, in the non-secure state where its bit 0 is clear
+    /// (the security extension of ARMv8-M).
+    Blxns {
+        rm: Reg,
+    },
+    /// VLSTM (`load` false) / VLLDM: the secure floating-point state stored to (loaded from)
+    /// the frame at `rn`, around a call into the non-secure state.
+    Vlsm {
+        rn: Reg,
+        load: bool,
+    },
+    /// MSR APSR_nzcvq, rn: the condition flags (and Q) from bits 31 to 27 of `rn`.
+    MsrApsr {
+        rn: Reg,
+    },
 }
 
 /// Name of the special register an MRS / MSR selects, for those that are modelled.
@@ -242,6 +257,8 @@ impl SysOp {
             SysOp::Isb(_) => "isb".into(),
             SysOp::Mrs { sysm, .. } => format!("mrs {}", sysm_name(sysm)?),
             SysOp::Msr { sysm, .. } => format!("msr {}", sysm_name(sysm)?),
+            // (Not events: a call, the floating-point state saved around it, the flags.)
+            SysOp::Blxns { .. } | SysOp::Vlsm { .. } | SysOp::MsrApsr { .. } => return None,
         })
     }
 }
@@ -910,8 +927,11 @@ fn decode16_special(hw: u32) -> Option<Op> {
             src: reg_op(rm),
         },
         _ => {
-            if hw & 7 != 0 {
-                return None; // should-be-zero bits
+            if hw & 7 != 0 && hw & 0x87 != 0x84 {
+                return None; // should-be-zero bits (but BLXNS)
+            }
+            if hw & 7 == 4 && hw & 0x80 != 0 {
+                return Some(Op::Sys(SysOp::Blxns { rm }));
             }
             if hw & 0x80 != 0 { Op::Blx { rm } } else { Op::Bx { rm } }
         }
@@ -1020,6 +1040,13 @@ fn decode16_misc(hw: u32, pc: u32) -> Option<Op> {
 // 32-bit encodings
 
 fn decode32(hw1: u32, hw2: u32, pc: u32, in_it: bool) -> Option<Op> {
+    // VLSTM / VLLDM (ARMv8-M security extension): 1110 1100 001L Rn | 0000 1010 0000 0000.
+    if hw1 & 0xffe0 == 0xec20 && hw2 == 0x0a00 && hw1 & 15 != 15 {
+        return Some(Op::Sys(SysOp::Vlsm {
+            rn: (hw1 & 15) as Reg,
+            load: hw1 & 0x10 != 0,
+        }));
+    }
     match (hw1 >> 11) & 3 {
         0b01 => {
             if hw1 & 0x0400 != 0 {
@@ -1271,6 +1298,10 @@ fn decode32_branch(hw1: u32, hw2: u32, pc: u32) -> Option<Op> {
                     rd,
                     sysm: (hw2 & 0xff) as u8,
                 }))
+            } else if hw1 & 0xfff0 == 0xf380 && hw2 == 0x8800 {
+                // MSR APSR_nzcvq (mask `10`, SYSm 0).
+                let rn = (hw1 & 15) as Reg;
+                (rn != 13 && rn != 15).then_some(Op::Sys(SysOp::MsrApsr { rn }))
             } else if hw1 & 0xfff0 == 0xf380 && hw2 & 0xf300 == 0x8000 {
                 // MSR: the mask field (bits 11:10) selects APSR bits and is `10` for the others.
                 let rn = (hw1 & 15) as Reg;
@@ -2060,6 +2091,9 @@ impl fmt::Display for Op {
                     Some(n) => write!(f, "msr {}, {}", n.to_uppercase(), R(rn)),
                     None => write!(f, "msr sysm{sysm}, {}", R(rn)),
                 },
+                SysOp::Blxns { rm } => write!(f, "blxns {}", R(rm)),
+                SysOp::Vlsm { rn, load } => write!(f, "{} {}", if load { "vlldm" } else { "vlstm" }, R(rn)),
+                SysOp::MsrApsr { rn } => write!(f, "msr APSR_nzcvq, {}", R(rn)),
                 SysOp::Dsb(o) | SysOp::Dmb(o) | SysOp::Isb(o) => {
                     let name = op.event_name().unwrap_or_default();
                     // As objdump spells the option.
