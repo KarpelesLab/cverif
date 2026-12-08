@@ -445,20 +445,23 @@ fn answered_built_ins_are_not_given_a_meaning() {
 /// What refutes it in one unit refutes it in every unit the same compiler built with the
 /// same recorded options (it answers the queries alike): a unit where only an inlined
 /// function shows the reading is proved too, linked with the other, not alone.  Where the
-/// call is not certain (not the first thing the function does), or where the image does
-/// define `static_assert` (the mutant), nothing is refuted.
+/// call is not certain (not the first thing the function does), where the image does
+/// define `static_assert` (the mutant), or where the unit's records do not say it was built
+/// in a strict ISO mode (`-std=gnu99`: the compiler may know names the standard does not
+/// reserve), nothing is refuted.
 #[test]
 fn readings_the_image_refutes() {
     if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
         eprintln!("skipping: no arm-none-eabi-gcc");
         return;
     }
-    let flags = ["-mthumb", "-mcpu=cortex-m4", "-g", "-std=c99"];
-    let object = |src: &Path| {
+    let flags = ["-mthumb", "-mcpu=cortex-m4", "-g"];
+    let object_std = |src: &Path, std: &str| {
         let obj = unique("o");
         let out = cc_cache::output(
             Command::new("arm-none-eabi-gcc")
                 .args(flags)
+                .arg(std)
                 .args(["-Os", "-c"])
                 .arg(src)
                 .arg("-o")
@@ -468,6 +471,7 @@ fn readings_the_image_refutes() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         obj
     };
+    let object = |src: &Path| object_std(src, "-std=c99");
     let link = |objs: &[&PathBuf]| {
         let out = unique("o");
         let r = Command::new("arm-none-eabi-ld")
@@ -493,6 +497,14 @@ fn readings_the_image_refutes() {
     let (oa, ob, oc) = (object(&a), object(&b), object(&c));
     let r = run(&oa, std::slice::from_ref(&a));
     assert_eq!(status(&r, "a"), Some(Status::Proved), "{}", describe(&r));
+    let og = object_std(&a, "-std=gnu99");
+    let r = run(&og, std::slice::from_ref(&a));
+    assert!(
+        matches!(status(&r, "a"), Some(Status::Inconclusive(w) | Status::Unsupported(w)) if w.contains("not_sure")),
+        "gnu99: {}",
+        describe(&r)
+    );
+    let _ = std::fs::remove_file(og);
     let r = run(&oc, std::slice::from_ref(&c));
     assert!(
         matches!(status(&r, "maybe"), Some(Status::Inconclusive(w)) if w.contains("cxx_static_assert")),

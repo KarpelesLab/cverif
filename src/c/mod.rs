@@ -363,6 +363,12 @@ fn given_contract(unit: Option<FpContract>, opts: &Options, target: &target::Tar
         .or(target.fp_contract_flag)
 }
 
+/// The `__STDC_VERSION__` (0 for C90) of a unit whose records `t` say it was built in a
+/// strict ISO mode.
+fn iso_recorded(t: &target::Target) -> Option<u32> {
+    (t.std_known && t.strict_ansi_known && t.strict_ansi).then_some(t.stdc_version.unwrap_or(0))
+}
+
 /// What a unit's options say about the meaning of its source beyond the predefined macros:
 /// whether signed overflow wraps (`-fwrapv`), and whether the compiler relies on type-based
 /// aliasing, where the unit's own records say (`recorded`: its debug information, or its
@@ -476,7 +482,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
-            stdc: target.std_known.then_some(target.stdc_version.unwrap_or(0)),
+            iso: iso_recorded(&opts.target),
         })
     };
     let (name_owned, opts_owned) = (name.to_string(), opts.clone());
@@ -652,7 +658,7 @@ fn parse_units_collect(
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
-            stdc: target.std_known.then_some(target.stdc_version.unwrap_or(0)),
+            iso: iso_recorded(&recorded),
         })
     };
     // (Units whose producer records their options, the same: the same compiler with the same
@@ -887,9 +893,9 @@ struct Pre {
     /// See `lex::Preprocessor::derived` and `weak_names`.
     derived: std::collections::HashMap<usize, (String, lex::Dep)>,
     weak_names: std::collections::HashSet<String>,
-    /// The unit's `__STDC_VERSION__`, where it is known (`Some(None)` for a standard without
-    /// one).
-    stdc: Option<u32>,
+    /// The unit's `__STDC_VERSION__` (0 for C90) where its own records say it was built in a
+    /// strict ISO mode (`-std=c99`, not `-std=gnu99`): see `readings::missing_call`.
+    iso: Option<u32>,
 }
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
