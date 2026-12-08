@@ -664,6 +664,16 @@ any callee (`modulo __stack_chk_fail`). A call of it where the guard may be inta
 canary kept or read back where a callee may write, another object checked in place of the
 guard, and a store of the binary to the guard are differences.
 
+The same holds of a function the source follows rather than compares as a call, such as
+`sha256_Init` where the image has only GCC's piece of it, `sha256_Init.part.0`, which
+`sha256_Raw` calls: the binary's call of `__stack_chk_fail` is also accepted where the
+source has just returned from such a function whose unit asks for the protector, with every
+call and volatile access of the source up to that point made and none after, the memory
+the handler sees the same as the source's there, and the guard's bytes changed while that
+function ran (from its entry to one of its calls or its return; a change before it was
+entered does not count). The program ends there, so what the source does afterwards is done
+by neither side.
+
 The options are read from the unit's records (`DW_AT_producer`: GCC writes them with `-g`,
 clang with `-g -grecord-command-line`) or given to cverif (`--options`). Where neither
 says, whether a protector was asked for is not known: a function whose binary calls

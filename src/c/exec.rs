@@ -4311,6 +4311,31 @@ pub struct CExec<'a> {
     /// `thumb::exec::Machine::need` and `verify::loops`, "Segments that end where the
     /// binary has made the source's decisions").
     pub iter_lits: Vec<T>,
+    /// Record each return of a function the source follows (not the outermost one) in
+    /// `returns` (set where the image has a stack protector's guard).
+    pub(crate) note_returns: bool,
+    /// The returns of followed functions, in the order they happened (see `Returned`).
+    pub(crate) returns: Vec<Returned>,
+}
+
+/// A function the source followed (a call it did not compare as a call) as it returned on
+/// the path: what the stack protector's check at its end sees, if the binary has one there
+/// (see `verify::protector_abort`).
+#[derive(Clone, Debug)]
+pub(crate) struct Returned {
+    /// The function.
+    pub(crate) fid: u32,
+    /// The number of events made before it was entered, and before it returned.
+    pub(crate) entered: usize,
+    pub(crate) event: usize,
+    /// World memory when it was entered: the writes since the snapshot, and the snapshot.
+    pub(crate) entry: (Vec<crate::sym::Write>, u32),
+    /// World memory when it returned, likewise, and the objects exposed then.
+    pub(crate) writes: Vec<crate::sym::Write>,
+    pub(crate) epoch: u32,
+    pub(crate) exposed: Vec<crate::sym::Exposed>,
+    /// The number of volatile accesses made before it returned.
+    pub(crate) volatile: usize,
 }
 
 /// Most literals kept in `CExec::iter_lits`.
@@ -4977,6 +5002,8 @@ impl<'a> CExec<'a> {
             last_cond: None,
             iter_conds: Vec::new(),
             iter_lits: Vec::new(),
+            note_returns: false,
+            returns: Vec::new(),
         }
     }
 
@@ -10415,11 +10442,27 @@ impl<'a> CExec<'a> {
     }
 
     pub fn run_function(&mut self, ctx: &mut Ctx, fid: u32, args: &[T], site: Option<Site>) -> R<Option<T>> {
+        let entered = (self.note_returns && !self.frames.is_empty())
+            .then(|| (self.events.len(), self.mem.world.clone(), self.mem.epoch));
         self.enter(ctx, fid, Some(args), site, &[])?;
         let body = self.prog().funcs[fid as usize].body.as_ref().expect("entered");
         let r = self.run_body(ctx, body, self.prog().funcs[fid as usize].ty.ret, 0, true, None);
         match self.leave(ctx, r)? {
-            BodyEnd::Ret(v) => Ok(v),
+            BodyEnd::Ret(v) => {
+                if let Some((n, world, epoch)) = entered {
+                    self.returns.push(Returned {
+                        fid,
+                        entered: n,
+                        event: self.events.len(),
+                        entry: (world, epoch),
+                        writes: self.mem.world.clone(),
+                        epoch: self.mem.epoch,
+                        exposed: self.mem.exposed.clone(),
+                        volatile: self.volatile.len(),
+                    });
+                }
+                Ok(v)
+            }
             BodyEnd::Cut(_) => {
                 // Stopped at a cut point inside this function: unwound to the outermost one
                 // with every activation left live (see `stopped_inside`).

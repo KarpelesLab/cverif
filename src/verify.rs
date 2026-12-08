@@ -5679,6 +5679,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();
     cx.modular = job.modular;
+    // (Where a followed function may end in the stack protector's check: see `protector_abort`.)
+    cx.note_returns = ctx.stack_guard.is_some();
     *job.trace.borrow_mut() = (Vec::new(), 0);
     job.stray.set(None);
     job.cut_miss.set((None, None));
@@ -10219,6 +10221,8 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 ///   `never_returns`), or the image has no code of it (a relocatable object), where the result
 ///   rests on it as on any callee whose code is elsewhere (`modulo`).  Code of it that may
 ///   return leaves the path inconclusive: the build's meaning is that the program exits there.
+///
+/// Elsewhere, the call may be that of a function the source follows: see `returned_abort`.
 #[allow(clippy::too_many_arguments)]
 fn protector_abort(
     ctx: &mut Ctx,
@@ -10229,23 +10233,47 @@ fn protector_abort(
     ended: bool,
     name: &str,
 ) -> R<Option<usize>> {
-    if name != crate::ct::STACK_CHK_FAIL || job.protector == Protector::Off || !ended {
+    if name != crate::ct::STACK_CHK_FAIL || !ended {
         return Ok(None);
     }
     let Some(g) = ctx.stack_guard else {
         return Ok(None);
     };
-    let last = if k == cx.events.len() {
+    let env = job.env;
+    let ga = ctx.tm.konst(32, g as u64);
+    // (Each difference both as `(entry ^ v) != 0`, the form of GCC's `eors` test, and as
+    // `entry != v`, that of a `cmp`: the path's condition then shows it without the solver
+    // relating two forms of a large value.)
+    let zero = ctx.tm.konst(32, 0);
+    let differs = |ctx: &mut Ctx, entry: T, v: T| {
+        let x = ctx.tm.xor(entry, v);
+        let same = ctx.tm.eq(x, zero);
+        let by_xor = ctx.tm.not(same);
+        let by_cmp = ctx.tm.ne(entry, v);
+        ctx.tm.or(by_xor, by_cmp)
+    };
+    // The guard's bytes in world memory `writes` of snapshot `epoch`.
+    let guard_in = |ctx: &mut Ctx, writes: &[crate::sym::Write], epoch: u32| {
+        ctx.read_world(writes, ga, 4, &mut |ctx: &mut Ctx, a: T, s: u8| {
+            env.initial(ctx, a, s, epoch)
+        })
+    };
+    let last = if job.protector == Protector::Off {
         None
+    } else if k == cx.events.len() {
+        Some(None)
     } else if k + 1 == cx.events.len()
         && cx.mem.world.is_empty()
         && cx.events[k].asm.is_none()
         && !cx.events[k].noreturn
         && !cx.events[k].returns_twice
     {
-        Some(&cx.events[k])
+        Some(Some(&cx.events[k]))
     } else {
-        return Ok(None);
+        None
+    };
+    let Some(last) = last else {
+        return returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
     };
     // The memory the handler sees, the same on both sides.
     match last {
@@ -10278,37 +10306,102 @@ fn protector_abort(
     }
     // The guard's bytes at entry, in the source's memory as each of its earlier calls saw
     // them, and now (the binary's memory, which is the source's: compared above).
-    let env = job.env;
-    let ga = ctx.tm.konst(32, g as u64);
     let entry = env.initial(ctx, ga, 4, 0);
     let mut init = image_init(job.image, m.mem.epoch, None);
     let now = ctx.mem_read(&m.mem, ga, 4, &mut init);
-    // (Each difference both as `(entry ^ v) != 0`, the form of GCC's `eors` test, and as
-    // `entry != v`, that of a `cmp`: the path's condition then shows it without the solver
-    // relating two forms of a large value.)
-    let zero = ctx.tm.konst(32, 0);
-    let differs = |ctx: &mut Ctx, v: T| {
-        let x = ctx.tm.xor(entry, v);
-        let same = ctx.tm.eq(x, zero);
-        let by_xor = ctx.tm.not(same);
-        let by_cmp = ctx.tm.ne(entry, v);
-        ctx.tm.or(by_xor, by_cmp)
-    };
-    let mut changed = differs(ctx, now);
+    let mut changed = differs(ctx, entry, now);
     for ev in &cx.events[..k] {
-        let epoch = ev.epoch;
-        let v = ctx.read_world(&ev.writes, ga, 4, &mut |ctx: &mut Ctx, a: T, s: u8| {
-            env.initial(ctx, a, s, epoch)
-        });
-        let ne = differs(ctx, v);
+        let v = guard_in(ctx, &ev.writes, ev.epoch);
+        let ne = differs(ctx, entry, v);
         changed = ctx.tm.or(changed, ne);
     }
     if !ctx.implied(changed) {
         return Ok(None);
     }
+    protector_handler(job, job.protector, cx, name)
+}
+
+/// The binary calls the stack protector's handler `name` at event `k` of the source, not at
+/// the end of the source's path (or the function verified has no protector): the check that
+/// ends a function the source follows, inlined in neither (GCC 10's `sha256_Init.part.0`,
+/// the piece of `sha256_Init` past its test of a null context, called by `sha256_Raw` where
+/// the source's `sha256_Init` is followed, issue #120).  `guard_in` reads the guard's bytes
+/// in a snapshot of world memory, `differs` says two values of them differ.
+///
+/// Soundness.  Each function means its C text, except that a function whose unit's options
+/// ask for the protector may, where the guard did not keep its contents while it ran, call
+/// `__stack_chk_fail` instead of returning (see `Protector`); that holds of a function the
+/// source follows as of the one verified, and `__stack_chk_fail` not returning, the program
+/// ends there.  So the binary's call is accepted only
+/// - where the source has just returned from a function `f` it follows (`CExec::returns`):
+///   every call of the source up to that point made (`k`, none after), every volatile access
+///   up to it made (none after), and the memory the handler sees, world memory as the source
+///   has it as `f` returns, the same on both sides.  What the source does after `f` returns
+///   is then not done by either side: the program ends;
+/// - where `f`'s unit asks for the protector (`protector`: `Unknown` leaves the path
+///   inconclusive, `Off` is no such point);
+/// - where the path condition implies that the guard's bytes did not stay the same while `f`
+///   ran: in the source's memory as `f` was entered, they differ from those as one of the
+///   calls made in `f` saw them, or as `f` returns;
+/// - where `__stack_chk_fail` does not come back (as in `protector_abort`).
+///
+/// Several functions may return at that point (one followed inside another, or one after
+/// another with no call between): it is enough that one of them may end in the call there,
+/// since the binary's run is then one the build means, whichever function's code makes the
+/// call.  Where the guard may be intact, or nothing returned there, the call is a difference.
+#[allow(clippy::too_many_arguments)]
+fn returned_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    name: &str,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+) -> R<Option<usize>> {
+    let mut found = None;
+    for r in (cx.returns.iter().rev()).filter(|r| r.event == k && r.volatile == m.vol_pos) {
+        let protector = protector(job.prog, job.image, r.fid);
+        if protector == Protector::Off {
+            continue;
+        }
+        let entry = guard_in(ctx, &r.entry.0, r.entry.1);
+        let now = guard_in(ctx, &r.writes, r.epoch);
+        let mut changed = differs(ctx, entry, now);
+        for ev in &cx.events[r.entered..r.event] {
+            let v = guard_in(ctx, &ev.writes, ev.epoch);
+            let ne = differs(ctx, entry, v);
+            changed = ctx.tm.or(changed, ne);
+        }
+        if ctx.implied(changed) {
+            found = Some((r, protector));
+            break;
+        }
+    }
+    let Some((r, protector)) = found else {
+        return Ok(None);
+    };
+    compare_world(
+        ctx,
+        job,
+        &r.writes,
+        r.epoch,
+        &r.exposed,
+        m,
+        "memory at the call of __stack_chk_fail",
+        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+    )?;
+    protector_handler(job, protector, cx, name)
+}
+
+/// The end of `protector_abort` and `returned_abort`, where the guard changed while a
+/// function whose build has protector `protector` ran: the path ends in the binary's call of
+/// the handler `name` where it never comes back.
+fn protector_handler(job: &Job, protector: Protector, cx: &CExec, name: &str) -> R<Option<usize>> {
     // (Under the reading without a protector the call is a difference; under the other it is
     // the source's: not a difference, not a proof.)
-    if job.protector == Protector::Unknown {
+    if protector == Protector::Unknown {
         return Err(Stop::Inconclusive(
             "the binary calls __stack_chk_fail where __stack_chk_guard may have changed, and the unit's options are \
              not recorded (build with -g): whether a stack protector is part of the build is not known"

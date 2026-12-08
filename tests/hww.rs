@@ -5244,6 +5244,154 @@ fn check_branch(f: &str, to: Option<&dyn Fn(&str) -> String>) -> String {
     out.join("\n") + "\n"
 }
 
+/// `protector_piece.c` compiled by `cc` with `flags` to assembly, changed by `edit`, and
+/// linked with `--gc-sections` with what it calls (the whole `ctx_init` is then not linked
+/// in, only the piece of it GCC splits off, `ctx_init.part.0`).
+fn protector_piece(cc: &Cc, flags: &[&str], edit: &dyn Fn(&str) -> String) -> Image {
+    let text = assembly(cc, &corpus("protector_piece.c"), flags);
+    let asm = unique("s");
+    std::fs::write(&asm, edit(&text)).unwrap();
+    let obj = unique("o");
+    let rt = unique("o");
+    let elf = unique("elf");
+    for (from, to) in [(&asm, &obj), (&corpus("protector_piece_rt.c"), &rt)] {
+        let out = Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-Os", "-w", "-c"])
+            .arg(from)
+            .arg("-o")
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let cpu = cc.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([
+            cpu,
+            "-mthumb",
+            "-nostdlib",
+            "-Wl,-Ttext=0x8000",
+            "-Wl,-e,_start",
+            "-Wl,--gc-sections",
+        ])
+        .arg(&obj)
+        .arg(&rt)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    for f in [&asm, &obj, &rt, &elf] {
+        let _ = std::fs::remove_file(f);
+    }
+    image
+}
+
+/// cverif issue #120: the canary check that ends a function the source follows, which the
+/// binary has as a function of its own (GCC's `ctx_init.part.0`; KeepKey's `sha256_Init`
+/// called by `sha256_Raw`).  A callee whose code is not under proof (`wipe`) may change the
+/// guard while that function runs, and its check then calls `__stack_chk_fail` before the
+/// caller makes its next calls: what the build means, as for the function verified, where the
+/// options are recorded.  The caller checking its own canary right after the piece returns is
+/// the same run.  Not proved: the options not recorded; the piece's canary overwritten by its
+/// own code; the piece calling the handler whatever the guard; the caller checking its canary
+/// between the piece and its next call where the guard changed before the piece ran (the
+/// piece's check would not fail, the caller's comes after its calls).
+#[test]
+fn stack_protector_in_a_piece() {
+    let same = |t: &str| t.to_string();
+    for cc in [&GCC_M0, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let src = corpus("protector_piece.c");
+        let flags = ["-Os", "-fstack-protector-all", "-ffunction-sections", "-fdata-sections"];
+        let recorded = [&flags[..], &["-g"]].concat();
+        let image = protector_piece(cc, &recorded, &same);
+        if image.func("ctx_init.part.0").is_none() || image.func("ctx_init").is_some() {
+            eprintln!("skipping {what}: no piece of ctx_init alone");
+            continue;
+        }
+        let r = check(&image, &src);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(&r));
+            assert!(f.assumes.is_empty(), "{what}\n{}", describe(&r));
+        }
+        // Without the options, whether the check is part of the build is not known.
+        let r = check(&protector_piece(cc, &flags, &same), &src);
+        for name in ["ctx_raw", "ctx_raw_wiped"] {
+            assert!(
+                matches!(func(&r, name).status, Status::Inconclusive(_)),
+                "{what}: {name} without options\n{}",
+                describe(&r)
+            );
+        }
+        // The caller's own check right after the piece: the same run as the piece's check.
+        let caller_check = |victim: &'static str| -> Edit {
+            Box::new(move |t: &str| {
+                in_function(t, victim, |f| {
+                    let lit = (f.lines())
+                        .find_map(|l| l.strip_prefix("\tldr\tr3, .L"))
+                        .unwrap_or_else(|| panic!("no load of the guard's address in\n{f}"));
+                    let slot = (f.lines())
+                        .find_map(|l| l.strip_prefix("\tstr\tr3, [sp, #"))
+                        .unwrap_or_else(|| panic!("no store of the canary in\n{f}"));
+                    let check = format!(
+                        "\tbl\tctx_init.part.0\n\tldr\tr3, .L{lit}\n\tldr\tr2, [r3]\n\tldr\tr3, [sp, #{slot}\n\
+                         \tcmp\tr2, r3\n\tbeq\t.Lmutant\n\tbl\t__stack_chk_fail\n.Lmutant:\n"
+                    );
+                    replace_nth(f, "\tbl\tctx_init.part.0\n", &check, 0)
+                })
+            })
+        };
+        let r = check(&protector_piece(cc, &recorded, &*caller_check("ctx_raw")), &src);
+        for f in &r.funcs {
+            assert_eq!(
+                f.status,
+                Status::Proved,
+                "{what}: caller's check: {}\n{}",
+                f.name,
+                describe(&r)
+            );
+        }
+        let mutants: [(&str, &str, Edit); 3] = [
+            (
+                "the piece overwrites its canary after the call",
+                "ctx_raw",
+                Box::new(|t: &str| {
+                    in_function(t, "ctx_init.part.0", |f| {
+                        let slot = (f.lines())
+                            .find_map(|l| l.strip_prefix("\tstr\tr3, [sp, #"))
+                            .unwrap_or_else(|| panic!("no store of the canary in\n{f}"));
+                        replace_nth(f, "\tbl\twipe\n", &format!("\tbl\twipe\n\tstr\tr0, [sp, #{slot}\n"), 0)
+                    })
+                }),
+            ),
+            (
+                "the piece calls the handler whatever the guard",
+                "ctx_raw",
+                Box::new(|t: &str| in_function(t, "ctx_init.part.0", |f| check_branch(f, None))),
+            ),
+            (
+                "the caller checks between the piece and its next call",
+                "ctx_raw_wiped",
+                caller_check("ctx_raw_wiped"),
+            ),
+        ];
+        for (name, victim, edit) in &mutants {
+            let r = check(&protector_piece(cc, &recorded, &**edit), &src);
+            assert!(
+                matches!(func(&r, victim).status, Status::Mismatch(_)),
+                "{what}: {name}: {victim}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// cverif issue #110: a `memset` through a pointer argument (and a store through one), in
 /// functions built with a stack protector, may reach `__stack_chk_guard`, whether the guard
 /// is an object of the program or an address the linker gives (KeepKey).  Nothing is assumed
