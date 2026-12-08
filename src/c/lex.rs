@@ -540,6 +540,13 @@ pub struct Preprocessor {
     /// or in the source): of these it is known whether they are defined, whatever the
     /// compiler (see [`COMPILER_MACROS`]).
     settled: std::collections::HashSet<Rc<str>>,
+    /// The names the predefined text defines or undefines (the compiler's and the target's,
+    /// decided or undecided): whatever a header does, these are the compiler's.
+    predefined_names: std::collections::HashSet<Rc<str>>,
+    /// One of cverif's own stand-ins for a standard header (`BUILTIN_HEADERS`) was read,
+    /// the real one not being found: what the real one defines beyond the standard is not
+    /// known (see `compiler_dependent`).
+    substituted: bool,
     /// Predefined macros whose definition is not known, with what would decide it (see
     /// [`Preprocessor::set_target_queries`]).
     undecided: HashMap<&'static str, &'static str>,
@@ -1044,6 +1051,8 @@ impl Preprocessor {
             line_named: Vec::new(),
             queries: super::target::Target::default(),
             settled: Default::default(),
+            predefined_names: Default::default(),
+            substituted: false,
             undecided: HashMap::new(),
             model: HashMap::new(),
             atoms: Atoms::default(),
@@ -1087,7 +1096,8 @@ impl Preprocessor {
         }
         // (What the predefined text leaves undefined, it does not decide: a macro the target
         // does not know is left out of it, see `set_target_queries`.  -D and -U do decide.)
-        pp.settled.clear();
+        pp.predefined_names = std::mem::take(&mut pp.settled);
+        pp.predefined_names.extend(pp.macros.keys().cloned());
         let mut text = String::new();
         for (k, v) in defines {
             match v {
@@ -1360,6 +1370,7 @@ impl Preprocessor {
                 return Ok(Vec::new());
             }
             self.once.push(p.clone());
+            self.substituted = true;
             let toks = self.load_text(p.clone(), text)?;
             return self.sub_run(toks, Some(p), loc);
         }
@@ -2188,9 +2199,25 @@ impl Preprocessor {
     /// only the compiler knows.
     fn compiler_dependent(&self, id: &str) -> bool {
         ((self.queries.compiler == super::target::Compiler::Unknown && COMPILER_MACROS.contains(&id))
-            || self.undecided.contains_key(id))
+            || self.undecided.contains_key(id)
+            || self.library_dependent(id))
             && !self.macros.contains_key(id)
             && !self.settled.contains(id)
+    }
+
+    /// Whether `id` is a name a real standard header might define where cverif read its own
+    /// stand-in instead (the header was not found in the directories it was given): a name
+    /// reserved for the implementation (`__NEWLIB__`, `__GLIBC__`, `_NEWLIB_VERSION`,
+    /// `__STDC_LIB_EXT1__`...) that the compiler's predefined text does not decide.  Whether
+    /// the real header defines it, and how, is not known: an `#if` that depends on it is
+    /// not_sure, read both ways.  (With the real headers given, they say.)
+    fn library_dependent(&self, id: &str) -> bool {
+        let b = id.as_bytes();
+        self.substituted
+            && b.first() == Some(&b'_')
+            && b.get(1).is_some_and(|c| *c == b'_' || c.is_ascii_uppercase())
+            && !self.predefined_names.contains(id)
+            && !COMPILER_MACROS.contains(&id)
     }
 
     /// Whether the operand `a` of a query (`__has_builtin(a)`) is a macro the compiler

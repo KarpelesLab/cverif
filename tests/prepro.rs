@@ -934,3 +934,45 @@ fn unit_the_debug_information_does_not_name() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// Where cverif reads its own stand-in for a standard header (the toolchain's was not
+/// given), what the real one defines beyond the standard is not known: `__NEWLIB__`, which
+/// newlib's `<string.h>` defines, is not_sure, and a function whose source depends on it is
+/// not proved (the binary is newlib's branch here), nor a difference.  Given the toolchain's
+/// headers (`-I`), the real `<string.h>` says, and the function is proved.
+#[test]
+fn library_macros_of_a_header_not_given_are_not_sure() {
+    if !have_gcc() {
+        return;
+    }
+    let src = unique("c");
+    std::fs::write(
+        &src,
+        "#include <string.h>\nint lib(void) {\n#ifdef __NEWLIB__\n  return 1;\n#else\n  return 2;\n#endif\n}\n",
+    )
+    .unwrap();
+    let image = load(&built(
+        "arm-none-eabi-gcc",
+        &src,
+        &["-mcpu=cortex-m3", "-Os", "-g", "-std=gnu11"],
+    ));
+    let r = check(&image, &src, &cverif::c::Options::default()).unwrap();
+    assert!(
+        matches!(&r.funcs[0].status, Status::Inconclusive(w) if w.contains("__NEWLIB__")),
+        "{}",
+        describe(&r)
+    );
+    let include = PathBuf::from("/usr/arm-none-eabi/include");
+    if include.join("newlib.h").exists() {
+        let gcc_include = Command::new("arm-none-eabi-gcc")
+            .arg("-print-file-name=include")
+            .output()
+            .unwrap();
+        let gcc_include = PathBuf::from(String::from_utf8_lossy(&gcc_include.stdout).trim());
+        let mut given = cverif::c::Options::default();
+        given.include_dirs = vec![gcc_include, include];
+        let r = check(&image, &src, &given).unwrap();
+        assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    }
+    let _ = std::fs::remove_file(src);
+}
