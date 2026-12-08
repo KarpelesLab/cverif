@@ -681,6 +681,182 @@ fn switch_dispatchers_are_code_not_names() {
     assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)), "{d}");
 }
 
+/// Compile `units` (file, flags) for Cortex-M0 at -Os and link them: with `ld -Ttext` and
+/// nothing else where `libgcc` is false (as issue #118 builds its image), else with the C
+/// compiler, `link.ld` and libgcc.  `entry` is the image's entry point.
+fn link_m0(tag: &str, units: &[(&str, &[&str])], libgcc: bool, entry: &str) -> Option<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uniq = format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut objs = Vec::new();
+    for (i, (f, flags)) in units.iter().enumerate() {
+        let o = dir.join(format!("{tag}-{i}-{uniq}.o"));
+        if !run(Command::new("arm-none-eabi-gcc")
+            .args([
+                "-mcpu=cortex-m0",
+                "-mthumb",
+                "-Os",
+                "-ffreestanding",
+                "-fno-stack-protector",
+                "-c",
+            ])
+            .args(*flags)
+            .arg(corpus(f))
+            .arg("-o")
+            .arg(&o))
+        {
+            return None;
+        }
+        objs.push(o);
+    }
+    let out = dir.join(format!("{tag}-{uniq}.elf"));
+    let ok = if libgcc {
+        run(Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m0", "-mthumb", "-nostdlib"])
+            .arg(format!("-Wl,-T,{}", corpus("link.ld").display()))
+            .arg(format!("-Wl,-e,{entry}"))
+            .args(&objs)
+            .arg("-o")
+            .arg(&out)
+            .arg("-lgcc"))
+    } else {
+        run(Command::new("arm-none-eabi-ld")
+            .args(["-Ttext=0x8000", "-e", entry])
+            .arg("-o")
+            .arg(&out)
+            .args(&objs))
+    };
+    ok.then_some(out)
+}
+
+/// Verify `elf` against several sources, read with the macros `defines` (name, value).
+fn check_sources(elf: &Path, sources: &[&str], defines: &[(&str, &str)]) -> Report {
+    let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+    let mut copts = cverif::c::Options::for_image(&image);
+    (copts.defines).extend(defines.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+    let files: Vec<PathBuf> = sources.iter().map(|s| corpus(s)).collect();
+    let prog = cverif::c::parse_files(&files, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    verify(&prog, &image, &opts)
+}
+
+/// Issue #118: a switch dispatcher the program defines itself (a naked C function with
+/// libgcc's code of `__gnu_thumb1_case_uqi`, its siblings, and ARM Compiler 5's
+/// `__ARM_common_switch8`) is found at the address its callers call and followed as code,
+/// as libgcc's is: the callers are proved, linked with `ld` alone or with libgcc's own
+/// dispatchers, and "code not in the input" is never said of a call that reaches code.  The
+/// program's own dispatcher is verified against its source like any function, and its
+/// callers rest on what its code does, never on its name: one that reads the wrong entry,
+/// goes past the target, takes the wrong default, stores to a global or overwrites a saved
+/// register makes its caller a difference (or, where it jumps to no code, not proved).
+#[test]
+fn own_switch_dispatchers_are_followed() {
+    let issue = ["own_case.c", "own_case_stubs.c"];
+    // (EVIL, linked with libgcc's dispatcher instead of the program's)
+    for (evil, libgcc) in [(0, false), (0, true), (1, false), (2, false), (3, false)] {
+        let d = if libgcc {
+            "-DLIBGCC".to_string()
+        } else {
+            format!("-DEVIL={evil}")
+        };
+        let flags: &[&str] = &[d.as_str()];
+        let Some(elf) = link_m0(
+            &format!("own-case-{evil}-{libgcc}"),
+            &[("own_case.c", flags), ("own_case_stubs.c", &[])],
+            libgcc,
+            "classify",
+        ) else {
+            eprintln!("skipping: cannot build for cortex-m0");
+            return;
+        };
+        let ev = format!("EVIL={evil}");
+        let value = evil.to_string();
+        let defs = if libgcc {
+            ("LIBGCC", "1")
+        } else {
+            ("EVIL", value.as_str())
+        };
+        let r = check_sources(&elf, &issue, &[defs]);
+        let desc = describe(&r);
+        let st = &func(&r, "classify").status;
+        if evil == 0 {
+            assert_eq!(*st, Status::Proved, "{ev} libgcc={libgcc}\n{desc}");
+            assert!(func(&r, "classify").unconditional, "{desc}");
+        } else {
+            assert!(matches!(st, Status::Mismatch(_)), "{ev}\n{desc}");
+        }
+        if !libgcc {
+            assert_eq!(func(&r, "__gnu_thumb1_case_uqi").status, Status::Proved, "{desc}");
+        }
+        assert!(
+            !desc.contains("not in the input"),
+            "{ev}: a call that reaches code is said to reach none\n{desc}"
+        );
+    }
+    // Every dispatcher, called from hand-written tables (signed ones that go back to a case
+    // before the call), the program's own and libgcc's.
+    let callers = ["sq", "uq", "sh", "uh", "sw", "ac"];
+    // (EVIL, the caller it must make a difference, or that must only not be proved)
+    let cases: [(u32, &str, bool); 8] = [
+        (0, "", false),
+        (1, "sq", true),
+        (2, "uq", true),
+        (3, "sh", false),
+        (4, "uh", true),
+        (5, "sw", true),
+        (6, "ac", true),
+        (7, "sh", true),
+    ];
+    for libgcc in [false, true] {
+        for &(evil, wrong, differ) in &cases {
+            if libgcc && evil != 0 {
+                continue;
+            }
+            let d = if libgcc {
+                "-DLIBGCC".to_string()
+            } else {
+                format!("-DEVIL={evil}")
+            };
+            let Some(elf) = link_m0(
+                &format!("cases-{evil}-{libgcc}"),
+                &[("cases.S", &[]), ("case_helpers.c", &[d.as_str()])],
+                libgcc,
+                "sq",
+            ) else {
+                return;
+            };
+            let value = evil.to_string();
+            let defs = if libgcc {
+                ("LIBGCC", "1")
+            } else {
+                ("EVIL", value.as_str())
+            };
+            let r = check_sources(&elf, &["cases.c", "case_helpers.c"], &[defs]);
+            let desc = describe(&r);
+            for name in callers {
+                let st = &func(&r, name).status;
+                if name != wrong {
+                    assert_eq!(*st, Status::Proved, "EVIL={evil} libgcc={libgcc} {name}\n{desc}");
+                } else if differ {
+                    assert!(matches!(st, Status::Mismatch(_)), "EVIL={evil} {name}\n{desc}");
+                } else {
+                    assert!(
+                        !matches!(st, Status::Proved | Status::Bounded(_)),
+                        "EVIL={evil} {name}\n{desc}"
+                    );
+                }
+            }
+            assert!(
+                !desc.contains("not in the input"),
+                "EVIL={evil} libgcc={libgcc}\n{desc}"
+            );
+        }
+    }
+}
+
 /// A fortified copy (`__memcpy_chk`, what `memcpy` becomes under `_FORTIFY_SOURCE`) where the
 /// source makes the plain call: the routine's code is run on the caller's path, not taken
 /// for `memcpy` by its name.  One that also stores elsewhere, or a caller that passes a size

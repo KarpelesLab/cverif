@@ -4138,23 +4138,44 @@ fn is_followed_switch_helper(name: &str) -> bool {
     name.starts_with("__ARM_common_switch") || name.starts_with("__gnu_thumb1_case_")
 }
 
+/// Is the code at `addr` (a call's target) a switch dispatcher to follow as code (see
+/// `is_followed_switch_helper`)?  Decided at the address the call reaches, by the names the
+/// image and the program give to that very code: any function symbol at the address, and the
+/// program's function placed there (a dispatcher the program defines itself, in C, as a naked
+/// function or in assembly, is verified on its own against its source like any function, and
+/// is followed in its callers like libgcc's).  Never by a lookup of the name elsewhere in the
+/// image: what runs is the code at the address.  (The name only chooses to follow the call,
+/// which is sound whatever the code does: its instructions are what the caller's path
+/// executes.)
+fn switch_helper_at(job: &Job, addr: u32) -> bool {
+    if job.image.segment_at(addr).is_none() {
+        return false;
+    }
+    (job.image.symbols.iter())
+        .any(|s| s.kind == crate::image::SymKind::Func && s.addr == addr && is_followed_switch_helper(&s.name))
+        || (job.env.addr_to_func.get(&addr).or_else(|| job.env.copies.get(&addr)))
+            .is_some_and(|&f| is_followed_switch_helper(&job.prog.funcs[f as usize].name))
+}
+
 /// A call of one of libgcc's Thumb-1 switch dispatchers (`__gnu_thumb1_case_uqi` and its
 /// siblings) that reaches no code of the input: an object file not linked with libgcc.  Where
-/// the image has the routine's code, the call is followed like a jump into the caller and its
-/// instructions are executed on the caller's path (see `is_followed_switch_helper`): what the
-/// dispatch does is what the code does, never what the name promises.  Without the code,
-/// nothing says where the call continues, and the function is not verified (`library_meaning`
-/// holds only where the code is there, which is then followed before this is reached).
+/// the call's target has code (libgcc's, or the program's own definition), the call is
+/// followed like a jump into the caller and its instructions are executed on the caller's path
+/// (`switch_helper_at`, before this is reached): what the dispatch does is what the code does,
+/// never what the name promises.  So a call that gets here reaches no code at all: nothing
+/// says where it continues, and the function is not verified, but for a result that is never
+/// a proof (`CEnv::unlinked_as_library`, see `HYPOTHETICAL`).  Code under the same name
+/// elsewhere in the image is not the code this call reaches, and gives it no meaning.
 fn unlinked_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
     if !name.starts_with("__gnu_thumb1_case_") {
         return Ok(false);
     }
-    if !library_meaning(job, name) {
+    if !(job.env.unlinked_as_library && job.env.lib_unresolved.contains(name)) {
         return Err(Stop::Unsupported(format!(
             "switch dispatch through {name}, whose code is not in the input (link the image with libgcc)"
         )));
     }
-    note_meaning(job, name);
+    job.hypothetical.set(true);
     model_switch_helper(ctx, job, m, name, count)
 }
 
@@ -5835,6 +5856,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         if job.env.follow_code {
             return Callee::Internal;
         }
+        // A switch dispatcher whose code is at the call's target: followed as code (see
+        // `is_followed_switch_helper`), wherever that code comes from (libgcc's archive, or the
+        // program's own definition, in C, a naked function or assembly, verified on its own
+        // against its source).  Before the program's functions compared as calls: the table
+        // after the call is no return address, so the call cannot be compared as one.
+        if switch_helper_at(job, addr) {
+            return Callee::Internal;
+        }
         // (Also at any further address the image has that function's code under its name:
         // the call is the one the source makes whichever copy it reaches.)
         if let Some(&fid) = (job.env.addr_to_func.get(&addr)).or_else(|| job.env.copies.get(&addr))
@@ -5883,11 +5912,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // Discovery: which function of the source this is, is what is being found out.
                     return Callee::External(format!("?{addr:08x}"));
                 }
-                if has_body
-                    || s.name.starts_with("OUTLINED_FUNCTION_")
-                    || crate::discover::is_anonymous(&s.name)
-                    || is_followed_switch_helper(&s.name)
-                {
+                if has_body || s.name.starts_with("OUTLINED_FUNCTION_") || crate::discover::is_anonymous(&s.name) {
                     Callee::Internal
                 } else {
                     Callee::External(s.name.clone())
