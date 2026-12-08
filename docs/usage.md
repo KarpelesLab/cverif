@@ -152,8 +152,9 @@ the like hold, are answered as the recorded compiler answers them, from tables c
 against GCC 16 and clang 18 to 22 (exact values for those; for later releases a
 built-in or attribute those have is taken to stay). A query cverif cannot answer (a
 name not in its tables, a library function's plain name, which `-fno-builtin` changes,
-a sanitizer feature where no options are recorded, an operand that is itself a macro,
-any query of a compiler not identified) refuses the unit, unless the `#if` does not
+a sanitizer feature where no options are recorded, an operand that is an object-like
+macro of the source's, which GCC expands and clang does not, any query of a compiler not
+identified) refuses the unit, unless the `#if` does not
 depend on it (`X || 1`).
 **A compiler the image does not identify** (a raw image, an ELF file without debug
 information or `.comment`): of the macros that say which compiler built the code or

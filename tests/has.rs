@@ -186,6 +186,18 @@ fn check(image: &Image, src: &Path) -> Report {
     verify(&prog, image, &opts)
 }
 
+/// Like `check`, the source read as `compiler` built it (`--compiler`).
+fn check_as(image: &Image, src: &Path, compiler: Compiler) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.target.compiler = compiler;
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
 fn describe(r: &Report) -> String {
     (r.funcs.iter())
         .map(|f| format!("  {:?} {}: {}\n", f.status, f.name, f.status.detail()))
@@ -354,4 +366,62 @@ fn library_headers_are_read() {
         }
     }
     let _ = std::fs::remove_file(&src);
+}
+
+/// Issue #106: `__has_builtin(__builtin_add_overflow)` asks of a built-in that cverif models
+/// with a macro of its own; the compiler has no such macro, and answers 1 (GCC from 10,
+/// clang).  The unit is read with the built-in (it was refused, "the operand is a
+/// macro"), its binary is proved, and a binary that computes something else is not.  So is
+/// `__has_attribute(__const__)` (`__const__` is a macro of cverif's, a keyword of the
+/// compilers').
+#[test]
+fn a_built_in_cverif_models_with_a_macro_is_answered() {
+    let src = corpus("overflow.c");
+    let wrong = unique("c");
+    std::fs::write(&wrong, "int f(unsigned a, unsigned b) { return a + b <= a; }\n").unwrap();
+    let builds: [(&str, &[&str]); 2] = [
+        ("arm-none-eabi-gcc", &["-mthumb", "-mcpu=cortex-m4"]),
+        ("clang", &["--target=armv7em-none-eabi", "-mthumb", "-mcpu=cortex-m4"]),
+    ];
+    for (cc, flags) in builds {
+        if Command::new(cc).arg("--version").output().is_err() {
+            eprintln!("skipping {cc}: not available");
+            continue;
+        }
+        let image = build(cc, flags, &src);
+        let bad = build(cc, flags, &wrong);
+        let mut as_recorded = vec![None];
+        if cc.contains("gcc") {
+            // KeepKey's GCC 10.2.1 and the GCC 16 of the issue, named with --compiler.
+            as_recorded.extend([Some(Compiler::Gcc(10, 2, 1)), Some(Compiler::Gcc(16, 2, 1))]);
+        }
+        for compiler in as_recorded {
+            let (good, mutant) = match compiler {
+                None => (check(&image, &src), check(&bad, &src)),
+                Some(c) => (check_as(&image, &src, c), check_as(&bad, &src, c)),
+            };
+            assert_eq!(good.funcs.len(), 1, "{cc} {compiler:?}\n{}", describe(&good));
+            assert_eq!(
+                good.funcs[0].status,
+                Status::Proved,
+                "{cc} {compiler:?}\n{}",
+                describe(&good)
+            );
+            assert!(
+                matches!(mutant.funcs[0].status, Status::Mismatch(_)),
+                "{cc} {compiler:?} wrong binary\n{}",
+                describe(&mutant)
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&wrong);
+    let mut gcc = cverif::c::Options::default();
+    gcc.target.compiler = Compiler::Gcc(16, 1, 0);
+    let text = |s: &str| cverif::c::parse_text("t.c", s, &gcc);
+    text("#if __has_attribute(__const__) && __has_builtin(__builtin_mul_overflow)\nint x;\n#else\n#error\n#endif\n")
+        .expect("cverif's own macros are no operands' macros");
+    // A function-like macro of the source is not expanded where no `(` follows: the query
+    // asks of the name (GCC and clang say 1 here).
+    text("#define __builtin_popcount(x) 0\n#if __has_builtin(__builtin_popcount)\nint x;\n#else\n#error\n#endif\n")
+        .expect("a function-like macro is not expanded");
 }

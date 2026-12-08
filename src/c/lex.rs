@@ -441,6 +441,9 @@ pub struct Preprocessor {
     /// Predefined macros whose definition is not known, with what would decide it (see
     /// [`Preprocessor::set_target_queries`]).
     undecided: HashMap<&'static str, &'static str>,
+    /// The definitions of cverif's [`MODEL`] macros: a name still defined so is no macro of
+    /// the compiler's.
+    model: HashMap<Rc<str>, Rc<Macro>>,
 }
 
 /// Macros whose definition depends on which compiler built the unit (`__GNUC__`,
@@ -745,7 +748,14 @@ const PREDEFINED: &str = "\
 #define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_POINTER__ 4\n#define __SIZEOF_SIZE_T__ 4\n#define __CHAR_BIT__ 8\n\
 #define __INT_MAX__ 2147483647\n#define __LONG_MAX__ 2147483647L\n#define __LONG_LONG_MAX__ 9223372036854775807LL\n\
 #define __SIZE_TYPE__ unsigned int\n#define __PTRDIFF_TYPE__ int\n#define __INTPTR_TYPE__ int\n#define __UINTPTR_TYPE__ unsigned int\n\
-#define __INT32_TYPE__ int\n#define __UINT32_TYPE__ unsigned int\n#define __cverif__ 1\n\
+#define __INT32_TYPE__ int\n#define __UINT32_TYPE__ unsigned int\n#define __cverif__ 1\n";
+
+/// cverif's own model of keywords and built-ins as macros (`__inline__`, `__const__`,
+/// `__builtin_add_overflow(a, b, r)`...): the compilers have these as keywords or built-ins,
+/// not as macros, so a query (`__has_builtin(__builtin_add_overflow)`,
+/// `__has_attribute(__const__)`) asks of the name itself, not of what these macros expand to
+/// (see `Preprocessor::model`).
+const MODEL: &str = "\
 #define __inline inline\n#define __inline__ inline\n#define __signed__ signed\n#define __const const\n#define __const__ const\n\
 #define __volatile__ volatile\n#define __restrict restrict\n#define __restrict__ restrict\n#define __extension__\n\
 #define __alignof__ _Alignof\n#define __typeof__ typeof\n#define __asm__ asm\n#define __attribute __attribute__\n\
@@ -785,12 +795,21 @@ impl Preprocessor {
             settled: Default::default(),
             include_paths_complete: false,
             undecided: HashMap::new(),
+            model: HashMap::new(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
+        text.push_str(MODEL);
         text.push_str(target);
         let toks = tokenize(&text, 0)?;
         pp.run(toks.into(), true, None)?;
+        for line in MODEL.lines() {
+            if let Some(name) = line.strip_prefix("#define ").and_then(|l| l.split(['(', ' ']).next())
+                && let Some((k, m)) = pp.macros.get_key_value(name)
+            {
+                pp.model.insert(k.clone(), m.clone());
+            }
+        }
         // (What the predefined text leaves undefined, it does not decide: a macro the target
         // does not know is left out of it, see `set_target_queries`.  -D and -U do decide.)
         pp.settled.clear();
@@ -1602,6 +1621,18 @@ impl Preprocessor {
         })
     }
 
+    /// Whether the operand `a` of a query (`__has_builtin(a)`) is a macro the compiler
+    /// would expand there.  Not one of cverif's own [`MODEL`] macros, which stand for the
+    /// compiler's keywords and built-ins (the compiler has no such macro), and not a
+    /// function-like macro: the operand is followed by `)`, not `(`, so neither GCC (which
+    /// expands the operand) nor clang (which does not) expands it, and the query asks of
+    /// the name itself.
+    fn operand_is_macro(&self, a: &str) -> bool {
+        self.macros
+            .get(a)
+            .is_some_and(|m| !m.func && !self.model.get(a).is_some_and(|own| Rc::ptr_eq(m, own)))
+    }
+
     /// The token that stands for the query `which(inner)` (`__has_builtin(x)`...) at `t`:
     /// a number, or a marker for a nonzero value (`NONZERO`) or for one cverif does not know
     /// (`UNKNOWN`, the reason pushed on `whys`; the `#if` is refused if its value depends
@@ -1612,7 +1643,7 @@ impl Preprocessor {
             [a] => a.ident().map(|s| &**s),
             _ => None,
         };
-        let answer = if arg.is_some_and(|a| self.macros.contains_key(a)) {
+        let answer = if arg.is_some_and(|a| self.operand_is_macro(a)) {
             // GCC expands the operand, clang (but for `__has_attribute`) does not.
             super::has::Answer::Unknown(format!("{which}({}): the operand is a macro", arg.unwrap_or_default()))
         } else if expanded
