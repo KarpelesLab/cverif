@@ -2931,7 +2931,8 @@ fn literal_at<'a>(env: &'a CEnv<'a>, addr: u32) -> Option<&'a [u8]> {
 
 /// Are `c` and `b` pointers to the same string literal?  The source's pointer is where cverif
 /// located the literal; the binary may use any read-only copy of the same bytes (which copy is
-/// used is not something a C program can rely on).
+/// used is not something a C program can rely on), but one in bytes that are no object of the
+/// program (`c::exec::holds_literal`).
 fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
     if ctx.tm.width(c) != 32 || ctx.tm.width(b) != 32 {
         return false;
@@ -2944,7 +2945,7 @@ fn same_literal(ctx: &mut Ctx, job: &Job, c: T, b: T) -> bool {
         && let Some(ba) = ctx.unique_value(b)
         && ca != ba
     {
-        return job.image.read_const(ba as u32, lit.len() as u32) == Some(lit);
+        return job.env.holds_literal(job.image, ba as u32, lit);
     }
     false
 }
@@ -2986,6 +2987,34 @@ fn determinate_part(ctx: &mut Ctx, c: T, b: T) -> Option<(T, T)> {
     kept
 }
 
+/// Compare a pointer `c` the source hands over with the binary's `b`, when `c` points to a
+/// string literal: two different constant addresses of identical read-only string contents
+/// are equal (`same_literal`), and a literal that was not located in the image (a private
+/// object of the source's, `CExec::str_bases`) is wherever the binary's pointer is, if the
+/// bytes there are the literal's rest.  None when `c` is no such pointer.
+fn literal_pointer(ctx: &mut Ctx, job: &Job, cx: &CExec, (c, b): (T, T), what: &str) -> Option<R<()>> {
+    if same_literal(ctx, job, c, b) {
+        return Some(Ok(()));
+    }
+    let (base, off) = ctx.private_split(c)?;
+    let &sid = cx.str_bases.get(&base)?;
+    // A literal that was not located in the image by content search.
+    let lit = &job.env.prog.strings[sid as usize];
+    if let Some(o) = ctx.tm.as_const(off)
+        && let Some(ba) = ctx.unique_value(b)
+        && let Some(rest) = lit.get(o as usize..)
+    {
+        if job.env.holds_literal(job.image, ba as u32, rest) {
+            return Some(Ok(()));
+        }
+        return Some(Err(Stop::Mismatch(
+            format!("{what}: binary passes {ba:#x}, which does not hold the source's string literal"),
+            None,
+        )));
+    }
+    Some(prove_eq(ctx, c, b, what))
+}
+
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
 /// equality this accepts pointers that correspond: the address of a C local against its slot in
 /// the binary's stack frame (the correspondence is fixed the first time it is seen), and string
@@ -3009,36 +3038,13 @@ fn match_value(
         bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     }
-    // Two different constant addresses of identical read-only string contents.
-    if let Some(ca) = ctx.tm.as_const(c)
-        && let Some(lit) = literal_at(job.env, ca as u32)
-        && let Some(ba) = ctx.unique_value(b)
-        && ca != ba
-        && job.image.read_const(ba as u32, lit.len() as u32) == Some(lit)
-    {
-        return Ok(());
+    if let Some(r) = literal_pointer(ctx, job, cx, (c, b), what) {
+        return r;
     }
     let Some((base, off)) = ctx.private_split(c) else {
         bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
         return prove_eq(ctx, c, b, what);
     };
-    if let Some(&sid) = cx.str_bases.get(&base) {
-        // A literal that was not located in the image by content search.
-        let lit = &job.env.prog.strings[sid as usize];
-        if let Some(o) = ctx.tm.as_const(off)
-            && let Some(ba) = ctx.unique_value(b)
-            && let Some(rest) = lit.get(o as usize..)
-        {
-            if job.image.read_const(ba as u32, rest.len() as u32) == Some(rest) {
-                return Ok(());
-            }
-            return Err(Stop::Mismatch(
-                format!("{what}: binary passes {ba:#x}, which does not hold the source's string literal"),
-                None,
-            ));
-        }
-        return prove_eq(ctx, c, b, what);
-    }
     let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
         return prove_eq(ctx, c, b, what);
     };
@@ -6162,7 +6168,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         }
                         for (i, (&(want, _), &got)) in ev.args.iter().zip(&vals).enumerate() {
                             let what = format!("register r{} handed to `{name}` (event #{})", svc_in[i], k + 1);
-                            prove_eq(ctx, want, got, &what)?;
+                            // A pointer to a string literal may be to any copy of its bytes
+                            // that is the program's own, as for every other value the source
+                            // hands over (`literal_pointer`, #116).
+                            match literal_pointer(ctx, job, &cx, (want, got), &what) {
+                                Some(r) => r?,
+                                None => prove_eq(ctx, want, got, &what)?,
+                            }
                         }
                         None
                     }
@@ -7143,7 +7155,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             && let Some(rest) = job.env.prog.strings[sid as usize].get(o as usize..)
                         {
                             // A literal whose bytes are nowhere in the image as the source has them.
-                            if job.image.read_const(ba as u32, rest.len() as u32) != Some(rest) {
+                            if !job.env.holds_literal(job.image, ba as u32, rest) {
                                 return Err(Stop::Mismatch(
                                     format!(
                                         "return value: binary returns {ba:#x}, which does not hold the source's string literal"

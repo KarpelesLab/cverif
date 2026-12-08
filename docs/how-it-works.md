@@ -610,11 +610,19 @@ not `"%s"` alone, a bound the string may not fit, or another length copied is a
 ### String literals
 
 A string literal of the source is located in the image: where an initialised
-pointer of the binary's data points, or else by its bytes, outside the named
-objects. Equal literals may be one object or several (C11 6.4.5p7) and the
-linker merges them, so a pointer to a literal that the source hands over (an
-argument, a result, a byte of memory a callee reads) matches any read-only
-copy of the literal's bytes, terminator included. A copy is not taken inside
+pointer of the binary's data points; or else where the code of the functions
+that use it forms its address, if that singles out one copy of its bytes; or
+else by its bytes, outside the named objects. Equal literals may be one object
+or several (C11 6.4.5p7) and the linker merges them, so a pointer to a literal
+that the source hands over (an argument, a result, a byte of memory a callee
+reads, a register an `svc` hands to its handler) matches any read-only copy of
+the literal's bytes, terminator included, that may be the program's. Bytes the
+image records as coming from a file that gives it no function and no object
+(with a link map, `--symbols`: another program's image linked in as one blob,
+as Trezor's application takes in its kernel) are no object of the program: no
+copy is taken there, and a binary that hands over a pointer there is a
+`MISMATCH`. Without a record of the files, the image does not say where such a
+blob is, and its bytes are read-only bytes like any other. A copy is not taken inside
 another literal's unless the two end together (one is the other's tail, as
 the linker merges strings): `"\x09\x5e\xa7\xb3"` found at the start of a longer
 literal with an embedded null (KeepKey's `zx_isZxApproveLiquid`) would be

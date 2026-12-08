@@ -5304,3 +5304,160 @@ fn stack_protector_fill_mutants() {
         describe(&r)
     );
 }
+
+/// `blob_app.c` compiled by `cc` (its assembly changed by `edit`), linked into an image that
+/// embeds `blob_kernel.c`'s whole image as one input section placed before the application's
+/// code, as Trezor's application embeds the kernel: the image loaded with the link map (which
+/// shows the blob as a file that gives the image no symbol) and without it, and the address
+/// of the kernel's copy of "Assert".
+fn embedded_kernel(cc: &Cc, edit: &dyn Fn(&str, u32) -> String) -> (Image, Image, u32) {
+    let cpu = *cc.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
+    let kelf = unique("elf");
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([cpu, "-mthumb", "-O2", "-w", "-nostdlib", "-Wl,-Ttext=0x20000"])
+        .arg(corpus("blob_kernel.c"))
+        .arg("-o")
+        .arg(&kelf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "kernel: {}", String::from_utf8_lossy(&out.stderr));
+    let kbin = unique("bin");
+    let out = Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&kelf)
+        .arg(&kbin)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "objcopy: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kernel = std::fs::read(&kbin).unwrap();
+    let at = kernel
+        .windows(7)
+        .position(|w| w == b"Assert\0")
+        .expect("the kernel's literal") as u32;
+    // (The blob is placed at 0x8000.)
+    let kernel_copy = 0x8000 + at;
+    let blob = unique("S");
+    std::fs::write(
+        &blob,
+        format!("\t.section .kernel,\"a\"\n\t.incbin \"{}\"\n", kbin.display()),
+    )
+    .unwrap();
+    let script = unique("ld");
+    std::fs::write(
+        &script,
+        "SECTIONS {\n  . = 0x8000;\n  .kernel : { KEEP(*(.kernel)) }\n  .text : { *(.text*) }\n  \
+         .rodata : { *(.rodata*) }\n  .data : { *(.data*) }\n  .bss : { *(.bss*) }\n}\n",
+    )
+    .unwrap();
+    let asm = unique("s");
+    let text = assembly(cc, &corpus("blob_app.c"), &["-O2"]);
+    std::fs::write(&asm, edit(&text, kernel_copy)).unwrap();
+    let (aobj, bobj) = (unique("o"), unique("o"));
+    for (src, obj) in [(&asm, &aobj), (&blob, &bobj)] {
+        let out = Command::new(cc.name)
+            .args(cc.flags)
+            .arg("-c")
+            .arg(src)
+            .arg("-o")
+            .arg(obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let (elf, map) = (unique("elf"), unique("map"));
+    let out = Command::new("arm-none-eabi-gcc")
+        .args([cpu, "-mthumb", "-nostdlib", "-Wl,-e,_start", "-Wl,--no-warn-execstack"])
+        .arg("-T")
+        .arg(&script)
+        .arg(format!("-Wl,-Map={}", map.display()))
+        .arg(&aobj)
+        .arg(&bobj)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&elf).unwrap();
+    let map_text = std::fs::read_to_string(&map).unwrap();
+    let with_map = cverif::inputs::load(&bytes, 0, &[], &[map_text], None).expect("load with the map");
+    let alone = Image::from_elf(&bytes).expect("load ELF");
+    for f in [&kelf, &kbin, &blob, &script, &asm, &aobj, &bobj, &elf, &map] {
+        let _ = std::fs::remove_file(f);
+    }
+    (with_map, alone, kernel_copy)
+}
+
+/// An image that embeds another program holding the same string literal ("Assert") before
+/// the application's own copy (Trezor Safe 5's application, which takes the kernel's image in
+/// as one blob): the literal of the application's source is the application's own copy,
+/// where its code says it is, not the first copy of the bytes in the image, and the pointer
+/// handed to the supervisor call is proved (#116), with GCC and clang, with or without the
+/// link map.  A binary that hands over a pointer to other bytes ("Assort") is a difference,
+/// and so is one that hands over the kernel's copy where the link map shows that copy is in
+/// a file that gives the image nothing of its own (without the map, the image does not say
+/// where the blob is: its bytes are then read-only bytes like any other).
+#[test]
+fn literal_of_a_program_with_another_program_embedded() {
+    let src = corpus("blob_app.c");
+    let gcc_m33 = Cc {
+        name: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m33"],
+    };
+    let clang_m33 = Cc {
+        name: "clang",
+        flags: &["--target=armv8m.main-none-eabi", "-mcpu=cortex-m33", "-mthumb"],
+    };
+    for cc in [&gcc_m33, &GCC_M3, &CLANG_M3, &clang_m33] {
+        if !have(cc) {
+            continue;
+        }
+        let tag = format!("{} {:?}", cc.name, cc.flags);
+        let same = |t: &str, _: u32| t.to_string();
+        let (with_map, alone, _) = embedded_kernel(cc, &same);
+        for (how, image) in [("with the map", &with_map), ("without the map", &alone)] {
+            let r = check(image, &src);
+            for f in ["__assert_impl", "check", "_start"] {
+                assert_eq!(func(&r, f).status, Status::Proved, "{tag} {how}: {f}\n{}", describe(&r));
+            }
+        }
+        // The application's literal changed: the pointer is to other bytes.
+        let other = |t: &str, _: u32| {
+            let e = t
+                .replace("\"Assert\\000\"", "\"Assort\\000\"")
+                .replace(".asciz\t\"Assert\"", ".asciz\t\"Assort\"");
+            assert_ne!(e, t, "no literal in\n{t}");
+            e
+        };
+        let (with_map, alone, _) = embedded_kernel(cc, &other);
+        for (how, image) in [("with the map", &with_map), ("without the map", &alone)] {
+            let r = check(image, &src);
+            let f = func(&r, "__assert_impl");
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{tag} {how}: other bytes\n{}",
+                describe(&r)
+            );
+        }
+        // The kernel's copy handed over instead of the application's.
+        let kernels = |t: &str, k: u32| {
+            let e = (t.replace("\t.word\t.LC0", &format!("\t.word\t{k:#x}")))
+                .replace("\t.long\t.L.str", &format!("\t.long\t{k:#x}"))
+                .replace(":lower16:.L.str", &format!("#{:#x}", k & 0xffff))
+                .replace(":upper16:.L.str", &format!("#{:#x}", k >> 16));
+            assert_ne!(e, t, "no use of the literal in\n{t}");
+            e
+        };
+        let (with_map, _, k) = embedded_kernel(cc, &kernels);
+        let r = check(&with_map, &src);
+        let f = func(&r, "__assert_impl");
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{tag}: the kernel's copy at {k:#x}\n{}",
+            describe(&r)
+        );
+    }
+}

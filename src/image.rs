@@ -809,6 +809,36 @@ impl Image {
         (*start >= seg.addr).then_some(name.as_str())
     }
 
+    /// The address ranges [start, end) whose bytes come from an input file that gives the
+    /// image no function and no object: as far as the image says (link-map contributions,
+    /// ELF `FILE` symbols), a file holding none of the program's code or data, such as
+    /// another program's image linked in as one blob (Trezor's application, whose link takes
+    /// the kernel's whole image as one input section of `kernel.o`).  Bytes there are no
+    /// object of this program's translation units, whatever they hold.  Empty when the image
+    /// records no files.
+    pub(crate) fn foreign_ranges(&self) -> Vec<(u32, u32)> {
+        if self.owners.is_empty() {
+            return Vec::new();
+        }
+        let holders: std::collections::HashSet<&str> = (self.symbols.iter())
+            .filter(|s| matches!(s.kind, SymKind::Func | SymKind::Object))
+            .filter_map(|s| self.owner(s.addr))
+            .collect();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for (i, (start, file)) in self.owners.iter().enumerate() {
+            if holders.contains(file.as_str()) {
+                continue;
+            }
+            let Some(seg) = self.segment_at(*start) else { continue };
+            let seg_end = seg.addr.saturating_add(seg.data.len() as u32);
+            let end = (self.owners.get(i + 1)).map_or(seg_end, |n| n.0.min(seg_end));
+            if end > *start {
+                out.push((*start, end));
+            }
+        }
+        out
+    }
+
     /// All symbols with this name that are functions (or not), locals included.
     pub fn named(&self, name: &str, func: bool) -> impl Iterator<Item = &Symbol> {
         self.symbols

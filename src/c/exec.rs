@@ -25,6 +25,9 @@ pub struct CEnv<'a> {
     pub(crate) split_unsure: Vec<u32>,
     pub func_addr: Vec<Option<u32>>,
     pub str_addr: Vec<Option<u32>>,
+    /// The address ranges of the image whose bytes no object of the program can be
+    /// (`Image::foreign_ranges`): no copy of a string literal is taken there, on either side.
+    pub(crate) foreign: Vec<(u32, u32)>,
     /// Read-only data as the *source* defines it: (address, bytes).
     pub rom: Vec<(u32, Vec<u8>)>,
     /// The address ranges `rom` covers, merged: [start, end).
@@ -248,6 +251,7 @@ impl CEnv<'_> {
             split_unsure,
             func_addr,
             str_addr,
+            foreign,
             rom,
             rom_ranges,
             rom_cover: _,
@@ -300,7 +304,7 @@ impl CEnv<'_> {
         unobservable.sort();
         write!(
             out,
-            "{global_addr:?};{:?};{split_unsure:?};{func_addr:?};{str_addr:?};",
+            "{global_addr:?};{:?};{split_unsure:?};{func_addr:?};{str_addr:?};{foreign:?};",
             sorted(split)
         )?;
         write!(
@@ -2121,7 +2125,55 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Do the bytes at `at` make a copy of string literal `lit` (its bytes, terminator included,
+/// in a read-only segment) that may be the program's: none of them in `foreign` (see
+/// `Image::foreign_ranges`).  A copy inside another program's image linked in as a blob holds
+/// the same bytes by coincidence of the two sources, and is no object of this program: the
+/// program's literal is in storage of its own translation units (C11 6.4.5p6: an array of
+/// static storage duration the implementation makes for the literal; the linker merges such
+/// arrays only with each other), and a pointer to the blob's copy may point where the program
+/// is not even allowed to read (an application's pointer into the kernel's flash).
+pub(crate) fn holds_literal(image: &Image, foreign: &[(u32, u32)], at: u32, lit: &[u8]) -> bool {
+    let end = at as u64 + lit.len() as u64;
+    image.read_const(at, lit.len() as u32) == Some(lit)
+        && !(foreign.iter()).any(|&(s, e)| (s as u64) < end && (at as u64) < e as u64)
+}
+
+/// The source functions whose bodies name a string literal, by the literal's bytes.
+fn literal_users(prog: &Program) -> HashMap<&[u8], Vec<usize>> {
+    fn walk(e: &Expr, out: &mut Vec<u32>) {
+        if let EK::Str(s) = e.kind {
+            out.push(s);
+        }
+        for x in e.children() {
+            walk(x, out);
+        }
+    }
+    let mut users: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (k, f) in prog.funcs.iter().enumerate() {
+        let Some(body) = f.body.as_ref() else { continue };
+        let mut strs = Vec::new();
+        for e in body.exprs() {
+            walk(e, &mut strs);
+        }
+        strs.sort_unstable();
+        strs.dedup();
+        for s in strs {
+            let v = users.entry(&prog.strings[s as usize][..]).or_default();
+            if v.last() != Some(&k) {
+                v.push(k);
+            }
+        }
+    }
+    users
+}
+
 impl<'a> CEnv<'a> {
+    /// `holds_literal` with this environment's foreign ranges.
+    pub(crate) fn holds_literal(&self, image: &Image, at: u32, lit: &[u8]) -> bool {
+        holds_literal(image, &self.foreign, at, lit)
+    }
+
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
         crate::timing::mark("environment: start");
         let binding = bind_symbols(prog, image);
@@ -2176,16 +2228,22 @@ impl<'a> CEnv<'a> {
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
-        // other literal is looked up by content, outside the named objects (an object may hold
-        // the same bytes without being the literal); the comparison of pointer values later
-        // accepts any read-only copy of the same bytes (equal literals may be one object or
-        // several, C11 6.4.5p7, and the linker merges them), so the choice among copies is
-        // immaterial, but for one thing: a copy is not taken inside another literal's copy
-        // unless the two end together (the shorter is the longer's tail, as the linker
-        // merges strings).  Inside, the address would hold two literals that differ after
-        // the shorter one's terminator (`"\x09\x5e\xa7\xb3"` at the start of a longer literal
-        // with the same first bytes, KeepKey's `zx_isZxApproveLiquid`), and a pointer there
-        // could only be compared as the longer.  (So the longer literals are placed first.)
+        // other literal is where the code of the functions that use it forms its address, if
+        // that singles out one copy of its bytes; failing that, it is looked up by content,
+        // outside the named objects (an object may hold the same bytes without being the
+        // literal).  The comparison of pointer values later accepts any read-only copy of the
+        // same bytes (equal literals may be one object or several, C11 6.4.5p7, and the
+        // linker merges them), so the choice among copies is immaterial, but for two things.
+        // A copy is never taken in bytes that are no object of the program
+        // (`holds_literal`: another program's image linked in as a blob, which may hold the
+        // same bytes, #116), and the comparison accepts no copy there either.  And a copy
+        // is not taken inside another literal's copy unless the two end together (the
+        // shorter is the longer's tail, as the linker merges strings).  Inside, the address
+        // would hold two literals that differ after the shorter one's terminator
+        // (`"\x09\x5e\xa7\xb3"` at the start of a longer literal with the same first bytes,
+        // KeepKey's `zx_isZxApproveLiquid`), and a pointer there could only be compared as the
+        // longer.  (So the longer literals are placed first.)
+        let foreign = image.foreign_ranges();
         let mut str_addr: Vec<Option<u32>> = vec![None; prog.strings.len()];
         let mut data_notes: Vec<String> = Vec::new();
         for (i, g) in prog.globals.iter().enumerate() {
@@ -2199,7 +2257,7 @@ impl<'a> CEnv<'a> {
                     continue;
                 };
                 let at = u32::from_le_bytes([ptr[0], ptr[1], ptr[2], ptr[3]]).wrapping_sub(*add as u32);
-                if image.read_const(at, lit.len() as u32) == Some(&lit[..]) {
+                if holds_literal(image, &foreign, at, lit) {
                     str_addr[*sid as usize] = Some(at);
                 } else {
                     data_notes.push(format!(
@@ -2236,6 +2294,11 @@ impl<'a> CEnv<'a> {
         let longest = prog.strings.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
         let mut order: Vec<usize> = (0..prog.strings.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(prog.strings[i].len()));
+        let users = literal_users(prog);
+        // The constant addresses each function's code forms (`constant_accesses`), for the
+        // functions bound to code no other source function is bound to (identical code
+        // folding: whose literals those are is not known); computed when first needed.
+        let mut formed: HashMap<usize, Vec<u32>> = HashMap::new();
         for i in order {
             let lit = &prog.strings[i];
             if str_addr[i].is_some() || lit.is_empty() {
@@ -2252,17 +2315,45 @@ impl<'a> CEnv<'a> {
                 (spans.range(a.saturating_sub(longest)..end))
                     .all(|(&s, ends)| ends.iter().all(|&e| e <= a || s >= end || e == end))
             };
-            str_addr[i] = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
-                let mut from = 0;
-                while let Some(o) = find_bytes(&seg.data[from..], lit) {
-                    let a = seg.addr + (from + o) as u32;
-                    if !in_object(a) && apart(a) {
-                        return Some(a);
-                    }
-                    from += o + 1;
+            let fits = |a: u32| holds_literal(image, &foreign, a, lit) && !in_object(a) && apart(a);
+            // The copies the code of the functions that use the literal forms the address of.
+            // Only a choice among copies the comparison accepts anyway (see above): what the
+            // binary's code does is evidence of where its literal is, never a reason to accept
+            // a copy.
+            let mut hits: Vec<u32> = Vec::new();
+            for &k in users.get(&lit[..]).map_or(&[][..], |v| &v[..]) {
+                let Some(fa) = func_addr.get(k).copied().flatten() else {
+                    continue;
+                };
+                if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
+                    continue;
                 }
-                None
-            });
+                let consts = formed.entry(k).or_insert_with(|| {
+                    let len = image.func_at(fa).map_or(0, |s| s.size);
+                    let (seen, passed, made) = constant_accesses(image, fa & !1, len);
+                    let mut v: Vec<u32> = seen.into_iter().chain(passed).chain(made).collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                });
+                hits.extend(consts.iter().copied().filter(|&a| fits(a)));
+            }
+            hits.sort_unstable();
+            hits.dedup();
+            str_addr[i] = match hits[..] {
+                [a] => Some(a),
+                _ => image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
+                    let mut from = 0;
+                    while let Some(o) = find_bytes(&seg.data[from..], lit) {
+                        let a = seg.addr + (from + o) as u32;
+                        if fits(a) {
+                            return Some(a);
+                        }
+                        from += o + 1;
+                    }
+                    None
+                }),
+            };
             if let Some(a) = str_addr[i] {
                 spans.entry(a).or_default().push(a + n);
             }
@@ -2398,6 +2489,7 @@ impl<'a> CEnv<'a> {
             global_addr,
             func_addr,
             str_addr,
+            foreign,
             rom: Vec::new(),
             rom_ranges: Vec::new(),
             rom_cover: Vec::new(),
@@ -2660,7 +2752,7 @@ impl<'a> CEnv<'a> {
                 continue;
             };
             let at = u32::from_le_bytes([ptr[0], ptr[1], ptr[2], ptr[3]]).wrapping_sub(*add as u32);
-            if image.read_const(at, lit.len() as u32) == Some(&lit[..]) && self.str_addr[*sid as usize] != Some(at) {
+            if self.holds_literal(image, at, lit) && self.str_addr[*sid as usize] != Some(at) {
                 self.str_addr[*sid as usize] = Some(at);
                 self.rom.push((at, lit.to_vec()));
             }
@@ -2697,7 +2789,7 @@ impl<'a> CEnv<'a> {
             let ok = match target {
                 SymRef::Str(s) => {
                     let lit = &self.prog.strings[*s as usize];
-                    image.read_const(w, lit.len() as u32) == Some(&lit[..])
+                    self.holds_literal(image, w, lit)
                 }
                 SymRef::Global(i) => self.global_addr[*i as usize] == Some(w),
                 SymRef::Func(i) => self.func_addr[*i as usize].map(|a| a | 1) == Some(w),
