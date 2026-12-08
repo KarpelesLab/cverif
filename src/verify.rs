@@ -11132,10 +11132,17 @@ fn library_routines(
         }
     }
     let copts = crate::c::Options::for_image(image);
-    run_jobs(&todo, opts.jobs, |addr| library_routine(image, env, opts, &copts, addr))
-        .into_iter()
-        .flatten()
-        .collect()
+    let kept = if todo.is_empty() {
+        None
+    } else {
+        qualified_store(image, opts)
+    };
+    run_jobs(&todo, opts.jobs, |addr| {
+        library_routine(image, env, opts, &copts, addr, kept.as_ref())
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The verdict of the routine at `addr` (see `library_routines`).
@@ -11145,6 +11152,7 @@ fn library_routine(
     opts: &Options,
     copts: &crate::c::Options,
     addr: u32,
+    kept: Option<&crate::cache::Qualified>,
 ) -> Option<FuncOutcome> {
     let known = image.func_at(addr)?;
     let name = known.name.as_str();
@@ -11156,7 +11164,7 @@ fn library_routine(
     }
     let Some(spec) = crate::library::spec(name) else {
         let c = qualify::contract(name)?;
-        let status = match qualify::qualify(image, known.addr, c, QUALIFY_WORK) {
+        let status = match qualified(image, known.addr, &[c], QUALIFY_WORK, kept) {
             Ok(()) => Status::Proved,
             Err(why) => Status::Inconclusive(format!("not proved to meet its contract: {why}")),
         };
@@ -11179,7 +11187,7 @@ fn library_routine(
     let mut unproved = None;
     if opts.ct_spec.is_none() && divides {
         let t0 = Instant::now();
-        let why = (contracts.iter()).find_map(|&c| qualify::qualify(image, known.addr, c, DIVIDE_WORK).err());
+        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, kept).err();
         let Some(why) = why else {
             let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
             o.report.assembly = false;
@@ -11268,12 +11276,7 @@ fn library_routine(
     if !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
         && opts.ct_spec.is_none()
         && !divides
-        && qualify::qualifies(
-            image,
-            known.addr,
-            &qualify::contracts_at(image, known.addr, None),
-            QUALIFY_WORK,
-        )
+        && qualified(image, known.addr, &contracts, QUALIFY_WORK, kept).is_ok()
     {
         r.report.status = Status::Proved;
         r.report.assumes.clear();
@@ -11385,12 +11388,45 @@ fn library_code_of(env: &CEnv, fids: &[u32]) -> HashMap<u32, Vec<u32>> {
 
 /// Work units for proving that a routine of the image meets a library contract (see
 /// `qualify`): bounded in work, not in time, so that the outcome does not depend on the
-/// machine's load.
-const QUALIFY_WORK: u64 = 200_000;
+/// machine's load.  (newlib's `memcpy` for ARMv7-M, 64 bytes an iteration, takes some
+/// 410 000.)
+const QUALIFY_WORK: u64 = 600_000;
 
 /// The same for a division routine (`euclid`): some hundred cut arrivals, each a handful of
 /// small questions.
 const DIVIDE_WORK: u64 = 4_000_000;
+
+/// Where the outcomes of `qualified` are kept across runs: under the cache directory, for
+/// the runs that keep results (see `cache::Qualified`).
+fn qualified_store(image: &Image, opts: &Options) -> Option<crate::cache::Qualified> {
+    match &opts.cache {
+        Some(dir) if opts.dump == 0 && !opts.certify => crate::cache::Qualified::open(dir, image, opts).ok(),
+        _ => None,
+    }
+}
+
+/// Is the routine at `addr` proved to meet each of `contracts` within `work` (see
+/// `qualify`)?  `Err` says why not.  The outcome is taken from `store`, and kept there,
+/// where there is one: it depends on the image and the contracts alone.
+fn qualified(
+    image: &Image,
+    addr: u32,
+    contracts: &[qualify::Contract],
+    work: u64,
+    store: Option<&crate::cache::Qualified>,
+) -> Result<(), String> {
+    if contracts.is_empty() {
+        return Err("no contract".into());
+    }
+    if let Some(kept) = store.and_then(|c| c.get(addr, &contracts, work)) {
+        return kept;
+    }
+    let r = (contracts.iter()).try_for_each(|&c| qualify::qualify(image, addr, c, work));
+    if let Some(c) = store {
+        c.put(addr, &contracts, work, &r);
+    }
+    r
+}
 
 /// Is the code of the program's library function `fid` at every address the image has it
 /// (`at`) proved to meet the contract of the library function of its name (see `qualify`)?
@@ -11402,12 +11438,18 @@ const DIVIDE_WORK: u64 = 4_000_000;
 /// argument the library's contract covers (a call outside it is undefined in the source as
 /// well).  So a caller compared under that meaning does in the binary what the comparison
 /// says, whatever the definition's source is.
-fn library_qualified(prog: &Program, image: &Image, fid: u32, at: &[u32]) -> bool {
+fn library_qualified(
+    prog: &Program,
+    image: &Image,
+    fid: u32,
+    at: &[u32],
+    store: Option<&crate::cache::Qualified>,
+) -> bool {
     let name = &*prog.funcs[fid as usize].name;
     !at.is_empty()
         && at.iter().all(|&a| {
             let contracts = qualify::contracts_at(image, a, Some(name));
-            qualify::qualifies(image, a, &contracts, QUALIFY_WORK)
+            qualified(image, a, &contracts, QUALIFY_WORK, store).is_ok()
         })
 }
 
@@ -11465,6 +11507,11 @@ fn library_outcomes(
         }
         _ => None,
     };
+    let kept = if fids.is_empty() {
+        None
+    } else {
+        qualified_store(image, opts)
+    };
     run_jobs_with(fids, opts.jobs, permits, |fid| {
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
@@ -11479,7 +11526,15 @@ fn library_outcomes(
             }
         };
         // Not proved from the source: the code the binary's calls reach, against the contract.
-        if !outcome.0 && library_qualified(prog, image, fid, code.get(&fid).map_or(&[], |v| v.as_slice())) {
+        if !outcome.0
+            && library_qualified(
+                prog,
+                image,
+                fid,
+                code.get(&fid).map_or(&[], |v| v.as_slice()),
+                kept.as_ref(),
+            )
+        {
             return (true, Vec::new());
         }
         outcome

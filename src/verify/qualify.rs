@@ -29,11 +29,16 @@
 //! * Strlen of `s`: the value `L` returned has `M0[s + L] == 0` and every byte before it
 //!   non-zero (so it is the length, the least such offset); memory is unchanged and nothing
 //!   is stored.  Domain: a zero byte at some `Z >= s` (the string ends before the end of the
-//!   address space).  Loads only of bytes in an aligned word that holds a byte of the
-//!   string, its terminator included: the byte `b` is in the aligned word of some `c >= s`
-//!   with every byte of `[s, c)` non-zero.  (An aligned word never crosses a page or a
-//!   protection region, so such a load cannot fault where the string can be read; what it
-//!   reads past the terminator cannot change the result, which is pinned to `L` above.)
+//!   address space).  Loads only of bytes in an aligned 8-byte block that holds a byte of
+//!   the string, its terminator included: the byte `b` is in the aligned block of some
+//!   `c >= s` with every byte of `[s, c)` non-zero.  (An aligned 8-byte block never crosses a
+//!   protection region: the M-profile MPU's regions are at least 32 bytes, aligned to their
+//!   size on ARMv6-M and ARMv7-M (their subregions too) and to 32 bytes on ARMv8-M, as are
+//!   the SAU's; nor a region of the memory map, nor the end of a memory, whose sizes and
+//!   bases are multiples of far more.  So such a load cannot fault where the string can be
+//!   read, as a doubleword load of a string routine (newlib's `strlen` for ARMv7E-M) relies
+//!   on; what it reads past the terminator cannot change the result, which is pinned to `L`
+//!   above.)
 //!
 //! * Non-secure call (`__gnu_cmse_nonsecure_call`, through which GCC makes a call through a
 //!   `cmse_nonsecure_call` pointer, with the target in r4 and the arguments in r0-r3): every
@@ -77,10 +82,14 @@
 //!   downwards, the moving end a register's value plus a constant (where the iteration's
 //!   stores end, relative to it); a loop that stores nothing leaves memory as at the base;
 //! * facts guessed from the registers (a counter does not pass zero, a pointer does not pass
-//!   an end, the overlaid range stays in `[d, d + n)`; for a string, the bytes before a
-//!   pointer are non-zero and the pointer does not pass the terminator `Z`) are kept where
-//!   they are inductive (Houdini: every fact that fails at the base or after a step is
-//!   dropped, and the step is checked again with the others, until none fails).
+//!   an end, nor with room for another iteration, and stays aligned; the overlaid range
+//!   stays in `[d, d + n)`; for a string, the bytes before a pointer are non-zero, which at
+//!   the terminator `Z` says the pointer does not pass it; a register the iteration loads
+//!   holds what memory holds where a moving register points, a word loaded ahead to be
+//!   tested in the next iteration) are kept where they are inductive (Houdini: every fact
+//!   that fails at the base or after a step is dropped, and the step is checked again with
+//!   the others, until none fails).  A fact about a register the invariant leaves free is
+//!   asked of the register's value in the state at hand.
 //!
 //! Base: at the base arrival the state is the invariant's for `k = 0` (memory compared at a
 //! fresh address, each fact proved).  Step: from every state the invariant describes (the
@@ -96,6 +105,23 @@
 //! proved as the contract asks.  A cut point that no probe path comes back to is not a loop:
 //! the run goes on from the base exactly as it was (no invariant), and a path that does come
 //! back there fails the proof.
+//!
+//! Two refinements change which bases are proved, not what a proof of one is:
+//!
+//! * The arrivals at a cut point (an aligned and an unaligned start of a word loop, the
+//!   exits of an unrolled loop into the next one) are merged into one base where they can
+//!   be (`merge`): registers on which they differ are the first arrival's plus or minus a
+//!   parameter, an unknown; the base's path condition is what every arrival's has, and that
+//!   the state is one of the arrivals' (the rest of each one's condition with the
+//!   parameters at its values).  The base check is made for each arrival, with the
+//!   parameters at its values (registers equal, memory, every fact), under its own path
+//!   condition; the step for every value of the parameters.  So every arrival is in the
+//!   invariant's state, as it would be for a base of its own.  Where the merged base is not
+//!   proved, each arrival is proved alone.
+//! * Where no invariant is found from an arrival, the first iteration is run as it is (every
+//!   path from the arrival, as from any base), and the arrivals after it are bases of their
+//!   own: a first word read with the bytes before the string masked, a word loaded ahead of
+//!   its test.
 //!
 //! Where the guesses are wrong (a loop of another shape, a contract the code does not meet,
 //! too little budget), nothing is proved: the routine is not qualified, and what rests on it
@@ -285,18 +311,20 @@ pub(crate) fn contracts_at(image: &Image, addr: u32, also: Option<&str>) -> Vec<
     out
 }
 
-/// Is the routine at `addr` proved to meet each of `contracts` (see `qualify`)?
-pub(crate) fn qualifies(image: &Image, addr: u32, contracts: &[Contract], work: u64) -> bool {
-    !contracts.is_empty() && contracts.iter().all(|&c| qualify(image, addr, c, work).is_ok())
-}
-
 /// The memory at entry.
 const E0: u32 = 0x3000_0000;
 
+/// The aligned blocks a string routine may read a whole of where it may read a byte (see
+/// the module's documentation): 8 bytes, what a doubleword load (LDRD) reads.
+const BLOCK: u64 = 8;
+
 /// Most paths, instances of loops, and rounds of guessing per instance.
 const MAX_PATHS: usize = 256;
-const MAX_INSTANCES: usize = 16;
+const MAX_INSTANCES: usize = 32;
 const MAX_ROUNDS: usize = 8;
+
+/// The solver's conflicts for a question whether a guessed fact holds (see `fact_holds`).
+const FACT_CONFLICTS: u64 = 10_000;
 
 /// Most instructions of the code read to find its loops.
 const MAX_INSNS: usize = 4096;
@@ -319,7 +347,7 @@ pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -
     {
         return Err("a weak definition the link may replace".into());
     }
-    let heads = loop_heads(image, entry).ok_or("code whose control flow cannot be read")?;
+    let (heads, reach) = loop_heads(image, entry).ok_or("code whose control flow cannot be read")?;
     // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
     let _prof = crate::workprof::begin();
     let mut ctx = Ctx::new(Limits {
@@ -331,6 +359,7 @@ pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -
     ctx.set_budget(work, ctx.max_terms, None);
     let t0 = std::time::Instant::now();
     let mut q = Q::new(ctx, image, entry, heads, contract);
+    q.reach = reach;
     let r = q.run();
     if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
         eprintln!(
@@ -350,7 +379,11 @@ pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -
 /// followed into their callees): where a loop is cut.  None where the flow cannot be read
 /// (a table branch, a jump through a register other than a return, too much code).  Only a
 /// choice of cut points: soundness does not depend on it (see the module's documentation).
-fn loop_heads(image: &Image, entry: u32) -> Option<Vec<u32>> {
+/// With them, the cut points each one reaches (the order instances are proved in, see
+/// `Q::run`: also only a choice).
+type Reach = HashMap<u32, BTreeSet<u32>>;
+
+fn loop_heads(image: &Image, entry: u32) -> Option<(Vec<u32>, Reach)> {
     // Successors of each instruction, read once.
     let mut succ: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut todo = vec![(entry, 0u8)];
@@ -372,13 +405,15 @@ fn loop_heads(image: &Image, entry: u32) -> Option<Vec<u32>> {
         let conditional = it != 0;
         let mut out = Vec::new();
         match insn.op {
+            // (The next instruction first: the search below then enters a loop where the
+            // code falls into it, and cuts it at its top.)
             Op::B { cond, target } => {
-                out.push(target);
                 if cond != Cond::Al || conditional {
                     out.push(next);
                 }
+                out.push(target);
             }
-            Op::Cbz { target, .. } => out.extend([target, next]),
+            Op::Cbz { target, .. } => out.extend([next, target]),
             Op::Bl { target } => {
                 // The callee, which returns to the next instruction.
                 out.extend([target & !1, next]);
@@ -430,7 +465,23 @@ fn loop_heads(image: &Image, entry: u32) -> Option<Vec<u32>> {
             }
         }
     }
-    Some(heads.into_iter().collect())
+    let mut reach = Reach::new();
+    for &h in &heads {
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<u32> = succ.get(&h).cloned().unwrap_or_default();
+        let mut found = BTreeSet::new();
+        while let Some(a) = todo.pop() {
+            if !seen.insert(a) {
+                continue;
+            }
+            if heads.contains(&a) {
+                found.insert(a);
+            }
+            todo.extend(succ.get(&a).into_iter().flatten().copied());
+        }
+        reach.insert(h, found);
+    }
+    Some((heads.into_iter().collect(), reach))
 }
 
 /// Where the run of an exploration starts.
@@ -483,6 +534,14 @@ struct Base {
     accesses: Vec<(T, u8, bool)>,
     /// What the enclosing instances established of every byte of a range.
     foralls: Vec<Forall>,
+    /// For a base that stands for several arrivals at its cut point (see `Q::merge`): each
+    /// arrival, and the values of the base's parameters that make the base that arrival.
+    /// Empty for a base that is an arrival.
+    arrivals: Vec<(Base, HashMap<T, T>)>,
+    /// To be proved on its own, not merged with other arrivals.
+    alone: bool,
+    /// An arrival after one iteration run from an earlier one (see `Q::instance`).
+    peeled: bool,
 }
 
 /// The range of memory a loop's iterations have given their final contents so far, at
@@ -505,6 +564,8 @@ struct Q<'a> {
     image: &'a Image,
     entry: u32,
     heads: Vec<u32>,
+    /// The cut points each cut point reaches (see `loop_heads`).
+    reach: Reach,
     contract: Contract,
     regs0: [T; 16],
     fregs0: [T; 32],
@@ -542,6 +603,7 @@ impl<'a> Q<'a> {
             image,
             entry,
             heads,
+            reach: Reach::new(),
             contract,
             regs0,
             fregs0,
@@ -740,6 +802,13 @@ impl<'a> Q<'a> {
         self.ctx.restart(pc);
         let mut init = image_init(self.image, E0, None);
         self.ctx.mem_read(mem, x, 1, &mut init)
+    }
+
+    /// The `size` bytes at `a` of `mem`, read as the executor reads them under `pc`.
+    fn read_at(&mut self, pc: &[T], mem: &Mem, a: T, size: u8) -> T {
+        self.ctx.restart(pc);
+        let mut init = image_init(self.image, E0, None);
+        self.ctx.mem_read(mem, a, size, &mut init)
     }
 
     /// The contents the contract gives the byte at `x` when the routine returns.
@@ -1104,14 +1173,199 @@ impl<'a> Q<'a> {
         for e in ends {
             self.ends(e, &[], &mut bases)?;
         }
-        while let Some(b) = bases.pop() {
+        while !bases.is_empty() {
             self.instances += 1;
             if self.instances > MAX_INSTANCES {
                 return Err("too many loop instances".into());
             }
+            let b = self.next_base(&mut bases);
             self.instance(b, &mut bases)?;
         }
         Ok(())
+    }
+
+    /// The base to prove next: the arrivals at a cut point that no cut point of another
+    /// pending arrival reaches (so that every arrival there that the pending ones lead to is
+    /// known), merged into one where they can be (see `merge`).  Where every cut point is
+    /// reached by another (loops within loops), those at the first.  (Only an order and a
+    /// grouping: every arrival is proved, alone or as an instance of the merged base.)
+    fn next_base(&mut self, bases: &mut Vec<Base>) -> Base {
+        let pending: BTreeSet<u32> = bases.iter().map(|b| b.head).collect();
+        let first = (pending.iter().copied())
+            .find(|&h| (pending.iter()).all(|&o| o == h || !self.reach.get(&o).is_some_and(|r| r.contains(&h))))
+            .unwrap_or_else(|| *pending.iter().next().expect("a base"));
+        if let Some(i) = bases.iter().position(|b| b.head == first && b.alone) {
+            return bases.remove(i);
+        }
+        let mut group = Vec::new();
+        let mut i = 0;
+        while i < bases.len() {
+            if bases[i].head == first {
+                group.push(bases.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if group.len() == 1 {
+            return group.pop().expect("a base");
+        }
+        match self.merge(&group) {
+            Some((mut g, maps)) => {
+                g.arrivals = group.into_iter().zip(maps).collect();
+                g
+            }
+            None => {
+                if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+                    eprintln!("qualify: {} arrivals at {first:#x} not merged", group.len());
+                }
+                let mut group = group;
+                for b in group.iter_mut() {
+                    b.alone = true;
+                }
+                let b = group.remove(0);
+                bases.extend(group);
+                b
+            }
+        }
+    }
+
+    /// One base that every arrival of `group` (at the same cut point) is an instance of:
+    /// registers on which the arrivals differ are a value of the first arrival plus or
+    /// minus a parameter (a fresh unknown, one per group of registers that differ by the
+    /// same terms, as terms or proved under each arrival's path condition: a pointer into
+    /// each block and a count of what is left move together), the path condition the
+    /// conditions every arrival has and the disjunction, over the arrivals, of the rest of
+    /// its condition with the parameters at its values, the memory the first's.  With it,
+    /// the parameters' values for each arrival.
+    ///
+    /// Nothing is assumed of it: the induction from a merged base proves, for each arrival,
+    /// that the arrival is the base's state at iteration zero with the parameters given
+    /// those values (registers equal, memory as the invariant's, every fact), under the
+    /// arrival's own path condition (which implies the base's: its conjuncts are the common
+    /// ones and its own disjunct); and the step is proved for every value of the parameters
+    /// (they are unknowns) the base's path condition allows.  So every arrival is in the
+    /// invariant's state, as for a base of its own (see `induct`).
+    fn merge(&mut self, group: &[Base]) -> Option<(Base, Vec<HashMap<T, T>>)> {
+        let b1 = &group[0];
+        let same_mem = |a: &Mem, b: &Mem| {
+            let same_writes = |x: &[Write], y: &[Write]| {
+                x.len() == y.len()
+                    && x.iter().zip(y).all(|(p, q)| {
+                        (p.addr, p.size, p.val, p.guard, p.havoc, p.float)
+                            == (q.addr, q.size, q.val, q.guard, q.havoc, q.float)
+                    })
+            };
+            a.epoch == b.epoch
+                && a.exposed.is_empty()
+                && b.exposed.is_empty()
+                && a.fill.is_none()
+                && b.fill.is_none()
+                && a.private_stores == b.private_stores
+                && a.private.len() == b.private.len()
+                && (a.private.iter()).all(|(k, v)| b.private.get(k).is_some_and(|w| same_writes(v, w)))
+        };
+        for b in &group[1..] {
+            if b.regs[13] != b1.regs[13]
+                || b.fregs != b1.fregs
+                || !same_mem(&b.mem, &b1.mem)
+                || b.foralls.len() != b1.foralls.len()
+                || (b.foralls.iter().zip(&b1.foralls)).any(|(x, y)| (x.var, x.body) != (y.var, y.body))
+            {
+                return None;
+            }
+        }
+        let mut regs = b1.regs;
+        // (Per group of registers: the parameter and its value for each arrival.)
+        let mut params: Vec<(T, Vec<T>)> = Vec::new();
+        for i in 0..15 {
+            if i == 13 {
+                continue;
+            }
+            let diffs: Vec<T> = (group[1..].iter())
+                .map(|b| self.ctx.tm.sub(b.regs[i], b1.regs[i]))
+                .collect();
+            if diffs.iter().all(|&t| self.ctx.tm.as_const(t) == Some(0)) {
+                continue;
+            }
+            // (The same differences, or their negations, for every arrival: as terms, or
+            // proved under the arrival's path condition.)
+            let mut found = None;
+            'groups: for (g, (_, d)) in params.iter().enumerate() {
+                for plus in [true, false] {
+                    let mut all = true;
+                    for (j, b) in group[1..].iter().enumerate() {
+                        let want = if plus { d[j] } else { self.ctx.tm.neg(d[j]) };
+                        if want != diffs[j] {
+                            let e = self.ctx.tm.eq(want, diffs[j]);
+                            if self.ctx.tm.as_const(e) == Some(0) || !self.prove(&b.pc, e) {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all {
+                        found = Some((g, plus));
+                        break 'groups;
+                    }
+                }
+            }
+            if let Some((g, plus)) = found {
+                let p = params[g].0;
+                regs[i] = if plus {
+                    self.ctx.tm.add(b1.regs[i], p)
+                } else {
+                    self.ctx.tm.sub(b1.regs[i], p)
+                };
+            } else {
+                let p = self.sym("p", 32);
+                regs[i] = self.ctx.tm.add(b1.regs[i], p);
+                params.push((p, diffs));
+            }
+        }
+        // (The first arrival: every parameter zero.)
+        let zero = self.k32(0);
+        let mut maps = vec![params.iter().map(|(p, _)| (*p, zero)).collect::<HashMap<T, T>>()];
+        for j in 0..group.len() - 1 {
+            maps.push(params.iter().map(|(p, d)| (*p, d[j])).collect());
+        }
+        let common: std::collections::HashSet<T> = (group[1..].iter()).fold(
+            b1.pc.iter().copied().collect(),
+            |acc: std::collections::HashSet<T>, b| {
+                let other: std::collections::HashSet<T> = b.pc.iter().copied().collect();
+                acc.intersection(&other).copied().collect()
+            },
+        );
+        let mut pc: Vec<T> = b1.pc.iter().copied().filter(|t| common.contains(t)).collect();
+        // (And that the state is one of the arrivals': the rest of its path condition, with
+        // the parameters at their values for it.)
+        let mut any = self.ctx.tm.fals();
+        for (b, map) in group.iter().zip(&maps) {
+            let mut one = self.ctx.tm.tru();
+            for &t in b.pc.iter().filter(|t| !common.contains(t)) {
+                one = self.ctx.tm.and(one, t);
+            }
+            let mut kv: Vec<(T, T)> = map.iter().map(|(&p, &v)| (p, v)).collect();
+            kv.sort_unstable();
+            for (p, v) in kv {
+                let e = self.ctx.tm.eq(p, v);
+                one = self.ctx.tm.and(one, e);
+            }
+            any = self.ctx.tm.or(any, one);
+        }
+        pc.push(any);
+        let g = Base {
+            head: b1.head,
+            regs,
+            fregs: b1.fregs,
+            mem: b1.mem.clone(),
+            pc,
+            accesses: Vec::new(),
+            foralls: b1.foralls.clone(),
+            arrivals: Vec::new(),
+            alone: false,
+            peeled: group.iter().any(|b| b.peeled),
+        };
+        Some((g, maps))
     }
 
     /// The obligations of a path's end that is not an arrival at its own instance's cut
@@ -1129,6 +1383,9 @@ impl<'a> Q<'a> {
                     pc: e.pc,
                     accesses: e.accesses,
                     foralls: foralls.to_vec(),
+                    arrivals: Vec::new(),
+                    alone: false,
+                    peeled: false,
                 });
                 Ok(())
             }
@@ -1160,12 +1417,12 @@ impl<'a> Q<'a> {
             // (A load of a block's own bytes is asked about first, as such: the question is
             // smaller than that of the aligned words around them.)
             let mut proved = false;
-            // (A load of a string within one aligned word, from a byte every byte before
+            // (A load of a string within one aligned block, from a byte every byte before
             // which is non-zero: the per-byte rule above with the load's first byte for `c`,
             // asked in this form first, which spares the solver the arithmetic of `max`.)
             if !proved && !write && self.contract == Contract::Strlen {
                 let s0 = r[0];
-                let m = self.k32(!3u64 & 0xffff_ffff);
+                let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
                 let last = self.ctx.tm.add_const(a, size as u64 - 1);
                 let (wa, wl) = (self.ctx.tm.and(a, m), self.ctx.tm.and(last, m));
                 let same = self.ctx.tm.eq(wa, wl);
@@ -1209,11 +1466,11 @@ impl<'a> Q<'a> {
                         | (Contract::Strlen, true)
                         | (Contract::NsCall | Contract::Divide { .. }, _) => self.ctx.tm.fals(),
                         (Contract::Strlen, false) => {
-                            // c = max(s, w) is in b's aligned word, and every byte of [s, c) is
-                            // non-zero.
+                            // c = max(s, w) is in b's aligned block, and every byte of [s, c)
+                            // is non-zero.
                             every = true;
                             let s0 = r[0];
-                            let m = self.k32(!3u64 & 0xffff_ffff);
+                            let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
                             let w = self.ctx.tm.and(b, m);
                             let before = self.ctx.tm.ult(w, s0);
                             let c = self.ctx.tm.ite(before, s0, w);
@@ -1328,7 +1585,13 @@ impl<'a> Q<'a> {
             tag: tag.clone(),
         };
         let probe = self.explore(&start, &b.pc, Some(b.head))?;
-        let Some(second) = probe.into_iter().find(|e| e.event == Event::Cut(b.head)) else {
+        let second = probe.into_iter().find(|e| e.event == Event::Cut(b.head));
+        if !b.arrivals.is_empty() && second.is_none() {
+            // Not a loop: each arrival goes on as it was.
+            bases.extend(b.arrivals.into_iter().map(|(a, _)| Base { alone: true, ..a }));
+            return Ok(());
+        }
+        let Some(second) = second else {
             // Not a loop on any path: the run goes on from the base as it was.
             let ends = self.explore(&start, &b.pc, None)?;
             for e in ends {
@@ -1341,10 +1604,42 @@ impl<'a> Q<'a> {
         };
         let mut last = String::from("no invariant found");
         for ov in self.overlays(&b, &second) {
+            let before = bases.len();
             match self.induct(&b, &second, ov, bases) {
                 Ok(()) => return Ok(()),
-                Err(e) => last = e,
+                Err(e) => {
+                    bases.truncate(before);
+                    last = e
+                }
             }
+        }
+        if !b.arrivals.is_empty() && self.budget().is_ok() {
+            if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+                eprintln!(
+                    "qualify: merged base at {:#x} ({} arrivals) not proved: {last}",
+                    b.head,
+                    b.arrivals.len()
+                );
+            }
+            // No invariant for the arrivals together: each on its own.
+            bases.extend(b.arrivals.into_iter().map(|(a, _)| Base { alone: true, ..a }));
+            return Ok(());
+        }
+        if !b.peeled && self.budget().is_ok() {
+            // No invariant from this arrival (the first iteration is not as the others: a
+            // first word read with the bytes before the string masked, a value the loop
+            // loads ahead not yet loaded): the first iteration run as it is, every path to
+            // its end, and the arrivals after it proved as bases of their own.  (Every path
+            // from the base is explored as from any base.)
+            let before = bases.len();
+            let ends = self.explore(&start, &b.pc, None)?;
+            for e in ends {
+                self.ends(e, &b.foralls, bases)?;
+            }
+            for n in bases[before..].iter_mut() {
+                n.peeled |= n.head == b.head;
+            }
+            return Ok(());
         }
         Err(format!("loop at {:#x}: {last}", b.head))
     }
@@ -1383,7 +1678,7 @@ impl<'a> Q<'a> {
         let bytes: u64 = writes.iter().map(|w| w.size as u64).sum();
         let deltas = self.deltas(b, second);
         let mut out = Vec::new();
-        for (r, dl) in deltas.iter().enumerate().take(13) {
+        for (r, dl) in deltas.iter().enumerate().take(15).filter(|(r, _)| *r != 13) {
             let Some(dl) = *dl else { continue };
             let signed = dl as u32 as i32 as i64;
             if signed == 0 || signed.unsigned_abs() != bytes {
@@ -1459,6 +1754,12 @@ impl<'a> Q<'a> {
     }
 
     /// `t` with the iteration count `k` replaced by `by`.
+    /// `t` with the substitution `sub`.
+    fn subst(&mut self, t: T, sub: &HashMap<T, T>) -> T {
+        let mut memo = HashMap::new();
+        self.ctx.tm.subst_deep(t, sub, &mut memo)
+    }
+
     fn at_k(&mut self, t: T, k: T, by: T) -> T {
         let mut map = HashMap::new();
         map.insert(k, by);
@@ -1518,7 +1819,7 @@ impl<'a> Q<'a> {
         // Candidate facts.
         let mut facts: Vec<Fact> = Vec::new();
         let mut no_wrap: Vec<u64> = Vec::new();
-        for i in 0..13 {
+        for i in (0..15).filter(|&i| i != 13) {
             let Some(dl) = deltas[i] else { continue };
             let sd = dl as u32 as i32 as i64;
             if sd == 0 {
@@ -1532,7 +1833,13 @@ impl<'a> Q<'a> {
             // not wrapping (below): the distances are offsets, which the solver compares with
             // less work than the 64-bit sums they stand for.
             let m = sd.unsigned_abs();
-            let gone = self.ctx.tm.scale(k, m);
+            // A pointer stays aligned as it was: the low bits the step keeps are zero.
+            for align in [4u32, 8] {
+                if m.is_multiple_of(align as u64) {
+                    let f = self.aligned(regs[i], align);
+                    facts.push(Fact::Plain(f));
+                }
+            }
             if m > 1 && !no_wrap.contains(&m) {
                 no_wrap.push(m);
                 let most = self.k32(0xffff_ffff / m);
@@ -1547,17 +1854,41 @@ impl<'a> Q<'a> {
             ends.push(zero);
             ends.sort_unstable();
             ends.dedup();
-            for e in ends {
-                if e == b.regs[i] {
-                    continue;
-                }
-                let room = if sd > 0 {
-                    self.ctx.tm.sub(e, b.regs[i])
+            // The distance is from the register's value at the base; for a merged base (see
+            // `merge`), from its value at each arrival (the parameters at their values for
+            // it): the arrival where the loop has least done is the one whose facts hold at
+            // every other.
+            let mut from: Vec<T> = vec![b.regs[i]];
+            for (_, map) in &b.arrivals {
+                let mut memo = HashMap::new();
+                from.push(self.ctx.tm.subst_deep(b.regs[i], map, &mut memo));
+            }
+            from.sort_unstable();
+            from.dedup();
+            for f in from {
+                let gone = if sd > 0 {
+                    self.ctx.tm.sub(regs[i], f)
                 } else {
-                    self.ctx.tm.sub(b.regs[i], e)
+                    self.ctx.tm.sub(f, regs[i])
                 };
-                facts.push(Fact::Plain(self.ctx.tm.ule(gone, room)));
-                facts.push(Fact::Plain(self.ctx.tm.ult(gone, room)));
+                for &e in &ends {
+                    if e == f {
+                        continue;
+                    }
+                    let room = if sd > 0 {
+                        self.ctx.tm.sub(e, f)
+                    } else {
+                        self.ctx.tm.sub(f, e)
+                    };
+                    facts.push(Fact::Plain(self.ctx.tm.ule(gone, room)));
+                    facts.push(Fact::Plain(self.ctx.tm.ult(gone, room)));
+                    // (Room for another iteration: where the test at the loop's bottom leaves
+                    // a margin, a count of bytes left that is not a multiple of the step.)
+                    let next = self.ctx.tm.add_const(gone, m);
+                    let fits = self.ctx.tm.ule(next, room);
+                    let no_wrap = self.ctx.tm.ule(gone, next);
+                    facts.push(Fact::Plain(self.ctx.tm.and(no_wrap, fits)));
+                }
             }
         }
         if let Some(o) = overlay {
@@ -1567,23 +1898,54 @@ impl<'a> Q<'a> {
                 facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[n])));
             }
         }
-        if let (Contract::Strlen, Some(z)) = (self.contract, self.zero) {
-            // The bytes before a moving end are non-zero, and the end does not pass the
-            // terminator; the end where the iteration's loads end, relative to a register.
+        if self.contract == Contract::Strlen {
+            // The bytes before a moving end are non-zero (and so the end does not pass the
+            // terminator); the end where the iteration's loads end, relative to a register.
             let loads: Vec<(T, u8)> = (second.accesses.iter())
                 .filter(|a| !a.2 && self.ctx.region(a.0).is_none())
                 .map(|a| (a.0, a.1))
                 .collect();
-            for i in 0..13 {
-                let Some(dl) = deltas[i] else { continue };
-                if dl == 0 || (dl as u32 as i32) < 0 {
-                    continue;
-                }
+            // (The registers the loads are at constant offsets from, where there are some:
+            // a count moving with the pointer says the same things, at the cost of more
+            // questions.)
+            let moving: Vec<usize> = ((0..15).filter(|&i| i != 13))
+                .filter(|&i| matches!(deltas[i], Some(dl) if dl != 0 && (dl as u32 as i32) > 0))
+                .collect();
+            let pointers: Vec<usize> = (moving.iter().copied())
+                .filter(|&i| {
+                    !loads.is_empty()
+                        && (loads.iter()).all(|&(a, _)| self.ctx.tm.const_diff(a, second.regs[i]).is_some())
+                })
+                .collect();
+            let regs_used = if pointers.is_empty() { moving } else { pointers };
+            for i in regs_used {
                 let mut offs: Vec<T> = Vec::new();
                 for &(a, size) in &loads {
                     let end = self.ctx.tm.add_const(a, size as u64);
                     offs.push(self.ctx.tm.sub(end, second.regs[i]));
                     offs.push(self.ctx.tm.sub(a, second.regs[i]));
+                }
+                // (Of constant offsets, the greatest end and the greatest start: every byte
+                // the iteration loaded, or all but the last load, which the code may test in
+                // the next iteration.  The others say less, and each costs questions.)
+                let consts: Vec<i64> = (offs.iter())
+                    .filter_map(|&t| self.ctx.tm.as_const(t).map(|c| c as u32 as i32 as i64))
+                    .collect();
+                if consts.len() == offs.len() && !consts.is_empty() {
+                    let mut ends = Vec::new();
+                    let mut starts = Vec::new();
+                    for &(a, size) in &loads {
+                        let e = self.ctx.tm.add_const(a, size as u64);
+                        let e = self.ctx.tm.sub(e, second.regs[i]);
+                        let st = self.ctx.tm.sub(a, second.regs[i]);
+                        ends.extend(self.ctx.tm.as_const(e).map(|c| c as u32 as i32 as i64));
+                        starts.extend(self.ctx.tm.as_const(st).map(|c| c as u32 as i32 as i64));
+                    }
+                    offs = [ends.iter().max(), starts.iter().max()]
+                        .into_iter()
+                        .flatten()
+                        .map(|&c| self.ctx.tm.konst(32, c as u64))
+                        .collect();
                 }
                 offs.sort_unstable();
                 offs.dedup();
@@ -1592,8 +1954,41 @@ impl<'a> Q<'a> {
                     let upto = self.ctx.tm.sub(hi, r0[0]);
                     let o = self.sym("o", 32);
                     let body = self.nonzero_before(o, upto);
+                    // (That the end does not pass the terminator is this one's instance at
+                    // the terminator, which every question is given: see `instances_at_zero`.)
                     facts.push(Fact::Every(Forall { var: o, body }));
-                    facts.push(Fact::Plain(self.ctx.tm.ule(upto, z)));
+                }
+            }
+        }
+        // A register the iteration sets anew from memory (a word loaded ahead, to be tested
+        // in the next iteration): it holds what memory holds where a register the loop moves
+        // points, as the probe's iteration left it.  (A statement about the free register's
+        // value, checked as every fact is, with that value substituted: see `fact_holds`.)
+        let memk = self.overlay_mem(&b.mem, overlay);
+        for i in (0..15).filter(|&i| i != 13) {
+            if deltas[i].is_some() {
+                continue;
+            }
+            for &(a, size, write) in &second.accesses {
+                if write || self.ctx.region(a).is_some() || size > 4 {
+                    continue;
+                }
+                let v = self.read_at(&second.pc, &second.mem, a, size);
+                let v = self.ctx.tm.zext(v, 32);
+                if v != second.regs[i] {
+                    continue;
+                }
+                for j in (0..15).filter(|&i| i != 13) {
+                    if !matches!(deltas[j], Some(dl) if dl != 0) {
+                        continue;
+                    }
+                    let Some(c) = self.ctx.tm.const_diff(a, second.regs[j]) else {
+                        continue;
+                    };
+                    let at = self.ctx.tm.add_const(regs[j], c);
+                    let w = self.read_at(&b.pc, &memk, at, size);
+                    let w = self.ctx.tm.zext(w, 32);
+                    facts.push(Fact::Plain(self.ctx.tm.eq(regs[i], w)));
                 }
             }
         }
@@ -1605,19 +2000,83 @@ impl<'a> Q<'a> {
                 })
                 .collect()
         };
-        // Base: the arrival is the invariant's state at k = 0.
-        let ov0 = overlay.map(|o| Overlay {
-            lo: self.at_k(o.lo, k, zero),
-            hi: self.at_k(o.hi, k, zero),
-        });
-        let mem0 = self.overlay_mem(&b.mem, ov0);
-        let extra = self.instances_at_zero(&b.foralls);
-        if !self.same_memory(&b.pc, &extra, &b.mem, Some(&mem0)) {
-            return Err("memory at the loop's first arrival is not the invariant's".into());
+        // Base: the arrival is the invariant's state at k = 0 (each arrival, for a merged
+        // base, with the parameters at their values for it: see `merge`).
+        let mut alive = facts;
+        let single = [(b, HashMap::new())];
+        let arrivals: Vec<(&Base, &HashMap<T, T>)> = if b.arrivals.is_empty() {
+            single.iter().map(|(a, m)| (*a, m)).collect()
+        } else {
+            b.arrivals.iter().map(|(a, m)| (a, m)).collect()
+        };
+        for (a, map) in arrivals {
+            let mut sub = map.clone();
+            sub.insert(k, zero);
+            let mut memo = HashMap::new();
+            let mut subst = |q: &mut Self, t: T| q.ctx.tm.subst_deep(t, &sub, &mut memo);
+            if !map.is_empty() {
+                for i in 0..15 {
+                    let want = subst(self, b.regs[i]);
+                    if want != a.regs[i] {
+                        let g = self.ctx.tm.eq(want, a.regs[i]);
+                        if !self.prove(&a.pc, g) {
+                            return Err(format!("r{i} at an arrival is not the merged base's"));
+                        }
+                    }
+                }
+            }
+            let ov0 = overlay.map(|o| Overlay {
+                lo: subst(self, o.lo),
+                hi: subst(self, o.hi),
+            });
+            let mem0 = self.overlay_mem(&b.mem, ov0);
+            let extra = self.instances_at_zero(&a.foralls);
+            if !self.same_memory(&a.pc, &extra, &a.mem, Some(&mem0)) {
+                return Err("memory at the loop's first arrival is not the invariant's".into());
+            }
+            // (Each fact with the parameters at their values for the arrival, kept where it
+            // holds there.)
+            let at_arrival: Vec<Fact> = (alive.iter())
+                .map(|f| match *f {
+                    Fact::Plain(t) => Fact::Plain(subst(self, t)),
+                    Fact::Every(fa) => Fact::Every(Forall {
+                        var: fa.var,
+                        body: subst(self, fa.body),
+                    }),
+                })
+                .collect();
+            // (And the registers the invariant leaves free, by their values at the arrival.)
+            let mut free = HashMap::new();
+            for i in 0..15 {
+                if !fixed[i] {
+                    free.insert(regs[i], a.regs[i]);
+                }
+            }
+            let holds = self.facts_mask(&a.pc, &a.accesses, &a.foralls, &at_arrival, &free);
+            alive = alive.into_iter().zip(holds).filter(|p| p.1).map(|p| p.0).collect();
         }
-        let mut alive = self.facts_holding(&b.pc, &b.accesses, &b.foralls, facts, k, zero);
+        if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+            eprintln!(
+                "qualify: base at {:#x} ({} arrivals): {} facts hold",
+                b.head,
+                b.arrivals.len(),
+                alive.len()
+            );
+            for (i, r) in regs.iter().enumerate() {
+                eprintln!(
+                    "  r{i} = {}",
+                    self.ctx.tm.show(*r).chars().take(200).collect::<String>()
+                );
+            }
+            for f in &alive {
+                let t = match f {
+                    Fact::Plain(t) => *t,
+                    Fact::Every(a) => a.body,
+                };
+                eprintln!("  fact {}", self.ctx.tm.show(t).chars().take(300).collect::<String>());
+            }
+        }
         // The state at iteration k.
-        let memk = self.overlay_mem(&b.mem, overlay);
         let ov1 = overlay.map(|o| Overlay {
             lo: self.at_k(o.lo, k, k1),
             hi: self.at_k(o.hi, k, k1),
@@ -1677,9 +2136,17 @@ impl<'a> Q<'a> {
                 if !self.same_memory(&e.pc, &extra, &e.mem, Some(&mem1)) {
                     return Err("memory after an iteration is not the invariant's".into());
                 }
-                // The facts at k + 1.
+                // The facts at k + 1 (the registers the invariant leaves free, by their
+                // values after the iteration).
+                let mut sub = HashMap::new();
+                sub.insert(k, k1);
+                for i in 0..15 {
+                    if !fixed[i] {
+                        sub.insert(regs[i], e.regs[i]);
+                    }
+                }
                 let before = alive.len();
-                alive = self.facts_holding(&e.pc, &e.accesses, &known, alive, k, k1);
+                alive = self.facts_holding(&e.pc, &e.accesses, &known, alive, &sub);
                 dropped |= alive.len() != before;
             }
             if dropped {
@@ -1717,51 +2184,74 @@ impl<'a> Q<'a> {
         accesses: &[(T, u8, bool)],
         known: &[Forall],
         facts: Vec<Fact>,
-        k: T,
-        at: T,
+        sub: &HashMap<T, T>,
     ) -> Vec<Fact> {
+        let holds = self.facts_mask(pc, accesses, known, &facts, sub);
+        facts.into_iter().zip(holds).filter(|p| p.1).map(|p| p.0).collect()
+    }
+
+    /// Which of `facts` hold (see `facts_holding`).
+    fn facts_mask(
+        &mut self,
+        pc: &[T],
+        accesses: &[(T, u8, bool)],
+        known: &[Forall],
+        facts: &[Fact],
+        sub: &HashMap<T, T>,
+    ) -> Vec<bool> {
         let mut out = Vec::new();
         let mut models: Vec<Box<crate::term::Env>> = Vec::new();
-        'facts: for f in facts {
+        'facts: for &f in facts {
             if let Fact::Plain(t) = f {
-                let g = self.at_k(t, k, at);
+                let g = self.subst(t, sub);
                 for m in &models {
                     let mut memo = HashMap::new();
                     if self.ctx.tm.eval(g, m, &mut memo) & 1 == 0 {
+                        out.push(false);
                         continue 'facts;
                     }
                 }
             }
-            match self.fact_holds(pc, accesses, known, f, k, at) {
-                Ok(()) => out.push(f),
-                Err(Some(m)) if matches!(f, Fact::Plain(_)) => models.push(m),
-                Err(_) => {}
+            match self.fact_holds(pc, accesses, known, f, sub) {
+                Ok(()) => out.push(true),
+                Err(Some(m)) if matches!(f, Fact::Plain(_)) => {
+                    models.push(m);
+                    out.push(false)
+                }
+                Err(_) => out.push(false),
             }
         }
         out
     }
 
-    /// Does fact `f` (of iteration count `k`) hold with `k` replaced by `at`, under `pc`
-    /// and the instances of `known` at the terminator and at the goal's variable?
+    /// Does fact `f` hold with the substitution `sub` (of the iteration count, and of the
+    /// registers the invariant leaves free, by their values in the state the fact is asked
+    /// of), under `pc` and the instances of `known` at the terminator and at the goal's
+    /// variable?
     fn fact_holds(
         &mut self,
         pc: &[T],
         accesses: &[(T, u8, bool)],
         known: &[Forall],
         f: Fact,
-        k: T,
-        at: T,
+        sub: &HashMap<T, T>,
     ) -> Result<(), Option<Box<crate::term::Env>>> {
         let mut a = pc.to_vec();
         a.extend(self.instances_at_zero(known));
         match f {
             Fact::Plain(t) => {
-                let g = self.at_k(t, k, at);
-                self.check(&a, g)
+                let g = self.subst(t, sub);
+                // (A guess the solver does not settle with a short search is dropped: a
+                // fact only helps where it is cheap to keep.)
+                let full = self.ctx.prover.budget;
+                self.ctx.prover.budget = full.min(FACT_CONFLICTS);
+                let r = self.check(&a, g);
+                self.ctx.prover.budget = full;
+                r
             }
             Fact::Every(fa) => {
                 let o = self.sym("o", 32);
-                let body = self.at_k(fa.body, k, at);
+                let body = self.subst(fa.body, sub);
                 let mut map = HashMap::new();
                 map.insert(fa.var, o);
                 let mut memo = HashMap::new();

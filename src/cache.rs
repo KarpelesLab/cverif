@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 299;
+const FORMAT: u32 = 300;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -649,6 +649,92 @@ impl Contracts {
         }
         o.push_str("end\n");
         let path = self.path(fid, aliasing);
+        // (Written under another name first: another run may be reading.)
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, o).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Whether routines of an image are proved to meet library contracts (`verify::qualify`),
+/// kept across runs: the proof is of the code at an address of the image against a
+/// contract, and depends on nothing of the source.  The key covers the tool and the options
+/// (see `tool`), the image as a whole (every byte of every segment, the symbols, what the
+/// loader found out about it and the core it is for: the code a routine calls, the literals
+/// it loads and the instructions the core has are all in it), the routine's address and the
+/// contracts, and the work allowed.  The proof is bounded in work, not in time: its outcome
+/// does not depend on the clock.
+pub(crate) struct Qualified {
+    dir: PathBuf,
+    base: Digest,
+}
+
+impl Qualified {
+    pub(crate) fn open(dir: &std::path::Path, image: &Image, opts: &Options) -> std::io::Result<Qualified> {
+        std::fs::create_dir_all(dir)?;
+        let mut base = tool(opts)?;
+        base.bytes(b"qualified routines");
+        base.debug(&(
+            image.profile,
+            image.hard_float,
+            image.relocatable,
+            &image.meta.weak_funcs,
+        ));
+        let mut syms: Vec<String> = image.symbols.iter().map(|s| format!("{s:?}")).collect();
+        syms.sort();
+        base.debug(&syms);
+        let mut ext: Vec<(u32, &String)> = image.externals.iter().map(|(a, n)| (*a, n)).collect();
+        ext.sort();
+        base.debug(&(
+            ext,
+            &image.data_ranges,
+            image.short_enums,
+            image.static_base,
+            image.rwpi,
+            image.soft_bounds,
+            &image.set_aside,
+        ));
+        for s in &image.segments {
+            base.debug(&(s.addr, s.exec, s.writable, s.load_addr));
+            base.bytes(&s.data);
+        }
+        Ok(Qualified {
+            dir: dir.to_path_buf(),
+            base,
+        })
+    }
+
+    fn path(&self, addr: u32, contracts: &dyn std::fmt::Debug, work: u64) -> PathBuf {
+        let mut d = self.base.clone();
+        d.debug(&(addr, contracts, work));
+        self.dir.join(format!("{}.qualified", d.hex()))
+    }
+
+    /// The outcome stored for the routine at `addr` against `contracts` within `work`: proved,
+    /// or why not.
+    pub(crate) fn get(&self, addr: u32, contracts: &dyn std::fmt::Debug, work: u64) -> Option<Result<(), String>> {
+        let text = std::fs::read_to_string(self.path(addr, contracts, work)).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != format!("cverif-qualified {FORMAT}") {
+            return None;
+        }
+        let r = match lines.next()?.split_once('\t') {
+            Some(("proved", "")) => Ok(()),
+            Some(("not", why)) => Err(unesc(why)),
+            _ => return None,
+        };
+        // (A file cut short is no outcome.)
+        (lines.next()? == "end").then_some(r)
+    }
+
+    pub(crate) fn put(&self, addr: u32, contracts: &dyn std::fmt::Debug, work: u64, r: &Result<(), String>) {
+        let line = match r {
+            Ok(()) => "proved\t".to_string(),
+            Err(why) => format!("not\t{}", esc(why)),
+        };
+        let o = format!("cverif-qualified {FORMAT}\n{line}\nend\n");
+        let path = self.path(addr, contracts, work);
         // (Written under another name first: another run may be reading.)
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, o).is_ok() {

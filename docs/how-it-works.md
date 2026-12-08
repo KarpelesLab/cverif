@@ -1575,19 +1575,29 @@ meaning for a function the program defines").
 
 `memcpy`, `memmove`, `memset`, their run-time ABI forms (`__aeabi_memcpy4`,
 `__aeabi_memclr`, ...) and `strlen` a word at a time (MicroPython's `string0.c`, newlib's
-wrappers that call them) are proved by their code, at the address the binary calls, against
-a contract that states what a caller observes (`src/verify/qualify.rs`): the value returned,
-every byte of memory afterwards (the copy, the fill, nothing for `strlen`), the registers the
-callee keeps, and which memory it may touch at all: stores only into the destination block;
-loads only of bytes in an aligned word that holds a byte of the source block (of the string,
-its terminator included, for `strlen`, so that a word read past the terminator is allowed and
-nothing past that word is).  The code is run from its entry with every input unknown, and
+wrappers that call them, and newlib's own routines for every M-profile core: the C ones for
+ARMv6-M, the assembly `memcpy` copying 64 bytes an iteration, the `strlen` that tests a word
+with `(x - 0x01010101) & ~x & 0x80808080` or a doubleword with UADD8 and SEL) are proved by
+their code, at the address the binary calls, against a contract that states what a caller
+observes (`src/verify/qualify.rs`): the value returned, every byte of memory afterwards (the
+copy, the fill, nothing for `strlen`), the registers the callee keeps, and which memory it
+may touch at all: stores only into the destination block; loads only of bytes in an aligned
+word that holds a byte of the source block (for `strlen`, in an aligned 8-byte block that
+holds a byte of the string, its terminator included, so that a word or doubleword read past
+the terminator is allowed and nothing past it is: no protection region of an M-profile core
+is smaller than 32 bytes).  The code is run from its entry with every input unknown, and
 each loop is proved by induction over an invariant whose iteration count is unknown: the
 registers a step moves by a constant, the range of the destination given its final contents
-so far, and facts (a pointer does not pass an end; every byte of the string before it is
-non-zero) kept only where they hold at the first arrival and after any step.  A routine that
-stores one byte more, gets one length wrong, or reads a word past the string is not proved,
-and neither is what rests on it.  The name only says which contract to try; one routine
+so far, and facts (a pointer does not pass an end, or has room for another iteration, and
+stays aligned; every byte of the string before it is non-zero; a word loaded ahead of its
+test is what memory holds there) kept only where they hold at the first arrival and after
+any step.  The arrivals at a loop (an aligned start and the unaligned ones, the exits of an
+unrolled loop into the next) are proved together where they can be, each checked to be the
+invariant's first state; a first iteration unlike the others (a first word read with the
+bytes before the string masked) is run as it is.  A routine that stores one byte more, gets
+one length wrong, or reads a word past the string is not proved, and neither is what rests
+on it.  The outcome is kept in the cache (`--cache`), under a key that covers the tool, the
+whole image, the routine's address and the contracts.  The name only says which contract to try; one routine
 with several names is proved against the contract of each (the plain `__aeabi_memcpy` for
 `__aeabi_memcpy4` at the same address).
 

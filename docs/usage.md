@@ -416,7 +416,9 @@ cache is not used (`--progress` still keeps a stopped run's results).
 
 The outcomes of the library contracts (whether the program's own `memcpy`, `memmove`,
 `memset` or `strlen` is the library's) are kept as well, under a key that covers the tool,
-the options and the whole source. The cache also records how long each function took
+the options and the whole source; so are those of the proofs that a routine of the image
+meets a library contract (newlib's `memcpy`, see [how it works](how-it-works.md#memory-routines-proved-against-their-contracts)),
+under a key that covers the tool, the options and the whole image. The cache also records how long each function took
 (`DIR/costs`, by name): the next run starts the functions expected to take longest first,
 so that one started last does not keep the others waiting. This changes only the order.
 

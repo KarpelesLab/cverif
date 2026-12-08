@@ -1051,3 +1051,122 @@ fn routines_qualified_by_proof() {
         }
     }
 }
+
+/// Link `newlib_use.c` for `cpu` with newlib's C library (the multilib the compiler picks for
+/// the core): None, after a `skipping` line, where the toolchain has no newlib for it.
+fn link_newlib(cpu: &str) -> Option<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let mcpu = format!("-mcpu={cpu}");
+    let libc = Command::new("arm-none-eabi-gcc")
+        .args([&mcpu, "-mthumb", "-print-file-name=libc.a"])
+        .output()
+        .ok()?;
+    let libc = String::from_utf8_lossy(&libc.stdout).trim().to_string();
+    if !Path::new(&libc).is_absolute() || !Path::new(&libc).exists() {
+        eprintln!("skipping: no newlib for {cpu}");
+        return None;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uniq = format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let out = dir.join(format!("newlib-{cpu}-{uniq}.elf"));
+    run(Command::new("arm-none-eabi-gcc")
+        .args([&mcpu, "-mthumb", "-Os", "-ffreestanding", "-nostartfiles"])
+        .arg(format!("-Wl,-T,{}", corpus("link.ld").display()))
+        .arg(corpus("newlib_use.c"))
+        .args(["-Wl,--start-group", "-lc", "-lgcc", "-Wl,--end-group", "-o"])
+        .arg(&out))
+    .then_some(out)
+}
+
+/// `image` with the routine `name` made wrong by one instruction: its first byte load or
+/// store (in the order of its code) reads or writes another byte (the immediate offset or
+/// the post-increment one less or more, another index register), or, for a routine without
+/// one (newlib's `strlen` for ARMv7-M and ARMv7E-M), a byte mask ORed where it is ANDed or
+/// the bytes of a word taken in the wrong order.
+fn mutate(image: &mut cverif::image::Image, name: &str) {
+    use cverif::thumb::decode::{Op, decode};
+    let sym = (image.symbols.iter())
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .clone();
+    let start = sym.addr & !1;
+    let seg = (image.segments.iter_mut())
+        .find(|s| s.addr <= start && start + sym.size <= s.addr + s.data.len() as u32)
+        .expect("the routine's segment");
+    let base = seg.addr;
+    let hw = |d: &[u8], a: u32| u16::from_le_bytes([d[(a - base) as usize], d[(a - base) as usize + 1]]);
+    let mut a = start;
+    while a < start + sym.size {
+        let off = (a - base) as usize;
+        let Some(insn) = decode(&seg.data[off..], a, false) else {
+            a += 2;
+            continue;
+        };
+        if let Op::Load { size: 1, .. } | Op::Store { size: 1, .. } = insn.op {
+            // 16 bits: bit 6 (the immediate's lowest bit, or the index register's); 32 bits:
+            // bit 0 of the second halfword (the same).
+            let at = if insn.len == 2 { a } else { a + 2 };
+            let bit = if insn.len == 2 { 0x40 } else { 1 };
+            let v = hw(&seg.data, at) ^ bit;
+            seg.data[(at - base) as usize..][..2].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        a += insn.len as u32;
+    }
+    // No byte access: `orrne r3, r2` (the first word's bytes before the string set) made an
+    // AND, or `rev r2, r2` (the word's first zero byte found from its low end) a REV16.
+    for a in (start..start + sym.size).step_by(2) {
+        let v = hw(&seg.data, a);
+        let to: u16 = match v {
+            0x4313 => 0x4013,
+            0xba12 => 0xba52,
+            _ => continue,
+        };
+        seg.data[(a - base) as usize..][..2].copy_from_slice(&to.to_le_bytes());
+        return;
+    }
+    panic!("no instruction of {name} to make wrong");
+}
+
+/// newlib's `memcpy`, `memmove`, `memset` and `strlen` (`-lc`) for ARMv6-M, ARMv7-M, ARMv7E-M
+/// and ARMv8-M Mainline (the multilibs of the installed toolchain: the assembly routines
+/// copying 64 bytes at a time, testing a word or a doubleword of a string with the
+/// `(x - 0x01010101) & ~x & 0x80808080` trick or UADD8 / SEL, and the C ones a word at a
+/// time where the blocks are aligned) are proved to meet their contracts by their code
+/// (`verify::qualify`), and their callers rest on them PROVED.  Each made wrong by one
+/// instruction is not proved.
+#[test]
+fn newlib_routines_qualified() {
+    const ROUTINES: [(&str, &str); 4] = [
+        ("memcpy", "copy"),
+        ("memmove", "move"),
+        ("memset", "fill"),
+        ("strlen", "len"),
+    ];
+    // (ARMv8-M Mainline's routines are ARMv7-M's.)
+    for cpu in ["cortex-m0plus", "cortex-m3", "cortex-m4"] {
+        let Some(elf) = link_newlib(cpu) else { continue };
+        let r = check(&elf, "newlib_use.c");
+        let d = describe(&r);
+        for (routine, caller) in ROUTINES {
+            assert_eq!(func(&r, routine).status, Status::Proved, "{cpu} {routine}:\n{d}");
+            assert_eq!(func(&r, caller).status, Status::Proved, "{cpu} {caller}:\n{d}");
+            assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu} {caller}:\n{d}");
+        }
+        let bytes = std::fs::read(&elf).unwrap();
+        for (routine, _) in ROUTINES {
+            let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
+            mutate(&mut image, routine);
+            let copts = cverif::c::Options::for_image(&image);
+            let prog = cverif::c::parse_files(&[corpus("newlib_use.c")], &copts).expect("parse C");
+            let mut opts = Options::default();
+            opts.jobs = 2;
+            opts.work_limit = 30_000;
+            opts.only = vec![routine.to_string()];
+            let r = verify(&prog, &image, &opts);
+            let d = describe(&r);
+            assert_ne!(func(&r, routine).status, Status::Proved, "{cpu} wrong {routine}:\n{d}");
+        }
+    }
+}
