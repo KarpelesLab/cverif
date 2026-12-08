@@ -88,7 +88,9 @@ Three optional files describe exactly what the proofs cover:
 | `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding`) with section, enclosing function and offsets, and the data comparison. |
 
 For a relocatable object, addresses are positions in cverif's own layout of the
-sections; use the section and symbol offsets in the JSON instead. For a linked
+sections; use the section and symbol offsets in the JSON instead. (An object is
+verified in two layouts, see [how it works](how-it-works.md#relocatable-objects-two-placements):
+a result found in the second says so, and its addresses are that layout's.) For a linked
 ELF or a raw binary they are the real addresses.
 
 ### What the two coverage figures count

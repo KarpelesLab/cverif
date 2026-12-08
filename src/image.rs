@@ -103,6 +103,9 @@ pub struct Image {
     /// The ranges [`Image::set_unknown`] made writable: bytes of the file that may change, not
     /// memory the image describes as RAM (see `verify::check_data`).
     pub(crate) unknown: Vec<(u32, u32)>,
+    /// Of a relocatable object: where cverif placed its sections and the relocations it
+    /// applied, to place them elsewhere (see [`Image::relaid`]).
+    pub(crate) placement: Option<Box<Placement>>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -643,6 +646,13 @@ impl Image {
             }
         }
         let _ = &raw_syms;
+        let mut placement = Placement {
+            sections: (secs.iter())
+                .filter(|s| s.flags & SHF_ALLOC != 0)
+                .map(|s| (s.addr, s.size as u32, s.align))
+                .collect(),
+            ..Default::default()
+        };
         if relocatable {
             for s in &secs {
                 if s.ty != SHT_REL {
@@ -663,8 +673,6 @@ impl Image {
                     let rs = &raw_syms[symi];
                     let is_func = rs.info & 0xf == 2 || (rs.shndx == 0 && rs.info & 0xf == 0);
                     let _ = rs.value;
-                    let t = if is_func { sv & 1 } else { 0 };
-                    let s_addr = sv & !t;
                     let p = target.addr + off;
                     let o = off as usize;
                     let data = &img.segments[seg].data;
@@ -673,27 +681,9 @@ impl Image {
                     if o + width > data.len() {
                         return Err("relocation outside its section".into());
                     }
-                    let raw_rty = rty;
-                    // SB-relative relocations: the symbol's offset from the static base.
-                    let (rty, s_addr, t) = match rty {
-                        9 | 87..=89 => {
-                            img.static_base = Some(OBJECT_STATIC_BASE);
-                            let rel = s_addr.wrapping_sub(OBJECT_STATIC_BASE);
-                            (
-                                if rty == 9 {
-                                    2
-                                } else if rty == 88 {
-                                    48
-                                } else {
-                                    47
-                                },
-                                rel,
-                                0,
-                            )
-                        }
-                        _ => (rty, s_addr, t),
-                    };
                     let data = &mut img.segments[seg].data;
+                    let mut orig = [0u8; 4];
+                    orig[..width].copy_from_slice(&data[o..o + width]);
                     if rs.shndx == 0 && symi != 0 {
                         let mut orig = [0u8; 4];
                         orig.copy_from_slice(&data[o..o + 4]);
@@ -701,17 +691,32 @@ impl Image {
                             name: rs.name.clone(),
                             seg,
                             off: o,
-                            rty: raw_rty,
+                            rty,
                             p,
                             orig,
                         });
                     }
-                    apply_reloc(data, o, rty, s_addr, t, p).map_err(|e| format!("{e} (symbol {})", rs.name))?;
+                    let sb =
+                        place_reloc(data, o, rty, sv, is_func, p).map_err(|e| format!("{e} (symbol {})", rs.name))?;
+                    if sb {
+                        img.static_base = Some(OBJECT_STATIC_BASE);
+                    }
+                    placement.relocs.push(Reloc {
+                        p,
+                        rty,
+                        sv,
+                        is_func,
+                        orig,
+                        width: width as u8,
+                    });
                 }
             }
         }
         img.needs_static_base = !relocatable;
         img.relocatable = relocatable;
+        if relocatable {
+            img.placement = Some(Box::new(placement));
+        }
         if !relocatable {
             // A linked image keeps its relocations with `--emit-relocs`: SB-relative ones give
             // away the static base (value in place = S + A - SB; A is zero more often than not).
@@ -923,18 +928,30 @@ impl Image {
             return None;
         }
         let mut img = self.clone();
-        let top = img
-            .segments
-            .iter()
-            .map(|s| s.addr + s.data.len() as u32)
-            .chain(img.externals.keys().map(|a| a + 16))
-            .max()
-            .unwrap_or(0x10000);
-        let mut next = top.next_multiple_of(0x1000) + 0x1000;
+        let top = |back: &dyn Fn(u32) -> u32| {
+            (img.segments.iter())
+                .map(|s| back(s.addr) + s.data.len() as u32)
+                .chain(img.externals.keys().map(|&a| back(a) + 16))
+                .max()
+                .unwrap_or(0x10000)
+        };
+        let mut next = top(&|a| a).next_multiple_of(0x1000) + 0x1000;
+        // In the second placement (see `relaid`), each object is moved from where the first
+        // one puts it by an amount of its own (never a multiple of 64 KiB).
+        let moved = self.placement.as_ref().and_then(|p| p.second.as_ref());
+        let mut first = moved.map(|m| top(&|a| m.back(a)).next_multiple_of(0x1000) + 0x1000);
         for (name, size) in chosen {
-            let addr = next;
             // An object of unknown size (`extern char buf[];`) gets a large range.
-            next += size.map_or(0x1_0000, |s| s.next_multiple_of(16).max(16)) + 0x100;
+            let span = size.map_or(0x1_0000, |s| s.next_multiple_of(16).max(16)) + 0x100;
+            if let Some(f) = &mut first {
+                next += SECOND_SPREAD;
+                while next.wrapping_sub(*f) % 0x1_0000 == 0 {
+                    next += 16;
+                }
+                *f += span;
+            }
+            let addr = next;
+            next += span;
             img.externals.retain(|_, n| n != name);
             for r in self.undef_relocs.0.iter().filter(|r| r.name == name) {
                 let data = &mut img.segments[r.seg].data;
@@ -1181,6 +1198,228 @@ pub(crate) fn aeabi_attribute(d: &[u8], want: u32) -> Option<u32> {
 
 fn sign_extend(v: u32, bits: u32) -> i32 {
     ((v << (32 - bits)) as i32) >> (32 - bits)
+}
+
+/// Apply relocation `rty` (as the file gives it) at offset `o` of `d`, the place being at
+/// address `p`, against a symbol whose address is `sv` (with the Thumb bit for a function).
+/// True when it is relative to the static base (which is then [`OBJECT_STATIC_BASE`]).
+fn place_reloc(d: &mut [u8], o: usize, rty: u32, sv: u32, is_func: bool, p: u32) -> Result<bool, String> {
+    let t = if is_func { sv & 1 } else { 0 };
+    let s_addr = sv & !t;
+    // SB-relative relocations: the symbol's offset from the static base.
+    let (rty, s_addr, t, sb) = match rty {
+        9 | 87..=89 => (
+            match rty {
+                9 => 2,
+                88 => 48,
+                _ => 47,
+            },
+            s_addr.wrapping_sub(OBJECT_STATIC_BASE),
+            0,
+            true,
+        ),
+        _ => (rty, s_addr, t, false),
+    };
+    apply_reloc(d, o, rty, s_addr, t, p)?;
+    Ok(sb)
+}
+
+/// One relocation of a relocatable object as cverif applied it.
+#[derive(Clone, Debug)]
+pub(crate) struct Reloc {
+    /// Address of the place (in the placement the image has).
+    p: u32,
+    /// Its type, as the file gives it.
+    rty: u32,
+    /// Address of the symbol (with the Thumb bit of a function).
+    sv: u32,
+    is_func: bool,
+    /// The bytes of the place before it was applied.
+    orig: [u8; 4],
+    width: u8,
+}
+
+/// How cverif placed the sections of a relocatable object, and the relocations it applied.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Placement {
+    /// The allocated sections, in the order of the file: (address, size, alignment).
+    sections: Vec<(u32, u32, u32)>,
+    relocs: Vec<Reloc>,
+    /// This is the second placement ([`Image::relaid`]): where it moved what.
+    second: Option<Moved>,
+}
+
+/// Where the second placement of a relocatable object puts what the first one put where:
+/// each piece (a section, or the slot of an undefined symbol) moves as a whole.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Moved {
+    /// (first address, last address, first address in the second placement), in address
+    /// order.  (The last address is included, and the one after it: a symbol may stand at
+    /// the end of its section, with the Thumb bit too.)
+    units: Vec<(u32, u32, u32)>,
+}
+
+impl Moved {
+    /// Where the second placement puts `a` of the first.
+    pub(crate) fn there(&self, a: u32) -> u32 {
+        let i = self.units.partition_point(|u| u.0 <= a);
+        match i.checked_sub(1).map(|i| self.units[i]) {
+            Some((s, e, b)) if a <= e + 1 => b + (a - s),
+            _ => a,
+        }
+    }
+
+    /// Where the first placement puts `a` of the second.
+    pub(crate) fn back(&self, a: u32) -> u32 {
+        (self.units.iter())
+            .find(|&&(s, e, b)| a >= b && a - b <= e - s + 1)
+            .map_or(a, |&(s, _, b)| s + (a - b))
+    }
+}
+
+/// Extra space the second placement puts after each section, and between the slots of
+/// undefined symbols.
+const SECOND_SPREAD: u32 = 0x110;
+/// Where the second placement starts (far from the first, and from the static base).
+const SECOND_BASE: u32 = 0x0102_3450;
+
+impl Image {
+    /// The same relocatable object with its sections placed elsewhere: each section, and the
+    /// slot of each undefined symbol, moved by an amount of its own, and every relocation
+    /// applied anew.  None for a linked image (or one that is the second placement already).
+    ///
+    /// Why this is needed: a relocatable object does not say where its sections will be, and
+    /// cverif chooses.  A value of the object that no relocation computes is the same wherever
+    /// the linker puts the sections; one that a relocation computes moves with its symbol.  In
+    /// one placement, a constant can be equal to a symbol's address by chance (a literal
+    /// `0x10038` with no `R_ARM_ABS32` where the source has `&table`, a `bl` with no
+    /// `R_ARM_THM_CALL` whose offset happens to reach a function of another section, a
+    /// `movw` with no relocation beside a relocated `movt`, a pointer in `.data` with no
+    /// relocation): the code would be proved, and be wrong once linked.
+    ///
+    /// The rule a correct object follows: a value that is an address of something placed by
+    /// the linker comes from a relocation against it (or against its section, with the
+    /// offset as the addend), unless it is relative to the program counter and both the
+    /// place and the target are in one section (the distance between them is fixed: the
+    /// assembler resolves it, and no relocation is needed).  Anything absolute, or relative
+    /// to the program counter across sections, needs one.
+    ///
+    /// The check: the object is verified in both placements, and a result is only as good
+    /// as the worse of the two (see `verify::verify_with`).  In the second placement every
+    /// section and slot moves by its own amount (all different, each at least 64 KiB and
+    /// never a multiple of 64 KiB): a value no relocation computes does not move, so if it
+    /// stood for an address in the first placement it does not in the second (not even a
+    /// half of it, as `movw` or `movt` would have it); a value relative to the program
+    /// counter across sections, or computed from a relocation against another section, moves
+    /// by the wrong amount; one that a correct relocation computes moves with its target, as
+    /// the source's address does.  A value that relocations give in every placement is
+    /// compared in each of them like any other.  (What the second placement cannot tell
+    /// apart is code that tests where it was placed and behaves well only in these two
+    /// placements: the proof in each holds for that placement, and code that reads the
+    /// placement differs from the source in others.)
+    pub(crate) fn relaid(&self) -> Option<Result<(Image, Moved), String>> {
+        let pl = self.placement.as_ref().filter(|p| p.second.is_none())?;
+        Some(
+            self.relaid_by(pl)
+                .ok_or_else(|| "its sections could not be placed a second time".to_string()),
+        )
+    }
+
+    fn relaid_by(&self, pl: &Placement) -> Option<(Image, Moved)> {
+        let mut moved = Moved::default();
+        let mut at = SECOND_BASE;
+        for &(a, size, align) in &pl.sections {
+            let align = align.max(1);
+            at = at.next_multiple_of(align);
+            // (Never by a multiple of 64 KiB, so that the low half of each address moves
+            // too, unless the section must be aligned to that.)
+            while at.wrapping_sub(a) % 0x1_0000 == 0 && align < 0x1_0000 {
+                at = (at + 1).next_multiple_of(align);
+            }
+            moved.units.push((a, a + size, at));
+            at += size + 16 + SECOND_SPREAD;
+        }
+        let mut ext: Vec<u32> = self.externals.keys().copied().collect();
+        ext.sort_unstable();
+        at = at.next_multiple_of(16) + 0x100;
+        for a in ext {
+            while at.wrapping_sub(a) % 0x1_0000 == 0 {
+                at += 16;
+            }
+            moved.units.push((a, a + 14, at));
+            at += 16 + SECOND_SPREAD;
+        }
+        moved.units.sort_unstable();
+        // (Pieces of the first placement are apart: the sections by 16 bytes, and the slots,
+        // 16 bytes each, come after them.)
+        if moved.units.windows(2).any(|w| w[0].1 + 1 >= w[1].0) {
+            return None;
+        }
+        let mv = |a: u32| moved.there(a);
+        let mut img = self.clone();
+        for s in &mut img.segments {
+            s.addr = moved.there(s.addr);
+            s.load_addr = s.load_addr.map(|a| moved.there(a));
+        }
+        let seg_at = |img: &Image, p: u32| {
+            (img.segments.iter()).position(|s| p >= s.addr && ((p - s.addr) as usize) < s.data.len())
+        };
+        // The bytes of every place as the file has them, then every relocation again.
+        for r in pl.relocs.iter().rev() {
+            let i = seg_at(&img, moved.there(r.p))?;
+            let s = &mut img.segments[i];
+            let o = (moved.there(r.p) - s.addr) as usize;
+            s.data
+                .get_mut(o..o + r.width as usize)?
+                .copy_from_slice(&r.orig[..r.width as usize]);
+        }
+        for r in &pl.relocs {
+            let p = moved.there(r.p);
+            let i = seg_at(&img, p)?;
+            let s = &mut img.segments[i];
+            let o = (p - s.addr) as usize;
+            if o + r.width as usize > s.data.len() {
+                return None;
+            }
+            place_reloc(&mut s.data, o, r.rty, mv(r.sv), r.is_func, p).ok()?;
+        }
+        for s in &mut img.symbols {
+            s.addr = mv(s.addr);
+        }
+        img.externals = (self.externals.iter())
+            .map(|(&a, n)| (moved.there(a), n.clone()))
+            .collect();
+        let span = |(a, b): (u32, u32)| (moved.there(a), moved.there(a) + (b - a));
+        img.data_ranges = self.data_ranges.iter().map(|&r| span(r)).collect();
+        img.unknown = self.unknown.iter().map(|&r| span(r)).collect();
+        img.set_aside = (self.set_aside.iter())
+            .map(|(a, b, w)| {
+                let (a, b) = span((*a, *b));
+                (a, b, w.clone())
+            })
+            .collect();
+        img.owners = (self.owners.iter())
+            .map(|(a, n)| (moved.there(*a), n.clone()))
+            .collect();
+        img.changing = self.changing.iter().map(|&a| moved.there(a)).collect();
+        for t in &mut img.tags {
+            t.addr = mv(t.addr);
+        }
+        img.lines = self.lines.moved(|a| moved.there(a));
+        let mut undef = std::mem::take(&mut img.undef_relocs.0);
+        for r in &mut undef {
+            r.p = moved.there(r.p);
+            r.seg = seg_at(&img, r.p)?;
+            r.off = (r.p - img.segments[r.seg].addr) as usize;
+        }
+        img.undef_relocs.0 = undef;
+        if let Some(p) = &mut img.placement {
+            p.second = Some(moved.clone());
+            p.relocs.clear();
+        }
+        img.finish();
+        Some((img, moved))
+    }
 }
 
 fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Result<(), String> {

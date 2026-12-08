@@ -1544,6 +1544,38 @@ helper's bytes count as proved with the caller. libgcc's `__gnu_thumb1_case_*` d
 (GCC at `-Os`) are followed the same way. An object file that is not linked has no code for
 the dispatcher: nothing says where the call continues, and the caller is `UNSUPPORTED`.
 
+## Relocatable objects: two placements
+
+A relocatable object (`.o`) does not say where its sections will be: cverif
+places them itself. A value of the object is an address of something the
+linker places only if a relocation computes it (`R_ARM_ABS32` in a literal pool
+or in `.data`, `R_ARM_THM_MOVW_ABS_NC`/`R_ARM_THM_MOVT_ABS`, `R_ARM_THM_CALL`
+for a `bl`, ...), or if it is relative to the program counter with the place and
+the target in one section (that distance is fixed, and the assembler resolves it
+without a relocation). Anything absolute, and anything relative to the program
+counter across sections or to an undefined symbol, needs a relocation.
+
+A constant that no relocation computes stays what it is wherever the sections
+go, so in any one placement it may equal a symbol's address by chance: a literal
+`0x10038` where the source loads `=table`, a `bl` whose offset happens to reach a
+function of another section, a `movw` or `movt` half with no relocation, a pointer
+in `.data` with none. Such an object is wrong once linked. cverif therefore
+verifies a relocatable object twice, with every section and every undefined
+symbol's slot moved, in the second placement, by an amount of its own (all
+different, at least 64 KiB and never a multiple of 64 KiB, so that each half of
+an address moves too), every relocation applied anew. A value relocations
+compute moves with its target, as the source's address does; a constant does
+not, and a value relative to the program counter across sections moves by the
+wrong amount. Each function's result is the worse of the two, and a source point
+or code byte counts as proved only where both runs prove it. A result that the
+second placement found says so ("with the sections of the object placed
+elsewhere"), and its addresses are that placement's.
+
+What two placements cannot tell apart is code that tests where it was placed
+(compares an address a relocation gives with a constant) and behaves as the
+source does only in these two placements. A linked image has its addresses
+fixed and is verified once.
+
 ## Linker stubs
 
 Where a call instruction cannot reach its target the linker puts a stub in between

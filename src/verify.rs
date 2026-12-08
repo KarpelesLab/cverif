@@ -11880,7 +11880,230 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 }
 
 /// [`verify`] with some functions and objects placed by `preset` instead of by their symbols.
+///
+/// A relocatable object is verified twice, with its sections placed by cverif in two ways
+/// (see `Image::relaid`): what holds of the object holds wherever the linker puts them, and
+/// a value the object holds as a constant where the source has an address that only one of
+/// the placements happens to give is found out by the other.  Each result is the worse of
+/// the two, and what each counts as proved (source points, code bytes) is what both prove.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
+    let first = verify_placed(prog, image, opts, preset);
+    let Some(second) = image.relaid() else {
+        return first;
+    };
+    let (other, moved) = match second {
+        Ok(s) => s,
+        Err(e) => return unplaced(first, &e),
+    };
+    let preset = Preset {
+        funcs: preset.funcs.iter().map(|&(f, a)| (f, moved.there(a))).collect(),
+        globals: preset.globals.iter().map(|&(g, a)| (g, moved.there(a))).collect(),
+    };
+    let second = verify_placed(prog, &other, opts, &preset);
+    both_placements(first, second, &moved)
+}
+
+/// How bad a status is, for the worse of two.
+fn badness(s: &Status) -> u8 {
+    match s {
+        Status::Proved => 0,
+        Status::Bounded(_) => 1,
+        Status::Inconclusive(_) | Status::Unsupported(_) => 2,
+        Status::CtViolation(_) => 3,
+        Status::Mismatch(_) => 4,
+    }
+}
+
+/// The results of a relocatable object that could not be placed a second time: nothing in
+/// it is proved.
+fn unplaced(mut r: Report, why: &str) -> Report {
+    for f in &mut r.funcs {
+        if badness(&f.status) < 2 {
+            f.status = Status::Inconclusive(format!("relocatable object: {why}"));
+            f.unconditional = false;
+        }
+    }
+    for p in &mut r.src_points {
+        p.proved = false;
+    }
+    for b in &mut r.bin_ranges {
+        if b.state == ByteState::Proved {
+            b.state = ByteState::Unproved;
+        }
+    }
+    recount(&mut r);
+    r
+}
+
+/// The results of the two placements of a relocatable object (`second` with the addresses
+/// of the second placement, which `moved` relates to the first), as one: each function's
+/// status is the worse of its two, and a source point or a code byte is proved where both
+/// prove it.
+fn both_placements(mut first: Report, second: Report, moved: &crate::image::Moved) -> Report {
+    let key = |name: &str, addr: u32, back: bool| {
+        let a = if back { moved.back(addr) } else { addr };
+        let base = name.strip_suffix(&format!(" @ {addr:#x}")).map(|b| copy_name(b, a));
+        (base.unwrap_or_else(|| name.to_string()), a)
+    };
+    let mut theirs: HashMap<(String, u32), &FuncReport> = HashMap::new();
+    for f in &second.funcs {
+        theirs.entry(key(&f.name, f.addr, true)).or_insert(f);
+    }
+    let mut changed = false;
+    for f in &mut first.funcs {
+        let other = theirs.get(&key(&f.name, f.addr, false));
+        let worse = match other {
+            Some(o) => badness(&o.status) > badness(&f.status),
+            // (A function the second placement has no result for is not proved there.)
+            None => badness(&f.status) < 2,
+        };
+        if !worse {
+            continue;
+        }
+        changed = true;
+        f.unconditional = false;
+        match other {
+            Some(o) => {
+                f.status = o.status.clone();
+                f.detail = o.detail.clone();
+                f.note = Some(match &o.note {
+                    Some(n) => format!("{n}; with the sections of the object placed elsewhere"),
+                    None => "with the sections of the object placed elsewhere".to_string(),
+                });
+            }
+            None => {
+                f.status = Status::Inconclusive("not verified with the sections of the object placed elsewhere".into());
+                f.detail = None;
+            }
+        }
+    }
+    if changed {
+        // What each result rests on, and what is proved outright, again.
+        let verdict: HashMap<String, String> = (first.funcs.iter())
+            .map(|f| (f.name.clone(), f.status.label().to_string()))
+            .collect();
+        for f in &mut first.funcs {
+            for m in &mut f.modulo {
+                if let Some(v) = verdict.get(&m.0) {
+                    m.1 = v.clone();
+                }
+            }
+        }
+        let solid: HashSet<String> = (first.funcs.iter())
+            .filter(|f| f.unconditional)
+            .map(|f| f.name.clone())
+            .collect();
+        let mut solid: HashSet<String> = solid
+            .into_iter()
+            .filter(|n| first.funcs.iter().filter(|f| f.name == *n).all(|f| f.unconditional))
+            .collect();
+        loop {
+            let drop: Vec<String> = (first.funcs.iter())
+                .filter(|f| solid.contains(&f.name) && f.modulo.iter().any(|m| !solid.contains(&m.0)))
+                .map(|f| f.name.clone())
+                .collect();
+            if drop.is_empty() {
+                break;
+            }
+            for d in drop {
+                solid.remove(&d);
+            }
+        }
+        for f in &mut first.funcs {
+            f.unconditional &= solid.contains(&f.name);
+        }
+    }
+    // Source points: the same in both (one program), in the same order.
+    if first.src_points.len() == second.src_points.len() {
+        for (p, q) in first.src_points.iter_mut().zip(&second.src_points) {
+            changed |= p.proved && !q.proved;
+            p.proved &= q.proved;
+        }
+    } else {
+        changed = true;
+        for p in &mut first.src_points {
+            p.proved = false;
+        }
+    }
+    // Code bytes: proved where the second placement proves the byte it moved there.
+    let proved_there = |a: u32| {
+        let i = second.bin_ranges.partition_point(|r| r.end <= a);
+        second
+            .bin_ranges
+            .get(i)
+            .is_some_and(|r| r.start <= a && r.state == ByteState::Proved)
+    };
+    let mut ranges: Vec<BinRange> = Vec::with_capacity(first.bin_ranges.len());
+    for r in &first.bin_ranges {
+        for a in r.start..r.end {
+            let state = if r.state == ByteState::Proved && !proved_there(moved.there(a)) {
+                changed = true;
+                ByteState::Unproved
+            } else {
+                r.state
+            };
+            match ranges.last_mut() {
+                Some(l) if l.end == a && l.state == state => l.end += 1,
+                _ => ranges.push(BinRange {
+                    start: a,
+                    end: a + 1,
+                    state,
+                }),
+            }
+        }
+    }
+    first.bin_ranges = ranges;
+    // (A difference in an object's initial value both find is reported once, as the first
+    // placement has it.)
+    let object = |d: &str| d.split(':').next().unwrap_or_default().to_string();
+    let had: HashSet<String> = first.data_issues.iter().map(|d| object(d)).collect();
+    for d in second.data_issues {
+        if !had.contains(&object(&d)) && !first.data_issues.contains(&d) {
+            first.data_issues.push(d);
+        }
+    }
+    for d in second.data_unverified {
+        if !first.data_unverified.contains(&d) {
+            first.data_unverified.push(d);
+        }
+    }
+    for d in second.library_differs {
+        if !first.library_differs.contains(&d) {
+            first.library_differs.push(d);
+        }
+    }
+    first.unexplained = first.unexplained.max(second.unexplained);
+    if changed {
+        recount(&mut first);
+    }
+    first
+}
+
+/// The totals of a report, from its source points and code bytes.
+fn recount(r: &mut Report) {
+    r.src = (r.src_points.iter().filter(|p| p.proved).count(), r.src_points.len());
+    let mut hit: HashSet<(&str, u32)> = HashSet::new();
+    for p in r.src_points.iter().filter(|p| p.proved) {
+        hit.insert((&p.file, p.line));
+    }
+    let mut lines: BTreeSet<(String, u32)> = BTreeSet::new();
+    for p in r.src_points.iter().filter(|p| !p.proved) {
+        if !hit.contains(&(p.file.as_str(), p.line)) {
+            lines.insert((p.file.clone(), p.line));
+        }
+    }
+    r.uncovered_lines = lines.into_iter().collect();
+    let count = |s: ByteState| -> usize {
+        (r.bin_ranges.iter())
+            .filter(|b| b.state == s)
+            .map(|b| (b.end - b.start) as usize)
+            .sum()
+    };
+    let proved = count(ByteState::Proved);
+    r.bin = (proved, proved + count(ByteState::Unproved));
+}
+
+fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     // A unit built without strict aliasing holds the program to no type-based rule,
     // whatever cverif was told (see `exec::effective_aliasing`).
     let unaliased;

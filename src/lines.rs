@@ -290,6 +290,16 @@ impl Lines {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    /// The same table for code placed elsewhere: each address `a` at `f(a)`.
+    pub(crate) fn moved(&self, f: impl Fn(u32) -> u32) -> Lines {
+        let mut rows: Vec<(u32, u32, u32)> = self.rows.iter().map(|&(a, fi, l)| (f(a), fi, l)).collect();
+        rows.sort_by_key(|r| r.0);
+        Lines {
+            rows,
+            files: self.files.clone(),
+        }
+    }
 }
 
 /// What the compile-unit entry of `.debug_info` says about one translation unit: the source

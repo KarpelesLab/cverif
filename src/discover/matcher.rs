@@ -519,6 +519,7 @@ fn image_key(image: &Image) -> String {
         tags,
         changing,
         unknown,
+        placement: _,
     } = image;
     let mut d = crate::cache::Digest::new();
     for s in segments {
