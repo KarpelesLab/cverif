@@ -603,6 +603,13 @@ fn corpus_regressions(target: &str) {
                     for f in &r.funcs {
                         let ok = match &f.status {
                             Status::Proved => true,
+                            // A routine of the run-time library the object is linked with (see
+                            // `support/minilib.rs`), not a function of the corpus file: on the
+                            // M0, libgcc's division routines and `__aeabi_lmul` are not proved
+                            // at this work limit (`docs/how-it-works.md`, "Library routines
+                            // without source"), and the callers say what they rest on.  Never
+                            // a difference, though.
+                            Status::Bounded(_) | Status::Inconclusive(_) if f.library.is_some() => true,
                             Status::Inconclusive(_) => {
                                 inconclusive.contains(&f.name.as_str()) || inconclusive.contains(&"*")
                             }
