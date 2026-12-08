@@ -4856,6 +4856,8 @@ impl Machine {
         {
             return Ok(exit);
         }
+        // Addresses known to be code: in an executable segment, outside data in code.
+        let mut code = (0u64, 0u64);
         loop {
             ctx.step()?;
             let pc = self.pc;
@@ -4874,8 +4876,12 @@ impl Machine {
             {
                 return Ok(Exit::Cut(pc));
             }
-            if !image.segment_at(pc).is_some_and(|s| s.exec) || image.is_data_in_code(pc) {
-                return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}")));
+            // (Code around the last address checked needs no check: see `Image::code_span`.)
+            if !(code.0..code.1).contains(&(pc as u64)) {
+                match image.code_span(pc) {
+                    Some(span) => code = span,
+                    None => return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}"))),
+                }
             }
             let in_it = self.itstate & 0xf != 0;
             if let Some(v) = &mut self.visits {

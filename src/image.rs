@@ -861,6 +861,39 @@ impl Image {
         self.data_ranges.iter().any(|&(a, b)| addr >= a && addr < b)
     }
 
+    /// For an address in an executable segment and outside data in code: the addresses
+    /// around it of which that holds as well, `lo..hi`, inside the segment `segment_at`
+    /// finds for it and between the data ranges on either side.  (Every address in it
+    /// gets the same answers from `segment_at` and `is_data_in_code`: a segment listed
+    /// before that one, or a data range, that does not hold the address lies wholly on one
+    /// side of it, and the range stops short of it.)  None for any other address.
+    pub(crate) fn code_span(&self, addr: u32) -> Option<(u64, u64)> {
+        let i = (self.segments.iter()).position(|s| addr >= s.addr && addr - s.addr < s.data.len() as u32)?;
+        let s = &self.segments[i];
+        if !s.exec {
+            return None;
+        }
+        let at = addr as u64;
+        // (The length as `segment_at` reads it.)
+        let end = |s: &Segment| s.addr as u64 + (s.data.len() as u32) as u64;
+        let (mut lo, mut hi) = (s.addr as u64, end(s));
+        let ranges = self.segments[..i]
+            .iter()
+            .map(|s| (s.addr as u64, end(s)))
+            .chain(self.data_ranges.iter().map(|&(a, b)| (a as u64, b as u64)));
+        for (a, b) in ranges {
+            if a <= at && at < b {
+                return None;
+            }
+            if b <= at {
+                lo = lo.max(b);
+            } else if a > at {
+                hi = hi.min(a);
+            }
+        }
+        Some((lo, hi))
+    }
+
     /// A relocatable object refers to objects defined elsewhere (`extern int x;`) through
     /// undefined symbols, whose kind the object file does not say: the loader gives each one a
     /// small slot with the Thumb bit set, as for a function.  Given the undefined symbols the
@@ -1420,5 +1453,50 @@ impl ElfMeta {
             }
         }
         m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `code_span` answers for every address in its span what `segment_at` and
+    /// `is_data_in_code` answer, on images of overlapping segments and data ranges.
+    #[test]
+    fn code_span_agrees_with_the_checks_it_stands_for() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..300 {
+            let mut img = Image::default();
+            for i in 0..1 + next(4) {
+                img.segments.push(Segment {
+                    name: format!("s{i}"),
+                    addr: next(200) as u32,
+                    data: vec![0; next(120) as usize],
+                    writable: false,
+                    exec: next(4) != 0,
+                    load_addr: None,
+                });
+            }
+            for _ in 0..next(6) {
+                let a = next(300) as u32;
+                img.data_ranges.push((a, a + next(20) as u32));
+            }
+            let ok = |a: u32| img.segment_at(a).is_some_and(|s| s.exec) && !img.is_data_in_code(a);
+            for a in 0..320u32 {
+                match img.code_span(a) {
+                    Some((lo, hi)) => {
+                        assert!(ok(a) && lo <= a as u64 && (a as u64) < hi, "{a}");
+                        assert!((lo..hi).all(|b| ok(b as u32)), "{a}: {lo}..{hi}");
+                    }
+                    None => assert!(!ok(a), "{a}"),
+                }
+            }
+        }
     }
 }
