@@ -9618,17 +9618,29 @@ fn verify_attempt(
     // with those calls taken for the library's on both sides: a difference that is still
     // there is one under what the library promises, which is the most a compiler may rely
     // on, and stands; otherwise no difference is shown, and nothing is proved.
+    //
+    // A freestanding program too (`-ffreestanding` recorded), whose calls of the library's
+    // functions are given no meaning, whether the code is here or not: what the call reaches
+    // may well be the library's (C23 makes these functions of `<string.h>` part of a
+    // freestanding implementation, and GCC and clang require `memcpy`, `memmove`, `memset`
+    // and `memcmp` of one, with their standard meaning, and rely on it), so a difference
+    // that the library's meaning removes is not one under every reading of the call, and it
+    // is not shown either.  It is read again as a hosted program (where the library's
+    // meaning is given), and only a difference that still stands is kept: a result proved
+    // or bounded so is not one of this program (a freestanding program's calls may reach
+    // another routine), and nothing is proved.
     if let Status::Mismatch(why) = &out.report.status
         && !ctx.unlinked_library.is_empty()
         && !env.unlinked_as_library
     {
         let mut as_library = env.clone();
         as_library.unlinked_as_library = true;
+        as_library.hosted = true;
         let again = verify_function(prog, image, &as_library, fid, opts);
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
         if let Status::Mismatch(_) = &again.report.status {
             out.report.status = again.report.status;
-        } else if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied {
+        } else if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied && env.hosted {
             // The source's calls read as the library's (what the standard says they mean),
             // and no binary call relied on code that is not here (the binary made none of
             // them: it did the work itself): a result like any other.
@@ -9637,8 +9649,13 @@ fn verify_attempt(
             out.bytes = again.bytes;
         } else {
             let names: Vec<&str> = ctx.unlinked_library.iter().map(|n| n.as_str()).collect();
+            let whose = if env.hosted {
+                "whose code is not in the input"
+            } else {
+                "which a freestanding program's call is not given"
+            };
             out.report.status = Status::Inconclusive(format!(
-                "{why}; the binary may rely on what the C library promises of {}, whose code is not in the input",
+                "{why}; the binary may rely on what the C library promises of {}, {whose}",
                 names.join(", ")
             ));
         }

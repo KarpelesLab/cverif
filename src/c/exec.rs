@@ -7903,7 +7903,11 @@ impl<'a> CExec<'a> {
         }
         // (A name of the C library has its meaning only where its code is here.)
         let here = self.env.library_here(f, library);
-        if !here && self.env.hosted && f.body.is_none() && library_meaning_known(&f.name) {
+        // (A call not given the library's meaning: one whose code is not here, hosted or not,
+        // or a freestanding program's, which is given none.  See `verify::verify_attempt`,
+        // where a difference found next to such a call is shown only if it stands with what
+        // the library promises.)
+        if (!here || !self.env.hosted) && f.body.is_none() && library_meaning_known(&f.name) {
             ctx.unlinked_library.insert(f.name.to_string());
         }
         // (What this call is given of the library's meaning: see `Event::library`.)

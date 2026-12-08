@@ -426,9 +426,10 @@ pub struct Ctx {
     /// with: the call was given the meaning the calling convention gives it (see
     /// `CExec::through_abi`), which the language leaves undefined.
     pub abi_calls: std::collections::BTreeSet<String>,
-    /// Functions of the C library whose code the input lacks but refers to (an object file
-    /// not linked with the library), called on some path as functions of their own (see
-    /// `c::exec::CEnv::library_here`): the compiler may have relied on what the library
+    /// Functions of the C library called on some path as functions of their own: their code
+    /// is not in the input, which refers to it (an object file not linked with the library,
+    /// see `c::exec::CEnv::library_here`), or the program is freestanding (whose calls are
+    /// not given the library's meaning).  The compiler may have relied on what the library
     /// promises of them, which nothing here says.
     pub unlinked_library: std::collections::BTreeSet<String>,
     /// Whether the conditions of the current path are satisfiable together with the model

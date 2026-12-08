@@ -121,6 +121,11 @@ impl Config {
     }
 
     fn compile_src(&self, src: &Path, mutant: u32) -> Option<PathBuf> {
+        self.compile_src_with(src, mutant, &[])
+    }
+
+    /// The same with further compiler flags.
+    fn compile_src_with(&self, src: &Path, mutant: u32, extra: &[&str]) -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops5");
         std::fs::create_dir_all(&dir).unwrap();
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -130,6 +135,7 @@ impl Config {
             Command::new(self.cc)
                 .args(self.flags)
                 .args(["-ffreestanding", "-c"])
+                .args(extra)
                 // (A `<string.h>` for clang, which ships no C library headers; gcc reads its
                 // C library's, whose `restrict` on `memcpy`'s parameters matters to it.)
                 .args(if self.cc == "clang" {
@@ -409,6 +415,56 @@ fn dotted_join_memcpy_mutants_are_rejected() {
                 s.label(),
                 s.detail()
             )],
+        }
+    });
+}
+
+/// `dotted_join_memcpy_is_proved` and its mutants with `-ffreestanding` recorded in the image
+/// (`-g`: GCC's `DW_AT_producer`), linked with the small library (`minilib`) and not: a
+/// freestanding program's call of `memcpy` is not given the library's meaning, and the
+/// binary, which keeps the length `name_data` stored across the copy, was a MISMATCH ("binary
+/// stores 1 byte(s) ... which may lie in its caller's frame").  It may rely on that meaning,
+/// which what the call reaches may well have (and has, linked), so the difference is not one
+/// under every reading of the call: not shown, and nothing proved.  The mutants are wrong
+/// under every reading, and stay MISMATCH.
+#[test]
+fn dotted_join_memcpy_freestanding_recorded() {
+    let src = corpus("dotted_join_memcpy.c");
+    let items: Vec<(Config, u32, bool)> = (CONFIGS.iter())
+        .filter(|c| c.cc != "clang")
+        .flat_map(|&c| (0..=3).flat_map(move |n| [(c, n, true), (c, n, false)]))
+        .collect();
+    for_each(&items, |&(c, n, linked)| {
+        let Some(obj) = c.compile_src_with(&src, n, &["-g"]) else {
+            return Vec::new();
+        };
+        let r = if linked {
+            check_src(&obj, &src, Some("dotted_join"))
+        } else {
+            let image = Image::from_elf(&std::fs::read(&obj).unwrap()).expect("load ELF");
+            let _ = std::fs::remove_file(&obj);
+            let prog = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).expect("parse C");
+            let mut opts = Options::default();
+            opts.work_limit = 30_000;
+            opts.jobs = 1;
+            opts.only = vec!["dotted_join".to_string()];
+            verify(&prog, &image, &opts)
+        };
+        let f = r.funcs.iter().find(|f| f.name == "dotted_join").expect("the function");
+        let ok = match (&f.status, n) {
+            (Status::Inconclusive(why), 0) => why.contains("freestanding"),
+            (_, 0) => false,
+            (s, _) => matches!(s, Status::Mismatch(_)),
+        };
+        if ok {
+            Vec::new()
+        } else {
+            vec![format!(
+                "mutant {n} (dotted_join, memcpy, freestanding, linked {linked}) {}: {} {}",
+                c.name,
+                f.status.label(),
+                f.status.detail()
+            )]
         }
     });
 }

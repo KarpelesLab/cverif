@@ -1525,8 +1525,11 @@ function, compared with the source's call of it (the same callee, the same argum
 is all an object file says.  A binary that leaves to such a call something the source does
 itself (a copy, a division) is `UNSUPPORTED`; a difference found where the binary may rely
 on what the library promises of a function whose code is not there is shown only if it
-stands with those promises (`INCONCLUSIVE` otherwise).  Link the image with its libraries
-to have their routines checked.
+stands with those promises (`INCONCLUSIVE` otherwise).  So is one found next to a
+freestanding program's call of such a function (`-ffreestanding` recorded or given), which
+is given none of the library's meaning, code or not: what the call reaches may have it, and
+the compiler may rely on it.  Link the image with its libraries to have their routines
+checked.
 
 Thumb-1 `switch` dispatchers have no contract to state as C, because they jump into their
 caller. ARM Compiler 5 (armcc) puts the value in r3 and calls `__ARM_common_switch8` (or a
