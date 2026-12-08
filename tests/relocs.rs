@@ -362,3 +362,37 @@ fn compiled_code_without_relocations_is_not_proved() {
     );
     mismatch(&check_c(&bad, C), "get", "movw and movt without relocation");
 }
+
+/// An object whose last allocated section is not one cverif loads as bytes (an unwinding
+/// table `.ARM.exidx` as clang 18 puts it after the code, here a note) and that calls an
+/// undefined function: the slot cverif gives the undefined symbol is past every section,
+/// so that the second placement can move each on its own, and the code is proved.  (The slot
+/// lay inside the section, and every function was INCONCLUSIVE, "its sections could not be
+/// placed a second time".)
+const AFTER: &str = "\
+    .syntax unified
+    .thumb
+    .text
+    .global get
+    .type get, %function
+    .thumb_func
+get:
+    push {r4, lr}
+    adds r0, r0, #1
+    bl ext
+    adds r0, r0, #2
+    pop {r4, pc}
+    .section .note.tail, \"a\", %note
+    .space 0x400
+";
+
+#[test]
+fn undefined_symbols_lie_past_a_section_that_is_not_loaded() {
+    if !have_gcc() {
+        return;
+    }
+    let image = assemble(AFTER);
+    assert!(image.externals.values().any(|n| n == "ext"), "no slot for ext");
+    let c = "int ext(int); int get(int x) { return ext(x + 1) + 2; }";
+    proved(&check_c(&image, c), &["get"]);
+}

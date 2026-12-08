@@ -520,10 +520,16 @@ impl Image {
             info: u8,
         }
         let mut raw_syms: Vec<RawSym> = Vec::new();
-        let mut ext_next = img
-            .segments
-            .iter()
+        // (Past every section placed, not only those loaded as segments: an `.ARM.exidx` or an
+        // empty `.data` is placed too, and the second placement (`relaid`) moves each piece on
+        // its own, which it can only do where no slot lies over a section.)
+        let mut ext_next = (img.segments.iter())
             .map(|s| s.addr + s.data.len() as u32)
+            .chain(
+                (secs.iter())
+                    .filter(|s| relocatable && s.flags & SHF_ALLOC != 0)
+                    .map(|s| s.addr + s.size as u32),
+            )
             .max()
             .unwrap_or(0x10000)
             .next_multiple_of(16)
