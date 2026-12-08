@@ -164,7 +164,9 @@ fn enum_abi_follows_the_binary() {
 }
 
 /// #include_next, __has_include, __COUNTER__, _Pragma, variadic macros (GNU and C23 forms),
-/// digraphs, #line, -U and -include.
+/// digraphs, #line, -U and -include.  (`__has_include` of a header cverif does not find, and
+/// whether the compiler has `__has_include` at all, are not_sure: the function that depends
+/// on them is not proved, whichever binary.)
 #[test]
 fn preprocessor_agrees_with_compilers() {
     let src = corpus("fe_preproc.c");
@@ -190,12 +192,22 @@ fn preprocessor_agrees_with_compilers() {
             built.defines = vec![("FE_DROP".into(), "1".into()), ("FE_KEEP".into(), "5".into())];
             built.undefines = vec!["FE_DROP".into()];
             built.forced_includes = vec![forced.clone()];
-            // (No directory of the compilers' has `no_such_header_anywhere.h`.)
-            built.include_paths_complete = true;
             built
         };
         let r = check(&obj, std::slice::from_ref(&src), copts);
-        all_proved(&r, &format!("fe_preproc.c {}", cc[0]));
+        assert!(!r.funcs.is_empty() && r.data_issues.is_empty(), "{}", describe(&r));
+        for f in &r.funcs {
+            if &*f.name == "has_include" {
+                assert!(
+                    matches!(&f.status, Status::Inconclusive(w) if w.contains("not_sure")),
+                    "fe_preproc.c {}\n{}",
+                    cc[0],
+                    describe(&r)
+                );
+            } else {
+                assert_eq!(f.status, Status::Proved, "fe_preproc.c {}\n{}", cc[0], describe(&r));
+            }
+        }
     }
 }
 
@@ -835,8 +847,9 @@ fn file_name_macros() {
 }
 
 /// `__STDC_HOSTED__` is 1 unless the build was freestanding, as the records say; where the
-/// image records nothing about its build (no debug information, a raw image) it is not known,
-/// and the unit is refused unless `-ffreestanding` / `-fhosted` (or `--options`) says.
+/// image records nothing about its build (no debug information, a raw image) it is not known:
+/// not_sure, read both ways (neither binary is proved), unless `-ffreestanding` / `-fhosted`
+/// (or `--options`) says.
 #[test]
 fn hosted_unless_recorded_freestanding() {
     let src = write(
@@ -874,10 +887,12 @@ fn hosted_unless_recorded_freestanding() {
         };
         let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         let mut copts = cverif::c::Options::for_image(&image);
-        let e = cverif::c::parse_files(std::slice::from_ref(&src), &copts.with_target(&image))
-            .err()
-            .expect("refused without the options");
-        assert!(e.contains("__STDC_HOSTED__") && e.contains("--options"), "{e}");
+        let r = check(&obj, std::slice::from_ref(&src), copts.clone());
+        assert!(
+            (r.funcs.iter()).all(|f| matches!(&f.status, Status::Inconclusive(w) if w.contains("__STDC_HOSTED__"))),
+            "{tag} without the options\n{}",
+            describe(&r)
+        );
         copts.hosted = Some(!hosted);
         let r = check(&obj, std::slice::from_ref(&src), copts.clone());
         assert!(r.has_mismatch(), "{tag} read as the other\n{}", describe(&r));

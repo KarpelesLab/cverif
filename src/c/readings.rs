@@ -1,0 +1,1768 @@
+//! Reading the source under every answer only the compiler knows.
+//!
+//! cverif verifies bytes: what the compiler that built the image would have answered to a
+//! feature query (`__has_builtin(x)`, `__has_attribute(x)`, `__has_include(<x.h>)` of a
+//! header cverif was not given, `defined(__has_builtin)`), or what value it gives a
+//! predefined macro that only its own tables decide (`__ARM_FEATURE_LDREX`), is a belief
+//! about the compiler, not something the image shows.  Such an answer is *not_sure*: an
+//! atom of its unit (see `lex::Atoms`), and the unit is read under each of its values.  A
+//! function is proved only if it is proved under every reading of the source it depends on.
+//!
+//! Reading every unit under every combination of its atoms would not end (newlib's
+//! `<sys/cdefs.h>` alone asks some twenty), so the readings are chosen per function:
+//!
+//! - The preprocessor gives every token the atoms that could change it or whether it is
+//!   there at all (`lex::Token::dep`): those of the `#if`s around it whose truth depends on
+//!   them (exactly: an atom counts where some values of the others make its own value decide
+//!   the `#if`), of the macros it was expanded from whose definition depends on them, of a
+//!   group skipped here but read by another reading next to it, and so on (see
+//!   `lex::Preprocessor`).
+//! - The parser says which external declaration declares which name at file scope, and
+//!   where a function definition's body starts (`parse::UnitDecls`).  A name depends on the
+//!   atoms of its declarations' tokens (a function: of its prototype, not of its body) and on
+//!   those of every name they mention, transitively; a function's source on those of its
+//!   declarations, body included, and of every name its body mentions.  So a function that
+//!   only calls `memcpy` does not depend on an atom that changes `strlen`'s prototype, nor
+//!   one that calls `f` on an atom that changes `f`'s body only.
+//! - Each function is read under every combination of its own atoms (the others as in the
+//!   first reading): at most `MAX_ATOMS` of them, otherwise it is UNSUPPORTED.  A reading
+//!   that meets atoms of the function the first did not (a macro defined only there) adds
+//!   them, and the function is read again under the larger set; so a function's source is
+//!   the same in every reading that gives its atoms the same values (the taint is sound: an
+//!   atom that is not among them changes none of its tokens nor any declaration it reads).
+//! - A reading that stops at `#error` is one no compiler made (the binary exists): it is
+//!   not verified.  One cverif cannot read otherwise leaves every function it was made for
+//!   UNSUPPORTED.
+//! - What a reading changes is found by comparing its declarations with the first
+//!   reading's, name by name: a name whose declarations read otherwise (a type, an object,
+//!   a prototype: everything that mentions it is changed too, transitively), and a function
+//!   whose body alone reads otherwise.  A reading that changes nothing is dropped; so two
+//!   answers whose branches read alike cost no verification.
+//! - The functions a reading changes are verified under it, with those of their unit with
+//!   internal linkage they call (what their callers pass them is read off the callers'
+//!   source, see `c::callers`) and the functions of the unit that name one of the unit's
+//!   own objects a changed declaration names (whether anything stores to it is read off the
+//!   whole unit).  At most `MAX_READINGS` readings of a function (the first included);
+//!   more, and it is UNSUPPORTED.
+//! - A function that calls one of them, directly or not, in any unit, may have been
+//!   verified following that callee's code (or reading what its source says of it, its
+//!   result's range...).  Where the callee is proved under every reading, its readings all
+//!   mean what its binary does, so the caller's proof holds under each.  Where it is not (or
+//!   it has no code of its own in the binary: it was inlined), the caller is verified again
+//!   under each reading that changes the callee (see `verify::readings`).
+//! - A reading the image's bytes refute is not verified (see `missing_call` and `finish`):
+//!   one where a function whose code the image has would call, first thing, a function the
+//!   image neither defines nor refers to (the link would have failed).  The same compiler
+//!   with the same recorded options answers the queries alike in every unit it builds, so
+//!   the answers a refuted reading gives are refuted in each of them.  Nothing else refutes
+//!   a reading: what a compiler would accept or reject is compiler knowledge.
+
+use super::ast::{Program, Reading, ReadingCaller};
+use super::lex::{Atoms, DEP_MANY, Dep, Tok};
+use super::parse::UnitDecls;
+use super::{Fail, ImageNames, Pre};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc as Rc;
+
+/// At most this many not_sure answers decide one function's source: it is read under
+/// every combination of theirs.
+const MAX_ATOMS: u32 = 6;
+
+/// At most this many readings of one function are verified, the first one included; a
+/// function with more is UNSUPPORTED.
+const MAX_READINGS: usize = 16;
+
+/// At most this many readings of one unit are made.
+const MAX_UNIT_READINGS: usize = 256;
+
+/// The external declarations of one reading of a unit.  Each declaration is in two parts:
+/// what it declares (all of it, but for a function definition's body), and a function
+/// definition's body.
+pub(super) struct View {
+    /// Each part's tokens, as text.  (Not where they are: a group read in one reading only
+    /// moves the lines of nothing else, and what the source means does not depend on lines;
+    /// `__LINE__` and `__FILE__` are tokens of their own.)
+    texts: Vec<[String; 2]>,
+    /// The atoms each part's own tokens depend on.
+    own: Vec<[Dep; 2]>,
+    /// The identifiers each part mentions.
+    mentions: Vec<[Vec<Rc<str>>; 2]>,
+    /// The names each declaration declares at file scope.
+    declares: Vec<Vec<Rc<str>>>,
+    /// The declarations of each name.
+    decls_of: HashMap<Rc<str>, Vec<u32>>,
+    /// The declarations whose first part, and those whose body, mention each identifier.
+    mentioned_by: [HashMap<Rc<str>, Vec<u32>>; 2],
+    /// What the preprocessor says of names beyond their tokens, and of the whole unit.
+    name_dep: HashMap<Rc<str>, Dep>,
+    unit_dep: Dep,
+    /// What the file-scope `asm` statements depend on (they may define any function, or
+    /// anything else): every name does.
+    anon_dep: Dep,
+}
+
+/// Whether the declaration `text` (see `View::texts`), which declares no name, may change
+/// anything: a file-scope `asm` may (it may define any symbol).  Any other (a static
+/// assertion, `;`, `struct s;` of a tag declared before) declares nothing and generates
+/// nothing: it does, or stops the compiler.
+fn global_asm(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|w| matches!(w, "asm" | "__asm__" | "__asm"))
+}
+
+pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
+    let n = decls.spans.len();
+    let mut v = View {
+        texts: Vec::with_capacity(n),
+        own: Vec::with_capacity(n),
+        mentions: Vec::with_capacity(n),
+        declares: vec![Vec::new(); n],
+        decls_of: HashMap::new(),
+        mentioned_by: [HashMap::new(), HashMap::new()],
+        name_dep: pre.name_dep.clone(),
+        unit_dep: pre.unit_dep,
+        anon_dep: 0,
+    };
+    for (k, &(a, b)) in decls.spans.iter().enumerate() {
+        let b = b.min(decls.toks.len());
+        let body = decls.bodies.get(k).copied().flatten().unwrap_or(b).clamp(a.min(b), b);
+        let mut texts = [String::new(), String::new()];
+        let mut own = [0, 0];
+        let mut mentions = [Vec::new(), Vec::new()];
+        for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
+            let mut seen: HashSet<&Rc<str>> = HashSet::new();
+            for t in &decls.toks[range] {
+                own[part] |= t.dep();
+                let text = &mut texts[part];
+                text.push(' ');
+                // (Every literal in full: `Token::text` abridges wide strings.)
+                match &t.tok {
+                    Tok::Ident(x) | Tok::Num(x) => text.push_str(x),
+                    Tok::Punct(p) => text.push_str(p),
+                    other => text.push_str(&format!("{other:?}")),
+                }
+                if let Tok::Ident(s) = &t.tok
+                    && seen.insert(s)
+                {
+                    mentions[part].push(s.clone());
+                }
+            }
+            for m in &mentions[part] {
+                v.mentioned_by[part].entry(m.clone()).or_default().push(k as u32);
+            }
+        }
+        v.texts.push(texts);
+        v.own.push(own);
+        v.mentions.push(mentions);
+    }
+    for (name, d) in &decls.declares {
+        if let Some(list) = v.declares.get_mut(*d as usize)
+            && !list.contains(name)
+        {
+            list.push(name.clone());
+            v.decls_of.entry(name.clone()).or_default().push(*d);
+        }
+    }
+    for k in 0..n {
+        if v.declares[k].is_empty() && global_asm(&v.texts[k][0]) {
+            v.anon_dep |= v.own[k][0] | v.own[k][1];
+        }
+    }
+    v
+}
+
+/// Per name, the atoms what it declares depends on: its declarations but for function
+/// bodies, with everything they mention.
+fn name_deps(v: &View) -> HashMap<Rc<str>, Dep> {
+    let mut dep: HashMap<Rc<str>, Dep> = v.name_dep.clone();
+    for (n, ds) in &v.decls_of {
+        let d = ds
+            .iter()
+            .fold(v.unit_dep | v.anon_dep, |d, &k| d | v.own[k as usize][0]);
+        *dep.entry(n.clone()).or_default() |= d;
+    }
+    // (A fixpoint: unions only grow, and there are finitely many bits.)
+    loop {
+        let mut changed = false;
+        for (k, names) in v.declares.iter().enumerate() {
+            if names.is_empty() {
+                continue;
+            }
+            let acc = (v.mentions[k][0].iter()).fold(v.own[k][0], |d, m| d | dep.get(m).copied().unwrap_or(0));
+            for n in names {
+                let e = dep.entry(n.clone()).or_default();
+                if *e | acc != *e {
+                    *e |= acc;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return dep;
+        }
+    }
+}
+
+impl View {
+    /// What the source of `name` (a function or object of the unit) depends on: what it
+    /// declares, and its body with what the body mentions.  A name no declaration declares
+    /// (a nested function's) depends on everything.
+    fn dep_of(&self, deps: &HashMap<Rc<str>, Dep>, name: &str) -> Dep {
+        match (deps.get(name), self.decls_of.get(name)) {
+            (Some(d), Some(ds)) => ds.iter().fold(*d | self.unit_dep | self.anon_dep, |d, &k| {
+                let k = k as usize;
+                (self.mentions[k][1].iter()).fold(d | self.own[k][1], |d, m| d | deps.get(m).copied().unwrap_or(0))
+            }),
+            _ => {
+                let all = self.own.iter().fold(self.unit_dep, |d, o| d | o[0] | o[1]);
+                self.name_dep.values().fold(all, |d, o| d | o)
+            }
+        }
+    }
+
+    /// The texts of the declarations of `name` (`part` 0: what they declare; 1: function
+    /// bodies), in order.
+    fn texts_of(&self, name: &str, part: usize) -> Vec<&str> {
+        let mut t: Vec<&str> = (self.decls_of.get(name).into_iter().flatten())
+            .map(|&k| self.texts[k as usize][part].as_str())
+            .collect();
+        t.sort_unstable();
+        t
+    }
+
+    /// The texts of the file-scope `asm` statements (see `global_asm`), in order.
+    fn anonymous(&self) -> Vec<&str> {
+        let mut t: Vec<&str> = (self.declares.iter().enumerate())
+            .filter(|(k, n)| n.is_empty() && global_asm(&self.texts[*k][0]))
+            .map(|(k, _)| self.texts[k][0].as_str())
+            .collect();
+        t.sort_unstable();
+        t
+    }
+}
+
+/// What reading `b` reads otherwise than `a`: the names whose declarations differ, but for
+/// function bodies, and every name declared by a declaration that mentions one of them (in
+/// either, transitively); the functions whose body differs, or mentions one of them; and
+/// whether everything may differ (a file-scope `asm` differs).
+fn affected(a: &View, b: &View) -> (BTreeSet<Rc<str>>, bool) {
+    let mut decl: BTreeSet<Rc<str>> = BTreeSet::new();
+    let mut changed: BTreeSet<Rc<str>> = BTreeSet::new();
+    for n in a.decls_of.keys().chain(b.decls_of.keys()) {
+        if !decl.contains(n) && a.texts_of(n, 0) != b.texts_of(n, 0) {
+            decl.insert(n.clone());
+        }
+        if a.texts_of(n, 1) != b.texts_of(n, 1) {
+            changed.insert(n.clone());
+        }
+    }
+    let all = a.anonymous() != b.anonymous();
+    let mut work: Vec<Rc<str>> = decl.iter().cloned().collect();
+    while let Some(n) = work.pop() {
+        for v in [a, b] {
+            // (What mentions it in what it declares declares otherwise; a body that
+            // mentions it means otherwise.)
+            for &k in v.mentioned_by[0].get(&n).into_iter().flatten() {
+                for m in &v.declares[k as usize] {
+                    if decl.insert(m.clone()) {
+                        work.push(m.clone());
+                    }
+                }
+            }
+            for &k in v.mentioned_by[1].get(&n).into_iter().flatten() {
+                changed.extend(v.declares[k as usize].iter().cloned());
+            }
+        }
+    }
+    changed.extend(decl);
+    (changed, all)
+}
+
+/// A reading of a unit that reads something otherwise than the first.
+pub(super) struct Other {
+    /// The atoms whose value differs from the first reading's.
+    pub flips: Dep,
+    /// Every reading that reads so (`flips` is the first of them not refuted), with its
+    /// answers.
+    pub masks: Vec<(Dep, Native)>,
+    pub pre: Rc<Pre>,
+    /// The names it reads otherwise (see `affected`), and every one where everything may
+    /// differ.
+    pub changed: BTreeSet<Rc<str>>,
+    pub all: bool,
+    /// The functions of the unit that name one of its objects with internal linkage that
+    /// a changed declaration names (in either reading).
+    pub users: BTreeSet<Rc<str>>,
+    /// What it reads otherwise, as text: readings that read the same are the same.
+    pub diff: String,
+    /// Per name it reads otherwise, what that name reads in it (its declarations and those
+    /// of the names it mentions that it reads otherwise, transitively): a function whose
+    /// verification reads nothing else reads the same in two readings where this is the
+    /// same.
+    pub sigs: BTreeMap<Rc<str>, String>,
+}
+
+/// One unit, read under the readings its functions need.
+pub(super) struct Explored {
+    /// The atoms of the first reading whose value is not the default one (see
+    /// `Atoms::first`): where the default reading stops at `#error`.
+    pub base: Dep,
+    pub atoms: Atoms,
+    pub others: Vec<Other>,
+    /// Functions or objects of the unit (by name) not verified, and why.
+    pub unsupported: Vec<(Rc<str>, String)>,
+    /// Readings cverif could not read: what they were made for, why, what they answer.
+    pub failures: Vec<(Vec<Rc<str>>, String, Native)>,
+    /// The answers of the readings the image refutes (see `missing_call`), where they are
+    /// portable (see `native_of`), with why.
+    pub refuted: Vec<(Option<BTreeMap<String, bool>>, String)>,
+}
+
+/// Every reading of unit `unit` that the functions and objects `names` of it need (see
+/// the module's comment), from its first reading `base` (made with the atoms `base_flips`
+/// flipped).  `statics`: its objects with internal linkage.  `preprocess` reads the unit
+/// with other atoms flipped, `parse` parses a reading alone.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn explore(
+    unit: usize,
+    base: &Pre,
+    base_flips: Dep,
+    base_decls: &UnitDecls,
+    names: &[Rc<str>],
+    statics: &[Rc<str>],
+    preprocess: &(dyn Fn(usize, &Atoms, Dep) -> Result<Pre, Fail> + Sync),
+    parse: &ParseAlone,
+    names_of_image: Option<&ImageNames>,
+    shared: &Refutations,
+    group: Option<&String>,
+) -> Explored {
+    let bv = view(base, base_decls);
+    let bd = name_deps(&bv);
+    let mut atoms = base.atoms.clone();
+    let mut explored: BTreeMap<Rc<str>, Dep> = BTreeMap::new();
+    let mut unsupported: Vec<(Rc<str>, String)> = Vec::new();
+    let mut pending: BTreeSet<Dep> = BTreeSet::new();
+    let mut done: HashSet<Dep> = HashSet::new();
+    let add = |name: &Rc<str>,
+               d: Dep,
+               atoms: &Atoms,
+               pending: &mut BTreeSet<Dep>,
+               done: &HashSet<Dep>,
+               unsupported: &mut Vec<(Rc<str>, String)>| {
+        if d & DEP_MANY != 0 {
+            unsupported.push((
+                name.clone(),
+                "not_sure: its source depends on not_sure answers past the 127th of its unit".to_string(),
+            ));
+            return;
+        }
+        let k = d.count_ones();
+        if k > MAX_ATOMS {
+            unsupported.push((
+                name.clone(),
+                format!(
+                    "not_sure: its source depends on {k} not_sure answers ({}): cverif reads a function under every combination of at most {MAX_ATOMS}",
+                    atoms.keys_of(d)
+                ),
+            ));
+            return;
+        }
+        // Every nonempty subset of `d`.
+        let mut s = d;
+        while s != 0 {
+            if !done.contains(&s) {
+                pending.insert(s);
+            }
+            s = (s - 1) & d;
+        }
+    };
+    for name in names {
+        let d = bv.dep_of(&bd, name);
+        explored.insert(name.clone(), d);
+        add(name, d, &atoms, &mut pending, &done, &mut unsupported);
+    }
+    let debug = std::env::var_os("CVERIF_DEBUG_READINGS").is_some();
+    let mut others: Vec<Other> = Vec::new();
+    let mut failures: Vec<(Dep, String, Native)> = Vec::new();
+    let mut refuted: Vec<(Option<BTreeMap<String, bool>>, String)> = Vec::new();
+    // Readings refuted before they are made: what is known of their answers without reading
+    // them (the atoms that stand for a query's value keep the query of the first reading
+    // where what decides that is unchanged) already holds the answers of a refuted one.
+    let mut local: Vec<(Dep, Dep)> = Vec::new();
+    let predicted = |atoms: &Atoms, mask: Dep| -> Native {
+        let flips = base_flips ^ mask;
+        let mut n = Native::new();
+        for i in 0..atoms.keys.len().min(127) {
+            let v = atoms.value(i, flips);
+            match base.derived.get(&i) {
+                Some((q, decided)) if decided & mask == 0 => {
+                    n.entry(q.clone()).or_default().insert(v);
+                }
+                Some(_) => {}
+                None if !atoms.keys[i].contains('@') => {
+                    n.entry(atoms.keys[i].clone()).or_default().insert(v);
+                }
+                None => {}
+            }
+        }
+        n
+    };
+    while let Some(mask) = pending.pop_first() {
+        if (local.iter()).any(|&(d, f)| (base_flips ^ mask) & d == f) || shared.matches(group, &predicted(&atoms, mask))
+        {
+            done.insert(mask);
+            continue;
+        }
+        if done.len() >= MAX_UNIT_READINGS {
+            failures.push((
+                mask,
+                format!("cverif makes at most {MAX_UNIT_READINGS} readings of a unit"),
+                Native::new(),
+            ));
+            continue;
+        }
+        done.insert(mask);
+        let pre = match preprocess(unit, &atoms, base_flips ^ mask) {
+            // (No compiler read the unit so: the binary would not exist.)
+            Err(f) if f.infeasible.is_some() => continue,
+            Err(f) => {
+                failures.push((mask, f.msg, Native::new()));
+                continue;
+            }
+            Ok(pre) => pre,
+        };
+        atoms = pre.atoms.clone();
+        let flips = base_flips ^ mask;
+        let (decls, rprog) = match parse(unit, &pre) {
+            Ok(d) => d,
+            Err(e) => {
+                failures.push((mask, e, native_view(&atoms, &pre, flips)));
+                continue;
+            }
+        };
+        let v = view(&pre, &decls);
+        let deps = name_deps(&v);
+        // A reading the image's bytes refute: no build of it was linked into the image.
+        if let Some(names_of_image) = names_of_image
+            && let Some((f, g)) = missing_call(&rprog, &v, &pre, names_of_image)
+        {
+            let why = format!("{f} would call {g}, which the image does not define nor refer to");
+            if debug {
+                eprintln!(
+                    "readings: unit {unit}: refuted where {}: {why}",
+                    atoms.describe(mask, flips)
+                );
+            }
+            let d = v.dep_of(&deps, &f) & !DEP_MANY;
+            // (Any reading that agrees with this one on what the function depends on reads it
+            // alike: refuted too.)
+            local.push((d, flips & d));
+            let p = native_of(&atoms, &pre, d, flips);
+            if let Some(p) = &p {
+                shared.add(group, p.clone());
+            }
+            refuted.push((p, why));
+            continue;
+        }
+        for name in names {
+            // (A name the reading does not declare, that the first reading did: it is gone
+            // because of the answers it depended on there, and those the text that names it
+            // depends on.)
+            let d = if v.decls_of.contains_key(name) || !bv.decls_of.contains_key(name) {
+                v.dep_of(&deps, name)
+            } else {
+                deps.get(name).copied().unwrap_or(0) | v.unit_dep | v.anon_dep
+            };
+            let e = explored[name];
+            if d & !e != 0 && !unsupported.iter().any(|u| &u.0 == name) {
+                if debug {
+                    eprintln!(
+                        "readings: unit {unit}: {name} also depends on {} (where {})",
+                        atoms.keys_of(d & !e),
+                        atoms.describe(mask, flips)
+                    );
+                }
+                explored.insert(name.clone(), e | d);
+                add(name, e | d, &atoms, &mut pending, &done, &mut unsupported);
+            }
+        }
+        let (changed, all) = affected(&bv, &v);
+        if !all && changed.is_empty() {
+            continue;
+        }
+        let mut diff = String::new();
+        if all {
+            diff.push_str(&v.anonymous().join("\n"));
+        }
+        for n in &changed {
+            diff.push_str(&format!(
+                "\n#{n}\n{}\n{}",
+                v.texts_of(n, 0).join("\n"),
+                v.texts_of(n, 1).join("\n")
+            ));
+        }
+        // (A reading that reads as another does stands for it.)
+        let nat = native_view(&atoms, &pre, flips);
+        if let Some(o) = others.iter_mut().find(|o| o.diff == diff) {
+            o.masks.push((mask, nat));
+            continue;
+        }
+        // The functions that name an object of the unit a changed declaration names.
+        let mut users = BTreeSet::new();
+        for s in statics {
+            let named = |w: &View| {
+                (0..2).any(|p| {
+                    (w.mentioned_by[p].get(s).into_iter().flatten())
+                        .any(|&k| w.declares[k as usize].iter().any(|n| changed.contains(n)))
+                })
+            };
+            if named(&bv) || named(&v) {
+                for w in [&bv, &v] {
+                    for p in 0..2 {
+                        for &k in w.mentioned_by[p].get(s).into_iter().flatten() {
+                            users.extend(w.declares[k as usize].iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+        // Per changed name, what it reads: its declarations and those of the changed names
+        // it mentions, transitively.
+        let mut sigs = BTreeMap::new();
+        for n in &changed {
+            let mut seen: BTreeSet<&Rc<str>> = BTreeSet::from([n]);
+            let mut work = vec![n];
+            while let Some(m) = work.pop() {
+                for &k in v.decls_of.get(m).into_iter().flatten() {
+                    for x in v.mentions[k as usize].iter().flatten() {
+                        if changed.contains(x) && seen.insert(x) {
+                            work.push(x);
+                        }
+                    }
+                }
+            }
+            let text: Vec<String> = (seen.into_iter())
+                .map(|m| format!("#{m}\n{}\n{}", v.texts_of(m, 0).join("\n"), v.texts_of(m, 1).join("\n")))
+                .collect();
+            sigs.insert(n.clone(), text.join("\n"));
+        }
+        others.push(Other {
+            flips: mask,
+            masks: vec![(mask, nat)],
+            pre: Rc::new(pre),
+            changed,
+            all,
+            users,
+            diff,
+            sigs,
+        });
+    }
+    // (Readings cverif could not read leave unsupported what they were made for, unless the
+    // image refutes them: see `finish`.)
+    let failures = (failures.into_iter())
+        .map(|(mask, why, nat)| {
+            let names: Vec<Rc<str>> = (explored.iter())
+                .filter(|(_, d)| mask & !**d == 0)
+                .map(|(n, _)| n.clone())
+                .collect();
+            let why = format!(
+                "not_sure: where {}, cverif cannot read the source: {why}",
+                atoms.describe(mask, base_flips ^ mask)
+            );
+            (names, why, nat)
+        })
+        .collect();
+    if debug {
+        eprintln!(
+            "readings: unit {unit}: {} atoms, {} readings made, {} that differ, {} not verified",
+            atoms.keys.len(),
+            done.len(),
+            others.len(),
+            unsupported.len(),
+        );
+        for o in &others {
+            eprintln!(
+                "readings: unit {unit}: where {}: {} names{}: {}",
+                atoms.describe(o.flips, base_flips ^ o.flips),
+                o.changed.len(),
+                if o.all { " (all)" } else { "" },
+                o.changed
+                    .iter()
+                    .take(12)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+        for (n, why) in &unsupported {
+            eprintln!("readings: unit {unit}: {n}: {why}");
+        }
+        for (n, d) in &explored {
+            if d.count_ones() >= 3 {
+                eprintln!("readings: unit {unit}: {n} depends on {}", atoms.keys_of(*d));
+            }
+        }
+    }
+    Explored {
+        base: base_flips,
+        atoms,
+        others,
+        unsupported,
+        failures,
+        refuted,
+    }
+}
+
+/// What a reading says of the compiler, in terms the compiler answers alike in every unit
+/// it builds with the same options: per feature query (or `defined(__has_builtin)`, or the
+/// truth of an `#if` on predefined macros), the answers the reading gives it.  An atom that
+/// stands for a value several answers decide together (`Preprocessor::derived`) gives the
+/// answer of the query that decides it in the reading.
+pub(super) type Native = BTreeMap<String, BTreeSet<bool>>;
+
+/// The answers of a reading the image refutes, in the terms of [`Native`].
+pub(super) type Answers = BTreeMap<String, bool>;
+
+/// How a reading of a unit is parsed alone: its declarations, and the program.
+pub(super) type ParseAlone = dyn Fn(usize, &Pre) -> Result<(UnitDecls, Program), String> + Sync;
+
+fn native_view(atoms: &Atoms, pre: &Pre, flips: Dep) -> Native {
+    let mut n = Native::new();
+    // (Atoms not portable are left out: a reading matches a refuted one only by these.)
+    for i in 0..atoms.keys.len().min(127) {
+        let v = atoms.value(i, flips);
+        match pre.derived.get(&i) {
+            Some((q, _)) => n.entry(q.clone()).or_default().insert(v),
+            None if !atoms.keys[i].contains('@') => n.entry(atoms.keys[i].clone()).or_default().insert(v),
+            None => continue,
+        };
+    }
+    n
+}
+
+/// The answers of the reading made with `flips` to the atoms of `dep`, in the terms of
+/// `Native`: None where one of them is not portable (an atom that stands for a value its
+/// macros decide, where the reading does not say which query's it is).
+fn native_of(atoms: &Atoms, pre: &Pre, dep: Dep, flips: Dep) -> Option<BTreeMap<String, bool>> {
+    let mut out = BTreeMap::new();
+    let mut work: Vec<usize> = (0..atoms.keys.len().min(127)).filter(|&i| dep >> i & 1 == 1).collect();
+    let mut seen: BTreeSet<usize> = work.iter().copied().collect();
+    while let Some(i) = work.pop() {
+        let v = atoms.value(i, flips);
+        let key = match pre.derived.get(&i) {
+            Some((q, decided)) => {
+                // (Its value is the query's where what decides that has its value here.)
+                for j in 0..atoms.keys.len().min(127) {
+                    if decided >> j & 1 == 1 && seen.insert(j) {
+                        work.push(j);
+                    }
+                }
+                if decided & DEP_MANY != 0 {
+                    return None;
+                }
+                q.clone()
+            }
+            None if atoms.keys[i].contains('@') => return None,
+            None => atoms.keys[i].clone(),
+        };
+        if out.insert(key, v).is_some_and(|w| w != v) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A function the image has the code of, which in this reading calls a function the image
+/// neither defines nor refers to: (the function, the callee).  No build of the reading was
+/// linked into the image then: the call would have referred to the callee, and the link
+/// would have failed (the reading's declaration of the callee, an implicit one, is not
+/// weak).
+///
+/// Only where the compiler must have emitted the call, conservatively:
+/// - the function has external linkage, is not weak, and the image has a global function
+///   of its name: its code is there, as compiled;
+/// - the call is the first thing its body does on entry (before any branch, any other call,
+///   anything that could keep the call from being reached), with operands that are
+///   constants evaluating without undefined behaviour: it is reached whenever the function
+///   is entered, and nothing lets the compiler take it away;
+/// - the callee has no declaration of its own in the unit (only the implicit one of the
+///   call: no attribute says it is pure, weak or anything else), is not named by a
+///   `#pragma weak`, and is no name the compiler may know a meaning of (one of the C
+///   library's or its extensions', a reserved one, a keyword of a later standard where the
+///   unit's standard is not recorded), which it could expand in place.
+fn missing_call(prog: &Program, v: &View, pre: &Pre, image: &ImageNames) -> Option<(Rc<str>, String)> {
+    use super::ast::{BinOp, EK, Expr, OpKind, Term};
+    fn constant(e: &Expr) -> Option<i128> {
+        match &e.kind {
+            EK::Const(c) => Some(*c as i64 as i128),
+            EK::Cast(x) => constant(x),
+            _ => None,
+        }
+    }
+    // Operands that evaluate without undefined behaviour, whatever they are.
+    fn safe(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) | EK::FConst(_) | EK::Str(_) => true,
+            EK::Addr(x) => matches!(x.kind, EK::Str(_)),
+            EK::Cast(x) | EK::LogNot(x) | EK::BitNot(x) => safe(x),
+            EK::LogAnd(a, b) | EK::LogOr(a, b) => safe(a) && safe(b),
+            EK::Bin(op, a, b) => {
+                if !safe(a) || !safe(b) {
+                    return false;
+                }
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        let (Some(x), Some(y)) = (constant(a), constant(b)) else {
+                            return false;
+                        };
+                        let r = match op {
+                            BinOp::Add => x + y,
+                            BinOp::Sub => x - y,
+                            _ => x * y,
+                        };
+                        (i32::MIN as i128..=i32::MAX as i128).contains(&r)
+                            && (i32::MIN as i128..=i32::MAX as i128).contains(&x)
+                            && (i32::MIN as i128..=i32::MAX as i128).contains(&y)
+                    }
+                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => false,
+                    _ => true,
+                }
+            }
+            _ => false,
+        }
+    }
+    let known = |g: &str| {
+        image.defined.contains(g)
+            || image.referenced.contains(g)
+            || pre.weak_names.contains(g)
+            || g.starts_with('_')
+            || COMPILER_KNOWN.contains(&g)
+            || (MATH.iter()).any(|m| g == *m || g.strip_suffix(['f', 'l']).is_some_and(|b| b == *m))
+            || (pre.stdc.is_none_or(|v| v >= 202311) && C23_KEYWORDS.contains(&g))
+    };
+    for (fi, f) in prog.funcs.iter().enumerate() {
+        let Some(body) = &f.body else { continue };
+        if f.is_static || prog.weak_defs.contains(&(fi as u32)) || !image.global_funcs.contains(&*f.name) {
+            continue;
+        }
+        let mut b = 0usize;
+        let mut seen = BTreeSet::new();
+        'walk: while seen.insert(b) {
+            let Some(block) = body.blocks.get(b) else { break };
+            for op in &block.ops {
+                match &op.kind {
+                    OpKind::Init { items, .. } if items.iter().all(|(_, e)| safe(e)) => continue,
+                    OpKind::Eval(e) => {
+                        let mut e = e;
+                        while let EK::Cast(x) = &e.kind {
+                            e = x;
+                        }
+                        let EK::Call(callee, args) = &e.kind else { break 'walk };
+                        let callee = match &callee.kind {
+                            EK::Addr(x) => x,
+                            _ => callee,
+                        };
+                        let EK::Func(g) = callee.kind else { break 'walk };
+                        let Some(gf) = prog.funcs.get(g as usize) else {
+                            break 'walk;
+                        };
+                        let name = &*gf.name;
+                        // (Declared by something other than the call's own implicit
+                        // declaration: what it says is not known here.)
+                        let declared = (v.decls_of.get(name).into_iter().flatten())
+                            .any(|&k| v.mentions[k as usize][0].iter().any(|m| &**m == name));
+                        if gf.body.is_none() && !declared && args.iter().all(safe) && !known(name) {
+                            return Some((f.name.clone(), name.to_string()));
+                        }
+                        break 'walk;
+                    }
+                    _ => break 'walk,
+                }
+            }
+            match block.term {
+                Term::Jump(n) => b = n,
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+/// Names the compiler may give a meaning of its own (built-in forms of the C library's
+/// functions, and its common extensions'): a call to one may be expanded in place or taken
+/// away, so it is no evidence that the compiler referred to the name.  (A name left out
+/// would only keep a reading from being refuted.)
+const COMPILER_KNOWN: &[&str] = &[
+    "abort",
+    "abs",
+    "acos",
+    "aligned_alloc",
+    "alloca",
+    "asctime",
+    "asin",
+    "assert",
+    "atan",
+    "atan2",
+    "atexit",
+    "atof",
+    "atoi",
+    "atol",
+    "atoll",
+    "bcmp",
+    "bcopy",
+    "bsearch",
+    "btowc",
+    "bzero",
+    "cabs",
+    "cacos",
+    "calloc",
+    "carg",
+    "casin",
+    "catan",
+    "ccos",
+    "cexp",
+    "cimag",
+    "clock",
+    "clog",
+    "conj",
+    "cpow",
+    "cproj",
+    "creal",
+    "csin",
+    "csqrt",
+    "ctan",
+    "ctime",
+    "dcgettext",
+    "dgettext",
+    "difftime",
+    "div",
+    "execl",
+    "execle",
+    "execlp",
+    "execv",
+    "execve",
+    "execvp",
+    "exit",
+    "fclose",
+    "feof",
+    "ferror",
+    "fflush",
+    "ffs",
+    "ffsl",
+    "ffsll",
+    "fgetc",
+    "fgetpos",
+    "fgets",
+    "fopen",
+    "fork",
+    "fprintf",
+    "fputc",
+    "fputs",
+    "fread",
+    "free",
+    "freopen",
+    "fscanf",
+    "fseek",
+    "fsetpos",
+    "ftell",
+    "fwrite",
+    "getc",
+    "getchar",
+    "getenv",
+    "gets",
+    "gettext",
+    "gmtime",
+    "imaxabs",
+    "index",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isblank",
+    "iscntrl",
+    "isdigit",
+    "isgraph",
+    "islower",
+    "isprint",
+    "ispunct",
+    "isspace",
+    "isupper",
+    "iswalnum",
+    "iswalpha",
+    "iswblank",
+    "iswcntrl",
+    "iswdigit",
+    "iswgraph",
+    "iswlower",
+    "iswprint",
+    "iswpunct",
+    "iswspace",
+    "iswupper",
+    "iswxdigit",
+    "isxdigit",
+    "labs",
+    "ldiv",
+    "llabs",
+    "lldiv",
+    "localeconv",
+    "localtime",
+    "longjmp",
+    "malloc",
+    "mblen",
+    "mbstowcs",
+    "mbtowc",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "mempcpy",
+    "memset",
+    "mktime",
+    "perror",
+    "posix_memalign",
+    "printf",
+    "putc",
+    "putchar",
+    "puts",
+    "qsort",
+    "raise",
+    "rand",
+    "realloc",
+    "remove",
+    "rename",
+    "rewind",
+    "rindex",
+    "scanf",
+    "setbuf",
+    "setjmp",
+    "setlocale",
+    "setvbuf",
+    "signal",
+    "sigsetjmp",
+    "siglongjmp",
+    "snprintf",
+    "sprintf",
+    "srand",
+    "sscanf",
+    "stpcpy",
+    "stpncpy",
+    "strcasecmp",
+    "strcat",
+    "strchr",
+    "strcmp",
+    "strcoll",
+    "strcpy",
+    "strcspn",
+    "strdup",
+    "strerror",
+    "strfmon",
+    "strftime",
+    "strlen",
+    "strncasecmp",
+    "strncat",
+    "strncmp",
+    "strncpy",
+    "strndup",
+    "strnlen",
+    "strpbrk",
+    "strrchr",
+    "strspn",
+    "strstr",
+    "strtod",
+    "strtof",
+    "strtok",
+    "strtol",
+    "strtold",
+    "strtoll",
+    "strtoul",
+    "strtoull",
+    "strxfrm",
+    "system",
+    "time",
+    "tmpfile",
+    "tmpnam",
+    "toascii",
+    "tolower",
+    "toupper",
+    "towlower",
+    "towupper",
+    "ungetc",
+    "vfprintf",
+    "vfscanf",
+    "vprintf",
+    "vscanf",
+    "vsnprintf",
+    "vsprintf",
+    "vsscanf",
+    "wcscat",
+    "wcschr",
+    "wcscmp",
+    "wcscpy",
+    "wcslen",
+    "wcsncmp",
+    "wcsrchr",
+    "wcstombs",
+    "wctomb",
+    "wmemchr",
+    "wmemcmp",
+    "wmemcpy",
+    "wmemmove",
+    "wmemset",
+    "fprintf_unlocked",
+    "fputs_unlocked",
+    "printf_unlocked",
+    "fputc_unlocked",
+    "putchar_unlocked",
+    "putc_unlocked",
+    "fwrite_unlocked",
+    "signbit",
+    "finite",
+    "isinf",
+    "isnan",
+    "isfinite",
+    "isnormal",
+    "fpclassify",
+    "isgreater",
+    "isless",
+    "isgreaterequal",
+    "islessequal",
+    "islessgreater",
+    "isunordered",
+    "sincos",
+    "exp10",
+    "pow10",
+    "gamma",
+    "lgamma_r",
+    "drem",
+    "scalb",
+    "significand",
+    "j0",
+    "j1",
+    "jn",
+    "y0",
+    "y1",
+    "yn",
+    "nan",
+    "nans",
+    "inf",
+    "huge_val",
+    "unreachable",
+    "kill",
+    "abort_handler_s",
+];
+
+/// The functions of `<math.h>` (each also with the `f` and `l` suffixes): see
+/// [`COMPILER_KNOWN`].
+const MATH: &[&str] = &[
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "cbrt",
+    "ceil",
+    "copysign",
+    "cos",
+    "cosh",
+    "erf",
+    "erfc",
+    "exp",
+    "exp2",
+    "expm1",
+    "fabs",
+    "fdim",
+    "floor",
+    "fma",
+    "fmax",
+    "fmin",
+    "fmod",
+    "frexp",
+    "hypot",
+    "ilogb",
+    "ldexp",
+    "lgamma",
+    "llrint",
+    "llround",
+    "log",
+    "log10",
+    "log1p",
+    "log2",
+    "logb",
+    "lrint",
+    "lround",
+    "modf",
+    "nearbyint",
+    "nextafter",
+    "nexttoward",
+    "pow",
+    "remainder",
+    "remquo",
+    "rint",
+    "round",
+    "scalbln",
+    "scalbn",
+    "sin",
+    "sinh",
+    "sqrt",
+    "tan",
+    "tanh",
+    "tgamma",
+    "trunc",
+    "cabs",
+    "cacos",
+    "cacosh",
+    "carg",
+    "casin",
+    "casinh",
+    "catan",
+    "catanh",
+    "ccos",
+    "ccosh",
+    "cexp",
+    "cimag",
+    "clog",
+    "conj",
+    "cpow",
+    "cproj",
+    "creal",
+    "csin",
+    "csinh",
+    "csqrt",
+    "ctan",
+    "ctanh",
+    "exp10",
+    "pow10",
+    "gamma",
+    "lgamma_r",
+    "significand",
+    "drem",
+    "scalb",
+    "j0",
+    "j1",
+    "jn",
+    "y0",
+    "y1",
+    "yn",
+    "nan",
+    "sincos",
+    "finite",
+    "isinf",
+    "isnan",
+    "signbit",
+];
+
+/// The keywords C23 adds whose names were identifiers before: in a unit whose standard is
+/// not recorded as an earlier one, `static_assert(x, "...")` may be a static assertion.
+const C23_KEYWORDS: &[&str] = &[
+    "alignas",
+    "alignof",
+    "bool",
+    "constexpr",
+    "false",
+    "nullptr",
+    "static_assert",
+    "thread_local",
+    "true",
+    "typeof",
+    "typeof_unqual",
+];
+
+/// The answers of the readings the image refutes, as they are found, per group of units
+/// (see `finish`): readings of other units that give the same are not made.
+#[derive(Default)]
+pub(super) struct Refutations(std::sync::Mutex<Vec<(Option<String>, Answers)>>);
+
+impl Refutations {
+    fn add(&self, group: Option<&String>, p: BTreeMap<String, bool>) {
+        if let Some(g) = group {
+            self.0.lock().unwrap().push((Some(g.clone()), p));
+        }
+    }
+
+    fn matches(&self, group: Option<&String>, n: &Native) -> bool {
+        group.is_some_and(|g| {
+            (self.0.lock().unwrap().iter())
+                .any(|(h, p)| h.as_ref() == Some(g) && p.iter().all(|(k, v)| n.get(k).is_some_and(|s| s.contains(v))))
+        })
+    }
+}
+
+/// Drop from every unit the readings the image refutes (see `missing_call`): those of the
+/// unit itself, and those of every unit its compiler built with the same recorded options
+/// (`groups`: per unit, its producer where it records its options), which answers the
+/// queries alike; and, of what no reading left could not be read, the failures.
+pub(super) fn finish(explored: &mut [Explored], groups: &[Option<String>]) {
+    // (The answers of refuted readings, per group; a unit without a group only its own.)
+    let mut refuted: Vec<(Option<String>, usize, Answers, String)> = Vec::new();
+    for (u, e) in explored.iter().enumerate() {
+        for (p, why) in &e.refuted {
+            if let Some(p) = p {
+                refuted.push((groups.get(u).cloned().flatten(), u, p.clone(), why.clone()));
+            }
+        }
+    }
+    let matches = |u: usize, n: &Native| {
+        (refuted.iter())
+            .filter(|(g, from, ..)| *from == u || (g.is_some() && g.as_ref() == groups.get(u).and_then(Option::as_ref)))
+            .find(|(_, _, p, _)| p.iter().all(|(k, v)| n.get(k).is_some_and(|s| s.contains(v))))
+            .map(|r| r.3.clone())
+    };
+    let debug = std::env::var_os("CVERIF_DEBUG_READINGS").is_some();
+    for (u, e) in explored.iter_mut().enumerate() {
+        let mut kept = Vec::new();
+        for mut o in std::mem::take(&mut e.others) {
+            o.masks.retain(|(mask, n)| match matches(u, n) {
+                Some(why) => {
+                    if debug {
+                        eprintln!(
+                            "readings: unit {u}: refuted where {}: {why}",
+                            e.atoms.describe(*mask, e.base ^ mask)
+                        );
+                    }
+                    false
+                }
+                None => true,
+            });
+            if let Some(&(mask, _)) = o.masks.first() {
+                o.flips = mask;
+                kept.push(o);
+            }
+        }
+        e.others = kept;
+        for (names, why, n) in std::mem::take(&mut e.failures) {
+            if matches(u, &n).is_some() {
+                continue;
+            }
+            for name in names {
+                if !e.unsupported.iter().any(|x| x.0 == name) {
+                    e.unsupported.push((name, why.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// Makes the program with some units read otherwise: (unit, its reading).
+pub(super) type Assembler = dyn Fn(&[(usize, Rc<Pre>)]) -> Result<Program, String>
+    + Send
+    + Sync
+    + std::panic::RefUnwindSafe
+    + std::panic::UnwindSafe;
+
+/// What one program verifies: the units read otherwise (unit, reading), and those that may
+/// not be read so (the function verified there needs another reading of theirs).
+#[derive(Default)]
+struct Plan {
+    read: BTreeMap<u16, usize>,
+    first: BTreeSet<u16>,
+    forbid: BTreeSet<(u16, usize)>,
+    funcs: Vec<u32>,
+    callers: Vec<(u32, Vec<u32>, (u16, usize))>,
+    data: bool,
+}
+
+/// One function to verify under a reading: the reading of its unit (`read`), the units
+/// that must be read first, and the readings of other units that must not be there.
+struct Job {
+    read: (u16, usize),
+    first: Vec<u16>,
+    forbid: Vec<(u16, usize)>,
+    what: Kind,
+}
+
+enum Kind {
+    Func(u32),
+    /// A caller of the functions (whose code it may follow) the reading changes.
+    Caller(u32, Vec<u32>, (u16, usize)),
+    Data,
+}
+
+/// The readings to verify, from every unit's `explored` readings (see the module's
+/// comment), and the functions of `prog` (the first reading) not verified, with why.
+pub(super) fn plan(
+    prog: &Program,
+    explored: &[Explored],
+    assemble: Rc<Assembler>,
+) -> (Vec<Reading>, Vec<(u32, String)>) {
+    let mut not_sure: Vec<(u32, String)> = Vec::new();
+    if explored.iter().all(|e| e.others.is_empty() && e.unsupported.is_empty()) {
+        return (Vec::new(), not_sure);
+    }
+    let callers = super::callers::callers(prog).callers;
+    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); prog.funcs.len()];
+    for (g, cs) in callers.iter().enumerate() {
+        for &c in cs {
+            if let Some(l) = callees.get_mut(c as usize) {
+                l.push(g as u32);
+            }
+        }
+    }
+    let def_unit = |f: u32| prog.func_def_unit.get(f as usize).copied().flatten();
+    // The functions of each unit, by name.
+    let mut by_name: HashMap<(u16, &str), u32> = HashMap::new();
+    for (f, func) in prog.funcs.iter().enumerate() {
+        if func.body.is_some()
+            && let Some(u) = def_unit(f as u32)
+        {
+            by_name.insert((u, &*func.name), f as u32);
+        }
+    }
+    let up = |start: &BTreeSet<u32>| -> BTreeSet<u32> {
+        let mut set = start.clone();
+        let mut work: Vec<u32> = start.iter().copied().collect();
+        while let Some(x) = work.pop() {
+            for &c in callers.get(x as usize).into_iter().flatten() {
+                if set.insert(c) {
+                    work.push(c);
+                }
+            }
+        }
+        set
+    };
+    // Not verified: and so neither is what may follow its code (its callers).
+    let mut dropped: BTreeMap<u32, String> = BTreeMap::new();
+    for (u, e) in explored.iter().enumerate() {
+        for (name, why) in &e.unsupported {
+            if let Some(&f) = by_name.get(&(u as u16, &**name)) {
+                dropped.entry(f).or_insert_with(|| why.clone());
+            }
+        }
+    }
+    let first_dropped: BTreeSet<u32> = dropped.keys().copied().collect();
+    for f in up(&first_dropped) {
+        if !dropped.contains_key(&f) {
+            let why = format!(
+                "not_sure: it calls a function whose source depends on not_sure answers it is not verified under ({})",
+                dropped.values().next().cloned().unwrap_or_default()
+            );
+            dropped.insert(f, why);
+        }
+    }
+    // Per reading: the functions it changes (with what they read of the unit), and their
+    // callers, with the changed functions each may follow.
+    let mut changes: BTreeMap<(u16, usize), BTreeSet<u32>> = BTreeMap::new();
+    let mut follows: BTreeMap<(u16, usize), BTreeMap<u32, Vec<u32>>> = BTreeMap::new();
+    let mut data_only: Vec<(u16, usize)> = Vec::new();
+    for (u, e) in explored.iter().enumerate() {
+        let u = u as u16;
+        for (k, o) in e.others.iter().enumerate() {
+            let mut set: BTreeSet<u32> = (by_name.iter())
+                .filter(|((fu, n), _)| *fu == u && (o.all || o.changed.contains(*n) || o.users.contains(*n)))
+                .map(|(_, &f)| f)
+                .collect();
+            // The unit's functions with internal linkage they call.
+            let mut work: Vec<u32> = set.iter().copied().collect();
+            while let Some(x) = work.pop() {
+                for &g in callees.get(x as usize).into_iter().flatten() {
+                    if prog.funcs[g as usize].is_static && def_unit(g) == Some(u) && set.insert(g) {
+                        work.push(g);
+                    }
+                }
+            }
+            if set.is_empty() {
+                data_only.push((u, k));
+                continue;
+            }
+            let mut of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for &g in &set {
+                for c in up(&BTreeSet::from([g])) {
+                    if !set.contains(&c) {
+                        of.entry(c).or_default().push(g);
+                    }
+                }
+            }
+            follows.insert((u, k), of);
+            changes.insert((u, k), set);
+        }
+    }
+    // Per function: the readings that change it, told apart by what they read otherwise.
+    // What a function with external linkage whose own source the reading changes reads is
+    // its source and what that mentions (`Other::sigs`); of any other (one with internal
+    // linkage reads what its callers pass, one that names a changed object of the unit
+    // what the others do with it), all of what the reading changes.
+    let what_it_reads = |f: u32, o: &Other| -> String {
+        let name = &prog.funcs[f as usize].name;
+        match o.sigs.get(name) {
+            Some(sig) if !o.all && !prog.funcs[f as usize].is_static && !o.users.contains(name) => sig.clone(),
+            _ => o.diff.clone(),
+        }
+    };
+    let mut per: BTreeMap<u32, Vec<(u16, usize)>> = BTreeMap::new();
+    let mut seen: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for (&(u, k), set) in &changes {
+        let e = &explored[u as usize];
+        for &f in set {
+            if seen.entry(f).or_default().insert(what_it_reads(f, &e.others[k])) {
+                per.entry(f).or_default().push((u, k));
+            }
+        }
+    }
+    // Per function: the other units' readings that change a function it may follow.
+    let mut followed: BTreeMap<u32, Vec<(u16, usize)>> = BTreeMap::new();
+    for (&r, of) in &follows {
+        for &c in of.keys() {
+            followed.entry(c).or_default().push(r);
+        }
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    for (u, k) in data_only {
+        jobs.push(Job {
+            read: (u, k),
+            first: Vec::new(),
+            forbid: Vec::new(),
+            what: Kind::Data,
+        });
+    }
+    for (&f, rs) in &per {
+        if dropped.contains_key(&f) {
+            continue;
+        }
+        if rs.len() + 1 > MAX_READINGS {
+            let (u, _) = rs[0];
+            let e = &explored[u as usize];
+            let d = rs.iter().fold(0, |d, &(_, k)| d | e.others[k].flips);
+            dropped.insert(
+                f,
+                format!(
+                    "not_sure: its source reads in {} ways under the not_sure answers it depends on ({}): cverif verifies a function under at most {MAX_READINGS}",
+                    rs.len() + 1,
+                    e.atoms.keys_of(d)
+                ),
+            );
+            continue;
+        }
+        // (Verified where what it may follow is read first.)
+        let forbid: Vec<(u16, usize)> = followed.get(&f).cloned().unwrap_or_default();
+        for &r in rs {
+            jobs.push(Job {
+                read: r,
+                first: Vec::new(),
+                forbid: forbid.clone(),
+                what: Kind::Func(f),
+            });
+        }
+    }
+    // (A caller whose changed callees read alike in two readings of their unit is verified
+    // under one.)
+    let mut seen: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for (&r, of) in &follows {
+        for (&c, gs) in of {
+            if dropped.contains_key(&c) {
+                continue;
+            }
+            let o = &explored[r.0 as usize].others[r.1];
+            // (What it may follow of them is their source and what that mentions.)
+            let reads: Vec<String> = (gs.iter())
+                .map(|&g| match o.sigs.get(&prog.funcs[g as usize].name) {
+                    Some(sig) if !o.all => sig.clone(),
+                    _ => o.diff.clone(),
+                })
+                .collect();
+            if !seen
+                .entry(c)
+                .or_default()
+                .insert(format!("{}\n{}", r.0, reads.join("\n")))
+            {
+                continue;
+            }
+            // (Verified where its own unit is read first, and so is what else it may follow.)
+            let forbid: Vec<(u16, usize)> = (followed.get(&c).into_iter().flatten())
+                .copied()
+                .filter(|x| *x != r)
+                .collect();
+            let first = def_unit(c).filter(|u| *u != r.0).into_iter().collect();
+            jobs.push(Job {
+                read: r,
+                first,
+                forbid,
+                what: Kind::Caller(c, gs.clone(), r),
+            });
+        }
+    }
+    // The programs: as few as the jobs allow.
+    let mut plans: Vec<Plan> = Vec::new();
+    for job in jobs {
+        let (u, k) = job.read;
+        let fits = |p: &Plan| {
+            p.read.get(&u).is_none_or(|x| *x == k)
+                && !p.first.contains(&u)
+                && !p.forbid.contains(&(u, k))
+                && job.first.iter().all(|b| !p.read.contains_key(b))
+                && job.forbid.iter().all(|(x, kx)| p.read.get(x) != Some(kx))
+        };
+        let at = match plans.iter().position(fits) {
+            Some(i) => i,
+            None => {
+                plans.push(Plan::default());
+                plans.len() - 1
+            }
+        };
+        let p = &mut plans[at];
+        p.read.insert(u, k);
+        p.first.extend(job.first.iter().copied());
+        p.forbid.extend(job.forbid.iter().copied());
+        // (The objects' initial values are compared where a reading changes one.)
+        let o = &explored[u as usize].others[k];
+        p.data |= o.all
+            || (prog.globals.iter().enumerate())
+                .any(|(g, glob)| glob.defined && prog.global_unit.get(g) == Some(&u) && o.changed.contains(&glob.name));
+        match job.what {
+            Kind::Func(f) => p.funcs.push(f),
+            Kind::Caller(c, gs, r) => p.callers.push((c, gs, r)),
+            Kind::Data => {}
+        }
+    }
+    // A function's readings, in words: those of its unit it is verified under.
+    let describe = |key: &(u16, usize), first: bool| -> String {
+        let e = &explored[key.0 as usize];
+        let o = &e.others[key.1];
+        let flips = if first { e.base } else { e.base ^ o.flips };
+        e.atoms.describe(o.flips, flips)
+    };
+    if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
+        eprintln!("readings: {} programs", plans.len());
+        for p in &plans {
+            eprintln!(
+                "readings: {} units read otherwise: {} functions, {} callers",
+                p.read.len(),
+                p.funcs.len(),
+                p.callers.len()
+            );
+        }
+    }
+    let mut readings = Vec::new();
+    for p in plans {
+        let key: Vec<(usize, Rc<Pre>)> = (p.read.iter())
+            .map(|(&u, &k)| (u as usize, explored[u as usize].others[k].pre.clone()))
+            .collect();
+        let several = p.read.len() > 1;
+        let what: Vec<String> = (p.read.iter())
+            .map(|(&u, &k)| {
+                let at = if several {
+                    format!("in {}: ", prog.units.get(u as usize).map_or("?", |s| s.as_str()))
+                } else {
+                    String::new()
+                };
+                format!("{at}{}", describe(&(u, k), false))
+            })
+            .collect();
+        let entry = |f: u32| {
+            let u = def_unit(f).unwrap_or(0);
+            (prog.funcs[f as usize].name.clone(), u)
+        };
+        let words = |f: u32| -> (String, String) {
+            // (The reading of the unit that changes it, or of the one that changes what it
+            // may follow.)
+            let u = def_unit(f).unwrap_or(0);
+            match p.read.get(&u) {
+                Some(&k) => (describe(&(u, k), false), describe(&(u, k), true)),
+                None => (what.join("; "), String::from("as first read")),
+            }
+        };
+        let funcs = (p.funcs.iter())
+            .map(|&f| {
+                let (n, u) = entry(f);
+                let (w, first) = words(f);
+                (n, u, w, first)
+            })
+            .collect();
+        let callers = (p.callers.iter())
+            .map(|(c, gs, r)| {
+                let (name, unit) = entry(*c);
+                // (What it calls of what the reading changes, or of their callers.)
+                let within = |g: &u32| {
+                    changes.get(r).is_some_and(|s| s.contains(g)) || follows.get(r).is_some_and(|f| f.contains_key(g))
+                };
+                let direct = (callees.get(*c as usize).into_iter().flatten())
+                    .filter(|g| within(g))
+                    .map(|&g| entry(g))
+                    .collect();
+                // (The readings of the callees' units.)
+                let (mut w, mut first) = (Vec::new(), Vec::new());
+                for g in gs {
+                    let u = def_unit(*g).unwrap_or(0);
+                    if let Some(&k) = p.read.get(&u) {
+                        let (a, b) = (describe(&(u, k), false), describe(&(u, k), true));
+                        if !w.contains(&a) {
+                            w.push(a);
+                            first.push(b);
+                        }
+                    }
+                }
+                ReadingCaller {
+                    name,
+                    unit,
+                    what: w.join("; "),
+                    first: first.join("; "),
+                    direct,
+                    // (Its own unit's readings are verified apart from another unit's.)
+                    combined: unit != r.0 && per.contains_key(c),
+                }
+            })
+            .collect();
+        let changed = (p.read.iter())
+            .flat_map(|(&u, &k)| changes.get(&(u, k)).into_iter().flatten())
+            .map(|&f| entry(f))
+            .collect();
+        let assemble = assemble.clone();
+        readings.push(Reading {
+            prog: Rc::new(move || assemble(&key)),
+            what: what.join("; "),
+            funcs,
+            callers,
+            data: p.data,
+            changed,
+        });
+    }
+    not_sure.extend(dropped);
+    (readings, not_sure)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::c::target::Compiler;
+    use crate::c::{Options, parse_text};
+
+    fn gcc() -> Options {
+        let mut o = Options::default();
+        o.target.compiler = Compiler::Gcc(16, 1, 0);
+        o
+    }
+
+    /// The functions verified under each other reading, by name.
+    fn verified(src: &str, o: &Options) -> Vec<Vec<String>> {
+        let p = parse_text("t.c", src, o).expect("read");
+        (p.readings.iter())
+            .map(|r| {
+                let mut v: Vec<String> = r.funcs.iter().map(|f| f.0.to_string()).collect();
+                v.sort();
+                v
+            })
+            .collect()
+    }
+
+    /// The callers verified again under each other reading where a function they may
+    /// follow is not proved under every reading.
+    fn callers(src: &str, o: &Options) -> Vec<Vec<String>> {
+        let p = parse_text("t.c", src, o).expect("read");
+        (p.readings.iter())
+            .map(|r| {
+                let mut v: Vec<String> = r.callers.iter().map(|c| c.name.to_string()).collect();
+                v.sort();
+                v
+            })
+            .collect()
+    }
+
+    fn not_sure(src: &str, o: &Options) -> Vec<String> {
+        let p = parse_text("t.c", src, o).expect("read");
+        (p.not_sure.iter())
+            .map(|(f, why)| format!("{}: {why}", p.funcs[*f as usize].name))
+            .collect()
+    }
+
+    /// A function whose source does not depend on a query is verified once; one that does is
+    /// verified again under the other answer, and so is its caller where the function is
+    /// not proved under both (its verification may follow its code), but not an unrelated
+    /// function, even one that names the same type.
+    #[test]
+    fn only_the_functions_a_query_changes_are_read_again() {
+        let src = "typedef int T;\n\
+                   static T k(T x) {\n#if __has_builtin(__builtin_x)\n  return x;\n#else\n  return -x;\n#endif\n}\n\
+                   T caller(T x) { return k(x) + 1; }\n\
+                   T other(T x) { return x * 2; }\n";
+        assert_eq!(verified(src, &gcc()), vec![vec!["k".to_string()]]);
+        assert_eq!(callers(src, &gcc()), vec![vec!["caller".to_string()]]);
+        // Whatever the compiler, identified or not.
+        assert_eq!(verified(src, &Options::default()), vec![vec!["k".to_string()]]);
+        // A prototype that differs: its callers read otherwise.
+        let src = "#if __has_attribute(x)\nint k(int);\n#else\nint k(long);\n#endif\n\
+                   int caller(int x) { return k(x) + 1; }\nint other(int x) { return x; }\n";
+        assert_eq!(verified(src, &gcc()), vec![vec!["caller".to_string()]]);
+        // Branches that read alike: nothing is read again.
+        let same = "int f(int x) {\n#if __has_builtin(__builtin_x)\n  return x;\n#else\n  return x;\n#endif\n}\n";
+        assert!(verified(same, &gcc()).is_empty());
+    }
+
+    /// The usual guard (`#ifndef __has_builtin` / `#define __has_builtin(x) 0`): the guard
+    /// is not_sure too, and the source is read under the fallback, the compiler's 0 and its
+    /// nonzero answer: two readings that differ, one verification more.
+    #[test]
+    fn guarded_queries() {
+        let src = "#ifndef __has_builtin\n#define __has_builtin(x) (0)\n#endif\n\
+                   int f(int x) {\n#if __has_builtin(__builtin_popcount)\n  return __builtin_popcount(x);\n#else\n  return x & 1;\n#endif\n}\n\
+                   int g(int x) { return x; }\n";
+        assert_eq!(verified(src, &gcc()), vec![vec!["f".to_string()]]);
+    }
+
+    /// A declaration that differs (a type, a prototype) is read again with every function
+    /// that names it.
+    #[test]
+    fn declarations_that_differ() {
+        let src = "#if __has_attribute(packed)\ntypedef short T;\n#else\ntypedef int T;\n#endif\n\
+                   T f(T x) { return x; }\nint g(int x) { return x; }\n";
+        assert_eq!(verified(src, &gcc()), vec![vec!["f".to_string()]]);
+        // A group skipped here at file scope that would declare a name a function uses.
+        let src = "#if __has_builtin(__builtin_y)\nstatic int helper(int x) { return x; }\n#endif\n\
+                   int helper2(int x) { return x; }\nint f(int x) { return helper2(x); }\n";
+        let r = verified(src, &gcc());
+        assert!(r.iter().all(|v| !v.contains(&"f".to_string())), "{r:?}");
+    }
+
+    /// A function whose source depends on more answers than cverif reads it under is not
+    /// verified: UNSUPPORTED, naming them.
+    #[test]
+    fn combination_bounds() {
+        let mut src = String::from("int f(int x) {\n");
+        for k in 0..7 {
+            src.push_str(&format!("#if __has_builtin(__b{k})\n  x += {};\n#endif\n", k + 1));
+        }
+        src.push_str("  return x;\n}\nint g(int x) { return x; }\n");
+        let n = not_sure(&src, &gcc());
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("f: ") && n[0].contains("7 not_sure answers"), "{n:?}");
+        // Five answers: 32 readings that differ, more than are verified.
+        let mut src = String::from("int f(int x) {\n");
+        for k in 0..5 {
+            src.push_str(&format!("#if __has_builtin(__b{k})\n  x += {};\n#endif\n", 1 << k));
+        }
+        src.push_str("  return x;\n}\n");
+        let n = not_sure(&src, &gcc());
+        assert!(n.len() == 1 && n[0].contains("32 ways"), "{n:?}");
+        // Four: 16, verified.
+        let mut src = String::from("int f(int x) {\n");
+        for k in 0..4 {
+            src.push_str(&format!("#if __has_builtin(__b{k})\n  x += {};\n#endif\n", 1 << k));
+        }
+        src.push_str("  return x;\n}\n");
+        assert!(not_sure(&src, &gcc()).is_empty());
+        assert_eq!(verified(&src, &gcc()).len(), 15);
+    }
+
+    /// A reading that stops at `#error` is one no compiler made: not verified.  Where the
+    /// first reading is one, another is read first.
+    #[test]
+    fn readings_that_stop_at_error() {
+        let src = "#if !__has_builtin(__builtin_x)\n#error needs it\n#endif\nint f(int x) {\n\
+                   #if __has_builtin(__builtin_x)\n  return x;\n#else\n  return -x;\n#endif\n}\n";
+        assert!(verified(src, &gcc()).is_empty());
+        assert!(not_sure(src, &gcc()).is_empty());
+    }
+
+    /// An `#if` that depends on a predefined macro only the compiler knows the value of
+    /// (`__ARM_FEATURE_LDREX`, whose value clang's releases disagree on) is read both ways,
+    /// as is one that compares a query's value.
+    #[test]
+    fn values_only_the_compiler_knows() {
+        let mut o = gcc();
+        o.target.arch = Some("v7E-M".into());
+        let src = "int f(int x) {\n#if __ARM_FEATURE_LDREX & 4\n  return x;\n#else\n  return -x;\n#endif\n}\n";
+        assert_eq!(verified(src, &o), vec![vec!["f".to_string()]]);
+        let src = "int f(int x) {\n#if __has_c_attribute(fallthrough) >= 201910L\n  return x;\n#else\n  return -x;\n#endif\n}\n";
+        assert_eq!(verified(src, &o), vec![vec!["f".to_string()]]);
+        // What the build attributes say of the core is known.
+        let src = "int f(int x) {\n#if __ARM_ARCH == 7 && defined(__ARM_ARCH_7EM__)\n  return x;\n#else\n  return -x;\n#endif\n}\n";
+        assert!(verified(src, &o).is_empty());
+    }
+}

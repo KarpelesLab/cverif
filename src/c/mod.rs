@@ -10,6 +10,7 @@ pub mod idioms;
 pub mod lex;
 pub mod lower;
 pub mod parse;
+mod readings;
 pub mod results;
 pub mod target;
 
@@ -57,9 +58,13 @@ pub struct Options {
     /// `__GNUC__` among them, are then not known, see `lex::COMPILER_MACROS`).  An
     /// assumption the results name.
     pub compiler: Option<target::Compiler>,
-    /// The include directories (`include_dirs`, and a unit's own) are all the compiler
-    /// searched: a header `__has_include` does not find there does not exist.  Otherwise an
-    /// `#if` whose value depends on such a query is refused.  An assumption the results name.
+    /// Formerly: the include directories are all the compiler searched, so that a header
+    /// `__has_include` does not find there does not exist.  No longer read: that is a belief
+    /// about the build, and a header not found is not_sure (the unit is read both ways).
+    #[deprecated(
+        since = "0.1.11",
+        note = "has no effect: `__has_include` of a header not found is not_sure, read both ways"
+    )]
     pub include_paths_complete: bool,
     /// The options the units were compiled with, as the user gives them (`--options "-Os
     /// -std=gnu11"`), for every unit whose options the image does not record (a unit's own
@@ -70,6 +75,42 @@ pub struct Options {
     pub command_line: Option<Vec<String>>,
     /// `-std=c..` / `-std=gnu..` given to cverif (with `std`): `__STRICT_ANSI__`.
     pub strict_ansi: Option<bool>,
+    /// What the image's symbol table shows of the names it defines and refers to (set by
+    /// `for_image` and `with_target`): evidence against readings of the source no build of
+    /// the image could have made (see `readings`).
+    pub(crate) image_names: Option<std::sync::Arc<ImageNames>>,
+}
+
+/// The names an image defines, and those it refers to without defining them: see
+/// `readings::refuted`.
+#[derive(Debug, Default)]
+pub(crate) struct ImageNames {
+    /// Every symbol it has (functions, objects, local or global).
+    pub defined: std::collections::HashSet<String>,
+    /// Its global function symbols.
+    pub global_funcs: std::collections::HashSet<String>,
+    /// The names it refers to without defining them: undefined symbols of a relocatable
+    /// object (its relocations), external functions of a linked image.
+    pub referenced: std::collections::HashSet<String>,
+}
+
+impl ImageNames {
+    fn of(image: &crate::image::Image) -> Option<std::sync::Arc<ImageNames>> {
+        // (An image without symbols says nothing of what it does not define.)
+        if image.symbols.is_empty() {
+            return None;
+        }
+        let mut n = ImageNames::default();
+        for s in &image.symbols {
+            n.defined.insert(s.name.clone());
+            if s.global && s.kind == crate::image::SymKind::Func {
+                n.global_funcs.insert(s.name.clone());
+            }
+        }
+        n.referenced.extend(image.externals.values().cloned());
+        n.referenced.extend(image.undef_relocs.names());
+        Some(std::sync::Arc::new(n))
+    }
 }
 
 /// Whether the compiler may contract a floating-point expression, `a * b + c` into a fused
@@ -176,6 +217,7 @@ impl Options {
             short_enums: image.short_enums,
             target: target::Target::for_image(image),
             units: image.units.clone(),
+            image_names: ImageNames::of(image),
             ..Default::default()
         }
     }
@@ -208,12 +250,6 @@ impl Options {
                 ),
             ));
         }
-        if self.include_paths_complete {
-            v.push((
-                "include-paths-complete".to_string(),
-                "the include directories given are all the compiler searched: a header __has_include does not find there does not exist".to_string(),
-            ));
-        }
         v
     }
 
@@ -227,6 +263,7 @@ impl Options {
             o.target.compiler = c;
         }
         o.units = image.units.clone();
+        o.image_names = ImageNames::of(image);
         if o.short_enums.is_none() {
             o.short_enums = image.short_enums;
         }
@@ -362,43 +399,65 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
 
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
-    let mut prog = ast::Program::new();
-    prog.int_enums = opts.short_enums == Some(false);
-    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
-    prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
-    let mut externs = parse::Externs::default();
     let target = opts.told(&opts.target);
     unsupported_options(&target)?;
-    prog.signed_char = semantics(&target).signed_char;
-    let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
-    pp.set_file_name_macro(target.has_file_name_macro());
-    pp.set_target_queries(&target);
-    pp.set_include_paths_complete(opts.include_paths_complete);
-    let toks = pp
-        .preprocess_text(Path::new(name), src)
-        .map_err(|e| fmt_err(&pp.files, &e))?;
-    if let Some((op, name)) = pp.split_queries().first() {
-        // (One unit given as text is read once: a query whose answer is not known refuses
-        // it, as `parse_files` would read it twice.)
-        return Err(format!(
-            "{name}: {op}({name}): cverif does not know what the compiler answers (parse_files reads such a unit under both answers)"
-        ));
-    }
-    prog.files = pp.files.iter().map(|f| f.display().to_string()).collect();
-    parse::parse_unit(&mut prog, &mut externs, toks).map_err(|e| fmt_err(&pp.files, &e))?;
-    prog.units.push(name.to_string());
-    let contract = if pp.fp_contract_off {
-        FpContract::Off
-    } else {
-        opts.fp_contract.unwrap_or_else(|| opts.target.fp_contract())
+    let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
+        let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| Fail {
+            at: None,
+            msg: fmt_err(&[], &e),
+            infeasible: None,
+        })?;
+        pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_target_queries(&target);
+        pp.set_reading(atoms.clone(), flips);
+        let toks = pp.preprocess_text(Path::new(name), src).map_err(|e| Fail {
+            at: Some(0),
+            msg: fmt_err(&pp.files, &e),
+            infeasible: pp.infeasible(),
+        })?;
+        let contract = if pp.fp_contract_off {
+            FpContract::Off
+        } else {
+            opts.fp_contract.unwrap_or_else(|| opts.target.fp_contract())
+        };
+        Ok(Pre {
+            toks,
+            files: pp.files.clone(),
+            auto_fill: None,
+            contract,
+            sem: semantics(&target),
+            atoms: pp.atoms().clone(),
+            name_dep: pp.name_deps().clone(),
+            unit_dep: pp.unit_dep(),
+            derived: pp.derived().clone(),
+            weak_names: pp.weak_names().clone(),
+            stdc: target.std_known.then_some(target.stdc_version.unwrap_or(0)),
+        })
     };
-    prog.unit_fp_contract.push(contract);
-    let sem = semantics(&target);
-    prog.unit_wrapv.push(sem.wrapv);
-    prog.strict_aliasing_off |= !sem.strict_aliasing;
-    prog.func_unit.resize(prog.funcs.len(), 0);
-    prog.global_unit.resize(prog.globals.len(), 0);
-    Ok(prog)
+    let (name_owned, opts_owned) = (name.to_string(), opts.clone());
+    let assemble = move |pres: &[&Pre]| -> Assembled {
+        let (name, opts) = (&name_owned, &opts_owned);
+        let pre = pres[0];
+        let mut prog = ast::Program::new();
+        prog.int_enums = opts.short_enums == Some(false);
+        prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
+        prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
+        let mut externs = parse::Externs::default();
+        prog.signed_char = pre.sem.signed_char;
+        prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
+        let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.clone(), None)
+            .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
+        prog.units.push(name.to_string());
+        prog.unit_fp_contract.push(pre.contract);
+        prog.unit_wrapv.push(pre.sem.wrapv);
+        prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
+        prog.func_unit.resize(prog.funcs.len(), 0);
+        prog.global_unit.resize(prog.globals.len(), 0);
+        Ok((prog, vec![decls]))
+    };
+    let names = opts.image_names.clone();
+    with_readings(1, &preprocess, std::sync::Arc::new(assemble), &[None], names.as_deref())
+        .map_err(|mut e| e.swap_remove(0).1)
 }
 
 /// On failure, the index of the file at fault (none when the options themselves are wrong).
@@ -422,8 +481,7 @@ fn parse_units_collect(
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
-    type Answers = Vec<(String, String, has::Answer)>;
-    let preprocess = |index: usize, reading: &Answers| -> Result<Pre, (Option<usize>, String)> {
+    let preprocess = |index: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let path = &paths[index];
         let unit = (opts.per_file.iter())
             .find(|(p, _)| p == path)
@@ -474,7 +532,12 @@ fn parse_units_collect(
         }
         // (Bad options of cverif's own are no unit's fault.)
         let at = (!std::ptr::eq(unit, &none)).then_some(index);
-        unsupported_options(&target).map_err(|e| (Some(index), e))?;
+        let fail = |at: Option<usize>, msg: String| Fail {
+            at,
+            msg,
+            infeasible: None,
+        };
+        unsupported_options(&target).map_err(|e| fail(Some(index), e))?;
         // What the compiler stores in locals declared without an initialiser: the unit's
         // own command line, else cverif's option, else the unit's records.
         let auto_init = (unit.auto_var_init.as_ref())
@@ -501,125 +564,133 @@ fn parse_units_collect(
         let forced: Vec<PathBuf> = (unit.forced_includes.iter().cloned())
             .chain(opts.forced_includes.iter().map(here))
             .collect();
-        let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
+        let mut pp =
+            lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro());
         pp.set_target_queries(&target);
-        pp.set_include_paths_complete(opts.include_paths_complete);
-        pp.set_reading(reading.clone());
+        pp.set_reading(atoms.clone(), flips);
         pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
         if let Some(d) = &unit.directory {
             pp.set_work_dir(d.clone());
         }
-        pp.macro_files(&unit.macro_includes)
-            .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
+        let pfail = |pp: &lex::Preprocessor, e: &lex::CError| Fail {
+            at: Some(index),
+            msg: fmt_err(&pp.files, e),
+            infeasible: pp.infeasible(),
+        };
+        pp.macro_files(&unit.macro_includes).map_err(|e| pfail(&pp, &e))?;
         let toks = pp
             .preprocess_file(unit.file.as_ref().unwrap_or(path), &forced)
-            .map_err(|e| (Some(index), fmt_err(&pp.files, &e)))?;
+            .map_err(|e| pfail(&pp, &e))?;
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
         let contract = if pp.fp_contract_off { FpContract::Off } else { contract };
-        let regions = (pp.split_regions().iter())
-            .map(|&(f, a, b)| {
-                (
-                    pp.files
-                        .get(f as usize)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                    a,
-                    b,
-                )
-            })
-            .collect();
         Ok(Pre {
             toks,
             files: pp.files.clone(),
             auto_fill,
             contract,
             sem: semantics(&target),
-            split: pp.split_queries().to_vec(),
-            regions,
+            atoms: pp.atoms().clone(),
+            name_dep: pp.name_deps().clone(),
+            unit_dep: pp.unit_dep(),
+            derived: pp.derived().clone(),
+            weak_names: pp.weak_names().clone(),
+            stdc: target.std_known.then_some(target.stdc_version.unwrap_or(0)),
         })
     };
-    // A unit with feature queries whose answer cverif does not know (see
-    // `lex::Preprocessor::query_token`) is read under every combination of their answers:
-    // the first reading (all absent) and the others, with the `#if` groups that differ.
-    // (A query met only in another reading joins the set, and the readings start again.)
-    let read_unit = |index: usize| -> Result<Unit, (Option<usize>, String)> {
-        let first = preprocess(index, &Vec::new())?;
-        let mut queries = first.split.clone();
-        'again: loop {
-            if queries.len() > MAX_SPLIT {
-                let names: Vec<String> = queries.iter().map(|q| format!("{}({})", q.0, q.1)).collect();
-                return Err((
-                    Some(index),
-                    format!(
-                        "{}: cverif does not know what the compiler answers to {}: a unit is read under every combination of the answers of at most {MAX_SPLIT} such queries",
-                        paths[index].display(),
-                        names.join(", ")
-                    ),
-                ));
-            }
-            let mut others = Vec::new();
-            let mut regions = first.regions.clone();
-            for mask in 1..(1usize << queries.len()) {
-                let answers: Answers = (queries.iter().enumerate())
-                    .map(|(k, (op, name))| {
-                        let present = match op.as_str() {
-                            // (A built-in the compiler has gives 1, GCC's and clang's alike.)
-                            "__has_builtin" => has::Answer::Value(1),
-                            _ => has::Answer::NonZero,
-                        };
-                        let a = if mask >> k & 1 == 1 {
-                            present
-                        } else {
-                            has::Answer::Value(0)
-                        };
-                        (op.clone(), name.clone(), a)
-                    })
-                    .collect();
-                let what = describe_answers(&answers);
-                let p = preprocess(index, &answers).map_err(|(i, e)| (i, format!("{e} (read with {what})")))?;
-                if p.split.iter().any(|q| !queries.contains(q)) {
-                    for q in &p.split {
-                        if !queries.contains(q) {
-                            queries.push(q.clone());
+    // (Units whose producer records their options, the same: the same compiler with the same
+    // options answered the queries of each alike.)
+    let groups: Vec<Option<String>> = (paths.iter())
+        .map(|p| {
+            target::unit_producer(&opts.units, p)
+                .filter(|s| s.contains(" -"))
+                .map(String::from)
+        })
+        .collect();
+    let names = opts.image_names.clone();
+    let (paths_owned, opts_owned) = (paths.to_vec(), opts.clone());
+    let assemble = move |pres: &[&Pre]| assemble(&paths_owned, &opts_owned, pres);
+    with_readings(
+        paths.len(),
+        &preprocess,
+        std::sync::Arc::new(assemble),
+        &groups,
+        names.as_deref(),
+    )
+    .map_err(|e| if all { e } else { vec![e[0].clone()] })
+}
+
+/// What [`assemble`] gives: the program, and each unit's external declarations.
+type Assembled = Result<(ast::Program, Vec<parse::UnitDecls>), Vec<(Option<usize>, String)>>;
+
+/// The type of [`assemble`].
+type Assemble = dyn Fn(&[&Pre]) -> Assembled + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe;
+
+/// The program of `n` units: each read first as `preprocess` reads it with no not_sure
+/// answer flipped (or, where that stops at `#error`, the first reading that does not), then
+/// under every other reading its functions need (see `readings`).  `assemble` makes the
+/// program of the units read so.
+fn with_readings(
+    n: usize,
+    preprocess: &(dyn Fn(usize, &lex::Atoms, lex::Dep) -> Result<Pre, Fail> + Sync),
+    assemble: std::sync::Arc<Assemble>,
+    groups: &[Option<String>],
+    image_names: Option<&ImageNames>,
+) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
+    // The first reading of a unit: no atom flipped, or (where that stops at `#error`) the
+    // first of the readings that flip those the `#error` depended on that does not.
+    let first = |index: usize| -> Result<(Pre, lex::Dep), (Option<usize>, String)> {
+        let atoms = lex::Atoms::default();
+        let e = match preprocess(index, &atoms, 0) {
+            Ok(p) => return Ok((p, 0)),
+            Err(e) => e,
+        };
+        let Some(d) = e.infeasible else {
+            return Err((e.at, e.msg));
+        };
+        let mut d = d & !lex::DEP_MANY;
+        let mut tried = 0;
+        loop {
+            let mut s = d;
+            let mut grew = false;
+            while s != 0 && tried < 64 {
+                tried += 1;
+                match preprocess(index, &atoms, s) {
+                    Ok(p) => return Ok((p, s)),
+                    Err(f) => {
+                        if let Some(more) = f.infeasible
+                            && more & !lex::DEP_MANY & !d != 0
+                        {
+                            d |= more & !lex::DEP_MANY;
+                            grew = true;
                         }
                     }
-                    continue 'again;
                 }
-                regions.extend(p.regions.iter().cloned());
-                others.push((what, p));
+                s = (s - 1) & d;
             }
-            let first_what = describe_answers(
-                &(queries.iter())
-                    .map(|(op, name)| (op.clone(), name.clone(), has::Answer::Value(0)))
-                    .collect::<Answers>(),
-            );
-            return Ok(Unit {
-                first,
-                first_what,
-                others,
-                regions,
-            });
+            if !grew || tried >= 64 {
+                return Err((e.at, e.msg));
+            }
         }
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(8)
-        .min(paths.len().max(1));
+        .min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    type Read = Result<Unit, (Option<usize>, String)>;
-    let done: Vec<std::sync::Mutex<Option<Read>>> = paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    type Read = Result<(Pre, lex::Dep), (Option<usize>, String)>;
+    let done: Vec<std::sync::Mutex<Option<Read>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= paths.len() {
+                    if i >= n {
                         break;
                     }
-                    *done[i].lock().unwrap() = Some(read_unit(i));
+                    *done[i].lock().unwrap() = Some(first(i));
                 }
             });
         }
@@ -629,37 +700,120 @@ fn parse_units_collect(
         .collect();
     let fails: Vec<(Option<usize>, String)> = done.iter().filter_map(|d| d.as_ref().err().cloned()).collect();
     if !fails.is_empty() {
-        return Err(if all { fails } else { vec![fails[0].clone()] });
+        return Err(fails);
     }
-    let units: Vec<&Unit> = done.iter().filter_map(|d| d.as_ref().ok()).collect();
-    let firsts: Vec<&Pre> = units.iter().map(|u| &u.first).collect();
-    let mut prog = assemble(paths, opts, &firsts)?;
-    for (index, unit) in units.iter().enumerate() {
-        for (what, other) in &unit.others {
-            let mut these = firsts.clone();
-            these[index] = other;
-            let mut reading = assemble(paths, opts, &these).map_err(|mut e| {
-                for f in &mut e {
-                    f.1 = format!("{} (read with {what})", f.1);
-                }
-                e
-            })?;
-            reading.readings.clear();
-            prog.readings.push(ast::Reading {
-                prog: reading,
-                unit: index as u16,
-                what: what.clone(),
-                first: unit.first_what.clone(),
-                regions: unit.regions.clone(),
-            });
+    let firsts: Vec<(std::sync::Arc<Pre>, lex::Dep)> = (done.into_iter())
+        .filter_map(Result::ok)
+        .map(|(p, d)| (std::sync::Arc::new(p), d))
+        .collect();
+    let pres: Vec<&Pre> = firsts.iter().map(|p| &*p.0).collect();
+    let (mut prog, decls) = assemble(&pres)?;
+    if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
+        for (i, (p, b)) in firsts.iter().enumerate() {
+            eprintln!(
+                "readings: unit {i}: first reading flips {b:x}: {} atoms",
+                p.atoms.keys.len()
+            );
         }
     }
+    if firsts.iter().all(|(p, _)| p.atoms.keys.is_empty()) {
+        return Ok(prog);
+    }
+    // The readings each unit's functions and objects need, all units at once.
+    let parse = |_: usize, pre: &Pre| -> Result<(parse::UnitDecls, ast::Program), String> {
+        let mut p = ast::Program::new();
+        let mut externs = parse::Externs::default();
+        p.signed_char = pre.sem.signed_char;
+        let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.clone(), pre.auto_fill)
+            .map_err(|e| fmt_err(&pre.files, &e))?;
+        Ok((d, p))
+    };
+    type Names = Vec<std::sync::Arc<str>>;
+    let names = |u: usize| -> (Names, Names) {
+        let unit = Some(u as u16);
+        let funcs = (prog.funcs.iter().enumerate())
+            .filter(|(f, func)| func.body.is_some() && prog.func_def_unit.get(*f).copied().flatten() == unit)
+            .map(|(_, func)| func.name.clone());
+        let objects = (prog.globals.iter().enumerate())
+            .filter(|(g, glob)| glob.defined && prog.global_unit.get(*g).copied() == unit)
+            .map(|(_, glob)| glob.name.clone());
+        let statics = (prog.globals.iter().enumerate())
+            .filter(|(g, glob)| glob.is_static && prog.global_unit.get(*g).copied() == unit)
+            .map(|(_, glob)| glob.name.clone())
+            .collect();
+        (funcs.chain(objects).collect(), statics)
+    };
+    let refutations = readings::Refutations::default();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let explored: Vec<std::sync::Mutex<Option<readings::Explored>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let (pre, base) = &firsts[i];
+                    let e = if pre.atoms.keys.is_empty() {
+                        readings::Explored {
+                            base: *base,
+                            atoms: pre.atoms.clone(),
+                            others: Vec::new(),
+                            unsupported: Vec::new(),
+                            failures: Vec::new(),
+                            refuted: Vec::new(),
+                        }
+                    } else {
+                        let (names, statics) = names(i);
+                        readings::explore(
+                            i,
+                            pre,
+                            *base,
+                            &decls[i],
+                            &names,
+                            &statics,
+                            preprocess,
+                            &parse,
+                            image_names,
+                            &refutations,
+                            groups.get(i).and_then(Option::as_ref),
+                        )
+                    };
+                    *explored[i].lock().unwrap() = Some(e);
+                }
+            });
+        }
+    });
+    let mut explored: Vec<readings::Explored> = (explored.into_iter())
+        .map(|e| e.into_inner().unwrap().expect("every unit was explored"))
+        .collect();
+    readings::finish(&mut explored, groups);
+    let base: Vec<std::sync::Arc<Pre>> = firsts.iter().map(|p| p.0.clone()).collect();
+    let assemble_with = move |others: &[(usize, std::sync::Arc<Pre>)]| -> Result<ast::Program, String> {
+        let mut these: Vec<&Pre> = base.iter().map(|p| &**p).collect();
+        for (u, p) in others {
+            these[*u] = p;
+        }
+        assemble(&these)
+            .map(|(p, _)| p)
+            .map_err(|e| e.into_iter().map(|f| f.1).collect::<Vec<_>>().join("; "))
+    };
+    let (readings, not_sure) = readings::plan(&prog, &explored, std::sync::Arc::new(assemble_with));
+    prog.readings = readings;
+    prog.not_sure = not_sure;
     Ok(prog)
 }
 
-/// At most this many feature queries of one unit whose answer cverif does not know: the
-/// unit is read under every combination of their answers.
-const MAX_SPLIT: usize = 3;
+/// Why a unit could not be read: the file at fault (none where cverif's own options are),
+/// the message, and whether it stopped at an `#error` that depends on these not_sure answers
+/// (no compiler read it so).
+struct Fail {
+    at: Option<usize>,
+    msg: String,
+    infeasible: Option<lex::Dep>,
+}
 
 /// One preprocessed unit: its tokens and what the reading found.
 struct Pre {
@@ -668,36 +822,27 @@ struct Pre {
     auto_fill: Option<(u8, bool)>,
     contract: FpContract,
     sem: Semantics,
-    /// The queries whose answer cverif does not know that this reading did not answer.
-    split: Vec<(String, String)>,
-    /// The `#if` groups whose branch depended on such a query: (file, first line, last line).
-    regions: Vec<(String, u32, u32)>,
-}
-
-/// One unit, preprocessed under every reading.
-struct Unit {
-    first: Pre,
-    /// The answers of the first reading, in words.
-    first_what: String,
-    /// The other readings: (the answers in words, the unit read so).
-    others: Vec<(String, Pre)>,
-    /// The `#if` groups whose branch differs between readings.
-    regions: Vec<(String, u32, u32)>,
-}
-
-/// `__has_builtin(x) is 1, __has_attribute(y) is 0`.
-fn describe_answers(answers: &[(String, String, has::Answer)]) -> String {
-    let words: Vec<String> = (answers.iter())
-        .map(|(op, name, a)| match a {
-            has::Answer::Value(v) => format!("{op}({name}) is {v}"),
-            _ => format!("{op}({name}) is nonzero"),
-        })
-        .collect();
-    words.join(", ")
+    /// The not_sure answers of the unit met so far (see `lex::Atoms`), what names depend on
+    /// beyond their tokens, and what the whole unit depends on.
+    atoms: lex::Atoms,
+    name_dep: std::collections::HashMap<std::sync::Arc<str>, lex::Dep>,
+    unit_dep: lex::Dep,
+    /// See `lex::Preprocessor::derived` and `weak_names`.
+    derived: std::collections::HashMap<usize, (String, lex::Dep)>,
+    weak_names: std::collections::HashSet<String>,
+    /// The unit's `__STDC_VERSION__`, where it is known (`Some(None)` for a standard without
+    /// one).
+    stdc: Option<u32>,
 }
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
-fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre]) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
+#[allow(clippy::type_complexity)]
+fn assemble(
+    paths: &[PathBuf],
+    opts: &Options,
+    pres: &[&Pre],
+) -> Result<(ast::Program, Vec<parse::UnitDecls>), Vec<(Option<usize>, String)>> {
+    let mut decls = Vec::with_capacity(pres.len());
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
@@ -736,11 +881,12 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre]) -> Result<ast::Pro
             })
             .collect();
         prog.signed_char = sem.signed_char;
-        parse::parse_unit_filling(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
+        let d = parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
             // (Back to the unit's own numbering, for its file table.)
             e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
             vec![(at, fmt_err(files, &e))]
         })?;
+        decls.push(d);
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
@@ -750,7 +896,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre]) -> Result<ast::Pro
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }
-    Ok(prog)
+    Ok((prog, decls))
 }
 
 fn fmt_err(files: &[PathBuf], e: &lex::CError) -> String {

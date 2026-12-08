@@ -2,8 +2,8 @@
 //! identify, whether `__GNUC__`, `__clang__`... are defined (code that chooses an
 //! implementation by compiler); of a header `__has_include` does not find in cverif's
 //! include directories, whether the compiler found it elsewhere.  An `#if` whose value
-//! depends on either refuses the unit, unless `--compiler` names the compiler or
-//! `--include-paths-complete` says the directories given are all the compiler's.
+//! depends on either is not_sure: the unit is read both ways, and a function whose source
+//! differs between them is proved only if it is proved under each.
 //!
 //! The binary tests need `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`; skipped without.
 
@@ -49,9 +49,9 @@ fn gcc() -> cverif::c::Options {
 }
 
 /// Of a compiler not identified, an `#ifdef`, `defined()` or `#if` value that depends on a
-/// compiler's macro refuses the unit, with a message that says how to name the compiler;
-/// one that does not depend on it (`|| 1`), or a name the source or `-D` / `-U` decided, is
-/// read.  An identified compiler's macros are known.
+/// compiler's macro is not_sure: the unit is read both ways (it used to be refused).  One
+/// that does not depend on it (`|| 1`), or a name the source or `-D` / `-U` decided, is read
+/// once.  An identified compiler's macros are known.
 #[test]
 fn compiler_macros_of_an_unidentified_compiler() {
     let o = unknown();
@@ -68,10 +68,7 @@ fn compiler_macros_of_an_unidentified_compiler() {
         "#ifdef __has_builtin\nint x;\n#endif\n",
         "#if defined(__has_include)\nint x;\n#endif\n",
     ] {
-        let Err(e) = text(src, &o) else {
-            panic!("read with an unidentified compiler:\n{src}")
-        };
-        assert!(e.contains("--compiler"), "{src}: {e}");
+        text(src, &o).unwrap_or_else(|e| panic!("an unidentified compiler:\n{src}: {e}"));
         let mut built = gcc();
         built.command_line = Some(vec!["-Os".into()]);
         text(src, &built).unwrap_or_else(|e| panic!("GCC:\n{src}: {e}"));
@@ -93,10 +90,7 @@ fn compiler_macros_of_an_unidentified_compiler() {
     d.defines = vec![("__GNUC__".into(), "13".into())];
     d.undefines = vec!["__clang__".into()];
     cverif::c::parse_files(&srcs, &d).expect("-D__GNUC__");
-    let Err(e) = cverif::c::parse_files(&srcs, &unknown()) else {
-        panic!("gnu.c read with an unidentified compiler")
-    };
-    assert!(e.contains("__GNUC__") && e.contains("--compiler"), "{e}");
+    cverif::c::parse_files(&srcs, &unknown()).expect("gnu.c read both ways");
     // The `--compiler` of the options replaces what the image records (or does not).
     assert_eq!(Compiler::parse("gcc-13.2.1"), Some(Compiler::Gcc(13, 2, 1)));
     assert_eq!(Compiler::parse("clang-18.1.8"), Some(Compiler::Clang(18, 1, 8)));
@@ -105,29 +99,20 @@ fn compiler_macros_of_an_unidentified_compiler() {
     }
 }
 
-/// `__has_include` of a header cverif does not find refuses the unit unless the include
-/// paths are declared complete (then it is 0); one it finds is 1.
+/// `__has_include` of a header cverif does not find is not_sure (the unit is read both
+/// ways, never as if the header were absent); one it finds is 1.
 #[test]
 fn has_include_of_a_header_not_found() {
     let srcs = [corpus("include.c")];
-    let Err(e) = cverif::c::parse_files(&srcs, &gcc()) else {
-        panic!("read without the header's directory")
-    };
-    assert!(
-        e.contains("cverif_optional.h") && e.contains("-I") && e.contains("--include-paths-complete"),
-        "{e}"
-    );
+    cverif::c::parse_files(&srcs, &gcc()).expect("read both ways");
     let mut with = gcc();
     with.include_dirs = vec![corpus("opt")];
     cverif::c::parse_files(&srcs, &with).expect("found");
-    let mut complete = gcc();
-    complete.include_paths_complete = true;
-    cverif::c::parse_files(&srcs, &complete).expect("declared complete");
-    // A header cverif has built in is found; `X || 1` does not depend on the query.
+    // A header every C implementation has is found; `X || 1` does not depend on the query.
     text("#if !__has_include(<stdint.h>)\n#error\n#endif\nint x;\n", &gcc()).expect("built in");
     text("#if __has_include(<nope.h>) || 1\nint x;\n#endif\n", &gcc()).expect("|| 1");
-    assert!(text("#if __has_include(\"nope.h\")\nint x;\n#endif\n", &gcc()).is_err());
-    assert!(text("#if __has_include_next(<nope.h>)\nint x;\n#endif\n", &gcc()).is_err());
+    text("#if __has_include(\"nope.h\")\nint x;\n#endif\n", &gcc()).expect("not_sure");
+    text("#if __has_include_next(<nope.h>)\nint x;\n#endif\n", &gcc()).expect("not_sure");
 }
 
 fn have_gcc() -> bool {
@@ -198,8 +183,9 @@ fn gcc_version() -> Compiler {
 /// Mutant: a binary of the non-GNU branches of `#ifdef __GNUC__` code, in an image that does
 /// not identify its compiler.  cverif used to read such an image as built by a compiler
 /// without `__GNUC__` and proved it, although GCC or clang (which built nearly every ARM
-/// binary) would have compiled the other branches.  Now the unit is refused; with
-/// `--compiler`, GCC's own binary is proved and the mutant is a difference.
+/// binary) would have compiled the other branches.  Now the source is read both ways, and
+/// neither binary is proved; with `--compiler`, GCC's own binary is proved and the mutant
+/// is a difference.
 #[test]
 fn unidentified_compiler_does_not_prove_the_non_gnu_branch() {
     if !have_gcc() {
@@ -215,8 +201,13 @@ fn unidentified_compiler_does_not_prove_the_non_gnu_branch() {
         "the image still identifies its compiler"
     );
     for image in [&mutant_image, &real_image] {
-        let e = check(image, &src, &unknown()).expect_err("gnu.c is refused");
-        assert!(e.contains("__GNUC__"), "{e}");
+        let r = check(image, &src, &unknown()).unwrap();
+        assert!(
+            r.funcs.len() == 3
+                && (r.funcs.iter()).all(|f| matches!(&f.status, Status::Inconclusive(w) if w.contains("not_sure"))),
+            "{}",
+            describe(&r)
+        );
     }
     // Read as cverif used to read it (as if the compiler defined none of them), the mutant
     // is proved: what was wrong.
@@ -274,8 +265,9 @@ fn unidentified_compiler_does_not_prove_the_non_gnu_branch() {
 /// Mutant: a binary of the branch for a header that is missing, where the source chooses
 /// with `__has_include`.  cverif used to read a header it did not find as absent and proved
 /// it, although the compiler may have found the header in a directory cverif was not given.
-/// Now the unit is refused; given the directory, the binary built with the header is proved
-/// and the mutant is a difference; with `--include-paths-complete` the header is absent.
+/// Now neither binary is proved (the reading where the header is there cannot be read:
+/// UNSUPPORTED); given the directory, the binary built with the header is proved and the
+/// mutant is a difference.  `--include-paths-complete` no longer says the header is absent.
 #[test]
 fn has_include_does_not_prove_the_branch_for_a_missing_header() {
     if !have_gcc() {
@@ -288,8 +280,14 @@ fn has_include_does_not_prove_the_branch_for_a_missing_header() {
     let mut gcc = unknown();
     gcc.compiler = Some(gcc_version());
     for obj in [&real, &mutant] {
-        let e = check(&load(obj), &src, &gcc).expect_err("include.c is refused");
-        assert!(e.contains("cverif_optional.h"), "{e}");
+        let r = check(&load(obj), &src, &gcc).unwrap();
+        assert!(
+            !r.funcs.is_empty()
+                && (r.funcs.iter())
+                    .all(|f| matches!(&f.status, Status::Unsupported(w) if w.contains("cverif_optional.h"))),
+            "{}",
+            describe(&r)
+        );
     }
     let mut with = gcc.clone();
     with.include_dirs = vec![opt];
@@ -305,20 +303,23 @@ fn has_include_does_not_prove_the_branch_for_a_missing_header() {
         "mutant\n{}",
         describe(&r)
     );
-    // Declared complete: the header is taken not to exist.
+    // Declared complete: no longer read, the mutant is not proved.
     let mut complete = gcc.clone();
-    complete.include_paths_complete = true;
+    #[allow(deprecated)]
+    {
+        complete.include_paths_complete = true;
+    }
     let r = check(&load(&mutant), &src, &complete).unwrap();
     assert!(
-        r.funcs.iter().all(|f| f.status == Status::Proved) && !r.funcs.is_empty(),
+        r.funcs.iter().all(|f| f.status != Status::Proved) && !r.funcs.is_empty(),
         "{}",
         describe(&r)
     );
     assert!(
-        complete
+        !complete
             .assumptions(&load(&mutant))
             .iter()
-            .any(|(n, _)| n == "include-paths-complete")
+            .any(|(n, _)| n.contains("include-paths"))
     );
     for f in [real, mutant] {
         let _ = std::fs::remove_file(f);
@@ -406,7 +407,7 @@ fn options(o: &str) -> Option<Vec<String>> {
 
 /// Of an identified compiler whose options the image does not record (no `-g`, clang without
 /// `-grecord-command-line`), the macros the options decide are not known: an `#if` that
-/// depends on one refuses the unit, with a message that names `--options`.  Given the
+/// depends on one is not_sure, read both ways (it used to refuse the unit).  Given the
 /// options, they are as the compiler defines them; `-D` / `-U` decide them too.
 #[test]
 fn option_macros_of_a_build_whose_options_are_not_recorded() {
@@ -425,10 +426,7 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
         "#ifdef __PIC__\nint x;\n#endif\n",
         "#define V __STDC_VERSION__\n#if V < 199901L\nint x;\n#endif\n",
     ] {
-        let Err(e) = text(src, &gcc()) else {
-            panic!("read without the options:\n{src}")
-        };
-        assert!(e.contains("--options"), "{src}: {e}");
+        text(src, &gcc()).unwrap_or_else(|e| panic!("without the options:\n{src}: {e}"));
     }
     // Not dependent on them, or decided by the source, -D or -U.
     for src in [
@@ -445,10 +443,7 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
     d.std = Some(201112);
     let srcs = [corpus("options.c")];
     cverif::c::parse_files(&srcs, &d).expect("decided by -D, -U and -std");
-    let Err(e) = cverif::c::parse_files(&srcs, &gcc()) else {
-        panic!("options.c read without the options")
-    };
-    assert!(e.contains("__OPTIMIZE__") && e.contains("--options"), "{e}");
+    cverif::c::parse_files(&srcs, &gcc()).expect("options.c read both ways");
     // Given: as GCC 13 defines them.
     let given = |o: &str| {
         let mut g = gcc();
@@ -526,17 +521,14 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
         };
         assert!(e.contains(o), "{e}");
     }
-    // The core: not known without build attributes or --cpu.
+    // The core: not known without build attributes or --cpu, read both ways.
     for src in [
         "#ifdef __ARM_FEATURE_DSP\nint x;\n#endif\n",
         "#if __ARM_ARCH >= 7\nint x;\n#endif\n",
         "#ifdef __thumb2__\nint x;\n#endif\n",
         "#ifdef __SOFTFP__\nint x;\n#endif\n",
     ] {
-        let Err(e) = text(src, &given("-Os")) else {
-            panic!("read without the core:\n{src}")
-        };
-        assert!(e.contains("--cpu"), "{src}: {e}");
+        text(src, &given("-Os")).unwrap_or_else(|e| panic!("without the core:\n{src}: {e}"));
     }
 }
 
@@ -687,26 +679,44 @@ fn derived_macros_are_the_compilers() {
                 assert_eq!(norm(ours.get(n)), norm(theirs.get(n)), "{n}: {cc} {}", flags.join(" "));
                 compared += 1;
             }
-            // Of these builds (attributes, options given), only what cverif does not tabulate
-            // is undecided.
+            // Of these builds (attributes, options given), only what is the compiler's own
+            // choice (GCC and clang define it otherwise, or a release does) is not_sure.
+            const COMPILERS_OWN: &[&str] = &[
+                "__ARM_ACLE",
+                "__ARM_FEATURE_LDREX",
+                "__THUMB_INTERWORK__",
+                "__ARM_FEATURE_CLZ",
+                "__ARM_FEATURE_QBIT",
+                "__ARM_FEATURE_SAT",
+                "__ARM_FEATURE_COPROC",
+                "__ARM_FEATURE_DIRECTED_ROUNDING",
+                "__ARM_FEATURE_NUMERIC_MAXMIN",
+                "__ARM_32BIT_STATE",
+                "__ARM_ASM_SYNTAX_UNIFIED__",
+                "__GCC_ASM_FLAG_OUTPUTS__",
+                "__GCC_ATOMIC_CHAR8_T_LOCK_FREE",
+                "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1",
+                "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2",
+                "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4",
+                "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8",
+                "__ARM_FP16_ARGS",
+                "__ARM_FP16_FORMAT_IEEE",
+                "__ARM_PCS",
+                "__ARM_FP",
+                "__FP_FAST_FMAF",
+                "__FP_FAST_FMAF32",
+                "__FP_FAST_FMA",
+                "__FP_FAST_FMAL",
+                "__FP_FAST_FMAF64",
+                "__FP_FAST_FMAF32x",
+                "__ARM_VFPV2__",
+                "__ARM_VFPV3__",
+                "__ARM_VFPV4__",
+                "__ARM_FPV5__",
+            ];
             for u in &undecided {
                 assert!(
-                    matches!(*u, "__ARM_ACLE")
-                        || (*u == "__ARM_FEATURE_LDREX"
-                            && cc == "clang"
-                            && flags.iter().any(|f| {
-                                [
-                                    "cortex-m23",
-                                    "cortex-m33",
-                                    "cortex-m35p",
-                                    "cortex-m55",
-                                    "cortex-m85",
-                                    "armv8-m",
-                                    "armv8.1-m",
-                                ]
-                                .iter()
-                                .any(|c| f.contains(c))
-                            })),
+                    COMPILERS_OWN.contains(u),
                     "{u} undecided for {cc} {}: {:?}",
                     flags.join(" "),
                     target.undecided()
@@ -722,9 +732,9 @@ fn derived_macros_are_the_compilers() {
 /// Mutant: a binary of the branches cverif used to assume where the image records no options
 /// (optimising, C17, GNU C) for code that chooses by `__OPTIMIZE__`, `__STDC_VERSION__` and
 /// `__STRICT_ANSI__`, in an image GCC built without `-g`.  It was proved, although the build
-/// it stands for may have been `-O0 -std=c99`, of which it is not the code.  Now the unit is
-/// refused; with `--options`, GCC's own binary of those options is proved and the mutant is a
-/// difference.
+/// it stands for may have been `-O0 -std=c99`, of which it is not the code.  Now the source
+/// is read both ways and neither binary is proved; with `--options`, GCC's own binary of
+/// those options is proved and the mutant is a difference.
 #[test]
 fn unrecorded_options_do_not_prove_the_guessed_branch() {
     if !have_gcc() {
@@ -745,8 +755,12 @@ fn unrecorded_options_do_not_prove_the_guessed_branch() {
     ));
     let none = cverif::c::Options::default();
     for image in [&mutant_image, &real_image] {
-        let e = check(image, &src, &none).expect_err("options.c is refused");
-        assert!(e.contains("__OPTIMIZE__") && e.contains("--options"), "{e}");
+        let r = check(image, &src, &none).unwrap();
+        assert!(
+            r.funcs.len() == 3 && r.funcs.iter().all(|f| f.status != Status::Proved),
+            "{}",
+            describe(&r)
+        );
     }
     // Read as cverif used to read it, the mutant is proved: what was wrong.
     let mut old = none.clone();
@@ -853,8 +867,7 @@ fn recorded_options_decide_the_macros() {
 
 /// A source file whose compile unit the debug information does not name (built without `-g`,
 /// or one the link left out) is not read with the options other units record: an `#if` that
-/// depends on them refuses it, unless `--options` gives them.  Units that fail so are left
-/// out together, in one round.
+/// depends on them is not_sure, read both ways, unless `--options` gives them.
 #[test]
 fn unit_the_debug_information_does_not_name() {
     if !have_gcc() {
@@ -888,13 +901,10 @@ fn unit_the_debug_information_does_not_name() {
     let image = load(&both);
     let copts = cverif::c::Options::default().with_target(&image);
     for src in [&b, &left_out] {
-        let Err(e) = cverif::c::parse_files(&[a.clone(), src.clone()], &copts) else {
-            panic!("{} read with a.c's options", src.display())
-        };
-        assert!(e.contains("--options"), "{e}");
+        cverif::c::parse_files(&[a.clone(), src.clone()], &copts).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
     }
     let (prog, skipped) = cverif::c::parse_files_lenient(&[a.clone(), b.clone(), left_out.clone()], &copts).unwrap();
-    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped.is_empty(), "{skipped:?}");
     assert!(prog.funcs.iter().any(|f| &*f.name == "a"));
     // Given: b.c's code is what -O0 -std=c99 makes of it, a.c is read with its records.
     let mut given = cverif::c::Options::default();

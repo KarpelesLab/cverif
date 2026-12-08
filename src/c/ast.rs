@@ -247,8 +247,6 @@ pub struct Func {
     /// body (see `parse::NestedFn`), but a binary may have compiled one apart, as a function
     /// of its own (`name.N`) reached through a static chain.
     pub(crate) nested: Vec<Rc<str>>,
-    /// Where the definition's body ends (its closing brace); line 0 where not known.
-    pub(crate) end: Loc,
 }
 
 /// An inline assembly statement that the front end has no meaning for, but whose place in
@@ -723,22 +721,50 @@ pub enum Term {
     Unreachable,
 }
 
-/// The program read with other answers to the feature queries of one unit whose answer
-/// cverif does not know: a function whose source may differ between the readings is proved
-/// only if it is proved under each (see `verify::readings`).
+/// The program read with other answers to what only the compiler knows (the not_sure
+/// answers of some units: `__has_builtin(x)`, `defined(__has_include)`, an `#if` on
+/// `__ARM_FEATURE_LDREX`...): a function whose source, or that of what it depends on, may
+/// differ between the readings is proved only if it is proved under each (see
+/// `verify::readings` and `c::readings`).
 #[derive(Clone)]
 pub(crate) struct Reading {
-    /// The whole program, read so.
-    pub prog: Program,
-    /// The unit (an index of `units`, the same in both programs).
+    /// Makes the whole program, read so (made when it is verified, one at a time).
+    pub prog:
+        Rc<dyn Fn() -> Result<Program, String> + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>,
+    /// The answers of this reading that differ from the first's, in words
+    /// (`__has_builtin(x) is nonzero`).
+    pub what: String,
+    /// The functions to verify under it, as (name, unit, the answers of this reading that
+    /// differ from the first's for it, those of the first): their source, or what their
+    /// verification reads of their unit (the callers of a function with internal linkage,
+    /// the unit's objects they name), differs.
+    pub funcs: Vec<(Rc<str>, u16, String, String)>,
+    /// Functions that call some of `funcs`, directly or not, and so may have been verified
+    /// following their code: verified again under it where one of those is not proved under
+    /// every reading.
+    pub callers: Vec<ReadingCaller>,
+    /// The objects' initial values are compared under it.
+    pub data: bool,
+    /// Every function it changes (of every unit it reads otherwise), as (name, unit).
+    pub changed: Vec<(Rc<str>, u16)>,
+}
+
+/// See [`Reading::callers`].
+#[derive(Clone)]
+pub(crate) struct ReadingCaller {
+    pub name: Rc<str>,
     pub unit: u16,
-    /// The answers of this reading, in words (`__has_builtin(x) is 1`), and of the first.
+    /// The answers of the reading that differ from the first's, for the callees, and
+    /// those of the first.
     pub what: String,
     pub first: String,
-    /// The `#if` groups of the unit whose branch differs between readings, as (file name,
-    /// first line, last line): a function whose definition lies outside them is read alike,
-    /// unless a group lies outside every function (a declaration or macro may differ).
-    pub regions: Vec<(String, u32, u32)>,
+    /// What it calls of what the reading changes (its `funcs`) or of their callers, as
+    /// (name, unit): it is verified again where one of those is not proved under every
+    /// reading (or has no code of its own: it was inlined).
+    pub direct: Vec<(Rc<str>, u16)>,
+    /// Its own source differs under readings of its own unit, which is not the one this
+    /// reading reads otherwise: it is not verified under the combinations.
+    pub combined: bool,
 }
 
 #[derive(Clone, Default)]
@@ -764,10 +790,13 @@ pub struct Program {
     /// None where they are not known (overflow is taken to be undefined, which a proof that
     /// relies on it then says: see `exec::CExec::no_overflow`).
     pub(crate) unit_wrapv: Vec<Option<bool>>,
-    /// The other readings of the program: for a unit with a feature query whose answer
-    /// cverif does not know (`__has_builtin(x)` of a name its tables do not have), the
-    /// program read with each other answer (see [`Reading`]).  Empty in those programs.
+    /// The other readings of the program: for units whose source depends on what only the
+    /// compiler knows (not_sure answers), the program read with each other answer that
+    /// changes something (see [`Reading`]).  Empty in those programs.
     pub(crate) readings: Vec<Reading>,
+    /// Functions whose source depends on more not_sure answers than cverif reads it under,
+    /// or that a reading cverif could not read changes: (function, why).  UNSUPPORTED.
+    pub(crate) not_sure: Vec<(u32, String)>,
     /// Some translation unit was built without strict aliasing (`-fno-strict-aliasing`, or
     /// GCC below `-O2`, which does not turn it on): the whole program is held to no
     /// type-based aliasing rule (see `exec::effective_aliasing`).

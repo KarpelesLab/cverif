@@ -117,8 +117,9 @@ has the compiler's default), so a library built `-std=c99` and the rest built
 clang, which records them only with `-grecord-command-line`; a source file whose
 compile unit is not found by its name, or several units of that name record different
 options), those macros are not known: an `#ifdef`, `defined()` or `#if` whose value
-depends on one refuses the unit, as for a compiler the image does not identify (below),
-unless the source, `-D` or `-U` decided it first. Reading `#ifdef __OPTIMIZE__` as true or `__STDC_VERSION__` as C17
+depends on one is *not_sure*, read both ways (see [Not sure](#not-sure-what-only-the-compiler-knows)),
+as for a compiler the image does not identify (below), unless the source, `-D` or `-U`
+decided it first. Reading `#ifdef __OPTIMIZE__` as true or `__STDC_VERSION__` as C17
 would verify the binary against a branch the compiler may not have taken (newlib's
 headers alone switch on `__STRICT_ANSI__` and `__STDC_VERSION__`). `--options "-Os
 -std=gnu11"` gives the options the units whose options the image does not record were
@@ -144,7 +145,11 @@ GCC 16 and clang 22 for every M-profile architecture. A linked image's attribute
 its units' merged: a unit is read as built for them, unless its own recorded options say
 otherwise (`-mfloat-abi=soft`, `-mno-unaligned-access`, `+nodsp`). Where nothing records
 the core (a raw image without `--cpu`), or the floating-point unit, these are not known,
-and an `#if` that depends on one refuses the unit.
+and an `#if` that depends on one is not_sure, read both ways. Where GCC and clang define
+a macro of the core otherwise (`__ARM_FP` is 4 for one, 6 for the other, on a
+single-precision unit; `__ARM_FEATURE_COPROC`, `__ARM_PCS`, `__ARM_32BIT_STATE`...), and
+for `__ARM_FEATURE_LDREX` (whose value differs between clang releases) and `__ARM_ACLE`,
+its definition is the compiler's own choice: not_sure whichever compiler the image names.
 A unit's `-ftrivial-auto-var-init=zero` or `=pattern` is read the same way (GCC
 records it; clang records no options, so give it to cverif or in a compilation
 database); what it changes is in
@@ -157,53 +162,85 @@ build attributes or `--cpu`), as GCC and clang define it, and 3 for a unit whose
 recorded options include `-mcmse` (the secure side of a TrustZone build); without
 recorded options (no `-g`) it is 1: give `-mcmse` to cverif (or have it in a
 compilation database) to read the sources as built with it.
-The feature queries `__has_builtin(x)`, `__has_attribute(x)`, `__has_c_attribute(x)`,
-`__has_feature(x)` and `__has_extension(x)`, and whether `defined(__has_builtin)` and
-the like hold, are answered as the recorded compiler answers them, from tables checked
-against GCC 16 and clang 18 to 22 (exact values for those; for later releases a
-built-in or attribute those have is taken to stay). The tables cover the generic
-built-ins and GCC's and clang's ARM ones (`__builtin_arm_get_fpscr`, the ACLE DSP and
-coprocessor built-ins, clang's `__builtin_arm_ldrex`...); GCC has
-`__builtin_arm_get_fpscr` and its other floating-point built-ins only where the float ABI
-is not soft (the image's hard-float ABI, or a recorded `-mfloat-abi=`), and
-`__builtin_arm_cmse_nonsecure_caller` only with `-mcmse`. The answers only decide which
-branch of the source is read: they give no built-in a meaning (a function that uses one
-cverif does not model is `UNSUPPORTED`).
-A query of a name whose answer is not known (a name not in the tables, a release not
-checked, a float ABI not recorded) is not guessed, and does not refuse the unit: the unit
-is read under both answers (absent, 0, and present; every combination, for up to 3 such
-queries in a unit), and a function whose source may differ between the readings (its
-definition overlaps an `#if` that depended on the query, or calls such a function) is
-verified under each. It is `PROVED` only if proved under both (the branches mean the
-same thing), a `MISMATCH` only if a difference under both, and otherwise `INCONCLUSIVE`
-(`proved where __has_builtin(x) is 0, but where __has_builtin(x) is 1: MISMATCH ...`) or
-`UNSUPPORTED`, with nothing of it counted as proved. A query cverif cannot answer at all
-(an operand that is an object-like macro of the source's, which GCC expands and clang
-does not, or not a single name; any query of a compiler not identified) refuses the
-unit, unless the `#if` does not depend on it (`X || 1`).
+**The feature queries** `__has_builtin(x)`, `__has_attribute(x)`, `__has_c_attribute(x)`,
+`__has_cpp_attribute(x)`, `__has_feature(x)`, `__has_extension(x)`, `__has_warning(x)`,
+`__has_embed(...)`, and whether `defined(__has_builtin)` and the like hold, are not_sure
+whatever the compiler: what GCC or clang answers is not something the image shows, and
+cverif keeps no table of it (such tables drift between releases). They decide only which
+branch of the source is read, never what a built-in means (a function that uses one cverif
+does not model is `UNSUPPORTED`).
+**`__has_include(<x>)`** (and `__has_include_next`) is 1 when cverif finds the header in
+the directories it was given (`-I`, a compilation database's, the file's own directory) or
+it is one of the headers every C implementation has (`stdint.h`, `stddef.h`, `limits.h`,
+`stdbool.h`, `stdarg.h`, `float.h`...): it is there. One not found is not_sure, never
+absent: the compiler may have had directories cverif was not given (its own, a `-I` of the
+build). Give the directory that holds the header with `-I` to have it read. (`#include` of
+a header not found is an error, as before; `--include-paths-complete` is ignored.)
+`__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9); whether it is,
+`defined(__FILE_NAME__)`, is not_sure.
 **A compiler the image does not identify** (a raw image, an ELF file without debug
 information or `.comment`): of the macros that say which compiler built the code or
 with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,
 `__ARMCC_VERSION`, `__CC_ARM`, `__IAR_SYSTEMS_ICC__`, `__ICCARM__`, `__TASKING__`,
-`__OPTIMIZE__`, `__STRICT_ANSI__`, `__FILE_NAME__`... and the
-query operators themselves, `defined(__has_builtin)`), nothing is assumed: an
-`#ifdef`, `defined()` or `#if` whose value depends on one refuses the unit, unless the
-source, `-D` or `-U` decided it first. Reading `#ifdef __GNUC__` as false would verify
-the binary (almost certainly GCC's or clang's) against a fallback that was not
-compiled. `--compiler gcc-X.Y.Z` or `--compiler clang-X.Y.Z` (the version
-`--version` prints) names the compiler: the source is then read with its predefined
-macros and its answers to the queries, as for an image that records it (also in place
-of what an image records), and the results name the assumption (`assumptions:
-compiler`, and in the JSON `assumptions`).
-**`__has_include(<x>)`** (and `__has_include_next`) is 1 when cverif finds the header in
-its include directories (`-I`, a compilation database's, the file's own directory) or
-among its built-in ones (`stdint.h`, `stdbool.h`...). A header not found may still be in
-a directory of the compiler's that cverif was not given (the toolchain's own headers, a
-`-I` of the build): an `#if` whose value depends on such a query refuses the unit
-(`include file not found` already does for `#include`). Give the directory that holds
-the header with `-I`, or `--include-paths-complete` to say that the directories given
-are all the compiler searched, so a header not found there does not exist (an
-assumption the results name, `include-paths-complete`).
+`__OPTIMIZE__`, `__STRICT_ANSI__`...), nothing is assumed: an `#ifdef`, `defined()` or
+`#if` whose value depends on one is not_sure, read both ways, unless the source, `-D` or
+`-U` decided it first. Reading `#ifdef __GNUC__` as false would verify the binary (almost
+certainly GCC's or clang's) against a fallback that was not compiled. `--compiler
+gcc-X.Y.Z` or `--compiler clang-X.Y.Z` (the version `--version` prints) names the
+compiler: the source is then read with its predefined macros, as for an image that
+records it (also in place of what an image records), and the results name the assumption
+(`assumptions: compiler`, and in the JSON `assumptions`).
+
+### Not sure: what only the compiler knows
+
+cverif verifies bytes: it does not guess what only the compiler that built the image
+knows. A feature query, `defined(__has_builtin)`, a predefined macro the image does not
+decide (above), or an `#if` comparing the value of a query (`__has_c_attribute(x) >=
+202000L`) is *not_sure*: the unit is read under each value an `#if` depends on (a query is
+0 or some nonzero value; an `#if` that no such value decides is read true and false), and a
+function is `PROVED` only if it is proved under every reading of its source.
+
+- Readings are chosen per function: the preprocessor tracks which not_sure answers each
+  token depends on (through `#if`s, macros defined differently in different readings, text
+  skipped in one reading and read in another), and a function depends on those of its
+  definition and of the declarations it names (its types, its callees' prototypes, the
+  objects it uses), not on the rest of the unit. A function is read under every
+  combination of its own answers (at most 6 of them; more, and it is `UNSUPPORTED`).
+- A reading that reads a function's source alike (the branches are the same) costs
+  nothing; one that stops at `#error` is no reading any compiler made, and is not verified.
+- A function is verified again under each reading that changes it, that changes a
+  function it calls (cverif may follow a callee's code), a caller of a function of its unit
+  with internal linkage (what callers pass it is read off their source), or a function of
+  its unit naming an object with internal linkage it names. At most 16 readings of one
+  function (the first included); more, and it is `UNSUPPORTED`.
+- The result is the weakest: `PROVED` (or `BOUNDED`) only if so under every reading, a
+  `MISMATCH` only if a difference under every one, and otherwise `INCONCLUSIVE`
+  (`not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero:
+  MISMATCH ...`) or `UNSUPPORTED`, with nothing of it counted as proved. The objects'
+  initial values are compared under each reading too (`not_sure: where ...` in the data
+  differences).
+
+**Readings the image refutes.** A reading no build of the image could have come from
+is not verified. The evidence is the image's own bytes: in that reading, a function whose
+code the image has (one with external linkage, not weak, whose symbol the image has) would
+call, as the first thing it does, a function the image neither defines nor refers to (an
+undefined symbol of an object file), with constant operands, and declared only by the call
+itself. The compiler had to emit that call, and the link could not have succeeded.
+(newlib's `<sys/cdefs.h>` in a C99 unit turns `_Static_assert` into a call of
+`static_assert` where `__has_extension(c_static_assert)` is 0 and
+`__has_extension(cxx_static_assert)` nonzero: MicroPython's `MP_STATIC_ASSERT` at the top
+of a function shows that this was not how it was built.) The same compiler with the same
+options (units whose debug information records the same producer, options included)
+answers the queries alike, so the answers of a refuted reading are refuted in every such
+unit. Where the call is not certain (a branch, a call or anything before it, a name the
+compiler may know as a built-in, a declaration of the callee, a `#pragma weak`), nothing is
+refuted; nothing else refutes a reading.
+
+Code that chooses between a built-in and a fallback that mean the same (`__builtin_add_overflow`
+or the hand-written test) is proved; code whose branches mean different things (a fallback
+that is not the built-in's equal) is not, whichever the binary is: the result says which
+answers it depends on.
+
 `__FILE__`, `__FILE_NAME__` (when the recorded compiler has it: GCC 12, clang 9),
 `__BASE_FILE__`, `__INCLUDE_LEVEL__`, `__LINE__` and `__COUNTER__` are what the
 compiler gives; `__DATE__`, `__TIME__` and `__TIMESTAMP__` are not known and stay
@@ -402,7 +439,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse`, `--compiler`, `--options`, `--include-paths-complete` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse`, `--compiler`, `--options` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |

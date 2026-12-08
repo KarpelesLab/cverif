@@ -73,22 +73,18 @@ OPTIONS:
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
     --compiler <CC>        The compiler that built the image, gcc-X.Y.Z or clang-X.Y.Z (as
-                           --version prints it): its predefined macros (__GNUC__...) and
-                           answers to __has_builtin() are the source's.  Default: what the
-                           image records; where it records none (a raw image), an #if that
-                           depends on the compiler refuses its unit.  An assumption the
-                           results name
+                           --version prints it): its predefined macros (__GNUC__...) are
+                           the source's (__has_builtin() and the like are not_sure whatever
+                           the compiler).  Default: what the image records; where it records
+                           none (a raw image), an #if that depends on the compiler is
+                           not_sure: read both ways.  An assumption the results name
     --options <OPTIONS>    The options the units whose options the image does not record (no
                            -g, clang without -grecord-command-line) were compiled with, as one
                            argument (e.g. --options '-Os -std=gnu11'): they decide the macros
                            that depend on them (__OPTIMIZE__, __STDC_VERSION__,
                            __STRICT_ANSI__, __STDC_HOSTED__...).  Without it, an #if that
-                           depends on them refuses its unit.  An assumption the results name
-    --include-paths-complete
-                           The -I directories are all the compiler searched (its own among
-                           them): __has_include() of a header not found there is 0 (by
-                           default such an #if refuses its unit).  An assumption the results
-                           name
+                           depends on them is not_sure: read both ways.  An assumption the
+                           results name
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
@@ -502,7 +498,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                     format!("--compiler {v}: gcc-X.Y.Z or clang-X.Y.Z expected (as --version prints)")
                 })?);
             }
-            "--include-paths-complete" => a.copts.include_paths_complete = true,
+            // (No longer read: a header `__has_include` does not find is not_sure.)
+            "--include-paths-complete" => eprintln!(
+                "cverif: --include-paths-complete is ignored: __has_include() of a header not found in the -I directories is not_sure (the source is read both ways)"
+            ),
             "--options" => {
                 let v = it
                     .next()

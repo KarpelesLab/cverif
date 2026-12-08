@@ -265,7 +265,8 @@ impl Target {
     pub fn describe(&self) -> String {
         let compiler = match self.compiler {
             Compiler::Unknown => {
-                "an unidentified compiler (an #if that depends on which one is refused: --compiler)".to_string()
+                "an unidentified compiler (an #if that depends on which one is not_sure, read both ways: --compiler)"
+                    .to_string()
             }
             c => c.name(),
         };
@@ -279,7 +280,9 @@ impl Target {
             Some(false) => s.push_str(", not optimising"),
             Some(true) if self.optimize_size => s.push_str(", optimising for size"),
             Some(true) => s.push_str(", optimising"),
-            None => s.push_str(", options not recorded (an #if that depends on them is refused: --options)"),
+            None => s.push_str(
+                ", options not recorded (an #if that depends on them is not_sure, read both ways: --options)",
+            ),
         }
         if let Some(v) = self.stdc_version {
             s.push_str(&format!(", __STDC_VERSION__ {v}"));
@@ -787,7 +790,7 @@ impl Target {
         }
         // What the unit's options and its core decide: as the compiler defines them, not
         // defined, or (where nothing says) not defined here and named by `undecided`, so that
-        // an #if that depends on one is refused rather than read one way.
+        // an #if that depends on one is read both ways (not_sure) rather than one way.
         for (name, d) in self.option_macros().into_iter().chain(self.arm_macros()) {
             match d {
                 Def::Val(v) => {
@@ -940,7 +943,10 @@ impl Target {
         };
         let flags = self.flags.as_ref();
         let mut v: Vec<(&'static str, Def)> = Vec::new();
-        v.push(("__THUMB_INTERWORK__", val(1)));
+        v.push((
+            "__THUMB_INTERWORK__",
+            Def::Unknown("GCC's own: only the compiler knows (not_sure)"),
+        ));
         // (An M-profile core, whichever: the same value, spelt as a character by clang.)
         v.push(("__ARM_ARCH_PROFILE", if clang { val("'M'") } else { val(77) }));
         let Some(arch) = arch else {
@@ -952,17 +958,17 @@ impl Target {
         let main = arch.mainline();
         let v6m = arch == Arch::V6M;
         let v8m = matches!(arch, Arch::V8MBase | Arch::V8MMain);
-        // Where GCC and clang define a macro otherwise, of a compiler not identified it is
-        // not known.
+        // What the image's build attributes say of the core decides a macro the way the
+        // ACLE defines it: where GCC and clang (both checked) define it so.  Where they
+        // define it otherwise, its definition is the compiler's own choice, not something
+        // the image shows: not_sure, whichever compiler the image names (an `#if` that
+        // depends on it is read both ways).
+        let _ = (gcc, clang, compiler_hint);
         let per = |g: Def, c: Def| {
-            if gcc {
-                g
-            } else if clang {
-                c
-            } else if g == c {
+            if g == c {
                 g
             } else {
-                Def::Unknown(compiler_hint)
+                Def::Unknown("GCC and clang define it otherwise: only the compiler knows (not_sure)")
             }
         };
         v.push((
@@ -984,17 +990,11 @@ impl Target {
         v.push(("__thumb2__", flag(main)));
         v.push(("__ARM_ARCH_EXT_IDIV__", flag(!v6m)));
         v.push(("__ARM_FEATURE_IDIV", flag(!v6m)));
+        // (Its value differs between compilers and between releases of one, 0x7 in clang 22,
+        // 0xF in the clang of the CI's Ubuntu image for ARMv8-M; the ACLE deprecates it.)
         v.push((
             "__ARM_FEATURE_LDREX",
-            if v6m {
-                Def::Undef
-            } else if clang && v8m {
-                // clang's value for ARMv8-M differs between releases (0x7 in 22, 0xF in the
-                // clang of the CI's Ubuntu image): not known without its table.
-                Def::Unknown("clang's __ARM_FEATURE_LDREX for ARMv8-M differs between its releases")
-            } else {
-                per(val(7), val("0x7"))
-            },
+            Def::Unknown("its value differs between compilers and releases: only the compiler knows (not_sure)"),
         ));
         for n in ["__ARM_FEATURE_CLZ", "__ARM_FEATURE_QBIT", "__ARM_FEATURE_SAT"] {
             v.push((n, per(flag(main), flag(!v6m))));
@@ -1076,12 +1076,11 @@ impl Target {
                 ),
             },
         ));
-        // (Its value follows the ACLE release clang implements: known for clang 22 only.)
-        let acle = match self.compiler {
-            Compiler::Clang(22, ..) => val(200),
-            _ => Def::Unknown("cverif knows __ARM_ACLE of clang 22 only: decide it with -D or -U"),
-        };
-        v.push(("__ARM_ACLE", per(Def::Undef, acle)));
+        // (Its value follows the ACLE release the compiler implements.)
+        v.push((
+            "__ARM_ACLE",
+            Def::Unknown("its value is the ACLE release the compiler implements: only the compiler knows (not_sure)"),
+        ));
         v.push(("__ARM_FP16_ARGS", per(Def::Undef, val(1))));
         v.push(("__ARM_FP16_FORMAT_IEEE", per(Def::Undef, val(1))));
         // The floating-point unit the code uses and the calling convention: none for the

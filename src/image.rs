@@ -109,6 +109,13 @@ pub struct Image {
 #[derive(Clone, Debug, Default)]
 pub struct UndefRelocs(Vec<UndefReloc>);
 
+impl UndefRelocs {
+    /// The names of the symbols the relocations are against.
+    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().map(|r| r.name.clone())
+    }
+}
+
 /// A relocation against an undefined symbol: where it is and the bytes it was applied to.
 #[derive(Clone, Debug)]
 struct UndefReloc {

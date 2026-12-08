@@ -58,9 +58,112 @@ pub struct Token {
     pub space: bool,
     /// Macros that must not be expanded again in this token.
     hide: Option<Rc<Vec<Rc<str>>>>,
+    /// The not_sure answers whose other value could change this token, or whether it is
+    /// there at all (see [`Dep`]).
+    dep: Dep,
+}
+
+/// A set of the not_sure answers of a unit: bit `i` for its atom `i` (see [`Atoms`]), and
+/// [`DEP_MANY`] for any atom past the 127th, which no reading changes: what depends on one
+/// is not verified.
+pub(crate) type Dep = u128;
+
+/// The atoms past the 127th of a unit.
+pub(crate) const DEP_MANY: Dep = 1 << 127;
+
+/// The not_sure answers of one translation unit: what cverif cannot know of the compiler
+/// that built it, so that the unit is read under each answer (see `Preprocessor::eval_if`).
+/// An atom is either
+/// - a feature query, `__has_builtin(x)`, `__has_attribute(x)`, `__has_include(<x.h>)` of a
+///   header not found, ... (0 or some nonzero value);
+/// - whether the compiler has a query operator, `defined(__has_builtin)`;
+/// - or the truth of a whole `#if` whose value cannot be decided otherwise (it depends on a
+///   predefined macro whose value only the compiler knows, such as `__ARM_FEATURE_LDREX`, or
+///   compares the value of a query): `#if <the expression as expanded>`.
+///
+/// Keys are stable between readings: the atoms of a unit are numbered once, in the order
+/// the readings meet them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Atoms {
+    pub keys: Vec<String>,
+}
+
+impl Atoms {
+    /// The atom of `key` (added if new), as (index, its bit).
+    pub fn atom(&mut self, key: &str) -> (usize, Dep) {
+        let i = match self.keys.iter().position(|k| k == key) {
+            Some(i) => i,
+            None => {
+                self.keys.push(key.to_string());
+                self.keys.len() - 1
+            }
+        };
+        (i, if i < 127 { 1 << i } else { DEP_MANY })
+    }
+
+    /// Whether the atom `i` holds in the first reading, which every other reading flips some
+    /// of: the compiler has the query operators (`defined(__has_builtin)`), and nothing else.
+    pub fn first(&self, i: usize) -> bool {
+        self.keys[i].starts_with("defined(__has_")
+    }
+
+    /// The value of atom `i` in the reading that flips `flips`.
+    pub fn value(&self, i: usize, flips: Dep) -> bool {
+        self.first(i) != (i < 127 && flips >> i & 1 == 1)
+    }
+
+    /// The key of atom `i` as the source spells it: `__has_extension(x)` for
+    /// `__has_extension@2(x)` (the definition a macro had there, see `Preprocessor::opaque`).
+    pub fn spelled(&self, i: usize) -> String {
+        let k = &self.keys[i];
+        let mut out = String::with_capacity(k.len());
+        let mut chars = k.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '@' && chars.peek().is_some_and(char::is_ascii_digit) {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The keys of the atoms of `dep`.
+    pub fn keys_of(&self, dep: Dep) -> String {
+        let keys: Vec<String> = (0..self.keys.len().min(127))
+            .filter(|&i| dep >> i & 1 == 1)
+            .map(|i| self.spelled(i))
+            .collect();
+        keys.join(", ")
+    }
+
+    /// The atoms of `dep` with the values `flips` gives them, in words (`__has_builtin(x) is
+    /// 0`, `defined(__has_builtin) is true`, `#if X > 1 is false`).
+    pub fn describe(&self, dep: Dep, flips: Dep) -> String {
+        let words: Vec<String> = (0..self.keys.len().min(127))
+            .filter(|&i| dep >> i & 1 == 1)
+            .map(|i| {
+                let v = self.value(i, flips);
+                let k = &self.spelled(i);
+                if k.starts_with("#if ") || k.starts_with("defined(") {
+                    format!("{k} is {v}")
+                } else {
+                    format!("{k} is {}", if v { "nonzero" } else { "0" })
+                }
+            })
+            .collect();
+        words.join(", ")
+    }
 }
 
 impl Token {
+    /// The not_sure answers this token depends on.
+    pub(crate) fn dep(&self) -> Dep {
+        self.dep
+    }
+
     fn hidden(&self, name: &str) -> bool {
         self.hide.as_ref().is_some_and(|h| h.iter().any(|n| &**n == name))
     }
@@ -271,6 +374,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     bol,
                     space,
                     hide: None,
+                    dep: 0,
                 });
                 bol = false;
                 space = false;
@@ -388,6 +492,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             bol,
             space,
             hide: None,
+            dep: 0,
         });
         bol = false;
         space = false;
@@ -435,27 +540,97 @@ pub struct Preprocessor {
     /// or in the source): of these it is known whether they are defined, whatever the
     /// compiler (see [`COMPILER_MACROS`]).
     settled: std::collections::HashSet<Rc<str>>,
-    /// The include directories are all the compiler had: a header `__has_include` does
-    /// not find in them does not exist (see [`Preprocessor::set_include_paths_complete`]).
-    include_paths_complete: bool,
     /// Predefined macros whose definition is not known, with what would decide it (see
     /// [`Preprocessor::set_target_queries`]).
     undecided: HashMap<&'static str, &'static str>,
     /// The definitions of cverif's [`MODEL`] macros: a name still defined so is no macro of
     /// the compiler's.
     model: HashMap<Rc<str>, Rc<Macro>>,
-    /// The reading of the unit: answers to queries whose answer cverif does not know, as
-    /// (operator, name, answer) (see `Preprocessor::query_token`).
-    reading: Vec<(String, String, super::has::Answer)>,
-    /// The queries whose answer cverif does not know that an `#if` depended on, read as 0
-    /// here: (operator, name).  The unit is read again with each other answer.
-    split: Vec<(String, String)>,
-    /// The `#if` being evaluated depended on a query of `split` or of `reading`.
-    split_if: bool,
-    /// The `#if` groups whose branch depended on such a query, as (file, line of the first
-    /// such `#if` or `#elif`, line of the `#endif`; `u32::MAX` where it is in another file):
-    /// what differs between the readings of the unit is in them.
-    regions: Vec<(u16, u32, u32)>,
+    /// The not_sure answers of the unit met so far (see [`Atoms`]), and the reading: the
+    /// atoms whose value is the other one than in the first reading.
+    atoms: Atoms,
+    flips: Dep,
+    /// What decides whether the text being read is there at all: the not_sure answers that
+    /// the `#if`s around it depend on, in the files that include this one (the conditions
+    /// of the current file are in its `Cond`s).
+    base_ctx: Dep,
+    /// What every token and definition from here on depends on: an `#include` or `#line`
+    /// in a group another reading would have read, whose effect is not known.
+    ambient: Dep,
+    /// Per macro name, the not_sure answers its definition depends on: a `#define` or
+    /// `#undef` of it in a group whose presence depends on them (read, or skipped here but
+    /// read by another reading).
+    mdep: HashMap<Rc<str>, Dep>,
+    /// Per macro name with a `mdep`, every definition it may have in some reading (None: it
+    /// may be undefined), for `#if`s that use it (see `opaque`).
+    mdefs: HashMap<Rc<str>, Vec<Option<Rc<Macro>>>>,
+    /// Per identifier, the not_sure answers of the groups at file scope that another reading
+    /// would have read and this one skipped, and that name it (a declaration of it may be
+    /// there).
+    name_dep: HashMap<Rc<str>, Dep>,
+    /// Given to the next token emitted: a group skipped here but read by another reading
+    /// lies just before it.
+    pending: Dep,
+    /// `__COUNTER__`'s value depends on these (a group another reading reads used it).
+    counter_dep: Dep,
+    /// `#pragma STDC FP_CONTRACT OFF` met in, or skipped in, groups depending on these.
+    pub(crate) fp_dep: Dep,
+    /// Nesting of the parentheses, brackets and braces of the tokens emitted so far, and
+    /// how the text of the group skipped since changes it.
+    out_depth: i64,
+    skip_delta: i64,
+    /// While text is skipped (see `skipped`): a name that may be a declarator, waiting for
+    /// what follows it (and whether `struct`, `union` or `enum` came before); the depths of
+    /// the operands of macros and of enumerations it opened; what came last; what it
+    /// depends on.
+    skip_ident: Option<(Rc<str>, bool)>,
+    skip_args: Vec<i64>,
+    skip_enum: Vec<i64>,
+    skip_prev_tag: bool,
+    skip_prev_enum: bool,
+    skip_prev_macro: bool,
+    skip_dep: Dep,
+    /// Files whose `#pragma once` was met in a group depending on these not_sure answers.
+    once_dep: HashMap<PathBuf, Dep>,
+    /// `#error` was met in a group that depends on these not_sure answers: no compiler
+    /// read the unit so (the binary exists), and the reading is not one to verify.
+    infeasible: Option<Dep>,
+    /// The atoms that stand for a query's value that several answers decide together (see
+    /// `eval_if`): per atom, the query whose answer it is in this reading, and the atoms that
+    /// decide that it is (its macros' definitions).
+    derived: HashMap<usize, (String, Dep)>,
+    /// Names a `#pragma weak` makes weak (read here, or skipped here and read by another
+    /// reading).
+    weak_names: std::collections::HashSet<String>,
+    /// While evaluating an `#if`: the opaque values the expansion met (see `opaque`), and
+    /// the file it is in.
+    opaques: Option<Vec<Opaque>>,
+    eval_cur: Option<PathBuf>,
+}
+
+/// What `Preprocessor::name_values` says a name may stand for: (its values, the one here,
+/// what decides which, the feature query whose answer the one here is, if it is one's).
+type Values = (Vec<Option<i64>>, Option<i64>, Dep, Option<String>);
+
+/// A value of an `#if` expression that differs between the readings: a feature query, or
+/// a macro whose definition depends on not_sure answers but that stands for a value in every
+/// reading (`#define __has_builtin(x) 0`, newlib's `#define __has_extension __has_feature`).
+#[derive(Clone, Debug)]
+struct Opaque {
+    /// What it is, for the key of an `#if` that depends on it.
+    text: String,
+    /// The values it may have in some reading: a number, or some nonzero value (None).
+    candidates: Vec<Option<i64>>,
+    /// Its value in this reading.
+    actual: Option<i64>,
+    /// The not_sure answers its value depends on.
+    dep: Dep,
+    /// Those the tokens that spell it depend on (another reading may spell another one).
+    tokdep: Dep,
+    /// Its value here is the answer of this feature query (an atom of its own, which the
+    /// compiler answers alike in every unit it builds with the same options), not one this
+    /// reading's macros decide.
+    native: Option<String>,
 }
 
 /// Macros whose definition depends on which compiler built the unit (`__GNUC__`,
@@ -624,9 +799,15 @@ struct Cond {
     active: bool,
     /// The enclosing region is active.
     parent: bool,
-    /// Where an `#if` or `#elif` of the chain depended on a query whose answer cverif does
-    /// not know (see `Preprocessor::regions`).
-    split: Option<Loc>,
+    /// What decides whether the text of the current group is read: what decides whether
+    /// the chain is (the groups around it), and the not_sure answers its conditions so far
+    /// depended on.
+    dep: Dep,
+    /// The not_sure answers this chain's conditions so far depended on.
+    own: Dep,
+    /// Where the chain lies in text skipped here: the not_sure answers under which another
+    /// reading reads that text (see `Preprocessor::skip_rel`).
+    outer_skip: Dep,
 }
 
 const BUILTIN_HEADERS: &[(&str, &str)] = &[
@@ -769,7 +950,9 @@ const PREDEFINED: &str = "\
 /// `__builtin_add_overflow(a, b, r)`...): the compilers have these as keywords or built-ins,
 /// not as macros, so a query (`__has_builtin(__builtin_add_overflow)`,
 /// `__has_attribute(__const__)`) asks of the name itself, not of what these macros expand to
-/// (see `Preprocessor::model`).
+/// (see `Preprocessor::model`).  Their static assertion is spelt `__cverif_static_assert`,
+/// which the parser reads as `_Static_assert`: a name of cverif's own, which no source
+/// redefines (newlib's `<sys/cdefs.h>` may define `_Static_assert` as a macro).
 const MODEL: &str = "\
 #define __inline inline\n#define __inline__ inline\n#define __signed__ signed\n#define __const const\n#define __const__ const\n\
 #define __volatile__ volatile\n#define __restrict restrict\n#define __restrict__ restrict\n#define __extension__\n\
@@ -784,7 +967,7 @@ const MODEL: &str = "\
 #define __builtin_ctzg(x) (sizeof(x) <= 4 ? __builtin_ctz(x) : __builtin_ctzll(x))\n\
 #define __builtin_clzg(x) (sizeof(x) <= 4 ? __builtin_clz(x) - (32 - 8 * (int)sizeof(x)) : __builtin_clzll(x))\n\
 #define __cverif_overflow(op, wide, a, b, r) ({ typeof(a) __cv_a; typeof(b) __cv_b; (void)((__cv_a = (a)) + (__cv_b = (b))); typeof(r) __cv_r = (r); \
-_Static_assert(sizeof(__cv_a) <= 4 && sizeof(__cv_b) <= 4 && sizeof(*__cv_r) <= 4, \"64-bit overflow built-ins are not modelled\"); \
+__cverif_static_assert(sizeof(__cv_a) <= 4 && sizeof(__cv_b) <= 4 && sizeof(*__cv_r) <= 4, \"64-bit overflow built-ins are not modelled\"); \
 wide __cv_t = (wide)(long long)__cv_a op (wide)(long long)__cv_b; *__cv_r = (typeof(*__cv_r))__cv_t; \
 (wide)(long long)*__cv_r != __cv_t; })\n";
 
@@ -808,13 +991,33 @@ impl Preprocessor {
             line_named: Vec::new(),
             queries: super::target::Target::default(),
             settled: Default::default(),
-            include_paths_complete: false,
             undecided: HashMap::new(),
             model: HashMap::new(),
-            reading: Vec::new(),
-            split: Vec::new(),
-            split_if: false,
-            regions: Vec::new(),
+            atoms: Atoms::default(),
+            flips: 0,
+            base_ctx: 0,
+            ambient: 0,
+            mdep: HashMap::new(),
+            mdefs: HashMap::new(),
+            name_dep: HashMap::new(),
+            pending: 0,
+            counter_dep: 0,
+            fp_dep: 0,
+            out_depth: 0,
+            skip_delta: 0,
+            skip_ident: None,
+            skip_args: Vec::new(),
+            skip_enum: Vec::new(),
+            skip_prev_tag: false,
+            skip_prev_enum: false,
+            skip_prev_macro: false,
+            skip_dep: 0,
+            once_dep: HashMap::new(),
+            infeasible: None,
+            derived: HashMap::new(),
+            weak_names: Default::default(),
+            opaques: None,
+            eval_cur: None,
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -863,30 +1066,58 @@ impl Preprocessor {
         self.undecided = target.undecided().into_iter().collect();
     }
 
-    /// Read the unit with these answers to queries whose answer cverif does not know, as
-    /// (operator, name, answer): one of the readings of the unit (see `query_token`).
-    pub(crate) fn set_reading(&mut self, reading: Vec<(String, String, super::has::Answer)>) {
-        self.reading = reading;
+    /// Read the unit as the reading that flips the atoms `flips` of `atoms` (see [`Atoms`]):
+    /// the atoms of the unit met so far by other readings, which this one numbers alike and
+    /// adds to.
+    pub(crate) fn set_reading(&mut self, atoms: Atoms, flips: Dep) {
+        self.atoms = atoms;
+        self.flips = flips;
     }
 
-    /// The queries whose answer cverif does not know that an `#if` of the unit depended on
-    /// and that the reading does not answer (read as 0), as (operator, name).
-    pub(crate) fn split_queries(&self) -> &[(String, String)] {
-        &self.split
+    /// The atoms of the unit, those this reading met added.
+    pub(crate) fn atoms(&self) -> &Atoms {
+        &self.atoms
     }
 
-    /// The `#if` groups whose branch depended on a query whose answer cverif does not know,
-    /// as (file, first line, last line): see `regions`.
-    pub(crate) fn split_regions(&self) -> &[(u16, u32, u32)] {
-        &self.regions
+    /// The not_sure answers each identifier depends on, beyond the tokens that name it: those
+    /// of groups at file scope another reading reads, which name it (see `name_dep`).
+    pub(crate) fn name_deps(&self) -> &HashMap<Rc<str>, Dep> {
+        &self.name_dep
     }
 
-    /// The include directories are all the compiler searched (its own system directories
-    /// among them): `__has_include(<x>)` of a header not found in them is 0.  By default it
-    /// is not known (a build's include path holds directories nobody told cverif of), and an
-    /// `#if` whose value depends on such a query is refused.
+    /// What the whole unit depends on: an `#include` or `#line` in a group another reading
+    /// reads, a `#pragma STDC FP_CONTRACT` in one.
+    pub(crate) fn unit_dep(&self) -> Dep {
+        self.ambient | self.fp_dep
+    }
+
+    /// Per atom standing for a query's value that several answers decide together: the
+    /// query whose answer it is here, and what decides that it is (see `derived`).
+    pub(crate) fn derived(&self) -> &HashMap<usize, (String, Dep)> {
+        &self.derived
+    }
+
+    /// The names a `#pragma weak` makes weak, in some reading.
+    pub(crate) fn weak_names(&self) -> &std::collections::HashSet<String> {
+        &self.weak_names
+    }
+
+    /// Where the unit could not be read: an `#error` in a group that depends on these
+    /// not_sure answers (no compiler read the unit so).
+    pub(crate) fn infeasible(&self) -> Option<Dep> {
+        self.infeasible
+    }
+
+    /// Formerly: the include directories are all the compiler searched, so that
+    /// `__has_include` of a header not found in them is 0.  That is a belief about the build,
+    /// not something the image or the files show: a header not found is now not_sure
+    /// whatever this says (the unit is read both ways), and one found is there.
+    #[deprecated(
+        since = "0.1.11",
+        note = "has no effect: `__has_include` of a header not found is not_sure, read both ways"
+    )]
     pub fn set_include_paths_complete(&mut self, on: bool) {
-        self.include_paths_complete = on;
+        let _ = on;
     }
 
     /// Take relative file names (the source, `-I` directories, `#include`d files) from `dir`.
@@ -961,6 +1192,7 @@ impl Preprocessor {
             bol: true,
             space: false,
             hide: None,
+            dep: 0,
         });
         Ok(out)
     }
@@ -978,6 +1210,7 @@ impl Preprocessor {
             bol: true,
             space: false,
             hide: None,
+            dep: 0,
         });
         Ok(out)
     }
@@ -1030,17 +1263,38 @@ impl Preprocessor {
         cands
     }
 
+    /// Whether `__has_include` finds the header `name` in the directories cverif was given
+    /// (or the including file's own): it is there, so the compiler, which read the unit from
+    /// them, finds it too.  Of cverif's own stand-ins for the standard headers, only those
+    /// the C standard requires of every implementation, freestanding ones included
+    /// (C11 4p6).  A header not found is not known to be absent: the compiler may have had
+    /// other directories (its own, a `-I` nobody gave cverif), so the query is not_sure.
     fn has_include(&self, name: &str, angled: bool, next: bool, cur: Option<&Path>) -> bool {
+        const FREESTANDING: &[&str] = &[
+            "float.h",
+            "iso646.h",
+            "limits.h",
+            "stdalign.h",
+            "stdarg.h",
+            "stdbool.h",
+            "stddef.h",
+            "stdint.h",
+            "stdnoreturn.h",
+        ];
         self.include_candidates(name, angled, next, cur)
             .iter()
             .any(|c| self.real(c).is_file())
-            || BUILTIN_HEADERS.iter().any(|(n, _)| *n == name)
+            || FREESTANDING.contains(&name)
     }
 
     fn include(&mut self, name: &str, angled: bool, next: bool, cur: Option<&Path>, loc: Loc) -> Res<Vec<Token>> {
         for c in self.include_candidates(name, angled, next, cur) {
             if self.real(&c).is_file() {
                 if self.once.contains(&c) {
+                    // (Read by a reading that did not read its `#pragma once`.)
+                    if let Some(d) = self.once_dep.get(&c) {
+                        self.ambient |= *d;
+                    }
                     return Ok(Vec::new());
                 }
                 let toks = self.load(&c, loc)?;
@@ -1069,6 +1323,140 @@ impl Preprocessor {
         r
     }
 
+    /// What decides whether the text after the conditional directives `conds` (of the
+    /// current file) is read: see `Cond::dep`.
+    fn ctx(&self, conds: &[Cond]) -> Dep {
+        conds.last().map_or(self.base_ctx, |c| c.dep) | self.ambient
+    }
+
+    /// For text the conditional directives `conds` skip here: the not_sure answers under
+    /// which another reading reads it (0: no reading does).
+    fn skip_rel(conds: &[Cond]) -> Dep {
+        match conds.last() {
+            Some(c) if !c.active => {
+                if c.parent {
+                    c.own
+                } else {
+                    c.outer_skip
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Emit `t` (read here): it depends on what decides whether it is read (with
+    /// `directives`, the text of a file; otherwise an expansion's, emitted again later) and
+    /// on the definitions of the macro it names.
+    fn emit(&mut self, out: &mut Vec<Token>, mut t: Token, conds: &[Cond], directives: bool) {
+        if directives {
+            self.end_skip();
+            t.dep |= self.ctx(conds) | std::mem::take(&mut self.pending);
+            match &t.tok {
+                Tok::Punct("(" | "[" | "{") => self.out_depth += 1,
+                Tok::Punct(")" | "]" | "}") => self.out_depth -= 1,
+                _ => {}
+            }
+        }
+        if let Tok::Ident(name) = &t.tok
+            && let Some(d) = self.mdep.get(name)
+        {
+            t.dep |= *d;
+        }
+        out.push(t);
+    }
+
+    /// A token of text skipped here that another reading reads (under `d`): what it may
+    /// declare, at file scope, depends on `d`; so does the token read after it, next to
+    /// which it lies, and `__COUNTER__` from here on, if it uses it.
+    ///
+    /// What it may declare: a name in declarator position at file scope (followed by `(`,
+    /// `[`, `=`, `,`, `;`, `:`, `{` or `)`, or after `struct`, `union` or `enum`, or the
+    /// last of the text), an enumeration constant, and, where it names a macro (as defined
+    /// here or in any reading), whatever the macro's replacement lists name and its
+    /// operands: they may expand to declarations.  A name the text only uses (a type of a
+    /// parameter, a local of a function it defines) gains no declaration there.
+    fn skipped(&mut self, t: &Token, d: Dep) {
+        self.pending |= d;
+        let depth = self.out_depth + self.skip_delta;
+        if let Some((name, tag)) = self.skip_ident.take() {
+            let declares = tag || matches!(t.tok, Tok::Punct("(" | "[" | "=" | "," | ";" | ":" | "{" | ")"));
+            if declares {
+                *self.name_dep.entry(name).or_default() |= d;
+            }
+        }
+        match &t.tok {
+            Tok::Punct(p @ ("(" | "[" | "{")) => {
+                if *p == "(" && self.skip_prev_macro {
+                    self.skip_args.push(depth);
+                }
+                if *p == "{" && self.skip_prev_enum {
+                    self.skip_enum.push(depth);
+                }
+                self.skip_delta += 1;
+            }
+            Tok::Punct(")" | "]" | "}") => {
+                self.skip_delta -= 1;
+                let depth = self.out_depth + self.skip_delta;
+                self.skip_args.retain(|&a| a < depth);
+                self.skip_enum.retain(|&a| a < depth);
+            }
+            Tok::Ident(name) => {
+                let is_macro = self.macros.contains_key(name) || self.mdefs.contains_key(name);
+                if is_macro {
+                    self.taint_macro(name, d, 0);
+                }
+                if !self.skip_args.is_empty() || !self.skip_enum.is_empty() || self.skip_delta < 0 {
+                    *self.name_dep.entry(name.clone()).or_default() |= d;
+                } else if depth <= 0 {
+                    self.skip_ident = Some((name.clone(), self.skip_prev_tag));
+                }
+                if &**name == "__COUNTER__" {
+                    self.counter_dep |= d;
+                }
+            }
+            _ => {}
+        }
+        let word = t.ident().map(|n| &**n);
+        self.skip_prev_tag = matches!(word, Some("struct" | "union" | "enum"));
+        self.skip_prev_enum = word == Some("enum") || (self.skip_prev_enum && word.is_some());
+        self.skip_prev_macro = word.is_some_and(|n| self.macros.contains_key(n) || self.mdefs.contains_key(n));
+        self.skip_dep = d;
+    }
+
+    /// The end of a text skipped here: its last name may declare (see `skipped`).
+    fn end_skip(&mut self) {
+        if let Some((name, _)) = self.skip_ident.take() {
+            *self.name_dep.entry(name).or_default() |= self.skip_dep;
+        }
+        self.skip_args.clear();
+        self.skip_enum.clear();
+        (self.skip_prev_tag, self.skip_prev_enum, self.skip_prev_macro) = (false, false, false);
+    }
+
+    /// The names the replacement lists of macro `name` (every definition it has in some
+    /// reading) name, and theirs: they may be declared where the macro is expanded.
+    fn taint_macro(&mut self, name: &Rc<str>, d: Dep, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        let mut bodies: Vec<Rc<Macro>> = self.macros.get(name).cloned().into_iter().collect();
+        bodies.extend(self.mdefs.get(name).into_iter().flatten().flatten().cloned());
+        for m in bodies {
+            for t in &m.body {
+                if let Some(id) = t.ident() {
+                    let e = self.name_dep.entry(id.clone()).or_default();
+                    if *e & d == d {
+                        continue;
+                    }
+                    *e |= d;
+                    if self.macros.contains_key(id) || self.mdefs.contains_key(id) {
+                        self.taint_macro(&id.clone(), d, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Expand macros in `input`; with `directives`, also process preprocessor directives.
     fn run(&mut self, mut input: VecDeque<Token>, directives: bool, cur: Option<PathBuf>) -> Res<Vec<Token>> {
         let mut out = Vec::new();
@@ -1084,22 +1472,32 @@ impl Preprocessor {
                 continue;
             }
             if !active {
+                let rel = Self::skip_rel(&conds);
+                if directives && rel != 0 {
+                    let d = rel | self.ctx(&conds);
+                    self.skipped(&t, d);
+                }
                 continue;
             }
             if let Tok::Ident(name) = &t.tok {
                 if &**name == "__LINE__" {
-                    out.push(Token {
+                    let t = Token {
                         tok: Tok::Num(t.loc.line.to_string().into()),
                         ..t
-                    });
+                    };
+                    self.emit(&mut out, t, &conds, directives);
                     continue;
                 }
                 if &**name == "__COUNTER__" {
                     self.counter += 1;
-                    out.push(Token {
+                    let mut t = Token {
                         tok: Tok::Num((self.counter - 1).to_string().into()),
                         ..t
-                    });
+                    };
+                    t.dep |= self.counter_dep;
+                    // (Another reading that does not read this one counts otherwise after it.)
+                    self.counter_dep |= self.ctx(&conds) | t.dep;
+                    self.emit(&mut out, t, &conds, directives);
                     continue;
                 }
                 if &**name == "_Pragma" && input.front().is_some_and(|n| n.is_punct("(")) {
@@ -1129,17 +1527,29 @@ impl Preprocessor {
                     _ => None,
                 };
                 if let Some(f) = file {
-                    out.push(Token {
+                    let t = Token {
                         tok: Tok::Str(f.as_bytes().into()),
                         ..t
-                    });
+                    };
+                    self.emit(&mut out, t, &conds, directives);
                     continue;
                 }
                 if &**name == "__INCLUDE_LEVEL__" && !self.macros.contains_key(name) {
-                    out.push(Token {
+                    let t = Token {
                         tok: Tok::Num(self.depth.to_string().into()),
                         ..t
-                    });
+                    };
+                    self.emit(&mut out, t, &conds, directives);
+                    continue;
+                }
+                // In an `#if`: a name whose definition differs between the readings but that
+                // stands for a value in each is that value (see `opaque`).
+                if self.opaques.is_some()
+                    && !t.hidden(name)
+                    && self.mdep.get(name).is_some_and(|d| *d != 0)
+                    && let Some(m) = self.opaque(&t, &mut input)
+                {
+                    out.push(m);
                     continue;
                 }
                 if !t.hidden(name)
@@ -1156,7 +1566,7 @@ impl Preprocessor {
                     continue;
                 }
             }
-            out.push(t);
+            self.emit(&mut out, t, &conds, directives);
         }
         if !conds.is_empty() {
             return err(out.last().map(|t| t.loc).unwrap_or_default(), "unterminated #if");
@@ -1288,6 +1698,7 @@ impl Preprocessor {
                                 bol: false,
                                 space: false,
                                 hide: None,
+                                dep: 0,
                             });
                         }
                         k = j + 1;
@@ -1332,6 +1743,7 @@ impl Preprocessor {
                         bol: false,
                         space: bt.space,
                         hide: None,
+                        dep: args[pi].iter().fold(0, |d, a| d | a.dep),
                     });
                     i += 2;
                     continue;
@@ -1355,6 +1767,7 @@ impl Preprocessor {
                             bol: false,
                             space: false,
                             hide: None,
+                            dep: 0,
                         });
                     }
                     body.extend(arg);
@@ -1381,6 +1794,7 @@ impl Preprocessor {
                             tk.loc = t.loc;
                             tk.bol = false;
                             tk.space = k == 0 && l.space;
+                            tk.dep = l.dep | r.dep;
                         }
                         pasted.extend(toks);
                     }
@@ -1394,7 +1808,11 @@ impl Preprocessor {
         }
         body.retain(|b| !matches!(&b.tok, Tok::Ident(s) if s.is_empty()));
         let hide = Rc::new(hide);
+        // (What the expansion gives depends on what the call's own token does and on the
+        // macro's definition.)
+        let dep = t.dep | self.mdep.get(&name).copied().unwrap_or(0);
         for (k, b) in body.iter_mut().enumerate().rev() {
+            b.dep |= dep;
             let mut h = (*hide).clone();
             if let Some(old) = &b.hide {
                 for o in old.iter() {
@@ -1416,6 +1834,68 @@ impl Preprocessor {
         Ok(true)
     }
 
+    /// The macro a `#define` line (`rest`, after the directive's name) defines.
+    fn parse_define(loc: Loc, rest: &[Token]) -> Res<(Rc<str>, Macro)> {
+        let Some(id) = rest.first().and_then(|t| t.ident()).cloned() else {
+            return err(loc, "macro name expected");
+        };
+        let mut m = Macro {
+            func: false,
+            params: Vec::new(),
+            variadic: false,
+            va_name: None,
+            body: Vec::new(),
+        };
+        let mut i = 1;
+        if rest.get(1).is_some_and(|t| t.is_punct("(") && !t.space) {
+            m.func = true;
+            i = 2;
+            loop {
+                let Some(t) = rest.get(i) else {
+                    return err(loc, "unterminated macro parameter list");
+                };
+                i += 1;
+                if t.is_punct(")") {
+                    break;
+                } else if t.is_punct("...") {
+                    m.variadic = true;
+                } else if let Some(p) = t.ident() {
+                    if rest.get(i).is_some_and(|n| n.is_punct("...")) {
+                        m.variadic = true;
+                        m.va_name = Some(p.clone());
+                        i += 1;
+                        continue;
+                    }
+                    m.params.push(p.clone());
+                } else if !t.is_punct(",") {
+                    return err(loc, "bad macro parameter list");
+                }
+            }
+        }
+        m.body = rest[i..].to_vec();
+        Ok((id, m))
+    }
+
+    /// `id` is (re)defined as `m` (None: undefined) in text read where `d` decides whether
+    /// it is (0: in every reading).  Its definition then depends on `d` as well as on what it
+    /// depended on (`d` is 0: on nothing any more); every definition it may have is kept
+    /// while it depends on something (see `opaque`).
+    fn redefine(&mut self, id: &Rc<str>, m: Option<Rc<Macro>>, d: Dep, read: bool) {
+        if d == 0 {
+            if read {
+                self.mdep.remove(id);
+                self.mdefs.remove(id);
+            }
+            return;
+        }
+        let before = self.macros.get(id).cloned();
+        let defs = self.mdefs.entry(id.clone()).or_insert_with(|| vec![before]);
+        if defs.len() < 64 {
+            defs.push(m);
+        }
+        *self.mdep.entry(id.clone()).or_default() |= d;
+    }
+
     fn directive(
         &mut self,
         loc: Loc,
@@ -1430,41 +1910,68 @@ impl Preprocessor {
             return Ok(()); // null directive or line marker
         };
         let rest = &line[1..];
+        // (A new group starts: the nesting of what it skips counts from here.)
+        if matches!(&*name, "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif") {
+            self.end_skip();
+            self.skip_delta = 0;
+        }
+        // Text another reading reads although this one skips it (`skip`: under which
+        // answers), or text read here (`ctx`: what decides that it is).
+        let skip = if active { 0 } else { Self::skip_rel(conds) };
+        let ctx = self.ctx(conds);
         match &*name {
-            "if" | "ifdef" | "ifndef" => {
-                let v = if !active {
-                    false
-                } else if &*name == "if" {
+            "if" | "ifdef" | "ifndef" | "elif" => {
+                let is_elif = &*name == "elif";
+                if is_elif && conds.is_empty() {
+                    return err(loc, "#elif without #if");
+                }
+                // Whether the group is read: evaluated only where the chain is read and no
+                // earlier branch was taken.
+                let evaluate = if is_elif {
+                    let c = conds.last().unwrap();
+                    c.parent && !c.taken
+                } else {
+                    active
+                };
+                let (v, d) = if !evaluate {
+                    (false, 0)
+                } else if &*name == "if" || is_elif {
                     self.eval_if(loc, rest, cur)?
                 } else {
-                    let Some(id) = rest.first().and_then(|t| t.ident()) else {
+                    let Some(id) = rest.first().filter(|t| t.ident().is_some()) else {
                         return err(loc, "macro name expected");
                     };
-                    let Some(d) = self.is_defined(id) else {
-                        return err(loc, format!("cverif does not know whether {}", self.why_undecided(id)));
-                    };
-                    d == (&*name == "ifdef")
+                    let mut toks = Vec::new();
+                    if &*name == "ifndef" {
+                        toks.push(Token {
+                            tok: Tok::Punct("!"),
+                            ..id.clone()
+                        });
+                    }
+                    toks.push(Token {
+                        tok: Tok::Ident("defined".into()),
+                        ..id.clone()
+                    });
+                    toks.push(id.clone());
+                    self.eval_if(loc, &toks, cur)?
                 };
-                let split = std::mem::take(&mut self.split_if).then_some(loc);
-                conds.push(Cond {
-                    taken: v,
-                    active: v,
-                    parent: active,
-                    split,
-                });
-            }
-            "elif" => {
-                let Some(c) = conds.last() else {
-                    return err(loc, "#elif without #if");
-                };
-                let (taken, parent) = (c.taken, c.parent);
-                let v = parent && !taken && self.eval_if(loc, rest, cur)?;
-                let split = std::mem::take(&mut self.split_if);
-                let c = conds.last_mut().unwrap();
-                c.active = v;
-                c.taken |= v;
-                if split && c.split.is_none() {
-                    c.split = Some(loc);
+                if is_elif {
+                    let c = conds.last_mut().unwrap();
+                    c.own |= d;
+                    c.dep |= d;
+                    c.active = v;
+                    c.taken |= v;
+                } else {
+                    // (The chain lies in text read here, or in text skipped here that another
+                    // reading may read, `skip`.)
+                    conds.push(Cond {
+                        taken: v,
+                        active: v,
+                        parent: active,
+                        dep: ctx | d | skip,
+                        own: d,
+                        outer_skip: skip,
+                    });
                 }
             }
             "else" => {
@@ -1475,58 +1982,54 @@ impl Preprocessor {
                 c.taken = true;
             }
             "endif" => {
-                let Some(c) = conds.pop() else {
+                if conds.pop().is_none() {
                     return err(loc, "#endif without #if");
-                };
-                if let Some(at) = c.split {
-                    let end = if at.file == loc.file { loc.line } else { u32::MAX };
-                    self.regions.push((at.file, at.line, end));
+                }
+            }
+            // Skipped here, read by another reading: what it would do depends on `skip`.
+            _ if !active && skip != 0 => {
+                let d = skip | ctx;
+                match &*name {
+                    "define" => {
+                        // (A malformed one would stop that reading: nothing to record.)
+                        if let Ok((id, m)) = Self::parse_define(loc, rest) {
+                            self.redefine(&id, Some(Rc::new(m)), d, false);
+                        }
+                    }
+                    "undef" => {
+                        if let Some(id) = rest.first().and_then(|t| t.ident()) {
+                            self.redefine(id, None, d, false);
+                        }
+                    }
+                    // What another file would bring, or a renumbering, is not known here:
+                    // everything after depends on it.
+                    "include" | "include_next" | "import" | "line" => self.ambient |= d,
+                    "pragma" => {
+                        let words: Vec<&str> = rest.iter().filter_map(|t| t.ident()).map(|i| &**i).collect();
+                        if words.first() == Some(&"once") {
+                            self.ambient |= d;
+                        }
+                        if words.first() == Some(&"weak") {
+                            self.weak_names.extend(words.get(1).map(|w| w.to_string()));
+                        }
+                        if words.starts_with(&["STDC", "FP_CONTRACT"]) {
+                            self.fp_dep |= d;
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ if !active => {}
             "define" => {
-                let Some(id) = rest.first().and_then(|t| t.ident()).cloned() else {
-                    return err(loc, "macro name expected");
-                };
-                let mut m = Macro {
-                    func: false,
-                    params: Vec::new(),
-                    variadic: false,
-                    va_name: None,
-                    body: Vec::new(),
-                };
-                let mut i = 1;
-                if rest.get(1).is_some_and(|t| t.is_punct("(") && !t.space) {
-                    m.func = true;
-                    i = 2;
-                    loop {
-                        let Some(t) = rest.get(i) else {
-                            return err(loc, "unterminated macro parameter list");
-                        };
-                        i += 1;
-                        if t.is_punct(")") {
-                            break;
-                        } else if t.is_punct("...") {
-                            m.variadic = true;
-                        } else if let Some(p) = t.ident() {
-                            if rest.get(i).is_some_and(|n| n.is_punct("...")) {
-                                m.variadic = true;
-                                m.va_name = Some(p.clone());
-                                i += 1;
-                                continue;
-                            }
-                            m.params.push(p.clone());
-                        } else if !t.is_punct(",") {
-                            return err(loc, "bad macro parameter list");
-                        }
-                    }
-                }
-                m.body = rest[i..].to_vec();
+                let (id, m) = Self::parse_define(loc, rest)?;
+                let m = Rc::new(m);
+                self.redefine(&id, Some(m.clone()), ctx, true);
                 self.settled.insert(id.clone());
-                self.macros.insert(id, Rc::new(m));
+                self.macros.insert(id, m);
             }
             "undef" => {
                 if let Some(id) = rest.first().and_then(|t| t.ident()) {
+                    self.redefine(id, None, ctx, true);
                     self.macros.remove(id);
                     self.settled.insert(id.clone());
                 }
@@ -1538,6 +2041,10 @@ impl Preprocessor {
                 {
                     toks = self.run(toks.into(), false, None)?;
                 }
+                // (A header named by a macro whose definition depends on not_sure answers:
+                // another reading may read another file.)
+                let named = toks.iter().fold(0, |d, t| d | t.dep);
+                self.ambient |= named;
                 let (fname, angled) = match toks.first().map(|t| &t.tok) {
                     Some(Tok::Str(s)) => (String::from_utf8_lossy(s).into_owned(), false),
                     Some(Tok::Punct("<")) => {
@@ -1555,8 +2062,11 @@ impl Preprocessor {
                     }
                     _ => return err(loc, "bad #include"),
                 };
-                let toks = self.include(&fname, angled, &*name == "include_next", cur, loc)?;
-                out.extend(toks);
+                let inner = self.ctx(conds);
+                let outer = std::mem::replace(&mut self.base_ctx, inner);
+                let toks = self.include(&fname, angled, &*name == "include_next", cur, loc);
+                self.base_ctx = outer;
+                out.extend(toks?);
                 let _ = input;
             }
             "pragma" => {
@@ -1564,17 +2074,29 @@ impl Preprocessor {
                     && let Some(c) = cur
                 {
                     self.once.push(c.to_path_buf());
+                    if ctx != 0 {
+                        *self.once_dep.entry(c.to_path_buf()).or_default() |= ctx;
+                    }
                 }
                 let words: Vec<&str> = rest.iter().filter_map(|t| t.ident()).map(|i| &**i).collect();
+                if words.first() == Some(&"weak") {
+                    self.weak_names.extend(words.get(1).map(|w| w.to_string()));
+                }
                 if words == ["STDC", "FP_CONTRACT", "OFF"] {
                     self.fp_contract_off = true;
+                    self.fp_dep |= ctx;
                 }
             }
             "error" => {
                 let msg: Vec<String> = rest.iter().map(|t| t.text()).collect();
+                if ctx != 0 {
+                    // No compiler read the unit so: the binary would not exist.
+                    self.infeasible = Some(ctx);
+                }
                 return err(loc, format!("#error {}", msg.join(" ")));
             }
             "line" => {
+                self.ambient |= ctx;
                 // Renumber the rest of the file (and rename it), as __LINE__ and __FILE__ see it.
                 let toks = self.run(rest.to_vec().into(), false, None)?;
                 let Some(n) = toks.first().and_then(|t| match &t.tok {
@@ -1605,31 +2127,12 @@ impl Preprocessor {
         Ok(())
     }
 
-    /// Whether `id` is defined: None for a query operator of which cverif does not know
-    /// whether the compiler has it.
-    fn is_defined(&self, id: &str) -> Option<bool> {
-        if self.macros.contains_key(id) {
-            return Some(true);
-        }
-        if super::has::is_query(id) {
-            return self.queries.has_defined(id);
-        }
-        if self.compiler_dependent(id) {
-            return None;
-        }
-        Some(
-            matches!(
-                id,
-                "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"
-            ) || (id == "__FILE_NAME__" && self.file_name_macro),
-        )
-    }
-
     /// `id` is not defined here, but whether the compiler would define it is not known: it
     /// is one of the [`COMPILER_MACROS`], the compiler is not identified, and nothing decided
     /// the name.
     /// Also one of the target's [`undecided`](super::target::Target::undecided) macros, which
-    /// the build's options or its core decide where nothing records them.
+    /// the build's options or its core decide where nothing records them, or whose value
+    /// only the compiler knows.
     fn compiler_dependent(&self, id: &str) -> bool {
         ((self.queries.compiler == super::target::Compiler::Unknown && COMPILER_MACROS.contains(&id))
             || self.undecided.contains_key(id))
@@ -1637,132 +2140,292 @@ impl Preprocessor {
             && !self.settled.contains(id)
     }
 
-    /// Why whether `id` is defined is not known (to complete "cverif does not know whether").
-    fn why_undecided(&self, id: &str) -> String {
-        if self.queries.compiler == super::target::Compiler::Unknown
-            && (super::has::is_query(id) || (COMPILER_MACROS.contains(&id) && self.compiler_dependent(id)))
-        {
-            return format!(
-                "the compiler defines {id}: the image does not identify the compiler (name it with \
-                 --compiler gcc-X.Y.Z or clang-X.Y.Z, or decide {id} with -D or -U)"
-            );
-        }
-        if let Some(why) = self.undecided.get(id).filter(|_| self.compiler_dependent(id)) {
-            return format!("the compiler defines {id} (or with which value): {why}; or decide {id} with -D or -U");
-        }
-        format!("the compiler defines {id}")
-    }
-
-    /// Could a macro expansion have made the identifier `a` out of another one?  Some
-    /// macro's replacement list has it other than as the operand of `which` (in
-    /// `#define HAS_X __has_builtin(__builtin_x)` it was written so).
-    fn may_expand_to(&self, a: &str, which: &str) -> bool {
-        self.macros.values().any(|m| {
-            m.body.iter().enumerate().any(|(k, t)| {
-                t.ident().is_some_and(|s| &**s == a)
-                    && !(k >= 2
-                        && m.body[k - 1].is_punct("(")
-                        && m.body[k - 2].ident().is_some_and(|s| &**s == which)
-                        && m.body.get(k + 1).is_some_and(|p| p.is_punct(")")))
-            })
-        })
-    }
-
     /// Whether the operand `a` of a query (`__has_builtin(a)`) is a macro the compiler
-    /// would expand there.  Not one of cverif's own [`MODEL`] macros, which stand for the
-    /// compiler's keywords and built-ins (the compiler has no such macro), and not a
-    /// function-like macro: the operand is followed by `)`, not `(`, so neither GCC (which
-    /// expands the operand) nor clang (which does not) expands it, and the query asks of
-    /// the name itself.
+    /// may expand there (GCC does, clang does not, but for `__has_attribute`).  Not one of
+    /// cverif's own [`MODEL`] macros, which stand for the compiler's keywords and built-ins
+    /// (the compiler has no such macro), and not a function-like macro: the operand is
+    /// followed by `)`, not `(`, so the query asks of the name itself.
     fn operand_is_macro(&self, a: &str) -> bool {
         self.macros
             .get(a)
             .is_some_and(|m| !m.func && !self.model.get(a).is_some_and(|own| Rc::ptr_eq(m, own)))
     }
 
-    /// The token that stands for the query `which(inner)` (`__has_builtin(x)`...) at `t`:
-    /// a number, or a marker for a nonzero value (`NONZERO`) or for one cverif does not know
-    /// (`UNKNOWN`, the reason pushed on `whys`; the `#if` is refused if its value depends
-    /// on it).  `expanded`: the query came out of a macro expansion, so its operand has been
-    /// macro-expanded, as GCC expands it and clang does not (but for `__has_attribute`).
-    ///
-    /// A query whose answer alone is not known (a name the tables do not have, a release not
-    /// checked, an option not recorded: see `Target::has_query_or_split`) is not guessed
-    /// either: the unit is read under each answer (absent, 0; present), and a function is
-    /// proved only where it is proved under every reading (see `verify::readings`).  Here it
-    /// gives the answer of the reading, or (one the reading does not answer) the marker
-    /// `ASSUMED0`, read as 0 where the value of the `#if` depends on it; either is pushed
-    /// on `split`.
-    fn query_token(
-        &self,
-        which: &str,
-        inner: &[Token],
-        expanded: bool,
-        t: &Token,
-        whys: &mut Vec<String>,
-        split: &mut Vec<(String, String, bool)>,
-    ) -> Token {
-        let arg = match inner {
-            [a] => a.ident().map(|s| &**s),
-            _ => None,
-        };
-        let mut assumable = false;
-        let answer = if arg.is_some_and(|a| self.operand_is_macro(a)) {
-            // GCC expands the operand, clang (but for `__has_attribute`) does not.
-            super::has::Answer::Unknown(format!("{which}({}): the operand is a macro", arg.unwrap_or_default()))
-        } else if expanded
-            && which != "__has_attribute"
-            && !matches!(self.queries.compiler, super::target::Compiler::Gcc(..))
-            && arg.is_none_or(|a| self.may_expand_to(a, which))
-        {
-            super::has::Answer::Unknown(format!(
-                "{which}({}) from a macro expansion, whose operand may be one clang does not expand",
-                arg.unwrap_or("...")
-            ))
-        } else {
-            let (answer, may) = self.queries.has_query_or_split(which, arg);
-            assumable = may;
-            answer
-        };
-        let name = arg.unwrap_or_default();
-        let given = (self.reading.iter())
-            .find(|g| g.0 == which && g.1 == name)
-            .map(|g| g.2.clone());
-        let tok = match (answer, given) {
-            (super::has::Answer::Unknown(_), Some(given)) if assumable => {
-                split.push((which.to_string(), name.to_string(), true));
-                match given {
-                    super::has::Answer::Value(v) => Tok::Num(v.to_string().into()),
-                    super::has::Answer::NonZero => Tok::Ident(NONZERO.into()),
-                    super::has::Answer::Unknown(_) => Tok::Ident(UNKNOWN.into()),
+    /// The value of the feature query `which(inner)` (`__has_builtin(x)`, `__has_include(<x.h>)`
+    /// ...), which only the compiler knows: not_sure, 0 or some nonzero value, an atom of the
+    /// unit (see [`Atoms`]) whatever the compiler, its version or its options.  Only
+    /// `__has_include` of a header found in the directories cverif was given is known: 1.
+    fn query_opaque(&mut self, which: &str, inner: &[Token], cur: Option<&Path>) -> Opaque {
+        let text = |ts: &[Token]| ts.iter().map(Token::text).collect::<Vec<_>>().join(" ");
+        let mut key = format!("{which}({})", text(inner));
+        if matches!(which, "__has_include" | "__has_include_next" | "__has_embed") {
+            let operand = match inner.first().map(|t| &t.tok) {
+                Some(Tok::Str(s)) => Some((String::from_utf8_lossy(s).into_owned(), false)),
+                Some(Tok::Punct("<")) => Some((
+                    (inner[1..].iter())
+                        .take_while(|t| !t.is_punct(">"))
+                        .map(|t| t.text())
+                        .collect::<String>(),
+                    true,
+                )),
+                _ => None,
+            };
+            if let Some((name, angled)) = operand {
+                let (o, c) = if angled { ('<', '>') } else { ('"', '"') };
+                key = format!("{which}({o}{name}{c})");
+                if which != "__has_embed" && self.has_include(&name, angled, which == "__has_include_next", cur) {
+                    return Opaque {
+                        text: key,
+                        candidates: vec![Some(1)],
+                        actual: Some(1),
+                        dep: 0,
+                        tokdep: inner.iter().fold(0, |d, t| d | t.dep),
+                        native: None,
+                    };
                 }
             }
-            (super::has::Answer::Value(v), _) => Tok::Num(v.to_string().into()),
-            (super::has::Answer::NonZero, _) => Tok::Ident(NONZERO.into()),
-            (super::has::Answer::Unknown(_), None) if assumable => {
-                split.push((which.to_string(), name.to_string(), false));
-                Tok::Ident(ASSUMED0.into())
-            }
-            (super::has::Answer::Unknown(why), _) => {
-                whys.push(why);
-                Tok::Ident(UNKNOWN.into())
-            }
-        };
-        Token { tok, ..t.clone() }
+        } else if let [a] = inner
+            && let Some(name) = a.ident()
+            && self.operand_is_macro(name)
+        {
+            // (Which name the compiler asks of depends on the macro's definition here.)
+            let body = self.macros.get(name).map(|m| text(&m.body)).unwrap_or_default();
+            key = format!("{which}({name}={body})");
+        }
+        let (i, bit) = self.atoms.atom(&key);
+        let present = self.atoms.value(i, self.flips);
+        Opaque {
+            text: key.clone(),
+            candidates: vec![Some(0), None],
+            actual: if present { None } else { Some(0) },
+            dep: bit,
+            tokdep: inner.iter().fold(0, |d, t| d | t.dep),
+            native: Some(key),
+        }
     }
 
-    fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<bool> {
-        // Replace defined(X) before expansion.
-        let mut pre = Vec::new();
-        let mut whys = Vec::new();
-        let mut split = Vec::new();
-        let mut i = 0;
-        let num = |v: bool, t: &Token| Token {
-            tok: Tok::Num(if v { "1" } else { "0" }.into()),
-            ..t.clone()
+    /// `defined(id)` in an `#if`: None where whether the compiler predefines `id` is not
+    /// known (see `compiler_dependent`; the `#if` is then not_sure as a whole).  Whether the
+    /// compiler has a query operator (`defined(__has_builtin)`), or `__FILE_NAME__`, is an
+    /// atom of the unit: compiler knowledge, not something the image shows.
+    fn defined_opaque(&mut self, id: &Rc<str>) -> Option<Opaque> {
+        let tainted = self.mdep.get(id).copied().unwrap_or(0);
+        let text = format!("defined({id})");
+        let defined = self.macros.contains_key(id);
+        if !defined && (super::has::is_query(id) || &**id == "__FILE_NAME__") {
+            let (i, bit) = self.atoms.atom(&text);
+            let v = self.atoms.value(i, self.flips);
+            return Some(Opaque {
+                text: text.clone(),
+                candidates: vec![Some(0), Some(1)],
+                actual: Some(v as i64),
+                dep: bit | tainted,
+                tokdep: 0,
+                native: Some(text),
+            });
+        }
+        if !defined && self.compiler_dependent(id) {
+            return None;
+        }
+        let d = defined
+            || matches!(
+                &**id,
+                "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"
+            );
+        // (A user's fallback for a query operator, `#define __has_builtin(x) 0` under
+        // `#ifndef __has_builtin`, is there where the compiler has no such operator.)
+        let mut dep = tainted;
+        if super::has::is_query(id) && tainted != 0 {
+            dep |= self.atoms.atom(&text).1;
+        }
+        Some(Opaque {
+            text,
+            candidates: if dep != 0 {
+                vec![Some(0), Some(1)]
+            } else {
+                vec![Some(d as i64)]
+            },
+            actual: Some(d as i64),
+            dep,
+            tokdep: 0,
+            native: None,
+        })
+    }
+
+    /// The values `name` (followed by the call's operands `inner` where `call`) may stand
+    /// for in an `#if`, in any reading: (the values, the one here, what decides which).
+    /// None unless it stands for a value in each: a number (`#define X 1`, `(0)`), a
+    /// feature query, or a name that is one of these (`#define __has_extension
+    /// __has_feature`).
+    fn name_values(
+        &mut self,
+        name: &Rc<str>,
+        inner: &[Token],
+        call: bool,
+        cur: Option<&Path>,
+        depth: u32,
+    ) -> Option<Values> {
+        if depth > 4 {
+            return None;
+        }
+        let states = self.mdefs.get(name).cloned().unwrap_or_default();
+        let mut cands = Vec::new();
+        let mut dep = self.mdep.get(name).copied().unwrap_or(0);
+        for st in states {
+            let (c, _, d, _) = self.state_values(name, st, inner, call, cur, depth)?;
+            cands.extend(c);
+            dep |= d;
+        }
+        let current = self.macros.get(name).cloned();
+        let (c, actual, d, native) = self.state_values(name, current, inner, call, cur, depth)?;
+        cands.extend(c);
+        dep |= d;
+        let mut uniq = Vec::new();
+        for c in cands {
+            if !uniq.contains(&c) {
+                uniq.push(c);
+            }
+        }
+        Some((uniq, actual, dep, native))
+    }
+
+    /// [`name_values`](Self::name_values) of one definition of `name` (None: undefined).
+    fn state_values(
+        &mut self,
+        name: &Rc<str>,
+        st: Option<Rc<Macro>>,
+        inner: &[Token],
+        call: bool,
+        cur: Option<&Path>,
+        depth: u32,
+    ) -> Option<Values> {
+        let Some(m) = st else {
+            if call && super::has::is_query(name) {
+                let q = self.query_opaque(name, inner, cur);
+                return Some((q.candidates, q.actual, q.dep, q.native));
+            }
+            return (!call).then(|| (vec![Some(0)], Some(0), 0, None));
         };
-        let unknown = |t: &Token| Token {
-            tok: Tok::Ident(UNKNOWN.into()),
+        if m.func != call {
+            return None;
+        }
+        let mut body = &m.body[..];
+        while body.len() >= 3 && body[0].is_punct("(") && body[body.len() - 1].is_punct(")") {
+            let mid = &body[1..body.len() - 1];
+            let mut depth = 0i32;
+            if mid.iter().any(|t| {
+                depth += t.is_punct("(") as i32 - t.is_punct(")") as i32;
+                depth < 0
+            }) {
+                break;
+            }
+            body = mid;
+        }
+        match body {
+            [t] => match &t.tok {
+                Tok::Num(s) => {
+                    let (v, ..) = parse_int(s)?;
+                    let v = v as i64;
+                    Some((vec![Some(v)], Some(v), 0, None))
+                }
+                Tok::Ident(id) if !m.func && call => self.name_values(&id.clone(), inner, true, cur, depth + 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// In an `#if`: the name `t` whose definition differs between the readings, if it stands
+    /// for a value in each (see `name_values`), as the marker of that value (its call's
+    /// operands taken from `input`).  None otherwise: it is expanded as it is defined here,
+    /// and the `#if` depends on whatever its definition does.
+    fn opaque(&mut self, t: &Token, input: &mut VecDeque<Token>) -> Option<Token> {
+        let name = t.ident()?.clone();
+        let call = input.front().is_some_and(|n| n.is_punct("("));
+        let mut inner = Vec::new();
+        let mut taken = 0;
+        if call {
+            let mut depth = 0usize;
+            let mut close = None;
+            for (k, p) in input.iter().enumerate() {
+                if p.is_punct("(") {
+                    depth += 1;
+                } else if p.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+            }
+            let close = close?;
+            inner = input.range(1..close).cloned().collect();
+            taken = close + 1;
+        }
+        let cur = self.eval_cur.clone();
+        let (candidates, actual, dep, native) = self.name_values(&name, &inner, call, cur.as_deref(), 0)?;
+        // (Its definition at this point: a key that names this one only.)
+        let serial = self.mdefs.get(&name).map_or(0, Vec::len);
+        let args = if call {
+            format!("({})", inner.iter().map(Token::text).collect::<Vec<_>>().join(" "))
+        } else {
+            String::new()
+        };
+        input.drain(..taken);
+        let o = Opaque {
+            text: format!("{name}@{serial}{args}"),
+            candidates,
+            actual,
+            dep,
+            tokdep: t.dep | inner.iter().fold(0, |d, t| d | t.dep),
+            native,
+        };
+        Some(self.marker(t, o))
+    }
+
+    /// The token that stands for the value `o` in the `#if` being evaluated.
+    fn marker(&mut self, t: &Token, o: Opaque) -> Token {
+        let ops = self.opaques.get_or_insert_with(Vec::new);
+        ops.push(o);
+        Token {
+            tok: Tok::Ident(format!("{MARK}{}", ops.len() - 1).into()),
+            hide: None,
+            dep: 0,
+            ..t.clone()
+        }
+    }
+
+    /// The value of an `#if` or `#elif` (`#ifdef X` is `#if defined X`), and the not_sure
+    /// answers it depends on.
+    ///
+    /// What only the compiler knows is never guessed.  The values that differ between the
+    /// readings of the unit (feature queries, `defined(__has_builtin)`, macros defined
+    /// differently by groups that depend on them: see `opaque`) are each tried with every
+    /// value they may have: where the truth of the `#if` is the same for all, it depends on
+    /// none of them; otherwise on those whose value changes it (exactly: one is counted if
+    /// some values of the others make its own decide), and it is what this reading's values
+    /// give.  Where that does not decide it (a predefined macro whose value only the compiler
+    /// knows, see `compiler_dependent`; the value of a query compared with a number), the
+    /// truth of the whole `#if` is an atom of the unit: both truths are read.  Either way the
+    /// unit is read again under the other answers, and a function whose source differs is
+    /// proved only if it is proved under each (see `verify::readings`).
+    fn eval_if(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<(bool, Dep)> {
+        let saved = self.opaques.replace(Vec::new());
+        let saved_cur = std::mem::replace(&mut self.eval_cur, cur.map(Path::to_path_buf));
+        let r = self.eval_if_inner(loc, toks, cur);
+        self.opaques = saved;
+        self.eval_cur = saved_cur;
+        let r = r?;
+        Ok(r)
+    }
+
+    fn eval_if_inner(&mut self, loc: Loc, toks: &[Token], cur: Option<&Path>) -> Res<(bool, Dep)> {
+        // Replace defined(X) and the queries before expansion (their operands are not
+        // expanded).
+        let mut pre = Vec::new();
+        let mut i = 0;
+        let unknown = |t: &Token, what: String| Token {
+            tok: Tok::Ident(format!("{UNKNOWN}{what}").into()),
             ..t.clone()
         };
         // The token after the `)` that closes the parenthesis at `open`.
@@ -1788,71 +2451,23 @@ impl Preprocessor {
                 } else {
                     (toks.get(i + 1).and_then(|t| t.ident()), 2)
                 };
-                let Some(id) = id else {
+                let Some(id) = id.cloned() else {
                     return err(loc, "bad defined()");
                 };
-                pre.push(match self.is_defined(id) {
-                    Some(d) => num(d, t),
-                    None => {
-                        whys.push(format!(
-                            "defined({id}): cverif does not know whether {}",
-                            self.why_undecided(id)
-                        ));
-                        unknown(t)
-                    }
-                });
-                i += n;
-            } else if let Some(which) = t
-                .ident()
-                .filter(|s| matches!(&***s, "__has_include" | "__has_include_next"))
-                && !self.macros.contains_key(&**which)
-                && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
-            {
-                let end = toks[i..]
-                    .iter()
-                    .position(|p| p.is_punct(")"))
-                    .map_or(toks.len(), |e| i + e);
-                let inner = &toks[i + 2..end];
-                let (fname, angled) = match inner.first().map(|t| &t.tok) {
-                    Some(Tok::Str(s)) => (String::from_utf8_lossy(s).into_owned(), false),
-                    Some(Tok::Punct("<")) => (
-                        inner[1..]
-                            .iter()
-                            .take_while(|t| !t.is_punct(">"))
-                            .map(|t| t.text())
-                            .collect::<String>(),
-                        true,
-                    ),
-                    _ => return err(loc, "bad __has_include"),
+                let tok = match self.defined_opaque(&id) {
+                    None => unknown(t, format!("defined({id})")),
+                    Some(o) => self.marker(t, o),
                 };
-                // A header found is one the compiler finds too (it is read from there when
-                // included).  One not found may be in a directory of the compiler's that
-                // cverif was not given (the toolchain's own, a -I of the build): that it does
-                // not exist is known only where the include paths are declared complete, and
-                // otherwise the #if is refused unless its value does not depend on it.
-                if self.has_include(&fname, angled, &**which == "__has_include_next", cur) {
-                    pre.push(num(true, t));
-                } else if self.include_paths_complete {
-                    pre.push(num(false, t));
-                } else {
-                    let (o, c) = if angled { ('<', '>') } else { ('"', '"') };
-                    whys.push(format!(
-                        "{which}({o}{fname}{c}): not found in cverif's include directories, which may not be all \
-                         the compiler's: add the directory that holds it (-I), or give --include-paths-complete \
-                         if they are all the compiler's and it has no such header"
-                    ));
-                    pre.push(unknown(t));
-                }
-                i = (end + 1).min(toks.len());
-            } else if let Some(which) = t
-                .ident()
-                .filter(|s| super::has::is_query(s) && !self.macros.contains_key(&***s))
-                && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
+                pre.push(tok);
+                i += n;
+            } else if let Some(which) = t.ident().filter(|s| {
+                super::has::is_query(s) && !self.macros.contains_key(&***s) && !self.mdep.contains_key(&***s)
+            }) && toks.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
-                // `__has_builtin(x)`, `__has_attribute(x)`...: as the compiler answers.
                 let end = close(toks, i + 1);
-                let inner = toks.get(i + 2..end).unwrap_or(&[]);
-                pre.push(self.query_token(which, inner, false, t, &mut whys, &mut split));
+                let inner = toks.get(i + 2..end).unwrap_or(&[]).to_vec();
+                let o = self.query_opaque(&which.clone(), &inner, cur);
+                pre.push(self.marker(t, o));
                 i = (end + 1).min(toks.len());
             } else {
                 pre.push(t.clone());
@@ -1860,7 +2475,8 @@ impl Preprocessor {
             }
         }
         let exp = self.run(pre.into(), false, None)?;
-        // Queries a macro expansion produced (`#define HAS_X __has_builtin(x)`).
+        // Queries a macro expansion produced (`#define HAS_X __has_builtin(x)`), and what is
+        // left of the predefined macros only the compiler knows.
         let mut post = Vec::with_capacity(exp.len());
         let mut i = 0;
         while i < exp.len() {
@@ -1871,28 +2487,50 @@ impl Preprocessor {
                 && exp.get(i + 1).is_some_and(|p| p.is_punct("("))
             {
                 let end = close(&exp, i + 1);
-                let inner = exp.get(i + 2..end).unwrap_or(&[]);
-                let q = if matches!(&**which, "__has_include" | "__has_include_next") {
-                    whys.push(format!("{which} from a macro expansion"));
-                    unknown(t)
-                } else {
-                    self.query_token(which, inner, true, t, &mut whys, &mut split)
-                };
-                post.push(q);
+                let inner = exp.get(i + 2..end).unwrap_or(&[]).to_vec();
+                let o = self.query_opaque(&which.clone(), &inner, cur);
+                let mut m = self.marker(t, o);
+                m.dep = t.dep;
+                post.push(m);
                 i = (end + 1).min(exp.len());
             } else if let Some(id) = t.ident().filter(|s| self.compiler_dependent(s)) {
                 // (An identifier left after expansion is 0 if it is not a macro: whether
-                // `__GNUC__` is one is not known.)
-                whys.push(format!("{id}: cverif does not know whether {}", self.why_undecided(id)));
-                post.push(unknown(t));
+                // `__GNUC__` is one, or its value, is not known.)
+                post.push(unknown(t, id.to_string()));
                 i += 1;
             } else {
                 post.push(t.clone());
                 i += 1;
             }
         }
+        let mut ops = self.opaques.take().unwrap_or_default();
+        // A query's value that several not_sure answers decide together (`__has_extension(x)`:
+        // newlib's fallback `__has_feature`, or the compiler's own, or 0; which one depends on
+        // `defined(__has_extension)` and `defined(__has_feature)`), one of two values, is an
+        // atom of its own: the readings give it each value, whatever those answers.  That is
+        // more readings than the compiler could make, never fewer: wherever the value is the
+        // same, the same `#if` reads the same.  (Only where its value here is a query's: what
+        // this reading's own macros decide, `defined(GUARD)`, stays as they decide it.)
+        for o in &mut ops {
+            if let Some(q) = &o.native
+                && o.candidates.len() == 2
+                && o.dep.count_ones() > 1
+            {
+                o.candidates.sort_by_key(|c| c.map_or((1, 0), |v| (0, v)));
+                let (k, bit) = self.atoms.atom(&o.text);
+                o.actual = o.candidates[self.atoms.value(k, self.flips) as usize];
+                // (Here its value is the query's: what decides that, its macros' definitions,
+                // is the rest of what it depended on.)
+                let (qi, qbit) = self.atoms.atom(q);
+                let _ = qi;
+                self.derived.entry(k).or_insert((q.clone(), o.dep & !qbit));
+                o.dep = bit;
+            }
+            o.dep |= o.tokdep;
+        }
+        let tokdep = post.iter().fold(0, |d, t| d | t.dep);
         let signed_char = self.queries.flags.as_ref().is_some_and(|f| f.signed_char);
-        let eval = |assume0: bool| -> Res<(i64, Known)> {
+        let eval = |vals: &[Option<i64>]| -> Res<Option<bool>> {
             let mut e = IfEval {
                 toks: &post,
                 pos: 0,
@@ -1900,52 +2538,102 @@ impl Preprocessor {
                 uns: false,
                 kind: Known::Value,
                 signed_char,
-                assume0,
+                vals,
             };
             let v = e.ternary()?;
             if e.pos != post.len() {
                 return err(loc, "junk at end of #if expression");
             }
-            Ok((v, e.kind))
+            Ok(e.truth(v))
         };
-        let (mut v, mut kind) = eval(false)?;
-        // A query whose answer alone is not known and that this reading does not answer is
-        // read as 0 where the value depends on it (and only there: `X || 1` does not); the
-        // unit is read again with the other answer.  The group is one whose branch may
-        // differ between the readings, as it may where the reading answered such a query.
-        self.split_if = split.iter().any(|q| q.2);
-        if kind == Known::Unknown && split.iter().any(|q| !q.2) {
-            let (v0, k0) = eval(true)?;
-            if k0 != Known::Unknown {
-                (v, kind) = (v0, k0);
-                self.split_if = true;
-                for (op, name, _) in split.into_iter().filter(|q| !q.2) {
-                    if !self.split.iter().any(|q| q.0 == op && q.1 == name) {
-                        self.split.push((op, name));
+        let actual_vals: Vec<Option<i64>> = ops.iter().map(|o| o.actual).collect();
+        let actual = match eval(&actual_vals) {
+            Ok(a) => a,
+            Err(e) => {
+                // (Malformed as read here, because of what depends on not_sure answers: no
+                // compiler read it so.)
+                let d = ops.iter().fold(tokdep, |d, o| d | o.dep);
+                if d != 0 {
+                    self.infeasible = Some(self.infeasible.unwrap_or(0) | d);
+                }
+                return Err(e);
+            }
+        };
+        // Every combination of the values that differ between readings.
+        let sizes: Vec<usize> = ops.iter().map(|o| o.candidates.len().max(1)).collect();
+        let total = sizes
+            .iter()
+            .try_fold(1usize, |p, &n| p.checked_mul(n).filter(|&p| p <= 256));
+        if let (Some(a), Some(total)) = (actual, total) {
+            let digits = |mut c: usize| -> Vec<usize> {
+                sizes
+                    .iter()
+                    .map(|&n| {
+                        let d = c % n;
+                        c /= n;
+                        d
+                    })
+                    .collect()
+            };
+            let mut table: Vec<Option<bool>> = Vec::with_capacity(total);
+            let mut decided = true;
+            for c in 0..total {
+                let ds = digits(c);
+                let vals: Vec<Option<i64>> = (ops.iter().zip(&ds))
+                    .map(|(o, &d)| o.candidates.get(d).copied().flatten())
+                    .collect();
+                match eval(&vals) {
+                    Ok(Some(b)) => table.push(Some(b)),
+                    Ok(None) => {
+                        decided = false;
+                        break;
                     }
+                    // (No compiler reads an `#if` that is malformed so.)
+                    Err(_) => table.push(None),
                 }
             }
+            if decided {
+                let mut dep = tokdep;
+                let mut stride = 1;
+                for (k, &n) in sizes.iter().enumerate() {
+                    let relevant = (0..total).any(|c| {
+                        let dk = c / stride % n;
+                        (0..n).any(|j| {
+                            let c2 = c - dk * stride + j * stride;
+                            matches!((table[c], table[c2]), (Some(x), Some(y)) if x != y)
+                        })
+                    });
+                    if relevant {
+                        dep |= ops[k].dep;
+                    }
+                    stride *= n;
+                }
+                return Ok((a, dep));
+            }
         }
-        match kind {
-            Known::Value => Ok(v != 0),
-            Known::NonZero => Ok(true),
-            Known::Unknown => err(
-                loc,
-                format!(
-                    "the value of this #if depends on what cverif does not know of the compiler: {}",
-                    whys.join("; ")
-                ),
-            ),
-        }
+        // Not decided by the values that differ between readings: the truth of the whole
+        // `#if` is not_sure.
+        let text: Vec<String> = (post.iter())
+            .map(|t| match t.ident() {
+                Some(s) if s.starts_with(MARK) => {
+                    let k: usize = s[MARK.len()..].parse().unwrap_or(0);
+                    ops.get(k).map_or_else(|| s.to_string(), |o| o.text.clone())
+                }
+                Some(s) if s.starts_with(UNKNOWN) => s[UNKNOWN.len()..].to_string(),
+                _ => t.text(),
+            })
+            .collect();
+        let (k, bit) = self.atoms.atom(&format!("#if {}", text.join(" ")));
+        let v = self.atoms.value(k, self.flips);
+        Ok((v, ops.iter().fold(bit | tokdep, |d, o| d | o.dep)))
     }
 }
 
-/// Markers for the value of a query (see `Preprocessor::query_token`): not identifiers a
-/// source can spell.
-const NONZERO: &str = "#nonzero";
-const UNKNOWN: &str = "#unknown";
-/// A query whose answer is not known, which may be read as 0 under a named assumption.
-const ASSUMED0: &str = "#assumed0";
+/// Markers in an `#if` expression: not identifiers a source can spell.  `MARK<k>` is the
+/// `k`th value that differs between readings (see `Opaque`); `UNKNOWN<text>` a predefined
+/// macro (or `defined` of one) whose definition only the compiler knows.
+const MARK: &str = "#m";
+const UNKNOWN: &str = "#unknown:";
 
 /// What is known of a value in an `#if` expression.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1971,8 +2659,8 @@ struct IfEval<'a> {
     /// Plain `char` is signed (`-fsigned-char`): a character constant such as `'\xff'` is
     /// negative.
     signed_char: bool,
-    /// `ASSUMED0` is 0 (else unknown, as `UNKNOWN`).
-    assume0: bool,
+    /// The values of the markers (`MARK<k>`): a number, or some nonzero value (None).
+    vals: &'a [Option<i64>],
 }
 
 impl IfEval<'_> {
@@ -2175,10 +2863,19 @@ impl IfEval<'_> {
             }
             Tok::Ident(s) => {
                 self.uns = false;
-                if &**s == NONZERO {
-                    self.kind = Known::NonZero;
-                    Ok(1)
-                } else if &**s == UNKNOWN || (&**s == ASSUMED0 && !self.assume0) {
+                if let Some(k) = s.strip_prefix(MARK) {
+                    match self.vals.get(k.parse::<usize>().unwrap_or(usize::MAX)) {
+                        Some(Some(v)) => Ok(*v),
+                        Some(None) => {
+                            self.kind = Known::NonZero;
+                            Ok(1)
+                        }
+                        None => {
+                            self.kind = Known::Unknown;
+                            Ok(0)
+                        }
+                    }
+                } else if s.starts_with(UNKNOWN) {
                     self.kind = Known::Unknown;
                     Ok(0)
                 } else {

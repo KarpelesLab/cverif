@@ -103,6 +103,19 @@ pub struct Options {
     /// (Set by the verifier.)  The entry stack pointer is a multiple of `2^bits` plus
     /// `phase` (see `verify_function`): (bits, phase).
     sp_phase: Option<(u8, u32)>,
+    /// (Set by the verifier.)  For another reading of the program (see `readings`): the
+    /// library contracts the first reading settled, kept for the functions it does not
+    /// change.
+    known_library: Option<std::sync::Arc<KnownLibrary>>,
+}
+
+/// See `Options::known_library`.
+#[derive(Debug, Default)]
+struct KnownLibrary {
+    /// By (name, unit): the outcome of `library_contract`.
+    outcomes: HashMap<(String, u16), (bool, Vec<String>)>,
+    /// The functions the reading changes, by (name, unit).
+    changed: HashSet<(String, u16)>,
 }
 
 /// Whether `Options::default()` certifies: `CVERIF_CERTIFY` is set and not `0`.
@@ -144,6 +157,7 @@ impl Default for Options {
             defer_library: false,
             contract: crate::sym::CONTRACT_NONE,
             sp_phase: None,
+            known_library: None,
         }
     }
 }
@@ -9742,78 +9756,60 @@ fn verify_attempt(
     (out, retry)
 }
 
-/// The other readings of the program (`Program::readings`): a unit with a feature query
-/// whose answer cverif does not know (`__has_builtin(x)` of a name its tables do not have)
-/// was read under each answer, and the compiler read it under one of them, which cverif does
-/// not know.  A result holds of the source only if it holds under every reading, so each
-/// function whose source may differ between them is verified again under each other
-/// reading, and its result is the weaker of the two: proved only if proved under both (the
-/// branches mean the same: the binary is the source's whichever the compiler took), a
-/// difference only if a difference under both; otherwise INCONCLUSIVE (or UNSUPPORTED where
-/// cverif cannot verify the other reading), naming both readings, and nothing of it counts
-/// as proved.
+/// The other readings of the program (`Program::readings`): what only the compiler knows
+/// (a feature query, `defined(__has_builtin)`, a predefined macro of its own tables) is
+/// not_sure, and the units whose source depends on it were read under each answer (see
+/// `c::readings`).  The compiler read the source under one of them, which cverif does not
+/// know, so a result holds of the source only if it holds under every reading: each
+/// function a reading changes (its own source, or what its verification reads of its unit)
+/// is verified again under it, and its result is the weaker of the two.  Proved only if
+/// proved under both (the branches mean the same: the binary is the source's whichever the
+/// compiler took); a difference only if a difference under both; otherwise INCONCLUSIVE (or
+/// UNSUPPORTED where cverif cannot verify the other reading), naming the readings, and
+/// nothing of it counts as proved.  The objects' initial values are compared under each
+/// reading too: a difference under any is reported, naming it.
 ///
-/// Which functions may differ: those of the unit whose definition overlaps an `#if` group
-/// whose branch depended on such a query (all of the unit's, where a group lies outside
-/// every function: a declaration, a macro or an object may differ), and every function that
-/// calls one of them, directly or not (its code may have been followed as the caller's
-/// own).  The others are the same tokens read the same way in both programs.  Where a group
-/// lies outside every function, the initial values of the objects are compared under the
-/// other reading as well.
+/// Then the callers.  A function that calls a changed one (directly or not, in any unit)
+/// may have been proved following that callee's code, or what its source says (the range of
+/// its result...).  Where the callee is proved under every reading, each of its readings
+/// means what its binary does, and what the caller's proof read of the one holds of the
+/// others: the proof holds under each.  Where it is not (or it has no code of its own: it
+/// was inlined), the caller is verified again under the readings that change the callee,
+/// with the same weakest result.  (A caller whose own source differs too is not verified
+/// under the combinations: UNSUPPORTED.)
+///
+/// A function whose source depends on more not_sure answers than cverif reads it under
+/// (`Program::not_sure`) is UNSUPPORTED.
 #[allow(clippy::too_many_arguments)]
 fn readings(
     prog: &Program,
     image: &Image,
-    env: &CEnv,
     opts: &Options,
     preset: &Preset,
+    known: &HashMap<(String, u16), (bool, Vec<String>)>,
     outs: &mut [FuncOutcome],
     fids: &[u32],
     report: &mut Report,
 ) {
-    for r in &prog.readings {
-        let file = |l: crate::c::lex::Loc| prog.files.get(l.file as usize).map_or("", |f| f.as_str());
-        let unit_funcs: Vec<u32> = (0..prog.funcs.len() as u32)
-            .filter(|&f| prog.funcs[f as usize].body.is_some())
-            .filter(|&f| prog.func_def_unit.get(f as usize).copied().flatten() == Some(r.unit))
-            .collect();
-        let known_span = |f: &crate::c::ast::Func| f.end.line != 0 && f.end.file == f.loc.file;
-        let inside = |(rf, a, b): &(String, u32, u32)| {
-            unit_funcs.iter().any(|&f| {
-                let f = &prog.funcs[f as usize];
-                known_span(f) && file(f.loc) == rf && f.loc.line <= *a && *b <= f.end.line
-            })
-        };
-        let outside = r.regions.iter().any(|g| !inside(g));
-        let mut differ: HashSet<u32> = (unit_funcs.iter().copied())
-            .filter(|&f| {
-                let f = &prog.funcs[f as usize];
-                outside
-                    || !known_span(f)
-                    || (r.regions.iter()).any(|(rf, a, b)| file(f.loc) == rf && *a <= f.end.line && f.loc.line <= *b)
-            })
-            .collect();
-        let mut stack: Vec<u32> = differ.iter().copied().collect();
-        while let Some(c) = stack.pop() {
-            for &caller in env.callers.callers.get(c as usize).into_iter().flatten() {
-                if differ.insert(caller) {
-                    stack.push(caller);
-                }
-            }
-        }
-        let names: BTreeSet<String> = (fids.iter())
-            .filter(|f| differ.contains(f))
-            .map(|&f| prog.funcs[f as usize].name.to_string())
-            .collect();
-        if names.is_empty() && !outside {
-            continue;
-        }
+    if prog.readings.is_empty() && prog.not_sure.is_empty() {
+        return;
+    }
+    let unit_of = |f: u32| prog.func_def_unit.get(f as usize).copied().flatten();
+    let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+    // Verify `names` under the program `other` (a reading) and keep for each of `outs`
+    // listed in `which` (name, unit, the reading's answers, the first's) the weaker result.
+    let mut merge = |other_prog: &Program,
+                     changed: &[(std::sync::Arc<str>, u16)],
+                     which: &[(&str, u16, &str, &str)],
+                     data: Option<&str>,
+                     outs: &mut [FuncOutcome]| {
+        let names: BTreeSet<String> = which.iter().map(|w| w.0.to_string()).collect();
         // (Discovery's placements, by name and unit in the other program.)
         let place = |fid: u32| {
             let f = &prog.funcs[fid as usize];
             let unit = prog.func_unit.get(fid as usize);
-            (r.prog.funcs.iter().enumerate())
-                .position(|(i, g)| g.name == f.name && r.prog.func_unit.get(i) == unit)
+            (other_prog.funcs.iter().enumerate())
+                .position(|(i, g)| g.name == f.name && other_prog.func_unit.get(i) == unit)
                 .map(|i| i as u32)
         };
         let other_preset = Preset {
@@ -9829,46 +9825,45 @@ fn readings(
             } else {
                 names.into_iter().collect()
             },
+            known_library: Some(std::sync::Arc::new(KnownLibrary {
+                outcomes: known.clone(),
+                changed: changed.iter().map(|(n, u)| (n.to_string(), *u)).collect(),
+            })),
             ..opts.clone()
         };
-        let other = verify_with(&r.prog, image, &other_opts, &other_preset);
-        if outside {
+        let other = verify_with(other_prog, image, &other_opts, &other_preset);
+        if let Some(what) = data {
             for d in &other.data_issues {
                 if !report.data_issues.contains(d) {
-                    report.data_issues.push(format!("where {}: {d}", r.what));
+                    report.data_issues.push(format!("not_sure: where {what}: {d}"));
                 }
             }
         }
         for (o, fid) in outs.iter_mut().zip(fids) {
-            if !differ.contains(fid) {
+            let Some(unit) = unit_of(*fid) else { continue };
+            let Some(&(_, _, what, first)) = which.iter().find(|w| w.1 == unit && w.0 == &*o.report.name) else {
                 continue;
-            }
+            };
             let alt = (other.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
-            let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
-            let first = format!("{} ({})", r.first, o.report.status.label());
+            let labelled = format!("{first} ({})", o.report.status.label());
             let status = match alt {
                 None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
-                    "proved where {first}, but where {} the source does not define it",
-                    r.what
+                    "not_sure: proved where {labelled}, but where {what} the source does not define it"
                 ))),
                 None => None,
                 Some(a) => match (&o.report.status, &a.status) {
                     (Status::Proved, Status::Proved) => None,
                     (Status::Proved, Status::Bounded(_)) => Some(a.status.clone()),
                     (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
-                        "where {}: {why} (proved where {})",
-                        r.what, r.first
+                        "not_sure: where {what}: {why} (proved where {first})"
                     ))),
                     (s, t) if ok(s) && !ok(t) => Some(Status::Inconclusive(format!(
-                        "proved where {}, but where {}: {}: {}",
-                        r.first,
-                        r.what,
+                        "not_sure: proved where {first}, but where {what}: {}: {}",
                         t.label(),
                         t.detail()
                     ))),
                     (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
-                        "where {}: MISMATCH: {why}; but proved where {}",
-                        r.first, r.what
+                        "not_sure: where {first}: MISMATCH: {why}; but proved where {what}"
                     ))),
                     _ => None,
                 },
@@ -9893,6 +9888,141 @@ fn readings(
                 }
                 o.report.status = s;
             }
+        }
+    };
+    let unsupported = |o: &mut FuncOutcome, why: String| {
+        o.cov.clear();
+        o.bytes.clear();
+        o.report.status = Status::Unsupported(why);
+    };
+    // What the binary has code of (a function it inlined everywhere it has none: what
+    // follows it is its callers' code), and what is proved.
+    let in_binary: HashSet<(String, u16)> = (outs.iter().zip(fids))
+        .filter_map(|(o, f)| Some((o.report.name.clone(), unit_of(*f)?)))
+        .collect();
+    let proved = |outs: &[FuncOutcome]| -> HashSet<(String, u16)> {
+        (outs.iter().zip(fids))
+            .filter(|(o, _)| o.report.status == Status::Proved)
+            .filter_map(|(o, f)| Some((o.report.name.clone(), unit_of(*f)?)))
+            .collect()
+    };
+    let key = |n: &str, u: u16| (n.to_string(), u);
+    // Per reading: the functions it changes, or whose callers it may change, that are not
+    // known to mean the same under it (not proved under every reading, or without code of
+    // their own), and the callers verified under it so far.
+    let mut differ: Vec<HashSet<(String, u16)>> = (prog.readings.iter())
+        .map(|r| {
+            (r.funcs.iter())
+                .map(|(n, u, ..)| key(n, *u))
+                .filter(|k| !in_binary.contains(k))
+                .collect()
+        })
+        .collect();
+    let mut done: Vec<HashSet<(String, u16)>> = vec![HashSet::new(); prog.readings.len()];
+    let mut first_round = true;
+    loop {
+        let good = proved(outs);
+        if !first_round {
+            // (What the last round verified and did not prove, and the changed functions
+            // not proved, may differ.)
+            for ((r, differ), done) in prog.readings.iter().zip(&mut differ).zip(&done) {
+                for (n, u, ..) in &r.funcs {
+                    if !good.contains(&key(n, *u)) {
+                        differ.insert(key(n, *u));
+                    }
+                }
+                for k in done {
+                    if !good.contains(k) {
+                        differ.insert(k.clone());
+                    }
+                }
+            }
+        }
+        let mut any = false;
+        for (i, r) in prog.readings.iter().enumerate() {
+            // The callers due: one that calls what may differ.  One without code of its
+            // own may differ in turn, at once (its callers follow its code).
+            let mut due: Vec<&crate::c::ast::ReadingCaller> = Vec::new();
+            loop {
+                let more: Vec<&crate::c::ast::ReadingCaller> = (r.callers.iter())
+                    .filter(|c| !done[i].contains(&key(&c.name, c.unit)))
+                    .filter(|c| c.direct.iter().any(|g| differ[i].contains(&key(&g.0, g.1))))
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                for c in more {
+                    done[i].insert(key(&c.name, c.unit));
+                    if in_binary.contains(&key(&c.name, c.unit)) {
+                        due.push(c);
+                    } else {
+                        differ[i].insert(key(&c.name, c.unit));
+                    }
+                }
+            }
+            // (One whose own source differs too, under its own unit's readings, is not
+            // verified under the combinations.)
+            let (own, due): (Vec<_>, Vec<_>) = due.into_iter().partition(|c| c.combined);
+            for c in own {
+                for (o, fid) in outs.iter_mut().zip(fids) {
+                    if unit_of(*fid) == Some(c.unit) && *o.report.name == *c.name && ok(&o.report.status) {
+                        unsupported(
+                            o,
+                            format!(
+                                "not_sure: its source differs between readings, and so does that of a function it calls that is not proved under every reading ({}): not verified under their combinations",
+                                c.what
+                            ),
+                        );
+                    }
+                }
+            }
+            let mut which: Vec<(&str, u16, &str, &str)> = (due.iter())
+                .map(|c| (&*c.name, c.unit, c.what.as_str(), c.first.as_str()))
+                .collect();
+            let data = first_round && r.data;
+            if first_round {
+                which.extend(
+                    (r.funcs.iter())
+                        .filter(|(n, u, ..)| in_binary.contains(&key(n, *u)))
+                        .map(|(n, u, w, f)| (&**n, *u, w.as_str(), f.as_str())),
+                );
+            }
+            if which.is_empty() && !data {
+                continue;
+            }
+            if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
+                let names: Vec<&str> = which.iter().map(|w| w.0).collect();
+                eprintln!(
+                    "readings: verifying under reading {i} ({}){}: {}",
+                    r.what.chars().take(120).collect::<String>(),
+                    if first_round { "" } else { ", callers" },
+                    names.join(" ")
+                );
+            }
+            any = true;
+            match (r.prog)() {
+                Ok(other) => merge(&other, &r.changed, &which, data.then_some(r.what.as_str()), outs),
+                Err(e) => {
+                    for (o, fid) in outs.iter_mut().zip(fids) {
+                        let unit = unit_of(*fid);
+                        if let Some(w) = which.iter().find(|w| Some(w.1) == unit && w.0 == &*o.report.name) {
+                            unsupported(
+                                o,
+                                format!("not_sure: where {}, cverif cannot read the program: {e}", w.2),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !any && !first_round {
+            break;
+        }
+        first_round = false;
+    }
+    for (o, fid) in outs.iter_mut().zip(fids) {
+        if let Some((_, why)) = prog.not_sure.iter().find(|(f, _)| f == fid) {
+            unsupported(o, why.clone());
         }
     }
 }
@@ -10502,10 +10632,12 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
 /// assumption is a fact; a difference found is reported with every result that relied on the
 /// function; anything else leaves the assumption standing.  (No difference is claimed for
 /// `memcpy`, which may do as it likes with overlapping blocks.)
-fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) {
+fn library_contracts(prog: &Program, env: &mut CEnv, opts: &Options) -> Vec<(u32, (bool, Vec<String>))> {
     let fids = library_fids(prog, env);
     let outcomes = library_outcomes(prog, &fids, env.aliasing, opts, true);
+    let kept = fids.iter().copied().zip(outcomes.iter().cloned()).collect();
     record_library(prog, env, &fids, outcomes);
+    kept
 }
 
 /// The functions `library_contracts` checks.
@@ -10524,6 +10656,31 @@ fn library_outcomes(
     opts: &Options,
     permits: bool,
 ) -> Vec<(bool, Vec<String>)> {
+    // (Of another reading of the program: what the first reading settled of a function it
+    // does not change is the same, its source and everything it names being the same.)
+    if let Some(known) = &opts.known_library {
+        let key = |f: u32| {
+            let unit = (prog.func_def_unit.get(f as usize).copied().flatten())
+                .or_else(|| prog.func_unit.get(f as usize).copied())
+                .unwrap_or(0);
+            (prog.funcs[f as usize].name.to_string(), unit)
+        };
+        let reuse = |f: u32| {
+            let k = key(f);
+            (!known.changed.contains(&k))
+                .then(|| known.outcomes.get(&k).cloned())
+                .flatten()
+        };
+        let rest: Vec<u32> = fids.iter().copied().filter(|&f| reuse(f).is_none()).collect();
+        let fresh = Options {
+            known_library: None,
+            ..opts.clone()
+        };
+        let mut computed = library_outcomes(prog, &rest, aliasing, &fresh, permits).into_iter();
+        return (fids.iter())
+            .map(|&f| reuse(f).unwrap_or_else(|| computed.next().unwrap_or_default()))
+            .collect();
+    }
     // Each function is compared with the references in a fresh environment of its own,
     // so the functions are independent of each other: they are checked side by side and the
     // outcomes recorded in the order of the functions, as one after the other would.
@@ -11359,9 +11516,11 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let library = library_fids(prog, &env);
     let library_aliasing = env.aliasing;
     let defer_library = (opts.cache.is_some() || opts.jobs != 1) && !library.is_empty();
+    // (What the library contracts gave, for the other readings of the program.)
+    let mut settled: Vec<(u32, (bool, Vec<String>))> = Vec::new();
     let concurrent = defer_library && opts.jobs != 1;
     if !defer_library {
-        library_contracts(prog, &mut env, opts);
+        settled = library_contracts(prog, &mut env, opts);
     }
     let first = (defer_library && !concurrent).then(|| library_outcomes(prog, &library, library_aliasing, opts, true));
     crate::timing::mark("library contracts");
@@ -11621,6 +11780,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         );
     }
     if let Some(outcomes) = contracts {
+        settled = library.iter().copied().zip(outcomes.iter().cloned()).collect();
         record_library(prog, &mut env, &library, outcomes);
         for o in &mut outs {
             settle_library(&mut o.report, &env);
@@ -11681,7 +11841,15 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
             }
         }
     }
-    readings(prog, image, &env, opts, preset, &mut outs, &fids, &mut report);
+    let known: HashMap<(String, u16), (bool, Vec<String>)> = (settled.into_iter())
+        .map(|(f, o)| {
+            let unit = (prog.func_def_unit.get(f as usize).copied().flatten())
+                .or_else(|| prog.func_unit.get(f as usize).copied())
+                .unwrap_or(0);
+            ((prog.funcs[f as usize].name.to_string(), unit), o)
+        })
+        .collect();
+    readings(prog, image, opts, preset, &known, &mut outs, &fids, &mut report);
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);

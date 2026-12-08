@@ -1,4 +1,4 @@
-/* The ARM built-ins the tables answer for: answering __has_builtin gives none of them a meaning (cverif models none of these). */
+/* ARM built-ins: reading the branch of a query that uses one gives it no meaning (cverif models none of these). */
 #include <stdint.h>
 uint32_t u_fpscr(void) { return __builtin_arm_get_fpscr(); }
 void u_setfpscr(uint32_t x) { __builtin_arm_set_fpscr(x); }

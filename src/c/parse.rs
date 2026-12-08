@@ -190,6 +190,13 @@ pub struct Parser<'a> {
     nested: Vec<Option<NestedFn>>,
     /// Number of calls of nested functions replaced so far (they name their labels).
     nested_calls: u32,
+    /// The external declaration being parsed (its index), and for each name declared at
+    /// file scope so far (ordinary names and tags alike), the declaration that did: see
+    /// [`UnitDecls`].
+    cur_decl: u32,
+    declared: Vec<(Rc<str>, u32)>,
+    /// Where the body of the function the current external declaration defines starts.
+    body_at: Option<usize>,
 }
 
 /// Attributes that make an object visible to the linker or to code the unit does not show
@@ -553,6 +560,16 @@ pub(crate) fn parse_unit_filling(
     toks: Vec<Token>,
     auto_fill: Option<(u8, bool)>,
 ) -> Result<(), CError> {
+    parse_unit_decls(prog, externs, toks, auto_fill).map(|_| ())
+}
+
+/// [`parse_unit_filling`], with the unit's external declarations.
+pub(crate) fn parse_unit_decls(
+    prog: &mut Program,
+    externs: &mut Externs,
+    toks: Vec<Token>,
+    auto_fill: Option<(u8, bool)>,
+) -> Result<UnitDecls, CError> {
     // A preprocessing token that is no C token and survived preprocessing: the compiler
     // rejects the unit, so no binary was built from it as read here.
     if let Some(t) = toks.iter().find(|t| matches!(t.tok, Tok::Other(_))) {
@@ -621,11 +638,42 @@ pub(crate) fn parse_unit_filling(
         entered_seen: false,
         nested: Vec::new(),
         nested_calls: 0,
+        cur_decl: 0,
+        declared: Vec::new(),
+        body_at: None,
     };
+    let mut spans = Vec::new();
+    let mut bodies = Vec::new();
     while !matches!(p.tok().tok, Tok::Eof) {
+        p.cur_decl = spans.len() as u32;
+        let start = p.pos;
+        p.body_at = None;
         p.external_decl()?;
+        spans.push((start, p.pos.max(start)));
+        bodies.push(p.body_at.filter(|&b| b >= start && b <= p.pos));
     }
-    Ok(())
+    Ok(UnitDecls {
+        spans,
+        bodies,
+        declares: std::mem::take(&mut p.declared),
+        toks: std::mem::take(&mut p.toks),
+    })
+}
+
+/// The external declarations of one unit as parsed, for its readings under the answers
+/// only the compiler knows (see `c::readings`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnitDecls {
+    /// The tokens of each external declaration (a range of the unit's tokens).
+    pub spans: Vec<(usize, usize)>,
+    /// For each, where the body of the function it defines starts (its `{`), if it defines
+    /// one.
+    pub bodies: Vec<Option<usize>>,
+    /// For each name a declaration declares at file scope (an ordinary name or a tag), the
+    /// declaration (an index of `spans`).
+    pub declares: Vec<(Rc<str>, u32)>,
+    /// The unit's tokens as the parser left them (it rewrites some: `spans` index these).
+    pub toks: Vec<Token>,
 }
 
 impl<'a> Parser<'a> {
@@ -700,7 +748,23 @@ impl<'a> Parser<'a> {
     }
 
     fn declare(&mut self, name: Rc<str>, s: Sym) {
+        if self.scopes.len() == 1 {
+            self.note(&name);
+        }
         self.scopes.last_mut().unwrap().insert(name, s);
+    }
+
+    /// The current external declaration declares `name` (see `UnitDecls`).
+    fn note(&mut self, name: &Rc<str>) {
+        self.declared.push((name.clone(), self.cur_decl));
+    }
+
+    /// The current external declaration declares the tag `name` (a definition, or the
+    /// first declaration), where it is at file scope.
+    fn note_tag(&mut self, name: &Rc<str>) {
+        if self.tags.len() == 1 {
+            self.note(name);
+        }
     }
 
     fn enter(&mut self) {
@@ -1296,6 +1360,11 @@ impl<'a> Parser<'a> {
             None
         };
         packed |= self.attrs()?;
+        if let Some(n) = &name
+            && self.is("{")
+        {
+            self.note_tag(n);
+        }
         let existing = name.as_ref().and_then(|n| {
             if self.is("{") {
                 self.tags.last().unwrap().get(n).copied()
@@ -1320,6 +1389,7 @@ impl<'a> Parser<'a> {
                 });
                 let t = self.prog.intern(Type::Record(idx));
                 if let Some(n) = &name {
+                    self.note_tag(n);
                     self.tags.last_mut().unwrap().insert(n.clone(), t);
                 }
                 t
@@ -1344,7 +1414,7 @@ impl<'a> Parser<'a> {
         // (`cverif_public` on a member: see `Field::public`.)
         let outer_marks = std::mem::take(&mut self.secret_seen);
         while !self.eat("}") {
-            if self.is_kw("_Static_assert") {
+            if self.is_kw("_Static_assert") || self.is_kw("__cverif_static_assert") {
                 self.static_assert()?;
                 continue;
             }
@@ -1588,6 +1658,9 @@ impl<'a> Parser<'a> {
                 );
             }
             fixed = Some(t);
+        }
+        if let Some(n) = &name {
+            self.note_tag(n);
         }
         if !self.eat("{") {
             if let (Some(n), Some(t)) = (&name, fixed) {
@@ -2059,7 +2132,7 @@ impl<'a> Parser<'a> {
         if self.eat(";") {
             return Ok(());
         }
-        if self.is_kw("_Static_assert") {
+        if self.is_kw("_Static_assert") || self.is_kw("__cverif_static_assert") {
             return self.static_assert();
         }
         self.noreturn_seen = false;
@@ -2217,6 +2290,7 @@ impl<'a> Parser<'a> {
                         self.asm_text = Some(Some(String::new()));
                     }
                     self.asm_blocks.clear();
+                    self.body_at.get_or_insert(self.pos);
                     let parsed = self.func_body(id, &ft, &d);
                     self.in_naked = false;
                     let blocks = std::mem::take(&mut self.asm_blocks);
@@ -2450,7 +2524,6 @@ impl<'a> Parser<'a> {
                     naked: false,
                     auto_filled: Vec::new(),
                     nested: Vec::new(),
-                    end: Loc::default(),
                 });
                 id
             }
@@ -2462,6 +2535,7 @@ impl<'a> Parser<'a> {
         if !self.decl_ty.get(&id).is_some_and(|old| old.proto && !seen.proto) {
             self.decl_ty.insert(id, seen);
         }
+        self.note(name);
         self.scopes[0].insert(name.clone(), Sym::Func(id));
         if !self.prog.funcs[id as usize].is_static {
             let sym = self.prog.funcs[id as usize].name.clone();
@@ -2505,6 +2579,7 @@ impl<'a> Parser<'a> {
                 id
             }
         };
+        self.note(name);
         self.scopes[0].insert(name.clone(), Sym::Global(id));
         if self.pinned_seen || label.is_some() {
             self.prog.pinned.insert(id);
@@ -3104,10 +3179,8 @@ impl<'a> Parser<'a> {
         }
         let loc = self.loc();
         let body = self.block()?;
-        let end = self.toks[self.pos.saturating_sub(1).min(self.toks.len() - 1)].loc;
         self.leave();
         let f = &mut self.prog.funcs[id as usize];
-        f.end = end;
         f.ty = ft.clone();
         f.nparams = ft.params.len();
         f.locals = std::mem::take(&mut self.locals);
@@ -3453,7 +3526,7 @@ impl<'a> Parser<'a> {
 
     fn block_item(&mut self, out: &mut Vec<Stmt>) -> Res<()> {
         let is_label = self.tok().ident().is_some() && self.peek_at(1).is_punct(":");
-        if self.is_kw("_Static_assert") {
+        if self.is_kw("_Static_assert") || self.is_kw("__cverif_static_assert") {
             return self.static_assert();
         }
         // An attribute on its own is a statement: `__attribute__((fallthrough));`.
