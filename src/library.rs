@@ -126,6 +126,12 @@ pub const SPECS: &[Spec] = &[
         text: "int NAME(u32 x) { return __builtin_clz(x); }",
     },
     Spec {
+        names: &["__popcountsi2"],
+        what: "population count",
+        kind: Kind::Exact,
+        text: "int NAME(u32 x) { return __builtin_popcount(x); }",
+    },
+    Spec {
         names: &["__ctzsi2"],
         what: "count of trailing zeros",
         kind: Kind::Exact,

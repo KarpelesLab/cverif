@@ -11009,7 +11009,9 @@ pub const NARROW_BITFIELD: &str = "volatile bit-field: an access to the byte or 
      is the access to it (GCC narrows a store whose container reaches past the bit-fields)";
 
 /// Work units spent on a library routine that was not asked for by name (see `library_routines`).
-const LIBRARY_WORK: u64 = 4_000;
+/// (libgcc's `__popcountsi2`, the bit-parallel count, takes between 4000 and 8000 against
+/// `__builtin_popcount`.)
+const LIBRARY_WORK: u64 = 10_000;
 
 /// Work units of a short trial: of a candidate address (`resolve_ambiguous`), of a clone under
 /// an interface (`bind_clones`), and twice that for a program's library function against a

@@ -147,6 +147,10 @@ fn library_routines_have_verdicts_of_their_own() {
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu}:\n{d}");
             assert!(func(&r, caller).unconditional, "{cpu} {caller}:\n{d}");
         }
+        // libgcc's population count: straight-line code, proved against `__builtin_popcount`.
+        assert_eq!(func(&r, "__popcountsi2").status, Status::Proved, "{cpu}:\n{d}");
+        assert_eq!(rests_on(&r, "pop", "__popcountsi2"), "PROVED", "{cpu}:\n{d}");
+        assert!(func(&r, "pop").unconditional, "{cpu} pop:\n{d}");
         // A function that calls no library routine rests on none.
         assert!(func(&r, "plain").modulo.is_empty(), "{cpu}:\n{d}");
         // Soft-float arithmetic has no contract its code is proved against here: what rests
@@ -222,6 +226,7 @@ fn wrong_library_routines_are_found() {
             "shl64",
             &["shr64", "sar64", "fill"],
         ),
+        ("-DMUTANT=0", &["-DBAD=12"], "__popcountsi2", "pop", &["fill", "len"]),
     ];
     let mut ran = 0;
     for cpu in CPUS {

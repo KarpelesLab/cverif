@@ -7,7 +7,8 @@
    comparing with the divisor at the wrong shift at the step of 10 (8).  BAD=10:
    __aeabi_fadd that is right where the second operand is a zero, and adds the bits as
    integers elsewhere.  BAD=11: __aeabi_fcmplt that compares the bits as signed integers, wrong
-   for two negative values and for NaNs. */
+   for two negative values and for NaNs.  BAD=12: __popcountsi2 (libgcc's bit-parallel count)
+   that keeps only three bits of each byte's count: wrong for 0xff in a byte. */
 	.syntax unified
 	.thumb
 	.text
@@ -195,4 +196,31 @@ __aeabi_fcmplt:
 1:	movs	r0, #1
 	bx	lr
 	.size __aeabi_fcmplt, . - __aeabi_fcmplt
+#endif
+#if BAD == 12
+	.global __popcountsi2
+	.thumb_func
+	.type __popcountsi2, %function
+__popcountsi2:
+	lsrs	r1, r0, #1
+	ldr	r2, =0x55555555
+	ands	r1, r2
+	subs	r0, r0, r1
+	ldr	r2, =0x33333333
+	lsrs	r1, r0, #2
+	ands	r0, r2
+	ands	r1, r2
+	adds	r0, r0, r1
+	lsrs	r1, r0, #4
+	adds	r0, r0, r1
+	ldr	r2, =0x07070707
+	ands	r0, r2
+	lsls	r1, r0, #8
+	adds	r0, r0, r1
+	lsls	r1, r0, #16
+	adds	r0, r0, r1
+	lsrs	r0, r0, #24
+	bx	lr
+	.ltorg
+	.size __popcountsi2, . - __popcountsi2
 #endif
