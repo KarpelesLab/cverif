@@ -329,18 +329,26 @@ fn division_routine_with_two_names() {
                     built.modular = modular;
                     built
                 };
-                let mut r = verify(&prog, &image, &opts);
-                // (The results of the library routines linked in, see `support/minilib.rs`, are what
-                // the results that rest on them name, in `modulo`.)
-                r.funcs.retain(|f| f.library.is_none());
+                let r = verify(&prog, &image, &opts);
                 let wrong = ["", "qr", "sr"][mutant as usize];
-                // (The routines themselves are placeholders, and are found not to divide:
-                // that is theirs to answer for, see tests/library.rs.  Here it is the
-                // callers that are looked at.)
-                assert!(
-                    (r.funcs.iter().filter(|f| f.library.is_some())).all(|f| matches!(f.status, Status::Mismatch(_))),
-                    "{level} mutant {mutant}"
-                );
+                // The routines divide, and are proved to (a call is given the meaning of the
+                // routine it reaches only where its code is proved to have it: the callers'
+                // proofs rest on these).
+                for name in ["__aeabi_uidivmod", "__aeabi_idivmod"] {
+                    let f = (r.funcs.iter()).find(|f| f.name == name || f.name == name.replace("mod", ""));
+                    let f = f.unwrap_or_else(|| panic!("{level} mutant {mutant}: {name} not verified"));
+                    assert!(
+                        f.library.is_some(),
+                        "{level} mutant {mutant}: {} not as a library routine",
+                        f.name
+                    );
+                    assert!(
+                        matches!(f.status, Status::Proved),
+                        "{level} mutant {mutant}: {} is {:?}",
+                        f.name,
+                        f.status
+                    );
+                }
                 assert_eq!(r.funcs.iter().filter(|f| f.library.is_none()).count(), 5);
                 for f in r.funcs.iter().filter(|f| f.library.is_none()) {
                     let what = format!("{level} mutant {mutant} modular={modular}: {}", f.name);
