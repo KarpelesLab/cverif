@@ -834,9 +834,9 @@ fn file_name_macros() {
     assert!(matches!(status(&r, "levels"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
-/// `__STDC_HOSTED__` is 1 unless the build was freestanding: GCC's own default, also when the
-/// image records nothing about its build (no debug information, a raw image), and 0 where
-/// the records say `-ffreestanding`.
+/// `__STDC_HOSTED__` is 1 unless the build was freestanding, as the records say; where the
+/// image records nothing about its build (no debug information, a raw image) it is not known,
+/// and the unit is refused unless `-ffreestanding` / `-fhosted` (or `--options`) says.
 #[test]
 fn hosted_unless_recorded_freestanding() {
     let src = write(
@@ -858,11 +858,7 @@ fn hosted_unless_recorded_freestanding() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         Some(obj)
     };
-    for (tag, flags) in [
-        ("plain", &[][..]),
-        ("free-g", &["-g", "-ffreestanding"][..]),
-        ("hosted-g", &["-g"][..]),
-    ] {
+    for (tag, flags) in [("free-g", &["-g", "-ffreestanding"][..]), ("hosted-g", &["-g"][..])] {
         let Some(obj) = build(tag, flags) else {
             return;
         };
@@ -871,17 +867,24 @@ fn hosted_unless_recorded_freestanding() {
         let r = check(&obj, std::slice::from_ref(&src), copts);
         all_proved(&r, &format!("fw_hosted.c {tag}"));
     }
-    // A freestanding build that records nothing: the user says so.
-    let Some(obj) = build("free", &["-ffreestanding"]) else {
-        return;
-    };
-    let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
-    let mut copts = cverif::c::Options::for_image(&image);
-    let r = check(&obj, std::slice::from_ref(&src), copts.clone());
-    assert!(r.has_mismatch(), "read as hosted, built freestanding\n{}", describe(&r));
-    copts.hosted = Some(false);
-    let r = check(&obj, std::slice::from_ref(&src), copts);
-    all_proved(&r, "fw_hosted.c free with -ffreestanding");
+    // Builds that record nothing: the user says which.
+    for (tag, flags, hosted) in [("plain", &[][..], true), ("free", &["-ffreestanding"][..], false)] {
+        let Some(obj) = build(tag, flags) else {
+            return;
+        };
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        let e = cverif::c::parse_files(std::slice::from_ref(&src), &copts.with_target(&image))
+            .err()
+            .expect("refused without the options");
+        assert!(e.contains("__STDC_HOSTED__") && e.contains("--options"), "{e}");
+        copts.hosted = Some(!hosted);
+        let r = check(&obj, std::slice::from_ref(&src), copts.clone());
+        assert!(r.has_mismatch(), "{tag} read as the other\n{}", describe(&r));
+        copts.hosted = Some(hosted);
+        let r = check(&obj, std::slice::from_ref(&src), copts);
+        all_proved(&r, &format!("fw_hosted.c {tag}, told"));
+    }
 }
 
 /// Units of one image built with different standards (libopencm3 with `-std=c99`, the rest

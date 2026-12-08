@@ -1135,13 +1135,18 @@ fn predefined_macros_follow_the_compiler() {
         }
         assert!(t.thumb1, "{}: Cortex-M0+ is Thumb-1 only", tc.name);
         assert!(!text.lines().any(|l| l == "#define __thumb2__ 1"));
-        // GCC records its command line in the debug information; clang only its version.
+        // GCC records its command line in the debug information; clang only its version, so
+        // what its options decide is not known (`--options` says).
         if tc.cc == GCC {
             assert_eq!(t.optimize, Some(true), "{}", tc.name);
             assert!(t.optimize_size, "{}", tc.name);
             assert_eq!(t.stdc_version, Some(199901), "{}", tc.name);
+            assert!(text.contains("#define __OPTIMIZE__ 1"), "{}", tc.name);
+        } else {
+            assert!(t.undecided().iter().any(|u| u.0 == "__OPTIMIZE__"), "{}", tc.name);
+            let given = t.with_command_line(&["-Os", "-std=c99"]);
+            assert!(given.predefines().contains("#define __OPTIMIZE__ 1"), "{}", tc.name);
         }
-        assert!(text.contains("#define __OPTIMIZE__ 1"), "{}", tc.name);
     }
 }
 

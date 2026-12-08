@@ -61,6 +61,15 @@ pub struct Options {
     /// searched: a header `__has_include` does not find there does not exist.  Otherwise an
     /// `#if` whose value depends on such a query is refused.  An assumption the results name.
     pub include_paths_complete: bool,
+    /// The options the units were compiled with, as the user gives them (`--options "-Os
+    /// -std=gnu11"`), for every unit whose options the image does not record (a unit's own
+    /// records come first, and so do its options in `per_file`).  They decide the predefined
+    /// macros that depend on the options (`__OPTIMIZE__`, `__STDC_VERSION__`,
+    /// `__STRICT_ANSI__`...), which are otherwise not known there.  An assumption the
+    /// results name.
+    pub command_line: Option<Vec<String>>,
+    /// `-std=c..` / `-std=gnu..` given to cverif (with `std`): `__STRICT_ANSI__`.
+    pub strict_ansi: Option<bool>,
 }
 
 /// Whether the compiler may contract a floating-point expression, `a * b + c` into a fused
@@ -153,6 +162,10 @@ pub struct UnitOptions {
     pub auto_var_init: Option<AutoVarInit>,
     /// `-ffp-contract=` (or `-ffast-math`, which implies `fast`).
     pub fp_contract: Option<FpContract>,
+    /// The whole command line, when known (a compilation database's entry): what it says
+    /// decides the predefined macros that depend on the options (see
+    /// [`target::Target::with_command_line`]).
+    pub command_line: Option<Vec<String>>,
 }
 
 impl Options {
@@ -183,6 +196,15 @@ impl Options {
                         r if r == c => "as the image records".to_string(),
                         r => format!("the image records {}", r.name()),
                     }
+                ),
+            ));
+        }
+        if let Some(cl) = &self.command_line {
+            v.push((
+                "options".to_string(),
+                format!(
+                    "every unit whose options the image does not record was compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like",
+                    cl.join(" ")
                 ),
             ));
         }
@@ -228,12 +250,73 @@ pub fn parse_files_lenient(
     let mut paths = paths.to_vec();
     let mut skipped = Vec::new();
     loop {
-        match parse_units(&paths, opts) {
+        match parse_units_collect(&paths, opts, true) {
             Ok(prog) => return Ok((prog, skipped)),
-            Err((Some(i), e)) => skipped.push((paths.remove(i), e)),
-            Err((None, e)) => return Err(e),
+            Err(fails) => {
+                // (Every unit that failed on its own, at once: each is preprocessed alone.)
+                let mut gone = Vec::new();
+                for (i, e) in fails {
+                    let Some(i) = i else { return Err(e) };
+                    gone.push((i, e));
+                }
+                gone.sort_by_key(|g| g.0);
+                for (k, (i, e)) in gone.into_iter().enumerate() {
+                    skipped.push((paths.remove(i - k), e));
+                }
+            }
         }
     }
+}
+
+impl Options {
+    /// The image-wide target as the sources are read: what the image records, with what
+    /// cverif was told of every unit's options (for the report).
+    pub fn target_read_as(&self) -> target::Target {
+        self.told(&self.target)
+    }
+
+    /// `target` (what the image says of a unit) with what cverif was told of every unit's
+    /// options: `--options`, then `-std=`, `-ffreestanding` / `-fhosted`.
+    fn told(&self, target: &target::Target) -> target::Target {
+        // (`--options` fills in what nothing records: a unit's own records come first.)
+        let mut t = match &self.command_line {
+            Some(cl) if target.flags.is_none() => {
+                let mut t = target.with_command_line(cl);
+                // (The language GCC names, where it records no options, unless they say.)
+                let std_given = cl
+                    .iter()
+                    .any(|a| a.starts_with("-std=") || a.starts_with("--std=") || a == "-ansi");
+                if target.std_known && !std_given {
+                    (t.stdc_version, t.std_known) = (target.stdc_version, true);
+                }
+                t
+            }
+            _ => target.clone(),
+        };
+        if self.std.is_some() {
+            (t.stdc_version, t.std_known) = (self.std, true);
+        }
+        if let Some(s) = self.strict_ansi {
+            (t.strict_ansi, t.strict_ansi_known) = (s, true);
+        }
+        if self.hosted.is_some() {
+            (t.hosted, t.stdc_hosted) = (self.hosted, self.hosted);
+        }
+        t
+    }
+}
+
+/// A unit read as built with `-fsigned-char` (plain `char` signed, against the ARM ABI): not
+/// supported, as cverif's `char` is unsigned.
+fn signed_char(t: &target::Target) -> Result<(), String> {
+    if t.flags.as_ref().is_some_and(|f| f.signed_char) {
+        return Err(
+            "the unit was built with -fsigned-char (plain char is signed), which cverif does not model: \
+                    its char is the ABI's, unsigned"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Parse one translation unit given as text (`name` is what messages call it).
@@ -243,9 +326,11 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
     prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
     let mut externs = parse::Externs::default();
-    let mut pp = lex::Preprocessor::new(Vec::new(), &opts.target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
-    pp.set_file_name_macro(opts.target.has_file_name_macro());
-    pp.set_target_queries(&opts.target);
+    let target = opts.told(&opts.target);
+    signed_char(&target)?;
+    let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
+    pp.set_file_name_macro(target.has_file_name_macro());
+    pp.set_target_queries(&target);
     pp.set_include_paths_complete(opts.include_paths_complete);
     let toks = pp
         .preprocess_text(Path::new(name), src)
@@ -266,6 +351,16 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
 
 /// On failure, the index of the file at fault (none when the options themselves are wrong).
 fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Option<usize>, String)> {
+    parse_units_collect(paths, opts, false).map_err(|mut v| v.swap_remove(0))
+}
+
+/// [`parse_units`], failing with the first error, or (`all`) with every unit's failure to
+/// preprocess at once.
+fn parse_units_collect(
+    paths: &[PathBuf],
+    opts: &Options,
+    all: bool,
+) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
@@ -304,6 +399,13 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         if let Some(producer) = target::unit_producer(&opts.units, path) {
             target = target.for_unit(producer);
             names.build_maps = target::producer_prefix_maps(producer);
+        } else {
+            // A file whose compile unit is not found (built without -g, or one the link left
+            // out): what the image's other units record is not known to be its options.  (Not
+            // even where they all agree: what a unit declares is shared with the others, so a
+            // unit read otherwise than it was compiled could change how they are read, an asm
+            // label or a type, even if its own code is not in the image.)
+            target = target.without_records();
         }
         names.build_maps.extend(unit.prefix_maps.iter().cloned());
         if unit.file.is_none()
@@ -311,27 +413,23 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         {
             names.main = Some((path.clone(), given.to_string()));
         }
-        if opts.std.is_some() {
-            target.stdc_version = opts.std;
-        }
-        if opts.hosted.is_some() {
-            target.hosted = opts.hosted;
-        }
+        let mut target = opts.told(&target);
         let mut defs: Vec<(String, Option<String>)> = Vec::new();
-        match unit.std {
-            Some(Some(v)) => target.stdc_version = Some(v),
-            Some(None) => {
-                target.stdc_version = None;
-                defs.push(("__STDC_VERSION__".into(), None))
-            }
-            None => {}
+        if let Some(cl) = &unit.command_line {
+            target = target.with_command_line(cl);
+        }
+        if let Some(v) = unit.std {
+            (target.stdc_version, target.std_known) = (v, true);
         }
         if let Some(s) = unit.strict_ansi {
-            target.strict_ansi = s;
+            (target.strict_ansi, target.strict_ansi_known) = (s, true);
         }
         if unit.hosted.is_some() {
-            target.hosted = unit.hosted;
+            (target.hosted, target.stdc_hosted) = (unit.hosted, unit.hosted);
         }
+        // (Bad options of cverif's own are no unit's fault.)
+        let at = (!std::ptr::eq(unit, &none)).then_some(index);
+        signed_char(&target).map_err(|e| (Some(index), e))?;
         // What the compiler stores in locals declared without an initialiser: the unit's
         // own command line, else cverif's option, else the unit's records.
         let auto_init = (unit.auto_var_init.as_ref())
@@ -358,8 +456,6 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         let forced: Vec<PathBuf> = (unit.forced_includes.iter().cloned())
             .chain(opts.forced_includes.iter().map(here))
             .collect();
-        // (Bad options of cverif's own are no unit's fault.)
-        let at = (!std::ptr::eq(unit, &none)).then_some(index);
         let mut pp = lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| (at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro());
         pp.set_target_queries(&target);
@@ -398,14 +494,20 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
             });
         }
     });
+    let mut done: Vec<Pre> = (done.into_iter())
+        .map(|d| d.into_inner().unwrap().expect("every unit was preprocessed"))
+        .collect();
+    if all {
+        let fails: Vec<(Option<usize>, String)> = done.iter().filter_map(|d| d.as_ref().err().cloned()).collect();
+        if !fails.is_empty() {
+            return Err(fails);
+        }
+    }
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
-        let (toks, files, auto_fill, contract) = done[index]
-            .lock()
-            .unwrap()
-            .take()
-            .expect("every unit was preprocessed")?;
+        let (toks, files, auto_fill, contract) =
+            std::mem::replace(&mut done[index], Err((None, String::new()))).map_err(|e| vec![e])?;
         // File ids are per translation unit; map them onto the program-wide table, in which a
         // file has one id however many units include it.
         let mut ids: Vec<u16> = Vec::with_capacity(files.len());
@@ -417,7 +519,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
                     let id = u16::try_from(prog.files.len())
                         .ok()
                         .filter(|id| *id < u16::MAX)
-                        .ok_or_else(|| (None, "more than 65534 source files (headers included)".to_string()))?;
+                        .ok_or_else(|| vec![(None, "more than 65534 source files (headers included)".to_string())])?;
                     prog.files.push(name.clone());
                     file_ids.insert(name, id);
                     id
@@ -435,7 +537,7 @@ fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Optio
         parse::parse_unit_filling(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
             // (Back to the unit's own numbering, for its file table.)
             e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
-            (at, fmt_err(&files, &e))
+            vec![(at, fmt_err(&files, &e))]
         })?;
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;

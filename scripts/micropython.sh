@@ -66,11 +66,16 @@ incs=$("$cc" -E -Wp,-v -xc /dev/null 2>&1 >/dev/null |
     sed -n '/^#include <...>/,/^End of search/p' | grep '^ ' | sed 's/^ */-I/')
 fortify=$("$cc" -Os -dM -E -xc /dev/null | sed -n 's/^#define _FORTIFY_SOURCE \(.*\)$/-D_FORTIFY_SOURCE=\1/p')
 
+# The port's own options (its Makefile's, then OPT): for the files the link left out, whose
+# options the image does not record (cverif reads each linked file with the options its
+# debug information records).
+options="-std=c99 -Os${OPT:+ $OPT}"
+
 cd "$port"
 status=0
 # shellcheck disable=SC2046,SC2086
 "$cverif" "$build/firmware.elf" $(cat "$work/sources.txt") \
-    -I. -I../.. -I"$build" $incs -DNDEBUG -DMICROPY_ROM_TEXT_COMPRESSION=1 $fortify \
+    -I. -I../.. -I"$build" $incs -DNDEBUG -DMICROPY_ROM_TEXT_COMPRESSION=1 $fortify --options "$options" \
     --json "$work/report.json" --list-unsupported -j "${JOBS:-8}" \
     ${WORK_LIMIT:+--work-limit "$WORK_LIMIT"} >"$work/report.txt" 2>"$work/report.err" || status=$?
 if [ "$status" -ge 2 ]; then

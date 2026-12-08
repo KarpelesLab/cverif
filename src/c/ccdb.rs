@@ -241,6 +241,8 @@ pub fn unit_options(args: &[String], dir: &Path) -> Result<UnitOptions, String> 
         let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         args.splice(i..=i, split_command(&text));
     }
+    // The whole command line decides the predefined macros that depend on the options.
+    u.command_line = Some(args.iter().filter(|a| a.starts_with('-')).cloned().collect());
     let (mut isystem, mut after) = (Vec::new(), Vec::new());
     let mut it = args.into_iter();
     while let Some(a) = it.next() {

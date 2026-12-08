@@ -72,7 +72,9 @@ fn compiler_macros_of_an_unidentified_compiler() {
             panic!("read with an unidentified compiler:\n{src}")
         };
         assert!(e.contains("--compiler"), "{src}: {e}");
-        text(src, &gcc()).unwrap_or_else(|e| panic!("GCC:\n{src}: {e}"));
+        let mut built = gcc();
+        built.command_line = Some(vec!["-Os".into()]);
+        text(src, &built).unwrap_or_else(|e| panic!("GCC:\n{src}: {e}"));
     }
     // Not dependent on the unknown value, or decided by the source.
     for src in [
@@ -374,6 +376,511 @@ fn conditionals_among_macro_arguments() {
         }
     }
     for f in [plain, b] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// An object file built by `cc` (`arm-none-eabi-gcc` or `clang`) from `src` with `flags`,
+/// without debug information: `.comment` identifies the compiler, nothing records the options.
+fn built(cc: &str, src: &Path, flags: &[&str]) -> PathBuf {
+    let obj = unique("o");
+    let mut cmd = Command::new(cc);
+    if cc == "clang" {
+        cmd.args(["--target=arm-none-eabi", "-Wno-unused-command-line-argument"]);
+    }
+    let out = cc_cache::output(
+        cmd.args(["-mthumb", "-g0", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    obj
+}
+
+fn options(o: &str) -> Option<Vec<String>> {
+    Some(o.split_whitespace().map(String::from).collect())
+}
+
+/// Of an identified compiler whose options the image does not record (no `-g`, clang without
+/// `-grecord-command-line`), the macros the options decide are not known: an `#if` that
+/// depends on one refuses the unit, with a message that names `--options`.  Given the
+/// options, they are as the compiler defines them; `-D` / `-U` decide them too.
+#[test]
+fn option_macros_of_a_build_whose_options_are_not_recorded() {
+    for src in [
+        "#ifdef __OPTIMIZE__\nint x;\n#endif\n",
+        "#ifndef __OPTIMIZE_SIZE__\nint x;\n#endif\n",
+        "#ifdef __NO_INLINE__\nint x;\n#endif\n",
+        "#if __STDC_VERSION__ >= 201112L\nint x;\n#endif\n",
+        "#if defined(__STDC_VERSION__)\nint x;\n#endif\n",
+        "#ifdef __STRICT_ANSI__\nint x;\n#endif\n",
+        "#if __STDC_HOSTED__\nint x;\n#endif\n",
+        "#ifdef __GNUC_STDC_INLINE__\nint x;\n#endif\n",
+        "#ifdef __FAST_MATH__\nint x;\n#endif\n",
+        "#if __FINITE_MATH_ONLY__\nint x;\n#endif\n",
+        "#ifdef __SSP_STRONG__\nint x;\n#endif\n",
+        "#ifdef __PIC__\nint x;\n#endif\n",
+        "#define V __STDC_VERSION__\n#if V < 199901L\nint x;\n#endif\n",
+    ] {
+        let Err(e) = text(src, &gcc()) else {
+            panic!("read without the options:\n{src}")
+        };
+        assert!(e.contains("--options"), "{src}: {e}");
+    }
+    // Not dependent on them, or decided by the source, -D or -U.
+    for src in [
+        "#if defined(__OPTIMIZE__) || 1\nint x;\n#endif\n",
+        "#define __OPTIMIZE__ 1\n#ifndef __OPTIMIZE__\n#error\n#endif\nint x;\n",
+        "#ifdef __GNUC__\nint x;\n#endif\n",
+        "#ifdef __CHAR_UNSIGNED__\nint x;\n#endif\n",
+    ] {
+        text(src, &gcc()).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+    let mut d = gcc();
+    d.defines = vec![("__OPTIMIZE__".into(), "1".into())];
+    d.undefines = vec!["__STRICT_ANSI__".into()];
+    d.std = Some(201112);
+    let srcs = [corpus("options.c")];
+    cverif::c::parse_files(&srcs, &d).expect("decided by -D, -U and -std");
+    let Err(e) = cverif::c::parse_files(&srcs, &gcc()) else {
+        panic!("options.c read without the options")
+    };
+    assert!(e.contains("__OPTIMIZE__") && e.contains("--options"), "{e}");
+    // Given: as GCC 13 defines them.
+    let given = |o: &str| {
+        let mut g = gcc();
+        g.command_line = options(o);
+        g
+    };
+    for (o, src) in [
+        (
+            "-Os",
+            "#if !defined(__OPTIMIZE__) || !defined(__OPTIMIZE_SIZE__) || defined(__NO_INLINE__)\n#error\n#endif\n",
+        ),
+        (
+            "-O0",
+            "#if defined(__OPTIMIZE__) || defined(__OPTIMIZE_SIZE__) || !defined(__NO_INLINE__)\n#error\n#endif\n",
+        ),
+        (
+            "",
+            "#if defined(__OPTIMIZE__) || __STDC_VERSION__ != 201710L || defined(__STRICT_ANSI__)\n#error\n#endif\n",
+        ),
+        (
+            "-O2 -fno-inline",
+            "#if !defined(__OPTIMIZE__) || !defined(__NO_INLINE__)\n#error\n#endif\n",
+        ),
+        (
+            "-std=c99",
+            "#if __STDC_VERSION__ != 199901L || !defined(__STRICT_ANSI__)\n#error\n#endif\n",
+        ),
+        (
+            "-std=gnu11",
+            "#if __STDC_VERSION__ != 201112L || defined(__STRICT_ANSI__)\n#error\n#endif\n",
+        ),
+        (
+            "-std=gnu89",
+            "#if defined(__STDC_VERSION__) || defined(__GNUC_STDC_INLINE__) || !defined(__GNUC_GNU_INLINE__)\n#error\n#endif\n",
+        ),
+        (
+            "-ansi",
+            "#if defined(__STDC_VERSION__) || !defined(__STRICT_ANSI__)\n#error\n#endif\n",
+        ),
+        ("-ffreestanding", "#if __STDC_HOSTED__ != 0\n#error\n#endif\n"),
+        (
+            "-ffast-math",
+            "#if !defined(__FAST_MATH__) || __FINITE_MATH_ONLY__ != 1 || !defined(__NO_MATH_ERRNO__)\n#error\n#endif\n",
+        ),
+        (
+            "-fstack-protector-strong",
+            "#if __SSP_STRONG__ != 3 || defined(__SSP__)\n#error\n#endif\n",
+        ),
+        ("-fPIE", "#if __PIC__ != 2 || __pie__ != 2\n#error\n#endif\n"),
+    ] {
+        text(&format!("{src}int x;\n"), &given(o)).unwrap_or_else(|e| panic!("{o}: {e}"));
+    }
+    // A unit built with -fsigned-char is refused (cverif's char is the ABI's, unsigned).
+    let Err(e) = text("int x;\n", &given("-Os -fsigned-char")) else {
+        panic!("-fsigned-char")
+    };
+    assert!(e.contains("-fsigned-char"), "{e}");
+    text("int x;\n", &given("-fsigned-char -funsigned-char")).expect("the last one wins");
+    // The core: not known without build attributes or --cpu.
+    for src in [
+        "#ifdef __ARM_FEATURE_DSP\nint x;\n#endif\n",
+        "#if __ARM_ARCH >= 7\nint x;\n#endif\n",
+        "#ifdef __thumb2__\nint x;\n#endif\n",
+        "#ifdef __SOFTFP__\nint x;\n#endif\n",
+    ] {
+        let Err(e) = text(src, &given("-Os")) else {
+            panic!("read without the core:\n{src}")
+        };
+        assert!(e.contains("--cpu"), "{src}: {e}");
+    }
+}
+
+/// The macros cverif derives from an image's build attributes and the options of the build
+/// are those the compiler defines: compared with `-dM -E` of GCC and clang (where installed)
+/// for every M-profile architecture, floating-point ABI and a few options.
+#[test]
+fn derived_macros_are_the_compilers() {
+    if !have_gcc() {
+        return;
+    }
+    let have_clang = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let empty = unique("c");
+    std::fs::write(&empty, "int x;\n").unwrap();
+    let cores: &[&str] = &[
+        "-mcpu=cortex-m0plus",
+        "-mcpu=cortex-m3",
+        "-mcpu=cortex-m4 -mfloat-abi=soft",
+        "-mcpu=cortex-m4 -mfloat-abi=softfp -mfpu=fpv4-sp-d16",
+        "-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16",
+        "-mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-sp-d16",
+        "-mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-d16",
+        "-mcpu=cortex-m23",
+        "-mcpu=cortex-m33 -mfloat-abi=soft",
+        "-mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16",
+        "-mcpu=cortex-m4 -mfloat-abi=soft -mno-unaligned-access",
+        "-march=armv8-m.main -mfloat-abi=soft",
+    ];
+    let opts: &[&str] = &[
+        "-Os",
+        "-O2 -std=c11",
+        "-O0 -std=gnu99 -ffreestanding",
+        "-Og -ffast-math -fPIC",
+        "-O1 -fshort-enums",
+    ];
+    let mut compared = 0;
+    for cc in ["arm-none-eabi-gcc", "clang"] {
+        if cc == "clang" && !have_clang {
+            eprintln!("no clang: GCC only");
+            continue;
+        }
+        for (k, core) in cores.iter().enumerate() {
+            let o = opts[k % opts.len()];
+            let flags: Vec<&str> = core.split_whitespace().chain(o.split_whitespace()).collect();
+            let obj = built(cc, &empty, &flags);
+            let image = load(&obj);
+            let target = cverif::c::target::Target::for_image(&image).with_command_line(&flags);
+            assert_ne!(target.compiler, Compiler::Unknown, "{cc} {core}");
+            // What cverif defines, after the predefined text.
+            let mut ours: std::collections::HashMap<String, String> = Default::default();
+            for line in target.predefines().lines() {
+                let mut w = line.splitn(3, ' ');
+                match (w.next(), w.next(), w.next()) {
+                    (Some("#define"), Some(n), v) => {
+                        ours.insert(n.to_string(), v.unwrap_or("").to_string());
+                    }
+                    (Some("#undef"), Some(n), _) => {
+                        ours.remove(n);
+                    }
+                    _ => {}
+                }
+            }
+            let undecided: Vec<&str> = target.undecided().iter().map(|u| u.0).collect();
+            let mut cmd = Command::new(cc);
+            if cc == "clang" {
+                cmd.arg("--target=arm-none-eabi");
+            }
+            let out = cmd
+                .args(["-mthumb", "-dM", "-E", "-xc", "/dev/null"])
+                .args(&flags)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let theirs: std::collections::HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| {
+                    let mut w = l.splitn(3, ' ');
+                    (w.next() == Some("#define"))
+                        .then(|| (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string()))
+                })
+                .collect();
+            // Every macro cverif decides from the options or the core (and so leaves out of
+            // the undecided ones): the compiler's.
+            let mut names: Vec<&str> = Vec::new();
+            let derived = [
+                "__OPTIMIZE__",
+                "__OPTIMIZE_SIZE__",
+                "__NO_INLINE__",
+                "__STDC_VERSION__",
+                "__STRICT_ANSI__",
+                "__STDC_HOSTED__",
+                "__GNUC_STDC_INLINE__",
+                "__GNUC_GNU_INLINE__",
+                "__FAST_MATH__",
+                "__FINITE_MATH_ONLY__",
+                "__NO_MATH_ERRNO__",
+                "__SSP__",
+                "__SSP_STRONG__",
+                "__PIC__",
+                "__pic__",
+                "__PIE__",
+                "__pie__",
+                "__CHAR_UNSIGNED__",
+                "__thumb2__",
+                "__APCS_32__",
+                "__THUMBEL__",
+                "__THUMB_INTERWORK__",
+                "__VFP_FP__",
+                "__ARM_SIZEOF_WCHAR_T",
+                "__GCC_ATOMIC_LLONG_LOCK_FREE",
+                "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL",
+            ];
+            names.extend(derived);
+            names.extend(theirs.keys().map(String::as_str).filter(|n| {
+                n.starts_with("__ARM_")
+                    || n.starts_with("__GCC_ATOMIC")
+                    || n.starts_with("__GCC_HAVE_SYNC")
+                    || n.starts_with("__FP_FAST")
+                    || *n == "__SOFTFP__"
+                    || *n == "__GCC_ASM_FLAG_OUTPUTS__"
+            }));
+            names.extend(
+                ours.keys()
+                    .map(String::as_str)
+                    .filter(|n| n.starts_with("__ARM_") || n.starts_with("__FP_FAST")),
+            );
+            names.sort();
+            names.dedup();
+            // (cverif's fixed predefined text has these, not the target's.)
+            names.retain(|n| !matches!(*n, "__arm__" | "__ARMEL__" | "__ARM_EABI__" | "__thumb__"));
+            for n in names {
+                if undecided.contains(&n) {
+                    continue;
+                }
+                let norm = |v: Option<&String>| {
+                    v.map(|v| {
+                        let v = v.trim().trim_end_matches('L');
+                        match v.strip_prefix("0x") {
+                            Some(h) => u64::from_str_radix(h, 16).map_or(v.to_string(), |n| n.to_string()),
+                            None if v == "'M'" => "77".to_string(),
+                            None => v.to_string(),
+                        }
+                    })
+                };
+                assert_eq!(norm(ours.get(n)), norm(theirs.get(n)), "{n}: {cc} {}", flags.join(" "));
+                compared += 1;
+            }
+            // Of these builds (attributes, options given), only what cverif does not tabulate
+            // is undecided.
+            for u in &undecided {
+                assert!(
+                    matches!(*u, "__ARM_ACLE"),
+                    "{u} undecided for {cc} {}: {:?}",
+                    flags.join(" "),
+                    target.undecided()
+                );
+            }
+            let _ = std::fs::remove_file(obj);
+        }
+    }
+    assert!(compared > 100);
+    let _ = std::fs::remove_file(empty);
+}
+
+/// Mutant: a binary of the branches cverif used to assume where the image records no options
+/// (optimising, C17, GNU C) for code that chooses by `__OPTIMIZE__`, `__STDC_VERSION__` and
+/// `__STRICT_ANSI__`, in an image GCC built without `-g`.  It was proved, although the build
+/// it stands for may have been `-O0 -std=c99`, of which it is not the code.  Now the unit is
+/// refused; with `--options`, GCC's own binary of those options is proved and the mutant is a
+/// difference.
+#[test]
+fn unrecorded_options_do_not_prove_the_guessed_branch() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("options.c");
+    let core = ["-mcpu=cortex-m4"];
+    let mutant = built(
+        "arm-none-eabi-gcc",
+        &corpus("options_guess.c"),
+        &[&core[..], &["-O0"]].concat(),
+    );
+    let real = built("arm-none-eabi-gcc", &src, &[&core[..], &["-O0", "-std=c99"]].concat());
+    let (mutant_image, real_image) = (load(&mutant), load(&real));
+    assert!(matches!(
+        cverif::c::target::Target::for_image(&mutant_image).compiler,
+        Compiler::Gcc(..)
+    ));
+    let none = cverif::c::Options::default();
+    for image in [&mutant_image, &real_image] {
+        let e = check(image, &src, &none).expect_err("options.c is refused");
+        assert!(e.contains("__OPTIMIZE__") && e.contains("--options"), "{e}");
+    }
+    // Read as cverif used to read it, the mutant is proved: what was wrong.
+    let mut old = none.clone();
+    old.defines = vec![
+        ("__OPTIMIZE__".into(), "1".into()),
+        ("__STDC_VERSION__".into(), "201710L".into()),
+    ];
+    old.undefines = vec!["__STRICT_ANSI__".into()];
+    let r = check(&mutant_image, &src, &old).unwrap();
+    assert!(
+        r.funcs.len() == 3 && r.funcs.iter().all(|f| f.status == Status::Proved),
+        "{}",
+        describe(&r)
+    );
+    let mut given = none.clone();
+    given.command_line = options("-O0 -std=c99");
+    let r = check(&real_image, &src, &given).unwrap();
+    assert!(
+        r.funcs.len() == 3 && r.funcs.iter().all(|f| f.status == Status::Proved),
+        "GCC's binary\n{}",
+        describe(&r)
+    );
+    let r = check(&mutant_image, &src, &given).unwrap();
+    assert_eq!(r.funcs.len(), 3, "{}", describe(&r));
+    for f in &r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "mutant\n{}", describe(&r));
+    }
+    // The command line: --options, and the run names the assumption.
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&real)
+        .arg(&src)
+        .args(["-j", "2", "--options", "-O0 -std=c99"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("assumptions:     options (every unit whose options the image does not record was compiled with -O0 -std=c99"), "{stdout}");
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&real)
+        .arg(&src)
+        .args(["-j", "2"])
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(all.contains("--options"), "{all}");
+    for f in [mutant, real] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// A unit whose debug information records its options is read with them, also where other
+/// units of the image record others; one that records `-fsigned-char` is refused.
+#[test]
+fn recorded_options_decide_the_macros() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("options.c");
+    for (flags, expect) in [
+        (
+            &["-O2", "-std=gnu11"][..],
+            [Status::Proved, Status::Proved, Status::Proved],
+        ),
+        (
+            &["-O0", "-std=c99"][..],
+            [Status::Proved, Status::Proved, Status::Proved],
+        ),
+    ] {
+        let obj = built(
+            "arm-none-eabi-gcc",
+            &src,
+            &[&["-mcpu=cortex-m4", "-g"][..], flags].concat(),
+        );
+        let r = check(&load(&obj), &src, &cverif::c::Options::default()).unwrap();
+        assert_eq!(r.funcs.len(), 3, "{}", describe(&r));
+        for (f, e) in r.funcs.iter().zip(expect) {
+            assert_eq!(f.status, e, "{flags:?}\n{}", describe(&r));
+        }
+        let _ = std::fs::remove_file(obj);
+    }
+    // Recorded options come before --options, which is for units that record none.
+    let obj = built(
+        "arm-none-eabi-gcc",
+        &src,
+        &["-mcpu=cortex-m4", "-g", "-O2", "-std=gnu11"],
+    );
+    let mut other = cverif::c::Options::default();
+    other.command_line = options("-O0 -std=c99");
+    let r = check(&load(&obj), &src, &other).unwrap();
+    assert!(
+        r.funcs.len() == 3 && r.funcs.iter().all(|f| f.status == Status::Proved),
+        "{}",
+        describe(&r)
+    );
+    let obj = built(
+        "arm-none-eabi-gcc",
+        &src,
+        &["-mcpu=cortex-m4", "-g", "-O2", "-fsigned-char"],
+    );
+    let e = check(&load(&obj), &src, &cverif::c::Options::default()).expect_err("-fsigned-char");
+    assert!(e.contains("-fsigned-char"), "{e}");
+    let _ = std::fs::remove_file(obj);
+}
+
+/// A source file whose compile unit the debug information does not name (built without `-g`,
+/// or one the link left out) is not read with the options other units record: an `#if` that
+/// depends on them refuses it, unless `--options` gives them.  Units that fail so are left
+/// out together, in one round.
+#[test]
+fn unit_the_debug_information_does_not_name() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = unique("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.c");
+    std::fs::write(&a, "int a(int x) { return x + 2; }\n").unwrap();
+    let b = dir.join("b.c");
+    std::fs::write(&b, std::fs::read_to_string(corpus("options.c")).unwrap()).unwrap();
+    let left_out = dir.join("left_out.c");
+    std::fs::write(
+        &left_out,
+        "#ifdef __OPTIMIZE__\nint unused(int x) { return x; }\n#else\nint unused(int x) { return -x; }\n#endif\n",
+    )
+    .unwrap();
+    let oa = built("arm-none-eabi-gcc", &a, &["-mcpu=cortex-m4", "-g", "-O2", "-std=gnu11"]);
+    // b.c without debug information, at -O0: the image records nothing of its options.
+    let ob = built("arm-none-eabi-gcc", &b, &["-mcpu=cortex-m4", "-O0", "-std=c99"]);
+    let both = unique("o");
+    let out = Command::new("arm-none-eabi-ld")
+        .arg("-r")
+        .arg("-o")
+        .arg(&both)
+        .arg(&oa)
+        .arg(&ob)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = load(&both);
+    let copts = cverif::c::Options::default().with_target(&image);
+    for src in [&b, &left_out] {
+        let Err(e) = cverif::c::parse_files(&[a.clone(), src.clone()], &copts) else {
+            panic!("{} read with a.c's options", src.display())
+        };
+        assert!(e.contains("--options"), "{e}");
+    }
+    let (prog, skipped) = cverif::c::parse_files_lenient(&[a.clone(), b.clone(), left_out.clone()], &copts).unwrap();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(prog.funcs.iter().any(|f| &*f.name == "a"));
+    // Given: b.c's code is what -O0 -std=c99 makes of it, a.c is read with its records.
+    let mut given = cverif::c::Options::default();
+    given.command_line = options("-O0 -std=c99");
+    let prog = cverif::c::parse_files(&[a.clone(), b.clone(), left_out.clone()], &given.with_target(&image)).unwrap();
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    let r = verify(&prog, &image, &opts);
+    assert!(
+        r.funcs.len() == 4 && r.funcs.iter().all(|f| f.status == Status::Proved),
+        "{}",
+        describe(&r)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    for f in [oa, ob, both] {
         let _ = std::fs::remove_file(f);
     }
 }

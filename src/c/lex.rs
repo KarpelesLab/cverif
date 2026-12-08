@@ -430,6 +430,9 @@ pub struct Preprocessor {
     /// The include directories are all the compiler had: a header `__has_include` does
     /// not find in them does not exist (see [`Preprocessor::set_include_paths_complete`]).
     include_paths_complete: bool,
+    /// Predefined macros whose definition is not known, with what would decide it (see
+    /// [`Preprocessor::set_target_queries`]).
+    undecided: HashMap<&'static str, &'static str>,
 }
 
 /// Macros whose definition depends on which compiler built the unit (`__GNUC__`,
@@ -772,10 +775,17 @@ impl Preprocessor {
             queries: super::target::Target::default(),
             settled: Default::default(),
             include_paths_complete: false,
+            undecided: HashMap::new(),
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
         text.push_str(target);
+        let toks = tokenize(&text, 0)?;
+        pp.run(toks.into(), true, None)?;
+        // (What the predefined text leaves undefined, it does not decide: a macro the target
+        // does not know is left out of it, see `set_target_queries`.  -D and -U do decide.)
+        pp.settled.clear();
+        let mut text = String::new();
         for (k, v) in defines {
             match v {
                 Some(v) => text.push_str(&format!("#define {k} {v}\n")),
@@ -797,8 +807,13 @@ impl Preprocessor {
     /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
     /// like as the compiler of `target` does (see `c::has`); by default as an unidentified
     /// compiler, which has none of them and whose queries are refused.
+    ///
+    /// Also take the target's [`undecided`](super::target::Target::undecided) macros, those
+    /// whose definition the image does not tell (the build's options not recorded): `target`
+    /// is the one whose `predefines` this preprocessor was made with.
     pub fn set_target_queries(&mut self, target: &super::target::Target) {
         self.queries = target.clone();
+        self.undecided = target.undecided().into_iter().collect();
     }
 
     /// The include directories are all the compiler searched (its own system directories
@@ -1538,9 +1553,11 @@ impl Preprocessor {
     /// `id` is not defined here, but whether the compiler would define it is not known: it
     /// is one of the [`COMPILER_MACROS`], the compiler is not identified, and nothing decided
     /// the name.
+    /// Also one of the target's [`undecided`](super::target::Target::undecided) macros, which
+    /// the build's options or its core decide where nothing records them.
     fn compiler_dependent(&self, id: &str) -> bool {
-        self.queries.compiler == super::target::Compiler::Unknown
-            && COMPILER_MACROS.contains(&id)
+        ((self.queries.compiler == super::target::Compiler::Unknown && COMPILER_MACROS.contains(&id))
+            || self.undecided.contains_key(id))
             && !self.macros.contains_key(id)
             && !self.settled.contains(id)
     }
@@ -1548,12 +1565,15 @@ impl Preprocessor {
     /// Why whether `id` is defined is not known (to complete "cverif does not know whether").
     fn why_undecided(&self, id: &str) -> String {
         if self.queries.compiler == super::target::Compiler::Unknown
-            && (super::has::is_query(id) || self.compiler_dependent(id))
+            && (super::has::is_query(id) || (COMPILER_MACROS.contains(&id) && self.compiler_dependent(id)))
         {
             return format!(
                 "the compiler defines {id}: the image does not identify the compiler (name it with \
                  --compiler gcc-X.Y.Z or clang-X.Y.Z, or decide {id} with -D or -U)"
             );
+        }
+        if let Some(why) = self.undecided.get(id).filter(|_| self.compiler_dependent(id)) {
+            return format!("the compiler defines {id} (or with which value): {why}; or decide {id} with -D or -U");
         }
         format!("the compiler defines {id}")
     }

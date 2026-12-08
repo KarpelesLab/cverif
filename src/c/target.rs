@@ -77,7 +77,143 @@ pub struct Target {
     /// with one, `Some(false)` when units record their flags and none was, None when none
     /// records its flags (what `__has_feature(address_sanitizer)` says depends on it).
     pub sanitize: Option<bool>,
+    /// Whether `stdc_version` is known: recorded (`-std=`, or the language GCC names in its
+    /// producer string), given to cverif, or the compiler's default where the unit's options
+    /// are known.  `stdc_version` None is then a standard without `__STDC_VERSION__` (C89).
+    pub std_known: bool,
+    /// Whether `strict_ansi` is known (the unit's options are, or `-std=` was given).
+    pub strict_ansi_known: bool,
+    /// `__STDC_HOSTED__`: `-ffreestanding` (`Some(false)`) or not, where the unit's options are
+    /// known or cverif was told; None where not known.  (`hosted` is what the verifier assumes
+    /// of library functions, which `-fno-builtin` also turns off.)
+    pub stdc_hosted: Option<bool>,
+    /// What the rest of the unit's options say (`-fno-inline`, `-ffast-math`,
+    /// `-fstack-protector`, `-fpic`, `-fsigned-char`, `-mfloat-abi=`, `-mno-unaligned-access`,
+    /// `+nodsp`), where its options are known: recorded or given to cverif.  None where not.
+    pub flags: Option<Flags>,
+    /// The DSP extension (`__ARM_FEATURE_DSP`), as the build attributes or `--cpu` say; None
+    /// where not known.
+    pub dsp: Option<bool>,
+    /// The floating-point unit the code may use (`__ARM_FP`, `__SOFTFP__`): `Absent` when the
+    /// build attributes record no FP architecture (every unit was built for the soft-float
+    /// ABI); None or `Unknown` where nothing says.
+    pub fpu: Option<crate::thumb::arch::Fpu>,
+    /// Unaligned accesses allowed (`__ARM_FEATURE_UNALIGNED`; `Tag_CPU_unaligned_access`,
+    /// which `-mno-unaligned-access` clears); None where not known.
+    pub unaligned_access: Option<bool>,
+    /// Enumerations take the smallest type that fits (`__ARM_SIZEOF_MINIMAL_ENUM`), as the
+    /// build attributes record; None where not known.
+    pub short_enums: Option<bool>,
 }
+
+/// What a unit's command-line options say beyond optimisation and the standard: the options
+/// that change predefined macros.  Each is the last of its kind given (or the default).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Flags {
+    /// `-fno-inline` (`__NO_INLINE__` even when optimising).
+    pub no_inline: bool,
+    /// `-fgnu89-inline` (`Some(true)`) or `-fno-gnu89-inline`.
+    pub gnu89_inline: Option<bool>,
+    /// `-ffast-math` or `-Ofast`, not undone (`__FAST_MATH__`).
+    pub fast_math: bool,
+    /// `-ffinite-math-only` (`__FINITE_MATH_ONLY__` 1).
+    pub finite_math: bool,
+    /// `-fno-math-errno` (`__NO_MATH_ERRNO__`).
+    pub no_math_errno: bool,
+    /// `-fstack-protector` (1), `-all` (2), `-strong` (3), `-explicit` (4); 0 for none.
+    pub stack_protector: u8,
+    /// `-fpic` (1) or `-fPIC` (2), also set by `-fpie` / `-fPIE`; 0 for none.
+    pub pic: u8,
+    /// `-fpie` or `-fPIE`.
+    pub pie: bool,
+    /// `-fsigned-char`: plain `char` is signed, against the ABI (which cverif does not model).
+    pub signed_char: bool,
+    /// `-mfloat-abi=`: "soft", "softfp" or "hard".
+    pub float_abi: Option<String>,
+    /// `-munaligned-access` (`Some(true)`) or `-mno-unaligned-access`.
+    pub unaligned: Option<bool>,
+    /// The last `-mcpu=` or `-march=` names `+nodsp` (`Some(false)`) or `+dsp`.
+    pub dsp: Option<bool>,
+}
+
+impl Flags {
+    /// Read the options `args` (only those that start with `-` matter), in order.
+    pub fn parse<S: AsRef<str>>(args: &[S]) -> Flags {
+        let mut f = Flags::default();
+        for a in args.iter().map(AsRef::as_ref) {
+            match a {
+                "-fno-inline" => f.no_inline = true,
+                "-finline" => f.no_inline = false,
+                "-fgnu89-inline" => f.gnu89_inline = Some(true),
+                "-fno-gnu89-inline" => f.gnu89_inline = Some(false),
+                "-ffast-math" | "-Ofast" => (f.fast_math, f.finite_math, f.no_math_errno) = (true, true, true),
+                "-fno-fast-math" => (f.fast_math, f.finite_math, f.no_math_errno) = (false, false, false),
+                "-ffinite-math-only" => f.finite_math = true,
+                "-fno-finite-math-only" => (f.finite_math, f.fast_math) = (false, false),
+                "-fno-math-errno" => f.no_math_errno = true,
+                "-fmath-errno" => (f.no_math_errno, f.fast_math) = (false, false),
+                "-fno-unsafe-math-optimizations"
+                | "-fsigned-zeros"
+                | "-ftrapping-math"
+                | "-frounding-math"
+                | "-fsignaling-nans"
+                | "-fno-associative-math"
+                | "-fno-reciprocal-math" => f.fast_math = false,
+                "-fstack-protector" => f.stack_protector = 1,
+                "-fstack-protector-all" => f.stack_protector = 2,
+                "-fstack-protector-strong" => f.stack_protector = 3,
+                "-fstack-protector-explicit" => f.stack_protector = 4,
+                "-fno-stack-protector" => f.stack_protector = 0,
+                "-fpic" => (f.pic, f.pie) = (1, false),
+                "-fPIC" => (f.pic, f.pie) = (2, false),
+                "-fpie" => (f.pic, f.pie) = (1, true),
+                "-fPIE" => (f.pic, f.pie) = (2, true),
+                "-fno-pic" | "-fno-PIC" | "-fno-pie" | "-fno-PIE" => (f.pic, f.pie) = (0, false),
+                "-fsigned-char" | "-fno-unsigned-char" => f.signed_char = true,
+                "-funsigned-char" | "-fno-signed-char" => f.signed_char = false,
+                "-munaligned-access" => f.unaligned = Some(true),
+                "-mno-unaligned-access" => f.unaligned = Some(false),
+                _ => {
+                    if let Some(v) = a.strip_prefix("-mfloat-abi=") {
+                        f.float_abi = Some(v.to_string());
+                    } else if let Some(v) = a.strip_prefix("-mcpu=").or_else(|| a.strip_prefix("-march=")) {
+                        f.dsp = if v.contains("+nodsp") {
+                            Some(false)
+                        } else if v.contains("+dsp") {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+        }
+        f
+    }
+}
+
+/// What a predefined macro is, for a target: defined with a value, not defined, or not known
+/// (with what decides it, for the message that refuses an `#if` that depends on it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Def {
+    Val(String),
+    Undef,
+    Unknown(&'static str),
+}
+
+fn val(v: impl std::fmt::Display) -> Def {
+    Def::Val(v.to_string())
+}
+
+fn flag(on: bool) -> Def {
+    if on { val(1) } else { Def::Undef }
+}
+
+/// The macros [`Target::option_macros`] and [`Target::arm_macros`] decide: also what
+/// [`Target::undecided`] may name.
+const OPTION_HINT: &str = "the image does not record the unit's options (no -g, or clang without \
+                           -grecord-command-line): give them with --options, e.g. --options \"-Os -std=gnu11\"";
 
 impl Target {
     /// What the source was read as, for the report: the image's own records decide which
@@ -100,7 +236,7 @@ impl Target {
             Some(false) => s.push_str(", not optimising"),
             Some(true) if self.optimize_size => s.push_str(", optimising for size"),
             Some(true) => s.push_str(", optimising"),
-            None => {}
+            None => s.push_str(", options not recorded (an #if that depends on them is refused: --options)"),
         }
         if let Some(v) = self.stdc_version {
             s.push_str(&format!(", __STDC_VERSION__ {v}"));
@@ -122,8 +258,9 @@ impl Target {
     /// The value of `__ARM_FEATURE_CMSE`, as GCC and clang predefine it: 1 for every ARMv8-M
     /// core (Baseline, Mainline, v8.1-M), 3 when the unit was also built with `-mcmse`; not
     /// defined for older cores.  Whether a unit was built with `-mcmse` is known only from its
-    /// recorded flags (the producer string of `-g`, or `-grecord-gcc-switches`): without them
-    /// it is read as built without, and `-D__ARM_FEATURE_CMSE=3` says otherwise.
+    /// recorded flags (the producer string of `-g`, or `-grecord-gcc-switches`) or its options
+    /// as given: without them this says 1, but the predefined macro is not known (see
+    /// `arm_macros`).
     pub fn feature_cmse(&self) -> Option<u32> {
         let v8m = matches!(
             self.arch.as_deref(),
@@ -136,7 +273,6 @@ impl Target {
 /// Macros every ARM bare-metal compiler defines the same way, with GCC's choice of types.
 const COMMON: &str = "\
 #define __APCS_32__ 1\n\
-#define __ARM_32BIT_STATE 1\n\
 #define __ARM_SIZEOF_WCHAR_T 4\n\
 #define __ATOMIC_ACQUIRE 2\n\
 #define __ATOMIC_ACQ_REL 4\n\
@@ -162,7 +298,6 @@ const COMMON: &str = "\
 #define __DBL_NORM_MAX__ ((double)1.7976931348623157e+308L)\n\
 #define __DECIMAL_DIG__ 17\n\
 #define __ELF__ 1\n\
-#define __FINITE_MATH_ONLY__ 0\n\
 #define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__\n\
 #define __FLT_DECIMAL_DIG__ 9\n\
 #define __FLT_DENORM_MIN__ 1.4012984643248171e-45F\n\
@@ -179,21 +314,8 @@ const COMMON: &str = "\
 #define __FLT_MIN__ 1.1754943508222875e-38F\n\
 #define __FLT_NORM_MAX__ 3.4028234663852886e+38F\n\
 #define __FLT_RADIX__ 2\n\
-#define __GCC_ATOMIC_BOOL_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_CHAR_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_INT_LOCK_FREE 2\n\
 #define __GCC_ATOMIC_LLONG_LOCK_FREE 1\n\
-#define __GCC_ATOMIC_LONG_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_POINTER_LOCK_FREE 2\n\
-#define __GCC_ATOMIC_SHORT_LOCK_FREE 2\n\
 #define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n\
-#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2\n\
-#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1\n\
-#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1\n\
-#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1\n\
 #define __GCC_IEC_559 0\n\
 #define __GCC_IEC_559_COMPLEX 0\n\
 #define __GXX_ABI_VERSION 1021\n\
@@ -417,19 +539,32 @@ impl Target {
             );
         }
         t.thumb1 = matches!(t.arch.as_deref(), Some("v6-M" | "v6S-M" | "v8-M.baseline"));
+        // What the core and its floating-point unit make the compiler predefine: from the
+        // build attributes (or `--cpu` / `--fpu`).  A linked image's attributes are those of
+        // its units merged: a unit whose own options are recorded says otherwise where they do
+        // (`-mfloat-abi=soft`, `-mno-unaligned-access`, `+nodsp`).
+        if image.profile.arch.is_some() {
+            t.dsp = Some(image.profile.dsp);
+            t.fpu = Some(image.profile.fpu);
+        }
+        if image.profile.source == "build attributes" {
+            t.unaligned_access =
+                Some(crate::image::aeabi_attribute(&image.meta.attributes, 34).is_some_and(|v| v != 0));
+        }
+        t.short_enums = image.short_enums;
         t
     }
 
     /// What producer strings say about the options of the build: optimisation, `-std=` (or
     /// the language GCC names), `-ffreestanding`.  With several producers (several units),
-    /// the last optimisation and standard recorded win, and the build is freestanding only
-    /// if every unit that records its flags was built that way.
+    /// what the options of the units say is known only where they all say the same (each
+    /// unit's own is in `for_unit`); the build is freestanding (for the verifier's library
+    /// contracts) only if every unit that records its flags was built that way.
     fn apply_records(&mut self, producers: &[&str]) {
         let flags: Vec<&str> = (producers.iter())
             .filter(|p| p.contains(" -"))
             .flat_map(|p| p.split_whitespace())
             .collect();
-        let mut std = None;
         // (A unit's own records replace the image's: one that records its flags without
         // `-ffp-contract=` was built with the default.)
         if !flags.is_empty() {
@@ -440,20 +575,6 @@ impl Target {
                 self.fp_contract_flag = super::FpContract::parse(v).or(self.fp_contract_flag);
             } else if *f == "-ffast-math" || *f == "-Ofast" {
                 self.fp_contract_flag = Some(super::FpContract::Fast);
-            }
-            match *f {
-                "-O0" => self.optimize = Some(false),
-                "-Os" | "-Oz" => (self.optimize, self.optimize_size) = (Some(true), true),
-                "-O" | "-O1" | "-O2" | "-O3" | "-Og" | "-Ofast" => {
-                    (self.optimize, self.optimize_size) = (Some(true), false)
-                }
-                _ => {}
-            }
-            if let Some(s) = f.strip_prefix("-std=") {
-                std = stdc_version(s.trim_start_matches("gnu").trim_start_matches('c'));
-                self.strict_ansi = s.starts_with('c') || s.starts_with("iso");
-            } else if *f == "-ansi" {
-                self.strict_ansi = true;
             }
         }
         // (One producer string is not known to be the one of the unit being read.)
@@ -476,21 +597,46 @@ impl Target {
         if let Some(first) = inits.next() {
             self.auto_var_init = inits.all(|i| i == first).then_some(first);
         }
-        // `-mcmse`, as `-ffreestanding`: only if every unit that records its flags has it.
-        let mut recorded = producers.iter().filter(|p| p.contains(" -"));
+        // `-mcmse`: known where every unit records its flags and they agree (a unit that
+        // records none may have been built either way).
+        // (`.comment`'s "GCC: (...) 13.2.1" names the compiler of some object, not a unit.)
+        let units: Vec<&str> = producers.iter().copied().filter(|p| !p.starts_with("GCC: ")).collect();
+        let cmse = |p: &&str| p.split_whitespace().any(|f| f == "-mcmse");
+        let all_recorded = !units.is_empty() && units.iter().all(|p| p.contains(" -"));
+        self.cmse = (all_recorded && units.iter().all(cmse) == units.iter().any(cmse)).then(|| units.iter().all(cmse));
         if !flags.is_empty() {
-            self.cmse = Some(recorded.all(|p| p.split_whitespace().any(|f| f == "-mcmse")));
             self.sanitize = Some(flags.iter().any(|f| f.starts_with("-fsanitize=")));
         }
-        // GCC names the language in the producer string even without -std: "GNU C99 ...".
-        let std = std.or_else(|| {
-            (producers.iter())
-                .find_map(|p| p.strip_prefix("GNU C"))
-                .and_then(|r| stdc_version(r.split(' ').next().unwrap_or("")))
-        });
-        if std.is_some() {
-            self.stdc_version = std;
-        }
+        // The options that decide predefined macros: each producer's reading, kept where
+        // every producer reads the same (otherwise a unit not matched to its own producer
+        // could be read with another unit's options).
+        let mut readings = units.iter().map(|p| Reading::of_producer(p, self.compiler));
+        let first = readings.next();
+        let agreed = match first {
+            Some(r) if readings.all(|o| o == r) => r,
+            _ => Reading::default(),
+        };
+        agreed.apply(self);
+    }
+
+    /// The options of a unit's command line `args` (as given to cverif with `--options`, or in
+    /// a compilation database), in place of what its records say: the predefined macros they
+    /// decide are then known (the compiler's defaults for what they do not say).
+    pub fn with_command_line<S: AsRef<str>>(&self, args: &[S]) -> Target {
+        let mut t = self.clone();
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        Reading::of_flags(&args, None, t.compiler).apply(&mut t);
+        t.cmse = Some(args.contains(&"-mcmse"));
+        t
+    }
+
+    /// Nothing is known of the unit's options (its compile unit is not found in the debug
+    /// information: the image-wide records are other units').
+    pub fn without_records(&self) -> Target {
+        let mut t = self.clone();
+        Reading::default().apply(&mut t);
+        t.cmse = None;
+        t
     }
 
     /// This (image-wide) target for one translation unit whose own compile unit records
@@ -566,7 +712,6 @@ impl Target {
                 def("__GNUC_MINOR__", &b);
                 def("__GNUC_PATCHLEVEL__", &c);
                 def("__VERSION__", &format_args!("\"{a}.{b}.{c}\""));
-                def("__GNUC_STDC_INLINE__", &1);
                 def("__INT32_TYPE__", &"long int");
                 def("__UINT32_TYPE__", &"long unsigned int");
             }
@@ -580,7 +725,6 @@ impl Target {
                 def("__GNUC__", &4);
                 def("__GNUC_MINOR__", &2);
                 def("__GNUC_PATCHLEVEL__", &1);
-                def("__GNUC_STDC_INLINE__", &1);
             }
             Compiler::Unknown => {}
         }
@@ -590,66 +734,518 @@ impl Target {
                 let _ = writeln!(o, "#undef {name}\n{line}");
             }
         }
-        let mut def = |name: &str, value: &dyn std::fmt::Display| {
-            let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
-        };
-        if self.optimize != Some(false) && self.compiler != Compiler::Unknown {
-            def("__OPTIMIZE__", &1);
-            if self.optimize_size {
-                def("__OPTIMIZE_SIZE__", &1);
+        // What the unit's options and its core decide: as the compiler defines them, not
+        // defined, or (where nothing says) not defined here and named by `undecided`, so that
+        // an #if that depends on one is refused rather than read one way.
+        for (name, d) in self.option_macros().into_iter().chain(self.arm_macros()) {
+            match d {
+                Def::Val(v) => {
+                    let _ = writeln!(o, "#undef {name}\n#define {name} {v}");
+                }
+                Def::Undef | Def::Unknown(_) => {
+                    let _ = writeln!(o, "#undef {name}");
+                }
             }
-        }
-        if let Some(v) = self.stdc_version {
-            def("__STDC_VERSION__", &format_args!("{v}L"));
-        }
-        // A compiler is hosted unless told `-ffreestanding`: also when nothing is recorded
-        // (a raw image), as the verifier then assumes too.
-        def("__STDC_HOSTED__", &((self.hosted != Some(false)) as u32));
-        if self.strict_ansi {
-            def("__STRICT_ANSI__", &1);
-        }
-        if self.hard_float {
-            def("__ARM_PCS_VFP", &1);
-        } else {
-            def("__SOFTFP__", &1);
-            def("__ARM_PCS", &1);
-        }
-        def("__ARM_ARCH_PROFILE", &77);
-        if self.thumb1 {
-            let _ = writeln!(o, "#undef __thumb2__");
-        }
-        let mut def = |name: &str, value: &dyn std::fmt::Display| {
-            let _ = writeln!(o, "#undef {name}\n#define {name} {value}");
-        };
-        def("__ARM_ARCH_ISA_THUMB", &(if self.thumb1 { 1 } else { 2 }));
-        match self.arch.as_deref() {
-            Some("v6-M" | "v6S-M") => {
-                def("__ARM_ARCH", &6);
-                def("__ARM_ARCH_6M__", &1);
-            }
-            Some("v7") => {
-                def("__ARM_ARCH", &7);
-                def("__ARM_ARCH_7M__", &1);
-            }
-            Some("v7E-M") => {
-                def("__ARM_ARCH", &7);
-                def("__ARM_ARCH_7EM__", &1);
-            }
-            Some("v8-M.baseline") => {
-                def("__ARM_ARCH", &8);
-                def("__ARM_ARCH_8M_BASE__", &1);
-            }
-            Some("v8-M.mainline" | "v8.1-M.mainline") => {
-                def("__ARM_ARCH", &8);
-                def("__ARM_ARCH_8M_MAIN__", &1);
-            }
-            _ => {}
-        }
-        if let Some(v) = self.feature_cmse() {
-            def("__ARM_FEATURE_CMSE", &v);
         }
         o
     }
+
+    /// The predefined macros of this target whose definition is not known, each with what
+    /// would decide it (the options to give cverif): an `#if` whose value depends on one is
+    /// refused.  (Those that name the compiler, of an unidentified one, are
+    /// `lex::COMPILER_MACROS`.)
+    pub fn undecided(&self) -> Vec<(&'static str, &'static str)> {
+        (self.option_macros().into_iter().chain(self.arm_macros()))
+            .filter_map(|(n, d)| match d {
+                Def::Unknown(why) => Some((n, why)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The macros the unit's options decide (optimisation, the standard, `-ffreestanding`,
+    /// `-fno-inline`, `-ffast-math`, `-fstack-protector`, `-fpic`, `-fsigned-char`), as GCC and
+    /// clang define them (checked against GCC 16 and clang 22).  Where the options are not
+    /// known (not recorded, not given), they are unknown: reading `#ifdef __OPTIMIZE__` or
+    /// `#if __STDC_VERSION__ >= 201112L` one way would verify the binary against a branch the
+    /// compiler may not have taken.  Of a compiler not identified, those only GCC-like
+    /// compilers define are unknown whatever the options say.
+    fn option_macros(&self) -> Vec<(&'static str, Def)> {
+        let gnu = self.compiler != Compiler::Unknown;
+        let clang = matches!(self.compiler, Compiler::Clang(..));
+        let hint = OPTION_HINT;
+        let compiler_hint = "the image does not identify the compiler: name it with --compiler";
+        let mut v = Vec::new();
+        // Of an unidentified compiler, what the GNU extensions are is not known.
+        let gnu_only = |d: Def| if gnu { d } else { Def::Unknown(compiler_hint) };
+        let opt = |d: &dyn Fn(bool) -> Def| match self.optimize {
+            None => Def::Unknown(hint),
+            Some(on) => gnu_only(d(on)),
+        };
+        v.push(("__OPTIMIZE__", opt(&|on| flag(on))));
+        v.push(("__OPTIMIZE_SIZE__", opt(&|on| flag(on && self.optimize_size))));
+        let no_inline = self.flags.as_ref().is_some_and(|f| f.no_inline);
+        v.push((
+            "__NO_INLINE__",
+            if self.flags.is_none() {
+                Def::Unknown(hint)
+            } else {
+                opt(&|on| flag(!on || no_inline))
+            },
+        ));
+        v.push((
+            "__STDC_VERSION__",
+            match (self.std_known, self.stdc_version) {
+                (false, _) => Def::Unknown(hint),
+                (true, Some(n)) => Def::Val(format!("{n}L")),
+                (true, None) => Def::Undef,
+            },
+        ));
+        v.push((
+            "__STRICT_ANSI__",
+            if self.strict_ansi_known {
+                gnu_only(flag(self.strict_ansi))
+            } else {
+                Def::Unknown(hint)
+            },
+        ));
+        v.push((
+            "__STDC_HOSTED__",
+            match self.stdc_hosted {
+                Some(h) => val(h as u32),
+                None => Def::Unknown(hint),
+            },
+        ));
+        // `inline` as C99 has it, or as GNU C89 did (`-std=gnu89`, `-fgnu89-inline`).
+        let (stdc_inline, gnu_inline) = match &self.flags {
+            Some(f) if self.std_known && gnu => {
+                let g = f.gnu89_inline.unwrap_or(self.stdc_version.is_none());
+                (flag(!g), flag(g))
+            }
+            _ if gnu => (Def::Unknown(hint), Def::Unknown(hint)),
+            _ => (Def::Unknown(compiler_hint), Def::Unknown(compiler_hint)),
+        };
+        v.push(("__GNUC_STDC_INLINE__", stdc_inline));
+        v.push(("__GNUC_GNU_INLINE__", gnu_inline));
+        let each = |d: &dyn Fn(&Flags) -> Def| match &self.flags {
+            Some(f) => gnu_only(d(f)),
+            None => Def::Unknown(hint),
+        };
+        v.push(("__FAST_MATH__", each(&|f| flag(f.fast_math))));
+        v.push(("__FINITE_MATH_ONLY__", each(&|f| val(f.finite_math as u32))));
+        v.push(("__NO_MATH_ERRNO__", each(&|f| flag(f.no_math_errno))));
+        v.push(("__ARM_FP_FAST", each(&|f| flag(clang && f.fast_math))));
+        // (clang numbers them otherwise, and has no -explicit.)
+        let ssp = |want: u8, gcc: u32, cl: u32| {
+            each(&move |f: &Flags| {
+                if f.stack_protector != want {
+                    Def::Undef
+                } else if clang {
+                    if cl == 0 { Def::Unknown(hint) } else { val(cl) }
+                } else {
+                    val(gcc)
+                }
+            })
+        };
+        v.push(("__SSP__", ssp(1, 1, 1)));
+        v.push(("__SSP_ALL__", ssp(2, 2, 3)));
+        v.push(("__SSP_STRONG__", ssp(3, 3, 2)));
+        v.push(("__SSP_EXPLICIT__", ssp(4, 4, 0)));
+        v.push(("__PIC__", each(&|f| if f.pic > 0 { val(f.pic) } else { Def::Undef })));
+        v.push(("__pic__", each(&|f| if f.pic > 0 { val(f.pic) } else { Def::Undef })));
+        v.push(("__PIE__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
+        v.push(("__pie__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
+        // Plain char is unsigned in the ARM ABI (a unit built with `-fsigned-char` is refused:
+        // see `c::parse_units`).
+        v.push((
+            "__CHAR_UNSIGNED__",
+            flag(!self.flags.as_ref().is_some_and(|f| f.signed_char)),
+        ));
+        v
+    }
+
+    /// The core: the architecture, its features, its floating-point unit and calling
+    /// convention, as GCC and clang predefine them for it (checked against GCC 16 and clang
+    /// 22 on every M-profile architecture, see `tests/prepro.rs`).  From the build attributes
+    /// (or `--cpu` / `--fpu`); a unit's own recorded options say otherwise where they do.
+    /// Where the core is not known (a raw image, no `--cpu`), or of a compiler not identified
+    /// where GCC and clang differ, they are unknown.
+    fn arm_macros(&self) -> Vec<(&'static str, Def)> {
+        use crate::thumb::arch::{Arch, Fpu};
+        let cpu = "the image records no core (no build attributes): give --cpu";
+        let fpu_hint = "the image does not say which floating-point unit the code uses: give --cpu and --fpu";
+        let compiler_hint = "the image does not identify the compiler: name it with --compiler";
+        let arch = match self.arch.as_deref() {
+            Some("v6-M" | "v6S-M") => Some(Arch::V6M),
+            Some("v7") => Some(Arch::V7M),
+            Some("v7E-M") => Some(Arch::V7EM),
+            Some("v8-M.baseline") => Some(Arch::V8MBase),
+            Some("v8-M.mainline") => Some(Arch::V8MMain),
+            _ => None,
+        };
+        let (gcc, clang) = match self.compiler {
+            Compiler::Gcc(..) => (true, false),
+            Compiler::Clang(..) => (false, true),
+            Compiler::Unknown => (false, false),
+        };
+        let flags = self.flags.as_ref();
+        let mut v: Vec<(&'static str, Def)> = Vec::new();
+        v.push(("__THUMB_INTERWORK__", val(1)));
+        // (An M-profile core, whichever: the same value, spelt as a character by clang.)
+        v.push(("__ARM_ARCH_PROFILE", if clang { val("'M'") } else { val(77) }));
+        let Some(arch) = arch else {
+            for n in ARM_MACROS {
+                v.push((n, Def::Unknown(cpu)));
+            }
+            return v;
+        };
+        let main = arch.mainline();
+        let v6m = arch == Arch::V6M;
+        let v8m = matches!(arch, Arch::V8MBase | Arch::V8MMain);
+        // Where GCC and clang define a macro otherwise, of a compiler not identified it is
+        // not known.
+        let per = |g: Def, c: Def| {
+            if gcc {
+                g
+            } else if clang {
+                c
+            } else if g == c {
+                g
+            } else {
+                Def::Unknown(compiler_hint)
+            }
+        };
+        v.push((
+            "__ARM_ARCH",
+            val(if v6m {
+                6
+            } else if v8m {
+                8
+            } else {
+                7
+            }),
+        ));
+        v.push(("__ARM_ARCH_6M__", flag(v6m)));
+        v.push(("__ARM_ARCH_7M__", flag(arch == Arch::V7M)));
+        v.push(("__ARM_ARCH_7EM__", flag(arch == Arch::V7EM)));
+        v.push(("__ARM_ARCH_8M_BASE__", flag(arch == Arch::V8MBase)));
+        v.push(("__ARM_ARCH_8M_MAIN__", flag(arch == Arch::V8MMain)));
+        v.push(("__ARM_ARCH_ISA_THUMB", val(if main { 2 } else { 1 })));
+        v.push(("__thumb2__", flag(main)));
+        v.push(("__ARM_ARCH_EXT_IDIV__", flag(!v6m)));
+        v.push(("__ARM_FEATURE_IDIV", flag(!v6m)));
+        v.push((
+            "__ARM_FEATURE_LDREX",
+            if v6m { Def::Undef } else { per(val(7), val("0x7")) },
+        ));
+        for n in ["__ARM_FEATURE_CLZ", "__ARM_FEATURE_QBIT", "__ARM_FEATURE_SAT"] {
+            v.push((n, per(flag(main), flag(!v6m))));
+        }
+        // The DSP extension: ARMv7E-M always has it, ARMv8-M Mainline as the attributes say,
+        // unless the unit was built `+nodsp`.
+        let dsp = match (flags.and_then(|f| f.dsp), self.dsp) {
+            _ if !main || arch == Arch::V7M => Some(false),
+            _ if arch == Arch::V7EM => Some(true),
+            (Some(d), Some(true)) => Some(d),
+            (_, d) => d,
+        };
+        for n in ["__ARM_FEATURE_DSP", "__ARM_FEATURE_SIMD32"] {
+            v.push((n, dsp.map_or(Def::Unknown(cpu), flag)));
+        }
+        let unaligned = match (flags.and_then(|f| f.unaligned), self.unaligned_access) {
+            _ if !main => Some(false),
+            // (`-munaligned-access` where every unit's attributes say none: not used.)
+            (Some(u), Some(true)) => Some(u),
+            (_, u) => u,
+        };
+        v.push(("__ARM_FEATURE_UNALIGNED", unaligned.map_or(Def::Unknown(cpu), flag)));
+        v.push((
+            "__ARM_FEATURE_COPROC",
+            if main {
+                per(val(15), val("0xf"))
+            } else {
+                per(Def::Undef, val("0x0"))
+            },
+        ));
+        for n in ["__ARM_FEATURE_DIRECTED_ROUNDING", "__ARM_FEATURE_NUMERIC_MAXMIN"] {
+            v.push((n, per(Def::Undef, flag(v8m))));
+        }
+        // (Of an ARMv8-M core, 3 with `-mcmse`: not known where the options are not.)
+        v.push((
+            "__ARM_FEATURE_CMSE",
+            match (v8m, self.cmse) {
+                (false, _) => Def::Undef,
+                (true, Some(c)) => val(if c { 3 } else { 1 }),
+                (true, None) => Def::Unknown(
+                    "the image does not record whether the unit was built with -mcmse: give -mcmse if it was, \
+                     --options without it or -D__ARM_FEATURE_CMSE=1 if not",
+                ),
+            },
+        ));
+        v.push(("__ARM_32BIT_STATE", per(flag(main), val(1))));
+        v.push(("__ARM_ASM_SYNTAX_UNIFIED__", per(flag(main), Def::Undef)));
+        v.push(("__GCC_ASM_FLAG_OUTPUTS__", per(flag(main), Def::Undef)));
+
+        let lock_free = val(if v6m { 1 } else { 2 });
+        for n in [
+            "__GCC_ATOMIC_BOOL_LOCK_FREE",
+            "__GCC_ATOMIC_CHAR16_T_LOCK_FREE",
+            "__GCC_ATOMIC_CHAR32_T_LOCK_FREE",
+            "__GCC_ATOMIC_CHAR_LOCK_FREE",
+            "__GCC_ATOMIC_INT_LOCK_FREE",
+            "__GCC_ATOMIC_LONG_LOCK_FREE",
+            "__GCC_ATOMIC_POINTER_LOCK_FREE",
+            "__GCC_ATOMIC_SHORT_LOCK_FREE",
+            "__GCC_ATOMIC_WCHAR_T_LOCK_FREE",
+        ] {
+            v.push((n, lock_free.clone()));
+        }
+        v.push(("__GCC_ATOMIC_CHAR8_T_LOCK_FREE", per(lock_free.clone(), Def::Undef)));
+        for n in [
+            "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1",
+            "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2",
+            "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4",
+        ] {
+            v.push((n, per(flag(!v6m), flag(main))));
+        }
+        v.push(("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8", per(Def::Undef, flag(main))));
+        v.push((
+            "__ARM_SIZEOF_MINIMAL_ENUM",
+            match self.short_enums {
+                Some(s) => val(if s { 1 } else { 4 }),
+                None => Def::Unknown(
+                    "the image does not record the size of enumerations: give -fshort-enums or -fno-short-enums",
+                ),
+            },
+        ));
+        // (Its value follows the ACLE release clang implements: known for clang 22 only.)
+        let acle = match self.compiler {
+            Compiler::Clang(22, ..) => val(200),
+            _ => Def::Unknown("cverif knows __ARM_ACLE of clang 22 only: decide it with -D or -U"),
+        };
+        v.push(("__ARM_ACLE", per(Def::Undef, acle)));
+        v.push(("__ARM_FP16_ARGS", per(Def::Undef, val(1))));
+        v.push(("__ARM_FP16_FORMAT_IEEE", per(Def::Undef, val(1))));
+        // The floating-point unit the code uses and the calling convention: none for the
+        // soft-float ABI (no FP architecture in the attributes: every unit was built so, or a
+        // unit recorded `-mfloat-abi=soft`), the hardware's with `softfp` and `hard`, `hard`
+        // also passing arguments in its registers (Tag_ABI_VFP_args, which every unit of an
+        // image shares).
+        let fp: Option<Option<(bool, bool)>> = match self.fpu {
+            _ if flags.and_then(|f| f.float_abi.as_deref()) == Some("soft") && !self.hard_float => Some(None),
+            Some(Fpu::Absent) if !self.hard_float => Some(None),
+            Some(Fpu::Present { double, v8 }) => Some(Some((double, v8))),
+            _ => None,
+        };
+        let Some(fp) = fp else {
+            for n in FP_MACROS {
+                v.push((n, Def::Unknown(fpu_hint)));
+            }
+            return v;
+        };
+        let (on, double, v8) = (fp.is_some(), fp.is_some_and(|f| f.0), fp.is_some_and(|f| f.1));
+        v.push(("__SOFTFP__", flag(!on)));
+        v.push(("__ARM_PCS_VFP", flag(self.hard_float)));
+        v.push(("__ARM_PCS", per(flag(!self.hard_float), val(1))));
+        v.push((
+            "__ARM_FP",
+            match fp {
+                None => Def::Undef,
+                Some((d, _)) => per(val(if d { 14 } else { 4 }), val(if d { "0xe" } else { "0x6" })),
+            },
+        ));
+        v.push(("__ARM_FEATURE_FMA", flag(on)));
+        for n in ["__FP_FAST_FMAF", "__FP_FAST_FMAF32"] {
+            v.push((n, per(flag(on), Def::Undef)));
+        }
+        for n in [
+            "__FP_FAST_FMA",
+            "__FP_FAST_FMAL",
+            "__FP_FAST_FMAF64",
+            "__FP_FAST_FMAF32x",
+        ] {
+            v.push((n, per(flag(double), Def::Undef)));
+        }
+        for n in ["__ARM_VFPV2__", "__ARM_VFPV3__", "__ARM_VFPV4__"] {
+            v.push((n, per(Def::Undef, flag(on))));
+        }
+        v.push(("__ARM_FPV5__", per(Def::Undef, flag(v8))));
+        v
+    }
+}
+
+/// The macros [`Target::arm_macros`] decides from the core, unknown where the core is.
+const ARM_MACROS: &[&str] = &[
+    "__ARM_ARCH",
+    "__ARM_ARCH_6M__",
+    "__ARM_ARCH_7M__",
+    "__ARM_ARCH_7EM__",
+    "__ARM_ARCH_8M_BASE__",
+    "__ARM_ARCH_8M_MAIN__",
+    "__ARM_ARCH_ISA_THUMB",
+    "__thumb2__",
+    "__ARM_ARCH_EXT_IDIV__",
+    "__ARM_FEATURE_IDIV",
+    "__ARM_FEATURE_LDREX",
+    "__ARM_FEATURE_CLZ",
+    "__ARM_FEATURE_QBIT",
+    "__ARM_FEATURE_SAT",
+    "__ARM_FEATURE_DSP",
+    "__ARM_FEATURE_SIMD32",
+    "__ARM_FEATURE_UNALIGNED",
+    "__ARM_FEATURE_COPROC",
+    "__ARM_FEATURE_DIRECTED_ROUNDING",
+    "__ARM_FEATURE_NUMERIC_MAXMIN",
+    "__ARM_FEATURE_CMSE",
+    "__ARM_32BIT_STATE",
+    "__ARM_ASM_SYNTAX_UNIFIED__",
+    "__GCC_ASM_FLAG_OUTPUTS__",
+    "__GCC_ATOMIC_BOOL_LOCK_FREE",
+    "__GCC_ATOMIC_CHAR16_T_LOCK_FREE",
+    "__GCC_ATOMIC_CHAR32_T_LOCK_FREE",
+    "__GCC_ATOMIC_CHAR_LOCK_FREE",
+    "__GCC_ATOMIC_INT_LOCK_FREE",
+    "__GCC_ATOMIC_LONG_LOCK_FREE",
+    "__GCC_ATOMIC_POINTER_LOCK_FREE",
+    "__GCC_ATOMIC_SHORT_LOCK_FREE",
+    "__GCC_ATOMIC_WCHAR_T_LOCK_FREE",
+    "__GCC_ATOMIC_CHAR8_T_LOCK_FREE",
+    "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1",
+    "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2",
+    "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4",
+    "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8",
+    "__ARM_SIZEOF_MINIMAL_ENUM",
+    "__ARM_ACLE",
+    "__ARM_FP16_ARGS",
+    "__ARM_FP16_FORMAT_IEEE",
+    "__SOFTFP__",
+    "__ARM_PCS_VFP",
+    "__ARM_PCS",
+    "__ARM_FP",
+    "__ARM_FEATURE_FMA",
+    "__FP_FAST_FMAF",
+    "__FP_FAST_FMAF32",
+    "__FP_FAST_FMA",
+    "__FP_FAST_FMAL",
+    "__FP_FAST_FMAF64",
+    "__FP_FAST_FMAF32x",
+    "__ARM_VFPV2__",
+    "__ARM_VFPV3__",
+    "__ARM_VFPV4__",
+    "__ARM_FPV5__",
+];
+
+/// The macros of the floating-point unit and calling convention (the tail of [`ARM_MACROS`]).
+const FP_MACROS: &[&str] = &[
+    "__SOFTFP__",
+    "__ARM_PCS_VFP",
+    "__ARM_PCS",
+    "__ARM_FP",
+    "__ARM_FEATURE_FMA",
+    "__FP_FAST_FMAF",
+    "__FP_FAST_FMAF32",
+    "__FP_FAST_FMA",
+    "__FP_FAST_FMAL",
+    "__FP_FAST_FMAF64",
+    "__FP_FAST_FMAF32x",
+    "__ARM_VFPV2__",
+    "__ARM_VFPV3__",
+    "__ARM_VFPV4__",
+    "__ARM_FPV5__",
+];
+
+/// What one unit's records (or command line) say of the options that decide predefined
+/// macros; the default says nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Reading {
+    /// `-O`: Some(false) for `-O0`, the default where the options are known.
+    optimize: Option<bool>,
+    optimize_size: bool,
+    /// The standard: `Some(None)` for one without `__STDC_VERSION__`.
+    std: Option<Option<u32>>,
+    strict_ansi: Option<bool>,
+    stdc_hosted: Option<bool>,
+    flags: Option<Flags>,
+}
+
+impl Reading {
+    /// What the producer string of a compile unit says: GCC names the language ("GNU C99
+    /// 13.2.1 ...") and, unless built with `-gno-record-gcc-switches`, the options; clang
+    /// ("clang version 18.1.8") records them only with `-grecord-command-line`.
+    fn of_producer(producer: &str, compiler: Compiler) -> Reading {
+        // GCC names the language in the producer string even without -std: "GNU C99 ...".
+        let lang = (producer.strip_prefix("GNU C"))
+            .and_then(|r| std_value(&format!("c{}", r.split(' ').next().unwrap_or(""))));
+        if !producer.contains(" -") {
+            return Reading {
+                std: lang,
+                ..Reading::default()
+            };
+        }
+        let args: Vec<&str> = producer.split_whitespace().filter(|a| a.starts_with('-')).collect();
+        Reading::of_flags(&args, lang, compiler)
+    }
+
+    /// What the options `args` of a unit's compilation say: all of them, so an option not
+    /// among them has the compiler's default (`-O0`, its default standard, hosted...).  `lang`
+    /// is the standard the records name otherwise.
+    fn of_flags(args: &[&str], lang: Option<Option<u32>>, compiler: Compiler) -> Reading {
+        let mut r = Reading {
+            optimize: Some(false),
+            strict_ansi: Some(false),
+            stdc_hosted: Some(true),
+            flags: Some(Flags::parse(args)),
+            ..Reading::default()
+        };
+        let mut std = None;
+        for a in args {
+            match *a {
+                "-O0" => (r.optimize, r.optimize_size) = (Some(false), false),
+                "-Os" | "-Oz" => (r.optimize, r.optimize_size) = (Some(true), true),
+                "-O" | "-Og" | "-Ofast" => (r.optimize, r.optimize_size) = (Some(true), false),
+                "-ansi" => (std, r.strict_ansi) = (Some(None), Some(true)),
+                "-ffreestanding" | "-fno-hosted" => r.stdc_hosted = Some(false),
+                "-fhosted" => r.stdc_hosted = Some(true),
+                _ => {
+                    if let Some(n) = a.strip_prefix("-O").filter(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+                        (r.optimize, r.optimize_size) = (Some(n.parse::<u32>().map_or(true, |n| n > 0)), false);
+                    } else if let Some(v) = a.strip_prefix("-std=").or_else(|| a.strip_prefix("--std="))
+                        && let Some(value) = std_value(v)
+                    {
+                        std = Some(value);
+                        r.strict_ansi = Some(!v.starts_with("gnu"));
+                    }
+                }
+            }
+        }
+        r.std = std.or(lang).or_else(|| default_std(compiler));
+        r
+    }
+
+    fn apply(&self, t: &mut Target) {
+        t.optimize = self.optimize;
+        t.optimize_size = self.optimize == Some(true) && self.optimize_size;
+        t.std_known = self.std.is_some();
+        t.stdc_version = self.std.flatten();
+        t.strict_ansi_known = self.strict_ansi.is_some();
+        t.strict_ansi = self.strict_ansi == Some(true);
+        t.stdc_hosted = self.stdc_hosted;
+        t.flags = self.flags.clone();
+    }
+}
+
+/// The standard a compiler reads C with when given no `-std=`, where cverif knows it (checked
+/// against GCC 16 and clang 22; the documented defaults of earlier releases): GCC 5 to 10
+/// gnu11, 11 to 14 gnu17, 15 and 16 gnu23; clang 3.6 to 10 gnu11, 11 to 22 gnu17.
+fn default_std(c: Compiler) -> Option<Option<u32>> {
+    Some(Some(match c {
+        Compiler::Gcc(5..=10, ..) => 201112,
+        Compiler::Gcc(11..=14, ..) => 201710,
+        Compiler::Gcc(15..=16, ..) => 202311,
+        Compiler::Clang(3, 6.., _) | Compiler::Clang(4..=10, ..) => 201112,
+        Compiler::Clang(11..=22, ..) => 201710,
+        _ => return None,
+    }))
 }
 
 fn stdc_version(std: &str) -> Option<u32> {

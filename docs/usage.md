@@ -94,15 +94,43 @@ predefined macros are derived from what the image records about its build (see
 [micropython.md](micropython.md#what-the-numbers-say)). GCC's debug information also records, per
 compile unit, the options of that unit (`DW_AT_producer`: `GNU C99 ... -std=c99
 -O2`): a source file whose compile unit is found there by its name is read with
-that unit's `-std` (`__STDC_VERSION__`, `__STRICT_ANSI__`), optimisation
-(`__OPTIMIZE__`) and `-ffreestanding`, so a library built `-std=c99` and the rest
-built `-std=gnu11` are each read as they were compiled. A file whose unit is not
-found (or several units of that name record different options) is read with the
-image-wide values. `__STDC_HOSTED__` is 1 unless the records say
-`-ffreestanding`, as GCC's default; an image that records nothing (no debug
-information, a raw image) is read as hosted. `-std=<std>`, `-ffreestanding` and
-`-fhosted` given to cverif replace what the image records, for every file (a
-compilation database's own `-std=` still comes first); `-D` overrides everything.
+that unit's `-std` (`__STDC_VERSION__`, `__STRICT_ANSI__`, `__GNUC_STDC_INLINE__`),
+optimisation (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__`, `__NO_INLINE__`), `-ffreestanding`
+(`__STDC_HOSTED__`), `-ffast-math` (`__FAST_MATH__`, `__FINITE_MATH_ONLY__`,
+`__NO_MATH_ERRNO__`), `-fstack-protector*` (`__SSP__`...) and `-fpic`/`-fpie`
+(`__PIC__`, `__PIE__`), as the compiler defines them (an option the records do not name
+has the compiler's default), so a library built `-std=c99` and the rest built
+`-std=gnu11` are each read as they were compiled.
+
+**Options the image does not record.** Where nothing records a unit's options (no `-g`;
+clang, which records them only with `-grecord-command-line`; a source file whose
+compile unit is not found by its name, or several units of that name record different
+options), those macros are not known: an `#ifdef`, `defined()` or `#if` whose value
+depends on one refuses the unit, as for a compiler the image does not identify (below),
+unless the source, `-D` or `-U` decided it first. Reading `#ifdef __OPTIMIZE__` as true or `__STDC_VERSION__` as C17
+would verify the binary against a branch the compiler may not have taken (newlib's
+headers alone switch on `__STRICT_ANSI__` and `__STDC_VERSION__`). `--options "-Os
+-std=gnu11"` gives the options the units whose options the image does not record were
+compiled with (a unit's own records come first; so does a compilation database's
+command line, which gives each of its units its options): the results name the assumption (`assumptions:
+options`, and in the JSON `assumptions`). `-std=<std>` (also `__STRICT_ANSI__`, as the
+compiler's own `-std=c..` / `-std=gnu..`), `-ffreestanding` and `-fhosted` given to
+cverif decide their macros alone, for every file (a compilation database's own `-std=`
+still comes first); `-D` overrides everything. A unit built with `-fsigned-char` (as
+recorded or given) is refused: cverif's plain `char` is the ARM ABI's, unsigned (a build
+whose options are not known is taken to follow the ABI).
+
+**The core.** `__ARM_ARCH`, `__ARM_ARCH_7EM__` and the like, `__thumb2__`, the ACLE
+feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_IDIV`,
+`__ARM_FEATURE_CLZ`...), the floating-point ones (`__ARM_FP`, `__SOFTFP__`,
+`__ARM_PCS_VFP`, `__ARM_FEATURE_FMA`), `__ARM_SIZEOF_MINIMAL_ENUM` and the atomics'
+`__GCC_ATOMIC_*_LOCK_FREE` are those GCC or clang defines for the core, floating-point
+unit and ABI the build attributes record (or `--cpu` and `--fpu` name), checked against
+GCC 16 and clang 22 for every M-profile architecture. A linked image's attributes are
+its units' merged: a unit is read as built for them, unless its own recorded options say
+otherwise (`-mfloat-abi=soft`, `-mno-unaligned-access`, `+nodsp`). Where nothing records
+the core (a raw image without `--cpu`), or the floating-point unit, these are not known,
+and an `#if` that depends on one refuses the unit.
 A unit's `-ftrivial-auto-var-init=zero` or `=pattern` is read the same way (GCC
 records it; clang records no options, so give it to cverif or in a compilation
 database); what it changes is in
@@ -345,7 +373,7 @@ binary is being checked.
 | `-I`, `-D`, `-U`, `-include`, `-v` | [Inputs](#inputs) |
 | `--base`, `--load`, `--symbols`, `--map`, `--static-base`, `--mmio` | [Inputs](#inputs) |
 | `--compile-commands` | [Per-file options](#per-file-options---compile-commands) |
-| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse`, `--compiler`, `--include-paths-complete` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
+| `-std=`, `-ffreestanding`, `-fhosted`, `-ftrivial-auto-var-init=`, `-ffp-contract=`, `-mcmse`, `--compiler`, `--options`, `--include-paths-complete` | [The standard and the predefined macros](#the-standard-and-the-predefined-macros-of-each-unit) |
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |

@@ -324,18 +324,31 @@ fn library_headers_are_read() {
         Compiler::Clang(18, 1, 8),
         Compiler::Clang(15, 0, 7),
     ] {
-        for (std, fortify) in [(None, None), (Some(199901), Some("2")), (Some(201710), Some("3"))] {
+        for (options, fortify) in [
+            ("-O0 -std=gnu17", None),
+            ("-Os -std=gnu99", Some("2")),
+            ("-O2 -std=c17", Some("3")),
+            ("-Os -std=c99", None),
+        ] {
             let mut o = cverif::c::Options::default();
             o.target.compiler = compiler;
-            o.target.stdc_version = std;
+            // A Cortex-M4 without floating-point unit, as its build attributes say.
+            o.target.arch = Some("v7E-M".into());
+            o.target.dsp = Some(true);
+            o.target.fpu = Some(cverif::thumb::arch::Fpu::Absent);
+            o.target.unaligned_access = Some(true);
+            o.target.short_enums = Some(true);
             o.include_dirs = vec![gcc_inc.clone(), newlib.to_path_buf()];
             if let Some(f) = fortify {
                 o.defines.push(("_FORTIFY_SOURCE".into(), f.into()));
-                o.defines.push(("__OPTIMIZE__".into(), "1".into()));
             }
+            // Without the options of the build, newlib's headers are refused (they test
+            // __STRICT_ANSI__ and __STDC_VERSION__).
+            assert!(cverif::c::parse_files(std::slice::from_ref(&src), &o).is_err());
+            o.command_line = Some(options.split_whitespace().map(String::from).collect());
             match cverif::c::parse_files(std::slice::from_ref(&src), &o) {
                 Err(e) if compiler == Compiler::Unknown => assert!(e.contains("--compiler"), "{e}"),
-                Err(e) => panic!("{compiler:?} {std:?} fortify {fortify:?}: {e}"),
+                Err(e) => panic!("{compiler:?} {options} fortify {fortify:?}: {e}"),
                 Ok(_) => assert_ne!(compiler, Compiler::Unknown, "read with an unidentified compiler"),
             }
         }

@@ -78,6 +78,12 @@ OPTIONS:
                            image records; where it records none (a raw image), an #if that
                            depends on the compiler refuses its unit.  An assumption the
                            results name
+    --options <OPTIONS>    The options the units whose options the image does not record (no
+                           -g, clang without -grecord-command-line) were compiled with, as one
+                           argument (e.g. --options '-Os -std=gnu11'): they decide the macros
+                           that depend on them (__OPTIMIZE__, __STDC_VERSION__,
+                           __STRICT_ANSI__, __STDC_HOSTED__...).  Without it, an #if that
+                           depends on them refuses its unit.  An assumption the results name
     --include-paths-complete
                            The -I directories are all the compiler searched (its own among
                            them): __has_include() of a header not found there is 0 (by
@@ -497,6 +503,16 @@ fn parse_args() -> Result<Option<Args>, String> {
                 })?);
             }
             "--include-paths-complete" => a.copts.include_paths_complete = true,
+            "--options" => {
+                let v = it
+                    .next()
+                    .ok_or("--options needs the compiler's options, e.g. --options \"-Os -std=gnu11\"")?;
+                let args = cverif::c::ccdb::split_command(&v);
+                if let Some(bad) = args.iter().find(|a| !a.starts_with('-')) {
+                    return Err(format!("--options {v}: {bad} is not an option"));
+                }
+                a.copts.command_line = Some(args);
+            }
             "-fshort-enums" => a.copts.short_enums = Some(true),
             "-fno-short-enums" => a.copts.short_enums = Some(false),
             "-U" => a.copts.undefines.push(it.next().ok_or("-U needs a macro name")?),
@@ -525,6 +541,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 );
             }
             s if s.starts_with("-std=") => {
+                a.copts.strict_ansi = Some(!s[5..].starts_with("gnu"));
                 a.copts.std = match cverif::c::target::std_value(&s[5..]) {
                     Some(Some(v)) => Some(v),
                     Some(None) => {
@@ -824,7 +841,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
     report.source_assumptions = a.copts.assumptions(&image);
-    report.source_read_as = Some(copts.target.describe());
+    report.source_read_as = Some(copts.target_read_as().describe());
     cverif::timing::mark("report: start");
     print_report(&report, &image, a.verbose, a.explain_flags);
     cverif::timing::mark("report: text");
