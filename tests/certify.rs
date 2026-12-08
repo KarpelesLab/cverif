@@ -77,7 +77,8 @@ fn certified(image: Image, src: &Path) -> Report {
         .unwrap()
 }
 
-/// Every function proved (or bounded, for those listed), every UNSAT answer certified.
+/// Every function proved (or bounded, for those listed, or resting on a run-time routine with
+/// no contract), every UNSAT answer certified.
 fn expect_certified(file: &str, cpu: &str, levels: &[&str], bounded: &[&str]) {
     if !have_gcc() {
         eprintln!("skipping: {GCC} not installed");
@@ -98,6 +99,15 @@ fn expect_certified(file: &str, cpu: &str, levels: &[&str], bounded: &[&str]) {
             let ok = match &f.status {
                 Status::Proved => true,
                 Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+                // (A result that rests on a soft-float routine, whose code nothing proves to
+                // do what its call is given to do: not PROVED, by the rule that no result rests
+                // on a run-time routine's name.  The comparison ran, and its answers were
+                // certified, all the same.)
+                Status::Inconclusive(m) => {
+                    m.starts_with("rests on what the run-time routine")
+                        && m.contains("no contract")
+                        && !m.contains("against its contract")
+                }
                 _ => false,
             };
             assert!(ok, "{file} {level} {}: {}", f.name, f.status.detail());

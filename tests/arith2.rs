@@ -137,6 +137,38 @@ fn known_gap(tc: &Toolchain, name: &str) -> bool {
     }
 }
 
+/// The run-time routines whose code nothing proves to do what a call of them is given to do:
+/// 64-bit division (libgcc's `__udivmoddi4` behind them; no contract its code is proved
+/// against), and the 64-bit multiplication of cores without a long multiply (`__aeabi_lmul`,
+/// libgcc's `__muldi3` from 16-bit halves: its contract is stated, but the proof of the
+/// product does not come through within the budget).
+const UNPROVED_ROUTINES: &[&str] = &[
+    "__aeabi_uldivmod",
+    "__aeabi_ldivmod",
+    "__udivdi3",
+    "__divdi3",
+    "__umoddi3",
+    "__moddi3",
+    "__aeabi_lmul",
+    "__muldi3",
+];
+
+/// A function proved but for the meaning of its calls of `UNPROVED_ROUTINES`: no result
+/// rests on a run-time routine's name, so it is INCONCLUSIVE, naming them (and only them).
+fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
+    let Status::Inconclusive(m) = &f.status else {
+        return false;
+    };
+    let Some(list) = (m.strip_prefix("rests on what the run-time routines "))
+        .or_else(|| m.strip_prefix("rests on what the run-time routine "))
+        .and_then(|l| l.split_once(" do"))
+        .map(|l| l.0)
+    else {
+        return false;
+    };
+    (list.split(", ")).all(|r| r.split_once(" (").is_some_and(|(n, _)| UNPROVED_ROUTINES.contains(&n)))
+}
+
 impl Toolchain {
     fn try_compile(&self, src: &Path, level: &str, extra: &[&str]) -> Result<PathBuf, String> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("arith2");
@@ -175,7 +207,8 @@ impl Toolchain {
         toolchain::available(self.cc, self.flags, self.name)
     }
 
-    /// Everything in `arith2.c` is proved at every level, bar the known gaps.
+    /// Everything in `arith2.c` is proved at every level, bar the known gaps and what rests on
+    /// `UNPROVED_ROUTINES`.
     fn expect_proved(&self) {
         if !self.available() {
             return;
@@ -189,6 +222,7 @@ impl Toolchain {
             for f in &r.funcs {
                 let ok = match &f.status {
                     Status::Proved => true,
+                    _ if on_unproved_routine(f) => true,
                     Status::Inconclusive(_) | Status::Bounded(_) => known_gap(self, &f.name),
                     _ => false,
                 };
@@ -199,7 +233,8 @@ impl Toolchain {
 
     /// Everything in `div64.c` (64-bit division and remainder by constants) is proved at every
     /// level, bar the forms GCC expands inline for even divisors and signed operands on cores
-    /// with a long multiply, and its 64-bit multiplication by shifts.
+    /// with a long multiply, and its 64-bit multiplication by shifts, and what rests on
+    /// `UNPROVED_ROUTINES` (every division left to the run-time library).
     fn expect_div64(&self) {
         if !self.available() {
             return;
@@ -224,6 +259,7 @@ impl Toolchain {
             for f in &r.funcs {
                 let ok = match &f.status {
                     Status::Proved => true,
+                    _ if on_unproved_routine(f) => true,
                     Status::Inconclusive(_) | Status::Bounded(_) => {
                         long_multiply && GCC_INLINE.contains(&f.name.as_str())
                     }
@@ -234,7 +270,8 @@ impl Toolchain {
         }
     }
 
-    /// Each mutant is found, in the function it changes and nowhere else.
+    /// Each mutant is found, in the function it changes and nowhere else (where another rests
+    /// on `UNPROVED_ROUTINES`, it is not proved, never different).
     fn expect_rejected(&self) {
         if !self.available() {
             return;
@@ -243,7 +280,9 @@ impl Toolchain {
         for level in ["-Os", "-O2"] {
             let r = check_obj(&self.compile(&src, level, &[]), &src);
             assert!(
-                r.funcs.iter().all(|f| f.status == Status::Proved),
+                r.funcs
+                    .iter()
+                    .all(|f| f.status == Status::Proved || on_unproved_routine(f)),
                 "mutants_a.c unmodified, {} {level}:\n{}",
                 self.name,
                 describe(&r)
@@ -256,7 +295,12 @@ impl Toolchain {
                     if f.name == func {
                         assert!(matches!(f.status, Status::Mismatch(_)), "{ctx}: {:?}", f.status);
                     } else {
-                        assert_eq!(f.status, Status::Proved, "{ctx}: {} should be unaffected", f.name);
+                        assert!(
+                            f.status == Status::Proved || on_unproved_routine(f),
+                            "{ctx}: {} should be unaffected: {:?}",
+                            f.name,
+                            f.status
+                        );
                     }
                 }
             }
