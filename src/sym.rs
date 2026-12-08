@@ -386,6 +386,9 @@ pub struct Ctx {
     pub model_used: bool,
     /// A plain store the source makes before a loop that never ends is not in the binary.
     pub hang_dropped: bool,
+    /// Signed overflow was assumed not to happen in code of a unit whose options are not
+    /// known (see `c::exec::CExec::no_overflow`).
+    pub(crate) overflow_guessed: bool,
     /// Address of `__stack_chk_guard` in an image built with a stack protector: the
     /// binary's reads of it are given the value it had when the function was entered (see
     /// `thumb::exec::image_init`).
@@ -628,6 +631,7 @@ impl Ctx {
             order_scope: 0,
             abi_calls: Default::default(),
             hang_dropped: false,
+            overflow_guessed: false,
             stack_guard: None,
             guard_kept: false,
             exclusive_kept: false,

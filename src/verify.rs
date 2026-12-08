@@ -7348,6 +7348,13 @@ fn contraction_assumption(mode: crate::c::FpContract) -> String {
 
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
+///
+/// A result that relied on signed overflow being undefined in a unit whose options are not
+/// known (see `OVERFLOW_ASSUMPTION`) is verified again with signed overflow wrapping around,
+/// as under `-fwrapv`: where that proves it too, the binary is the source's whatever the
+/// units' options say, and nothing is assumed of them.  (The second proof covers every path,
+/// with every overflow defined; a reading where overflow is undefined in some units has the
+/// same values on the paths where it does not overflow there, and no others.)
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let mut o = clock_labelled(|| verify_aligned(prog, image, env, fid, opts));
     if matches!(o.report.status, Status::Mismatch(_))
@@ -7356,6 +7363,15 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         o.report.status = Status::Unsupported(format!(
             "the binary has nested function `{name}` as a function of its own, reached through a static chain: not modelled"
         ));
+    }
+    if matches!(o.report.status, Status::Proved | Status::Bounded(_))
+        && o.report.assumes.iter().any(|a| a == OVERFLOW_ASSUMPTION)
+    {
+        let again =
+            crate::c::exec::overflow_wrapping(|| clock_labelled(|| verify_aligned(prog, image, env, fid, opts)));
+        if again.report.status == o.report.status {
+            o.report.assumes.retain(|a| a != OVERFLOW_ASSUMPTION);
+        }
     }
     o
 }
@@ -9548,6 +9564,9 @@ fn verify_attempt(
             .assumes
             .push("no exception between a load-exclusive and its store-exclusive".into());
     }
+    if ctx.overflow_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(OVERFLOW_ASSUMPTION.into());
+    }
     if ctx.hang_dropped {
         out.report
             .assumes
@@ -10223,6 +10242,11 @@ fn record_library(prog: &Program, env: &mut CEnv, fids: &[u32], outcomes: Vec<(b
         }
     }
 }
+
+/// What a result assumes where it relied on signed overflow being undefined in code of a
+/// unit whose options are not known (no `-g` record, no `--options`): that the unit was not
+/// built with `-fwrapv`, under which the binary must wrap around on those paths.
+pub const OVERFLOW_ASSUMPTION: &str = "signed overflow is undefined (no -fwrapv)";
 
 /// What a result whose calls to the program's functions `used` were compared as the library's
 /// assumes about them, given the outcome of the library contracts in `env`: nothing if every
@@ -10930,6 +10954,19 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 
 /// [`verify`] with some functions and objects placed by `preset` instead of by their symbols.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
+    // A unit built without strict aliasing holds the program to no type-based rule,
+    // whatever cverif was told (see `exec::effective_aliasing`).
+    let unaliased;
+    let opts = match crate::c::exec::effective_aliasing(prog, opts.aliasing) {
+        a if a != opts.aliasing => {
+            unaliased = Options {
+                aliasing: a,
+                ..opts.clone()
+            };
+            &unaliased
+        }
+        _ => opts,
+    };
     // Objects the source declares but does not define are undefined symbols of a relocatable
     // object: give them storage of their own.
     let externs: Vec<(&str, Option<u32>)> = prog
@@ -10948,6 +10985,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
     let unknown = unknown_objects(prog, image);
     let image = unknown.as_ref().unwrap_or(image);
     let mut env = CEnv::new(prog, image);
+    env.aliasing = opts.aliasing;
     for &(g, a) in &preset.globals {
         env.set_global(image, g, a);
     }

@@ -306,17 +306,60 @@ impl Options {
     }
 }
 
-/// A unit read as built with `-fsigned-char` (plain `char` signed, against the ARM ABI): not
-/// supported, as cverif's `char` is unsigned.
-fn signed_char(t: &target::Target) -> Result<(), String> {
-    if t.flags.as_ref().is_some_and(|f| f.signed_char) {
-        return Err(
-            "the unit was built with -fsigned-char (plain char is signed), which cverif does not model: \
-                    its char is the ABI's, unsigned"
-                .to_string(),
-        );
+/// What a unit's options say about the meaning of its source beyond the predefined macros:
+/// whether signed overflow wraps (`-fwrapv`; None where the options are not known), and
+/// whether the compiler relies on type-based aliasing.
+#[derive(Clone, Copy, Debug)]
+struct Semantics {
+    wrapv: Option<bool>,
+    strict_aliasing: bool,
+    /// Plain `char` is signed (`-fsigned-char`); where the options are not known, it is the
+    /// ABI's, unsigned.
+    signed_char: bool,
+}
+
+fn semantics(t: &target::Target) -> Semantics {
+    match &t.flags {
+        // (Where the options are not known, strict aliasing is what results that rely on it
+        // say they assume: see `verify::Options::aliasing`.)
+        None => Semantics {
+            wrapv: None,
+            strict_aliasing: true,
+            signed_char: false,
+        },
+        Some(f) => Semantics {
+            wrapv: Some(f.wrapv),
+            signed_char: f.signed_char,
+            // GCC turns -fstrict-aliasing on at -O2, -O3 and -Os (not -O1 or -Og); clang
+            // relies on the types wherever it optimises.  An unidentified compiler is read as
+            // GCC, which assumes less.
+            strict_aliasing: f.strict_aliasing.unwrap_or(match t.compiler {
+                target::Compiler::Clang(..) => f.opt_level >= 1,
+                _ => f.opt_level >= 2,
+            }),
+        },
     }
-    Ok(())
+}
+
+/// A unit built with options that change the meaning of its source in a way cverif does
+/// not model: refused.
+fn unsupported_options(t: &target::Target) -> Result<(), String> {
+    let Some(f) = &t.flags else { return Ok(()) };
+    let what = if f.trapv {
+        "-ftrapv (signed overflow traps), which cverif does not model"
+    } else if f.wrapv_pointer {
+        // (Pointer arithmetic that wraps around the address space is defined: what cverif
+        // assumes of pointers formed by arithmetic, that they stay above the pointer they
+        // were formed from and are not null, is not true of it.)
+        "-fwrapv-pointer or -fno-strict-overflow (pointer arithmetic wraps around), which cverif does not model"
+    } else if f.keep_null_pointer_checks {
+        // (An object may lie at address 0: what cverif assumes of a pointer that is
+        // dereferenced, that it is not null, is not true of it.)
+        "-fno-delete-null-pointer-checks (a null pointer may be dereferenced), which cverif does not model"
+    } else {
+        return Ok(());
+    };
+    Err(format!("the unit was built with {what}"))
 }
 
 /// Parse one translation unit given as text (`name` is what messages call it).
@@ -327,7 +370,8 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
     let mut externs = parse::Externs::default();
     let target = opts.told(&opts.target);
-    signed_char(&target)?;
+    unsupported_options(&target)?;
+    prog.signed_char = semantics(&target).signed_char;
     let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| fmt_err(&[], &e))?;
     pp.set_file_name_macro(target.has_file_name_macro());
     pp.set_target_queries(&target);
@@ -344,6 +388,9 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         opts.fp_contract.unwrap_or_else(|| opts.target.fp_contract())
     };
     prog.unit_fp_contract.push(contract);
+    let sem = semantics(&target);
+    prog.unit_wrapv.push(sem.wrapv);
+    prog.strict_aliasing_off |= !sem.strict_aliasing;
     prog.func_unit.resize(prog.funcs.len(), 0);
     prog.global_unit.resize(prog.globals.len(), 0);
     Ok(prog)
@@ -377,7 +424,8 @@ fn parse_units_collect(
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
-    type Pre = Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>, FpContract), (Option<usize>, String)>;
+    type Pre =
+        Result<(Vec<lex::Token>, Vec<PathBuf>, Option<(u8, bool)>, FpContract, Semantics), (Option<usize>, String)>;
     let preprocess = |index: usize| -> Pre {
         let path = &paths[index];
         let unit = (opts.per_file.iter())
@@ -429,7 +477,7 @@ fn parse_units_collect(
         }
         // (Bad options of cverif's own are no unit's fault.)
         let at = (!std::ptr::eq(unit, &none)).then_some(index);
-        signed_char(&target).map_err(|e| (Some(index), e))?;
+        unsupported_options(&target).map_err(|e| (Some(index), e))?;
         // What the compiler stores in locals declared without an initialiser: the unit's
         // own command line, else cverif's option, else the unit's records.
         let auto_init = (unit.auto_var_init.as_ref())
@@ -473,7 +521,7 @@ fn parse_units_collect(
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
         let contract = if pp.fp_contract_off { FpContract::Off } else { contract };
-        Ok((toks, pp.files.clone(), auto_fill, contract))
+        Ok((toks, pp.files.clone(), auto_fill, contract, semantics(&target)))
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -506,7 +554,7 @@ fn parse_units_collect(
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
-        let (toks, files, auto_fill, contract) =
+        let (toks, files, auto_fill, contract, sem) =
             std::mem::replace(&mut done[index], Err((None, String::new()))).map_err(|e| vec![e])?;
         // File ids are per translation unit; map them onto the program-wide table, in which a
         // file has one id however many units include it.
@@ -534,6 +582,7 @@ fn parse_units_collect(
                 t
             })
             .collect();
+        prog.signed_char = sem.signed_char;
         parse::parse_unit_filling(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
             // (Back to the unit's own numbering, for its file table.)
             e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
@@ -543,6 +592,8 @@ fn parse_units_collect(
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
         prog.unit_fp_contract.push(contract);
+        prog.unit_wrapv.push(sem.wrapv);
+        prog.strict_aliasing_off |= !sem.strict_aliasing;
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }

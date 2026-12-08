@@ -738,6 +738,20 @@ pub struct Program {
     /// For each translation unit, whether its floating-point expressions may be contracted
     /// (see [`crate::c::FpContract`]).
     pub unit_fp_contract: Vec<crate::c::FpContract>,
+    /// For each translation unit, what its options say about signed overflow: `Some(true)`
+    /// where it was built with `-fwrapv` (signed `+`, `-`, `*` and negation wrap around),
+    /// `Some(false)` where its options are known and do not say so (overflow is undefined),
+    /// None where they are not known (overflow is taken to be undefined, which a proof that
+    /// relies on it then says: see `exec::CExec::no_overflow`).
+    pub(crate) unit_wrapv: Vec<Option<bool>>,
+    /// Some translation unit was built without strict aliasing (`-fno-strict-aliasing`, or
+    /// GCC below `-O2`, which does not turn it on): the whole program is held to no
+    /// type-based aliasing rule (see `exec::effective_aliasing`).
+    pub(crate) strict_aliasing_off: bool,
+    /// Plain `char` is signed in the unit being parsed (`-fsigned-char`); otherwise it is
+    /// the ARM ABI's, unsigned.  Plain `char` is then `signed char` (`SCHAR`) or `unsigned
+    /// char` (`UCHAR`): the same representation, value and conversions (C11 6.2.5p15).
+    pub(crate) signed_char: bool,
     /// For each function / global, the translation unit that first declared it.  For objects
     /// with internal linkage this is the unit that owns them.
     pub func_unit: Vec<u16>,
@@ -832,6 +846,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// The type of plain `char` in the unit being parsed (see `signed_char`).
+    pub(crate) fn plain_char(&self) -> TypeId {
+        if self.signed_char { SCHAR } else { UCHAR }
+    }
+
     pub fn new() -> Program {
         let mut p = Program::default();
         let base = [

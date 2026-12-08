@@ -1221,7 +1221,11 @@ impl<'a> Parser<'a> {
                 _ => self.va_list_type(),
             }
         } else if n_char > 0 {
-            if signed { SCHAR } else { UCHAR }
+            if signed || (!unsigned && self.prog.signed_char) {
+                SCHAR
+            } else {
+                UCHAR
+            }
         } else if n_short > 0 {
             if unsigned { USHORT } else { SHORT }
         } else if n_long >= 2 {
@@ -5330,6 +5334,16 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(self.konst(*c as u64, INT, loc))
             }
+            Tok::PlainChar(c) => {
+                // (The char's value, converted to int: C11 6.4.4.4p10.)
+                self.pos += 1;
+                let v = if self.prog.signed_char {
+                    *c as i8 as i32 as u32
+                } else {
+                    *c as u32
+                };
+                Ok(self.konst(v as u64, INT, loc))
+            }
             Tok::WStr(_, unit) => {
                 let unit = *unit;
                 let mut s = Vec::new();
@@ -5359,7 +5373,7 @@ impl<'a> Parser<'a> {
                 let n = s.len() as u32;
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
-                let ty = self.prog.intern(Type::Array(UCHAR, Some(n)));
+                let ty = self.prog.intern(Type::Array(self.prog.plain_char(), Some(n)));
                 Ok(Expr {
                     kind: EK::Str(id),
                     ty,
@@ -5750,7 +5764,7 @@ impl<'a> Parser<'a> {
                         let n = s.len() as u32;
                         let id = self.prog.strings.len() as u32;
                         self.prog.strings.push(s.into());
-                        let ty = self.prog.intern(Type::Array(UCHAR, Some(n)));
+                        let ty = self.prog.intern(Type::Array(self.prog.plain_char(), Some(n)));
                         return Ok(Expr {
                             kind: EK::Str(id),
                             ty,

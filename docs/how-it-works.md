@@ -205,7 +205,44 @@ or of members of one union differs in every mode. `--standard-aliasing`
 keeps tier 1 only (a correct clang build may then be reported as different),
 and `-fno-strict-aliasing`, for code built with that option, assumes nothing
 about types. A program that declares any type `may_alias` gets no
-type-based assumption about distinct lvalue types.
+type-based assumption about distinct lvalue types. Nor does a program one of
+whose units records (or is given with `--options`) `-fno-strict-aliasing`, or
+was built by GCC below `-O2` (`-O0`, `-O1`, `-Og`, which do not turn
+`-fstrict-aliasing` on), whatever cverif is told.
+
+### Signed overflow and `-fwrapv`
+
+Signed `+`, `-`, `*`, `/`, `%`, negation and `abs` that overflow are
+undefined in C (C11 6.5p5): cverif assumes, as a condition for defined
+behaviour, that they do not, and the binary is not compared on the paths
+where they would. A unit built with `-fwrapv` (or `-fno-strict-overflow`,
+refused below) defines them: they wrap around, two's complement (the most
+negative value divided by -1 is itself, the remainder 0), and the binary must
+give the wrapped value there too, so a binary that saturates or folds
+`x + 1 > x` to 1 is a mismatch. Which applies is read from the unit's recorded
+options (GCC's `-g`; clang's `-grecord-command-line`), a compilation database's
+command line, or `--options`. Where none says, overflow is taken to be
+undefined, which is a guess about how the unit was built: the function is then
+verified again with overflow wrapping, and only a result that does not hold
+that way says `(assuming signed overflow is undefined (no -fwrapv))` (and a
+count in the summary); give `--options` with the unit's options to settle it.
+
+Options that change the meaning of the source in ways cverif does not model
+refuse the unit: `-ftrapv` (overflow traps), `-fwrapv-pointer` and
+`-fno-strict-overflow` (pointer arithmetic wraps around the address space:
+cverif assumes that a pointer formed by adding to another lies above it and
+is not null), and `-fno-delete-null-pointer-checks` (an object may lie at
+address 0: cverif assumes that a pointer that is dereferenced is not null).
+Where the options are not known, those defaults (GCC's and clang's) are taken.
+
+### Plain `char`
+
+Plain `char` is unsigned, as the ARM ABI says, unless the unit records (or is
+given) `-fsigned-char`: then it is signed in conversions and comparisons, in
+string literals and in character constants (`'\xff'` is -1; a multi-character
+constant such as `'\xff\xff'` keeps its value, 65535, as GCC and clang give
+it), in `#if` and in `CHAR_MIN`/`CHAR_MAX`. Where the options are not known,
+the ABI's unsigned `char` is taken.
 
 ### Indeterminate values handed over
 

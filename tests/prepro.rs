@@ -501,12 +501,31 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
     ] {
         text(&format!("{src}int x;\n"), &given(o)).unwrap_or_else(|e| panic!("{o}: {e}"));
     }
-    // A unit built with -fsigned-char is refused (cverif's char is the ABI's, unsigned).
-    let Err(e) = text("int x;\n", &given("-Os -fsigned-char")) else {
-        panic!("-fsigned-char")
-    };
-    assert!(e.contains("-fsigned-char"), "{e}");
-    text("int x;\n", &given("-fsigned-char -funsigned-char")).expect("the last one wins");
+    // -fsigned-char: plain char is signed (see tests/build_options.rs), the last one wins.
+    let signed = "#if defined(__CHAR_UNSIGNED__) || CHAR_MIN != -128 || '\\xff' != -1\n#error\n#endif\n";
+    text(
+        &format!("#include <limits.h>\n{signed}int x;\n"),
+        &given("-Os -fsigned-char"),
+    )
+    .expect("-fsigned-char");
+    let unsigned = "#if !defined(__CHAR_UNSIGNED__) || CHAR_MIN != 0 || '\\xff' != 255\n#error\n#endif\n";
+    text(
+        &format!("#include <limits.h>\n{unsigned}int x;\n"),
+        &given("-fsigned-char -funsigned-char"),
+    )
+    .expect("the last one wins");
+    // Options whose meaning cverif does not model refuse the unit.
+    for o in [
+        "-ftrapv",
+        "-fwrapv-pointer",
+        "-fno-strict-overflow",
+        "-fno-delete-null-pointer-checks",
+    ] {
+        let Err(e) = text("int x;\n", &given(&format!("-Os {o}"))) else {
+            panic!("{o}")
+        };
+        assert!(e.contains(o), "{e}");
+    }
     // The core: not known without build attributes or --cpu.
     for src in [
         "#ifdef __ARM_FEATURE_DSP\nint x;\n#endif\n",
@@ -814,13 +833,9 @@ fn recorded_options_decide_the_macros() {
         "{}",
         describe(&r)
     );
-    let obj = built(
-        "arm-none-eabi-gcc",
-        &src,
-        &["-mcpu=cortex-m4", "-g", "-O2", "-fsigned-char"],
-    );
-    let e = check(&load(&obj), &src, &cverif::c::Options::default()).expect_err("-fsigned-char");
-    assert!(e.contains("-fsigned-char"), "{e}");
+    let obj = built("arm-none-eabi-gcc", &src, &["-mcpu=cortex-m4", "-g", "-O2", "-ftrapv"]);
+    let e = check(&load(&obj), &src, &cverif::c::Options::default()).expect_err("-ftrapv");
+    assert!(e.contains("-ftrapv"), "{e}");
     let _ = std::fs::remove_file(obj);
 }
 

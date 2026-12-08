@@ -311,6 +311,30 @@ pub enum Aliasing {
     Compiler,
 }
 
+/// The aliasing rules a program is held to when cverif is told `given`: none where one of
+/// its units was built without strict aliasing (`-fno-strict-aliasing`, or GCC below `-O2`,
+/// as the unit's recorded or given options say): such a unit's code may rely on accesses
+/// through incompatible types meeting, and the rules of other units would be checked
+/// against code inlined from it.
+pub fn effective_aliasing(prog: &Program, given: Aliasing) -> Aliasing {
+    if prog.strict_aliasing_off { Aliasing::Off } else { given }
+}
+
+thread_local! {
+    /// Signed overflow wraps around in every unit whose options are not known, as under
+    /// `-fwrapv` (see `overflow_wrapping`).
+    static WRAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with signed overflow wrapping around in the units whose options are not known, as
+/// if they were built with `-fwrapv` (see `CExec::no_overflow`).
+pub(crate) fn overflow_wrapping<R>(f: impl FnOnce() -> R) -> R {
+    let before = WRAPPING.with(|w| w.replace(true));
+    let r = f();
+    WRAPPING.with(|w| w.set(before));
+    r
+}
+
 /// Addresses given to source functions the binary does not contain.
 pub const GHOST_FUNCS: std::ops::Range<u32> = 0xf7e0_0000..FROZEN_BASE;
 
@@ -2186,7 +2210,7 @@ impl<'a> CEnv<'a> {
             library_proved: Vec::new(),
             library_differs: Vec::new(),
             hosted: prog.hosted.or(crate::c::target::Target::for_image(image).hosted) != Some(false),
-            aliasing: Aliasing::default(),
+            aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
             asm_target: asm::asm_target(image),
             profile: image.profile,
@@ -6447,7 +6471,7 @@ impl<'a> CExec<'a> {
                 if p.is_signed(e.ty) {
                     let min = ctx.tm.konst(w, 1u64 << (w - 1));
                     let ok = ctx.tm.ne(v, min);
-                    ctx.assume(ok)?;
+                    self.no_overflow(ctx, ok)?;
                 }
                 Ok(ctx.tm.neg(v))
             }
@@ -7225,6 +7249,41 @@ impl<'a> CExec<'a> {
         Ok(self.bool_to_int(ctx, c))
     }
 
+    /// Whether signed overflow wraps around in the code being evaluated: the options of the
+    /// unit that defines the function of the innermost frame (see `Program::unit_wrapv`).
+    fn overflow_wraps(&self) -> Option<bool> {
+        let p = self.prog();
+        let fid = self.frames.last()?.func as usize;
+        let unit = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied())?;
+        p.unit_wrapv.get(unit as usize).copied().flatten()
+    }
+
+    /// `ok` is the condition under which a signed operation of the source (`+`, `-`, `*`,
+    /// `/`, `%`, negation, `abs`) does not overflow: assumed, as a condition for defined
+    /// behaviour (C11 6.5p5), unless the unit was built with `-fwrapv`, where the operation
+    /// wraps around and the caller's value (the result modulo 2^width) is the source's on
+    /// every path, overflow or not.  Where the unit's options are not known, overflow is
+    /// taken to be undefined, which is a guess about how the unit was built: a proof that
+    /// relies on it says so (`Ctx::overflow_guessed`), naming the assumption, unless the
+    /// function is also proved with overflow wrapping around there (`overflow_wrapping`,
+    /// see `verify::verify_function`).
+    ///
+    /// Sound with -fwrapv because nothing is assumed: the binary is compared on the paths
+    /// where the operation overflows too, with the wrapped value, which is what GCC and
+    /// clang give it under -fwrapv (two's complement, C23 6.2.6.2).
+    fn no_overflow(&mut self, ctx: &mut Ctx, ok: T) -> R<()> {
+        match self.overflow_wraps() {
+            Some(true) => Ok(()),
+            None if WRAPPING.with(|w| w.get()) => Ok(()),
+            known => {
+                if known.is_none() && ctx.tm.as_const(ok).is_none() {
+                    ctx.overflow_guessed = true;
+                }
+                ctx.assume(ok)
+            }
+        }
+    }
+
     fn binop(&mut self, ctx: &mut Ctx, op: BinOp, a: T, b: T, signed: bool) -> R<T> {
         let tm = &mut ctx.tm;
         let w = tm.width(a);
@@ -7232,13 +7291,14 @@ impl<'a> CExec<'a> {
             BinOp::Add | BinOp::Sub => {
                 let r = if op == BinOp::Add { tm.add(a, b) } else { tm.sub(a, b) };
                 if signed {
-                    // Signed overflow is undefined.
+                    // Signed overflow is undefined (unless the unit was built with -fwrapv,
+                    // where `r`, the sum modulo 2^w, is the value).
                     let x = if op == BinOp::Add { tm.xor(a, r) } else { tm.xor(a, b) };
                     let y = if op == BinOp::Add { tm.xor(b, r) } else { tm.xor(a, r) };
                     let both = tm.and(x, y);
                     let ovf = tm.extract(both, w - 1, 1);
                     let ok = tm.not(ovf);
-                    ctx.assume(ok)?;
+                    self.no_overflow(ctx, ok)?;
                 }
                 r
             }
@@ -7249,7 +7309,7 @@ impl<'a> CExec<'a> {
                     let wide = tm.mul(wa, wb);
                     let back = tm.sext(r, 2 * w);
                     let ok = tm.eq(wide, back);
-                    ctx.assume(ok)?;
+                    self.no_overflow(ctx, ok)?;
                 }
                 r
             }
@@ -7259,12 +7319,16 @@ impl<'a> CExec<'a> {
                 ctx.assume(nz)?;
                 let tm = &mut ctx.tm;
                 if signed {
+                    // (The quotient of the most negative value by -1 overflows too: with
+                    // -fwrapv it is that value, and the remainder 0, as `sdiv` and `srem`
+                    // make them, and as SDIV and the run-time library's division compute
+                    // them.)
                     let min = tm.konst(w, 1u64 << (w - 1));
                     let m1 = tm.konst(w, mask(w));
                     let (e1, e2) = (tm.eq(a, min), tm.eq(b, m1));
                     let bad = tm.and(e1, e2);
                     let ok = tm.not(bad);
-                    ctx.assume(ok)?;
+                    self.no_overflow(ctx, ok)?;
                 }
                 let tm = &mut ctx.tm;
                 match (op, signed) {
@@ -7758,7 +7822,7 @@ impl<'a> CExec<'a> {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(64, 1 << 63);
                 let ok = ctx.tm.ne(v, min);
-                ctx.assume(ok)?;
+                self.no_overflow(ctx, ok)?;
                 let z = ctx.tm.konst(64, 0);
                 let neg = ctx.tm.slt(v, z);
                 let n = ctx.tm.neg(v);
@@ -8028,7 +8092,7 @@ impl<'a> CExec<'a> {
                 let v = vals[0].0;
                 let min = ctx.tm.konst(32, 1 << 31);
                 let ok = ctx.tm.ne(v, min);
-                ctx.assume(ok)?;
+                self.no_overflow(ctx, ok)?;
                 let z = ctx.tm.konst(32, 0);
                 let neg = ctx.tm.slt(v, z);
                 let n = ctx.tm.neg(v);

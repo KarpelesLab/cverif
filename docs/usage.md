@@ -116,9 +116,12 @@ command line, which gives each of its units its options): the results name the a
 options`, and in the JSON `assumptions`). `-std=<std>` (also `__STRICT_ANSI__`, as the
 compiler's own `-std=c..` / `-std=gnu..`), `-ffreestanding` and `-fhosted` given to
 cverif decide their macros alone, for every file (a compilation database's own `-std=`
-still comes first); `-D` overrides everything. A unit built with `-fsigned-char` (as
-recorded or given) is refused: cverif's plain `char` is the ARM ABI's, unsigned (a build
-whose options are not known is taken to follow the ABI).
+still comes first); `-D` overrides everything. The options also say what the source
+means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing` and
+`-fsigned-char` are read as recorded or given, and `-ftrapv`, `-fwrapv-pointer`,
+`-fno-strict-overflow` and `-fno-delete-null-pointer-checks` refuse the unit (see
+[how-it-works.md](how-it-works.md#signed-overflow-and--fwrapv)); a result that relies
+on signed overflow being undefined in a unit whose options are not known says so.
 
 **The core.** `__ARM_ARCH`, `__ARM_ARCH_7EM__` and the like, `__thumb2__`, the ACLE
 feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_IDIV`,

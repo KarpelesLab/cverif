@@ -1145,6 +1145,17 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
             "                 {aliasing} results assume strict aliasing as compilers implement it (-fno-strict-aliasing, --standard-aliasing: see --help)"
         );
     }
+    let overflow = (r.funcs.iter())
+        .filter(|f| {
+            matches!(f.status, Status::Proved | Status::Bounded(_))
+                && f.assumes.iter().any(|a| a == cverif::verify::OVERFLOW_ASSUMPTION)
+        })
+        .count();
+    if overflow > 0 {
+        println!(
+            "                 {overflow} results assume signed overflow is undefined: their units' options are not recorded (--options, with -fwrapv if they were built with it)"
+        );
+    }
     println!(
         "source coverage: {:5.1}%  ({} of {} statements and branches proved)",
         100.0 * r.src_coverage(),

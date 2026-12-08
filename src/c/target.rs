@@ -127,7 +127,7 @@ pub struct Flags {
     pub pic: u8,
     /// `-fpie` or `-fPIE`.
     pub pie: bool,
-    /// `-fsigned-char`: plain `char` is signed, against the ABI (which cverif does not model).
+    /// `-fsigned-char`: plain `char` is signed, against the ABI.
     pub signed_char: bool,
     /// `-mfloat-abi=`: "soft", "softfp" or "hard".
     pub float_abi: Option<String>,
@@ -135,6 +135,23 @@ pub struct Flags {
     pub unaligned: Option<bool>,
     /// The last `-mcpu=` or `-march=` names `+nodsp` (`Some(false)`) or `+dsp`.
     pub dsp: Option<bool>,
+    /// `-fwrapv` (or `-fno-strict-overflow`), not undone by a later `-fno-wrapv` or
+    /// `-fstrict-overflow`: signed `+`, `-`, `*` and negation wrap around instead of being
+    /// undefined on overflow (unless `trapv` also holds).
+    pub wrapv: bool,
+    /// `-fwrapv-pointer` (or `-fno-strict-overflow`): pointer arithmetic wraps around.
+    pub wrapv_pointer: bool,
+    /// `-ftrapv`, not undone by a later `-fno-trapv`: signed overflow traps (GCC lets a
+    /// later `-fwrapv` win over it, clang does not).
+    pub trapv: bool,
+    /// `-fno-delete-null-pointer-checks`: the compiler does not assume that a pointer that is
+    /// dereferenced is not null (an object may lie at address 0).
+    pub keep_null_pointer_checks: bool,
+    /// `-fstrict-aliasing` (`Some(true)`) or `-fno-strict-aliasing` given explicitly.
+    pub strict_aliasing: Option<bool>,
+    /// The last `-O`, as a level: 0 for `-O0` (or none), 1 for `-O`, `-O1` and `-Og`, 2 for
+    /// `-O2`, `-Os` and `-Oz`, 3 for `-O3` and `-Ofast`.
+    pub opt_level: u8,
 }
 
 impl Flags {
@@ -147,7 +164,8 @@ impl Flags {
                 "-finline" => f.no_inline = false,
                 "-fgnu89-inline" => f.gnu89_inline = Some(true),
                 "-fno-gnu89-inline" => f.gnu89_inline = Some(false),
-                "-ffast-math" | "-Ofast" => (f.fast_math, f.finite_math, f.no_math_errno) = (true, true, true),
+                "-ffast-math" => (f.fast_math, f.finite_math, f.no_math_errno) = (true, true, true),
+                "-Ofast" => (f.fast_math, f.finite_math, f.no_math_errno, f.opt_level) = (true, true, true, 3),
                 "-fno-fast-math" => (f.fast_math, f.finite_math, f.no_math_errno) = (false, false, false),
                 "-ffinite-math-only" => f.finite_math = true,
                 "-fno-finite-math-only" => (f.finite_math, f.fast_math) = (false, false),
@@ -174,8 +192,33 @@ impl Flags {
                 "-funsigned-char" | "-fno-signed-char" => f.signed_char = false,
                 "-munaligned-access" => f.unaligned = Some(true),
                 "-mno-unaligned-access" => f.unaligned = Some(false),
+                // (-fno-strict-overflow is -fwrapv -fwrapv-pointer, -fstrict-overflow undoes
+                // both, in GCC and in clang 20 and later.  GCC lets the last of -fwrapv and
+                // -ftrapv win, clang lets -ftrapv win wherever it is: `trapv` is any -ftrapv
+                // not undone by -fno-trapv, which is refused either way.)
+                "-fwrapv" => f.wrapv = true,
+                "-fno-wrapv" => f.wrapv = false,
+                "-fwrapv-pointer" => f.wrapv_pointer = true,
+                "-fno-wrapv-pointer" => f.wrapv_pointer = false,
+                "-fno-strict-overflow" => (f.wrapv, f.wrapv_pointer) = (true, true),
+                "-fstrict-overflow" => (f.wrapv, f.wrapv_pointer) = (false, false),
+                "-ftrapv" => f.trapv = true,
+                "-fno-trapv" => f.trapv = false,
+                "-fno-delete-null-pointer-checks" => f.keep_null_pointer_checks = true,
+                "-fdelete-null-pointer-checks" => f.keep_null_pointer_checks = false,
+                "-fstrict-aliasing" => f.strict_aliasing = Some(true),
+                "-fno-strict-aliasing" => f.strict_aliasing = Some(false),
+                "-O0" => f.opt_level = 0,
+                "-O" | "-O1" | "-Og" => f.opt_level = 1,
+                "-O2" | "-Os" | "-Oz" => f.opt_level = 2,
+                "-O3" => f.opt_level = 3,
                 _ => {
-                    if let Some(v) = a.strip_prefix("-mfloat-abi=") {
+                    if let Some(n) = a
+                        .strip_prefix("-O")
+                        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        f.opt_level = n.parse::<u32>().map_or(3, |n| n.min(3) as u8);
+                    } else if let Some(v) = a.strip_prefix("-mfloat-abi=") {
                         f.float_abi = Some(v.to_string());
                     } else if let Some(v) = a.strip_prefix("-mcpu=").or_else(|| a.strip_prefix("-march=")) {
                         f.dsp = if v.contains("+nodsp") {
@@ -248,6 +291,14 @@ impl Target {
         }
         if self.hard_float {
             s.push_str(", hard float");
+        }
+        if let Some(f) = &self.flags {
+            if f.wrapv {
+                s.push_str(", -fwrapv (signed overflow wraps around)");
+            }
+            if f.signed_char {
+                s.push_str(", -fsigned-char (plain char is signed)");
+            }
         }
         if let Some(v) = self.feature_cmse() {
             s.push_str(&format!(", __ARM_FEATURE_CMSE {v}"));
@@ -855,8 +906,7 @@ impl Target {
         v.push(("__pic__", each(&|f| if f.pic > 0 { val(f.pic) } else { Def::Undef })));
         v.push(("__PIE__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
         v.push(("__pie__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
-        // Plain char is unsigned in the ARM ABI (a unit built with `-fsigned-char` is refused:
-        // see `c::parse_units`).
+        // Plain char is unsigned in the ARM ABI, signed in a unit built with `-fsigned-char`.
         v.push((
             "__CHAR_UNSIGNED__",
             flag(!self.flags.as_ref().is_some_and(|f| f.signed_char)),

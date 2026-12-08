@@ -41,6 +41,11 @@ pub enum Tok {
     /// reaches the parser is an error there.
     Other(Rc<str>),
     Eof,
+    /// A character constant of one plain `char` (`'a'`, `'\xff'`): the byte, whose value as an
+    /// `int` depends on whether plain `char` is signed (GCC and clang: `'\xff'` is 255 or -1).
+    /// `Char` is any other character constant, wide or of several characters, whose value does
+    /// not (`'\xff\xff'` is 65535 either way).
+    PlainChar(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +96,7 @@ impl Token {
             }
             Tok::WStr(..) => "L\"...\"".into(),
             Tok::Char(c) => format!("{c}"),
+            Tok::PlainChar(c) => format!("{c}"),
             Tok::Punct(p) => p.to_string(),
             Tok::Other(s) => s.to_string(),
             Tok::Eof => String::new(),
@@ -346,9 +352,11 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                 Tok::WStr(enc.into(), unit)
             } else if unit > 1 {
                 Tok::Char(chars.first().copied().unwrap_or(0))
+            } else if let [c] = chars[..] {
+                Tok::PlainChar(c as u8)
             } else {
-                // Plain char is unsigned on ARM; a multi-character constant packs its
-                // characters big-end first, as GCC and Clang do.
+                // A multi-character constant packs its characters big-end first, as GCC and
+                // Clang do, whatever the signedness of plain char.
                 Tok::Char(chars.iter().fold(0u32, |v, c| v << 8 | (c & 0xff)))
             }
         } else if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
@@ -630,7 +638,8 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("stdbool.h", "#define bool _Bool\n#define true 1\n#define false 0\n"),
     (
         "limits.h",
-        "#define CHAR_BIT 8\n#define SCHAR_MIN (-128)\n#define SCHAR_MAX 127\n#define UCHAR_MAX 255\n#define CHAR_MIN 0\n#define CHAR_MAX 255\n\
+        "#define CHAR_BIT 8\n#define SCHAR_MIN (-128)\n#define SCHAR_MAX 127\n#define UCHAR_MAX 255\n\
+         #ifdef __CHAR_UNSIGNED__\n#define CHAR_MIN 0\n#define CHAR_MAX 255\n#else\n#define CHAR_MIN (-128)\n#define CHAR_MAX 127\n#endif\n\
          #define SHRT_MIN (-32768)\n#define SHRT_MAX 32767\n#define USHRT_MAX 65535\n#define INT_MIN (-2147483647-1)\n#define INT_MAX 2147483647\n\
          #define UINT_MAX 4294967295U\n#define LONG_MIN (-2147483647L-1)\n#define LONG_MAX 2147483647L\n#define ULONG_MAX 4294967295UL\n\
          #define LLONG_MIN (-9223372036854775807LL-1)\n#define LLONG_MAX 9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n",
@@ -1774,6 +1783,7 @@ impl Preprocessor {
             loc,
             uns: false,
             kind: Known::Value,
+            signed_char: self.queries.flags.as_ref().is_some_and(|f| f.signed_char),
         };
         let v = e.ternary()?;
         if e.pos != post.len() {
@@ -1819,6 +1829,9 @@ struct IfEval<'a> {
     /// What is known of the value last computed: a query cverif cannot answer makes it
     /// unknown, unless the operators around it make its value irrelevant (`1 || X`).
     kind: Known,
+    /// Plain `char` is signed (`-fsigned-char`): a character constant such as `'\xff'` is
+    /// negative.
+    signed_char: bool,
 }
 
 impl IfEval<'_> {
@@ -2014,6 +2027,10 @@ impl IfEval<'_> {
             Tok::Char(c) => {
                 self.uns = false;
                 Ok(*c as i64)
+            }
+            Tok::PlainChar(c) => {
+                self.uns = false;
+                Ok(if self.signed_char { *c as i8 as i64 } else { *c as i64 })
             }
             Tok::Ident(s) => {
                 self.uns = false;
