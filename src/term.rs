@@ -88,7 +88,12 @@ pub struct Terms {
     sum_spare: Vec<(T, u64)>,
     /// The stack and operand buffer of the last substitution, for the next one (see `subst_in`).
     subst_spare: (Vec<(T, bool)>, Vec<T>),
+    /// The one-bit constants 0 and 1 once made (`NO_TERM` before): asked for at every turn.
+    bools: [T; 2],
 }
+
+/// No term (see `Terms::bools`).
+const NO_TERM: T = T::MAX;
 
 /// A linear form `sum(coeff * term) + k` as stored in a term (see `Terms::lin_view`): the
 /// terms of a sum, or a single term with coefficient 1, coefficients negated if `neg`.
@@ -205,6 +210,7 @@ impl Terms {
             aligned_syms: FxHashMap::default(),
             sum_spare: Vec::new(),
             subst_spare: (Vec::new(), Vec::new()),
+            bools: [NO_TERM; 2],
         }
     }
 
@@ -331,6 +337,14 @@ impl Terms {
     // ----- leaves -------------------------------------------------------
 
     pub fn konst(&mut self, w: u8, v: u64) -> T {
+        if w == 1 {
+            // (The term `intern` gives, kept: it is the same every time.)
+            let b = (v & 1) as usize;
+            if self.bools[b] == NO_TERM {
+                self.bools[b] = self.intern(Node::Const(v & 1), 1);
+            }
+            return self.bools[b];
+        }
         self.intern(Node::Const(v & mask(w)), w)
     }
 
