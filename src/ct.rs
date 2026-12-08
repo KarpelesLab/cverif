@@ -235,6 +235,11 @@ pub struct Need {
     /// marks' [`Mark::public_words`] then hold the words behind each parameter the call
     /// showed to be public, for a union with a need of all of memory.)
     pub places: BTreeSet<u32>,
+    /// The registers that may hold secrets at the call while carrying none of the callee's
+    /// parameters (a value the caller keeps, what an earlier call given secrets left), as a
+    /// mask (see [`reg_bit`]): the callee is checked with them secret at its entry (see
+    /// [`Spec::checker_with`]).
+    pub regs: u64,
 }
 
 impl Need {
@@ -275,6 +280,7 @@ impl Need {
         }
         self.memory = memory;
         self.places = places;
+        self.regs |= o.regs;
     }
 
     /// Is everything `o` gives secret here as well?
@@ -284,12 +290,37 @@ impl Need {
             && (!self.memory
                 || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
             && (self.memory || o.places.is_subset(&self.places))
+            && o.regs & !self.regs == 0
     }
 
     /// Nothing secret.
     pub fn is_empty(&self) -> bool {
-        !self.memory && self.places.is_empty() && self.marks.iter().all(|m| !m.value && !m.pointee)
+        !self.memory && self.places.is_empty() && self.regs == 0 && self.marks.iter().all(|m| !m.value && !m.pointee)
     }
+}
+
+/// The bit of a register in [`Need::regs`]: core register `rN` (`N` below 13), `sN` of the
+/// floating-point unit, a condition flag (`n`, `z`, `c`, `v`: `flag`) or one of the FPSCR's
+/// (`fpflag`).
+pub fn reg_bit(what: RegName) -> u64 {
+    1 << match what {
+        RegName::Core(n) => n as u32,
+        RegName::S(n) => 16 + n as u32,
+        RegName::Flag(n) => 48 + n as u32,
+        RegName::FpFlag(n) => 52 + n as u32,
+    }
+}
+
+/// A register a call passes a callee (see [`reg_bit`]): `Core(n)` is `rn` (n below 13),
+/// `S(n)` is `sn` (n below 32), `Flag(i)` and `FpFlag(i)` the condition flags N, Z, C, V
+/// (i below 4) of the core and of the FPSCR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegName {
+    Core(u8),
+    S(u8),
+    Flag(u8),
+    FpFlag(u8),
 }
 
 /// Most words of memory at fixed addresses a call shows to be all that may hold secrets in
@@ -315,6 +346,9 @@ pub struct Spec {
     /// Functions checked with the words of memory at these addresses secret (see
     /// [`Need::places`]), and not in `memory`.
     places: HashMap<String, BTreeSet<u32>>,
+    /// Functions checked with some registers that carry none of their parameters secret at
+    /// the entry, with their mask (see [`Need::regs`]).
+    regs: HashMap<String, u64>,
     /// Functions with code in the image that may leave secrets in memory (see
     /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
     dirty: HashSet<String>,
@@ -967,6 +1001,7 @@ impl Spec {
             funcs,
             memory: HashSet::new(),
             places: HashMap::new(),
+            regs: HashMap::new(),
             dirty: HashSet::new(),
             dirty_params: HashMap::new(),
             dirty_extents: HashMap::new(),
@@ -1004,6 +1039,7 @@ impl Spec {
             marks,
             memory: self.memory.contains(name),
             places: self.places.get(name).cloned().unwrap_or_default(),
+            regs: self.regs.get(name).copied().unwrap_or(0),
         })
     }
 
@@ -1136,6 +1172,7 @@ impl Spec {
                 marks: std::mem::take(marks),
                 memory: s.memory.contains(name),
                 places: s.places.remove(name).unwrap_or_default(),
+                regs: s.regs.get(name).copied().unwrap_or(0),
             };
             have.union(n);
             *marks = have.marks;
@@ -1143,6 +1180,9 @@ impl Spec {
                 s.memory.insert(name.clone());
             } else if !have.places.is_empty() {
                 s.places.insert(name.clone(), have.places);
+            }
+            if have.regs != 0 {
+                s.regs.insert(name.clone(), have.regs);
             }
         }
         s
@@ -1159,6 +1199,32 @@ impl Spec {
         args: &[T],
         words: &[Vec<T>],
         pre: &[T],
+    ) -> Option<Checker> {
+        self.checker_with(ctx, prog, fid, args, words, pre, &[])
+    }
+
+    /// [`Spec::checker`], with `others` the values every other register holds at the entry
+    /// (the core registers but the stack pointer and the return address, the floating-point
+    /// registers, the flags), with their names and bits (see [`reg_bit`]).  Where the
+    /// function is checked for callers that may leave secrets in registers that carry none of
+    /// its parameters ([`Need::regs`]), those of `others` in that mask that are no
+    /// parameter's (not among `args` or `words`) are secret.
+    ///
+    /// Soundness.  A call passes the callee every register, whatever its prototype says; the
+    /// callee's code may read any of them (a compiled C function only saves and restores
+    /// those that carry no parameter, but nothing is assumed of the code).  A call that is
+    /// given secrets in such a register says so (see [`Checker::call_body_places`]); the
+    /// callee is then checked with every one of them secret, which covers whichever it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn checker_with(
+        self: &Arc<Self>,
+        ctx: &mut Ctx,
+        prog: &Program,
+        fid: u32,
+        args: &[T],
+        words: &[Vec<T>],
+        pre: &[T],
+        others: &[(T, String, u64)],
     ) -> Option<Checker> {
         let f = &prog.funcs[fid as usize];
         let marks = self.funcs.get(&*f.name)?;
@@ -1283,6 +1349,24 @@ impl Spec {
                 ));
             }
             c.param_pub.push((all.then(|| format!("{}:*{name}", f.name)), rec));
+        }
+        // Checked for callers that may leave secrets in the registers that carry no parameter.
+        if let Some(&mask) = self.regs.get(&*f.name) {
+            let mut params: HashSet<T> = HashSet::new();
+            for &a in args.iter().chain(words.iter().flatten()) {
+                params.extend(sym_leaves(ctx, a));
+            }
+            for (r, label, bit) in others {
+                if mask & bit == 0 {
+                    continue;
+                }
+                for l in sym_leaves(ctx, *r) {
+                    if !params.contains(&l) {
+                        c.names.entry(l).or_insert_with(|| format!("{label} at the entry"));
+                        c.secret.insert(l);
+                    }
+                }
+            }
         }
         // Checked for a caller that may have left secrets anywhere in memory: every byte the
         // function reads from memory it was not given (world memory from the entry on) is secret.
@@ -3048,7 +3132,7 @@ impl Checker {
         memory: bool,
         public: &[u64],
     ) -> bool {
-        self.call_body_places(ctx, at, callee, args, nparams, memory, public, &BTreeSet::new())
+        self.call_body_places(ctx, at, callee, args, nparams, memory, public, &BTreeSet::new(), 0)
     }
 
     /// [`Checker::call_body_public`], where (without `memory`) the callee may find secrets in
@@ -3057,6 +3141,9 @@ impl Checker {
     /// with those words secret ([`Need::places`]).  `public[i]` then holds the words behind
     /// argument `i` that hold public values, as with `memory` (for a union with a need of all
     /// of memory, see [`Need::union`]).  More than [`PLACE_WORDS`] places: as `memory`.
+    /// `regs`: the registers that carry none of the callee's parameters and may hold a secret
+    /// at the call (see [`Checker::secret_registers`]); the callee is checked with them secret
+    /// ([`Need::regs`]).
     #[allow(clippy::too_many_arguments)]
     pub fn call_body_places(
         &mut self,
@@ -3068,6 +3155,7 @@ impl Checker {
         memory: bool,
         public: &[u64],
         places: &BTreeSet<u32>,
+        regs: u64,
     ) -> bool {
         let memory = memory || places.len() > PLACE_WORDS as usize;
         let places = if memory { BTreeSet::new() } else { places.clone() };
@@ -3076,6 +3164,7 @@ impl Checker {
             marks: vec![Mark::default(); nparams],
             memory,
             places,
+            regs,
         };
         // (Secret memory given for a parameter whose memory is declared public is a violation
         // of this call, `arg_declared_public`: the callee is not checked for it.)
@@ -3102,6 +3191,21 @@ impl Checker {
         self.callees.insert(callee.to_string());
         self.needs.entry(callee.to_string()).or_default().union(&need);
         true
+    }
+
+    /// A call to `callee`, a function whose code is in the image with `nparams` parameters,
+    /// made where a register that carries none of its parameters may hold a secret (see
+    /// [`Checker::secret_registers`]), and that is not the source's call (whose
+    /// arguments [`Checker::call_body_places`] records): the callee is checked with those
+    /// registers secret ([`Need::regs`]), and the result rests on it.
+    pub fn call_regs(&mut self, callee: &str, nparams: usize, regs: u64) {
+        let need = Need {
+            marks: vec![Mark::default(); nparams],
+            regs,
+            ..Default::default()
+        };
+        self.callees.insert(callee.to_string());
+        self.needs.entry(callee.to_string()).or_default().union(&need);
     }
 
     /// The words from `v` on (`n` bytes, at most [`PUBLIC_WORDS`] words) that hold public
@@ -3224,6 +3328,16 @@ impl Checker {
             .iter()
             .any(|&(a, v)| self.mentions(ctx, v) && !self.points_secret(ctx, a))
             || contents.iter().any(|&v| self.mentions(ctx, v))
+    }
+
+    /// The registers among `regs` (value and bit, see [`reg_bit`]: those that carry none of a
+    /// callee's parameters) that may hold a secret at the call, as a mask: those whose value
+    /// mentions one.  (Syntactically: a value that only looks secret makes the callee checked
+    /// with more secret, never with less.)
+    pub fn secret_registers(&mut self, ctx: &Ctx, regs: &[(T, u64)]) -> u64 {
+        regs.iter()
+            .filter(|&&(r, _)| self.mentions(ctx, r))
+            .fold(0, |m, &(_, b)| m | b)
     }
 
     /// Where a callee may find secrets in memory (the same `writes` and `contents` as for

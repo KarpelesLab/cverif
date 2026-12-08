@@ -2282,3 +2282,99 @@ fn secrets_at_fixed_places() {
         leak(&out, "name");
     }
 }
+
+// ----- registers that carry no parameter (`ct_regs.c`, #124) -----------------------------------
+
+/// After a call given secrets, the caller-saved registers hold what it left: secret.  A callee
+/// that takes fewer parameters than there are such registers (`is_retryable`, one; `release`,
+/// none) is checked with those registers secret at its entry: it only saves and restores them
+/// (with the stack protector too), so it is constant time, and so is its caller.  The mutant
+/// (`ct_regs_mut.s`) branches on r1, which carries none of its parameters: a violation, in it
+/// and in its caller, where the register held a secret (#124).
+#[test]
+fn registers_beyond_the_parameters() {
+    if !GCC.available() {
+        return;
+    }
+    let dir = root().join("tests/corpus");
+    let src = dir.join("ct_regs.c");
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    let os = |s: &Path| s.as_os_str().to_owned();
+    let link = |tag: &str, objs: &[&Path]| -> PathBuf {
+        let elf = tmp.join(format!("ct_regs-{tag}-{}.elf", std::process::id()));
+        let mut args: Vec<std::ffi::OsString> = [
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-nostdlib",
+            "-Wl,-Ttext=0x8000",
+            "-Wl,-e,_start",
+        ]
+        .iter()
+        .map(|s| s.into())
+        .collect();
+        args.extend(["-o".into(), os(&elf)]);
+        args.extend(objs.iter().map(|o| os(o)));
+        let refs: Vec<&std::ffi::OsStr> = args.iter().map(|s| s.as_os_str()).collect();
+        tool("arm-none-eabi-gcc", &refs);
+        elf
+    };
+    // (Without interprocedural register allocation, the caller keeps nothing of its own in r1
+    // across the first call: r1 holds what that call left.)
+    let flags = ["-fno-ipa-ra"];
+    let plain = GCC
+        .try_compile_flags(&src, "cortex-m4", "-O2", &[], &flags)
+        .expect("compile");
+    let guarded = GCC
+        .try_compile_flags(&src, "cortex-m4", "-O2", &[], &["-fno-ipa-ra", "-fstack-protector-all"])
+        .expect("compile");
+    let caller = GCC
+        .try_compile_flags(&src, "cortex-m4", "-O2", &["NO_CALLEE"], &flags)
+        .expect("compile");
+    let mutant = tmp.join(format!("ct_regs_mut-{}.o", std::process::id()));
+    tool(
+        "arm-none-eabi-as",
+        &[
+            "-mcpu=cortex-m4".as_ref(),
+            "-mthumb".as_ref(),
+            os(&dir.join("ct_regs_mut.s")).as_os_str(),
+            "-o".as_ref(),
+            os(&mutant).as_os_str(),
+        ],
+    );
+    let run = |elf: &Path| -> String {
+        let mut v: Vec<std::ffi::OsString> = vec!["--cpu".into(), "cortex-m4".into(), os(elf), os(&src)];
+        for f in ["top", "mix", "is_retryable", "release"] {
+            v.extend(["--only".into(), f.into()]);
+        }
+        v.extend(["--constant-time".into(), "top:*0".into()]);
+        let refs: Vec<&std::ffi::OsStr> = v.iter().map(|s| s.as_os_str()).collect();
+        run_cverif(&refs).1
+    };
+    for (tag, obj) in [("plain", &plain), ("guarded", &guarded)] {
+        let out = run(&link(tag, &[obj]));
+        for f in ["is_retryable", "release"] {
+            let l = line_for(&out, f);
+            assert!(
+                l.starts_with("PROVED") && l.contains("[constant time, checked for caller top]"),
+                "{tag}: {f}\n{out}"
+            );
+        }
+        let top = line_for(&out, "top");
+        assert!(
+            top.starts_with("PROVED") && top.contains("[constant time]"),
+            "{tag}\n{out}"
+        );
+        assert!(!out.contains("argument 2"), "{tag}\n{out}");
+    }
+    let out = run(&link("mutant", &[&caller, &mutant]));
+    let callee = line_for(&out, "is_retryable");
+    assert!(
+        callee.starts_with("CT-VIOLATION") && callee.contains("secret r1 at the entry"),
+        "{out}"
+    );
+    assert!(
+        line_for(&out, "top").starts_with("CT-VIOLATION")
+            && out.contains("gives secrets to is_retryable, which is not constant time"),
+        "{out}"
+    );
+}

@@ -6642,6 +6642,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         }
                         _ => ct_helper(
                             ctx,
+                            job,
                             &mut ct.borrow_mut(),
                             &m,
                             &name,
@@ -9441,7 +9442,7 @@ fn verify_attempt(
             stack_args.pop();
         }
     }
-    let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre);
+    let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre, &regs);
     let (rt_fn, rt_cands) = rt_locals_of(prog, fid, &opaque);
     let job = Job {
         prog,

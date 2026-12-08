@@ -1316,6 +1316,15 @@ impl Machine {
         }
     }
 
+    /// The terms the floating-point flags (FPSCR.NZCV) are made of, as [`Machine::flags_id`]
+    /// gives those of the condition flags (`T::MAX` where there is none).
+    pub fn fpflags_id(&self) -> [T; 4] {
+        match self.fpflags {
+            fpu::FpFlags::Cmp(a, b) => [a, b, T::MAX, T::MAX],
+            fpu::FpFlags::Nzcv(n, z, c, v) => [n, z, c, v],
+        }
+    }
+
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {
         let mut f = |what: &str| ctx.named_sym(&format!("{tag}.flag.{what}"), 1);
         self.flags = Flags::Nzcv(f("n"), f("z"), f("c"), f("v"));

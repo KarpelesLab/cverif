@@ -10,6 +10,7 @@ use crate::ct::{Arg, Checker, Outcome, Show, Violation};
 /// a memory routine's policy may be taken (see `verify::library_meaning`).
 pub(super) fn ct_helper(
     ctx: &mut Ctx,
+    job: &Job,
     ct: &mut Checker,
     m: &Machine,
     name: &str,
@@ -44,10 +45,93 @@ pub(super) fn ct_helper(
         }
         return;
     }
+    // A function of the program: the registers its prototype's parameters take (#124: not
+    // a register beyond them, which is no argument).  Another register that may hold a
+    // secret has the callee, where its code is checked here, checked with all such
+    // registers secret (see `ct::Need::regs`).
+    if let Some(carry) = program_arg_regs(job, name) {
+        let args: Vec<(T, Arg)> = (0..4).filter(|&i| carry[i]).map(|i| (m.regs[i], Arg::Public)).collect();
+        ct.call(ctx, at, name, &args);
+        if let Some(nparams) = ct.spec().body(name) {
+            let others = other_registers(m, &carry, &[false; 32]);
+            let regs = ct.secret_registers(ctx, &others);
+            if regs != 0 {
+                ct.call_regs(name, nparams, regs);
+            }
+        }
+        return;
+    }
     // Division, 64-bit arithmetic, soft float, bit counts: variable time in libgcc.
     let n = crate::ct::helper_words(name).min(4);
     let args: Vec<(T, Arg)> = (0..n).map(|i| (m.regs[i], Arg::Public)).collect();
     ct.call(ctx, at, name, &args);
+}
+
+/// The registers a call passes its callee that carry none of its parameters (`carry`: the core
+/// registers that do, `scarry`: the floating-point ones), with their bits (see
+/// `ct::reg_bit`): r0 to r12, s0 to s31, the condition flags and the FPSCR's.  (The flags
+/// after a comparison are the terms compared: each gives all four bits.)
+fn other_registers(m: &Machine, carry: &[bool; 16], scarry: &[bool; 32]) -> Vec<(T, u64)> {
+    use crate::ct::{RegName, reg_bit};
+    let mut out: Vec<(T, u64)> = (0..13u8)
+        .filter(|&i| !carry[i as usize])
+        .map(|i| (m.regs[i as usize], reg_bit(RegName::Core(i))))
+        .collect();
+    out.extend(
+        (0..32u8)
+            .filter(|&i| !scarry[i as usize])
+            .map(|i| (m.fregs[i as usize], reg_bit(RegName::S(i)))),
+    );
+    let all = |f: fn(u8) -> RegName| (0..4).fold(0, |b, i| b | reg_bit(f(i)));
+    for (ids, bits) in [
+        (m.flags_id(), all(RegName::Flag)),
+        (m.fpflags_id(), all(RegName::FpFlag)),
+    ] {
+        out.extend(ids.into_iter().filter(|&t| t < T::MAX - 2).map(|t| (t, bits)));
+    }
+    out
+}
+
+/// The core registers (r0 to r3) that carry the parameters of `name`, a function the program
+/// declares with a prototype, without variable arguments, its parameters all of scalar type
+/// (each declaration of that name agreeing), under the base procedure call standard (core
+/// registers only, as soft float passes floating-point values).  `None` otherwise: then every
+/// register a run-time helper of that name would read is taken as an argument.
+///
+/// Sound: a call reaches the callee with every register, and those the prototype gives no
+/// parameter are no argument the caller passes; what the callee may do with them is checked
+/// where its code is (see `ct::Need::regs`), and a callee without code here is an unknown
+/// function, of which the call's arguments are all that is checked, as for any.
+fn program_arg_regs(job: &Job, name: &str) -> Option<[bool; 16]> {
+    let p = job.prog;
+    let mut shapes = (p.funcs.iter()).filter(|f| *f.name == *name).map(|f| &f.ty);
+    let first = shapes.next()?;
+    if !first.proto || first.variadic || shapes.any(|t| t.params != first.params || !t.proto || t.variadic) {
+        return None;
+    }
+    let mut widths = Vec::new();
+    for &t in &first.params {
+        let scalar = matches!(
+            p.ty(t),
+            crate::c::ast::Type::Bool | crate::c::ast::Type::Int { .. } | crate::c::ast::Type::Ptr(_)
+        ) || (!job.hard && p.is_float(t));
+        if !scalar {
+            return None;
+        }
+        widths.push(if p.size_of(t)? > 4 { 64 } else { 32 });
+    }
+    let mut carry = [false; 16];
+    for loc in crate::sym::arg_locs(&widths) {
+        match loc {
+            ArgLoc::Reg(n) => carry[n as usize] = true,
+            ArgLoc::RegPair(n) => {
+                carry[n as usize] = true;
+                carry[n as usize + 1] = true;
+            }
+            _ => {}
+        }
+    }
+    Some(carry)
 }
 
 /// The binary calls the library's absolute-value routine `name` (`wide`: 64-bit), whose code
@@ -261,7 +345,39 @@ pub(super) fn ct_event(
                 public.push(ct.public_words(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
             }
         }
-        if !ct.call_body_places(ctx, m.at, name, &vals, nparams, all, &public, &places) {
+        // (Whether a register that carries none of the callee's parameters holds a secret
+        // here: the callee is then checked with all of them secret, see `ct::Need::regs`.)
+        let regs = {
+            let proto = body_of(job.prog, job.env, name)
+                .map(|fid| &job.prog.funcs[fid as usize].ty)
+                .is_some_and(|t| t.proto && !t.variadic);
+            let (mut carry, mut scarry) = ([false; 16], [false; 32]);
+            if proto {
+                for (i, loc) in locs.iter().enumerate() {
+                    if let Some(words) = hard.as_ref().and_then(|w| w.get(i)) {
+                        for w in words {
+                            match *w {
+                                crate::hardfp::Word::Reg(n) => carry[n as usize] = true,
+                                crate::hardfp::Word::S(n) => scarry[n as usize] = true,
+                                crate::hardfp::Word::Stack(_) => {}
+                            }
+                        }
+                        continue;
+                    }
+                    match *loc {
+                        Some(ArgLoc::Reg(n)) => carry[n as usize] = true,
+                        Some(ArgLoc::RegPair(n)) => {
+                            carry[n as usize] = true;
+                            carry[n as usize + 1] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let others = other_registers(m, &carry, &scarry);
+            ct.secret_registers(ctx, &others)
+        };
+        if !ct.call_body_places(ctx, m.at, name, &vals, nparams, all, &public, &places, regs) {
             return;
         }
         pointees = ct.last_pointees().to_vec();
@@ -574,6 +690,7 @@ pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine,
 }
 
 /// The checker for an attempt at function `fid`, if it is marked constant time.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ct_setup(
     ctx: &mut Ctx,
     opts: &Options,
@@ -582,9 +699,34 @@ pub(super) fn ct_setup(
     args: &[T],
     words: &[Vec<T>],
     pre: &[T],
+    regs: &[T; 16],
 ) -> Option<std::rc::Rc<std::cell::RefCell<Checker>>> {
     let spec = opts.ct_spec.as_ref()?;
-    let c = spec.checker(ctx, prog, fid, args, words, pre)?;
+    // (Every other register at the entry, for a function checked with those that carry no
+    // parameter secret: see `ct::Spec::checker_with`.  The machine starts from these symbols.)
+    use crate::ct::{RegName, reg_bit};
+    let mut others: Vec<(T, String, u64)> = (0..13)
+        .map(|i| (regs[i], format!("r{i}"), reg_bit(RegName::Core(i as u8))))
+        .collect();
+    for i in 0..32u8 {
+        others.push((
+            ctx.named_sym(&format!("s{i}"), 32),
+            format!("s{i}"),
+            reg_bit(RegName::S(i)),
+        ));
+    }
+    for (i, f) in ["n", "z", "c", "v"].into_iter().enumerate() {
+        let i = i as u8;
+        let up = f.to_uppercase();
+        others.push((
+            ctx.named_sym(&format!("flag.{f}"), 1),
+            format!("flag {up}"),
+            reg_bit(RegName::Flag(i)),
+        ));
+        let fp = ctx.named_sym(&format!("fpflag.{f}"), 1);
+        others.push((fp, format!("FPSCR flag {up}"), reg_bit(RegName::FpFlag(i))));
+    }
+    let c = spec.checker_with(ctx, prog, fid, args, words, pre, &others)?;
     Some(std::rc::Rc::new(std::cell::RefCell::new(c)))
 }
 

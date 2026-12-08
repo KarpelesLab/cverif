@@ -274,6 +274,12 @@ is not reported for it, and one that reads the buffer's secret word (directly, t
 pointer, or through an index it cannot bound) still is.  A secret stored at an address that
 depends on the secrets, or into a local object the helper can reach, still makes all of
 memory secret for it.
+A call passes the helper every register, not only those its parameters take: where one that
+carries no parameter may hold a secret (what an earlier call given secrets left in r1, a
+secret the caller keeps in r5), the helper is checked with that register secret at its entry.
+A compiled C function only saves and restores such a register, and is constant time; one
+whose time depends on it is not.  A register that carries no parameter is not an argument of
+the call: it is never reported as one.
 The helper's own calls are checked the same way, to any depth; a recursive helper rests on
 itself, by induction on the depth of the calls.  A marked function given more than its marks
 name is checked for that too.  When the program has secret objects, a helper may read them
