@@ -6219,15 +6219,50 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
+                // A fortified library call (`__memcpy_chk(d, s, n, size)`) where the source makes
+                // the plain one (`memcpy(d, s, n)`): what the routine does is what its code
+                // does, run on this path, its check of the size and then whatever it calls to
+                // do the work, matched with the source's call as any call is.  Its name only
+                // proposes the relation, which nothing here assumes: a `__memcpy_chk` that also
+                // stores elsewhere is a difference like a store of the caller.  Without its code
+                // (an object file not linked) nothing says what it does.
+                //
+                // The routine refuses (stops the program, or returns without copying) where the
+                // operation needs more than `size` bytes, and the compiler passes for `size`
+                // what it knows is left of the destination object.  Where the source's call is
+                // the plain one with a length, into an object whose rest the source knows (a
+                // static, or a local at a known offset), a length beyond that rest is undefined
+                // (C11 7.24.1p1, and the program's own `memcpy` stores beyond its object): that
+                // is assumed of the source's length, as any condition of the source being
+                // defined, never of the binary's.  The routine's test of the binary's length is
+                // followed as code: where the binary's length is the source's (which matching
+                // the call the routine makes shows) and `size` covers the rest of the object,
+                // the routine does not refuse; where it does refuse on a path the source
+                // defines, the binary differs there, and is found to.
+                if let Some(plain) = plain
+                    && FORTIFIED.contains(&plain)
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                {
+                    let Some(at) = called.filter(|&a| code_at(job.image, a)) else {
+                        return Err(Stop::Unsupported(format!(
+                            "fortified library call {name}, whose code is not in the input, where the source calls {plain}"
+                        )));
+                    };
+                    if let Some(ev) = cx.events.get(k).filter(|ev| ev.name == plain && ev.args.len() == 3)
+                        && fortified_len(plain).is_some()
+                        && let Some(rest) = object_rest(ctx, job, &cx, ev.args[0].0)
+                    {
+                        let rest = ctx.tm.konst(32, rest);
+                        let fits = ctx.tm.ule(ev.args[2].0, rest);
+                        ctx.assume(fits)?;
+                    }
+                    m.follow_call(at);
+                    continue;
+                }
                 // (The entry point the binary calls, where it stands for the source's function.)
                 let entry = name.clone();
-                let name = match (differs, &map, plain) {
-                    (Some(ev), Some(_), _) => ev.name.clone(),
-                    (_, _, Some(plain))
-                        if cx.events.get(k).is_none_or(|ev| ev.name != name) && FORTIFIED.contains(&plain) =>
-                    {
-                        plain.to_string()
-                    }
+                let name = match (differs, &map) {
+                    (Some(ev), Some(_)) => ev.name.clone(),
                     _ => name,
                 };
                 // After a call that may return twice, the stack below the stack pointer of a
@@ -6241,12 +6276,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         ev: k as u32,
                     });
                 }
-                // The size the binary passes decides when the fortified function refuses to
-                // run: it must not refuse a call the source defines.
-                let fortified = match plain {
-                    Some(plain) if name == plain => fortified_size(ctx, job, &m, plain)?,
-                    _ => None,
-                };
                 if let Some(at) = map.as_ref().and_then(|m| m.flag) {
                     fortified_flag(ctx, job, &m, &name, at)?;
                 }
@@ -6448,9 +6477,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     if library_code(job.image, job.env, &name) {
                         job.lib_used.borrow_mut().insert(name.clone());
                     }
-                    if let Some((dest, size)) = fortified {
-                        fortified_local(ctx, job, &esc, dest, size, &name)?;
-                    }
                     continue;
                 }
                 // The call belongs to an iteration of the source beyond the cut point.
@@ -6601,9 +6627,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 }
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
-                if let Some((dest, size)) = fortified {
-                    fortified_local(ctx, job, &esc, dest, size, &name)?;
-                }
                 if let Some(ct) = &job.ct {
                     ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name);
                 }
@@ -8363,49 +8386,32 @@ fn verify_following(
     finish(with_culprit(o, &first_why), spent)
 }
 
-/// A fortified library call (`__memcpy_chk(d, s, n, size)`) in the binary where the source
-/// makes the plain call: the function stops the program when the operation needs more than
-/// `size` bytes, so `size` must be at least what is left of the destination object, or the
-/// binary would stop where the source goes on.  Settled here when the size is "unknown", when
-/// the length is provably within it, or when the destination is a static object; otherwise
-/// the destination and the size are returned, for a local object (`fortified_local`).
-fn fortified_size(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str) -> R<Option<(T, u64)>> {
-    // (register holding the length, register holding the size of the destination)
-    let (len, size) = match plain {
-        "memcpy" | "memmove" | "mempcpy" | "memset" | "strncpy" | "stpncpy" => (Some(2), 3),
-        "strncat" => (None, 3),
-        "snprintf" | "vsnprintf" => (Some(1), 3),
-        _ => (None, 2),
-    };
-    let os = m.regs[size];
-    let Some(os) = ctx.tm.as_const(os) else {
-        return Err(Stop::Unsupported(format!(
-            "fortified library call __{plain}_chk: the size of the destination is not a constant"
-        )));
-    };
-    if os == 0xffff_ffff {
-        return Ok(None);
+/// The register of a fortified library call's length, for the functions of `FORTIFIED` that
+/// take one (the size of the destination is in r3 for those).
+fn fortified_len(plain: &str) -> Option<usize> {
+    matches!(
+        plain,
+        "memcpy" | "memmove" | "mempcpy" | "memset" | "strncpy" | "stpncpy"
+    )
+    .then_some(2)
+}
+
+/// What is left, from the source's pointer `p` on, of the object it points into, where the
+/// source knows: a static of the program (its definition's size at the address the image
+/// gives it), or a local of this path at a constant offset.
+fn object_rest(ctx: &mut Ctx, job: &Job, cx: &CExec, p: T) -> Option<u64> {
+    if let Some(a) = ctx.tm.as_const(p) {
+        let prog = job.prog;
+        return (0..prog.globals.len()).find_map(|g| {
+            let at = job.env.global_addr[g]? as u64;
+            let n = prog.size_of(prog.globals[g].ty).filter(|&n| n > 0)? as u64;
+            (at..at + n).contains(&a).then_some(at + n - a)
+        });
     }
-    if let Some(len) = len {
-        let k = ctx.tm.konst(32, os);
-        let fits = ctx.tm.ule(m.regs[len], k);
-        if ctx.implied(fits) {
-            return Ok(None);
-        }
-    }
-    let dest = m.regs[0];
-    if let Some(a) = ctx.tm.as_const(dest) {
-        let whole = (job.image.symbols.iter())
-            .filter(|s| s.kind == SymKind::Object && s.size > 0)
-            .find(|s| (s.addr as u64..s.addr as u64 + s.size as u64).contains(&a));
-        return match whole {
-            Some(s) if os >= s.addr as u64 + s.size as u64 - a => Ok(None),
-            _ => Err(Stop::Unsupported(format!(
-                "fortified library call __{plain}_chk: it stops the program beyond {os} bytes, which may be less than the destination holds"
-            ))),
-        };
-    }
-    Ok(Some((dest, os)))
+    let (base, off) = ctx.private_split(p)?;
+    let off = ctx.tm.as_const(off)?;
+    let size = cx.local_shapes.get(&base)?.0 as u64;
+    (off <= size).then_some(size - off)
 }
 
 /// The flag of a fortified `printf` function (`__snprintf_chk(s, n, flag, size, format, ...)`)
@@ -8443,25 +8449,18 @@ fn fortified_flag(ctx: &mut Ctx, job: &Job, m: &Machine, plain: &str, at: usize)
     ))
 }
 
-/// The rest of `fortified_size`, for a destination in the function's frame: once the
-/// arguments are matched, the local objects the callee can reach have a known place.
-fn fortified_local(ctx: &mut Ctx, job: &Job, esc: &Escapes, dest: T, os: u64, name: &str) -> R<()> {
-    if let Some(off) = ctx.tm.const_diff(dest, job.regs[13]) {
-        let off = off as u32 as i32 as i64;
-        if (esc.map.values())
-            .any(|&(_, d, size)| d <= off && off < d + size as i64 && os as i64 >= d + size as i64 - off)
-        {
-            return Ok(());
-        }
-    }
-    Err(Stop::Unsupported(format!(
-        "fortified form of library call {name}: it stops the program beyond {os} bytes, which may be less than the destination holds"
-    )))
-}
-
 fn vacuity_audit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CVERIF_CHECK_VACUOUS").is_some())
+}
+
+/// Is there code of the image at `addr` (a call's target): an executable segment, not an
+/// address an undefined symbol of an object file was given.
+fn code_at(image: &Image, addr: u32) -> bool {
+    let a = addr & !1;
+    !image.externals.contains_key(&a)
+        && !image.externals.contains_key(&(a | 1))
+        && image.segment_at(a).is_some_and(|s| s.exec)
 }
 
 /// Library functions with a fortified variant taking the size of the destination last.

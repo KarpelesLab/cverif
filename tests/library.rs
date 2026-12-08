@@ -596,3 +596,53 @@ fn switch_dispatchers_are_code_not_names() {
     let d = describe(&r);
     assert!(matches!(func(&r, "sw").status, Status::Unsupported(_)), "{d}");
 }
+
+/// A fortified copy (`__memcpy_chk`, what `memcpy` becomes under `_FORTIFY_SOURCE`) where the
+/// source makes the plain call: the routine's code is run on the caller's path, not taken
+/// for `memcpy` by its name.  One that also stores elsewhere, or a caller that passes a size
+/// smaller than its destination (so that the routine refuses a copy the source makes), is a
+/// difference.  Without the routine's code nothing says what the call does.
+#[test]
+fn fortified_calls_run_the_routine() {
+    let cpu = "cortex-m3";
+    let cases: &[(&str, bool)] = &[("", true), ("-DEVIL", false), ("-DSMALL", false)];
+    for &(flag, proved) in cases {
+        let flags: &[&str] = if flag.is_empty() {
+            &[]
+        } else {
+            std::slice::from_ref(&flag)
+        };
+        let Some(elf) = link(&format!("fortify{flag}"), cpu, &[("fortify.c", flags)]) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            return;
+        };
+        let defines: Vec<&str> = flag.strip_prefix("-D").into_iter().collect();
+        let r = check_with(&elf, "fortify.c", &defines);
+        let d = describe(&r);
+        assert_eq!(func(&r, "put").status == Status::Proved, proved, "{flag}:\n{d}");
+        if proved {
+            assert_eq!(func(&r, "local").status, Status::Proved, "{flag}:\n{d}");
+        }
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!("fortify-{}.o", std::process::id()));
+    if !run(Command::new("arm-none-eabi-gcc")
+        .args([
+            &format!("-mcpu={cpu}"),
+            "-mthumb",
+            "-Os",
+            "-ffreestanding",
+            "-DCALLER_ONLY",
+            "-c",
+        ])
+        .arg(corpus("fortify.c"))
+        .arg("-o")
+        .arg(&obj))
+    {
+        return;
+    }
+    let r = check_with(&obj, "fortify.c", &["CALLER_ONLY"]);
+    let d = describe(&r);
+    assert!(matches!(func(&r, "put").status, Status::Unsupported(_)), "{d}");
+}

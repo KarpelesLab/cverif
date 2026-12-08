@@ -208,10 +208,12 @@ fn variable_arguments_on_the_stack() {
 
 /// `__memcpy_chk(d, s, n, size)` stops the program when `n > size`: with a size smaller than
 /// the destination it is not the `memcpy(d, s, n)` of the source.  (Found in this pass:
-/// every size was accepted.)
+/// every size was accepted.)  The routines' code is in the object (`bin_lib.c`) and runs on
+/// the caller's path; `g5`'s `__strcpy_chk` measures the string in a loop the source does not
+/// have, and is not among the controls.
 #[test]
 fn fortified_call_with_too_small_a_size() {
-    case("fort", &["f", "f2", "f3", "f4", "f5"], &["g3", "g4", "g5", "g6"]);
+    case("fort", &["f", "f2", "f3", "f4", "f5"], &["g3", "g4", "g6"]);
 }
 
 /// The flag of `__snprintf_chk`, `__sprintf_chk` and `__vsnprintf_chk` decides what the

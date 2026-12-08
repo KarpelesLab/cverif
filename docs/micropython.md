@@ -89,11 +89,13 @@ read: [strict aliasing](how-it-works.md#strict-aliasing) and
   `__OPTIMIZE__`, `__STDC_VERSION__` or `__STRICT_ANSI__` (newlib's headers do) is
   refused. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
   has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
-  compiler); fortified calls (`__memcpy_chk`, `__snprintf_chk`) are matched
-  with their plain counterparts when the size the binary passes cannot stop
-  a call the source defines: it is "unknown", provably at least the length,
-  or at least what is left of the static or local object the destination
-  points into.  Any other size makes the function `UNSUPPORTED`.  The flag of
+  compiler); a fortified copy or fill (`__memcpy_chk`) where the source makes
+  the plain call runs the routine's code on the caller's path (its check of
+  the size, then the call that does the work, matched with the source's), not
+  what its name promises; a length beyond what is left of the source's
+  destination object is undefined in the source, and a size that makes the
+  routine refuse a call the source defines is a difference.  Without the
+  routine's code (an object file) the caller is `UNSUPPORTED`.  The flag of
   the fortified `printf` functions (`__snprintf_chk(s, n, flag, size, ...)`,
   `__sprintf_chk`, `__vsnprintf_chk`, `__vsprintf_chk`) is part of the call:
   it must be a constant the source passes to the fortified form of that

@@ -1404,6 +1404,15 @@ impl Machine {
         self.monitor = None;
     }
 
+    /// At a call (`Exit::Call`): run the callee's code at `addr` on this path instead of
+    /// taking the call as an event.  The call instruction set LR to its return address (a
+    /// call), or LR is the one a tail call leaves the callee (the jump to resume is dropped:
+    /// the callee's return makes it).
+    pub fn follow_call(&mut self, addr: u32) {
+        self.resume_jump = None;
+        self.pc = addr & !1;
+    }
+
     /// Continue at `addr` after a helper routine that preserves every register except LR and the flags.
     pub fn resume_at(&mut self, ctx: &mut Ctx, k: usize, addr: u32) {
         let clob = |ctx: &mut Ctx, what: &str, w: u8| ctx.event_sym(&format!("clob{k}.{what}"), w);
