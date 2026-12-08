@@ -10070,6 +10070,23 @@ fn readings(
                     (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
                         "not_sure: where {first}: MISMATCH: {why}; but proved where {what}"
                     ))),
+                    // A difference under one reading only, the other undecided: the compiler
+                    // may have read the source the other way, so neither a difference nor a
+                    // proof.
+                    (Status::Mismatch(why), t) if !matches!(t, Status::Mismatch(_)) => {
+                        Some(Status::Inconclusive(format!(
+                            "not_sure: where {first}: MISMATCH: {why}; but where {what}: {}: {}",
+                            t.label(),
+                            t.detail()
+                        )))
+                    }
+                    (s, Status::Mismatch(why)) if !ok(s) && !matches!(s, Status::Mismatch(_)) => {
+                        Some(Status::Inconclusive(format!(
+                            "not_sure: where {what}: MISMATCH: {why}; but where {first}: {}: {}",
+                            s.label(),
+                            s.detail()
+                        )))
+                    }
                     _ => None,
                 },
             };
