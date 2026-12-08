@@ -418,6 +418,8 @@ pub struct Solver {
     learnt_buf: Vec<Lit>,
     stack: Vec<(u32, Lit)>,
     toclear: Vec<Lit>,
+    /// The watch lists (by literal) of the clauses deleted since the last sweep.
+    swept: Vec<u32>,
     lbd_stamp: Vec<u32>,
     lbd_counter: u32,
     model: Vec<bool>,
@@ -599,6 +601,7 @@ impl Solver {
             learnt_buf: Vec::new(),
             stack: Vec::new(),
             toclear: Vec::new(),
+            swept: Vec::new(),
             lbd_stamp: Vec::new(),
             lbd_counter: 0,
             model: Vec::new(),
@@ -1526,13 +1529,32 @@ impl Solver {
             });
         }
         self.wasted += HDR + self.arena[c] as usize + (flags & F_LEARNT) as usize;
+        // (A clause is watched by its first two literals, in the lists of their negations.)
+        for k in 0..2 {
+            self.swept.push((!Lit(self.arena[c + HDR + k])).0);
+        }
     }
 
-    /// Remove watchers of deleted clauses and compact the arena if worthwhile.
+    /// Remove watchers of deleted clauses and compact the arena if worthwhile.  Only the
+    /// lists that watchers of clauses deleted since the last sweep are in are walked.
     fn sweep(&mut self) {
+        let mut lists = std::mem::take(&mut self.swept);
+        lists.sort_unstable();
+        lists.dedup();
         let arena = &self.arena;
-        for ws in &mut self.watches {
-            ws.retain(|w| arena[(w.cref & !BIN) as usize + 1] & F_DELETED == 0);
+        for &l in &lists {
+            self.watches[l as usize].retain(|w| arena[(w.cref & !BIN) as usize + 1] & F_DELETED == 0);
+        }
+        lists.clear();
+        self.swept = lists;
+        #[cfg(test)]
+        if self.paranoid {
+            let arena = &self.arena;
+            assert!(
+                (self.watches.iter().flat_map(|ws| ws.iter()))
+                    .all(|w| arena[(w.cref & !BIN) as usize + 1] & F_DELETED == 0),
+                "a watcher of a deleted clause is left after a sweep"
+            );
         }
         if self.always_gc || self.wasted * 4 > self.arena.len() {
             self.collect_garbage();
