@@ -180,8 +180,8 @@ calls another function) and a handler that is not declared noreturn are checked 
 The stack protector's `__stack_chk_fail`, which code built with `-fstack-protector` calls when
 the canary of its frame was overwritten, is such a handler (the compilers declare it not to
 return, and it takes no arguments, so what the registers hold at the call is given to nobody),
-unless the source defines one that returns; under the stack-protector assumption the results
-name, no run calls it anyway.
+unless the source defines one that returns; a run calls it only where the guard changed while
+the function ran (see [how-it-works.md](how-it-works.md#stack-protector)).
 
 ## Results
 

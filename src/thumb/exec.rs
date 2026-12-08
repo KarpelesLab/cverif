@@ -1058,23 +1058,6 @@ pub fn image_init<'a>(
         {
             dc.push((a as u32, size));
         }
-        // The stack protector's guard, in a function that has stored nothing there since the
-        // last call, holds what it held at entry: the protector's own check (the canary the
-        // prologue copied into the frame against the guard read again at the epilogue) is
-        // only transparent if nothing changes the guard while a protected function runs, and
-        // a correct program does not (it would abort in `__stack_chk_fail`).  That is an
-        // assumption, named in the result when a read after a call relied on it
-        // (`Ctx::guard_kept`).  A store of the function's own to the guard is in the write
-        // log, read before this, until the next call; a proof that saw one is not kept (see
-        // `Ctx::guard_stored` in `verify`).
-        if size == 4
-            && epoch != 0
-            && let Some(g) = ctx.stack_guard
-            && ctx.tm.as_const(addr) == Some(g as u64)
-        {
-            ctx.guard_kept = true;
-            return ctx.tm.load(0, addr, size);
-        }
         ctx.tm.load(epoch, addr, size)
     }
 }
@@ -2682,14 +2665,6 @@ impl Machine {
                 ctx.mem_write(&mut self.mem, addr, size, val);
             }
             return;
-        }
-        if let Some(g) = ctx.stack_guard
-            && ctx
-                .tm
-                .as_const(addr)
-                .is_some_and(|a| a < g as u64 + 4 && a + size as u64 > g as u64)
-        {
-            ctx.guard_stored = true;
         }
         self.check_stack_write(ctx, addr, size);
         self.trace_stack(ctx, addr, size, true);
@@ -4987,24 +4962,49 @@ impl Machine {
                     (self.itstate & 0xe0) | ((self.itstate << 1) & 0x1f)
                 };
                 let c = self.cond_term(ctx, cond);
-                // The last instruction of the block transfers control (a conditional return)
-                // and the code after the block only leads to a function declared not to
-                // return: a branch to that function when the condition fails (see
-                // `ct::Checker::fatal_condition`).
-                let transfers = match insn.op {
+                // This and the rest of the block run under the same condition, the last
+                // instruction of the block transfers control (a conditional return, with the
+                // stack released before it: `itt eq; addeq sp, #8; popeq {r7, pc}`) and the
+                // code after the block only leads to a function declared not to return: a
+                // branch to that function when the condition fails (see
+                // `ct::Checker::fatal_condition`).  (Where the condition fails, every
+                // instruction left in the block is skipped and the code after it runs.)
+                let transfers = |op: &Op| match *op {
                     Op::Bx { .. } | Op::Blx { .. } | Op::B { .. } | Op::Bl { .. } => true,
                     Op::LoadMulti { regs, .. } => regs >> 15 & 1 == 1,
                     Op::Load { rt, .. } => rt == 15,
                     Op::Dp { rd, .. } => rd == Some(15),
                     _ => false,
                 };
-                let fatal = match &self.ct {
-                    Some(ct) if self.itstate == 0 && transfers => {
-                        let spec = ct.borrow().spec().clone();
-                        spec.leads_to_noreturn(image, next)
-                            .map(|name| ct.borrow_mut().fatal_condition(ctx, c, &name))
+                let block_end = || -> Option<(Op, u32)> {
+                    let (mut st, mut last, mut a) = (self.itstate, insn.op, next);
+                    while st != 0 {
+                        if Cond::from_bits(st >> 4) != cond {
+                            return None;
+                        }
+                        let i = image
+                            .read(a, 4)
+                            .or_else(|| image.read(a, 2))
+                            .and_then(|b| decode(b, a, true))?;
+                        (last, a) = (i.op, a.wrapping_add(i.len as u32));
+                        st = if st & 7 == 0 {
+                            0
+                        } else {
+                            (st & 0xe0) | ((st << 1) & 0x1f)
+                        };
                     }
-                    _ => None,
+                    Some((last, a))
+                };
+                let fatal = match &self.ct {
+                    Some(ct) => match block_end() {
+                        Some((last, after)) if transfers(&last) => {
+                            let spec = ct.borrow().spec().clone();
+                            spec.leads_to_noreturn(image, after)
+                                .map(|name| ct.borrow_mut().fatal_condition(ctx, c, &name))
+                        }
+                        _ => None,
+                    },
+                    None => None,
                 };
                 // An instruction the core lacks is not run under its condition as a select or
                 // a merge: where the condition passes it traps, which the fork below finds

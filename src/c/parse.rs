@@ -158,6 +158,8 @@ pub struct Parser<'a> {
     weak_decl: std::collections::HashSet<u32>,
     cur_naked: bool,
     returns_twice_seen: bool,
+    /// `no_stack_protector` was seen in the current external declaration.
+    no_ssp_seen: bool,
     /// The last asm label (`asm("name")` after a declarator).
     asm_label: Option<String>,
     /// Local register variables of the current function: local -> register.
@@ -625,6 +627,7 @@ pub(crate) fn parse_unit_decls(
         weak_decl: Default::default(),
         cur_naked: false,
         returns_twice_seen: false,
+        no_ssp_seen: false,
         asm_label: None,
         local_regs: HashMap::new(),
         in_naked: false,
@@ -997,6 +1000,7 @@ impl<'a> Parser<'a> {
             "weak" => self.weak_seen = true,
             "naked" => self.naked_seen = true,
             "returns_twice" => self.returns_twice_seen = true,
+            "no_stack_protector" => self.no_ssp_seen = true,
             "cmse_nonsecure_call" => self.nonsecure_seen = true,
             "uninitialized" => self.uninit_seen = true,
             "cverif_secret" => self.secret_seen |= MARK_SECRET,
@@ -1072,7 +1076,7 @@ impl<'a> Parser<'a> {
             | "nocommon" | "long_call" | "short_call" | "noplt" | "target" | "tls_model" | "dllimport"
             | "dllexport" | "no_instrument_function" | "no_profile_instrument_function" | "no_sanitize"
             | "no_sanitize_address" | "no_address_safety_analysis" | "no_sanitize_thread"
-            | "no_sanitize_undefined" | "no_sanitize_coverage" | "no_stack_protector" | "stack_protect"
+            | "no_sanitize_undefined" | "no_sanitize_coverage" | "stack_protect"
             | "no_stack_limit" | "no_split_stack" | "patchable_function_entry" | "zero_call_used_regs"
             | "simd" | "musttail"
             // Assumptions the compiler may make (see above).
@@ -2140,6 +2144,7 @@ impl<'a> Parser<'a> {
         self.weak_seen = false;
         self.naked_seen = false;
         self.returns_twice_seen = false;
+        self.no_ssp_seen = false;
         self.pinned_seen = false;
         self.alias_seen = false;
         self.entered_seen = false;
@@ -2229,6 +2234,9 @@ impl<'a> Parser<'a> {
                 }
                 if self.returns_twice_seen {
                     self.prog.returns_twice.insert(name.clone());
+                }
+                if self.no_ssp_seen {
+                    self.prog.no_stack_protector.insert(name.clone());
                 }
                 if self.entered_seen {
                     self.prog.entered_elsewhere.insert(name.clone());

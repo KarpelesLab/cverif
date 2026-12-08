@@ -625,27 +625,43 @@ a binary that keeps two of them apart and compares their addresses is a
 
 ### Stack protector
 
-Code built with `-fstack-protector`, `-strong` or `-all` (GCC or
-clang) copies `__stack_chk_guard` into its frame on entry and, before each return, reads
-the guard again and calls `__stack_chk_fail` if it differs from the copy. The copy lies
-outside every object of the source, so a callee given a local cannot change it without
-writing out of bounds (undefined); the guard itself is an ordinary object that a callee
-could change. In an image that calls `__stack_chk_fail`, cverif takes the guard to keep
-the value it had when the function was entered, for both sides, across calls: then the
-check never fails, which is what the protector is for in a correct program. A result that
-relied on it says `(assuming stack-protector: nothing changes __stack_chk_guard while the
-function runs)`. The assumption also covers the function's own stores through pointers it
-does not form from the guard's name (a pointer argument, an element of an array of unknown
-place): none of them is read as a store to the guard, since no caller can hand the
-function a pointer to an object the compiler introduced (a program that does violates the
-assumption the result states). That holds whether the guard comes from the C library or is
-an ordinary global of the program (`uint32_t __stack_chk_guard;`, set at boot), and a
-program that defines `__stack_chk_fail` itself has its calls to it compared as calls:
-where a function's canary check does fail, the difference reported is the call to
-`__stack_chk_fail`, not the first call of the handler's body. A function that stores to the guard itself is not proved that way
-(`INCONCLUSIVE`, or a `MISMATCH` where its own check fails), and a canary kept or read
-back where a callee may write, another object checked in place of the guard, or
-something else stored as the canary, are differences.
+Code built with `-fstack-protector`, `-strong`, `-explicit` or `-all` (GCC or clang)
+copies `__stack_chk_guard` into its frame on entry and, before it returns (or before a
+tail call it ends in), reads the guard again and calls `__stack_chk_fail` if it differs
+from the copy. cverif assumes nothing about the guard: its bytes are memory like any other,
+on both sides, and every store and fill of the function (a `memset` through a pointer
+argument included) reaches them where its address allows. Instead, the protector the
+unit's recorded options ask for is part of what its source means, as `-fwrapv` is:
+
+- on a run the source defines, nothing overwrites the canary in the frame, so the check
+  can only fail where the guard itself changed while the function ran, and whether it
+  does then is the compiler's choice (which functions it protects; GCC reads the guard
+  again at the check, clang may compare with the value it read on entry). With a
+  protector asked for (any level), a function therefore means its C text, except that
+  where the guard did not keep its contents while it ran, it may call `__stack_chk_fail`
+  instead of returning. A binary without the check returns as the C text does, which is
+  that meaning too.
+- a function declared `no_stack_protector`, a unit built without a protector, and a
+  library routine checked against its reference text mean their C text alone.
+
+The binary's call of `__stack_chk_fail` is accepted only at the end of the source's path
+(all its calls made, or all but a last one with nothing written after it, for a check made
+before a tail call), with the memory the handler sees the same on both sides, and where the
+path implies that the guard's bytes in the source's memory, as one of its calls saw them
+or as they are at the end, differ from those at entry. `__stack_chk_fail` must not come
+back: its code in the image is checked never to return (no return or computed jump
+reachable, calls followed into code that never returns either); code of it that may return
+leaves the path `INCONCLUSIVE`, and an object file without its code rests on it like on
+any callee (`modulo __stack_chk_fail`). A call of it where the guard may be intact, a
+canary kept or read back where a callee may write, another object checked in place of the
+guard, and a store of the binary to the guard are differences.
+
+The options are read from the unit's records (`DW_AT_producer`: GCC writes them with `-g`,
+clang with `-g -grecord-command-line`) or given to cverif (`--options`). Where neither
+says, whether a protector was asked for is not known: a function whose binary calls
+`__stack_chk_fail` where the guard may have changed is `INCONCLUSIVE`. A function in which
+nothing can change the guard (no call, no store or fill that may reach it) needs none of
+this.
 
 ### Locals the compiler fills (`-ftrivial-auto-var-init`)
 

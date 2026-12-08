@@ -2827,16 +2827,6 @@ impl<'a> CEnv<'a> {
                 return ctx.tm.load(0, addr, size);
             }
         }
-        // The stack protector's guard keeps its value while the function runs, for the source
-        // as for the binary (see `thumb::exec::image_init`).
-        if size == 4
-            && epoch != 0
-            && let Some(g) = ctx.stack_guard
-            && ctx.tm.as_const(addr) == Some(g as u64)
-        {
-            ctx.guard_kept = true;
-            return ctx.tm.load(0, addr, size);
-        }
         ctx.tm.load(epoch, addr, size)
     }
 }

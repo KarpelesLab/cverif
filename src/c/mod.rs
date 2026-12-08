@@ -353,6 +353,9 @@ struct Semantics {
     /// Plain `char` is signed (`-fsigned-char`); where the options are not known, it is the
     /// ABI's, unsigned.
     signed_char: bool,
+    /// The stack protector the options ask for (`target::Flags::stack_protector`); None
+    /// where they are not known.
+    ssp: Option<u8>,
 }
 
 fn semantics(t: &target::Target) -> Semantics {
@@ -363,10 +366,12 @@ fn semantics(t: &target::Target) -> Semantics {
             wrapv: None,
             strict_aliasing: true,
             signed_char: false,
+            ssp: None,
         },
         Some(f) => Semantics {
             wrapv: Some(f.wrapv),
             signed_char: f.signed_char,
+            ssp: Some(f.stack_protector),
             // Only an explicit -fno-strict-aliasing takes the effective-type rules (C11 6.5p7)
             // out of the language.  At -O1 or -Og GCC does not exploit them, but a program
             // that breaks them still has undefined behaviour there: excluding such paths is
@@ -450,6 +455,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.units.push(name.to_string());
         prog.unit_fp_contract.push(pre.contract);
         prog.unit_wrapv.push(pre.sem.wrapv);
+        prog.unit_ssp.push(pre.sem.ssp);
         prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
         prog.func_unit.resize(prog.funcs.len(), 0);
         prog.global_unit.resize(prog.globals.len(), 0);
@@ -892,6 +898,7 @@ fn assemble(
         prog.units.push(path.display().to_string());
         prog.unit_fp_contract.push(contract);
         prog.unit_wrapv.push(sem.wrapv);
+        prog.unit_ssp.push(sem.ssp);
         prog.strict_aliasing_off |= !sem.strict_aliasing;
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);

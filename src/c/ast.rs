@@ -790,6 +790,11 @@ pub struct Program {
     /// None where they are not known (overflow is taken to be undefined, which a proof that
     /// relies on it then says: see `exec::CExec::no_overflow`).
     pub(crate) unit_wrapv: Vec<Option<bool>>,
+    /// For each translation unit, the stack protector its options ask for: `Some(0)` none,
+    /// `Some(1)` `-fstack-protector`, `Some(2)` `-all`, `Some(3)` `-strong`, `Some(4)`
+    /// `-explicit` (see `target::Flags::stack_protector`); None where the options are not
+    /// known (see `verify::Protector`).
+    pub(crate) unit_ssp: Vec<Option<u8>>,
     /// The other readings of the program: for units whose source depends on what only the
     /// compiler knows (not_sure answers), the program read with each other answer that
     /// changes something (see [`Reading`]).  Empty in those programs.
@@ -850,6 +855,9 @@ pub struct Program {
     pub noreturn: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((returns_twice))`.
     pub returns_twice: std::collections::HashSet<Rc<str>>,
+    /// Names of functions declared `__attribute__((no_stack_protector))`: no stack protector
+    /// is asked for them, whatever the options say.
+    pub(crate) no_stack_protector: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared with an attribute saying they may be entered from code
     /// the source does not show (`used`, `constructor`, `interrupt`, ...): their callers are
     /// not only the calls of the source (see `callers`).

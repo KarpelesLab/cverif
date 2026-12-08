@@ -262,10 +262,10 @@ fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
         .unwrap_or_else(|| panic!("no {name}"))
 }
 
-const GUARD: &str = "stack-protector: nothing changes __stack_chk_guard while the function runs";
-
-/// Functions built with each kind of stack protector are proved, under the named
-/// assumption when a call lies between the canary's copy and its check.
+/// Functions built with each kind of stack protector are proved, with the options recorded
+/// (the protector is then part of what the source means) and nothing assumed of the guard:
+/// where a callee or a store through a pointer may change it, the binary's call of
+/// `__stack_chk_fail` is the source's.
 #[test]
 fn stack_protector() {
     let src = corpus("protector.c");
@@ -276,7 +276,9 @@ fn stack_protector() {
         }
         for opt in ["-Os", "-O2", "-O0"] {
             for prot in ["-fstack-protector", "-fstack-protector-strong", "-fstack-protector-all"] {
-                let r = check(&build(cc, &src, &[opt, prot]), &src);
+                let mut flags = vec![opt, prot];
+                flags.extend(recorded(cc));
+                let r = check(&build(cc, &src, &flags), &src);
                 for f in &r.funcs {
                     assert_eq!(
                         f.status,
@@ -286,18 +288,13 @@ fn stack_protector() {
                         cc.flags,
                         describe(&r)
                     );
-                }
-                // Under -all every function with a call relies on the guard staying put;
-                // a leaf function reads it with no call in between and needs nothing.
-                if prot == "-fstack-protector-all" {
-                    assert!(func(&r, "calls").assumes.iter().any(|a| a == GUARD), "{}", describe(&r));
-                    assert!(func(&r, "leaf").assumes.is_empty(), "{}", describe(&r));
-                    // A store through a pointer the caller passes is not one to the guard.
-                    assert!(func(&r, "put").assumes.iter().any(|a| a == GUARD), "{}", describe(&r));
+                    assert!(f.assumes.is_empty(), "{}", describe(&r));
                 }
                 for (n, victim) in [(1, "buffer"), (2, "two_exits"), (3, "put")] {
                     let d = format!("-DMUTANT={n}");
-                    let r = check(&build(cc, &src, &[opt, prot, &d]), &src);
+                    let mut flags = vec![opt, prot, d.as_str()];
+                    flags.extend(recorded(cc));
+                    let r = check(&build(cc, &src, &flags), &src);
                     assert!(
                         matches!(func(&r, victim).status, Status::Mismatch(_)),
                         "{} {:?} {opt} {prot} mutant {n}\n{}",
@@ -327,7 +324,7 @@ fn stack_protector_mutants() {
         return;
     }
     let src = corpus("protector.c");
-    let flags = ["-Os", "-fstack-protector-all"];
+    let flags = ["-Os", "-fstack-protector-all", "-g"];
     let mutants: [(&str, &str, Edit); 5] = [
         (
             "the canary is read back from inside buf",
@@ -372,8 +369,9 @@ fn stack_protector_mutants() {
     }
 }
 
-/// A protected function that changes the guard itself aborts where the source returns: never
-/// proved.
+/// A protected function that changes the guard itself aborts where its check finds it
+/// changed, as the build with `-fstack-protector-all` means: proved where the options are
+/// recorded, never where they are not (whether the source means the check is not known).
 #[test]
 fn stack_protector_guard_written() {
     let src = corpus("protector_writes.c");
@@ -381,10 +379,24 @@ fn stack_protector_guard_written() {
         if !have(cc) {
             continue;
         }
+        let mut flags = vec!["-Os", "-fstack-protector-all"];
+        flags.extend(recorded(cc));
+        let r = check(&build(cc, &src, &flags), &src);
+        for f in &r.funcs {
+            assert_eq!(
+                f.status,
+                Status::Proved,
+                "{} {:?}: {}\n{}",
+                cc.name,
+                cc.flags,
+                f.name,
+                describe(&r)
+            );
+        }
         let r = check(&build(cc, &src, &["-Os", "-fstack-protector-all"]), &src);
         for f in &r.funcs {
             assert!(
-                matches!(f.status, Status::Mismatch(_) | Status::Inconclusive(_)),
+                matches!(f.status, Status::Inconclusive(_)),
                 "{} {:?}: {}\n{}",
                 cc.name,
                 cc.flags,
@@ -398,6 +410,11 @@ fn stack_protector_guard_written() {
 /// Link `units` (compiled with the compiler given, each with its flags) into an executable
 /// for the core of the first.
 fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
+    link_with(units, &[])
+}
+
+/// `link`, with more options for the linker.
+fn link_with(units: &[(&Cc, &str, &[&str])], ld: &[&str]) -> Image {
     let mut objs = Vec::new();
     for (cc, file, flags) in units {
         let obj = unique("o");
@@ -418,6 +435,7 @@ fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
     let cpu = units[0].0.flags.iter().find(|f| f.starts_with("-mcpu=")).unwrap();
     let out = Command::new("arm-none-eabi-gcc")
         .args([cpu, "-mthumb", "-nostdlib", "-Wl,-Ttext=0x8000", "-Wl,-e,_start"])
+        .args(ld)
         .args(&objs)
         .arg("-o")
         .arg(&elf)
@@ -433,9 +451,9 @@ fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
 
 /// A firmware that defines `__stack_chk_guard` as a plain global and `__stack_chk_fail` as a
 /// function of its own (Trezor One): functions storing through pointers and making calls are
-/// proved under the protector assumption, a function that changes the guard and returns
-/// calls `__stack_chk_fail` (reported under that name, not under the first call of its
-/// body), and wrong values and arguments are differences.
+/// proved, with nothing assumed of the guard, a function that changes the guard calls
+/// `__stack_chk_fail` where its check fails, as the build means, and wrong values and
+/// arguments are differences.
 #[test]
 fn stack_protector_defined_by_the_program() {
     let src = corpus("protector_fw.c");
@@ -446,10 +464,10 @@ fn stack_protector_defined_by_the_program() {
         for opt in ["-Os", "-O2"] {
             let build = |m: &str| {
                 let d = format!("-DMUTANT={m}");
-                let units: [(&Cc, &str, &[&str]); 2] = [
-                    (cc, "protector_fw.c", &[opt, "-fstack-protector-all", &d]),
-                    (&GCC_M3, "protector_rt.c", &["-Os"]),
-                ];
+                let mut flags = vec![opt, "-fstack-protector-all", d.as_str()];
+                flags.extend(recorded(cc));
+                let units: [(&Cc, &str, &[&str]); 2] =
+                    [(cc, "protector_fw.c", &flags), (&GCC_M3, "protector_rt.c", &["-Os"])];
                 let image = link(&units);
                 let srcs = [src.clone()];
                 let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
@@ -461,25 +479,8 @@ fn stack_protector_defined_by_the_program() {
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = build("0");
             for f in &r.funcs {
-                if f.name == "reseed" {
-                    assert!(
-                        matches!(&f.status, Status::Mismatch(d) if d.contains("__stack_chk_fail"))
-                            || matches!(f.status, Status::Inconclusive(_)),
-                        "{what}\n{}",
-                        describe(&r)
-                    );
-                } else {
-                    assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
-                }
-            }
-            // (GCC reads the guard again at the check; clang may compare with the value it
-            // read on entry, which needs nothing.)
-            for name in ["bn_one", "data2hex", "stored_then_called"] {
-                assert!(
-                    cc.name == "clang" || func(&r, name).assumes.iter().any(|a| a == GUARD),
-                    "{what}\n{}",
-                    describe(&r)
-                );
+                assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                assert!(f.assumes.is_empty(), "{what}\n{}", describe(&r));
             }
             for (m, victim) in [("1", "bn_one"), ("2", "stored_then_called")] {
                 let r = build(m);
@@ -1423,7 +1424,7 @@ fn sha2_rounds() {
         // (trezor-crypto's sha2.c is built at -O3.  At -Os the rounds stay a loop whose
         // state at return the solver is left to decide: not proved yet.)
         for opt in ["-O3", "-O2"] {
-            let flags = [opt, "-fstack-protector-all", "-DMUTANT=0"];
+            let flags = [opt, "-fstack-protector-all", "-g", "-DMUTANT=0"];
             let r = check(&build(cc, &src, &flags), &src);
             for f in &r.funcs {
                 assert_eq!(
@@ -1471,7 +1472,7 @@ fn copy_into_part_of_a_local() {
             continue;
         }
         for opt in ["-O3", "-O2"] {
-            let flags = [opt, "-fstack-protector-all", "-DMUTANT=0"];
+            let flags = [opt, "-fstack-protector-all", "-g", "-DMUTANT=0"];
             let r = check(&build(cc, &src, &flags), &src);
             for name in ["below", "reaching"] {
                 assert_eq!(func(&r, name).status, Status::Proved, "{opt}\n{}", describe(&r));
@@ -1483,7 +1484,7 @@ fn copy_into_part_of_a_local() {
             );
             for (n, victim) in [(1, "sha256_Raw"), (2, "reaching"), (3, "reaching")] {
                 let d = format!("-DMUTANT={n}");
-                let r = check(&build(cc, &src, &[opt, "-fstack-protector-all", &d]), &src);
+                let r = check(&build(cc, &src, &[opt, "-fstack-protector-all", "-g", &d]), &src);
                 assert!(
                     matches!(func(&r, victim).status, Status::Mismatch(_)),
                     "{opt} mutant {n}\n{}",
@@ -5034,4 +5035,193 @@ fn structure_broken_up_into_alike_parts() {
             );
         }
     }
+}
+
+/// The options that record a unit's command line in its debug information: what the build
+/// meant (`-fstack-protector-all`, ...) is then known.
+fn recorded(cc: &Cc) -> &'static [&'static str] {
+    if cc.name == "clang" {
+        &["-g", "-grecord-command-line"]
+    } else {
+        &["-g"]
+    }
+}
+
+/// The line before the first `bl __stack_chk_fail` of `f` (the branch of the canary check)
+/// replaced by `to` (None: removed).
+fn check_branch(f: &str, to: Option<&dyn Fn(&str) -> String>) -> String {
+    let lines: Vec<&str> = f.lines().collect();
+    let at = (lines.iter())
+        .position(|l| *l == "\tbl\t__stack_chk_fail")
+        .unwrap_or_else(|| panic!("no call of __stack_chk_fail in\n{f}"));
+    let b = (0..at)
+        .rev()
+        .find(|&i| lines[i].starts_with("\tb"))
+        .unwrap_or_else(|| panic!("no branch before the call in\n{f}"));
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    match to {
+        Some(to) => out[b] = to(lines[b]),
+        None => out[b] = "\tnop".to_string(),
+    }
+    out.join("\n") + "\n"
+}
+
+/// cverif issue #110: a `memset` through a pointer argument (and a store through one), in
+/// functions built with a stack protector, may reach `__stack_chk_guard`, whether the guard
+/// is an object of the program or an address the linker gives (KeepKey).  Nothing is assumed
+/// of the guard: the protector the recorded options ask for is part of what the source
+/// means, so the binary's call of `__stack_chk_fail` where the fill changed the guard is the
+/// source's own.  Proved with the options recorded; without them, whether a protector is
+/// part of the build is not known and such a function is not proved (but no difference).  A
+/// handler that may return is not taken not to.
+#[test]
+fn stack_protector_fill_through_argument() {
+    let src = corpus("protector_fill.c");
+    for (cc, rt_cc) in [(&GCC_M3, &GCC_M3), (&GCC_M0, &GCC_M0), (&CLANG_M3, &GCC_M3)] {
+        if !have(cc) || !have(rt_cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            for prot in ["-fstack-protector-all", "-fstack-protector-strong"] {
+                for guard in ["c", "linker"] {
+                    let run = |rec: bool, rt_def: &str| {
+                        let mut flags = vec![opt, prot];
+                        if rec {
+                            flags.extend(recorded(cc));
+                        }
+                        let mut rt = vec!["-Os", "-ffreestanding", "-fno-tree-loop-distribute-patterns"];
+                        if guard == "c" {
+                            rt.push("-DGUARD_IN_C");
+                        }
+                        if !rt_def.is_empty() {
+                            rt.push(rt_def);
+                        }
+                        let units: [(&Cc, &str, &[&str]); 2] =
+                            [(cc, "protector_fill.c", &flags), (rt_cc, "protector_fill_rt.c", &rt)];
+                        let ld: &[&str] = if guard == "c" {
+                            &[]
+                        } else {
+                            &["-Wl,--defsym=__stack_chk_guard=0x2001f7f8"]
+                        };
+                        let image = link_with(&units, ld);
+                        let srcs = [src.clone()];
+                        let prog =
+                            cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+                        let mut opts = Options::default();
+                        opts.work_limit = 30_000;
+                        opts.jobs = 2;
+                        verify(&prog, &image, &opts)
+                    };
+                    let what = format!("{} {:?} {opt} {prot} guard {guard}", cc.name, cc.flags);
+                    let r = run(true, "");
+                    for name in ["clear", "inspect", "put", "twice"] {
+                        let f = func(&r, name);
+                        assert_eq!(f.status, Status::Proved, "{what}: {name}\n{}", describe(&r));
+                        assert!(
+                            f.assumes.iter().all(|a| !a.contains("stack")),
+                            "{what}: {name}\n{}",
+                            describe(&r)
+                        );
+                    }
+                    // Not recorded: no proof where the binary's check may fire (every function
+                    // has one under -all), and no difference.
+                    let r = run(false, "");
+                    for name in ["clear", "inspect", "put"] {
+                        let f = func(&r, name);
+                        let all = prot == "-fstack-protector-all";
+                        assert!(
+                            matches!(f.status, Status::Inconclusive(_))
+                                || (!all && !matches!(f.status, Status::Mismatch(_))),
+                            "{what} (options not recorded): {name}\n{}",
+                            describe(&r)
+                        );
+                    }
+                    assert_eq!(func(&r, "twice").status, Status::Proved, "{what}\n{}", describe(&r));
+                    if prot == "-fstack-protector-all" {
+                        // A handler whose code returns: the call is not the end of the run.
+                        let r = run(true, "-DHANDLER_RETURNS");
+                        let f = func(&r, "clear");
+                        assert!(
+                            matches!(&f.status, Status::Inconclusive(why) if why.contains("may return")),
+                            "{what} (handler returns)\n{}",
+                            describe(&r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Wrong protector code around a fill through an argument is a difference (cverif issue
+/// #110): the check's condition inverted, the handler called whatever the guard holds (in a
+/// function that cannot change it, too), and a store of the binary to the guard.  (A check
+/// left out is the build's meaning too: the function then returns as its C text does.)
+#[test]
+fn stack_protector_fill_mutants() {
+    if !have(&GCC_M3) {
+        return;
+    }
+    let src = corpus("protector_fill.c");
+    let flags = ["-Os", "-fstack-protector-all", "-g"];
+    let mutants: [(&str, &str, Edit); 4] = [
+        (
+            "the check's condition is inverted",
+            "clear",
+            Box::new(|f| {
+                check_branch(
+                    f,
+                    Some(&|l: &str| {
+                        if l.starts_with("\tbeq") {
+                            l.replacen("beq", "bne", 1)
+                        } else {
+                            l.replacen("bne", "beq", 1)
+                        }
+                    }),
+                )
+            }),
+        ),
+        (
+            "the handler is called whatever the guard holds",
+            "clear",
+            Box::new(|f| check_branch(f, None)),
+        ),
+        (
+            "the handler is called where nothing can change the guard",
+            "twice",
+            Box::new(|f| check_branch(f, None)),
+        ),
+        (
+            "the binary stores the pointer into the guard after the fill",
+            "clear",
+            Box::new(|f| {
+                replace_nth(
+                    f,
+                    "\tbl\tmemset\n",
+                    "\tbl\tmemset\n\tmovw\tr3, #:lower16:__stack_chk_guard\n\tmovt\tr3, #:upper16:__stack_chk_guard\n\tstr\tr0, [r3]\n",
+                    0,
+                )
+            }),
+        ),
+    ];
+    for (what, victim, edit) in &mutants {
+        let image = build_edited(&GCC_M3, &src, &flags, |t| in_function(t, victim, edit));
+        let r = check(&image, &src);
+        assert!(
+            matches!(func(&r, victim).status, Status::Mismatch(_)),
+            "{what}: {victim}\n{}",
+            describe(&r)
+        );
+    }
+    // The same code unchanged is proved (resting on __stack_chk_fail, whose code the object
+    // file does not have).
+    let r = check(&build(&GCC_M3, &src, &flags), &src);
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+    }
+    assert!(
+        func(&r, "clear").modulo.iter().any(|m| m.0 == "__stack_chk_fail"),
+        "{}",
+        describe(&r)
+    );
 }

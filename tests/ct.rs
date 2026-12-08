@@ -1303,18 +1303,26 @@ fn memory_routines_clang() {
 
 /// Built with `-fstack-protector-all`: the arm of the canary check that calls
 /// `__stack_chk_fail` is one into a function that does not return, so nothing the registers
-/// hold there is given to it, and the function is constant time; a secret-indexed store is
-/// still a violation.
+/// hold there is given to it, and the function is constant time (for the runs that do not
+/// end there: whether a store through a secret pointer changes the guard may depend on the
+/// secrets); a secret-indexed store is still a violation.
 fn stack_protector(cc: Cc) {
     if !cc.available() {
         return;
     }
     let src = root().join("tests/corpus/ct_ssp.c");
     let mut bad = Vec::new();
+    let record: &[&str] = if cc.name == "clang" {
+        &["-fstack-protector-all", "-g", "-grecord-command-line"]
+    } else {
+        &["-fstack-protector-all", "-g"]
+    };
     for level in ["-O1", "-O2", "-Os"] {
         let tag = format!("{} {level}", cc.name);
         let obj = cc
-            .try_compile_flags(&src, "cortex-m3", level, &[], &["-fstack-protector-all"])
+            // (-g records the option, with -grecord-command-line for clang: the protector is
+            // then part of what the source means.)
+            .try_compile_flags(&src, "cortex-m3", level, &[], record)
             .unwrap();
         // The arm into the handler is recognised as one that does not return.
         let mut image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
@@ -1341,7 +1349,10 @@ fn stack_protector(cc: Cc) {
                 if !matches!(f.status, Status::CtViolation(_)) {
                     bad.push(format!("  expected a violation: {line}"));
                 }
-            } else if n.starts_with("ct_") && !(f.status == Status::Proved && claim(f) == "proved" && fatal.is_empty())
+            } else if n.starts_with("ct_")
+                && !(f.status == Status::Proved
+                    && claim(f) == "proved"
+                    && fatal.iter().all(|x| x == cverif::ct::STACK_CHK_FAIL))
             {
                 bad.push(format!("  expected constant time: {line} ({fatal:?})"));
             }

@@ -334,10 +334,9 @@ pub struct Spec {
 /// follows the source's declaration) ends there and has no time to compare, like one that
 /// ends in a fatal error handler the source declares not to return (see
 /// [`Checker::fatal_condition`]): the branch into it is accepted as such a branch is, and
-/// nothing is given to it.  No run of a correct program makes the call anyway: the canary
-/// is overwritten only by a store outside its object, which the source does not make, and
-/// the guard is not changed while a function runs (the stack-protector assumption the
-/// results name).
+/// nothing is given to it.  A run makes the call only where the canary was overwritten (by a
+/// store outside its object, which the source does not make) or the guard changed while the
+/// function ran (see `verify::Protector`).
 pub const STACK_CHK_FAIL: &str = "__stack_chk_fail";
 
 /// Is `name` a parameter reference `p` / `*p` / `2` / `*2` of a function with these

@@ -473,6 +473,8 @@ struct Job<'a> {
     fregs: [T; 32],
     /// The hard-float calling convention applies to the function's own arguments and result.
     hard: bool,
+    /// What the build asks of the stack protector in this function (see `Protector`).
+    protector: Protector,
     args: Vec<T>,
     stack_args: Vec<(u32, T)>,
     /// Structure arguments: (the C-side object, the words the caller passed).
@@ -6621,6 +6623,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.plain_terms = cx.plain_terms();
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
                 }
+                // The stack protector's call where the guard changed (see `protector_abort`).
+                if let Some(n) = protector_abort(ctx, job, &cx, &m, k, c_cut.is_none() && !halted, &name)? {
+                    k = n;
+                    break;
+                }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
                 let Some(ev) = cx.events.get(k) else {
                     job.stray.set(job.opaque_names.get(name.as_str()).copied());
@@ -8360,8 +8367,9 @@ fn verify_following(
     // stay events whatever the mode, and they are reported on their own as unverified.
     // The program's own `__stack_chk_fail`, in code built with a stack protector, is not
     // followed either: the binary calls it where its canary check fails, which the source
-    // never asks for, and following it only reports the first call of its body (the
-    // handler's `layoutDialog`, `memzero`) as the difference instead of the failure itself.
+    // asks for only through its options (see `Protector`, `protector_abort`), and following
+    // it would report the first call of its body (the handler's `layoutDialog`, `memzero`)
+    // instead of the call itself.
     // (Comparing a call as a call is always sound; this only keeps the report right.)
     let protected = stack_guard(image).is_some();
     let pinned = |f: usize| {
@@ -9140,6 +9148,7 @@ fn verify_attempt(
         hypothetical: Default::default(),
         call_map: Default::default(),
         result_unused,
+        protector: protector(prog, image, fid),
         rt: Default::default(),
         rt_volatile: Default::default(),
         rt_fn,
@@ -9592,22 +9601,6 @@ fn verify_attempt(
         out.bytes.clear();
     }
     ct_hooks::ct_verdict(&job, &mut out, by_induction);
-    if ctx.guard_kept && ctx.guard_stored && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
-        // The function stores to the stack protector's guard itself and reads it after a
-        // call: the guard was taken to hold what it held at entry, which the function's own
-        // store may contradict (its protector would then abort).  Claim nothing.
-        let why = "the function stores to __stack_chk_guard, which its stack protector checks".to_string();
-        out.report.status = Status::Inconclusive(why.clone());
-        why_inconclusive = Some(crate::explain::Explanation {
-            outcome: "inconclusive".into(),
-            goal: "other".into(),
-            what: "the stack protector's guard".into(),
-            reason: why,
-            ..Default::default()
-        });
-        out.cov.clear();
-        out.bytes.clear();
-    }
     // A difference found by a function that uses a structure whose parts are placed by a
     // choice the image does not confirm may come from that choice, not from the code.
     if matches!(out.report.status, Status::Mismatch(_))
@@ -9728,11 +9721,6 @@ fn verify_attempt(
     // (What `ctx.library_values` records of the library's routines is no assumption: the
     // binary's call that relied on it reaches the routine's code, which the result rests on
     // (`modulo`), or the program's own definition, which `library_assumption` covers.)
-    if ctx.guard_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
-        out.report
-            .assumes
-            .push("stack-protector: nothing changes __stack_chk_guard while the function runs".into());
-    }
     if ctx.narrow_bitfield && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(NARROW_BITFIELD.into());
     }
@@ -10099,6 +10087,299 @@ fn stack_guard(image: &Image) -> Option<u32> {
             .map(|(&a, _)| a | 1)
             .min()
     })
+}
+
+/// What the build asks of the stack protector in the function verified.
+///
+/// A unit built with `-fstack-protector` (`-strong`, `-explicit`, `-all`) means more than its
+/// C text: the option asks the compiler to add a check to the functions it protects, which
+/// calls `__stack_chk_fail` instead of returning where the canary the function copied from
+/// the guard (`__stack_chk_guard`, the global the option's ABI names) no longer matches
+/// ("if a guard check fails, an error message is printed and the program exits").  On a run
+/// the source defines, the canary in the frame is overwritten by nothing; the check can only
+/// fail where the guard itself changed while the function ran, and whether it does then is
+/// the compiler's choice (which functions it protects, whether it reads the guard again at
+/// the check: GCC does, clang may compare with the value it read on entry).  So the build's
+/// meaning of a protected function is its C text, except that where the guard's contents
+/// did not stay the same while it ran, it may call `__stack_chk_fail` instead of returning.
+/// The option is recorded in the image (`DW_AT_producer`, with `-g`; clang with
+/// `-grecord-command-line`), or given to cverif: its meaning is then part of what the source
+/// means, as `-fwrapv` is.  Nothing is assumed of the guard: its bytes are memory like any
+/// other, on both sides, and every store and fill of either side reaches them where its
+/// address allows.
+///
+/// - `Off`: no protector is asked for (`-fno-stack-protector`, none given, the function is
+///   declared `no_stack_protector`, or it is a library routine checked against its reference
+///   text), or the image has no guard: the function means its C text alone, and a call of
+///   `__stack_chk_fail` the source does not make is a difference.
+/// - `May`: a protector is asked for: the binary's call is accepted where the guard changed
+///   (see `protector_abort`).  A binary that skips the check returns as the C text does,
+///   which is the build's meaning too (the check does not fire on any run the source
+///   defines unless the guard changes, and where it does, firing is the compiler's choice).
+/// - `Unknown`: the image has a guard but the unit's options are not recorded: whether a
+///   protector was asked for is not known.  Every reading must agree, so a call of
+///   `__stack_chk_fail` where the guard may have changed is not proved (the reading without
+///   a protector returns there); such a path is inconclusive, not a difference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protector {
+    Off,
+    May,
+    Unknown,
+}
+
+/// The `Protector` of function `fid` (the options of the unit that defines it).
+fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
+    if stack_guard(image).is_none() {
+        return Protector::Off;
+    }
+    let f = &prog.funcs[fid as usize];
+    if prog.no_stack_protector.contains(&f.name) {
+        return Protector::Off;
+    }
+    let unit = prog.func_def_unit.get(fid as usize).copied().flatten();
+    match unit.and_then(|u| prog.unit_ssp.get(u as usize).copied()) {
+        Some(Some(0)) => Protector::Off,
+        Some(Some(_)) => Protector::May,
+        _ => Protector::Unknown,
+    }
+}
+
+/// The binary calls the stack protector's failure handler `name` at event `k` of the source
+/// (`ended`: the source returned on this path, not at a loop head, not in a call that does not
+/// return).  Where the build's meaning (`Protector`) has the source call it there, the path
+/// ends in that call: the number of the source's events it stands for.  None where it does
+/// not (the caller reports the difference).
+///
+/// Soundness.  The call is the protector's (`May`) only
+/// - at the end of the source's path: every call of the source made, or every one but the
+///   last with nothing written after it (the check is made where the function's frame is
+///   released, which comes before a call made as a tail call), with the volatile accesses and
+///   the memory the handler sees (every byte either side wrote) the same on both sides;
+/// - where the path condition implies that the guard's bytes did not stay the same while the
+///   function ran: in the source's memory as one of its earlier calls saw them, or as they
+///   are now (the binary's memory, proved the same as the source's just before), they
+///   differ from those at entry.  (Not the binary's memory between those points, where it
+///   may differ from the source's: a binary that changes the guard and puts it back has the
+///   source do nothing of the kind.)  A call where the guard may be intact is a difference;
+/// - where `__stack_chk_fail` does not come back: its code in the image never returns (see
+///   `never_returns`), or the image has no code of it (a relocatable object), where the result
+///   rests on it as on any callee whose code is elsewhere (`modulo`).  Code of it that may
+///   return leaves the path inconclusive: the build's meaning is that the program exits there.
+#[allow(clippy::too_many_arguments)]
+fn protector_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    ended: bool,
+    name: &str,
+) -> R<Option<usize>> {
+    if name != crate::ct::STACK_CHK_FAIL || job.protector == Protector::Off || !ended {
+        return Ok(None);
+    }
+    let Some(g) = ctx.stack_guard else {
+        return Ok(None);
+    };
+    let last = if k == cx.events.len() {
+        None
+    } else if k + 1 == cx.events.len()
+        && cx.mem.world.is_empty()
+        && cx.events[k].asm.is_none()
+        && !cx.events[k].noreturn
+        && !cx.events[k].returns_twice
+    {
+        Some(&cx.events[k])
+    } else {
+        return Ok(None);
+    };
+    // The memory the handler sees, the same on both sides.
+    match last {
+        None => {
+            check_volatile(ctx, cx, m, usize::MAX)?;
+            compare_world(
+                ctx,
+                job,
+                &cx.mem.world,
+                cx.mem.epoch,
+                &cx.mem.exposed,
+                m,
+                "memory at the call of __stack_chk_fail",
+                &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+            )?;
+        }
+        Some(ev) => {
+            check_volatile(ctx, cx, m, k)?;
+            compare_world(
+                ctx,
+                job,
+                &ev.writes,
+                ev.epoch,
+                &ev.exposed,
+                m,
+                "memory at the call of __stack_chk_fail",
+                &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+            )?;
+        }
+    }
+    // The guard's bytes at entry, in the source's memory as each of its earlier calls saw
+    // them, and now (the binary's memory, which is the source's: compared above).
+    let env = job.env;
+    let ga = ctx.tm.konst(32, g as u64);
+    let entry = env.initial(ctx, ga, 4, 0);
+    let mut init = image_init(job.image, m.mem.epoch, None);
+    let now = ctx.mem_read(&m.mem, ga, 4, &mut init);
+    // (Each difference both as `(entry ^ v) != 0`, the form of GCC's `eors` test, and as
+    // `entry != v`, that of a `cmp`: the path's condition then shows it without the solver
+    // relating two forms of a large value.)
+    let zero = ctx.tm.konst(32, 0);
+    let differs = |ctx: &mut Ctx, v: T| {
+        let x = ctx.tm.xor(entry, v);
+        let same = ctx.tm.eq(x, zero);
+        let by_xor = ctx.tm.not(same);
+        let by_cmp = ctx.tm.ne(entry, v);
+        ctx.tm.or(by_xor, by_cmp)
+    };
+    let mut changed = differs(ctx, now);
+    for ev in &cx.events[..k] {
+        let epoch = ev.epoch;
+        let v = ctx.read_world(&ev.writes, ga, 4, &mut |ctx: &mut Ctx, a: T, s: u8| {
+            env.initial(ctx, a, s, epoch)
+        });
+        let ne = differs(ctx, v);
+        changed = ctx.tm.or(changed, ne);
+    }
+    if !ctx.implied(changed) {
+        return Ok(None);
+    }
+    // (Under the reading without a protector the call is a difference; under the other it is
+    // the source's: not a difference, not a proof.)
+    if job.protector == Protector::Unknown {
+        return Err(Stop::Inconclusive(
+            "the binary calls __stack_chk_fail where __stack_chk_guard may have changed, and the unit's options are \
+             not recorded (build with -g): whether a stack protector is part of the build is not known"
+                .into(),
+        ));
+    }
+    match job.image.func(name) {
+        Some(sym) => {
+            if !never_returns(job.image, sym.addr, 4, &mut HashMap::new()) {
+                return Err(Stop::Inconclusive(
+                    "the binary calls __stack_chk_fail where __stack_chk_guard changed, and its code may return".into(),
+                ));
+            }
+        }
+        None => {
+            job.lib_used.borrow_mut().insert(name.to_string());
+        }
+    }
+    Ok(Some(cx.events.len()))
+}
+
+/// Does the code at `entry` never come back to its caller?  Every instruction it can reach
+/// (both ways of every conditional branch, every instruction of an IT block whether it
+/// executes or not, the instruction after every call except a call of code that never
+/// returns either, up to `depth` calls deep) writes no register but r0-r14 and memory: no
+/// return, no computed jump (one may go anywhere, the return address included), no exception
+/// raised on purpose (`svc`, `bkpt`, `udf`: a handler may resume anywhere), nothing the
+/// decoder does not know.  An unconditional branch to itself, or any loop, stays.  Calls it
+/// makes are taken to come back to the instruction after them or not at all, as every call
+/// the verifier compares is (the calling convention).  At most 4096 instructions.
+fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, bool>) -> bool {
+    use crate::thumb::decode::{Cond, Op, decode};
+    let entry = entry & !1;
+    if let Some(&r) = memo.get(&entry) {
+        return r;
+    }
+    // (Until known: a call back into code being looked at is taken to return.)
+    memo.insert(entry, false);
+    let mut seen: HashSet<(u32, u8)> = HashSet::new();
+    let mut work = vec![(entry, 0u8)];
+    let mut ok = true;
+    'walk: while let Some((a, it)) = work.pop() {
+        if !seen.insert((a, it)) {
+            continue;
+        }
+        if seen.len() > 4096 {
+            ok = false;
+            break;
+        }
+        let Some(insn) = image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, it > 0))
+        else {
+            ok = false;
+            break;
+        };
+        let next = a.wrapping_add(insn.len as u32);
+        let after = it.saturating_sub(1);
+        let pc = |r: u8| r == 15;
+        match insn.op {
+            Op::It { mask, .. } => {
+                // (the number of instructions the block holds: 4 minus the trailing zeros of the mask)
+                let n = 4 - (mask & 0xf).trailing_zeros().min(4) as u8;
+                work.push((next, n));
+                continue 'walk;
+            }
+            Op::B { cond, target } => {
+                work.push((target & !1, 0));
+                if cond != Cond::Al || it > 0 {
+                    work.push((next, after));
+                }
+                continue 'walk;
+            }
+            Op::Cbz { target, .. } => {
+                work.push((target & !1, 0));
+                work.push((next, after));
+                continue 'walk;
+            }
+            Op::Bl { target } => {
+                if depth > 0 && it == 0 && never_returns(image, target, depth - 1, memo) {
+                    continue 'walk;
+                }
+            }
+            Op::Blx { rm } if !pc(rm) => {}
+            Op::Dp { rd, .. } if rd != Some(15) => {}
+            Op::ShiftReg { rd, .. }
+            | Op::Movt { rd, .. }
+            | Op::Adr { rd, .. }
+            | Op::Mul { rd, .. }
+            | Op::Mla { rd, .. }
+            | Op::MulHalves { rd, .. }
+            | Op::MulHigh { rd, .. }
+            | Op::Mls { rd, .. }
+            | Op::Div { rd, .. }
+            | Op::Bfi { rd, .. }
+            | Op::Bfc { rd, .. }
+            | Op::Bfx { rd, .. }
+            | Op::Extend { rd, .. }
+            | Op::Extend16 { rd, .. }
+            | Op::Pack { rd, .. }
+            | Op::Clz { rd, .. }
+            | Op::Rbit { rd, .. }
+            | Op::Rev { rd, .. }
+            | Op::Rev16 { rd, .. }
+            | Op::Revsh { rd, .. }
+            | Op::Sat { rd, .. }
+                if !pc(rd) => {}
+            Op::MulLong { rdlo, rdhi, .. } if !pc(rdlo) && !pc(rdhi) => {}
+            Op::Load { rt, .. } | Op::LoadExcl { rt, .. } | Op::LoadAcq { rt, .. } if !pc(rt) => {}
+            Op::LoadDual { rt, rt2, .. } if !pc(rt) && !pc(rt2) => {}
+            Op::LoadMulti { regs, .. } if regs & 0x8000 == 0 => {}
+            Op::StoreExcl { rd, .. } if !pc(rd) => {}
+            Op::StoreRel { status, .. } if status != Some(15) => {}
+            Op::Store { .. } | Op::StoreDual { .. } | Op::StoreMulti { .. } | Op::ClearExcl | Op::Nop => {}
+            Op::Sys(_) | Op::Vfp(_) => {}
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+        work.push((next, after));
+    }
+    memo.insert(entry, ok);
+    ok
 }
 
 /// A naked function is verified by identity: its body must consist of `asm` statements only,
@@ -10584,9 +10865,13 @@ fn library_routines(
             continue;
         }
         let text = crate::library::source(name).expect("a routine with a text");
-        let Ok(lib) = crate::c::parse_text("<library>", &text, &copts) else {
+        let Ok(mut lib) = crate::c::parse_text("<library>", &text, &copts) else {
             continue;
         };
+        // The reference text is the routine's meaning, compiled by no one: no stack protector
+        // is part of it (see `Protector`), whatever the program's units were built with.  A
+        // routine whose code checks the guard where its fill reached it differs from it there.
+        lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
         let Some(fid) = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some()) else {
             continue;
         };

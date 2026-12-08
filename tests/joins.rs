@@ -368,7 +368,21 @@ fn a_local_exposed_after_refutations_is_no_internal_error() {
         minilib::link("arm-none-eabi-gcc", &["-mcpu=cortex-m3", "-mthumb"], &obj, &linked).unwrap();
         std::fs::rename(&linked, &obj).unwrap();
         let image = cverif::inputs::load(&std::fs::read(&obj).unwrap(), 0, &[], &[], None).unwrap();
-        let copts = cverif::c::Options::for_image(&image);
+        // (The options the assembly was made with, as its first line says: the stack protector
+        // is part of what the source means.)
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.command_line = Some(
+            [
+                "-mthumb",
+                "-mcpu=cortex-m3",
+                "-Os",
+                "-fstack-protector-all",
+                "-ftrivial-auto-var-init=zero",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        );
         let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
         let mut opts = Options::default();
         opts.jobs = 2;

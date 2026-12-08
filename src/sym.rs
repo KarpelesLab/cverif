@@ -389,11 +389,15 @@ pub struct Ctx {
     /// Signed overflow was assumed not to happen in code of a unit whose options are not
     /// known (see `c::exec::CExec::no_overflow`).
     pub(crate) overflow_guessed: bool,
-    /// Address of `__stack_chk_guard` in an image built with a stack protector: the
-    /// binary's reads of it are given the value it had when the function was entered (see
-    /// `thumb::exec::image_init`).
+    /// Address of `__stack_chk_guard` in an image built with a stack protector (see
+    /// `verify::Protector`).  Its bytes are memory like any other, on both sides.
     pub stack_guard: Option<u32>,
-    /// A read of the guard after a call was given its value at entry.
+    /// Never set: nothing is assumed of the stack protector's guard any more (see
+    /// `verify::Protector`).
+    #[deprecated(
+        since = "0.1.11",
+        note = "never set: the stack protector's guard is not assumed to keep its value"
+    )]
     pub guard_kept: bool,
     /// A store-exclusive of the binary was taken to succeed: no exception came between it
     /// and its load-exclusive (see `thumb::exec`).
@@ -401,7 +405,11 @@ pub struct Ctx {
     /// The binary called into the non-secure state through libgcc's helper, taken to do
     /// what its name says (see `verify::nonsecure_call`).
     pub nonsecure_helper: bool,
-    /// The binary stores to the guard itself.
+    /// Never set (see `guard_kept`).
+    #[deprecated(
+        since = "0.1.11",
+        note = "never set: the stack protector's guard is not assumed to keep its value"
+    )]
     pub guard_stored: bool,
     /// A volatile bit-field was accessed by the binary through a narrower unit of its
     /// container than the source's (see `thumb::exec::Machine::volatile_access`).
@@ -627,6 +635,8 @@ enum EqEntry {
 }
 
 impl Ctx {
+    // (`guard_kept` and `guard_stored` are kept, never set, for the public API.)
+    #[allow(deprecated)]
     pub fn new(limits: Limits) -> Ctx {
         Ctx {
             tm: Terms::new(),
@@ -3462,40 +3472,9 @@ impl Ctx {
         // (The entry at `slow_at` is a store whose relation to the read is unknown, rather
         // than one that partly overlaps it at a known offset, or a havocked range.)
         let mut unplaced = false;
-        // A read of the stack protector's guard (`stack_guard`), in an image built with one.
-        let guard_read = size == 4
-            && self
-                .stack_guard
-                .is_some_and(|g| self.tm.as_const(addr) == Some(g as u64));
         for i in (0..n).rev() {
             self.log_scans += 1;
             let e = &log[i];
-            // A store through a pointer of unknown target is not read as a possible store to
-            // the stack protector's guard: under the named assumption that nothing changes
-            // the guard while the function runs (`guard_kept`), no store of the function lands
-            // there, whatever pointer it goes through, a pointer argument included (no caller
-            // can pass one to a compiler-introduced object the source does not name; one that
-            // does name it violates the assumption the result states).  Without that, every
-            // store through a pointer would be a path on which the canary check fails and
-            // `__stack_chk_fail` runs.  A store at a constant address on or next to the guard
-            // (the source naming the guard and storing to it) is read as any other store, and
-            // a function whose binary stores there is not proved under the assumption
-            // (`guard_stored`).
-            if guard_read {
-                let at = if e.havoc.is_some() {
-                    e.addr
-                } else {
-                    self.pinned(e.addr).unwrap_or(e.addr)
-                };
-                if self.tm.as_const(at).is_none() {
-                    if e.havoc.is_some()
-                        || self.layout((addr, size as u32), (at, e.size as u32)) != crate::ranges::Overlap::Apart
-                    {
-                        self.guard_kept = true;
-                    }
-                    continue;
-                }
-            }
             if let Some(h) = e.havoc {
                 let base = e.addr;
                 if let Some(d) = self.tm.const_diff(addr, base)
