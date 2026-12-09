@@ -21,7 +21,7 @@ mod minilib;
 mod toolchain;
 
 use cverif::image::Image;
-use cverif::verify::{Options, Report, Status, verify};
+use cverif::verify::{GCC_ALIASING, Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -461,7 +461,15 @@ fn strict_aliasing_as_compilers_implement_it() {
                     describe(&r)
                 );
             }
-            assert!(r.funcs.iter().all(|f| f.assumes.is_empty()), "{ctx}\n{}", describe(&r));
+            // (Nothing assumed, but GCC's strict aliasing where the units record that GCC
+            // built them at -Os or -O2, which turn it on: a fact read from the records.)
+            let recorded = |a: &String| tc.cc == GCC && a == GCC_ALIASING;
+            assert!(
+                r.funcs.iter().all(|f| f.assumes.iter().all(recorded)),
+                "{ctx}\n{}\n{:?}",
+                describe(&r),
+                r.funcs.iter().map(|f| (&f.name, &f.assumes)).collect::<Vec<_>>()
+            );
             // Without it nothing is proved that should not be, and the unordered side
             // effects are still no difference: that is the standard's own rule.
             for aliasing in [Aliasing::Standard, Aliasing::Off] {
