@@ -741,8 +741,10 @@ source has just returned from such a function whose unit asks for the protector,
 call and volatile access of the source up to that point made and none after, the memory
 the handler sees the same as the source's there, and the guard's bytes changed while that
 function ran (from its entry to one of its calls or its return; a change before it was
-entered does not count), whether or not the source makes calls after it. The program ends
-there, so what the source does afterwards is done by neither side.
+entered does not count), whether or not the source makes calls after it, and also where the
+source's path then goes on into a call that does not return (Trezor's `storage_wipe`, whose
+`ensure` of a followed function's result calls `__fatal_error` where it failed). The
+program ends there, so what the source does afterwards is done by neither side.
 
 The options are read from the unit's records (`DW_AT_producer`: GCC writes them with `-g`,
 clang with `-g -grecord-command-line`) or given to cverif (`--options`). Where neither

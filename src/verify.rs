@@ -7140,7 +7140,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
                 }
                 // The stack protector's call where the guard changed (see `protector_abort`).
-                if let Some(n) = protector_abort(ctx, job, &cx, &m, k, c_cut.is_none() && !halted, &name)? {
+                if let Some(n) = protector_abort(ctx, job, &cx, &m, k, (c_cut.is_some(), halted), &name)? {
                     k = n;
                     break;
                 }
@@ -11004,10 +11004,11 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 }
 
 /// The binary calls the stack protector's failure handler `name` at event `k` of the source
-/// (`ended`: the source returned on this path, not at a loop head, not in a call that does not
-/// return).  Where the build's meaning (`Protector`) has the source call it there, the path
-/// ends in that call: the number of the source's events it stands for.  None where it does
-/// not (the caller reports the difference).
+/// (`cut`: the source's path stops at a loop head; `halted`: it ends in a call that does not
+/// return, or otherwise stops for good; neither: it returned).  Where the build's meaning
+/// (`Protector`) has the source call it there, the path ends in that call: the number of the
+/// source's events it stands for.  None where it does not (the caller reports the
+/// difference).
 ///
 /// Soundness.  The call is the protector's (`May`) only
 /// - at the end of the source's path: every call of the source made, or every one but the
@@ -11028,6 +11029,17 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 ///
 /// Elsewhere, the call may be that of a function the source follows (see `returned_abort`),
 /// or the check made before the source's last call, a sibling call (see `tail_abort`).
+///
+/// Where the source's path does not return (`halted`: after the point of the binary's call
+/// it goes on into `__fatal_error`, a loop that never ends, ...), only the check that ends a
+/// function the source follows can be the build's meaning there (`returned_abort`, issue
+/// #140: Trezor's `set_wipe_code`, followed inside `storage_wipe`, whose `ensure` calls
+/// `__fatal_error` where it fails): that reading asks nothing of what the source does after
+/// the followed function returned, which neither side then does (the program ends in the
+/// handler).  The end of the source's path and the check before its last call, a sibling
+/// call, are the function verified releasing its frame, which a path that does not return
+/// never reaches.  (A difference `returned_abort` finds there is left to the caller, which
+/// reports the binary's call where the source does something else, as before.)
 #[allow(clippy::too_many_arguments)]
 fn protector_abort(
     ctx: &mut Ctx,
@@ -11035,10 +11047,10 @@ fn protector_abort(
     cx: &CExec,
     m: &Machine,
     k: usize,
-    ended: bool,
+    (cut, halted): (bool, bool),
     name: &str,
 ) -> R<Option<usize>> {
-    if name != crate::ct::STACK_CHK_FAIL || !ended {
+    if name != crate::ct::STACK_CHK_FAIL || cut {
         return Ok(None);
     }
     let Some(g) = ctx.stack_guard else {
@@ -11063,6 +11075,12 @@ fn protector_abort(
             env.initial(ctx, a, s, epoch)
         })
     };
+    if halted {
+        return match returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs) {
+            Err(Stop::Mismatch(..)) => Ok(None),
+            r => r,
+        };
+    }
     let last = if job.protector == Protector::Off {
         None
     } else if k == cx.events.len() {

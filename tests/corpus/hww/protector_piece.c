@@ -64,3 +64,17 @@ void ctx_raw_last(void)
     ctx_init(&c);
     g_inits += c.state[0];
 }
+
+/* After the piece returns, a path that does not return (issue #140: Trezor's storage_wipe
+ * follows set_wipe_code, whose result `ensure` tests, calling __fatal_error where it
+ * failed): where the piece's check fails, the source goes on into `fatal`. */
+extern void __attribute__((noreturn)) fatal(void);
+
+void ctx_raw_fatal(uint8_t *out)
+{
+    ctx_t c;
+    ctx_init(&c);
+    if (out[0] == 0)
+        fatal();
+    ctx_update(&c, out);
+}

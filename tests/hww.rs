@@ -5480,10 +5480,13 @@ fn protector_linked(cc: &Cc, name: &str, flags: &[&str], edit: &dyn Fn(&str) -> 
 /// guard while that function runs, and its check then calls `__stack_chk_fail` before the
 /// caller makes its next calls: what the build means, as for the function verified, where the
 /// options are recorded, also where the piece is the caller's last call, followed only by a
-/// store (issue #138: every call of the source is then made where the check fails).  The
-/// caller checking its own canary right after the piece returns is the same run.  Not
-/// proved: the options not recorded; the piece's canary overwritten by its
-/// own code; the piece calling the handler whatever the guard; the caller checking its canary
+/// store (issue #138: every call of the source is then made where the check fails), and where
+/// the source's path goes on into a call that does not return after the piece returns
+/// (issue #140: Trezor's `storage_wipe`, whose `ensure` of `set_wipe_code`'s result calls
+/// `__fatal_error`).  The caller checking its own canary right after the piece returns is the
+/// same run.  Not proved: the options not recorded; the piece's canary overwritten by its
+/// own code; the piece calling the handler whatever the guard; the caller calling the handler
+/// where the source calls the function that does not return; the caller checking its canary
 /// between the piece and its next call where the guard changed before the piece ran (the
 /// piece's check would not fail, the caller's comes after its calls).
 #[test]
@@ -5509,7 +5512,7 @@ fn stack_protector_in_a_piece() {
         }
         // Without the options, whether the check is part of the build is not known.
         let r = check(&protector_piece(cc, &flags, &same), &src);
-        for name in ["ctx_raw", "ctx_raw_wiped", "ctx_raw_last"] {
+        for name in ["ctx_raw", "ctx_raw_wiped", "ctx_raw_last", "ctx_raw_fatal"] {
             assert!(
                 matches!(func(&r, name).status, Status::Inconclusive(_)),
                 "{what}: {name} without options\n{}",
@@ -5544,10 +5547,10 @@ fn stack_protector_in_a_piece() {
                 describe(&r)
             );
         }
-        let mutants: [(&str, &str, Edit); 3] = [
+        let mutants: [(&str, &[&str], Edit); 4] = [
             (
                 "the piece overwrites its canary after the call",
-                "ctx_raw",
+                &["ctx_raw", "ctx_raw_fatal"],
                 Box::new(|t: &str| {
                     in_function(t, "ctx_init.part.0", |f| {
                         let slot = (f.lines())
@@ -5559,22 +5562,33 @@ fn stack_protector_in_a_piece() {
             ),
             (
                 "the piece calls the handler whatever the guard",
-                "ctx_raw",
+                &["ctx_raw", "ctx_raw_fatal"],
                 Box::new(|t: &str| in_function(t, "ctx_init.part.0", |f| check_branch(f, None))),
             ),
             (
                 "the caller checks between the piece and its next call",
-                "ctx_raw_wiped",
+                &["ctx_raw_wiped"],
                 caller_check("ctx_raw_wiped"),
             ),
+            (
+                "the caller calls the handler instead of the function that does not return",
+                &["ctx_raw_fatal"],
+                Box::new(|t: &str| {
+                    in_function(t, "ctx_raw_fatal", |f| {
+                        replace_nth(f, "\tbl\tfatal\n", "\tbl\t__stack_chk_fail\n", 0)
+                    })
+                }),
+            ),
         ];
-        for (name, victim, edit) in &mutants {
+        for (name, victims, edit) in &mutants {
             let r = check(&protector_piece(cc, &recorded, &**edit), &src);
-            assert!(
-                matches!(func(&r, victim).status, Status::Mismatch(_)),
-                "{what}: {name}: {victim}\n{}",
-                describe(&r)
-            );
+            for victim in *victims {
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what}: {name}: {victim}\n{}",
+                    describe(&r)
+                );
+            }
         }
     }
 }
