@@ -1746,10 +1746,11 @@ fn written_clang() {
 /// through a pointer that may point into the context it was given, then has the count set
 /// again by an init helper that writes nothing for a null context.  Every call passes the
 /// address of a local context, so the context, and the member 16 bytes into it, are not
-/// null: the helper is checked assuming so, and the count is public again.  The
-/// mutants (`leak_*`) stay violations: a caller whose context may be null, a helper also
-/// called from a function that is not checked (checked assuming nothing), and a digest
-/// pointer into the word the helper branches on.
+/// null: the helper is checked assuming so, and the count is public again.  A
+/// helper also called from a function that is not checked is constant time too (that call
+/// gives it no secrets and imposes nothing).  The mutants (`leak_*`) stay violations: a
+/// caller whose context may be null, two marked callers of which one passes a context that
+/// may be null, and a digest pointer into the word the helper branches on.
 fn facts(cc: Cc) {
     if !cc.available() {
         return;
@@ -1763,7 +1764,7 @@ fn facts(cc: Cc) {
         for f in &r.funcs {
             let n = f.name.as_str();
             let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
-            let mutant = ["_n", "_u", "_a"].iter().any(|s| n.ends_with(s));
+            let mutant = ["_n", "_a", "_m"].iter().any(|s| n.ends_with(s));
             if n.starts_with("leak_") {
                 if !matches!(&f.status, Status::CtViolation(_)) || claim(f) == "proved" {
                     bad.push(format!("  expected a violation: {line}"));
@@ -1780,9 +1781,12 @@ fn facts(cc: Cc) {
             "ct_final_direct",
             "h_final",
             "h_final_d",
+            "ct_final_unchecked",
+            "h_final_u",
             "leak_final_null",
-            "leak_final_unchecked",
             "leak_final_alias",
+            "leak_final_mixed",
+            "leak_final_mixed_local",
         ] {
             if !r.funcs.iter().any(|f| f.name == want) {
                 bad.push(format!("  {tag}: {want} was not verified"));

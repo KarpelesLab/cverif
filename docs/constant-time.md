@@ -329,17 +329,19 @@ parameter, as the function's own store there).  A helper's check also records th
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
 returns without writing for a null pointer, only for an argument the path condition shows is
-not null).  A helper that only checked functions call (directly, its address never taken; not
-marked itself) is checked assuming what every call that gives it secrets shows of its pointer
-arguments: that none of a run of addresses from each is 0.  A call passing the address of a
+not null).  A helper whose address is never taken, that is not marked itself and that no
+function cverif could not read may call is checked assuming what every call that gives it
+secrets shows of its pointer arguments: that none of a run of addresses from each is 0.  A call passing the address of a
 local object (plus a constant) shows it for the object's bytes, one passing a nonzero constant
 for every address that does not wrap round to 0, one passing a value the path shows is not 0
 for that address, and one passing a parameter of a helper checked assuming such a run passes
 the same run on.  So `hmac_sha256_Final`, given `&hctx` by `hmac_sha256`, knows that
 `&hctx->ctx`, 64 bytes into the same object, is not null, and the byte count `sha256_Init` sets
 there is public again after `sha256_Final` stored the digest through a pointer that may point
-into `*hctx`.  A helper also called from a function that is not checked, or from code that is
-not the source's, assumes nothing.  After a call, those words hold what the helper wrote, public outside its extent,
+into `*hctx`.  Calls that give it nothing secret (from a function that is not checked, say)
+take none of its results and impose nothing; a call that gives it secrets and shows nothing of
+an argument (a pointer that may be null), or a call the binary makes that is not the source's,
+leaves nothing to assume.  After a call, those words hold what the helper wrote, public outside its extent,
 whatever they held before: the bytes of a local object the source left uninitialised
 (`hmac_sha256`'s context, given to `hmac_sha256_Init`, whose `sha256_Init` sets the byte count
 that `sha256_Update` then branches on), or words of memory that held a secret.  Bytes it does

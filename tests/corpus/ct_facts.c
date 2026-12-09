@@ -5,13 +5,14 @@
  * context that is not null, and `sha256_Update`, which branches on the count.  Its caller
  * passes the address of a local context: `hctx`, and `&hctx->ctx` 16 bytes further into the
  * same object, are not null, so the count `sha256_Init` sets is public whatever the digest
- * store made secret.  (`leak_final_unchecked` is constant time: its helper is checked assuming
- * nothing, as it is also called from a function that is not checked.)
+ * store made secret.  A call that gives the helper no secrets (from a function that is not
+ * checked) imposes nothing; one that gives it secrets and shows nothing leaves nothing.
  *
  *   ct_*    PROVED constant time.
- *   leak_*  CT-VIOLATION: the facts do not hold at every call (a context that may be null),
- *           the helper is also called from a function that is not checked, or the digest
- *           pointer points into the context, at a word the helper branches on.
+ *   leak_*  CT-VIOLATION: the facts do not hold at every call that gives the helper secrets
+ *           (a context that may be null, from the only caller or from one of two marked
+ *           ones), or the digest pointer points into the context, at a word the helper
+ *           branches on.
  *   h_*     helpers, not marked; checked for their callers.  Each case has helpers of its own:
  *           a helper is checked once for all its callers together. */
 #include <stddef.h>
@@ -122,6 +123,26 @@ CT void ct_final_direct(const uint8_t *SECRET key, uint8_t *out)
     h_final_d(&c, out, key);
 }
 
+/* The finishing helper is also called from a function that is not checked: that call gives
+ * it no secrets in any run of a marked function, takes none of its results and imposes
+ * nothing on what it assumes. */
+INIT(h_init_u)
+UPDATE(h_update_u)
+DIGEST(h_digest_u)
+FINAL(h_final_u, h_digest_u, h_init_u, h_update_u)
+
+CT void ct_final_unchecked(const uint8_t *SECRET key, uint8_t *out)
+{
+    hctx_t hc;
+    h_init_u(&hc.ctx, key);
+    h_final_u(&hc, out, key);
+}
+
+void other_final_u(hctx_t *hc, uint8_t *out, const uint8_t *key)
+{
+    h_final_u(hc, out, key);
+}
+
 /* ----- mutants ----- */
 
 /* The caller's context may be null: the init helper may then write nothing, and the count
@@ -140,25 +161,6 @@ NI void h_final_n(ctx_t *c, uint8_t *out, const uint8_t *key)
 CT void leak_final_null(ctx_t *c, uint8_t *out, const uint8_t *SECRET key)
 {
     h_final_n(c, out, key);
-}
-
-/* The finishing helper is also called from a function that is not checked, which may pass
- * anything: it is checked assuming nothing of its arguments. */
-INIT(h_init_u)
-UPDATE(h_update_u)
-DIGEST(h_digest_u)
-FINAL(h_final_u, h_digest_u, h_init_u, h_update_u)
-
-CT void leak_final_unchecked(const uint8_t *SECRET key, uint8_t *out)
-{
-    hctx_t hc;
-    h_init_u(&hc.ctx, key);
-    h_final_u(&hc, out, key);
-}
-
-void other_final_u(hctx_t *hc, uint8_t *out, const uint8_t *key)
-{
-    h_final_u(hc, out, key);
 }
 
 /* The digest pointer points into the context, at the flags the helper branches on after the
@@ -183,4 +185,31 @@ CT void leak_final_alias(const uint8_t *SECRET key)
     hc.flags = 2;
     h_init_a(&hc.ctx, key);
     h_final_a(&hc, (uint8_t *)&hc.flags, key);
+}
+
+/* Two marked callers give the finishing helper secrets: one a local context, the other a
+ * context that may be null.  The helper is checked once for both, assuming what both show,
+ * which is nothing of the context: both are violations (the first a false alarm, as for a
+ * secret only one caller gives). */
+INIT(h_init_m)
+UPDATE(h_update_m)
+DIGEST(h_digest_m)
+
+NI void h_final_m(ctx_t *c, uint8_t *out, const uint8_t *key)
+{
+    h_digest_m(c, out, key);
+    h_init_m(c, key);
+    h_update_m(c, out, 4);
+}
+
+CT void leak_final_mixed_local(const uint8_t *SECRET key, uint8_t *out)
+{
+    ctx_t c;
+    h_init_m(&c, key);
+    h_final_m(&c, out, key);
+}
+
+CT void leak_final_mixed(ctx_t *c, uint8_t *out, const uint8_t *SECRET key)
+{
+    h_final_m(c, out, key);
 }

@@ -1288,46 +1288,35 @@ fn body_of(prog: &Program, env: &CEnv, name: &str) -> Option<u32> {
 
 /// Whether function `n`, given secrets, is checked assuming what the calls that give them
 /// show of its arguments (see `ct::Need::facts`): it is not marked (a marked function is
-/// checked for any caller), and the only functions of the source that can enter it are
-/// checked here (`checked`), by their direct calls (`c::callers::Callers::called_directly`:
-/// its address is never taken).  And the names are those of one function each (needs and
-/// checks are by name).
+/// checked for any caller), its address is never taken and no function the front end could
+/// not read may call it (`c::callers::Callers::called_directly`: whatever such a call
+/// passes is not known), and its name is that of one function (needs and checks are by
+/// name).
 ///
 /// Soundness.  The facts are those every call that gave the function secrets showed (see
-/// `ct::Need::union`), and the function's results are used at such calls only: a call that
-/// gives it nothing secret takes none of them (see `ct::Checker::call_body_places`), and
-/// gives two runs the same inputs, whose time in it is then the same whatever its check
-/// assumed.  Calls of the binary that are not the source's give it no facts
-/// (`ct::Checker::call_regs`).  Requiring every caller in the source to be checked here is
-/// more than this needs: a call from elsewhere (a function not checked, through a pointer)
-/// could only be one that gives it no secrets, in a run of a marked function, but it is
-/// not counted on.
-fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str, checked: &dyn Fn(&str) -> bool) -> bool {
+/// `ct::Need::union`): one that showed nothing leaves none.  Its results (what it writes,
+/// where it stores secrets, whether its value is public) are used at such calls only: a
+/// call that gives it nothing secret takes none of them (see
+/// `ct::Checker::call_body_places`), and gives two runs the same inputs, whose time in it is
+/// then the same whatever its check assumed.  A call from a function that is not checked
+/// here is one that gives it nothing secret in any run of a marked function (a function
+/// given secrets in such a run is checked, its calls recorded), or one no such run makes:
+/// either way it bears on no claim.  Calls of the binary that are not the source's give it
+/// no facts (`ct::Checker::call_regs`).
+fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> bool {
     if spec.is_ct(n) {
         return false;
     }
-    let one = |name: &str| {
-        prog.funcs
-            .iter()
-            .filter(|f| *f.name == *name && f.body.is_some())
-            .count()
-            == 1
-    };
-    if !one(n) {
+    let defs = (prog.funcs.iter())
+        .filter(|f| *f.name == *n && f.body.is_some())
+        .count();
+    if defs != 1 {
         return false;
     }
     let c = &env.callers;
     (prog.funcs.iter().enumerate())
         .filter(|(_, f)| *f.name == *n)
-        .all(|(i, _)| {
-            c.called_directly.get(i).copied().unwrap_or(false)
-                && (c.callers.get(i)).is_some_and(|cs| {
-                    cs.iter().all(|&k| {
-                        let name = &*prog.funcs[k as usize].name;
-                        one(name) && checked(name)
-                    })
-                })
-        })
+        .all(|(i, _)| c.called_directly.get(i).copied().unwrap_or(false))
 }
 
 /// Functions with code in the image that constant-time functions give secrets to are checked
@@ -1406,8 +1395,8 @@ pub(super) fn ct_auto(
         }
         let checked = |n: &str| (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some());
         // The facts each function is to be checked assuming (see `ct::Need::facts`): what
-        // every call the latest checks found shows, for a function only the checked ones
-        // call (see `facts_apply`); none otherwise.  Unlike the secrets, these are not kept
+        // every call that gives it secrets in the latest checks shows, for a function only
+        // direct calls of the source enter (see `facts_apply`); none otherwise.  Unlike the secrets, these are not kept
         // from one round to the next: a caller checked again may show more of its arguments
         // (once its own check assumes facts of its parameters), or less.  Either way the
         // function is checked again (and the results that took its last check in turn, as
@@ -1415,7 +1404,7 @@ pub(super) fn ct_auto(
         // what every call of the last checks shows (`covers`), or the claims resting on it
         // are not established (past `ROUNDS`).
         let next_facts = |n: &str, d: &crate::ct::Need| -> Option<crate::ct::Facts> {
-            if !facts_apply(prog, env, &spec, n, &checked) {
+            if !facts_apply(prog, env, &spec, n) {
                 return None;
             }
             d.facts.clone().filter(|f| !f.is_empty())
