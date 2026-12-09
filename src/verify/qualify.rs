@@ -776,14 +776,8 @@ impl<'a> Q<'a> {
     fn check_asked(&mut self, assumptions: &[T], goal: T) -> Result<(), Option<Box<crate::term::Env>>> {
         // (One solver serves every question of the proof, and its circuit only grows: the
         // bytes of the entry memory each question loads are all made consistent with every
-        // other.  Where it is full, a fresh one, asked again.)
-        let mut v = self.ctx.prove_in("qualify", assumptions, goal);
-        if matches!(v, Verdict::Unknown) && self.ctx.prover.overflowed() {
-            self.ctx.prover.renew();
-            self.ctx.prover.forget_unknown();
-            v = self.ctx.prove_in("qualify", assumptions, goal);
-        }
-        match v {
+        // other.  Where it is full, `Prover::prove` asks again of a fresh one.)
+        match self.ctx.prove_in("qualify", assumptions, goal) {
             Verdict::Proved => Ok(()),
             v => {
                 if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {

@@ -5960,4 +5960,8 @@ fn array_of_run_time_size_after_a_loop_as_reported() {
         "{}",
         describe(&r)
     );
+    // The function's solver fills up with circuits more than once on the way: each time,
+    // the next question goes to a fresh one, instead of every question after the first
+    // fill being given up on (which question came first then decided the verdict).
+    assert!(!st.detail().contains("prover gave up"), "{}", describe(&r));
 }

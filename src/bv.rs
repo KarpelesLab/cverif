@@ -165,6 +165,13 @@ fn no_ranges() -> bool {
 /// work limit only counts terms and propagations.
 const CIRCUIT_CAP: usize = 3_000_000;
 
+/// How many times `Prover::prove` renews a solver that filled up, at most, over the life of
+/// a prover (see `Prover::prove`).
+const MAX_REFILLS: u32 = 32;
+
+/// Questions a solver answers before it may be renewed when full (see `Prover::prove`).
+const REFILL_MIN_QUESTIONS: u64 = 64;
+
 /// Cores kept per goal (see `Prover::proved`).
 const MAX_CORES: usize = 16;
 
@@ -175,8 +182,16 @@ type Circuit = (Box<[u32]>, Box<[T]>);
 
 pub struct Prover {
     /// The circuit outgrew `CIRCUIT_CAP`: what was built after that point is unconstrained, so
-    /// every answer from now on is `Unknown`.
+    /// every answer of this solver from now on is `Unknown` (the next question is asked of a
+    /// fresh one, see `prove`).
     overflow: bool,
+    /// A question is being decided (`prove` called from within `prove`): the solver is not
+    /// renewed under it.
+    asking: bool,
+    /// Times a full solver was renewed by `prove` (carried over by `renew`; see `MAX_REFILLS`).
+    refills: u32,
+    /// `queries` when it was last so renewed.
+    refilled_at: u64,
     sat: Solver,
     tt: Lit,
     bits: FxHashMap<T, Vec<Lit>>,
@@ -458,6 +473,9 @@ impl Prover {
         sat.pin(v);
         Prover {
             overflow: false,
+            asking: false,
+            refills: 0,
+            refilled_at: 0,
             sat,
             tt,
             bits: FxHashMap::default(),
@@ -1985,12 +2003,77 @@ impl Prover {
     }
 
     /// Is `goal` true for every input satisfying all `assumptions`?
+    ///
+    /// One solver serves every question of a function, and its circuits only grow.  Where
+    /// they outgrow `CIRCUIT_CAP` (before or during this question), the question is asked
+    /// again of a fresh solver (`renew`) holding its own circuits alone; only if those alone
+    /// fill one is the answer `Unknown`.  Without that, a solver once full answered nothing
+    /// more for the rest of the function, and whether it filled up before a given question
+    /// depended on everything asked before it: `compute_pubkey` of issue #127 was refused
+    /// after 15 paths, its solver full of the circuits of questions already answered.
+    /// (Sound: `renew` keeps only answers already given, each about terms, which are the same
+    /// functions of the inputs whatever the solver; a fresh solver's answers are those of any
+    /// solver.  Never under a question being decided, whose literals are the old solver's.)
+    ///
+    /// Filling a solver costs seconds that the work limit does not see (it counts terms and
+    /// propagations, not circuits), so a full solver is renewed this way only if it answered
+    /// at least `REFILL_MIN_QUESTIONS` questions since it was built or last renewed so (one
+    /// filled by a question or two, the next is as large: clang's `mp_obj_str_format_helper`
+    /// asked such questions by the dozen, each filling a fresh solver), at most `MAX_REFILLS`
+    /// times over the prover's life; and a question that filled its solver is asked again
+    /// only if the solver was at least half full before it (one that brought more than half
+    /// the cap by itself would mostly fill a fresh one again).  A full solver not renewed
+    /// stays full: every later question is `Unknown`, as before.  All of it counted in
+    /// questions, the same on every run.
     pub fn prove(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
+        if self.asking {
+            return self.prove_unless_full(tm, assumptions, goal);
+        }
+        let renewed = self.overflow && self.may_refill();
+        if renewed {
+            self.refill();
+        }
+        let half_full = 2 * self.sat.num_vars() as usize >= CIRCUIT_CAP || self.sat.num_clauses() >= CIRCUIT_CAP;
+        self.asking = true;
+        let mut v = self.prove_unless_full(tm, assumptions, goal);
+        self.asking = false;
+        if self.overflow && !renewed && half_full && self.may_refill() {
+            self.refill();
+            self.asking = true;
+            v = self.prove_unless_full(tm, assumptions, goal);
+            self.asking = false;
+        }
+        v
+    }
+
+    /// May a full solver be renewed by `prove`?
+    fn may_refill(&self) -> bool {
+        self.refills < MAX_REFILLS && self.queries - self.refilled_at >= REFILL_MIN_QUESTIONS
+    }
+
+    /// `renew` a full solver (see `prove`), counted.
+    fn refill(&mut self) {
+        self.renew();
+        self.refills += 1;
+        self.refilled_at = self.queries;
+    }
+
+    /// `prove` in this solver: `Unknown` if its circuits are or become too large.
+    fn prove_unless_full(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
         if self.overflow {
             return Verdict::Unknown;
         }
         let v = self.prove_within_cap(tm, assumptions, goal);
         if self.overflow { Verdict::Unknown } else { v }
+    }
+
+    /// Remember the answer to a question, unless the circuits outgrew the cap while it was
+    /// decided: bits built past that point are unconstrained, so a model may be spurious, and
+    /// the answers kept outlive this solver (see `renew`).
+    fn settle(&mut self, key: Vec<T>, goal: T, v: Verdict) {
+        if !self.overflow {
+            self.cache.insert((key, goal), v);
+        }
     }
 
     fn prove_within_cap(&mut self, tm: &mut Terms, assumptions: &[T], goal: T) -> Verdict {
@@ -2020,7 +2103,7 @@ impl Prover {
                 .is_some_and(|l| l.iter().any(|c| sorted_subset(c, &key)))
         {
             self.core_hits += 1;
-            self.cache.insert((key, goal), Verdict::Proved);
+            self.settle(key, goal, Verdict::Proved);
             return Verdict::Proved;
         }
         self.last_core = None;
@@ -2046,7 +2129,7 @@ impl Prover {
         // with no proof for the checker.)
         if self.ranges_imply(tm, &key, goal) {
             self.range_hits += 1;
-            self.cache.insert((key, goal), Verdict::Proved);
+            self.settle(key, goal, Verdict::Proved);
             return Verdict::Proved;
         }
         if let Some((k2, g2)) = self.fixed_by_facts(tm, &key, goal) {
@@ -2056,7 +2139,7 @@ impl Prover {
             let v = self.prove_capped(tm, &k2, g2, FIX_CONFLICTS);
             self.fixing = false;
             if matches!(v, Verdict::Proved) {
-                self.cache.insert((key, goal), Verdict::Proved);
+                self.settle(key, goal, Verdict::Proved);
                 return Verdict::Proved;
             }
         }
@@ -2065,11 +2148,11 @@ impl Prover {
         {
             self.cand_hits += 1;
             let v = Verdict::Refuted(Box::new(env));
-            self.cache.insert((key, goal), v.clone());
+            self.settle(key, goal, v.clone());
             return v;
         }
         if let Some(v) = self.pinned_hard_inputs(tm, &key, goal) {
-            self.cache.insert((key, goal), v.clone());
+            self.settle(key, goal, v.clone());
             return v;
         }
         // (Every query is decided in this solver, on the circuits of its own terms (see
@@ -2195,7 +2278,7 @@ impl Prover {
                 }
             );
         }
-        self.cache.insert((key, goal), v.clone());
+        self.settle(key, goal, v.clone());
         v
     }
 
@@ -3060,6 +3143,8 @@ impl Prover {
         fresh.cache.retain(|_, v| !matches!(v, Verdict::Unknown));
         fresh.absorb(self);
         fresh.set_limits(self.prop_limit, self.sat.deadline);
+        fresh.refills = self.refills;
+        fresh.refilled_at = self.refilled_at;
         *self = fresh;
     }
 
@@ -3081,6 +3166,13 @@ impl Prover {
         self.sat_calls += s - since.1;
         self.extra_conflicts += c - since.2;
         self.extra_props += p - since.3;
+    }
+
+    /// As if the circuits had just outgrown `CIRCUIT_CAP` (for tests: filling a solver
+    /// takes gigabytes).
+    #[cfg(test)]
+    fn fill_up(&mut self) {
+        self.overflow = true;
     }
 
     /// Has the solver grown past its cap on circuits (every question since is unknown)?
@@ -3359,6 +3451,80 @@ mod tests {
         let f = tm.fals();
         let _ = p.prove(&mut tm, &[], f);
         assert!(matches!(p.prove(&mut tm, &[], g), Verdict::Proved));
+    }
+
+    /// A solver whose circuits outgrew the cap does not give up on every question after:
+    /// the next one is decided in a fresh solver, true and false alike, and what was
+    /// answered before stays answered (issue #127: whether a function's solver had filled up
+    /// before a question decided its verdict).  Within a budget counted in questions: not a
+    /// solver that filled up after a few questions only, and not more than `MAX_REFILLS`
+    /// times.
+    #[test]
+    fn full_solver_is_renewed_for_the_next_question() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, false);
+        let x = tm.sym("x", 16);
+        let y = tm.sym("y", 16);
+        let xo = tm.xor(x, y);
+        let an = tm.and(x, y);
+        let an2 = tm.scale(an, 2);
+        let lhs = tm.add(xo, an2);
+        let rhs = tm.add(x, y);
+        let right = tm.eq(lhs, rhs);
+        // (Questions answered from what was kept, as a solver answers many before it fills.)
+        let busy = |p: &mut Prover, tm: &mut Terms| {
+            for _ in 0..REFILL_MIN_QUESTIONS {
+                assert!(matches!(p.prove(tm, &[], right), Verdict::Proved));
+            }
+        };
+        busy(&mut p, &mut tm);
+        p.fill_up();
+        assert!(p.overflowed());
+        let one = tm.konst(16, 1);
+        let off = tm.add(rhs, one);
+        let wrong = tm.eq(lhs, off);
+        assert!(matches!(p.prove(&mut tm, &[], wrong), Verdict::Refuted(_)));
+        assert!(!p.overflowed());
+        busy(&mut p, &mut tm);
+        p.fill_up();
+        let small = tm.ult(x, one);
+        let rhs2 = tm.add(y, x);
+        let right2 = tm.eq(lhs, rhs2);
+        assert!(matches!(p.prove(&mut tm, &[small], right2), Verdict::Proved));
+        // The same through `satisfiable` and `prove_capped`.
+        busy(&mut p, &mut tm);
+        p.fill_up();
+        let ne = tm.not(right);
+        assert_eq!(p.satisfiable(&mut tm, &[ne]), Some(false));
+        busy(&mut p, &mut tm);
+        p.fill_up();
+        let wrong2 = tm.eq(rhs2, off);
+        assert!(matches!(
+            p.prove_capped(&mut tm, &[], wrong2, 1000),
+            Verdict::Refuted(_)
+        ));
+        // Full again after a question or two: questions this large would fill a fresh solver
+        // again, so it stays full, and gives up on what it was not asked before (a stage's
+        // `renew` does not reset the count).
+        p.fill_up();
+        p.renew();
+        p.fill_up();
+        let xo3 = tm.xor(y, x);
+        let lhs3 = tm.add(xo3, an2);
+        let unseen = tm.eq(lhs3, rhs2);
+        assert!(matches!(p.prove(&mut tm, &[], unseen), Verdict::Unknown));
+        assert!(p.overflowed());
+        assert!(matches!(p.prove(&mut tm, &[], right), Verdict::Unknown));
+        // And at most `MAX_REFILLS` times over a prover's life.
+        let mut p = Prover::configured(false, false);
+        busy(&mut p, &mut tm);
+        for _ in 0..MAX_REFILLS {
+            p.fill_up();
+            assert!(matches!(p.prove(&mut tm, &[], right), Verdict::Proved));
+            busy(&mut p, &mut tm);
+        }
+        p.fill_up();
+        assert!(matches!(p.prove(&mut tm, &[], right), Verdict::Unknown));
     }
 
     /// A renewed solver keeps the answers already given (they are about terms, whatever the

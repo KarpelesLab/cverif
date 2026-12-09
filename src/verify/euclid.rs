@@ -432,7 +432,8 @@ impl E<'_> {
         }
         let t0 = std::time::Instant::now();
         self.asked.0 += 1;
-        let mut v = self.ctx.prove_in("euclid", assumptions, goal);
+        // (A solver that fills up is renewed by `Prover::prove` itself.)
+        let v = self.ctx.prove_in("euclid", assumptions, goal);
         self.asked.1 += t0.elapsed();
         if std::env::var_os("CVERIF_DEBUG_EUCLID_SLOW").is_some() {
             eprintln!(
@@ -441,11 +442,6 @@ impl E<'_> {
                 matches!(v, Verdict::Proved),
                 self.ctx.tm.show(goal).chars().take(160).collect::<String>()
             );
-        }
-        if matches!(v, Verdict::Unknown) && self.ctx.prover.overflowed() {
-            self.ctx.prover.renew();
-            self.ctx.prover.forget_unknown();
-            v = self.ctx.prove_in("euclid", assumptions, goal);
         }
         if std::env::var_os("CVERIF_DEBUG_EUCLID").is_some() && !matches!(v, Verdict::Proved) {
             eprintln!(
