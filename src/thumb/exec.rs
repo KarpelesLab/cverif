@@ -1311,10 +1311,10 @@ impl Machine {
         if self.trace.is_none() || ctx.region(addr) != ctx.region(self.sp0) {
             return;
         }
-        let off = match ctx.private_split(addr) {
-            Some((base, off)) if base == self.sp0 => ctx.tm.as_const(off).map(|d| d as u32 as i32 as i64),
-            _ => None,
-        };
+        let off = self
+            .stack_off(ctx, addr)
+            .and_then(|off| ctx.tm.as_const(off))
+            .map(|d| d as u32 as i32 as i64);
         let ev = self.nev;
         if let Some(t) = &mut self.trace {
             t.push(StackAcc { write, off, size, ev });
@@ -1692,13 +1692,7 @@ impl Machine {
             return Ok(());
         }
         let sp0 = self.sp0;
-        // (The entry stack pointer is the stack's base plus a known phase where the low bits
-        // of the stack pointer are taken case by case (`sp_phase` in `verify`): an address
-        // on the function's stack is one at an offset from that base, the entry stack
-        // pointer's own, which mentions no private base.  `frame_pos` measures from `sp0`.)
-        let root = ctx.private_split(sp0).map(|(b, _)| b);
-        let ours = |ctx: &mut Ctx, x: T| root.is_some() && ctx.private_split(x).map(|(b, _)| b) == root;
-        if !ours(ctx, old) || !ours(ctx, new) {
+        if self.stack_off(ctx, old).is_none() || self.stack_off(ctx, new).is_none() {
             return Err(Stop::Unsupported(format!(
                 "instruction at {:#x} moves the stack pointer off the function's stack",
                 self.pc
@@ -1762,15 +1756,36 @@ impl Machine {
         ctx.tm.add_const(d, FRAME)
     }
 
+    /// The base of the function's stack: the private base the entry stack pointer is at an
+    /// offset from.  That is `sp0` itself, except where the low bits of the stack pointer
+    /// are taken case by case (`sp_phase` in `verify`): `sp0` is then that base plus a
+    /// known phase.
+    fn stack_base(&self, ctx: &mut Ctx) -> Option<T> {
+        ctx.private_split(self.sp0).map(|(b, _)| b)
+    }
+
+    /// `x - sp0` where `x` is an address on the function's stack (at an offset from the
+    /// stack's base, `stack_base`, which mentions no private base), else None.  Offsets
+    /// from the entry stack pointer, not from the base, whatever the phase: every check
+    /// against the stack pointer (`const_diff(sp, sp0)`, `frame_pos`) measures from `sp0`.
+    fn stack_off(&self, ctx: &mut Ctx, x: T) -> Option<T> {
+        let root = self.stack_base(ctx)?;
+        let (b, _) = ctx.private_split(x)?;
+        (b == root).then(|| ctx.tm.sub(x, self.sp0))
+    }
+
     /// `(x >> k) << k` for an address `x` in the frame: the entry stack pointer is a multiple
     /// of 8, so rounding down rounds the offset.  (Compilers align a stack pointer they moved
     /// by a computed amount; without this the result no longer reads as a frame address.)
+    /// The offset rounded is the one from the stack's base (`stack_base`), itself a multiple
+    /// of 8: the entry stack pointer where no phase is taken, a multiple of `2^bits`
+    /// (`bits` >= 4) where one is (`sp_phase` in `verify`).
     fn realign(&self, ctx: &mut Ctx, x: T, k: u8) -> Option<T> {
         if !(1..=3).contains(&k) {
             return None;
         }
         let (base, off) = ctx.private_split(x)?;
-        if base != self.sp0 {
+        if Some(base) != self.stack_base(ctx) {
             return None;
         }
         let hi = ctx.tm.extract(off, k, 32 - k);
@@ -1814,12 +1829,10 @@ impl Machine {
         if self.vol_err.is_some() {
             return;
         }
-        let Some((base, off)) = ctx.private_split(addr) else {
+        // (Offset from the entry stack pointer, whatever the phase: see `stack_off`.)
+        let Some(off) = self.stack_off(ctx, addr) else {
             return;
         };
-        if base != self.sp0 {
-            return;
-        }
         let top = self.stack_top as i64;
         let err = match ctx.tm.as_const(off) {
             Some(d) => {
@@ -1879,12 +1892,10 @@ impl Machine {
         if self.vol_err.is_some() || self.sp_store {
             return false;
         }
-        let Some((base, off)) = ctx.private_split(addr) else {
+        // (Offset from the entry stack pointer, whatever the phase: see `stack_off`.)
+        let Some(off) = self.stack_off(ctx, addr) else {
             return false;
         };
-        if base != self.sp0 {
-            return false;
-        }
         let sp = self.regs[13];
         let verb = if write { "stores" } else { "reads" };
         let hazard = crate::sym::Hazard {

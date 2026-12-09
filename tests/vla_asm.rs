@@ -397,6 +397,44 @@ fn frame_mistakes_are_rejected() {
     }
 }
 
+/// A local aligned on 16 bytes, placed at a stack address rounded down at run time: the
+/// function is verified once per phase of the stack pointer's low bits, and an access
+/// below the stack pointer is found in every phase.  The mutants read below the stack
+/// pointer (one after releasing the frame, one through a word that is below it in one phase
+/// only): proved only with the hazard noted, and a difference with `strict_stack`.  The
+/// binary that reads first has no hazard either way.
+#[test]
+fn below_the_stack_pointer_with_a_realigned_local() {
+    let (c, s) = (corpus("realign_below.c"), corpus("realign_below.S"));
+    let tc = GCC_M3;
+    if !toolchain::available(tc.cc, tc.flags, tc.name) {
+        return;
+    }
+    let right = tc.compile(&s, "-Os", &["-DMUTANT=0"]);
+    for strict in [false, true] {
+        let r = check_with(&right, &c, strict);
+        let f = r.funcs.iter().find(|f| f.name == "rb").expect("rb verified");
+        assert_eq!(f.status, Status::Proved, "strict {strict}\n{}", describe(&r));
+        assert!(f.hazards.is_empty(), "strict {strict}: {:?}", f.hazards);
+    }
+    for n in [1, 2] {
+        let wrong = tc.compile(&s, "-Os", &[&format!("-DMUTANT={n}")]);
+        // (Without the option: what was stored is still there where no exception is
+        // taken, so it is proved, the hazard noted.)
+        let r = check(&wrong, &c);
+        let f = r.funcs.iter().find(|f| f.name == "rb").expect("rb verified");
+        assert!(
+            accepted(&f.status) && !f.hazards.is_empty(),
+            "mutant {n}: {:?}, hazards {:?}",
+            f.status,
+            f.hazards
+        );
+        let r = check_with(&wrong, &c, true);
+        let st = status(&r, "rb");
+        assert!(below_sp(st), "mutant {n}, strict_stack: {st:?}");
+    }
+}
+
 /// An address into an array of computed size that the code rounds down to 8 bytes (`(sp >>
 /// 3) << 3`, the shift in the addressing mode): the array's address, the stack pointer being
 /// a multiple of 8, and not where the array may lie 4 bytes above it, or 8 bytes off.

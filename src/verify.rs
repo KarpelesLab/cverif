@@ -7963,6 +7963,7 @@ fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
     let cases = 1u32 << (bits - 3);
     let mut out: Option<FuncOutcome> = None;
     let mut assumes: Vec<String> = Vec::new();
+    let mut hazards: Vec<crate::sym::Hazard> = Vec::new();
     let mut cost = (
         first.report.millis,
         first.report.sat_calls,
@@ -7992,6 +7993,12 @@ fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
                 assumes.push(a.clone());
             }
         }
+        // (An access below the stack pointer in any case is one of the function's.)
+        for h in &o.report.hazards {
+            if !hazards.contains(h) {
+                hazards.push(*h);
+            }
+        }
         if !proved {
             // (A case not proved gives the verdict: a difference, or an open question,
             // which the first verdict, found without the cases, does not settle either.)
@@ -8003,6 +8010,8 @@ fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
     let mut out = out.unwrap_or(first);
     if out.report.status == Status::Proved {
         out.report.assumes = assumes;
+        hazards.sort();
+        out.report.hazards = hazards;
     }
     (
         out.report.millis,
