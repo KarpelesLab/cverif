@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 326;
+const FORMAT: u32 = 327;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -573,6 +573,8 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
         &prog.unit_aliasing_guessed,
         &prog.unit_ssp,
     ));
+    // In which units GCC's strict aliasing is known to hold.
+    d.debug(&prog.unit_gcc_aliasing);
     // Where each coverage point is: a result carries the points it reached by number.
     d.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
     let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();

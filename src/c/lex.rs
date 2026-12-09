@@ -536,12 +536,20 @@ pub struct Preprocessor {
     once: Vec<PathBuf>,
     /// `#pragma STDC FP_CONTRACT OFF` was met (see `FpContract`).
     pub fp_contract_off: bool,
+    /// A pragma that may give functions options of their own was met, in any reading
+    /// (`#pragma GCC optimize`, `#pragma GCC pop_options` / `reset_options`, `_Pragma` of
+    /// any of them): the unit's own options are then not known to be each function's (see
+    /// `c::GccFacts::aliasing`).
+    pub(crate) function_options: bool,
     depth: u32,
     counter: u32,
     /// The main source file, for `__BASE_FILE__`.
     base_file: Option<String>,
     /// `__FILE_NAME__` is predefined (GCC 12 and later, clang 9 and later).
     file_name_macro: bool,
+    /// Whether it is known (`c::GccFacts::file_name`): `defined(__FILE_NAME__)` is then
+    /// 1 where the source and `-U` leave it, rather than not_sure.
+    file_name_known: bool,
     /// The directory relative file names are taken from (the compiler's working directory
     /// in a compilation database); file names keep the form the compiler saw, for
     /// `__FILE__` and the messages.  None: the current directory.
@@ -839,6 +847,13 @@ struct Cond {
     outer_skip: Dep,
 }
 
+/// Whether the words of a pragma may give the functions after it options of their own:
+/// `#pragma GCC optimize (...)`, or `pop_options` / `reset_options`, which go back to other
+/// ones.  (`push_options` alone changes nothing.)
+fn function_options(words: &[&str]) -> bool {
+    matches!(words, ["GCC", "optimize" | "pop_options" | "reset_options", ..])
+}
+
 /// The operands of `__has_feature` / `__has_extension` that ask whether a sanitizer is on
 /// (clang's names; GCC 14 and later answer the same names).
 const SANITIZER_FEATURES: &[&str] = &[
@@ -1082,10 +1097,12 @@ impl Preprocessor {
             include_dirs,
             once: Vec::new(),
             fp_contract_off: false,
+            function_options: false,
             depth: 0,
             counter: 0,
             base_file: None,
             file_name_macro: true,
+            file_name_known: false,
             work_dir: None,
             quote_dirs: Vec::new(),
             names: FileNames::default(),
@@ -1157,6 +1174,13 @@ impl Preprocessor {
     /// the branch the compiler took.
     pub fn set_file_name_macro(&mut self, on: bool) {
         self.file_name_macro = on;
+    }
+
+    /// Whether the compiler is known to predefine `__FILE_NAME__` (with
+    /// `set_file_name_macro(true)`): GCC 12 and later, where the unit's records (or cverif's
+    /// command line) say GCC built it (see `c::GccFacts::file_name`).
+    pub(crate) fn set_file_name_known(&mut self, known: bool) {
+        self.file_name_known = known;
     }
 
     /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
@@ -1649,10 +1673,18 @@ impl Preprocessor {
                     continue;
                 }
                 if &**name == "_Pragma" && input.front().is_some_and(|n| n.is_punct("(")) {
-                    // `_Pragma("...")`: like the directive, nothing here depends on it.
+                    // `_Pragma("...")`: like the directive, nothing here depends on it (but
+                    // whether it may give functions options of their own).
                     while let Some(n) = input.pop_front() {
                         if n.is_punct(")") {
                             break;
+                        }
+                        if let Tok::Str(s) = &n.tok {
+                            let text = String::from_utf8_lossy(s);
+                            let words: Vec<&str> = (text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+                                .filter(|w| !w.is_empty())
+                                .collect();
+                            self.function_options |= function_options(&words);
                         }
                     }
                     continue;
@@ -1661,7 +1693,10 @@ impl Preprocessor {
                 // component, and of the main source file.
                 let file = match &**name {
                     "__FILE__" => Some(self.spelled(t.loc.file)),
-                    "__FILE_NAME__" if self.file_name_macro && !self.macros.contains_key(name) => {
+                    // (Not once the source or -U undefined it: then it is no macro.)
+                    "__FILE_NAME__"
+                        if self.file_name_macro && !self.macros.contains_key(name) && !self.settled.contains(name) =>
+                    {
                         let f = self.file_name(t.loc);
                         Some(f.rsplit(['/', '\\']).next().unwrap_or(&f).to_string())
                     }
@@ -2163,6 +2198,7 @@ impl Preprocessor {
                         if words.starts_with(&["STDC", "FP_CONTRACT"]) {
                             self.fp_dep |= d;
                         }
+                        self.function_options |= function_options(&words);
                     }
                     _ => {}
                 }
@@ -2234,6 +2270,7 @@ impl Preprocessor {
                     self.fp_contract_off = true;
                     self.fp_dep |= ctx;
                 }
+                self.function_options |= function_options(&words);
             }
             "error" => {
                 let msg: Vec<String> = rest.iter().map(|t| t.text()).collect();
@@ -2395,7 +2432,11 @@ impl Preprocessor {
         let tainted = self.mdep.get(id).copied().unwrap_or(0);
         let text = format!("defined({id})");
         let defined = self.macros.contains_key(id);
-        if !defined && (super::has::is_query(id) || &**id == "__FILE_NAME__") {
+        // (`__FILE_NAME__` where the compiler is known to predefine it: defined unless the
+        // source or -U undefined it, which `settled` and `tainted` say, as for any macro.)
+        let file_name = &**id == "__FILE_NAME__";
+        let file_name_known = file_name && self.file_name_known && self.file_name_macro;
+        if !defined && (super::has::is_query(id) || (file_name && !file_name_known)) {
             let (i, bit) = self.atoms.atom(&text);
             let v = self.atoms.value(i, self.flips);
             return Some(Opaque {
@@ -2411,6 +2452,7 @@ impl Preprocessor {
             return None;
         }
         let d = defined
+            || (file_name_known && !self.settled.contains(id))
             || matches!(
                 &**id,
                 "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"

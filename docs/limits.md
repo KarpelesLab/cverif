@@ -49,7 +49,9 @@ link back.
 - A function whose proof needs the compilers' aliasing rule beyond ISO C's
   effective types (allocated storage never reused for another type) is
   INCONCLUSIVE (`not_sure`), not proved: the semantics GCC and clang
-  implement are stricter on the program than ISO C.
+  implement are stricter on the program than ISO C.  Except in code GCC
+  built with strict aliasing, as its recorded options (or cverif's command
+  line) say: there the rule is GCC's, and relied on.
 - Decided, and kept as they are:
   - a `static` function the linker folded with an identical one is verified
     for every argument, not for what the callers of either name pass;

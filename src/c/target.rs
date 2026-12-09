@@ -124,6 +124,10 @@ pub struct Target {
     /// (`Tag_ABI_PCS_wchar_t` 2); 4 where they record 4 or nothing (a unit that uses
     /// `wchar_t` records its size).
     pub(crate) short_wchar: bool,
+    /// Of the C units the image's debug information describes (those of another language,
+    /// rustc's or the assembler's, left out), how many record their options and how many
+    /// there are: for the report, where the units' options are not all alike.
+    pub(crate) c_units: (usize, usize),
 }
 
 /// What a unit's command-line options say beyond optimisation and the standard: the options
@@ -300,9 +304,18 @@ impl Target {
             Some(false) => s.push_str(", not optimising"),
             Some(true) if self.optimize_size => s.push_str(", optimising for size"),
             Some(true) => s.push_str(", optimising"),
-            None => s.push_str(
-                ", options not recorded (an #if that depends on them is not_sure, read both ways: --options)",
-            ),
+            None => match self.c_units {
+                (0, _) => s.push_str(
+                    ", options not recorded (an #if that depends on them is not_sure, read both ways: --options)",
+                ),
+                (r, n) if r == n => {
+                    s.push_str(", options recorded by every unit, not all alike (each unit is read with its own)")
+                }
+                (r, n) => s.push_str(&format!(
+                    ", options recorded by {r} of {n} units (each is read with its own; in the others an #if \
+                     that depends on them is not_sure, read both ways: --options)"
+                )),
+            },
         }
         if let Some(v) = self.stdc_version {
             s.push_str(&format!(", __STDC_VERSION__ {v}"));
@@ -790,6 +803,57 @@ fn compiler_of(text: &str) -> Compiler {
     }
 }
 
+/// Whether a compile unit's `DW_AT_language` says it is not C: Rust (0x1c), assembly
+/// (`DW_LANG_Mips_Assembler`, 0x8001, which GNU as records), C++ (0x04, 0x19, 0x1a, 0x21).
+/// A unit with any other value, or none, may be C.
+fn not_c(language: Option<u16>) -> bool {
+    matches!(language, Some(0x1c | 0x8001 | 0x04 | 0x19 | 0x1a | 0x21))
+}
+
+/// The GCC version a compile unit's own `DW_AT_producer` names, where it is GCC's C front
+/// end's ("GNU C11 13.3.1 20240614 -mthumb ..."): None for any other producer (clang,
+/// rustc, GCC's assembler or C++ or LTO front ends) and where it names no version.
+pub(crate) fn producer_gcc(producer: &str) -> Option<(u32, u32, u32)> {
+    let rest = producer.strip_prefix("GNU C")?;
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    match compiler_of(producer) {
+        Compiler::Gcc(a, b, c) => Some((a, b, c)),
+        _ => None,
+    }
+}
+
+/// The compiler a compile unit's own `DW_AT_producer` names (GCC's C front end, or clang),
+/// Unknown where it names none of them.
+pub(crate) fn producer_compiler(producer: &str) -> Compiler {
+    match producer_gcc(producer) {
+        Some((a, b, c)) => Compiler::Gcc(a, b, c),
+        None if producer.contains("clang version ") => compiler_of(producer),
+        None => Compiler::Unknown,
+    }
+}
+
+/// Whether GCC builds a unit compiled with the options `args` (in order) with strict
+/// aliasing: the last of `-fstrict-aliasing` and `-fno-strict-aliasing` decides where one is
+/// given; otherwise the last `-O` option, which turns it on at `-O2`, `-O3` and `-Os` and
+/// leaves it off at `-O0`, `-O1`, `-Og` and without one.  (Another `-O` spelling, `-Ofast`,
+/// `-Oz`, `-O4`, is not taken to: the fact is GCC's for these levels only.)
+pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    if let Some(on) = args.iter().rev().find_map(|a| match *a {
+        "-fstrict-aliasing" => Some(true),
+        "-fno-strict-aliasing" => Some(false),
+        _ => None,
+    }) {
+        return on;
+    }
+    matches!(
+        args.iter().rev().find(|a| a.starts_with("-O")).copied(),
+        Some("-O2" | "-O3" | "-Os")
+    )
+}
+
 impl Target {
     /// What the binary records about the compiler and options that built it.
     pub fn for_image(image: &Image) -> Target {
@@ -810,14 +874,25 @@ impl Target {
         // "Ubuntu clang version" or the like, and a hosted unit built so then went uncounted,
         // which made the build read as freestanding where another unit records
         // `-ffreestanding`.)
+        // Only C units say how the C sources were read: a unit the debug information records
+        // in another language (rustc's "clang LLVM (rustc version ...)", the assembler's)
+        // records no C options, and counted with the others it made every C unit's options
+        // read as not recorded.  (Each C unit is read with its own producer in any case, see
+        // `for_unit`; this is what the image says as a whole.)
+        let (c, other): (Vec<&crate::lines::CompUnit>, Vec<&crate::lines::CompUnit>) = (image.units.iter())
+            .filter(|u| !u.producer.is_empty())
+            .partition(|u| !not_c(u.language));
+        let foreign = |p: &str| other.iter().any(|u| u.producer == p) && !c.iter().any(|u| u.producer == p);
         let mut producers: Vec<&str> = (image.producer.iter().chain(&image.meta.producers))
             .map(String::as_str)
+            .filter(|p| !foreign(p))
             .collect();
-        for u in &image.units {
-            if !u.producer.is_empty() && !producers.contains(&u.producer.as_str()) {
+        for u in &c {
+            if !producers.contains(&u.producer.as_str()) {
                 producers.push(&u.producer);
             }
         }
+        t.c_units = (c.iter().filter(|u| u.producer.contains(" -")).count(), c.len());
         t.apply_records(&producers);
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());

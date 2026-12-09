@@ -814,6 +814,14 @@ pub struct Program {
     /// For each translation unit, whether its options are not recorded: whether it was
     /// built with strict aliasing is not known (see `exec::CExec::aliasing`).
     pub(crate) unit_aliasing_guessed: Vec<bool>,
+    /// For each translation unit, whether GCC's strict aliasing, its rule beyond ISO C's
+    /// effective types included, is known to hold there (see `c::GccFacts::aliasing`):
+    /// what that rule lets a proof assume of accesses made in such units only is not
+    /// verified again under ISO C's rules alone (see `exec::CExec::aliasing`).
+    pub(crate) unit_gcc_aliasing: Vec<bool>,
+    /// For each translation unit, the GCC facts taken as known and where they were read
+    /// (for the report: `gcc_facts_described`).
+    pub(crate) unit_gcc_facts: Vec<super::GccFacts>,
     /// Plain `char` is signed in the unit being parsed (`-fsigned-char`); otherwise it is
     /// the ARM ABI's, unsigned.  Plain `char` is then `signed char` (`SCHAR`) or `unsigned
     /// char` (`UCHAR`): the same representation, value and conversions (C11 6.2.5p15).
@@ -923,6 +931,67 @@ pub struct Program {
 }
 
 impl Program {
+    /// What is taken as known of GCC in the program's units, for the report's "source read
+    /// as" line (None where nothing is): GCC's strict aliasing (with its rule beyond ISO C)
+    /// and `__FILE_NAME__`, each with the units it holds in and whether any of it came from
+    /// cverif's command line rather than the image's records.
+    pub fn gcc_facts_described(&self) -> Option<String> {
+        use super::FactSource;
+        let n = self.unit_gcc_facts.len();
+        let part = |what: &str, of: &dyn Fn(usize) -> Option<FactSource>| -> Option<String> {
+            let (mut rec, mut cl) = (0, 0);
+            for i in 0..n {
+                match of(i) {
+                    Some(FactSource::Recorded) => rec += 1,
+                    Some(FactSource::CommandLine) => cl += 1,
+                    None => {}
+                }
+            }
+            if rec + cl == 0 {
+                return None;
+            }
+            let whence = match (rec, cl) {
+                (_, 0) => "from the image's records".to_string(),
+                (0, _) => "from cverif's command line (--compiler, --options, --compile-commands)".to_string(),
+                (_, c) => format!(
+                    "from the image's records, in {c} of them from cverif's command line (--compiler, --options, --compile-commands)"
+                ),
+            };
+            Some(format!("{what} in {} of {n} units ({whence})", rec + cl))
+        };
+        // (Strict aliasing where it is in force: not where a unit, or cverif's own option,
+        // turns it off for the program.)
+        let parts: Vec<String> = [
+            part(
+                "GCC's strict aliasing (-O2, -O3, -Os or -fstrict-aliasing; its rule beyond ISO C's effective types included)",
+                &|i| {
+                    (self.unit_gcc_facts[i].aliasing)
+                        .filter(|_| self.unit_gcc_aliasing.get(i).copied().unwrap_or(false) && !self.strict_aliasing_off)
+                },
+            ),
+            part(
+                "__FILE_NAME__ defined (GCC 12 or later: the file's base name)",
+                &|i| self.unit_gcc_facts[i].file_name,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// Where cverif's command line says otherwise than a unit's records of the facts
+    /// `gcc_facts_described` names: the records are taken.
+    pub fn build_fact_notes(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for n in self.unit_gcc_facts.iter().flat_map(|f| &f.notes) {
+            if !v.contains(n) {
+                v.push(n.clone());
+            }
+        }
+        v
+    }
+
     /// The type of plain `char` in the unit being parsed (see `signed_char`).
     pub(crate) fn plain_char(&self) -> TypeId {
         if self.signed_char { SCHAR } else { UCHAR }

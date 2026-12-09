@@ -417,13 +417,21 @@ pub(crate) fn under_strictest<R>(what: u8, f: impl FnOnce() -> R) -> R {
 pub const UNLINKED_LIBRARY_MEANING: bool = false;
 
 /// `a`, but ISO C's rules alone where the compilers' further reading is not to be relied on
-/// (`STRICT_ISO_ALIASING`).
-fn iso_only(a: Aliasing) -> Aliasing {
-    if a == Aliasing::Compiler && strictest(STRICT_ISO_ALIASING) {
+/// (`STRICT_ISO_ALIASING`), unless `gcc`: in code of units GCC is known to have built with
+/// strict aliasing, where that reading is GCC's own rule (see `CExec::in_gcc_units`).
+fn iso_only(a: Aliasing, gcc: bool) -> Aliasing {
+    if a == Aliasing::Compiler && strictest(STRICT_ISO_ALIASING) && !gcc {
         Aliasing::Standard
     } else {
         a
     }
+}
+
+/// Whether ISO C's rules alone are taken where GCC is not known to have built the code
+/// with its own (`STRICT_ISO_ALIASING`): a condition of the model assumed now is GCC's rule
+/// of such code (see `iso_only`).
+pub(crate) fn iso_rules_only() -> bool {
+    strictest(STRICT_ISO_ALIASING)
 }
 
 fn strictest(what: u8) -> bool {
@@ -2172,8 +2180,8 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
 /// source has defined behaviour only if the access lies inside the object or entirely outside
 /// it, and only outside if the object is sealed (no pointer to it can exist).  With `model`,
 /// the condition is the compilers' reading rather than the standard's (see `apart_from_named`)
-/// and is recorded as such.
-fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool, model: bool) -> R<()> {
+/// and is recorded as such (`Some(true)`: as GCC's own rule, see `CExec::in_gcc_units`).
+fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool, model: Option<bool>) -> R<()> {
     if n <= 1 && !sealed {
         return Ok(());
     }
@@ -2190,8 +2198,10 @@ fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool
         let inside = ctx.tm.ule(d1, room);
         ok = ctx.tm.or(ok, inside);
     }
-    if model {
-        return ctx.assume_model(ok);
+    match model {
+        Some(true) => return ctx.assume_model_backed(ok),
+        Some(false) => return ctx.assume_model(ok),
+        None => {}
     }
     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
         ctx.ub.push(ok);
@@ -3545,6 +3555,9 @@ struct Access {
     guard: Option<T>,
     /// Made in code of a unit whose options are not recorded (see `CExec::in_guessed_unit`).
     guessed: bool,
+    /// Made in code of units GCC is known to have built with strict aliasing only (see
+    /// `CExec::in_gcc_units`).
+    gcc: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4287,6 +4300,9 @@ pub struct CExec<'a> {
     temps: u32,
     /// Structure objects accessed through pointers on this path: (address, type).
     claims: Vec<(T, TypeId)>,
+    /// One of `claims` was made in code not known to be built by GCC with strict aliasing
+    /// (see `in_gcc_units`): what they tie is not GCC's rule alone.
+    claims_outside_gcc: bool,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
     /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
@@ -5068,6 +5084,7 @@ impl<'a> CExec<'a> {
             volatile: Vec::new(),
             temps: 0,
             claims: Vec::new(),
+            claims_outside_gcc: false,
             touched: Vec::new(),
             named: Vec::new(),
             unknown_derefs: Vec::new(),
@@ -5137,8 +5154,33 @@ impl<'a> CExec<'a> {
         if strictest(STRICT_TYPELESS) && self.in_guessed_unit() {
             Aliasing::Off
         } else {
-            iso_only(self.env.aliasing)
+            iso_only(self.env.aliasing, self.in_gcc_units())
         }
+    }
+
+    /// Whether only code of units GCC is known to have built with strict aliasing is
+    /// running: the function of every frame (the innermost, and every one it was called or
+    /// inlined from) is defined in such a unit (`Program::unit_gcc_aliasing`; see
+    /// `c::GccFacts::aliasing`).
+    ///
+    /// Why GCC's rule then holds of what that code does: GCC compiled each of those
+    /// functions with `-fstrict-aliasing` (its options turn it on: `-O2`, `-O3`, `-Os`, or
+    /// `-fstrict-aliasing`, and nothing turns it off), under which it treats two accesses
+    /// through incompatible types, one of them a store, as never touching the same memory,
+    /// and the structure accesses likewise (`Aliasing::Compiler`).  An execution where such
+    /// accesses meet is one the compiler's translation of that code need not match, exactly
+    /// as for undefined behaviour: excluding it is excluding what the build does not define.
+    /// Where any frame's code is another unit's (or one not known), the condition may tie
+    /// code GCC did not compile so: there only ISO C's rules are taken as certain, as before.
+    fn in_gcc_units(&self) -> bool {
+        let p = self.prog();
+        !self.frames.is_empty()
+            && (self.frames.iter()).all(|f| {
+                let fid = f.func as usize;
+                (p.func_def_unit.get(fid).copied().flatten())
+                    .or_else(|| p.func_unit.get(fid).copied())
+                    .is_some_and(|u| p.unit_gcc_aliasing.get(u as usize).copied().unwrap_or(false))
+            })
     }
 
     /// Whether code of a unit whose options are not recorded is running: the function of
@@ -5160,7 +5202,7 @@ impl<'a> CExec<'a> {
         if strictest(STRICT_TYPELESS) && (x.guessed || y.guessed) {
             Aliasing::Off
         } else {
-            iso_only(self.env.aliasing)
+            iso_only(self.env.aliasing, x.gcc && y.gcc)
         }
     }
 
@@ -5462,7 +5504,12 @@ impl<'a> CExec<'a> {
             let ng = ctx.tm.not(g);
             ok = ctx.tm.or(ng, ok);
         }
-        if model { ctx.assume_model(ok) } else { ctx.assume(ok) }
+        match model {
+            false => ctx.assume(ok),
+            // (GCC's own rule where both were made in code it built with it.)
+            true if x.gcc && y.gcc => ctx.assume_model_backed(ok),
+            true => ctx.assume_model(ok),
+        }
     }
 
     fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
@@ -5510,12 +5557,12 @@ impl<'a> CExec<'a> {
             if !sealed {
                 self.typed_rule(ctx);
             }
-            return inside_or_apart(ctx, a, n, base, size, true, false);
+            return inside_or_apart(ctx, a, n, base, size, true, None);
         }
         if matches!(p.ty(p.unqual(lty)), Type::Record(_) | Type::Array(..)) {
             if self.aliasing() == Aliasing::Compiler && !p.may_alias {
                 self.typed_rule(ctx);
-                return inside_or_apart(ctx, a, n, base, size, false, true);
+                return inside_or_apart(ctx, a, n, base, size, false, Some(self.in_gcc_units()));
             }
             return Ok(());
         }
@@ -5563,7 +5610,7 @@ impl<'a> CExec<'a> {
             }
             return Ok(());
         }
-        inside_or_apart(ctx, a, n, base, size, false, false)
+        inside_or_apart(ctx, a, n, base, size, false, None)
     }
 
     fn note_access(
@@ -5606,6 +5653,7 @@ impl<'a> CExec<'a> {
             sp: self.seq_points,
             guard: None,
             guessed: self.in_guessed_unit(),
+            gcc: self.in_gcc_units(),
         };
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
@@ -6696,10 +6744,15 @@ impl<'a> CExec<'a> {
                     && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
                     && !self.claims.contains(&(a, e.ty))
                 {
+                    // (GCC's own rule where this access and every earlier claim were made in
+                    // code GCC built with it; elsewhere ISO C's alone where only those are
+                    // taken, see `iso_only`.)
+                    let gcc = self.in_gcc_units() && !self.claims_outside_gcc;
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
                         } else if self.aliasing() == Aliasing::Compiler
+                            && (gcc || !strictest(STRICT_ISO_ALIASING))
                             && !p.may_alias
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
@@ -6720,11 +6773,16 @@ impl<'a> CExec<'a> {
                             let any = ctx.tm.or(in1, in2);
                             let ok = ctx.tm.not(any);
                             self.typed_rule(ctx);
-                            ctx.assume_model(ok)?;
+                            if gcc {
+                                ctx.assume_model_backed(ok)?;
+                            } else {
+                                ctx.assume_model(ok)?;
+                            }
                         }
                     }
                     if self.claims.len() < 64 {
                         self.claims.push((a, e.ty));
+                        self.claims_outside_gcc |= !self.in_gcc_units();
                         for i in 0..self.touched.len() {
                             let g = self.touched[i];
                             let base = self.global_addr(ctx, g);
@@ -11412,6 +11470,7 @@ impl<'a> CExec<'a> {
         self.seq_points = self.seq_points.max(a.seq_points) + 1;
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
+        self.claims_outside_gcc |= a.claims_outside_gcc;
         self.touched.retain(|g| a.touched.contains(g));
         // Likewise the objects accessed by name and the accesses through pointers of unknown
         // origin: each is only there to assume, when the other kind is met later on the path,

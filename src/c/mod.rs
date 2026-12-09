@@ -75,7 +75,7 @@ pub struct Options {
     /// wraps, strict aliasing and floating-point contraction are verified both ways where
     /// the image does not record them, and of those only `-fwrapv` and
     /// `-fno-strict-aliasing`, which ask more of the binary than any build, are taken from
-    /// here.
+    /// here, and GCC's strict aliasing in a unit GCC built (see `GccFacts`).
     pub command_line: Option<Vec<String>>,
     /// `-std=c..` / `-std=gnu..` given to cverif (with `std`): `__STRICT_ANSI__`.
     pub strict_ansi: Option<bool>,
@@ -257,7 +257,7 @@ impl Options {
             v.push((
                 "options".to_string(),
                 format!(
-                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does; not what it means: -fwrapv, strict aliasing and contraction are verified both ways where not recorded)",
+                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does; not what it means: -fwrapv, strict aliasing and contraction are verified both ways where not recorded, but for GCC's strict aliasing in units GCC built, see source read as)",
                     cl.join(" ")
                 ),
             ));
@@ -398,9 +398,123 @@ struct Semantics {
     /// The stack protector the options ask for (`target::Flags::stack_protector`); None
     /// where they are not known.
     ssp: Option<u8>,
+    /// GCC's strict aliasing, its rule beyond ISO C's effective types included, holds in
+    /// the unit (see `GccFacts::aliasing`), and nothing turns strict aliasing off.
+    gcc_aliasing: bool,
 }
 
-fn semantics(t: &target::Target, recorded: &target::Target) -> Semantics {
+/// Where a fact about a unit's build was read: its own records in the image, or what cverif
+/// was told on its command line (`--compiler`, `--options`, a compilation database).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FactSource {
+    Recorded,
+    CommandLine,
+}
+
+/// The two facts about what GCC does that are taken as known, and only of a unit GCC
+/// built (as its own `DW_AT_producer` records, or, where the image records no compiler for
+/// it, as `--compiler` names): no other compiler's behaviour is taken, and nothing of a
+/// unit whose compiler or options are not known.  Each with where it was read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GccFacts {
+    /// GCC's strict aliasing holds, its rule beyond ISO C's effective types included (two
+    /// accesses through incompatible types, one of them a store, never touch the same
+    /// memory; see `exec::Aliasing::Compiler`): GCC turns it on at `-O2`, `-O3` and `-Os`,
+    /// and `-fstrict-aliasing` / `-fno-strict-aliasing` decide where given (see
+    /// `target::gcc_strict_aliasing`).
+    pub aliasing: Option<FactSource>,
+    /// GCC 12 and later define `__FILE_NAME__` (the base name of the file being
+    /// preprocessed, as a string literal): `defined(__FILE_NAME__)` is 1 unless the source
+    /// or `-U` undefines it, rather than not_sure.
+    pub file_name: Option<FactSource>,
+    /// Where cverif's command line says otherwise than the unit's records (which are taken).
+    pub notes: Vec<String>,
+}
+
+/// The GCC facts of the unit `path`, whose own compile unit records `own` (None: no unit
+/// found for it), with its compilation database entry's command line `unit_cl`.
+fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &Options) -> GccFacts {
+    let mut facts = GccFacts::default();
+    let file = path.display();
+    // The compiler: the unit's own record, else `--compiler`.
+    let recorded = own.map_or(target::Compiler::Unknown, target::producer_compiler);
+    let (compiler, csrc) = match (recorded, opts.compiler) {
+        // (A producer that names neither GCC's C front end nor clang, GCC's LTO one for
+        // instance, records a build that is not one of those: nothing is taken of it.)
+        (target::Compiler::Unknown, _) if own.is_some() => return facts,
+        (target::Compiler::Unknown, Some(c)) => (c, FactSource::CommandLine),
+        (target::Compiler::Unknown, None) => return facts,
+        (r, given) => {
+            if let Some(c) = given.filter(|c| *c != r) {
+                facts.notes.push(format!(
+                    "{file}: the image records {} for it, --compiler names {}: the record is taken",
+                    r.name(),
+                    c.name()
+                ));
+            }
+            (r, FactSource::Recorded)
+        }
+    };
+    let target::Compiler::Gcc(major, ..) = compiler else {
+        return facts;
+    };
+    if major >= 12 {
+        facts.file_name = Some(csrc);
+    }
+    // The options: the unit's own records, else its compilation database entry, else
+    // `--options`.
+    let own_args: Option<Vec<&str>> = own
+        .filter(|p| p.contains(" -"))
+        .map(|p| p.split_whitespace().filter(|a| a.starts_with('-')).collect());
+    let given: Vec<(&str, &[String])> = (unit_cl.map(|c| ("its compilation database entry", c)))
+        .into_iter()
+        .chain(opts.command_line.as_deref().map(|c| ("--options", c)))
+        .collect();
+    let (on, osrc) = match &own_args {
+        Some(args) => {
+            let on = target::gcc_strict_aliasing(args);
+            for (what, cl) in &given {
+                if target::gcc_strict_aliasing(cl) != on {
+                    facts.notes.push(format!(
+                        "{file}: its recorded options {} GCC's strict aliasing, {what} {}: the record is taken",
+                        if on { "turn on" } else { "do not turn on" },
+                        if on { "does not" } else { "does" }
+                    ));
+                }
+            }
+            (on, FactSource::Recorded)
+        }
+        None => match given.first() {
+            Some((_, cl)) => (target::gcc_strict_aliasing(cl), FactSource::CommandLine),
+            None => return facts,
+        },
+    };
+    if on {
+        facts.aliasing = Some(if csrc == FactSource::CommandLine {
+            FactSource::CommandLine
+        } else {
+            osrc
+        });
+    }
+    facts
+}
+
+/// `facts`, without GCC's strict aliasing where the unit's functions may have options of
+/// their own: an `optimize` attribute (`__attribute__((optimize("O1")))` builds that function
+/// at `-O1`, without strict aliasing, whatever the unit's options), or a pragma that sets
+/// them (see `lex::Preprocessor::function_options`).  Then what the unit's options say is not
+/// known to be what each function was built with.
+fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token]) -> GccFacts {
+    let attr = toks
+        .iter()
+        .any(|t| t.ident().is_some_and(|i| matches!(&**i, "optimize" | "__optimize__")));
+    if attr || pp.function_options {
+        facts.aliasing = None;
+    }
+    facts
+}
+
+fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) -> Semantics {
     // (Plain char's signedness changes how the source reads, as the predefined macros do:
     // from every option cverif knows of.)
     let signed_char = t.flags.as_ref().is_some_and(|f| f.signed_char);
@@ -414,13 +528,17 @@ fn semantics(t: &target::Target, recorded: &target::Target) -> Semantics {
     // binary does on them, as for any undefined behaviour.
     let off = |t: &target::Target| t.flags.as_ref().is_some_and(|f| f.strict_aliasing == Some(false));
     let strict_aliasing = !off(t) && !off(recorded);
+    // (GCC's strict aliasing known to hold, from the command line where the image records
+    // no options: then whether the unit was built with -fno-strict-aliasing is known too.)
+    let gcc_aliasing = strict_aliasing && facts.aliasing.is_some();
     match &recorded.flags {
         None => Semantics {
             wrapv: given_wrapv.then_some(true),
             strict_aliasing,
-            aliasing_known: !strict_aliasing,
+            aliasing_known: !strict_aliasing || gcc_aliasing,
             signed_char,
             ssp: None,
+            gcc_aliasing,
         },
         Some(f) => Semantics {
             wrapv: Some(f.wrapv || given_wrapv),
@@ -430,6 +548,7 @@ fn semantics(t: &target::Target, recorded: &target::Target) -> Semantics {
             ssp: Some(f.stack_protector),
             strict_aliasing,
             aliasing_known: true,
+            gcc_aliasing,
         },
     }
 }
@@ -458,7 +577,8 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let target = opts.told(&opts.target);
-    let sem = semantics(&target, &opts.target);
+    // (No compile unit is known to be this text's: only what cverif was told.)
+    let facts = gcc_facts(Path::new(name), None, None, opts);
     unsupported_options(&target)?;
     let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| Fail {
@@ -466,7 +586,8 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             msg: fmt_err(&[], &e),
             infeasible: None,
         })?;
-        pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
+        pp.set_file_name_known(facts.file_name.is_some());
         pp.set_target_queries(&target);
         pp.set_reading(atoms.clone(), flips);
         let toks = pp.preprocess_text(Path::new(name), src).map_err(|e| Fail {
@@ -480,11 +601,12 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             given_contract(None, opts, &target)
         };
         Ok(Pre {
+            sem: semantics(&target, &opts.target, &own_options_only(facts.clone(), &pp, &toks)),
+            facts: own_options_only(facts.clone(), &pp, &toks),
             toks,
             files: pp.files.clone(),
             auto_fill: None,
             contract,
-            sem,
             atoms: pp.atoms().clone(),
             name_dep: pp.name_deps().clone(),
             unit_dep: pp.unit_dep(),
@@ -513,6 +635,8 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.unit_ssp.push(pre.sem.ssp);
         prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
+        prog.unit_gcc_aliasing.push(pre.sem.gcc_aliasing);
+        prog.unit_gcc_facts.push(pre.facts.clone());
         prog.func_unit.resize(prog.funcs.len(), 0);
         prog.global_unit.resize(prog.globals.len(), 0);
         Ok((prog, vec![decls]))
@@ -561,7 +685,9 @@ fn parse_units_collect(
             own_maps: opts.prefix_maps.clone(),
             ..Default::default()
         };
-        if let Some(producer) = target::unit_producer(&opts.units, path) {
+        let own = target::unit_producer(&opts.units, path);
+        let facts = gcc_facts(path, own, unit.command_line.as_deref(), opts);
+        if let Some(producer) = own {
             target = target.for_unit(producer);
             names.build_maps = target::producer_prefix_maps(producer);
         } else {
@@ -631,7 +757,8 @@ fn parse_units_collect(
             .collect();
         let mut pp =
             lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
-        pp.set_file_name_macro(target.has_file_name_macro());
+        pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
+        pp.set_file_name_known(facts.file_name.is_some());
         pp.set_target_queries(&target);
         pp.set_reading(atoms.clone(), flips);
         pp.set_file_names(names);
@@ -655,18 +782,20 @@ fn parse_units_collect(
         } else {
             contract
         };
+        let facts = own_options_only(facts, &pp, &toks);
         Ok(Pre {
             toks,
             files: pp.files.clone(),
             auto_fill,
             contract,
-            sem: semantics(&target, &recorded),
+            sem: semantics(&target, &recorded, &facts),
             atoms: pp.atoms().clone(),
             name_dep: pp.name_deps().clone(),
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
             iso: iso_recorded(&recorded),
+            facts,
         })
     };
     // (Units whose producer records their options, the same: the same compiler with the same
@@ -975,6 +1104,8 @@ struct Pre {
     /// The unit's `__STDC_VERSION__` (0 for C90) where its own records say it was built in a
     /// strict ISO mode (`-std=c99`, not `-std=gnu99`): see `readings::missing_call`.
     iso: Option<u32>,
+    /// What is known of the unit's compiler beyond its records (see `GccFacts`).
+    facts: GccFacts,
 }
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
@@ -1038,6 +1169,8 @@ fn assemble(
         prog.unit_ssp.push(sem.ssp);
         prog.strict_aliasing_off |= !sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!sem.aliasing_known);
+        prog.unit_gcc_aliasing.push(sem.gcc_aliasing);
+        prog.unit_gcc_facts.push(pre.facts.clone());
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }

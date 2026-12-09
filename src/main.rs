@@ -91,7 +91,9 @@ OPTIONS:
                            record of the meaning (-fwrapv, strict aliasing, -ffp-contract) is
                            verified both ways whatever --options says; of these, only
                            -fwrapv and -fno-strict-aliasing, which ask more of the binary,
-                           are taken from it
+                           are taken from it, and GCC's strict aliasing (-O2, -O3, -Os,
+                           -fstrict-aliasing) in units GCC built (as recorded, or as
+                           --compiler names)
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
@@ -122,10 +124,13 @@ OPTIONS:
                            join (tried where path by path runs out of budget)
     -fno-strict-aliasing   The code was built with -fno-strict-aliasing: assume nothing
                            about which types may share memory
-    --standard-aliasing    Hold the source to the C rules on effective types only, not to
-                           what GCC and clang assume under -fstrict-aliasing (the default:
-                           accesses through incompatible types do not overlap if one is a
-                           store; a proof that needs this says so)
+    --standard-aliasing    Hold the source to ISO C's rules on effective types only, never to
+                           GCC's further rule (accesses through incompatible types do not
+                           overlap if one is a store).  By default that rule is relied on in
+                           code GCC built with strict aliasing (its recorded options, or the
+                           command line's, say -O2, -O3, -Os or -fstrict-aliasing, and no
+                           -fno-strict-aliasing); elsewhere a proof that needs it is verified
+                           again under ISO C's rules alone (a proof that needs it says so)
     --strict-stack         Report an access below the stack pointer as a mismatch (by default
                            it is a hazard noted next to the verdict: the code is right
                            unless an exception is taken at that instruction)
@@ -855,7 +860,19 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
     report.source_assumptions = a.copts.assumptions(&image);
-    report.source_read_as = Some(copts.target_read_as().describe());
+    // (What is taken as known of GCC, unit by unit, is named with how the source was read,
+    // and where cverif's command line said otherwise than a unit's records.)
+    let mut read_as = copts.target_read_as().describe();
+    if let Some(facts) = prog.gcc_facts_described() {
+        read_as.push_str(", ");
+        read_as.push_str(&facts);
+    }
+    report.source_read_as = Some(read_as);
+    for note in prog.build_fact_notes() {
+        report
+            .source_assumptions
+            .push(("records taken over the command line".to_string(), note));
+    }
     cverif::timing::mark("report: start");
     print_report(&report, &image, a.verbose, a.explain_flags);
     cverif::timing::mark("report: text");
@@ -1330,7 +1347,11 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         match r.aliasing {
             "standard" => "ISO C effective types only (--standard-aliasing)",
             "off" => "no type-based assumption (-fno-strict-aliasing)",
-            _ => "strict, as GCC and clang implement it (default; -fno-strict-aliasing if the code was built so)",
+            _ =>
+                "type-based (default): GCC's rule, beyond ISO C's effective types, where GCC built the code \
+                  with strict aliasing (-O2, -O3, -Os or -fstrict-aliasing, as recorded or given); elsewhere a proof \
+                  that needs it is verified again under ISO C's rules alone, and where the options are not known, \
+                  also with none; none at all where a unit was built with -fno-strict-aliasing",
         }
     );
     if r.veneers > 0 {

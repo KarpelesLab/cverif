@@ -125,16 +125,20 @@ fn unrecorded(tc: &Tc, s: &Status) -> bool {
 }
 
 /// Not proved because the binary is right only under the compilers' aliasing rule beyond ISO
-/// C, which is not assumed (see `verify::verify_following`): `em_label` stores the depth
-/// through `e->scope` (an `unsigned short` of a `struct scope`) and then reads `e->pass` and
-/// `e->suppress` (`unsigned char`s of the `struct em`).  GCC 13 keeps the bytes it read
-/// before the store, as GCC's rule allows (a `struct scope` never overlaps a `struct em`);
-/// under ISO C's effective types alone, with `e` in allocated storage and `e->scope` pointing
-/// at `e` itself, the store gives those bytes the type `unsigned short` and a character read
-/// sees the new value: the binary differs there, so the result is not_sure (GCC 16 reads them
-/// again and is proved).  Only that reason, and only for the function that has it.
-fn beyond_iso(name: &str, s: &Status) -> bool {
-    name == "em_label"
+/// C, which is not assumed where GCC is not known to have built the code with it (see
+/// `verify::verify_following`): `em_label` stores the depth through `e->scope` (an `unsigned
+/// short` of a `struct scope`) and then reads `e->pass` and `e->suppress` (`unsigned char`s
+/// of the `struct em`).  GCC 13 keeps the bytes it read before the store, as GCC's rule
+/// allows (a `struct scope` never overlaps a `struct em`); under ISO C's effective types
+/// alone, with `e` in allocated storage and `e->scope` pointing at `e` itself, the store
+/// gives those bytes the type `unsigned short` and a character read sees the new value: the
+/// binary differs there, so the result is not_sure (GCC 16 reads them again).  The GCC
+/// builds record their options (-g), -Os or -O2, which turn GCC's strict aliasing on: their
+/// code is held to GCC's rule, and `em_label` is proved whichever GCC built it.  Only that
+/// reason, only for the function that has it, and only of clang's build.
+fn beyond_iso(tc: &Tc, name: &str, s: &Status) -> bool {
+    tc.cc != "arm-none-eabi-gcc"
+        && name == "em_label"
         && matches!(s, Status::Inconclusive(why) if why.starts_with(
             "not_sure: proved where accesses through incompatible types never meet"
         ))
@@ -221,7 +225,7 @@ fn joined_paths_are_proved() {
                     b.paths,
                     b.work
                 );
-                if unrecorded(tc, &a.status) || beyond_iso(name, &a.status) {
+                if unrecorded(tc, &a.status) || beyond_iso(tc, name, &a.status) {
                     continue;
                 }
                 assert!(
@@ -301,7 +305,9 @@ fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
                 );
             } else if EVERYWHERE.contains(&f.name.as_str()) {
                 assert!(
-                    matches!(f.status, Status::Proved) || unrecorded(tc, &f.status) || beyond_iso(&f.name, &f.status),
+                    matches!(f.status, Status::Proved)
+                        || unrecorded(tc, &f.status)
+                        || beyond_iso(tc, &f.name, &f.status),
                     "{} {level} mutant {mutant}: {} is {:?}",
                     tc.name,
                     f.name,

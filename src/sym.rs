@@ -401,6 +401,11 @@ pub struct Ctx {
     pub model: HashSet<T>,
     /// A proof on this function needed one of the `model` conditions.
     pub model_used: bool,
+    /// One of the `model` conditions was assumed of code not known to have been built with
+    /// GCC's strict aliasing (`assume_model`, not `assume_model_backed`): a proof that
+    /// needed the model is then verified again under ISO C's rules alone in such code (see
+    /// `verify::verify_following`).
+    pub(crate) model_unbacked: bool,
     /// A plain store the source makes before a loop that never ends is not in the binary.
     pub hang_dropped: bool,
     /// Signed overflow was assumed not to happen in code of a unit whose options are not
@@ -694,6 +699,7 @@ impl Ctx {
             snan_assumed: false,
             model: HashSet::new(),
             model_used: false,
+            model_unbacked: false,
             library_used: Default::default(),
             library_values: Default::default(),
             order: 0,
@@ -2162,6 +2168,13 @@ impl Ctx {
 
     /// Record a condition that holds in the compiler's model of the language (see `model`).
     pub fn assume_model(&mut self, cond: T) -> R<()> {
+        self.model_unbacked = true;
+        self.assume_model_backed(cond)
+    }
+
+    /// `assume_model` for a condition of code known to have been built with GCC's strict
+    /// aliasing (see `c::GccFacts::aliasing`), where the model is GCC's own rule.
+    pub(crate) fn assume_model_backed(&mut self, cond: T) -> R<()> {
         if self.tm.is_true(cond) || self.tm.is_false(cond) {
             // Certain overlap is not undefined by this rule: it is simply not assumed away.
             return Ok(());

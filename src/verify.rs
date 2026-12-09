@@ -7815,6 +7815,12 @@ const BUILD_GUESSES: [(&str, u8, &str, &str); 4] = [
     ),
 ];
 
+/// What a proof that needed the compilers' aliasing model only in code GCC is known to have
+/// built with strict aliasing relied on: GCC's rule, which the units' options (recorded, or
+/// given on cverif's command line) turn on (see `c::GccFacts::aliasing`).  Not verified
+/// again: a fact of the build, not a guess.
+pub const GCC_ALIASING: &str = "strict-aliasing (GCC's rule: the units' options turn it on)";
+
 /// What a proof that assumed something because of the types of accesses (strict aliasing),
 /// in a program some of whose units' options are not recorded, relied on: it is verified
 /// again without any type-based rule (see `verify_function`), and the result never states
@@ -10073,8 +10079,19 @@ fn verify_attempt(
             ctx.work()
         );
     }
+    // A proof that needed the compilers' model: where every condition of it was assumed of
+    // code GCC is known to have built with strict aliasing (or the ISO C rules are already
+    // taken everywhere else, the second reading of `verify_following`), it rests on GCC's
+    // rule, a fact of the build; otherwise it is verified again (`BUILD_GUESSES`).
     if ctx.model_used {
-        out.report.assumes.push("strict-aliasing".into());
+        out.report.assumes.push(
+            if !ctx.model_unbacked || crate::c::exec::iso_rules_only() {
+                GCC_ALIASING
+            } else {
+                "strict-aliasing"
+            }
+            .into(),
+        );
     }
     // The program defines the function itself and its calls were compared as the library's:
     // an assumption unless the definition was proved to be the library function.

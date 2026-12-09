@@ -224,12 +224,23 @@ default, in two tiers:
    structures of a type coincide or do not overlap, which is why
    `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
    on a path where the source provably accesses one object with both
-   types. It is not ISO C: a function whose proof needed it is verified
-   again with tier 1 only, and is proved only if proved so; otherwise it is
-   INCONCLUSIVE (`not_sure: proved where accesses through incompatible types
-   never meet (the compilers' aliasing rule beyond ISO C's effective types),
-   but where only ISO C's effective-type rules hold: ...`), never a
-   difference: the binary is not shown wrong, only not shown right by ISO C.
+   types. It is not ISO C, but it is GCC's rule: in code of units GCC built
+   with strict aliasing, as the unit's own producer (`DW_AT_producer`)
+   records (`-O2`, `-O3` or `-Os` as the last `-O`, or `-fstrict-aliasing`,
+   with no later `-fno-strict-aliasing`), it is a fact of the build and is
+   relied on (the result says `assuming strict-aliasing (GCC's rule: the
+   units' options turn it on)`, and the "source read as" line names the
+   units). The same holds where the image records nothing of the unit and
+   cverif's command line says it: `--compiler gcc-...` with the options of
+   `--options` or of the unit's compilation database entry; where both say
+   something, the records are taken, and the difference is listed. Elsewhere
+   (clang, GCC at `-O1`, `-Og` or without `-O`, options not known), a
+   function whose proof needed it is verified again with tier 1 only in
+   that code, and is proved only if proved so; otherwise it is INCONCLUSIVE
+   (`not_sure: proved where accesses through incompatible types never meet
+   (the compilers' aliasing rule beyond ISO C's effective types), but where
+   only ISO C's effective-type rules hold: ...`), never a difference: the
+   binary is not shown wrong, only not shown right by ISO C.
 
 A binary that exchanges accesses of the *same* type, of a character type,
 or of members of one union differs in every mode. `--standard-aliasing`

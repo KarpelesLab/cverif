@@ -62,7 +62,11 @@ fn compile(cc: &[&str], src: &Path, tag: &str, extra: &[&str]) -> Option<PathBuf
 }
 
 fn check(obj: &Path, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
-    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    check_image(Image::from_elf(&minilib::read(obj)).expect("load ELF"), srcs, copts)
+}
+
+/// `check` of an image already loaded (whose records a test may have changed).
+fn check_image(image: Image, srcs: &[PathBuf], copts: cverif::c::Options) -> Report {
     let srcs = srcs.to_vec();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -1311,10 +1315,13 @@ fn file_names_as_the_build_gave_them() {
 /// cverif-hww): the build ran in `embed/proj` on the absolute name of a file under a tree that
 /// `-ffile-prefix-map=ROOT/=/` renames, with relative `-I` directories, and a header that falls
 /// back to `__FILE__` where the compiler has no `__FILE_NAME__`.  `__FILE__` is the mapped
-/// absolute name, as GCC gives it.  Whether the compiler predefines `__FILE_NAME__` is not
-/// known (no compiler knowledge), and the fallback's reading, the mapped full name, is not what
-/// the binary holds: never PROVED, never MISMATCH.  A binary built under another map, or from
-/// a file of another name, holds other names: MISMATCH.
+/// absolute name, as GCC gives it.  The unit's own records (-g) say GCC 12 or later built it,
+/// which defines `__FILE_NAME__` (issue #136): the fallback is not read, and the base name the
+/// binary holds is proved.  A binary built under another map holds another `__FILE__`
+/// (MISMATCH), and its compile unit, named under that map, is not this file's: nothing
+/// records which compiler built it, and `__FILE_NAME__` is not_sure (never PROVED).  One
+/// built from a file of another name holds other names: MISMATCH.  (See also
+/// `file_name_follows_the_recorded_gcc`.)
 #[test]
 fn file_names_through_an_absolute_file_prefix_map() {
     let root = tmp("fw_fmap");
@@ -1368,14 +1375,110 @@ fn file_names_through_an_absolute_file_prefix_map() {
     };
     let r = run(&good);
     assert_eq!(*status(&r, "by_file"), Status::Proved, "{}", describe(&r));
-    let s = status(&r, "by_name");
-    assert!(!matches!(s, Status::Mismatch(_) | Status::Proved), "{}", describe(&r));
+    assert_eq!(*status(&r, "by_name"), Status::Proved, "{}", describe(&r));
     let r = run(&moved);
     assert!(matches!(status(&r, "by_file"), Status::Mismatch(_)), "{}", describe(&r));
     assert_ne!(*status(&r, "by_name"), Status::Proved, "{}", describe(&r));
     let r = run(&renamed);
     assert!(matches!(status(&r, "by_file"), Status::Mismatch(_)), "{}", describe(&r));
     assert!(matches!(status(&r, "by_name"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
+/// Every producer string the image holds (the image-wide ones and each compile unit's),
+/// changed by `f`: a record of another build.
+fn with_producers(mut image: Image, f: impl Fn(&str) -> String) -> Image {
+    image.producer = image.producer.as_deref().map(&f);
+    image.meta.producers = image.meta.producers.iter().map(|p| f(p)).collect();
+    for u in &mut image.units {
+        u.producer = f(&u.producer);
+    }
+    image
+}
+
+/// Issue #136: GCC 12 and later define `__FILE_NAME__`, the base name of the file being
+/// preprocessed.  Where the unit's own records say GCC 12 or later built it, a header's
+/// `#ifndef __FILE_NAME__` fallback to `__FILE__` is not read: the binary that holds the base
+/// name is proved.  Mutants: the same image recording GCC 11 (which has no `__FILE_NAME__`):
+/// not_sure (read both ways), never proved; a binary that holds another name (built with
+/// `-U__FILE_NAME__`, which GCC does not record: it holds the full name): MISMATCH; the
+/// source undefining it itself: the fallback is read, and its binary (the full name) is
+/// proved.  Where the
+/// records name no compiler, `--compiler gcc-13.3.1` decides it as they would, and
+/// `--compiler gcc-11.4.0` leaves it not_sure; a clang record (not taken) leaves it not_sure.
+#[test]
+fn file_name_follows_the_recorded_gcc() {
+    let text = "#ifndef __FILE_NAME__\n#define __FILE_NAME__ __FILE__\n#endif\n\
+         void sink(const char *a, const char *f, int line);\n\
+         void by_name(void) { sink(\"x\", __FILE_NAME__, __LINE__); }\n";
+    let src = write("fn136/fn136.c", text);
+    let undef = write("fn136/fn136u.c", &format!("#undef __FILE_NAME__\n{text}"));
+    let srcs = std::slice::from_ref(&src);
+    let (Some(good), Some(full), Some(bare)) = (
+        compile(GCC, &src, "g", &["-Os", "-g"]),
+        compile(GCC, &src, "u", &["-Os", "-g", "-U__FILE_NAME__"]),
+        compile(GCC, &src, "g0", &["-Os", "-g0"]),
+    ) else {
+        return;
+    };
+    let load = |o: &Path| Image::from_elf(&minilib::read(o)).expect("load ELF");
+    let not_sure = |r: &Report| {
+        matches!(status(r, "by_name"), Status::Inconclusive(w)
+            if w.starts_with("not_sure") && w.contains("__FILE_NAME__"))
+    };
+    let r = check(&good, srcs, Default::default());
+    assert_eq!(*status(&r, "by_name"), Status::Proved, "{}", describe(&r));
+    // The record of an older GCC: whether it defines it is not taken.
+    // ("GNU C17 16.2.1 20260926 -mcpu=... " -> "GNU C17 11.4.0 20260926 -mcpu=...")
+    let gcc11 = |p: &str| match p.splitn(4, ' ').collect::<Vec<_>>()[..] {
+        ["GNU", lang, _, rest] => format!("GNU {lang} 11.4.0 {rest}"),
+        _ => p.to_string(),
+    };
+    let r = check_image(with_producers(load(&good), gcc11), srcs, Default::default());
+    assert!(not_sure(&r), "GCC 11 recorded\n{}", describe(&r));
+    // A clang record: not taken either.
+    let clang = |p: &str| match p.split_once(" -") {
+        Some((_, rest)) if p.starts_with("GNU C") => format!("clang version 18.1.8 -{rest}"),
+        _ => p.to_string(),
+    };
+    let r = check_image(with_producers(load(&good), clang), srcs, Default::default());
+    assert_ne!(
+        *status(&r, "by_name"),
+        Status::Proved,
+        "clang recorded\n{}",
+        describe(&r)
+    );
+    // The binary holds the full name: another string.
+    let r = check(&full, srcs, Default::default());
+    assert!(matches!(status(&r, "by_name"), Status::Mismatch(_)), "{}", describe(&r));
+    // The source undefines it: the fallback is read, as GCC read it (the base name,
+    // "fn136u.c", would be another string than the full name the binary holds).
+    let Some(undef_bin) = compile(GCC, &undef, "g", &["-Os", "-g"]) else {
+        return;
+    };
+    let r = check(&undef_bin, std::slice::from_ref(&undef), Default::default());
+    assert_eq!(
+        *status(&r, "by_name"),
+        Status::Proved,
+        "#undef __FILE_NAME__\n{}",
+        describe(&r)
+    );
+    // No records: what cverif's command line says.
+    let given = |c: &str| {
+        let mut copts = cverif::c::Options::default();
+        copts.compiler = cverif::c::target::Compiler::parse(c);
+        copts
+    };
+    let r = check(&bare, srcs, given("gcc-13.3.1"));
+    assert_eq!(
+        *status(&r, "by_name"),
+        Status::Proved,
+        "--compiler gcc-13.3.1\n{}",
+        describe(&r)
+    );
+    let r = check(&bare, srcs, given("gcc-11.4.0"));
+    assert!(not_sure(&r), "--compiler gcc-11.4.0\n{}", describe(&r));
+    let r = check(&bare, srcs, Default::default());
+    assert!(not_sure(&r), "nothing recorded\n{}", describe(&r));
 }
 
 /// Arrays initialised from wide string literals (`u"..."`, `U"..."`, `L"..."`), as in USB

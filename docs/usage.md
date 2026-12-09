@@ -141,7 +141,11 @@ binary is verified again with all of them read the way that asks most (`-fwrapv`
 `-fno-strict-aliasing`, `-ffp-contract=off`), and is proved only if proved both ways
 (otherwise INCONCLUSIVE, `not_sure: proved where ..., but where ...`). Given to cverif
 (in `--options` or alone), `-fwrapv`, `-fno-strict-aliasing` and `-ffp-contract=off`
-are taken, as they ask more of the binary than any build; the others are not.
+are taken, as they ask more of the binary than any build; the others are not, but for
+GCC's strict aliasing: where `--compiler` names GCC for a unit whose compiler the image
+does not record, `--options` (or the unit's compilation database entry) with `-O2`, `-O3`,
+`-Os` or `-fstrict-aliasing` decides it as the unit's records would (see
+[how-it-works.md](how-it-works.md#strict-aliasing)).
 
 **The core.** `__ARM_ARCH`, `__ARM_ARCH_7EM__` and the like, `__thumb2__`, the ACLE
 feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_IDIV`,
@@ -198,8 +202,12 @@ recorded without it. Where they are not recorded (or a compiler other than GCC r
 option), whether the build had it is not_sure: a function whose source has such a constant
 is proved only if it is proved both ways. Neither `--options` nor a compilation database
 decides it.
-`__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9); whether it is,
-`defined(__FILE_NAME__)`, is not_sure.
+`__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9). Whether it is,
+`defined(__FILE_NAME__)` (and `#ifdef`), is 1 where the unit's own producer records GCC 12
+or later (or, where the image records no compiler for the unit, `--compiler` names one),
+unless the source or `-U` undefines it; elsewhere (an older GCC, clang, no records) it is
+not_sure. The "source read as" line names the units it holds in, and whether that came
+from the image's records or cverif's command line.
 **The types behind the standard's type names.** Which type `int32_t`, `intptr_t`,
 `int_fast8_t`, `size_t`, `wchar_t`... is (`__INT32_TYPE__` and the like: `long` for GCC,
 `int` for clang, of the same size but not compatible types, which decides which accesses

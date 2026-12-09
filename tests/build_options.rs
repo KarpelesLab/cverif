@@ -54,20 +54,35 @@ fn compile(src: &Path, tag: &str, flags: &[&str]) -> Option<PathBuf> {
 /// The source read as the image's records say (as the CLI reads it), with `--options` when
 /// given; the error where the unit is refused.
 fn check(obj: &Path, src: &Path, options: Option<&str>) -> Result<Report, String> {
-    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let src = src.to_path_buf();
     let options = options.map(|o| o.split_whitespace().map(String::from).collect::<Vec<_>>());
+    check_as(load(obj), src, move |c| c.command_line = options).map(|r| r.0)
+}
+
+fn load(obj: &Path) -> Image {
+    Image::from_elf(&minilib::read(obj)).expect("load ELF")
+}
+
+/// `check` of an image already loaded (whose records a test may have changed), with what
+/// `given` sets of cverif's options (`--options`, `--compiler`, a compilation database);
+/// with the notes of where they say otherwise than the records.
+fn check_as(
+    image: Image,
+    src: &Path,
+    given: impl FnOnce(&mut cverif::c::Options) + Send + 'static,
+) -> Result<(Report, Vec<String>), String> {
+    let src = src.to_path_buf();
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let mut copts = cverif::c::Options::for_image(&image).with_target(&image);
+            let mut copts = cverif::c::Options::for_image(&image);
+            given(&mut copts);
+            let mut copts = copts.with_target(&image);
             copts.short_enums = image.short_enums;
-            copts.command_line = options;
             let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts)?;
             let mut opts = Options::default();
             opts.work_limit = 30_000;
             opts.jobs = 1;
-            Ok(verify(&prog, &image, &opts))
+            Ok((verify(&prog, &image, &opts), prog.build_fact_notes()))
         })
         .unwrap()
         .join()
@@ -336,6 +351,214 @@ fn unrecorded_strict_aliasing_is_not_sure() {
         false,
         "strict-aliasing code, --options -fno-strict-aliasing",
     );
+}
+
+/// Issue #137's reproduction: two structures of unrelated types.  GCC with strict aliasing
+/// returns the 1 it stored through `s` though `t->b` was stored in between: right under
+/// GCC's rule (a `struct T` never overlaps a `struct S`), not under ISO C's effective types
+/// alone (with `s` and `t` at the same place of allocated storage, the store through `t`
+/// gives it another type and the read through `s` sees 2... or is undefined).
+const STRUCTS: &str = r#"
+struct S { int a; };
+struct T { int b; };
+int f(struct S *s, struct T *t) {
+  s->a = 1;
+  t->b = 2;
+  return s->a;
+}
+"#;
+
+/// Every producer string the image holds (the image-wide ones and each compile unit's),
+/// changed by `f`: a record of another build of the same code.
+fn with_producers(mut image: Image, f: impl Fn(&str) -> String) -> Image {
+    image.producer = image.producer.as_deref().map(&f);
+    image.meta.producers = image.meta.producers.iter().map(|p| f(p)).collect();
+    for u in &mut image.units {
+        u.producer = f(&u.producer);
+    }
+    image
+}
+
+/// Issue #137: GCC's strict aliasing, its rule beyond ISO C's effective types included,
+/// holds in a unit GCC built with `-O2`, `-O3`, `-Os` or `-fstrict-aliasing` (and no later
+/// `-fno-strict-aliasing`), as the unit's own producer records: the code that relies on it is
+/// proved, the result naming GCC's rule.  Mutants, the same code with other records: `-O1`
+/// (GCC's rule not on) is not_sure, as before; `-fno-strict-aliasing` recorded is never
+/// proved; a clang record (not taken) is not_sure.  Without records, `--compiler gcc-...`
+/// with `--options -Os` decide it as the records would, `--options -O1` leaves it not_sure,
+/// and `--options -Os` alone (no compiler known) too.  A compilation database entry that
+/// says `-O1` where the unit records `-Os`: the record is taken, and the difference noted.
+#[test]
+fn gcc_strict_aliasing_follows_the_records() {
+    use cverif::verify::GCC_ALIASING;
+    let src = write("structs.c", STRUCTS);
+    for flags in [&["-Os"][..], &["-O2"], &["-O3"], &["-O1", "-fstrict-aliasing"]] {
+        let Some(obj) = compile(&src, &flags.concat(), &[&["-g"][..], flags].concat()) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect(&r, &["f"], true, &format!("{flags:?}"));
+        assert!(
+            func(&r, "f").assumes.iter().any(|a| a == GCC_ALIASING),
+            "{flags:?}\n{}",
+            describe(&r)
+        );
+    }
+    let obj = compile(&src, "Os-g", &["-Os", "-g"]).unwrap();
+    let recorded = |f: &dyn Fn(&str) -> String| check_as(with_producers(load(&obj), f), &src, |_| {}).unwrap().0;
+    // (GCC's producer: "GNU C17 16.2.1 20260926 -mcpu=cortex-m4 -mthumb ... -g -Os".)
+    let r = recorded(&|p| p.replace(" -Os", " -O1"));
+    expect_not_sure(&r, &["f"], "-O1 recorded");
+    let r = recorded(&|p| p.replace(" -Os", " -Og"));
+    expect_not_sure(&r, &["f"], "-Og recorded");
+    let r = recorded(&|p| p.replace(" -Os", ""));
+    expect_not_sure(&r, &["f"], "no -O recorded");
+    let r = recorded(&|p| {
+        if p.starts_with("GNU C") {
+            format!("{p} -fno-strict-aliasing")
+        } else {
+            p.to_string()
+        }
+    });
+    expect(&r, &["f"], false, "-fno-strict-aliasing recorded");
+    let r = recorded(&|p| {
+        if p.starts_with("GNU C") {
+            format!("{p} -fstrict-aliasing -fno-strict-aliasing")
+        } else {
+            p.to_string()
+        }
+    });
+    expect(
+        &r,
+        &["f"],
+        false,
+        "-fstrict-aliasing then -fno-strict-aliasing recorded",
+    );
+    let r = recorded(&|p| match p.split_once(" -") {
+        Some((_, rest)) if p.starts_with("GNU C") => format!("clang version 18.1.8 -{rest}"),
+        _ => p.to_string(),
+    });
+    assert_ne!(func(&r, "f").status, Status::Proved, "clang recorded\n{}", describe(&r));
+    // No records: cverif's command line.
+    let bare = compile(&src, "Os-g0", &["-Os", "-g0"]).unwrap();
+    let given = |options: &str, compiler: Option<&str>| {
+        let options: Vec<String> = options.split_whitespace().map(String::from).collect();
+        let compiler = compiler.and_then(cverif::c::target::Compiler::parse);
+        check_as(load(&bare), &src, move |c| {
+            c.command_line = Some(options);
+            c.compiler = compiler;
+        })
+        .unwrap()
+        .0
+    };
+    let r = given("-Os", Some("gcc-13.3.1"));
+    expect(&r, &["f"], true, "--compiler gcc --options -Os");
+    assert!(
+        func(&r, "f").assumes.iter().any(|a| a == GCC_ALIASING),
+        "{}",
+        describe(&r)
+    );
+    expect_not_sure(
+        &given("-O1", Some("gcc-13.3.1")),
+        &["f"],
+        "--compiler gcc --options -O1",
+    );
+    expect_not_sure(&given("-Os", None), &["f"], "--options -Os, no compiler");
+    expect_not_sure(
+        &given("-Os", Some("clang-18.1.8")),
+        &["f"],
+        "--compiler clang --options -Os",
+    );
+    // A compilation database entry that says otherwise than the records.
+    let (r, notes) = check_as(load(&obj), &src, {
+        let src = src.clone();
+        move |c| {
+            let mut unit = cverif::c::UnitOptions::default();
+            unit.command_line = Some(vec!["arm-none-eabi-gcc".into(), "-O1".into(), "-c".into()]);
+            c.per_file.push((src, unit));
+        }
+    })
+    .unwrap();
+    expect(&r, &["f"], true, "the records over a compilation database");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("compilation database") && n.contains("the record is taken")),
+        "{notes:?}"
+    );
+}
+
+/// A function may have options of its own, which GCC records nowhere: `optimize("O1")`
+/// builds it without strict aliasing whatever the unit's `-Os`, and so may `#pragma GCC
+/// optimize` or its `_Pragma` form.  In a unit whose source has one, the unit's options are
+/// not taken to be each function's: the code GCC's rule would allow (built from the same
+/// file without it, `-DBUILT`, which GCC does not record) is not_sure there, never proved.
+#[test]
+fn function_options_keep_gcc_strict_aliasing_out() {
+    for (tag, own) in [
+        ("attr", "#ifndef BUILT\n__attribute__((optimize(\"O1\")))\n#endif\n"),
+        ("pragma", "#ifndef BUILT\n#pragma GCC optimize (\"O1\")\n#endif\n"),
+        (
+            "_pragma",
+            "#ifndef BUILT\n_Pragma(\"GCC optimize (\\\"O1\\\")\")\n#endif\n",
+        ),
+    ] {
+        let text = STRUCTS.replace("int f(", &format!("{own}int f("));
+        let src = write(&format!("structs-{tag}.c"), &text);
+        let Some(obj) = compile(&src, tag, &["-Os", "-g", "-DBUILT"]) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect_not_sure(&r, &["f"], tag);
+    }
+}
+
+/// Issue #136: every C unit records its options, two producer strings that differ by one
+/// option that decides no predefined macro, and the image also has rustc's units ("clang LLVM
+/// (rustc version ...)", DW_LANG_Rust) and the assembler's: the source is read as optimising
+/// for size, not as "options not recorded".  C units whose options differ are read each with
+/// its own, and the report says so rather than that they are not recorded.
+#[test]
+fn the_c_units_records_describe_the_build() {
+    use cverif::c::target::Target;
+    let src = write("structs-units.c", STRUCTS);
+    let Some(obj) = compile(&src, "units", &["-Os", "-g"]) else {
+        return;
+    };
+    let mut image = load(&obj);
+    let c = image
+        .units
+        .iter()
+        .find(|u| u.producer.starts_with("GNU C"))
+        .unwrap()
+        .clone();
+    let unit = |name: &str, producer: String, language: Option<u16>| {
+        let mut u = c.clone();
+        (u.name, u.producer, u.language) = (name.to_string(), producer, language);
+        u
+    };
+    image.units.push(unit(
+        "lib.rs/@/lib.0",
+        "clang LLVM (rustc version 1.96.0-nightly (0123456789 2026-03-01))".into(),
+        Some(0x1c),
+    ));
+    image.units.push(unit("start.S", "GNU AS 2.42".into(), Some(0x8001)));
+    image.units.push(unit(
+        "zeroed.c",
+        format!("{} -ftrivial-auto-var-init=zero", c.producer),
+        c.language,
+    ));
+    let d = Target::for_image(&image).describe();
+    assert!(d.contains("optimising for size") && !d.contains("not recorded"), "{d}");
+    image
+        .units
+        .push(unit("fast.c", c.producer.replace(" -Os", " -O2"), c.language));
+    let d = Target::for_image(&image).describe();
+    assert!(d.contains("options recorded by every unit, not all alike"), "{d}");
+    let bare = c.producer.split(" -").next().unwrap().to_string();
+    image.units.push(unit("bare.c", bare, c.language));
+    let d = Target::for_image(&image).describe();
+    assert!(d.contains("options recorded by 3 of 4 units"), "{d}");
 }
 
 const CHARS: &str = r#"
