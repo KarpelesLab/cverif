@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/KarpelesLab/cverif/compare/v0.1.12...v0.1.13) - 2026-12-09
+
+### Fixed
+
+- *(c)* a function the front end cannot read keeps out of the unobservable statics only those it names, not every static of its unit
+- *(qualify)* a routine is proved against its contract only where it returns
+- *(c)* a vendor's clang producer ("Ubuntu clang version ...") counts in whether the build is hosted
+- *(verify)* a pure library call the binary leaves out is no point where the program may stop
+- *(c)* an unsuffixed floating constant is a float where the image records -fsingle-precision-constant
+- *(thumb)* a stack pointer whose low bits its form shows are zero is aligned without the solver, and an undecided one is inconclusive
+- *(loops)* a frame cell below the loop head's stack pointer that a callee left a stack address in no longer stops the induction
+
+### Testing
+
+- *(joins)* em_label is not_sure where GCC keeps a byte of the struct em across a store through a struct scope
+- *(asm)* the corpus is read with the headers the compiler searched, as a build's include paths give them
+
 ## [0.1.12](https://github.com/KarpelesLab/cverif/compare/v0.1.11...v0.1.12) - 2026-12-09
 
 ### Added
