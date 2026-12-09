@@ -1638,6 +1638,22 @@ The proof is made in a constant-time run as well: it is of the value returned, w
 a caller's result rests on; a caller's constant-time claim never rests on a division
 routine's, since the operands of a division helper must be public at every call.
 
+A routine may also divide by calling one that does: a wrapper that refuses a zero divisor,
+calls `__udivsi3` and computes the remainder from the quotient.  Such a routine is run with
+the contract's domain as path condition, and each of its calls is taken for the division only
+where the divisor it passes is one the contract covers and the code the call reaches is itself
+proved to divide (two levels of such calls at most); the wrapper then has to return the
+quotient (and the remainder) like any division routine.
+
+No name decides anything here.  Where the binary calls a routine the source does not call, on
+a path where the source divides (`/` or `%`), the code at the call's address is tried against
+the division contract whatever its name (`__aeabi_uidivmod`, `udivmod_guarded`, a local label):
+proved, the call is the source's division (and where only the quotient is proved, a
+difference found later is not claimed, since the binary may read the remainder register);
+not proved, the function is `INCONCLUSIVE` naming the routine; and it is a `MISMATCH` only
+where the routine is shown to compute something else (run on a few dividends and divisors,
+it returns another quotient or stores to memory).
+
 A routine the program defines itself (its own `memcpy`) is verified against its own source
 like any function; whether it does what the library function does is a separate question,
 answered by its source against a plain implementation, or by its code against the contract

@@ -63,8 +63,32 @@
 //!   own stack frame.  So a call of the routine is the source's call through the pointer (see
 //!   `verify::nonsecure_call`), and leaks nothing the caller does not pass.
 //!
+//! * Division (`Contract::Divide`, see `euclid` for the contract): proved as steps of long
+//!   division (`euclid`), or else, as below, as code that divides by calling such routines.
+//!
 //! The memory the routine's own stack frame takes (below the entry stack pointer) is not the
 //! caller's: as everywhere in cverif (`thumb::exec`), the caller's blocks are not in it.
+//!
+//! # Division by a call
+//!
+//! A routine may divide by calling another that divides: a wrapper that refuses a zero
+//! divisor and then calls libgcc's `__udivsi3`, and computes the remainder from the quotient
+//! (#131).  Such a routine is run as below with the division contract's domain as path
+//! condition (`d != 0`, and for the signed forms not `INT_MIN / -1`), and its calls (the
+//! targets of its BL instructions, read from its code: `direct_calls`) are not followed but
+//! taken for what they are proved to be (`Q::div_call`): at a call, the divisor in r1 is
+//! proved to be one the contract covers on the path, and the code the call reaches is proved
+//! to meet the division contract of the same signedness (`divide`, one level down, at most
+//! `DIVIDE_DEPTH` levels).  Then for every input of the domain the callee returns the
+//! quotient in r0 (and the remainder in r1 where it is proved to meet that contract too),
+//! keeps r4-r11, the stack pointer and s16-s31, and accesses no memory but its own frame
+//! below the stack pointer: so the call leaves r0 (r1) as those terms, the other registers
+//! the procedure call standard lets a callee change unknown (`Machine::finish_call`, which
+//! also forgets the stack below the stack pointer), and memory as it was.  That is a sound
+//! account of every execution of the call, and the rest of the proof is the one below, with
+//! the contract's quotient (and remainder) required of r0 (r1) at every return.  A call of
+//! anything else (a routine not proved to divide, a divisor not shown to be covered, a call
+//! through a register) fails the proof.
 //!
 //! # The proof
 //!
@@ -148,7 +172,7 @@ use std::collections::{BTreeSet, HashMap};
 
 /// What a routine is proved to do (see the module's documentation).  The fields name the
 /// argument registers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Contract {
     Copy {
         d: usize,
@@ -366,8 +390,133 @@ const MAX_INSNS: usize = 4096;
 /// (terms and solver work, see `Ctx::work`), so that the outcome does not depend on the clock.
 pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -> Result<(), String> {
     if let Contract::Divide { signed, rem } = contract {
-        return super::euclid::prove(image, addr, signed, rem, work);
+        return divide(image, addr, signed, rem, work, 0);
     }
+    by_execution(image, addr, contract, work, 0)
+}
+
+/// Levels of calls from a division routine into another that `divide` follows (a wrapper,
+/// a wrapper of a wrapper).
+const DIVIDE_DEPTH: u32 = 2;
+
+/// Is the code at `addr` proved to meet the division contract, either as steps of long
+/// division (`euclid`) or as code that divides by calling routines proved to (see "Division
+/// by a call" in the module's documentation)?  `depth`: levels of such calls already made.
+fn divide(image: &Image, addr: u32, signed: bool, rem: bool, work: u64, depth: u32) -> Result<(), String> {
+    let Err(steps) = super::euclid::prove(image, addr, signed, rem, work) else {
+        return Ok(());
+    };
+    if depth >= DIVIDE_DEPTH {
+        return Err(steps);
+    }
+    by_execution(image, addr, Contract::Divide { signed, rem }, work, depth)
+        .map_err(|call| format!("{steps}; nor does it divide by a call: {call}"))
+}
+
+/// Is the code at `addr` shown to compute something other than C's division (signed or not)
+/// of r0 by r1?  By running it on a few dividends and divisors where the source's division is
+/// defined (divisor not zero, and not `INT_MIN / -1`), with every other register zero: a run
+/// that returns, every value of which is known (no decision on an unknown was made), with r0
+/// other than the quotient or a store to a known address of memory (outside every stack
+/// frame: observable), is an input on which the routine does not do what the source's
+/// division does; it is said which.  Anything else (a run that does not return, an unknown
+/// value read, a store into the stack or at an unknown address, a budget) shows nothing:
+/// None, and the caller is not shown to differ.
+pub(crate) fn refuted_division(image: &Image, addr: u32, signed: bool) -> Option<String> {
+    let entry = addr & !1;
+    let samples: &[(u32, u32)] = if signed {
+        &[
+            (100, 7),
+            (-100i32 as u32, 7),
+            (100, -7i32 as u32),
+            (-7i32 as u32, -3i32 as u32),
+            (0x8000_0000, 3),
+        ]
+    } else {
+        &[
+            (100, 7),
+            (0xffff_ffff, 3),
+            (0x8000_0000, 0x7fff_ffff),
+            (5, 9),
+            (0xdead_beef, 0x1_0001),
+        ]
+    };
+    let image_ref = image;
+    let classify = |a: u32| {
+        if image_ref.segment_at(a & !1).is_some_and(|s| s.exec) {
+            Callee::Internal
+        } else {
+            Callee::External(format!("{a:#x}"))
+        }
+    };
+    for &(n, d) in samples {
+        let mut ctx = Ctx::new(Limits {
+            max_depth: 64,
+            max_steps: 20_000,
+            ..Limits::default()
+        });
+        ctx.merge = false;
+        ctx.set_budget(200_000, ctx.max_terms, None);
+        let mut regs = [0 as T; 16];
+        for r in regs.iter_mut().take(13) {
+            *r = ctx.tm.konst(32, 0);
+        }
+        regs[0] = ctx.tm.konst(32, n as u64);
+        regs[1] = ctx.tm.konst(32, d as u64);
+        regs[13] = ctx.private_base("SP0");
+        regs[14] = ctx.named_sym("q.lr", 32);
+        regs[15] = ctx.tm.konst(32, 0);
+        let lr0 = regs[14];
+        let mut m = Machine::new(&mut ctx, entry, regs);
+        m.set_profile(image);
+        m.mem.epoch = E0;
+        m.accesses = Some(Vec::new());
+        let pc0 = ctx.pc.len();
+        let Ok(Exit::Return) = m.run(&mut ctx, image, lr0, &classify) else {
+            continue;
+        };
+        if ctx.pc.len() != pc0 {
+            continue;
+        }
+        let Some(got) = ctx.tm.as_const(m.regs[0]) else {
+            continue;
+        };
+        // (A store counts only at a known address: memory of the program, outside every
+        // stack frame, so observable.  A store into the stack, the routine's own frame below
+        // the caller's stack pointer or above it, or at an address not known, shows nothing.)
+        let stored = (m.accesses.take().unwrap_or_default().iter())
+            .any(|&(a, _, w)| w && ctx.region(a).is_none() && ctx.tm.as_const(a).is_some());
+        let want = if signed {
+            ((n as i32).wrapping_div(d as i32)) as u32
+        } else {
+            n / d
+        };
+        let shown = |v: u32| {
+            if signed {
+                format!("{}", v as i32)
+            } else {
+                format!("{v}")
+            }
+        };
+        if stored {
+            return Some(format!("it stores to memory for {} / {}", shown(n), shown(d)));
+        }
+        if got as u32 != want {
+            return Some(format!(
+                "it returns {} for {} / {}, not {}",
+                shown(got as u32),
+                shown(n),
+                shown(d),
+                shown(want)
+            ));
+        }
+    }
+    None
+}
+
+/// `qualify` by symbolic execution and induction (see the module's documentation), for a
+/// division routine with calls of division routines `depth` levels down.
+fn by_execution(image: &Image, addr: u32, contract: Contract, work: u64, depth: u32) -> Result<(), String> {
     let entry = addr & !1;
     if !image.segment_at(entry).is_some_and(|s| s.exec) {
         return Err("no code at the address".into());
@@ -393,6 +542,11 @@ pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -
     let t0 = std::time::Instant::now();
     let mut q = Q::new(ctx, image, entry, heads, contract);
     q.reach = reach;
+    q.depth = depth;
+    q.work = work;
+    if let Contract::Divide { .. } = contract {
+        q.calls = direct_calls(image, entry).ok_or("code whose control flow cannot be read")?;
+    }
     let r = q.run();
     if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
         eprintln!(
@@ -517,6 +671,57 @@ fn loop_heads(image: &Image, entry: u32) -> Option<(Vec<u32>, Reach)> {
     Some((heads.into_iter().collect(), reach))
 }
 
+/// The targets of the calls (BL) of the code from `entry`, read without following them:
+/// what a division routine calls (see `Q::div_call`).  None where the flow cannot be read.
+/// (Only says which branches are taken for calls: a branch to code that is not one is run as
+/// the routine's own code, and a call that is not a division fails the proof.)
+fn direct_calls(image: &Image, entry: u32) -> Option<BTreeSet<u32>> {
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    let mut todo = vec![(entry, 0u8)];
+    while let Some((a, it)) = todo.pop() {
+        if !seen.insert(a) {
+            continue;
+        }
+        if seen.len() >= MAX_INSNS || !image.segment_at(a).is_some_and(|s| s.exec) || image.is_data_in_code(a) {
+            return None;
+        }
+        let bytes = image.read(a, 4).or_else(|| image.read(a, 2))?;
+        let insn = decode(bytes, a, it != 0)?;
+        let next = a.wrapping_add(insn.len as u32);
+        let it_next = match insn.op {
+            Op::It { mask, .. } => 4 - mask.trailing_zeros().min(3) as u8,
+            _ => it.saturating_sub(1),
+        };
+        let conditional = it != 0;
+        let mut out = Vec::new();
+        match insn.op {
+            Op::B { cond, target } => {
+                if cond != Cond::Al || conditional {
+                    out.push(next);
+                }
+                out.push(target);
+            }
+            Op::Cbz { target, .. } => out.extend([next, target]),
+            Op::Bl { target } => {
+                calls.insert(target & !1);
+                out.push(next);
+            }
+            Op::Bx { rm: 14 } | Op::LoadMulti { .. } if conditional => out.push(next),
+            Op::Bx { rm: 14 } => {}
+            Op::LoadMulti { regs, .. } if regs >> 15 & 1 == 1 => {}
+            Op::Bx { .. } | Op::Blx { .. } | Op::TableBranch { .. } => return None,
+            Op::Load { rt: 15, .. } => return None,
+            Op::Dp { rd: Some(15), .. } => return None,
+            _ => out.push(next),
+        }
+        for &s in &out {
+            todo.push((s, if s == next { it_next } else { 0 }));
+        }
+    }
+    Some(calls)
+}
+
 /// Where the run of an exploration starts.
 #[derive(Clone)]
 struct Start {
@@ -621,6 +826,14 @@ struct Q<'a> {
     asked: (u32, std::time::Duration),
     paths: usize,
     instances: usize,
+    /// For a division routine: the levels of calls of division routines above this one, the
+    /// budget of each proof, and the outcomes of the routines its calls reach, by (address,
+    /// signed, remainder) (see `div_call`).
+    depth: u32,
+    work: u64,
+    callees: HashMap<(u32, bool, bool), Result<(), String>>,
+    /// For a division routine: the targets of its calls (`direct_calls`).
+    calls: BTreeSet<u32>,
 }
 
 impl<'a> Q<'a> {
@@ -653,6 +866,10 @@ impl<'a> Q<'a> {
             asked: (0, std::time::Duration::ZERO),
             paths: 0,
             instances: 0,
+            depth: 0,
+            work: 0,
+            callees: HashMap::new(),
+            calls: BTreeSet::new(),
         };
         q.domain();
         q
@@ -745,7 +962,36 @@ impl<'a> Q<'a> {
                 self.pre.push(f);
                 self.zero = Some(z);
             }
-            Contract::NsCall | Contract::Divide { .. } => {}
+            Contract::Divide { signed, .. } => {
+                let f = self.divisible(r[0], r[1], signed);
+                self.pre.push(f);
+            }
+            Contract::NsCall => {}
+        }
+    }
+
+    /// The division contract's domain for dividend `n` and divisor `d`: `d != 0`, and for
+    /// the signed forms not `INT_MIN / -1` (see `euclid`).
+    fn divisible(&mut self, n: T, d: T, signed: bool) -> T {
+        let z = self.k32(0);
+        let dz = self.ctx.tm.eq(d, z);
+        let mut f = self.ctx.tm.not(dz);
+        if signed {
+            let (min, m1) = (self.k32(0x8000_0000), self.k32(0xffff_ffff));
+            let (a, b) = (self.ctx.tm.eq(n, min), self.ctx.tm.eq(d, m1));
+            let both = self.ctx.tm.and(a, b);
+            let ok = self.ctx.tm.not(both);
+            f = self.ctx.tm.and(f, ok);
+        }
+        f
+    }
+
+    /// The quotient (and remainder) the division contract asks of `n` by `d`.
+    fn quotient(&mut self, n: T, d: T, signed: bool) -> (T, T) {
+        if signed {
+            (self.ctx.tm.sdiv(n, d), self.ctx.tm.srem(n, d))
+        } else {
+            (self.ctx.tm.udiv(n, d), self.ctx.tm.urem(n, d))
         }
     }
 
@@ -1018,8 +1264,10 @@ impl<'a> Q<'a> {
         // (The questions of earlier explorations are done with: see `prove`.)
         self.ctx.prover.renew();
         let image = self.image;
-        let classify = |a: u32| {
-            if image.segment_at(a & !1).is_some_and(|s| s.exec) {
+        // (A division routine's calls are calls: of routines proved to divide, see `div_call`.)
+        let calls = self.calls.clone();
+        let classify = move |a: u32| {
+            if !calls.contains(&(a & !1)) && image.segment_at(a & !1).is_some_and(|s| s.exec) {
                 Callee::Internal
             } else {
                 Callee::External(format!("{a:#x}"))
@@ -1065,6 +1313,7 @@ impl<'a> Q<'a> {
                 Ok(Exit::Call { name }) => Err(format!("the code calls {name}, which is not code of the image")),
                 Ok(Exit::Asm { name, .. }) => Err(format!("the code executes {name}")),
                 Err(Stop::Undefined) | Err(Stop::Halt) => Err("the path stops".to_string()),
+                Err(Stop::Unsupported(why) | Stop::Mismatch(why, _)) => Err(why),
                 Err(e) => Err(format!("{e:?}")),
             }
             .and_then(|ev| {
@@ -1115,6 +1364,11 @@ impl<'a> Q<'a> {
                         return Err(Stop::Unsupported("a second call into the non-secure state".into()));
                     }
                     if let Err(why) = self.ns_call(m) {
+                        return Err(Stop::Unsupported(why));
+                    }
+                }
+                (Exit::Call { .. }, Contract::Divide { signed, .. }) => {
+                    if let Err(why) = self.div_call(m, signed) {
                         return Err(Stop::Unsupported(why));
                     }
                 }
@@ -1192,6 +1446,41 @@ impl<'a> Q<'a> {
         m.mem.epoch = E0 + self.fresh;
         self.ns_result = Some((m.regs[0], m.regs[1]));
         Ok(())
+    }
+
+    /// A call made by a division routine, on the path so far: of a routine proved to divide
+    /// (of the same signedness), given a divisor its contract covers.  Its result is the
+    /// quotient in r0 and, where the routine is also proved to return it, the remainder in
+    /// r1; the rest as any callee leaves it (`Machine::finish_call`), and memory as it was
+    /// (the contract lets the routine access none but its own frame, below the stack
+    /// pointer, which the call forgets).
+    fn div_call(&mut self, m: &mut Machine, signed: bool) -> Result<(), String> {
+        let at = m.call_addr.take().ok_or("a call with no target")?;
+        let pc = self.ctx.pc.clone();
+        let (n, d) = (m.regs[0], m.regs[1]);
+        let g = self.divisible(n, d, signed);
+        if !self.prove(&pc, g) {
+            return Err(format!(
+                "the code calls {at:#x} with a divisor no division contract covers"
+            ));
+        }
+        self.callee(at, signed, false)
+            .map_err(|why| format!("the code calls {at:#x}, which is not proved to divide: {why}"))?;
+        let rem = self.callee(at, signed, true).is_ok();
+        let (q, r) = self.quotient(n, d, signed);
+        self.fresh += 1;
+        m.finish_call(&mut self.ctx, 7000 + self.fresh as usize, Some(q), rem.then_some(r));
+        Ok(())
+    }
+
+    /// Is the routine at `at` proved to meet the division contract (`divide`, one level down)?
+    fn callee(&mut self, at: u32, signed: bool, rem: bool) -> Result<(), String> {
+        if let Some(r) = self.callees.get(&(at, signed, rem)) {
+            return r.clone();
+        }
+        let r = divide(self.image, at, signed, rem, self.work, self.depth + 1);
+        self.callees.insert((at, signed, rem), r.clone());
+        r
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -1600,6 +1889,19 @@ impl<'a> Q<'a> {
                     }
                 }
                 return Ok(());
+            }
+            Contract::Divide { signed, rem } => {
+                let (q, m) = self.quotient(r[0], r[1], signed);
+                let mut want = vec![(e.regs[0], q, "the quotient")];
+                if rem {
+                    want.push((e.regs[1], m, "the remainder"));
+                }
+                for (got, want, what) in want {
+                    let g = self.ctx.tm.eq(got, want);
+                    if !self.prove(&assumptions, g) {
+                        return Err(format!("the value returned is not {what}"));
+                    }
+                }
             }
             _ => {}
         }

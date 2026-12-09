@@ -601,6 +601,7 @@ impl E<'_> {
                 Ok(Exit::Call { name }) => return Err(format!("the code calls {name}")),
                 Ok(Exit::Asm { name, .. }) => return Err(format!("the code executes {name}")),
                 Err(Stop::Undefined) | Err(Stop::Halt) => return Err("the path stops".into()),
+                Err(Stop::Unsupported(why) | Stop::Mismatch(why, _)) => return Err(why),
                 Err(e) => return Err(format!("{e:?}")),
             };
             if !self.ctx.hazards.is_empty() {

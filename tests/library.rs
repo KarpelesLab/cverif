@@ -1402,3 +1402,156 @@ fn word_routines_proved_for_aligned_blocks() {
         }
     }
 }
+
+/// How `guarded_divisions` builds its image: `guarded.c` and `guarded.S` (with `-DBAD=bad`)
+/// for Cortex-M0 at -Os, linked with libgcc and the wrapper defined as `__aeabi_uidivmod` and
+/// `__aeabi_uidiv`; with `strip`, those two names are then taken out of the symbol table, so
+/// that the callers call `udivmod_guarded`, a name with no meaning to cverif (as in #131).
+fn link_guarded(bad: u32, strip: bool) -> Option<PathBuf> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let uniq = format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let flag = format!("-DBAD={bad}");
+    let mut objs = Vec::new();
+    for (i, f) in ["guarded.c", "guarded.S"].iter().enumerate() {
+        let o = dir.join(format!("guarded-{bad}-{i}-{uniq}.o"));
+        if !run(Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m0", "-mthumb", "-Os", "-ffreestanding", "-c", &flag])
+            .arg(corpus(f))
+            .arg("-o")
+            .arg(&o))
+        {
+            return None;
+        }
+        objs.push(o);
+    }
+    let elf = dir.join(format!("guarded-{bad}-{uniq}.elf"));
+    if !run(Command::new("arm-none-eabi-gcc")
+        .args(["-mcpu=cortex-m0", "-mthumb", "-nostdlib"])
+        .arg(format!("-Wl,-T,{}", corpus("link.ld").display()))
+        .args([
+            "-Wl,--defsym=__aeabi_uidivmod=udivmod_guarded",
+            "-Wl,--defsym=__aeabi_uidiv=udivmod_guarded",
+        ])
+        .args(&objs)
+        .arg("-o")
+        .arg(&elf)
+        .arg("-lgcc"))
+    {
+        return None;
+    }
+    if !strip {
+        return Some(elf);
+    }
+    let out = dir.join(format!("guarded-{bad}-{uniq}-s.elf"));
+    run(Command::new("arm-none-eabi-objcopy")
+        .args(["--strip-symbol=__aeabi_uidivmod", "--strip-symbol=__aeabi_uidiv"])
+        .arg(&elf)
+        .arg(&out))
+    .then_some(out)
+}
+
+/// The image of `elf` as a raw binary at its address with the symbol table `nm` prints, for
+/// Cortex-M0: what #131 verified (`--cpu cortex-m0 --base ... --symbols <nm>`).
+fn raw_image(elf: &Path) -> cverif::image::Image {
+    let bin = elf.with_extension("bin");
+    assert!(run(Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(elf)
+        .arg(&bin)));
+    let nm = Command::new("arm-none-eabi-nm").arg(elf).output().unwrap();
+    let nm = String::from_utf8(nm.stdout).unwrap();
+    let mut image = cverif::inputs::load(&std::fs::read(&bin).unwrap(), 0x0800_0000, &[], &[nm], None).unwrap();
+    image.profile = image.profile.declared(Some("cortex-m0"), None).expect("a known core");
+    image
+}
+
+/// Issue #131: on Cortex-M0 the binary divides where the source writes `/` and `%` by calling
+/// a wrapper of the program's own (`guarded.S`) that refuses a zero divisor, then calls
+/// libgcc's `__udivsi3` and computes the remainder from the quotient.  Its name decides
+/// nothing: the code the call reaches is proved to meet the division contract (as a call of a
+/// routine proved to divide, see `qualify`), and the callers are proved, under the run-time
+/// ABI's names, under a name with no meaning (`udivmod_guarded`), and in a raw image with the
+/// symbol table `nm` prints.
+///
+/// Each wrong wrapper is not proved, and nor are its callers: where its name is the run-time
+/// ABI's, the routine is a difference against its contract; under its own name, a caller is a
+/// difference only where the wrapper is shown not to divide (it returns another quotient, BAD=2,
+/// 3, 5, 6, or stores to memory, BAD=4), and INCONCLUSIVE, naming it, where it is only not
+/// proved to (a remainder off by one, BAD=1, makes the callers that read it INCONCLUSIVE and
+/// leaves those that only divide proved; a right quotient by repeated subtraction, BAD=7, is
+/// not proved, nor shown wrong; nor is one that clears a word of its caller's frame, BAD=8:
+/// a store into the stack is not shown to be one the caller observes).
+#[test]
+fn guarded_divisions() {
+    let callers = ["pick", "split", "quot", "scaled"];
+    let mut ran = 0;
+    for bad in 0..=8 {
+        // (Under the run-time ABI's names: the right wrapper and one wrong one.)
+        for strip in [false, true] {
+            if !strip && ![0, 2].contains(&bad) {
+                continue;
+            }
+            let Some(elf) = link_guarded(bad, strip) else {
+                eprintln!("skipping: cannot build for cortex-m0");
+                return;
+            };
+            ran += 1;
+            let r = check(&elf, "guarded.c");
+            let d = describe(&r);
+            let at = format!("BAD={bad} strip={strip}\n{d}");
+            assert_eq!(func(&r, "plain").status, Status::Proved, "{at}");
+            for c in callers {
+                let s = &func(&r, c).status;
+                match (bad, strip) {
+                    (0, _) => {
+                        assert_eq!(*s, Status::Proved, "{c} {at}");
+                        assert!(func(&r, c).unconditional, "{c} {at}");
+                    }
+                    (_, false) => assert!(matches!(s, Status::Inconclusive(_)), "{c} {at}"),
+                    (1, true) if c == "quot" || c == "scaled" => assert_eq!(*s, Status::Proved, "{c} {at}"),
+                    (1 | 7 | 8, true) => match s {
+                        Status::Inconclusive(why) => assert!(why.contains("udivmod_guarded"), "{c} {at}"),
+                        _ => panic!("{c} not INCONCLUSIVE: {at}"),
+                    },
+                    (_, true) => match s {
+                        Status::Mismatch(why) => assert!(why.contains("does not divide"), "{c} {at}"),
+                        _ => panic!("{c} not MISMATCH: {at}"),
+                    },
+                }
+            }
+            if !strip {
+                let routine = &func(&r, "__aeabi_uidivmod").status;
+                if bad == 0 {
+                    assert_eq!(*routine, Status::Proved, "{at}");
+                } else {
+                    assert!(matches!(routine, Status::Mismatch(_)), "{at}");
+                }
+            }
+        }
+    }
+    // The raw image, as the issue verified it.
+    for bad in [0, 7] {
+        let Some(elf) = link_guarded(bad, true) else { return };
+        let image = raw_image(&elf);
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_files(&[corpus("guarded.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        let r = verify(&prog, &image, &opts);
+        let d = describe(&r);
+        for c in callers {
+            let s = &func(&r, c).status;
+            if bad == 0 {
+                assert_eq!(*s, Status::Proved, "raw BAD={bad} {c}\n{d}");
+            } else {
+                assert!(matches!(s, Status::Inconclusive(_)), "raw BAD={bad} {c}\n{d}");
+            }
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+    }
+}

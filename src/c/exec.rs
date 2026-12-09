@@ -173,10 +173,29 @@ pub struct CEnv<'a> {
     /// calls, certified): shared by every function verified with this placement (and its
     /// copies), which all run against the one image it was made for.
     pub(crate) keeps: KeepsMemo,
+    /// Whether the routine at an address of the image is proved to meet a division
+    /// contract (see `verify::division_call`), by (address, contract): shared like `keeps`.
+    pub(crate) dividers: DividersMemo,
+    /// What `qualify::refuted_division` found of the routine at an address, by (address,
+    /// signed): shared like `keeps`.
+    pub(crate) refutes: RefutesMemo,
 }
 
 /// The results of `verify::code_keeps` for one image (see `CEnv::keeps`).
 pub(crate) type KeepsMemo = std::sync::Arc<std::sync::Mutex<HashMap<(u32, u32, bool), u16>>>;
+
+/// The outcomes of proving routines of one image against division contracts (see
+/// `CEnv::dividers`).
+/// (Each outcome is computed once: a function that needs one being computed waits for it.)
+pub(crate) type DividersMemo = std::sync::Arc<
+    std::sync::Mutex<
+        HashMap<(u32, crate::verify::qualify::Contract), std::sync::Arc<std::sync::OnceLock<Result<(), String>>>>,
+    >,
+>;
+
+/// The outcomes of `qualify::refuted_division` for one image (see `CEnv::refutes`).
+pub(crate) type RefutesMemo =
+    std::sync::Arc<std::sync::Mutex<HashMap<(u32, bool), std::sync::Arc<std::sync::OnceLock<Option<String>>>>>>;
 
 impl CEnv<'_> {
     /// A function of the program that its callers were compiled to treat as the C library
@@ -297,6 +316,8 @@ impl CEnv<'_> {
             ghost_funcs,
             aliasing,
             keeps: _,
+            dividers: _,
+            refutes: _,
         } = self;
         let mut ghosts: Vec<&u32> = ghosts.iter().collect();
         ghosts.sort();
@@ -2648,6 +2669,8 @@ impl<'a> CEnv<'a> {
             unlinked_as_library: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
+            dividers: Default::default(),
+            refutes: Default::default(),
             asm_target: asm::asm_target(image),
             profile: image.profile,
         };
@@ -4160,6 +4183,11 @@ type Bounds = Option<(T, u32)>;
 /// the function's locals, size in bytes, value at the call, value after the return).
 pub type RtLocal = (u32, u8, T, T);
 
+/// Bits of `CExec::divides`.
+pub(crate) const DIV_UNSIGNED: u8 = 1;
+pub(crate) const DIV_SIGNED: u8 = 2;
+pub(crate) const DIV_WIDE: u8 = 4;
+
 #[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
@@ -4196,6 +4224,11 @@ pub struct CExec<'a> {
     pub rt_watch_all: bool,
     /// A call that may return twice was made by the function under verification itself.
     rt_seen: bool,
+    /// The kinds of integer division (`/`, `%`) the path made: `DIV_UNSIGNED` and
+    /// `DIV_SIGNED` for operands of at most 32 bits, `DIV_WIDE` for wider ones.  (Only says
+    /// which contracts a routine the binary calls for it is tried against: see
+    /// `verify::division_call`.)
+    pub(crate) divides: u8,
     /// The path only needs to reach the first such call (see `verify::rt_probe`): it stops
     /// there.
     pub rt_probe: bool,
@@ -5057,6 +5090,7 @@ impl<'a> CExec<'a> {
             rt_cands: std::rc::Rc::from([]),
             rt_watch_all: false,
             rt_seen: false,
+            divides: 0,
             rt_probe: false,
             rt_dirty: Vec::new(),
             pure_calls: Vec::new(),
@@ -8072,6 +8106,11 @@ impl<'a> CExec<'a> {
                 r
             }
             BinOp::Div | BinOp::Rem => {
+                self.divides |= match (w > 32, signed) {
+                    (true, _) => DIV_WIDE,
+                    (false, true) => DIV_SIGNED,
+                    (false, false) => DIV_UNSIGNED,
+                };
                 let z = tm.konst(w, 0);
                 let nz = tm.ne(b, z);
                 ctx.assume(nz)?;

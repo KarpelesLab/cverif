@@ -18,7 +18,7 @@ mod ct_hooks;
 mod euclid;
 mod loops;
 mod progress;
-mod qualify;
+pub(crate) mod qualify;
 mod recursion;
 use ct_hooks::{ct_event, ct_helper};
 
@@ -521,6 +521,10 @@ struct Job<'a> {
     /// An opaque function the binary called where the source calls something else or nothing
     /// (a loop back to the function's own entry, a callee inlined in the source's callee).
     stray: std::cell::Cell<Option<u32>>,
+    /// A routine a call was taken for the source's division by (see `division_call`) whose
+    /// code is proved to return the quotient but not the remainder: a difference found is
+    /// then no proof of one (what the binary reads in r1 after the call is not known).
+    partial_division: std::cell::RefCell<Option<String>>,
     /// The targets of the source's calls through pointers on the current path, by event.
     targets: std::cell::RefCell<Vec<(usize, T)>>,
     /// Every opaque function some path of the source called.
@@ -5243,6 +5247,148 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
     true
 }
 
+/// The binary calls the routine at `called` where the source makes no call of it, on a path
+/// where the source divides (`divides`, the kinds of `CExec::divides`): the source's `/` or
+/// `%`, done by a routine, as on a core without a divide instruction (#131).  Ok where the
+/// call was applied to the machine as that division; Err says why not.
+///
+/// Nothing here is taken from the routine's name (it may be libgcc's `__aeabi_uidiv`, a
+/// wrapper of the program's that checks the divisor first, or anything at all): the code at
+/// the address the call reaches is proved to meet the division contract (`qualify::divide`:
+/// for every dividend and every divisor the contract covers, it returns the quotient in r0,
+/// and the remainder in r1 where that is proved too, keeps what the procedure call standard
+/// has a callee keep, and accesses no memory but its own frame).  So, given a divisor the
+/// contract covers on this path (proved here, not assumed), the call does what the operator
+/// does, and is applied as such (`model_runtime_call`): the comparison with the source goes on
+/// as for a divide instruction.  Which contract is tried (the signedness of the source's
+/// divisions) is only a choice: a routine proved to meet any of them computes it.
+///
+/// Where the quotient is proved and the remainder is not, r1 is left as any callee leaves
+/// it (unknown), and a difference the function is then found to have is not claimed: it may
+/// come from what the binary read there (`Job::partial_division`).
+///
+/// Where the code is not proved to divide (another routine, one the proof cannot follow, a
+/// division of more than 32 bits, a divisor that may be zero), nothing is known of what the
+/// call computes: the result rests on an unproved routine, which `stray_division` reports as
+/// INCONCLUSIVE naming it, and as a difference only where the routine is shown not to divide
+/// (`qualify::refuted_division`: an input on which it returns something else).
+fn division_call(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &mut Machine,
+    (called, name): (Option<u32>, &str),
+    divides: u8,
+    count: &mut usize,
+) -> Result<(), String> {
+    use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED};
+    let Some(at) = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1)) else {
+        return Err("a call through a pointer".into());
+    };
+    let mut why = String::from("the source's division is wider than 32 bits, which no division contract covers");
+    for signed in [false, true] {
+        if divides & if signed { DIV_SIGNED } else { DIV_UNSIGNED } == 0 {
+            continue;
+        }
+        let proved = |rem: bool| {
+            let c = qualify::Contract::Divide { signed, rem };
+            let once = job.env.dividers.lock().unwrap().entry((at, c)).or_default().clone();
+            once.get_or_init(|| qualified(job.image, at, &[c], DIVIDE_WORK, None))
+                .clone()
+        };
+        if let Err(e) = proved(false) {
+            why = e;
+            continue;
+        }
+        // The divisor, on this path, is one the contract covers.
+        let (n, d) = (m.regs[0], m.regs[1]);
+        let zero = ctx.tm.konst(32, 0);
+        let dz = ctx.tm.eq(d, zero);
+        let mut ok = ctx.tm.not(dz);
+        if signed {
+            let (min, m1) = (ctx.tm.konst(32, 0x8000_0000), ctx.tm.konst(32, 0xffff_ffff));
+            let (a, b) = (ctx.tm.eq(n, min), ctx.tm.eq(d, m1));
+            let both = ctx.tm.and(a, b);
+            let fine = ctx.tm.not(both);
+            ok = ctx.tm.and(ok, fine);
+        }
+        if !ctx.implied(ok) {
+            return Err("a divisor the division contract does not cover may be given to it here".into());
+        }
+        // (The contract's meaning, by the name of the run-time ABI's routine that has it: a
+        // key of `model_runtime_call`'s table, never the name of the routine called.)
+        let rem = proved(true).is_ok();
+        if !rem {
+            job.partial_division
+                .borrow_mut()
+                .get_or_insert_with(|| name.to_string());
+        }
+        let meaning = match (signed, rem) {
+            (false, false) => "__aeabi_uidiv",
+            (false, true) => "__aeabi_uidivmod",
+            (true, false) => "__aeabi_idiv",
+            (true, true) => "__aeabi_idivmod",
+        };
+        let applied = model_runtime_call(ctx, m, meaning, count);
+        debug_assert!(applied);
+        return Ok(());
+    }
+    Err(why)
+}
+
+/// `division_call` for a call (address, name) the source does not make here: true where it
+/// was applied as the source's division; false where the source does not divide on this path
+/// (the call is compared as any); INCONCLUSIVE where the routine is not proved to divide, a
+/// MISMATCH where it is shown not to.
+fn stray_division(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &mut Machine,
+    (called, name): (Option<u32>, &str),
+    divides: u8,
+    count: &mut usize,
+) -> R<bool> {
+    // (A jump back to the function's own entry is the function's own loop, not a routine it
+    // divides with: compared as it was.)
+    if divides == 0 || called.is_some_and(|a| a & !1 == job.entry & !1) {
+        return Ok(false);
+    }
+    // A routine shown to compute something else is a call the source does not make, a
+    // difference; that is asked first (a few runs, once for each routine), so that the proof
+    // is attempted only of a routine that may divide.
+    if let Some(shown) = division_refuted(job, called, divides) {
+        return Err(Stop::Mismatch(
+            format!("binary calls {name} where the source divides, and its code does not divide: {shown}"),
+            None,
+        ));
+    }
+    match division_call(ctx, job, m, (called, name), divides, count) {
+        Ok(()) => Ok(true),
+        Err(why) => Err(Stop::Inconclusive(format!(
+            "binary calls {name} where the source divides, and its code is not proved to divide: {why}"
+        ))),
+    }
+}
+
+/// Is the routine at `called` shown not to divide as the source does on this path (in any of
+/// the kinds `divides`, see `qualify::refuted_division`)?  Says on what input.
+fn division_refuted(job: &Job, called: Option<u32>, divides: u8) -> Option<String> {
+    use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE};
+    let at = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1))?;
+    if divides & DIV_WIDE != 0 {
+        return None;
+    }
+    let shown: Option<Vec<String>> = [(DIV_UNSIGNED, false), (DIV_SIGNED, true)]
+        .iter()
+        .filter(|(bit, _)| divides & bit != 0)
+        .map(|&(_, signed)| {
+            let once = job.env.refutes.lock().unwrap().entry((at, signed)).or_default().clone();
+            once.get_or_init(|| qualify::refuted_division(job.image, at, signed))
+                .clone()
+        })
+        .collect();
+    shown.map(|s| s.join("; "))
+}
+
 pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let r = m.regs;
     // Soft-float arithmetic, comparisons and conversions.
@@ -6952,8 +7098,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     break;
                 }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
+                // A call the source does not make here, on a path where the source divides:
+                // the division, where the code it reaches is proved to divide (see
+                // `stray_division`).  Asked only where the call is otherwise a difference (just
+                // below).
+                // (The callee to follow instead, see `culprit`, is set first: a result that rests
+                // on an unproved routine is tried again following it, as a difference is.)
+                let stray_before = job.stray.get();
                 let Some(ev) = cx.events.get(k) else {
                     job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    if stray_division(ctx, job, &mut m, (called, &name), cx.divides, &mut helper_calls)? {
+                        job.stray.set(stray_before);
+                        continue;
+                    }
                     if c_cut.is_none() {
                         bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
                     }
@@ -6998,6 +7155,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             "fortified library call {name} where the source calls {}",
                             ev.name
                         )));
+                    }
+                    if stray_division(ctx, job, &mut m, (called, &name), cx.divides, &mut helper_calls)? {
+                        job.stray.set(stray_before);
+                        continue;
                     }
                     if std::env::var_os("CVERIF_DEBUG").is_some() {
                         eprintln!(
@@ -9641,6 +9802,7 @@ fn verify_attempt(
         joins: opts.joins && !opts.merge,
         trace: Default::default(),
         stray: Default::default(),
+        partial_division: Default::default(),
         targets: Default::default(),
         used: Default::default(),
         used_at: Default::default(),
@@ -10119,6 +10281,16 @@ fn verify_attempt(
         out.bytes.clear();
     }
     ct_hooks::ct_verdict(&job, &mut out, by_induction);
+    // A difference found where a call was taken for a division by a routine whose code is not
+    // proved to return the remainder: it may come from what the binary read of r1 after the
+    // call, which nothing says (see `division_call`).
+    if let Status::Mismatch(why) = &out.report.status
+        && let Some(name) = job.partial_division.borrow().as_ref()
+    {
+        out.report.status = Status::Inconclusive(format!(
+            "{why}; the binary calls {name} for a division, whose code is not proved to return the remainder in r1"
+        ));
+    }
     // A difference found by a function that uses a structure whose parts are placed by a
     // choice the image does not confirm may come from that choice, not from the code.
     if matches!(out.report.status, Status::Mismatch(_))
