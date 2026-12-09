@@ -165,6 +165,19 @@ const LAZY_CONFLICTS: u64 = 200;
 /// `Ctx::prove_lazily`).
 const NEAR_NODES: usize = 2048;
 
+/// Most conditions held back that a question asked briefly is asked with from the start
+/// because a term of their store's address is one of the goal's (see `Ctx::prove_lazily`).
+const NEAR_MAX: usize = 4096;
+
+/// How a condition held back is about the terms of a goal (see `Ctx::lazy_near`).
+enum Near {
+    No,
+    /// Its store's address is one of the goal's terms.
+    Address,
+    /// Its store's address is a sum, one of whose terms is one of the goal's.
+    Sum,
+}
+
 /// Snapshot id used for never-written private memory (uninitialised locals, stack).
 pub const UNINIT_EPOCH: u32 = 0x8000_0000;
 
@@ -1213,14 +1226,17 @@ impl Ctx {
     }
 
     /// Whether the condition `u` of `lazy` is about a store whose address is made of the
-    /// terms in `near` (its address, or a term of the sum it is).
-    fn lazy_near(&self, u: T, near: &FxHashSet<T>) -> bool {
+    /// terms in `near`: its address itself, or a term of the sum it is.
+    fn lazy_near(&self, u: T, near: &FxHashSet<T>) -> Near {
         let Some(&Some((a, _, _))) = self.lazy.get(&u) else {
-            return false;
+            return Near::No;
         };
+        if near.contains(&a) {
+            return Near::Address;
+        }
         match self.tm.node(a) {
-            Node::Sum(ts, _) => ts.iter().any(|x| near.contains(&x.0)),
-            _ => near.contains(&a),
+            Node::Sum(ts, _) if ts.iter().any(|x| near.contains(&x.0)) => Near::Sum,
+            _ => Near::No,
         }
     }
 
@@ -1276,12 +1292,30 @@ impl Ctx {
             let near = self.subterms(goal, NEAR_NODES);
             let mut facts: Vec<T> = Vec::with_capacity(all.len());
             let mut held: Vec<T> = Vec::new();
+            // (In a question asked briefly (`implied_briefly`), those near the goal by a term
+            // of their address's sum only, where there are more than `NEAR_MAX` of them, are
+            // held back too, all together: a loop's stores through one pointer, `p + 4*i` for
+            // every `i`, each with a condition per read-only object, made every question
+            // about `p` carry thousands of them, and the solver spend its budget on them.  A
+            // counterexample that breaks one of them has them all added at once, as they were
+            // before, rather than a few at a time over as many rounds.  (Not in the other
+            // questions, nor for fewer: checking every counterexample against them cost more
+            // than it saved.)  Which conditions are held back decides only what the question
+            // costs, never its answer: see above.)
+            let mut crowd: Vec<T> = Vec::new();
             for &u in all {
-                if held_back(self, &u) && !self.lazy_near(u, &near) {
-                    held.push(u);
-                } else {
+                if !held_back(self, &u) {
                     facts.push(u);
+                    continue;
                 }
+                match self.lazy_near(u, &near) {
+                    Near::No => held.push(u),
+                    Near::Address => facts.push(u),
+                    Near::Sum => crowd.push(u),
+                }
+            }
+            if crowd.len() <= NEAR_MAX || !self.prover.whole_budget {
+                facts.append(&mut crowd);
             }
             self.walk_buf = near;
             loop {
@@ -1289,7 +1323,7 @@ impl Ctx {
                 // them for its proof, and has no counterexample the solver finds at once,
                 // is asked with all of them as before, rather than searched through first.)
                 let short = Some(cap.unwrap_or(LAZY_CONFLICTS).min(LAZY_CONFLICTS));
-                let v = if held.is_empty() {
+                let v = if held.is_empty() && crowd.is_empty() {
                     ask(self, &facts, cap)
                 } else {
                     ask(self, &facts, short)
@@ -1298,7 +1332,7 @@ impl Ctx {
                     Verdict::Proved => break Verdict::Proved,
                     Verdict::Refuted(env) => {
                         let mut memo = FxHashMap::default();
-                        let before = held.len();
+                        let before = held.len() + crowd.len();
                         let mut i = 0;
                         while i < held.len() {
                             if self.lazy_holds(held[i], &env, &mut memo) {
@@ -1309,12 +1343,18 @@ impl Ctx {
                                 facts.push(u);
                             }
                         }
-                        if held.len() == before {
+                        if crowd.iter().any(|&u| !self.lazy_holds(u, &env, &mut memo)) {
+                            facts.append(&mut crowd);
+                        }
+                        if held.len() + crowd.len() == before {
                             break Verdict::Refuted(env);
                         }
                     }
-                    Verdict::Unknown if held.is_empty() => break Verdict::Unknown,
-                    Verdict::Unknown => facts.append(&mut held),
+                    Verdict::Unknown if held.is_empty() && crowd.is_empty() => break Verdict::Unknown,
+                    Verdict::Unknown => {
+                        facts.append(&mut held);
+                        facts.append(&mut crowd);
+                    }
                 }
             }
         };
@@ -1359,8 +1399,10 @@ impl Ctx {
         }
         let full = self.prover.budget;
         self.prover.budget = full.min(BRIEF_CONFLICTS);
+        let whole = std::mem::replace(&mut self.prover.whole_budget, true);
         let r = self.implied(goal);
         self.prover.budget = full;
+        self.prover.whole_budget = whole;
         r
     }
 
@@ -3692,9 +3734,14 @@ impl Ctx {
                         crate::ranges::Overlap::Apart => continue,
                         _ => {}
                     }
+                    // (Asked briefly, as whether the two are apart is below: a "no" only costs
+                    // the choice made below, which is right whether or not they coincide.  A
+                    // read of the stack protector's guard after a loop's stores through a
+                    // pointer asked it of every store, each time a search of tens of millions
+                    // of propagations for the input that puts the store on the guard.)
                     if e.size == size {
                         let same = self.tm.eq(addr, e.addr);
-                        if self.implied(same) {
+                        if self.implied_briefly(same) {
                             return e.val;
                         }
                     }

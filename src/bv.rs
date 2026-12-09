@@ -247,6 +247,10 @@ pub struct Prover {
     pub rom: Vec<(u32, Vec<u8>)>,
     /// Conflict budget per query.
     pub budget: u64,
+    /// Whether `budget` bounds the conflicts of all the solver calls of one question
+    /// together, the rounds that refine a model on read-only memory or floating point
+    /// included, rather than those of each call (see `Ctx::implied_briefly`).
+    pub(crate) whole_budget: bool,
     pub queries: u64,
     pub sat_calls: u64,
     /// Candidate counterexamples: earlier models and a few fixed assignments.  A query that
@@ -498,6 +502,7 @@ impl Prover {
             range_hits: 0,
             rom: Vec::new(),
             budget: 100_000,
+            whole_budget: false,
             queries: 0,
             cands: (0..SEEDS)
                 .map(|k| Candidate {
@@ -2252,6 +2257,13 @@ impl Prover {
                     rounds += 1;
                     fp_rounds += (fp > 0) as usize;
                     if rounds > 4096 || fp_rounds > FP_ROUNDS {
+                        break Verdict::Unknown;
+                    }
+                    // (A question whose "no" costs nothing gives up once its rounds together
+                    // have had the conflicts it is allowed: refining a model on read-only
+                    // memory a byte at a time cost one such question tens of millions of
+                    // propagations.  Giving up is answering nothing.)
+                    if self.whole_budget && self.sat.stats().0 - c0.0 >= self.budget {
                         break Verdict::Unknown;
                     }
                 }
