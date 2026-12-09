@@ -62,7 +62,8 @@ const MAY_BE_BOUNDED: &[(&str, &str)] = &[
 /// contract is proved against, and so is not PROVED but INCONCLUSIVE naming the routine.
 /// `b_neg_div` divides 64-bit values, which every one of these cores does with libgcc's
 /// `__aeabi_ldivmod` (clang: `__aeabi_uldivmod` of the magnitudes) and its `__udivmoddi4`, some
-/// 220 instructions of normalising loops that no contract of cverif is proved against yet.  A
+/// 220 instructions of normalising loops (or, with a divide instruction, of estimated quotient
+/// digits corrected afterwards) that the 64-bit division contract is not proved of yet.  A
 /// call gets the meaning of a division only where the routine's code is PROVED to divide (no
 /// result may rest on a routine's name: the no-assumption rule), so the function's verdict
 /// is not PROVED.  (Its mutant is still a MISMATCH: `body_mutants_are_rejected`.)
@@ -180,7 +181,8 @@ fn bodies_are_proved() {
                 Status::Inconclusive(why) => (RESTS_ON_UNPROVED.iter()).any(|&(n, conf, routine)| {
                     n == f.name
                         && conf == c.name
-                        && why.contains(&format!("{routine} (no contract its code is proved against)"))
+                        && (why.contains(&format!("{routine} (no contract its code is proved against)"))
+                            || why.contains(&format!("{routine} (INCONCLUSIVE against its contract)")))
                 }),
                 _ => false,
             };

@@ -138,8 +138,8 @@ fn known_gap(tc: &Toolchain, name: &str) -> bool {
 }
 
 /// The run-time routines whose code nothing proves to do what a call of them is given to do:
-/// 64-bit division (libgcc's `__udivmoddi4` behind them; no contract its code is proved
-/// against), and the 64-bit multiplication of cores without a long multiply (`__aeabi_lmul`,
+/// 64-bit division (libgcc's `__udivmoddi4` behind them, which the 64-bit division contract
+/// is not proved of: see `div64`), and the 64-bit multiplication of cores without a long multiply (`__aeabi_lmul`,
 /// libgcc's `__muldi3` from 16-bit halves: its contract is stated, but the proof of the
 /// product does not come through within the budget).
 const UNPROVED_ROUTINES: &[&str] = &[

@@ -1,0 +1,12 @@
+/* Callers of 64-bit division (#135): the compiler calls __aeabi_uldivmod / __aeabi_ldivmod
+ * for them on cores without a 64-bit divide. */
+typedef unsigned long long u64;
+typedef long long i64;
+
+u64 udiv64(u64 a, u64 b) { return a / b; }
+u64 umod64(u64 a, u64 b) { return a % b; }
+i64 sdiv64(i64 a, i64 b) { return a / b; }
+i64 smod64(i64 a, i64 b) { return a % b; }
+unsigned us_ms(u64 t) { return (unsigned)(t / 1000); }
+
+void _start(void) { for (;;); }

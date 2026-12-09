@@ -1310,6 +1310,67 @@ fn a_routine_that_never_returns_is_not_qualified() {
     }
 }
 
+/// Rust's compiler_builtins' 64-bit division (#135, copied from the Trezor Safe 3 bootloader:
+/// `rust_div64.S`) is proved by its code against the 64-bit division contract (`div64`): its
+/// shift-and-subtract loops by invariants of the shifted divisor, its `udiv` steps through the
+/// identity of their products, and the callers that divide `uint64_t` values with it are
+/// PROVED.  A remainder one too large, a quotient with the wrong high word on one path, a
+/// quotient left positive for some negative divisors and a store outside the routine's frame
+/// leave the routine, and what rests on it, unproved.
+#[test]
+fn rust_64bit_division_is_proved_by_its_code() {
+    let build = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link_plain(
+            "rdiv64",
+            "cortex-m4",
+            &[("div64_use.c", &[d.as_str()]), ("rust_div64.S", &[d.as_str()])],
+        )
+    };
+    // (Only the functions asked about, with the routines they rest on.)
+    let check_only = |elf: &Path, names: &[&str]| {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_files(&[corpus("div64_use.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        opts.only = names.iter().map(|n| n.to_string()).collect();
+        verify(&prog, &image, &opts)
+    };
+    let Some(good) = build(0) else {
+        eprintln!("skipping: cannot build for cortex-m4");
+        return;
+    };
+    let unsigned = ["udiv64", "umod64", "us_ms"];
+    let r = check_only(&good, &[&unsigned[..], &["sdiv64", "smod64"]].concat());
+    let d = describe(&r);
+    assert_eq!(func(&r, "__aeabi_uldivmod").status, Status::Proved, "{d}");
+    for f in unsigned {
+        assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
+        assert_eq!(rests_on(&r, f, "__aeabi_uldivmod"), "PROVED", "{f}:\n{d}");
+    }
+    // (The signed callers are PROVED exactly where the signed routine is.)
+    let signed_proved = func(&r, "__aeabi_ldivmod").status == Status::Proved;
+    for f in ["sdiv64", "smod64"] {
+        assert_eq!(func(&r, f).status == Status::Proved, signed_proved, "{f}:\n{d}");
+    }
+    for (m, routine, victims) in [
+        (1, "__aeabi_uldivmod", &unsigned[..]),
+        (2, "__aeabi_uldivmod", &unsigned[..]),
+        (3, "__aeabi_ldivmod", &["sdiv64", "smod64"][..]),
+        (4, "__aeabi_uldivmod", &unsigned[..]),
+    ] {
+        let Some(elf) = build(m) else { return };
+        let r = check_only(&elf, victims);
+        let d = describe(&r);
+        assert_ne!(func(&r, routine).status, Status::Proved, "mutant {m}:\n{d}");
+        for f in victims {
+            assert_ne!(func(&r, f).status, Status::Proved, "mutant {m}: {f}:\n{d}");
+        }
+    }
+}
+
 /// Rust's compiler_builtins gives `memset` and `memcmp` as weak wrappers that tail-jump to
 /// the mangled routines holding the loops (#135, rustc nightly at opt-level "z" with frame
 /// pointers): both are proved through the jump, `memset`'s loop widening the fill byte to a

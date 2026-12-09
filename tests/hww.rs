@@ -3189,11 +3189,17 @@ fn cmse_feature_macro() {
 
 /// A result that rests on a run-time routine with no contract its code is proved against
 /// (soft-float arithmetic and conversions, the run-time ABI's floating-point comparisons where
-/// the program passes floating-point values in their registers, 64-bit division): not
-/// PROVED, and it says so.
+/// the program passes floating-point values in their registers), or on libgcc's 64-bit division
+/// whose code is not proved against its contract (`div64` proves compiler_builtins' loops, not
+/// libgcc's estimate-and-correct steps and shift-and-subtract with the quotient in the
+/// remainder's register): not PROVED, and it says so.
 fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
     matches!(&f.status, Status::Inconclusive(m)
-        if m.starts_with("rests on what the run-time routine") && m.contains("no contract") && !m.contains("against its contract"))
+    if m.starts_with("rests on what the run-time routine")
+        && ((m.contains("no contract") && !m.contains("against its contract"))
+            || ["__aeabi_uldivmod", "__aeabi_ldivmod"].iter().any(|r| {
+                m.contains(&format!("{r} (INCONCLUSIVE against its contract)"))
+            })))
 }
 
 /// libgcc's routine through which GCC calls into the non-secure state.
