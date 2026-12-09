@@ -46,6 +46,49 @@ fn tmp(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// The options that select the target of `cc` (GCC: `cpu` is a -mcpu value; clang: `cpu` is a
+/// target triple prefix).
+fn target_args(cc: &str, cpu: &str) -> Vec<String> {
+    if cc == GCC {
+        vec!["-mthumb".into(), format!("-mcpu={cpu}")]
+    } else {
+        vec![format!("--target={cpu}-none-eabi"), "-mthumb".into()]
+    }
+}
+
+/// The directories `cc` searched for `#include <...>` in a compile for `cpu` (what it prints
+/// with `-v`), in its order.  cverif is given them, as a compilation database would: without
+/// them it reads its own stand-in for `<stdint.h>`, and what the real header defines beyond
+/// the standard (a name reserved for the implementation, `__STATIC_FORCEINLINE` among them) is
+/// not known.
+fn searched(cc: &str, cpu: &str) -> Vec<PathBuf> {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let out = Command::new(cc)
+        .args(target_args(cc, cpu))
+        .args(["-ffreestanding", "-E", "-v", "-x", "c", null, "-o", null])
+        .output()
+        .expect("run the compiler");
+    assert!(
+        out.status.success(),
+        "{cc} -v: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stderr);
+    let list = text
+        .split_once("#include <...> search starts here:")
+        .and_then(|(_, rest)| rest.split_once("End of search list."))
+        .unwrap_or_else(|| panic!("{cc} -v names no search list: {text}"))
+        .0;
+    list.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The directories searched in the compile that made each object (see `searched`).
+static SEARCHED: std::sync::Mutex<Vec<(PathBuf, Vec<PathBuf>)>> = std::sync::Mutex::new(Vec::new());
+
 /// Compile with GCC (`cpu` is a -mcpu value) or clang (`cpu` is a target triple prefix).
 fn compile(cc: &str, src: &Path, cpu: &str, level: &str, extra: &[&str]) -> PathBuf {
     let stem = src.file_stem().unwrap().to_string_lossy();
@@ -57,11 +100,7 @@ fn compile(cc: &str, src: &Path, cpu: &str, level: &str, extra: &[&str]) -> Path
     let obj = tmp(&format!("{stem}-{cc}-{cpu}{level}{tag}.o"));
     let partial = obj.with_extension(format!("{}.part", std::process::id()));
     let mut cmd = Command::new(cc);
-    if cc == GCC {
-        cmd.args(["-mthumb", &format!("-mcpu={cpu}")]);
-    } else {
-        cmd.args([&format!("--target={cpu}-none-eabi"), "-mthumb"]);
-    }
+    cmd.args(target_args(cc, cpu));
     let out = cmd
         .args(["-ffreestanding", "-c", level])
         .args(extra)
@@ -75,16 +114,32 @@ fn compile(cc: &str, src: &Path, cpu: &str, level: &str, extra: &[&str]) -> Path
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::rename(&partial, &obj).unwrap();
+    let dirs = searched(cc, cpu);
+    let mut known = SEARCHED.lock().unwrap();
+    known.retain(|(o, _)| *o != obj);
+    known.push((obj.clone(), dirs));
     obj
+}
+
+/// The directories searched in the compile of `obj`.
+fn searched_for(obj: &Path) -> Vec<PathBuf> {
+    let known = SEARCHED.lock().unwrap();
+    known
+        .iter()
+        .find(|(o, _)| o == obj)
+        .map(|(_, d)| d.clone())
+        .expect("an object `compile` made")
 }
 
 fn check(obj: &Path, src: &Path) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
+    let include = searched_for(obj);
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let copts = cverif::c::Options::default().with_target(&image);
+            let mut copts = cverif::c::Options::default().with_target(&image);
+            copts.include_dirs.extend(include);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let opts = {
                 let mut built = Options::default();
@@ -334,6 +389,7 @@ fn real_cmsis_header() {
         let image = Image::from_elf(&minilib::read(&obj)).unwrap();
         let mut copts = cverif::c::Options::default().with_target(&image);
         copts.include_dirs.push(PathBuf::from(&dir));
+        copts.include_dirs.extend(searched_for(&obj));
         let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse cmsis_gcc.h");
         let r = verify(&prog, &image, &Options::default());
         for f in &r.funcs {
