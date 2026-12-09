@@ -3889,6 +3889,60 @@ fn string_comparisons_the_source_folds() {
     }
 }
 
+/// OneKey's `layoutSignIdentity` (issue #141): `strchr` on a zero-initialised local buffer
+/// that nothing was copied into on some paths.  The source computes the search itself there
+/// (the bytes are known); the binary calls `strchr`, which is the library computation on the
+/// bytes its own memory holds: the function is proved with each compiler.  Skipping the
+/// search, searching for another character or in another string, taking the branch the
+/// other way, or cutting the string elsewhere are differences.
+#[test]
+fn strchr_on_a_local_buffer_the_source_knows() {
+    let src = corpus("strchr_local.c");
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(
+                func(&r, "sign").status,
+                Status::Proved,
+                "{} {:?} {opt}\n{}",
+                cc.name,
+                cc.flags,
+                describe(&r)
+            );
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    let mutants: [fn(&str) -> String; 5] = [
+        // The binary never searches: a host with a '<' is not cut there.
+        |t| replace_nth(t, "cbnz\tr6, .L3", "b\t.L3", 0),
+        // It searches when the protocol is not "gpg".
+        |t| replace_nth(t, "cbnz\tr6, .L3", "cbz\tr6, .L3", 0),
+        // It searches for '>'.
+        |t| replace_nth(t, "movs\tr1, #60", "movs\tr1, #62", 0),
+        // It searches the protocol.
+        |t| replace_nth(t, "mov\tr0, r5\n\tbl\tstrchr", "mov\tr0, r4\n\tbl\tstrchr", 0),
+        // It cuts after the '<'.
+        |t| replace_nth(t, "strb\tr6, [r0]", "strb\tr6, [r0, #1]", 0),
+    ];
+    for (n, edit) in mutants.iter().enumerate() {
+        let r = check(
+            &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, "sign", edit)),
+            &src,
+        );
+        assert!(
+            matches!(func(&r, "sign").status, Status::Mismatch(_)),
+            "mutant {n}\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// A handler that looks its coin up in a table the program defines through a `static inline`
 /// helper the binary inlines, whose loop returns early on error, with many paths after the
 /// lookup (issue #69).  The attempts at a proof by induction from a whole path have too many

@@ -4343,8 +4343,9 @@ fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, co
     Ok(true)
 }
 
-/// The binary calls a library string function on read-only constants where the source side
-/// evaluated the call itself (the compiler may fold such calls, or not).
+/// The binary calls a library string function on read-only constants (`strchr`: on any
+/// string whose bytes are known, see `string_call_value`) where the source side evaluated
+/// the call itself (the compiler may fold such calls, or not).
 fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let Some(v) = string_call_value(ctx, job, m, name) else {
         return false;
@@ -4364,6 +4365,33 @@ fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Optio
         let s = job.image.segment_at(a).filter(|s| !s.writable)?;
         s.data.get((a - s.addr) as usize..)
     };
+    // A string whose every byte up to its terminator the machine's memory holds as a constant
+    // on this path (a local buffer the function filled itself, issue #141), where it is not
+    // read-only data.  The call's value is then what the routine's specification gives for
+    // those bytes: the routine is the library's (the caller checks that its code is proved
+    // against `library::SPECS`, or makes the function `no_code`), it writes nothing and its
+    // result depends on the bytes it reads alone (C11 7.24.5.2), so the call changes the
+    // result register and the clobbered ones and nothing else.  A byte that is not one
+    // constant (an unknown input, a choice between values, an uninitialised object) leaves
+    // the call alone.  This models the binary by itself, whatever the source did: a binary
+    // that searches other bytes gets their value, compared with the source's where it is
+    // used.
+    let known_str = |ctx: &mut Ctx, t: T| -> Option<Vec<u8>> {
+        if let Some(s) = rom(ctx, t).and_then(c_str) {
+            return Some(s.to_vec());
+        }
+        let mut init = image_init(job.image, m.mem.epoch, None);
+        let mut s = Vec::new();
+        for i in 0..256u64 {
+            let a = ctx.tm.add_const(t, i);
+            let b = ctx.mem_read(&m.mem, a, 1, &mut init);
+            match ctx.tm.as_const(b)? {
+                0 => return Some(s),
+                c => s.push(c as u8),
+            }
+        }
+        None
+    };
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let v = match name {
         "strlen" => {
@@ -4371,7 +4399,7 @@ fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Optio
             ctx.tm.konst(32, s.len() as u64)
         }
         "strchr" => {
-            let (Some(s), Some(c)) = (rom(ctx, r0).and_then(c_str).map(|s| s.to_vec()), ctx.unique_value(r1)) else {
+            let (Some(c), Some(s)) = (ctx.unique_value(r1), known_str(ctx, r0)) else {
                 return None;
             };
             match crate::c::exec::strchr_index(&s, c) {
