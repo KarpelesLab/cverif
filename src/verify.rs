@@ -5169,6 +5169,11 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
                 Some(tm.concat(r[3], r[2]))
             }
             "__clzsi2" | "__ctzsi2" => Some(r[0]),
+            // (`__builtin_clzll`, `__builtin_ctzll`, the texts `library` proves the routines
+            // against, are undefined for zero, so the routines are proved for every other
+            // argument only.  Soundness: a call with zero therefore gets a value nothing is
+            // known about, and no result rests on what the routine returns there.)
+            "__clzdi2" | "__ctzdi2" => Some(tm.concat(r[1], r[0])),
             _ => None,
         }
     };
@@ -11027,7 +11032,7 @@ pub const NARROW_BITFIELD: &str = "volatile bit-field: an access to the byte or 
 
 /// Work units spent on a library routine that was not asked for by name (see `library_routines`).
 /// (libgcc's `__popcountsi2`, the bit-parallel count, takes between 4000 and 8000 against
-/// `__builtin_popcount`.)
+/// `__builtin_popcount`; its `__clrsbdi2` for ARMv6-M, 26 paths, some 5000.)
 const LIBRARY_WORK: u64 = 10_000;
 
 /// Work units of a short trial: of a candidate address (`resolve_ambiguous`), of a clone under

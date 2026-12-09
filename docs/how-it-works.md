@@ -1531,7 +1531,11 @@ library unproved: __aeabi_fadd (1052 bytes) (no contract their code is proved ag
   rests on it is `INCONCLUSIVE`, and the routine is listed, with its size.  Nothing is taken
   from a name.
 
-What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts),
+What is proved today: the straight-line routines (64-bit shifts, comparisons, bit counts:
+libgcc's `__popcountsi2`, `__paritysi2`, `__paritydi2`, `__ffssi2`, `__ffsdi2`, `__clrsbsi2`,
+`__clrsbdi2`, `__clzdi2`, `__ctzdi2` against the built-ins they compute, the counts of zeros
+for non-zero arguments only, as the built-ins are undefined for zero and a call of the
+routine is too),
 the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq`, ..., where
 the image uses the base calling standard: their texts are C's comparisons, which the model
 gives exactly for every input, NaNs included), library functions written as loops over bytes

@@ -137,6 +137,72 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Exact,
         text: "int NAME(u32 x) { return __builtin_ctz(x); }",
     },
+    // libgcc's bit-counting routines (GCC's manual, "Bit operations" of the run-time library),
+    // which GCC calls for the built-ins of these names on a core without an instruction for
+    // them.  Each text is the built-in itself, whose meaning the model gives (`c::exec`:
+    // `popcount`, `parity`, `ffs`, `clz`, `ctz`, `clrsb`) and which is the meaning
+    // `verify::model_runtime_call` gives a call of the routine: so a routine proved against
+    // its text returns, for every argument it is defined for, what its callers were compared
+    // with.  (All but the leading and trailing zeros are defined for every argument, zero
+    // included: `ffs` of zero is zero, `clrsb` of zero and of minus one the width less one;
+    // a count of zeros of zero is undefined for the routine as for its callers.  The 32-bit
+    // population count is above.)
+    Spec {
+        names: &["__popcountdi2"],
+        what: "64-bit population count",
+        kind: Kind::Exact,
+        text: "int NAME(u64 x) { return __builtin_popcountll(x); }",
+    },
+    Spec {
+        names: &["__paritysi2"],
+        what: "parity",
+        kind: Kind::Exact,
+        text: "int NAME(u32 x) { return __builtin_parity(x); }",
+    },
+    Spec {
+        names: &["__paritydi2"],
+        what: "64-bit parity",
+        kind: Kind::Exact,
+        text: "int NAME(u64 x) { return __builtin_parityll(x); }",
+    },
+    Spec {
+        names: &["__ffssi2"],
+        what: "find first set",
+        kind: Kind::Exact,
+        text: "int NAME(int x) { return __builtin_ffs(x); }",
+    },
+    Spec {
+        names: &["__ffsdi2"],
+        what: "64-bit find first set",
+        kind: Kind::Exact,
+        text: "int NAME(s64 x) { return __builtin_ffsll(x); }",
+    },
+    // (Undefined for zero, as the built-ins are: so is a call of the routine, see
+    // `verify::model_runtime_call`.)
+    Spec {
+        names: &["__clzdi2"],
+        what: "64-bit count of leading zeros",
+        kind: Kind::Exact,
+        text: "int NAME(u64 x) { return __builtin_clzll(x); }",
+    },
+    Spec {
+        names: &["__ctzdi2"],
+        what: "64-bit count of trailing zeros",
+        kind: Kind::Exact,
+        text: "int NAME(u64 x) { return __builtin_ctzll(x); }",
+    },
+    Spec {
+        names: &["__clrsbsi2"],
+        what: "count of leading redundant sign bits",
+        kind: Kind::Exact,
+        text: "int NAME(int x) { return __builtin_clrsb(x); }",
+    },
+    Spec {
+        names: &["__clrsbdi2"],
+        what: "64-bit count of leading redundant sign bits",
+        kind: Kind::Exact,
+        text: "int NAME(s64 x) { return __builtin_clrsbll(x); }",
+    },
     // The run-time ABI's floating-point comparisons (RTABI 4.1.2): 1 where the relation
     // holds, 0 where it does not or an operand is a NaN (1 for `cmpun` exactly where one is).
     // The texts are C's comparisons, which are bit-exact for every input (see `fp`).

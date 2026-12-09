@@ -61,6 +61,13 @@ fn check(image: &Image, src: &Path) -> Report {
     // (The results of the library routines linked in, see `support/minilib.rs`, are what
     // the results that rest on them name, in `modulo`.)
     let mut r = verify(&prog, image, &opts);
+    // (Nor are their bytes counted as the program's: libgcc's `__popcountsi2`, proved
+    // against its contract, is proved code whichever way `bits` was read.)
+    let library: usize = (r.funcs.iter())
+        .filter(|f| f.library.is_some() && f.status == Status::Proved)
+        .map(|f| f.size as usize)
+        .sum();
+    r.bin.0 = r.bin.0.saturating_sub(library);
     r.funcs.retain(|f| f.library.is_none());
     r
 }

@@ -316,6 +316,67 @@ fn division_routines_are_proved_by_their_steps() {
     }
 }
 
+/// libgcc's bit-counting routines (`__popcountsi2`, `__paritysi2`, `__paritydi2`, `__ffsdi2`,
+/// `__clrsbsi2`, `__clrsbdi2`, `__clzdi2`, `__ctzdi2`) are proved against the built-ins they
+/// compute, and so are the functions that call them; each one with one change (`bad.S`,
+/// BAD=18 to 23) is a
+/// difference, and the function that calls it is not proved.
+#[test]
+fn bit_routines_are_proved_against_their_builtins() {
+    let routines = [
+        ("pop", "__popcountsi2"),
+        ("par", "__paritysi2"),
+        ("par64", "__paritydi2"),
+        ("ffs64", "__ffsdi2"),
+        ("sign_bits", "__clrsbsi2"),
+        ("sign_bits64", "__clrsbdi2"),
+        ("lz64", "__clzdi2"),
+        ("tz64", "__ctzdi2"),
+    ];
+    let mut ran = 0;
+    for bad in [0, 18, 19, 20, 21, 22, 23] {
+        let flag = format!("-DBAD={bad}");
+        let Some(elf) = link(
+            &format!("bits-{bad}"),
+            "cortex-m0plus",
+            &[("bits.c", &[]), ("bad.S", &[flag.as_str()])],
+        ) else {
+            eprintln!("skipping: cannot build for cortex-m0plus");
+            continue;
+        };
+        ran += 1;
+        let r = check(&elf, "bits.c");
+        let d = describe(&r);
+        let wrong = match bad {
+            18 => Some("__popcountsi2"),
+            19 => Some("__paritysi2"),
+            20 => Some("__clrsbsi2"),
+            21 => Some("__ffsdi2"),
+            22 => Some("__clrsbdi2"),
+            23 => Some("__ctzdi2"),
+            _ => None,
+        };
+        for (caller, routine) in routines {
+            if Some(routine) == wrong {
+                assert!(
+                    matches!(func(&r, routine).status, Status::Mismatch(_)),
+                    "BAD={bad} {routine}\n{d}"
+                );
+                assert_eq!(rests_on(&r, caller, routine), "MISMATCH", "BAD={bad}\n{d}");
+                assert!(!matches!(func(&r, caller).status, Status::Proved), "BAD={bad}\n{d}");
+                assert!(!func(&r, caller).unconditional, "BAD={bad} {caller}\n{d}");
+            } else {
+                assert_eq!(func(&r, routine).status, Status::Proved, "BAD={bad} {routine}\n{d}");
+                assert_eq!(rests_on(&r, caller, routine), "PROVED", "BAD={bad}\n{d}");
+                assert_eq!(func(&r, caller).status, Status::Proved, "BAD={bad} {caller}\n{d}");
+            }
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+    }
+}
+
 /// Soft-float routines: a comparison is proved against C's comparison of the operands (the
 /// model gives it exactly), and one that compares the bits as integers is a difference; an
 /// addition, correct (libgcc's) or wrong for one class of operands, has no contract its

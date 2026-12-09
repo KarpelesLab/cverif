@@ -8,7 +8,12 @@
    __aeabi_fadd that is right where the second operand is a zero, and adds the bits as
    integers elsewhere.  BAD=11: __aeabi_fcmplt that compares the bits as signed integers, wrong
    for two negative values and for NaNs.  BAD=12: __popcountsi2 (libgcc's bit-parallel count)
-   that keeps only three bits of each byte's count: wrong for 0xff in a byte. */
+   that keeps only three bits of each byte's count: wrong for 0xff in a byte.
+   BAD=18 to 23: libgcc's bit-counting routines for ARMv6-M (GCC 16, -O2) with one change:
+   __popcountsi2 whose first mask drops bit 0 of each pair (18), __paritysi2 with a wrong bit
+   in its table (19), __clrsbsi2 that gives 32, not 31, for 0 and -1 (20), __ffsdi2 that adds
+   32, not 33, for a set bit in the high word (21), __clrsbdi2 that takes a high word of -1
+   for one of 0 (22), __ctzdi2 that adds 31, not 32, for a low word of zero (23). */
 	.syntax unified
 	.thumb
 	.text
@@ -223,4 +228,130 @@ __popcountsi2:
 	bx	lr
 	.ltorg
 	.size __popcountsi2, . - __popcountsi2
+#endif
+#if BAD == 18
+	.global __popcountsi2
+	.thumb_func
+	.type __popcountsi2, %function
+__popcountsi2:
+	ldr	r2, =0x55555554
+	lsrs	r3, r0, #1
+	ands	r3, r2
+	subs	r0, r0, r3
+	movs	r2, r0
+	ldr	r3, =0x33333333
+	lsrs	r0, r0, #2
+	ands	r0, r3
+	ands	r2, r3
+	adds	r2, r2, r0
+	lsrs	r3, r2, #4
+	adds	r3, r3, r2
+	ldr	r2, =0x0f0f0f0f
+	ands	r3, r2
+	lsls	r0, r3, #8
+	adds	r0, r0, r3
+	lsls	r3, r0, #16
+	adds	r0, r0, r3
+	lsrs	r0, r0, #24
+	bx	lr
+	.ltorg
+	.size __popcountsi2, . - __popcountsi2
+#endif
+#if BAD == 19
+	.global __paritysi2
+	.thumb_func
+	.type __paritysi2, %function
+__paritysi2:
+	movs	r2, #15
+	lsrs	r3, r0, #16
+	eors	r3, r0
+	lsrs	r0, r3, #8
+	eors	r0, r3
+	lsrs	r3, r0, #4
+	eors	r3, r0
+	ands	r2, r3
+	ldr	r3, =0x6997
+	movs	r0, #1
+	asrs	r3, r2
+	ands	r0, r3
+	bx	lr
+	.ltorg
+	.size __paritysi2, . - __paritysi2
+#endif
+#if BAD == 20
+	.global __clrsbsi2
+	.thumb_func
+	.type __clrsbsi2, %function
+__clrsbsi2:
+	push	{r4, lr}
+	asrs	r3, r0, #31
+	cmp	r0, r3
+	beq	2f
+	eors	r0, r3
+	bl	__clzsi2
+	subs	r0, #1
+1:	pop	{r4, pc}
+2:	movs	r0, #32
+	b	1b
+	.size __clrsbsi2, . - __clrsbsi2
+#endif
+#if BAD == 21
+	.global __ffsdi2
+	.thumb_func
+	.type __ffsdi2, %function
+__ffsdi2:
+	push	{r4, lr}
+	movs	r4, #1
+	cmp	r0, #0
+	bne	1f
+	subs	r0, r1, #0
+	beq	2f
+	movs	r4, #32
+1:	bl	__ctzsi2
+	adds	r0, r0, r4
+2:	pop	{r4, pc}
+	.size __ffsdi2, . - __ffsdi2
+#endif
+#if BAD == 22
+	.global __clrsbdi2
+	.thumb_func
+	.type __clrsbdi2, %function
+__clrsbdi2:
+	push	{r4, lr}
+	cmp	r1, #0
+	bne	3f
+4:	movs	r1, r0
+	movs	r0, #63
+	cmp	r1, #0
+	bne	6f
+1:	pop	{r4, pc}
+3:	adds	r3, r1, #1
+	beq	4b
+	movs	r4, #0
+	asrs	r0, r1, #31
+	eors	r1, r0
+5:	movs	r0, r1
+	bl	__clzsi2
+	adds	r0, r0, r4
+	subs	r0, #1
+	b	1b
+6:	movs	r4, #32
+	b	5b
+	.size __clrsbdi2, . - __clrsbdi2
+#endif
+#if BAD == 23
+	.global __ctzdi2
+	.thumb_func
+	.type __ctzdi2, %function
+__ctzdi2:
+	push	{r4, lr}
+	movs	r4, #0
+	cmp	r0, #0
+	bne	1f
+	movs	r0, r1
+	adds	r4, #31
+1:	bl	__ctzsi2
+	adds	r0, r4, r0
+	pop	{r4, pc}
+	.size __ctzdi2, . - __ctzdi2
 #endif
