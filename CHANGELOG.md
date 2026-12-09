@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/KarpelesLab/cverif/compare/v0.1.11...v0.1.12) - 2026-12-09
+
+### Added
+
+- *(library)* libgcc's bit counts (popcount, parity, ffs, clrsb, 64-bit clz and ctz) are proved against the built-ins they compute, and their callers with them
+- *(qualify)* newlib's memcpy, memmove, memset and strlen for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline are proved against their contracts, and the outcome is cached per image
+- *(thumb)* the DSP extension's parallel additions and subtractions (SADD8 ... USUB8) and SEL are decoded and executed, with the GE flags
+- *(cli)* --progress writes a line as each function's verification starts and ends, so a stopped run keeps what it established
+- *(thumb)* BLXNS, VLSTM / VLLDM and MSR APSR_nzcvq are executed as the architecture has them
+
+### Fixed
+
+- *(ct)* a register that carries no parameter of a callee is not an argument, and the callee is checked with it secret where the caller left a secret there
+- *(ct)* a secret a caller left at a fixed address is secret for its callee there only, every other global public
+- *(c)* a sanitizer feature query is 0 where the image's recorded options name no -fsanitize
+- *(c)* where cverif reads its own stand-in for a standard header, the implementation's names the real one may define (__NEWLIB__, __GLIBC__...) are not_sure
+- *(c)* a scalar store through a pointer reaches a declared object only at a member it may be read with
+- *(c)* of -ffreestanding and -fhosted recorded for a unit the last one decides whether it is hosted
+- *(verify)* the compilers' aliasing rule beyond ISO C and GCC's object size limit are no longer assumed
+- *(c)* predefined constants only the compiler decides are not_sure, wchar_t is as wide as the build attributes say, and cverif's own stdint.h and stddef.h take their types from the predefined macros
+- *(c)* the types behind int32_t, size_t and the like are what the image's debug information records, and a source read with other types is not proved
+- *(c)* a reading is refuted by a missing callee only where the standard, not a table of what compilers know, says the call must be made
+- *(verify)* what the image does not record of the build is verified both ways: signed overflow, strict aliasing and contraction
+- *(verify)* a GNU C nested function GCC keeps out of line is followed at its call, with the enclosing frame in the static chain, and checked against the body the source runs in place
+- *(verify)* undefined behaviour after a call or a volatile access no longer excuses what the binary does before it
+- *(loops)* an access that may be misaligned no longer changes which paths the samples and the bounded search run, so Cortex-M0 loops are proved again
+- *(sat)* a solve the wall clock stopped is recorded with the count of conflicts it stopped at, and a replay stops there
+- *(verify)* in a constant-time run, the 32-bit division routines are proved by their steps as in any other, so a function that divides public operands is no longer left unproved
+- *(verify)* a difference under one reading of a not_sure query, the other undecided, is INCONCLUSIVE naming both, not MISMATCH
+- *(thumb)* BLXNS on a core older than ARMv8-M is the unpredictable BLX it encodes there, refused rather than taken for a trap; the v7-M reference no longer compares it
+- *(library)* __popcountsi2 is proved against __builtin_popcount, so that its callers are PROVED
+- *(test)* a result resting on 64-bit division, the multiplication of cores without a long multiply or soft-float arithmetic is expected not PROVED, never different
+- *(test)* the division routine with two names divides, and is proved to, so that its callers are PROVED
+- *(image)* the slots of an object's undefined symbols lie past every section it places, so that its sections can be placed a second time
+- *(verify)* a switch dispatcher the program defines itself is followed as code at the call's target, not reported as missing
+- *(term)* a chain of tests of one term against constants is kept in order only while short, and terms are capped at every one built: a function that reaches the cap is BOUNDED (memory limit)
+- *(verify)* a memcpy call is matched to the source's copy from a pointer an unfollowed callee wrote
+- *(verify)* the stack protector's check that ends a function the source follows (GCC's f.part.0 piece) is the build's meaning where the guard changed while that function ran
+- *(c)* a function-local static whose peers of the same name were discarded with their functions (--gc-sections) is placed by its own function's code
+- *(thumb)* a halfword or word access the source does not promise aligned may fault, and the function is not proved
+- *(verify)* no result rests on a run-time routine's name: division, the non-secure call and the float comparisons are proved by their code, and what rests on an unproved routine is not PROVED
+- *(library)* bzero and explicit_bzero are proved against what they do, and the thunk test no longer rests on a branch the assembler misencodes
+- *(c)* a string literal is the program's own copy of its bytes, where its code forms its address, never another program's image linked in as a blob; an svc's pointer argument may be to any such copy
+- *(verify)* a relocatable object is verified with its sections placed twice: a constant no relocation computes is not taken for a symbol's address
+- *(test)* a test building ARM objects skips where the GNU ARM tools and libgcc it links them with are absent (the macOS and Windows runners), clang's builds too
+- *(test)* a freestanding dotted_join is expected PROVED where its code is that of a call of an unknown function (GCC 14), INCONCLUSIVE where it keeps the length across the copy (GCC 16)
+- *(test)* the random-program corpus accepts an unproved verdict of a linked run-time library routine (libgcc's M0 division and lmul), never a difference
+- *(asm)* a parenthesised macro argument, a name used before its `.set`, and `movw`/`movt` of `:lower16:`/`:upper16:` are read as GNU as reads them
+
+### Testing
+
+- test builds record their options and the tests read them from the image; results that rested on an assumption no longer made are expected unproved
+- *(verify)* a difference under one reading of the source where another is not decided is not_sure, not a MISMATCH
+- *(bodies)* b_neg_div rests on libgcc's 64-bit division, which no contract is proved against: INCONCLUSIVE naming the routine, not PROVED
+- *(qemu_diff)* the executor is told the Mainline boards perform misaligned LDR / STR, as QEMU's CCR.UNALIGN_TRP (clear at reset) has them
+- *(perf)* the term cap's BOUNDED result is "memory limit" where the cap is met as a term is built (512e28ad), "term limit" between steps
+- *(c)* __FILE__ through an absolute file name under -ffile-prefix-map in a compilation database, and the __FILE_NAME__ fallback it feeds
+
 ## [0.1.11](https://github.com/KarpelesLab/cverif/compare/v0.1.10...v0.1.11) - 2026-12-08
 
 ### Fixed
