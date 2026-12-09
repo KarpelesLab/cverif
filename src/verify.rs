@@ -9814,7 +9814,7 @@ fn verify_attempt(
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
             job.watch.set(job.modular);
-            let proof = loops::prove(&mut ctx, &job, &pre, Code::of(image, sym));
+            let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env));
             job.watch.set(false);
             ctx.abandon = false;
             ctx.prof_exit();
@@ -9893,7 +9893,7 @@ fn verify_attempt(
         let profile = (ctx.forks, ctx.fork_whys.clone());
         marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
-        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of(image, sym));
+        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env));
         ctx.prof_exit();
         if let Some(ct) = &job.ct {
             // (The segments from cut points were checked as loop steps are.)
@@ -13739,6 +13739,23 @@ impl Code {
     /// The function's symbol and the pieces of it its code jumps to (as far as its jumps are
     /// followed from the entry, through the pieces too: at most three pieces).
     pub(crate) fn of(image: &Image, sym: &crate::image::Symbol) -> Code {
+        Code::of_following(image, sym, false)
+    }
+
+    /// `of`, for the function a verification under `env` is of: where every call into code of
+    /// the image is followed (`CEnv::follow_code`, a library routine verified against its
+    /// text), with the functions its code jumps to as pieces of it too (see
+    /// `of_following`).
+    fn of_job(image: &Image, sym: &crate::image::Symbol, env: &CEnv) -> Code {
+        Code::of_following(image, sym, env.follow_code)
+    }
+
+    /// `of`, and with `tails`, any function the code jumps to (or calls: under
+    /// `CEnv::follow_code` its code runs on the path too) as a piece of it: a routine whose
+    /// symbol is a jump to the function that does the work (Rust's `compiler_builtins` gives
+    /// its C names as weak wrappers that tail-jump to the mangled routines) has its loops
+    /// there.  (Only where to look for cut points, as for any piece.)
+    fn of_following(image: &Image, sym: &crate::image::Symbol, tails: bool) -> Code {
         use crate::thumb::decode::{Cond, Op, decode};
         let mut c = Code::span(sym.addr, sym.addr + sym.size.max(2));
         // (A piece is named after the function it was split from: `f.part.0`, `f.cold`,
@@ -13747,7 +13764,7 @@ impl Code {
             image.symbols.iter().find(|s| {
                 s.kind == SymKind::Func && s.size > 0 && s.addr == a && {
                     let mut words = s.name.split('.').skip(1);
-                    words.any(|w| w == "part" || w == "cold")
+                    tails || words.any(|w| w == "part" || w == "cold")
                 }
             })
         };

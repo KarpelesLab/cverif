@@ -352,6 +352,10 @@ const MAX_PATHS: usize = 256;
 const MAX_INSTANCES: usize = 32;
 const MAX_ROUNDS: usize = 8;
 
+/// Most iterations that decide nothing run as they are in a row at one cut point (see
+/// `Q::instance`).
+const MAX_CONCRETE: u32 = 8;
+
 /// The solver's conflicts for a question whether a guessed fact holds (see `fact_holds`).
 const FACT_CONFLICTS: u64 = 10_000;
 
@@ -571,6 +575,9 @@ struct Base {
     alone: bool,
     /// An arrival after one iteration run from an earlier one (see `Q::instance`).
     peeled: bool,
+    /// How many iterations that decided nothing were run as they are before this arrival, in
+    /// a row (see `Q::instance`).
+    concrete: u32,
 }
 
 /// The range of memory a loop's iterations have given their final contents so far, at
@@ -1398,6 +1405,7 @@ impl<'a> Q<'a> {
             arrivals: Vec::new(),
             alone: false,
             peeled: group.iter().any(|b| b.peeled),
+            concrete: 0,
         };
         Some((g, maps))
     }
@@ -1420,6 +1428,7 @@ impl<'a> Q<'a> {
                     arrivals: Vec::new(),
                     alone: false,
                     peeled: false,
+                    concrete: 0,
                 });
                 Ok(())
             }
@@ -1636,6 +1645,38 @@ impl<'a> Q<'a> {
             }
             return Ok(());
         };
+        // An iteration that decides nothing about the inputs on its way back to the head (no
+        // branch of it forks, and the registers it moves by constants are constants: a loop
+        // counted by constants, as compiler_builtins' `memset` widening its fill byte to a
+        // word, 8 bits then 16, in a loop): run as it is,
+        // and the arrival after it a base of its own, up to `MAX_CONCRETE` times in a row.
+        // An invariant would keep only what changes by constants, and lose the rest (the
+        // widened byte).  Only a choice of how the run from the base is proved: every path
+        // from it is explored and its end proved, as from any base.
+        let deltas = self.deltas(&b, &second);
+        let moving: Vec<usize> = (0..15)
+            .filter(|&i| i != 13 && deltas[i].is_some_and(|d| d != 0))
+            .collect();
+        if b.arrivals.is_empty()
+            && second.pc.len() == b.pc.len()
+            && !moving.is_empty()
+            && moving.iter().all(|&i| self.ctx.tm.as_const(b.regs[i]).is_some())
+            && b.concrete < MAX_CONCRETE
+            && self.budget().is_ok()
+        {
+            let before = bases.len();
+            let ends = self.explore(&start, &b.pc, None)?;
+            for e in ends {
+                self.ends(e, &b.foralls, bases)?;
+            }
+            for n in bases[before..].iter_mut() {
+                if n.head == b.head {
+                    n.concrete = b.concrete + 1;
+                    n.peeled |= b.peeled;
+                }
+            }
+            return Ok(());
+        }
         let mut last = String::from("no invariant found");
         for ov in self.overlays(&b, &second) {
             let before = bases.len();

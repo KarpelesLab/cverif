@@ -1688,6 +1688,13 @@ where every one of its calls is proved to pass such blocks, and `INCONCLUSIVE` o
 pointer parameter only passed on is not known to be aligned: C lets a pointer converted from
 an integer be misaligned).
 
+A routine whose symbol is only a jump to the function that does the work (Rust's
+`compiler_builtins` gives its C names as weak wrappers that tail-jump to the mangled routines)
+is proved through the jump: its comparison with the library's text looks for its loops in
+the functions it jumps to too.  A loop whose iteration decides nothing about the inputs (its
+control is constants, as `compiler_builtins`' `memset` widening its fill byte to a word in a
+loop) is run iteration by iteration where an invariant would forget what it computes.
+
 The name only proposes which contract to check; the meaning is given to a call only where it
 reaches code that is checked against it, and every meaning counts: a value computed for the
 call, what it writes and does not write (a pure function called again, a copy that leaves

@@ -1310,6 +1310,45 @@ fn a_routine_that_never_returns_is_not_qualified() {
     }
 }
 
+/// Rust's compiler_builtins gives `memset` and `memcmp` as weak wrappers that tail-jump to
+/// the mangled routines holding the loops (#135, rustc nightly at opt-level "z" with frame
+/// pointers): both are proved through the jump, `memset`'s loop widening the fill byte to a
+/// word (counted by constants) run as it is, and their callers rest on them PROVED.  A
+/// `memset` that widens the byte wrong, and a `memcmp` returning the difference the other way
+/// round, are not proved, and neither is what rests on them.
+#[test]
+fn routines_behind_tail_jumps_are_proved() {
+    let build = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link_plain(
+            "rthunks",
+            "cortex-m4",
+            &[("rust_thunks_use.c", &[d.as_str()]), ("rust_thunks.S", &[d.as_str()])],
+        )
+    };
+    let Some(good) = build(0) else {
+        eprintln!("skipping: cannot build for cortex-m4");
+        return;
+    };
+    let r = check(&good, "rust_thunks_use.c");
+    let d = describe(&r);
+    for (routine, callers) in [("memset", &["fill"][..]), ("memcmp", &["same", "order"][..])] {
+        assert_eq!(func(&r, routine).status, Status::Proved, "{routine}:\n{d}");
+        for f in callers {
+            assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
+            assert_eq!(rests_on(&r, f, routine), "PROVED", "{f}:\n{d}");
+        }
+    }
+    for (m, victims) in [(1, &["memset", "fill"][..]), (2, &["memcmp", "same", "order"][..])] {
+        let Some(elf) = build(m) else { return };
+        let r = check(&elf, "rust_thunks_use.c");
+        let d = describe(&r);
+        for f in victims {
+            assert_ne!(func(&r, f).status, Status::Proved, "mutant {m}: {f}:\n{d}");
+        }
+    }
+}
+
 /// `__aeabi_memclr4` and `__aeabi_memcpy4` that store a word at a time (#134: Rust's
 /// compiler_builtins gives them so) are right only for word-aligned blocks.  They are proved
 /// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it
