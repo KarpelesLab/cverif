@@ -1740,6 +1740,68 @@ fn written_clang() {
     written(CLANG);
 }
 
+// ----- what the calls of a helper show of its arguments (`ct_facts.c`) -------------------------
+
+/// trezor-crypto's `hmac_sha256_Final` as a separate function (#74): it stores the digest
+/// through a pointer that may point into the context it was given, then has the count set
+/// again by an init helper that writes nothing for a null context.  Every call passes the
+/// address of a local context, so the context, and the member 16 bytes into it, are not
+/// null: the helper is checked assuming so, and the count is public again.  The
+/// mutants (`leak_*`) stay violations: a caller whose context may be null, a helper also
+/// called from a function that is not checked (checked assuming nothing), and a digest
+/// pointer into the word the helper branches on.
+fn facts(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_facts.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let mutant = ["_n", "_u", "_a"].iter().any(|s| n.ends_with(s));
+            if n.starts_with("leak_") {
+                if !matches!(&f.status, Status::CtViolation(_)) || claim(f) == "proved" {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if !mutant
+                && (n.starts_with("ct_") || n.starts_with("h_"))
+                && !(f.status == Status::Proved && (claim(f) == "proved" || claim(f) == "none"))
+            {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+        for want in [
+            "ct_final",
+            "ct_final_direct",
+            "h_final",
+            "h_final_d",
+            "leak_final_null",
+            "leak_final_unchecked",
+            "leak_final_alias",
+        ] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn facts_gcc() {
+    facts(GCC);
+}
+
+#[test]
+fn facts_clang() {
+    facts(CLANG);
+}
+
 // ----- what a loop step takes as secret (`ct_loopstate.c`) ------------------------------------
 
 /// A loop step starts from what was secret at the arrivals at the loop head: a secret that

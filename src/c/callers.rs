@@ -82,6 +82,13 @@ pub struct Callers {
     pub nonzero_address: Vec<Vec<bool>>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
+    /// Among the functions that were read, only those of `callers` can enter it, by their
+    /// direct calls: the source never takes its address (an attribute saying it is entered
+    /// from code the source does not show counts as such), and no function the front end
+    /// could not read may call it (one of its unit, for a function with internal linkage;
+    /// any, otherwise).  (A global symbol of the image at its address does not count: code
+    /// that is not the source's may call it, which is not one of these functions.)
+    pub called_directly: Vec<bool>,
     /// A `private` function none of whose calls uses the result: every call is an
     /// expression statement.  The compiler need not compute the result at all (clang
     /// removes it), so it is not compared, and the binary's callers are verified with an
@@ -506,9 +513,10 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
-        // (Also one an attribute says is entered from code the source does not show.)
+        // (Also one an attribute says is entered from code the source does not show; and
+        // one the image exports, below.)
         taken: (0..n)
-            .map(|i| exported.get(i).copied().unwrap_or(false) || prog.entered_elsewhere.contains(&prog.funcs[i].name))
+            .map(|i| prog.entered_elsewhere.contains(&prog.funcs[i].name))
             .collect(),
         calls: Vec::new(),
         facts: HashSet::new(),
@@ -575,6 +583,11 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // function (an unused `static inline` of a header, typically).  Code only reachable
     // from such functions is dead: whatever starts executing one of them is itself one of
     // them, and none can be entered from outside the unit or from what was read.
+    // (Taken by the source, or entered from code it does not show: see `called_directly`.)
+    let by_source = scan.taken.clone();
+    for (i, t) in scan.taken.iter_mut().enumerate() {
+        *t |= exported.get(i).copied().unwrap_or(false);
+    }
     let mentioned = |i: usize| scan.taken[i] || scan.calls.iter().any(|c| c.1 == i as u32);
     for &i in &unread_funcs {
         if !prog.funcs[i].is_static || mentioned(i) {
@@ -790,6 +803,16 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             .collect(),
         private: eligible,
         callers,
+        called_directly: (0..n)
+            .map(|i| {
+                !by_source[i]
+                    && if prog.funcs[i].is_static {
+                        !unread.contains(&prog.func_unit[i])
+                    } else {
+                        unread.is_empty()
+                    }
+            })
+            .collect(),
     }
 }
 

@@ -377,7 +377,27 @@ pub(super) fn ct_event(
             let others = other_registers(m, &carry, &scarry);
             ct.secret_registers(ctx, &others)
         };
-        if !ct.call_body_places(ctx, m.at, name, &vals, nparams, all, &public, &places, regs) {
+        // (Of the pointer parameters only: a run of addresses says nothing the callee uses of
+        // another value.)
+        let pointers: Vec<bool> = match body_of(job.prog, job.env, name) {
+            Some(fid) => (job.prog.funcs[fid as usize].ty.params.iter())
+                .map(|&t| job.prog.is_ptr(t))
+                .collect(),
+            None => Vec::new(),
+        };
+        let facts = call_facts(ctx, ct, ev, &vals, &pointers);
+        if !ct.call_body_facts(
+            ctx,
+            m.at,
+            name,
+            &vals,
+            nparams,
+            all,
+            &public,
+            &places,
+            regs,
+            Some(facts),
+        ) {
             return;
         }
         pointees = ct.last_pointees().to_vec();
@@ -639,6 +659,63 @@ pub(super) fn ct_event(
         results.extend(contents.iter().flatten().map(|p| p.2));
         ct.secret_results(ctx, &results, ev.epoch + 1, &havoc);
     }
+}
+
+/// What the call `ev` shows of the arguments it passes (`vals`, the binary's, proved equal to
+/// the source's `ev.args`) for the callee's pointer parameters (`pointers[i]`), for a callee
+/// whose code is checked here (see `ct::Facts`): per argument, a run of addresses from its
+/// value none of which is 0.
+///
+/// Soundness.  Each run is shown on this path, before the call, of the value the callee
+/// receives:
+/// * The address of a local object of this function plus a constant `k` (on the source's
+///   side, its private base plus `k`): the object's bytes, from `-k` on, `size` of them.  No
+///   object holds address 0 (a pointer to an object compares unequal to a null pointer, C11
+///   6.3.2.3p3) or wraps around the end of the address space (C11 6.5.6p8 defines the
+///   address one past its end); the source's model takes both of a live object's address
+///   (see `c::exec::CExec::truth`), and the binary's argument is proved equal to it.
+/// * A value that is the entry value of a parameter of this function plus a constant, where
+///   this function is checked assuming a run from that parameter (see
+///   `ct::Checker::span_of`): the same run, moved by the constant.  The assumption holds at
+///   every call this function's check speaks of (see `ct::Checker::implied_here`).
+/// * A constant `c` other than 0: the addresses from `1 - c` to `2^32 - 1 - c` away, the
+///   values 1 to 2^32 - 1.
+/// * A value the path condition (with this function's own facts) shows is not 0: the one
+///   address.
+fn call_facts(ctx: &mut Ctx, ct: &mut Checker, ev: &Event, vals: &[T], pointers: &[bool]) -> crate::ct::Facts {
+    let mut facts = crate::ct::Facts::default();
+    for (i, &v) in vals.iter().enumerate() {
+        if !pointers.get(i).copied().unwrap_or(false) || ctx.tm.width(v) != 32 {
+            continue;
+        }
+        let c = ev.args.get(i).map(|a| a.0).filter(|&c| ctx.tm.width(c) == 32);
+        let local = c.and_then(|c| {
+            let (terms, k) = ctx.tm.linear(c);
+            let [(t, 1)] = terms[..] else { return None };
+            let obj = ev
+                .escaped
+                .iter()
+                .find(|o| o.base == t && o.dynamic.is_none() && o.size > 0)?;
+            Some((-(k as u32 as i32 as i64), obj.size as u64))
+        });
+        let span = local
+            .or_else(|| ct.span_of(ctx, v))
+            .or_else(|| c.and_then(|c| ct.span_of(ctx, c)))
+            .or_else(|| {
+                let k = ctx.tm.as_const(v).or_else(|| c.and_then(|c| ctx.tm.as_const(c)))?;
+                let k = k & 0xffff_ffff;
+                (k != 0).then(|| (1 - k as i64, (1u64 << 32) - 1))
+            })
+            .or_else(|| {
+                let zero = ctx.tm.konst(32, 0);
+                let ne = ctx.tm.ne(v, zero);
+                ct.implied_here(ctx, ne).then_some((0, 1))
+            });
+        if let Some(s) = span {
+            facts.spans.insert(i, s);
+        }
+    }
+    facts
 }
 
 /// The bytes (offsets) of local object `obj` that may hold secrets after the call `ev`, to a
@@ -1209,6 +1286,50 @@ fn body_of(prog: &Program, env: &CEnv, name: &str) -> Option<u32> {
     Some(defs.find(|&(i, _)| has_code(i)).map_or(first, |d| d.0) as u32)
 }
 
+/// Whether function `n`, given secrets, is checked assuming what the calls that give them
+/// show of its arguments (see `ct::Need::facts`): it is not marked (a marked function is
+/// checked for any caller), and the only functions of the source that can enter it are
+/// checked here (`checked`), by their direct calls (`c::callers::Callers::called_directly`:
+/// its address is never taken).  And the names are those of one function each (needs and
+/// checks are by name).
+///
+/// Soundness.  The facts are those every call that gave the function secrets showed (see
+/// `ct::Need::union`), and the function's results are used at such calls only: a call that
+/// gives it nothing secret takes none of them (see `ct::Checker::call_body_places`), and
+/// gives two runs the same inputs, whose time in it is then the same whatever its check
+/// assumed.  Calls of the binary that are not the source's give it no facts
+/// (`ct::Checker::call_regs`).  Requiring every caller in the source to be checked here is
+/// more than this needs: a call from elsewhere (a function not checked, through a pointer)
+/// could only be one that gives it no secrets, in a run of a marked function, but it is
+/// not counted on.
+fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str, checked: &dyn Fn(&str) -> bool) -> bool {
+    if spec.is_ct(n) {
+        return false;
+    }
+    let one = |name: &str| {
+        prog.funcs
+            .iter()
+            .filter(|f| *f.name == *name && f.body.is_some())
+            .count()
+            == 1
+    };
+    if !one(n) {
+        return false;
+    }
+    let c = &env.callers;
+    (prog.funcs.iter().enumerate())
+        .filter(|(_, f)| *f.name == *n)
+        .all(|(i, _)| {
+            c.called_directly.get(i).copied().unwrap_or(false)
+                && (c.callers.get(i)).is_some_and(|cs| {
+                    cs.iter().all(|&k| {
+                        let name = &*prog.funcs[k as usize].name;
+                        one(name) && checked(name)
+                    })
+                })
+        })
+}
+
 /// Functions with code in the image that constant-time functions give secrets to are checked
 /// as constant time for the secrets they are given (`Outcome::needs`): each with the union of
 /// what all its callers give it, and its own marks if it has any.  That check gives needs of
@@ -1252,6 +1373,8 @@ pub(super) fn ct_auto(
         n.split_once(" @ 0x").map_or(n, |s| s.0)
     }
     let mut extra: HashMap<String, crate::ct::Need> = HashMap::new();
+    // (The facts each function given secrets was last checked assuming, see `next_facts`.)
+    let mut given: HashMap<String, crate::ct::Facts> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut dext: HashMap<String, BTreeMap<usize, Option<u64>>> = HashMap::new();
@@ -1276,14 +1399,35 @@ pub(super) fn ct_auto(
         let mut want: BTreeMap<String, crate::ct::Need> = BTreeMap::new();
         for o in outs.iter() {
             for (n, d) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
-                want.entry(n.clone()).or_default().union(d);
+                if let Some(d) = crate::ct::add_need(want.get_mut(n), d) {
+                    want.insert(n.clone(), d);
+                }
             }
         }
         let checked = |n: &str| (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some());
+        // The facts each function is to be checked assuming (see `ct::Need::facts`): what
+        // every call the latest checks found shows, for a function only the checked ones
+        // call (see `facts_apply`); none otherwise.  Unlike the secrets, these are not kept
+        // from one round to the next: a caller checked again may show more of its arguments
+        // (once its own check assumes facts of its parameters), or less.  Either way the
+        // function is checked again (and the results that took its last check in turn, as
+        // what it finds changes), so that at the end every function was checked assuming
+        // what every call of the last checks shows (`covers`), or the claims resting on it
+        // are not established (past `ROUNDS`).
+        let next_facts = |n: &str, d: &crate::ct::Need| -> Option<crate::ct::Facts> {
+            if !facts_apply(prog, env, &spec, n, &checked) {
+                return None;
+            }
+            d.facts.clone().filter(|f| !f.is_empty())
+        };
         let grow: Vec<String> = (want.iter())
-            .filter(|(n, d)| !(cur.marked(n).is_some_and(|h| h.covers(d)) && (checked(n) || tried.contains(*n))))
+            .filter(|(n, d)| {
+                !(cur.marked(n).is_some_and(|h| h.covers(d)) && (checked(n) || tried.contains(*n)))
+                    || next_facts(n, d) != given.get(*n).cloned()
+            })
             .map(|(n, _)| n.clone())
             .collect();
+        let grow_facts: Vec<Option<crate::ct::Facts>> = grow.iter().map(|n| next_facts(n, &want[n])).collect();
         // The functions that may leave secrets in memory: by their checks, and every one
         // given secrets that could not be checked.
         let mut more = dirty.clone();
@@ -1409,6 +1553,7 @@ pub(super) fn ct_auto(
             *fids = first_fids.clone();
             *ats = first_ats.clone();
             extra.clear();
+            given.clear();
             tried.clear();
             more = HashSet::new();
             more_params = HashMap::new();
@@ -1445,15 +1590,29 @@ pub(super) fn ct_auto(
         dext = more_ext;
         secret_ret = more_ret;
         wr = more_wr;
-        for n in &grow {
-            extra.entry(n.clone()).or_default().union(&want[n]);
+        for (n, f) in grow.iter().zip(grow_facts) {
+            if let Some(d) = crate::ct::add_need(extra.get_mut(n), &want[n]) {
+                extra.insert(n.clone(), d);
+            }
+            match f {
+                Some(f) => given.insert(n.clone(), f),
+                None => given.remove(n),
+            };
             tried.insert(n.clone());
         }
+        // (Each function checked assuming the facts its latest check assumed: `given`.)
+        let mut checked_for = extra.clone();
+        for (n, d) in checked_for.iter_mut() {
+            d.facts = given.get(n).cloned();
+        }
         cur = std::sync::Arc::new(
-            (spec.with_callees(&extra).with_dirty(&dirty).with_dirty_params(&dparams))
-                .with_dirty_extents(&dext)
-                .with_written(&wr)
-                .with_secret_ret(&secret_ret),
+            (spec
+                .with_callees(&checked_for)
+                .with_dirty(&dirty)
+                .with_dirty_params(&dparams))
+            .with_dirty_extents(&dext)
+            .with_written(&wr)
+            .with_secret_ret(&secret_ret),
         );
         let with = Options {
             ct_spec: Some(cur.clone()),

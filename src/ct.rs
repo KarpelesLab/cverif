@@ -240,6 +240,67 @@ pub struct Need {
     /// mask (see [`reg_bit`]): the callee is checked with them secret at its entry (see
     /// [`Spec::checker_with`]).
     pub regs: u64,
+    /// What every call this need stands for shows of the arguments it passes (see
+    /// [`Facts`]); `None` where some call shows nothing (the default, and what a need from
+    /// anything but [`Checker::call_body_facts`] carries).  The callee is checked with them
+    /// assumed at its entry.
+    pub facts: Option<Facts>,
+}
+
+/// What a call shows of the arguments it passes a function whose code is checked here, as
+/// facts about their values alone: `spans[i] = (lo, n)` says that none of the `n` addresses
+/// `a + lo`, `a + lo + 1`, ..., `a + lo + n - 1` is 0, computed modulo 2^32 from the value `a`
+/// of argument `i` (`n` below 2^32): the run of addresses neither is nor wraps around through
+/// address 0 (see [`Checker::call_body_facts`] for where a call shows one).  A sub-run of such
+/// a run is one too, so what several calls show together is, per argument, the run all of
+/// theirs contain (see [`Facts::meet`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Facts {
+    pub spans: BTreeMap<usize, (i64, u64)>,
+}
+
+impl Facts {
+    /// What both `self` and `o` show: per argument, the run of addresses both runs contain.
+    pub fn meet(&self, o: &Facts) -> Facts {
+        let mut spans = BTreeMap::new();
+        for (&i, &(lo, n)) in &self.spans {
+            let Some(&(lo2, n2)) = o.spans.get(&i) else { continue };
+            let a = lo.max(lo2);
+            let b = (lo + n as i64).min(lo2 + n2 as i64);
+            if b > a {
+                spans.insert(i, (a, (b - a) as u64));
+            }
+        }
+        Facts { spans }
+    }
+
+    /// Does `o` show everything `self` does (every run of `self` within `o`'s for the same
+    /// argument)?
+    pub fn within(&self, o: &Facts) -> bool {
+        self.spans.iter().all(|(i, &(lo, n))| {
+            o.spans
+                .get(i)
+                .is_some_and(|&(lo2, n2)| lo2 <= lo && lo + n as i64 <= lo2 + n2 as i64)
+        })
+    }
+
+    /// No fact at all.
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+}
+
+/// Add `need` to what `slot` holds for one function: the first need recorded for it is taken
+/// as it is, its facts included (from the default, [`Need::union`] would keep none).
+pub(crate) fn add_need(slot: Option<&mut Need>, need: &Need) -> Option<Need> {
+    match slot {
+        Some(n) => {
+            n.union(need);
+            None
+        }
+        None => Some(need.clone()),
+    }
 }
 
 impl Need {
@@ -281,6 +342,11 @@ impl Need {
         self.memory = memory;
         self.places = places;
         self.regs |= o.regs;
+        // (Facts that hold at every call: both must show them.)
+        self.facts = match (&self.facts, &o.facts) {
+            (Some(a), Some(b)) => Some(a.meet(b)),
+            _ => None,
+        };
     }
 
     /// Is everything `o` gives secret here as well?
@@ -291,6 +357,12 @@ impl Need {
                 || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
             && (self.memory || o.places.is_subset(&self.places))
             && o.regs & !self.regs == 0
+            // (Checked assuming no more than what the calls of `o` show.)
+            && match (&self.facts, &o.facts) {
+                (None, _) => true,
+                (Some(a), Some(b)) => a.within(b),
+                (Some(a), None) => a.is_empty(),
+            }
     }
 
     /// Nothing secret.
@@ -367,6 +439,9 @@ pub struct Spec {
     /// mask of the 4-byte words from the address the parameter holds on, and whether that is
     /// only for an argument that is not null.  A function missing here is taken to write none.
     written: HashMap<String, BTreeMap<usize, (u64, bool)>>,
+    /// Functions checked for their callers' secrets assuming what every call of theirs shows
+    /// of its arguments (see [`Need::facts`]); a function missing here assumes nothing.
+    facts: HashMap<String, Facts>,
     /// Functions with code in the image whose return value may depend on the secrets they are
     /// given (see [`Checker::returned`]); the others are taken to return a public value until
     /// their check says otherwise (see [`Spec::returns_public`]).
@@ -1014,6 +1089,7 @@ impl Spec {
             dirty_params: HashMap::new(),
             dirty_extents: HashMap::new(),
             written: HashMap::new(),
+            facts: HashMap::new(),
             secret_ret: HashSet::new(),
             bodies: None,
             objects,
@@ -1049,6 +1125,7 @@ impl Spec {
             memory: self.memory.contains(name),
             places: self.places.get(name).cloned().unwrap_or_default(),
             regs: self.regs.get(name).copied().unwrap_or(0),
+            facts: self.facts.get(name).cloned(),
         })
     }
 
@@ -1198,14 +1275,31 @@ impl Spec {
     pub fn with_callees(&self, need: &HashMap<String, Need>) -> Spec {
         let mut s = self.clone();
         for (name, n) in need {
+            // (A function marked here already is checked for what its marks say, for any
+            // caller: assuming nothing of its arguments, unless an earlier call of this gave
+            // it facts.)
+            let known = s.funcs.contains_key(name);
             let marks = s.funcs.entry(name.clone()).or_default();
             let mut have = Need {
                 marks: std::mem::take(marks),
                 memory: s.memory.contains(name),
                 places: s.places.remove(name).unwrap_or_default(),
                 regs: s.regs.get(name).copied().unwrap_or(0),
+                facts: if known {
+                    s.facts.get(name).cloned()
+                } else {
+                    n.facts.clone()
+                },
             };
             have.union(n);
+            match have.facts {
+                Some(f) if !f.is_empty() => {
+                    s.facts.insert(name.clone(), f);
+                }
+                _ => {
+                    s.facts.remove(name);
+                }
+            }
             *marks = have.marks;
             if have.memory {
                 s.memory.insert(name.clone());
@@ -1316,6 +1410,8 @@ impl Spec {
             footprint: Vec::new(),
             entry_world: false,
             entry_places: Vec::new(),
+            facts: Vec::new(),
+            spans: HashMap::new(),
         };
         if !self.readonly.is_empty() {
             c.unsupported = Some(format!(
@@ -1386,6 +1482,32 @@ impl Spec {
                 ));
             }
             c.param_pub.push((all.then(|| format!("{}:*{name}", f.name)), rec));
+            // What every call shows of the argument: no address of the run is 0 (see
+            // [`Facts`]), `(p + lo - 1) mod 2^32 < 2^32 - n`, of the value as the source sees
+            // it and of the word that carries it.
+            if let Some(&(lo, n)) = self.facts.get(&*f.name).and_then(|x| x.spans.get(&i))
+                && n > 0
+                && n < 1 << 32
+            {
+                let carried: Vec<T> = (w.len() == 1).then(|| w[0]).into_iter().chain([a]).collect();
+                for t in carried {
+                    if ctx.tm.width(t) != 32 {
+                        continue;
+                    }
+                    let first = ctx.tm.add_const(t, (lo - 1) as u64);
+                    let room = ctx.tm.konst(32, (1u64 << 32) - n);
+                    let fact = ctx.tm.ult(first, room);
+                    if !c.facts.contains(&fact) {
+                        c.facts.push(fact);
+                        c.pre_raw.push(fact);
+                    }
+                    if let [l] = sym_leaves(ctx, t)[..]
+                        && l == t
+                    {
+                        c.spans.insert(l, (i, lo, n));
+                    }
+                }
+            }
         }
         // Checked for callers that may leave secrets in the registers that carry no parameter.
         if let Some(&mask) = self.regs.get(&*f.name) {
@@ -1806,6 +1928,15 @@ pub struct Checker {
     /// those bytes, as ranges [start, end) of addresses, secret in every snapshot (see
     /// [`Checker::meets_entry_places`]).
     entry_places: Vec<(u64, u64)>,
+    /// What every call of the function shows of its arguments ([`Need::facts`]), as conditions
+    /// on the values its parameters hold at the entry (in this copy; their second copies are
+    /// among `pre_raw`).  Assumed in the questions this check asks (see
+    /// [`Checker::implied_here`]), never in the path condition: the equivalence proof does not
+    /// rest on them.
+    facts: Vec<T>,
+    /// The symbols of the pointer parameters with a run of addresses of [`Need::facts`]: the
+    /// parameter's position and the run (see [`Checker::span_of`]).
+    spans: HashMap<T, (usize, i64, u64)>,
 }
 
 const SHADOW_MEM: u32 = 0xc000_0000;
@@ -2471,6 +2602,7 @@ impl Checker {
         let goal = ctx.tm.eq(t, s);
         let n = ctx.pc.len();
         ctx.pc.extend(self.pre.iter().copied());
+        ctx.pc.extend(self.facts.iter().copied());
         ctx.pc.extend(self.released.iter().copied());
         if past {
             let here: HashSet<T> = ctx.pc[..n].iter().copied().collect();
@@ -2896,6 +3028,7 @@ impl Checker {
         let n = ctx.pc.len();
         let here: HashSet<T> = ctx.pc.iter().copied().collect();
         ctx.pc.extend(self.pre.iter().copied());
+        ctx.pc.extend(self.facts.iter().copied());
         ctx.pc.extend(self.released.iter().copied());
         self.push_continued(ctx, &here, true);
         // (A pair of runs that differ, found without the solver, settles it first: see
@@ -3240,6 +3373,28 @@ impl Checker {
         places: &BTreeSet<u32>,
         regs: u64,
     ) -> bool {
+        self.call_body_facts(ctx, at, callee, args, nparams, memory, public, places, regs, None)
+    }
+
+    /// [`Checker::call_body_places`], where the call shows `facts` of its arguments (see
+    /// [`Facts`]): the callee is checked assuming at its entry what every such call shows
+    /// ([`Need::facts`]).  The caller establishes each fact on this path, before the call (see
+    /// `verify::ct_hooks::call_facts`): its result rests on the callee's check, made assuming
+    /// no more than that, as it rests on it for the secrets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_body_facts(
+        &mut self,
+        ctx: &mut Ctx,
+        at: u32,
+        callee: &str,
+        args: &[T],
+        nparams: usize,
+        memory: bool,
+        public: &[u64],
+        places: &BTreeSet<u32>,
+        regs: u64,
+        facts: Option<Facts>,
+    ) -> bool {
         let memory = memory || places.len() > PLACE_WORDS as usize;
         let places = if memory { BTreeSet::new() } else { places.clone() };
         let words = memory || !places.is_empty();
@@ -3248,6 +3403,7 @@ impl Checker {
             memory,
             places,
             regs,
+            facts,
         };
         // (Secret memory given for a parameter whose memory is declared public is a violation
         // of this call, `arg_declared_public`: the callee is not checked for it.)
@@ -3272,7 +3428,9 @@ impl Checker {
             return false;
         }
         self.callees.insert(callee.to_string());
-        self.needs.entry(callee.to_string()).or_default().union(&need);
+        if let Some(n) = add_need(self.needs.get_mut(callee), &need) {
+            self.needs.insert(callee.to_string(), n);
+        }
         true
     }
 
@@ -3288,7 +3446,9 @@ impl Checker {
             ..Default::default()
         };
         self.callees.insert(callee.to_string());
-        self.needs.entry(callee.to_string()).or_default().union(&need);
+        if let Some(n) = add_need(self.needs.get_mut(callee), &need) {
+            self.needs.insert(callee.to_string(), n);
+        }
     }
 
     /// The words from `v` on (`n` bytes, at most [`PUBLIC_WORDS`] words) that hold public
@@ -3574,7 +3734,8 @@ impl Checker {
 
     /// The words a call to `callee` writes behind argument `i`, which holds `v` (see
     /// [`Spec::written_words`]), as a mask: none where they hold only for an argument that is
-    /// not null and the path condition does not show `v` is not.
+    /// not null and the path condition (with what the function's callers show, see
+    /// [`Checker::implied_here`]) does not show `v` is not.
     pub fn written_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T) -> u64 {
         let (w, nonnull) = self.spec.written_words(callee, i);
         if w == 0 || ctx.tm.width(v) != 32 {
@@ -3583,11 +3744,44 @@ impl Checker {
         if nonnull {
             let zero = ctx.tm.konst(32, 0);
             let ne = ctx.tm.ne(v, zero);
-            if !ctx.tm.is_true(ne) && !ctx.implied_briefly(ne) {
+            if !self.implied_here(ctx, ne) {
                 return 0;
             }
         }
         w
+    }
+
+    /// Does the path condition imply `goal` (a condition on this copy), with what every call
+    /// of the function shows of its arguments (see [`Need::facts`]) assumed?  (Briefly, see
+    /// `Ctx::implied_briefly`: a "no" only costs precision.)
+    ///
+    /// Soundness.  This check is made for the calls whose facts are assumed, and its result
+    /// is used for those calls only (see [`Checker::call_body_facts`]): every run it speaks
+    /// of starts with the parameters holding values that satisfy them.
+    pub fn implied_here(&mut self, ctx: &mut Ctx, goal: T) -> bool {
+        if ctx.tm.is_true(goal) {
+            return true;
+        }
+        let n = ctx.pc.len();
+        ctx.pc.extend(self.facts.iter().copied());
+        let r = ctx.implied_briefly(goal);
+        ctx.pc.truncate(n);
+        r
+    }
+
+    /// The run of addresses around `v` none of which is 0 that what every call of the function
+    /// shows gives (see [`Facts`]): `v` is a pointer parameter's value at the entry plus a
+    /// constant `k`, and the parameter's run is `(lo, n)` from it, so the run from `v` is
+    /// `(lo - k, n)`.  (The value of a parameter does not change: the symbol is its value at
+    /// the entry.)
+    pub fn span_of(&self, ctx: &Ctx, v: T) -> Option<(i64, u64)> {
+        if self.spans.is_empty() || ctx.tm.width(v) != 32 {
+            return None;
+        }
+        let (terms, k) = ctx.tm.linear(v);
+        let [(l, 1)] = terms[..] else { return None };
+        let &(_, lo, n) = self.spans.get(&l)?;
+        Some((lo - (k as u32 as i32 as i64), n))
     }
 
     /// The path returns: behind each pointer parameter, keep in [`Checker::written_words`]
