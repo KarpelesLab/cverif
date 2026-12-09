@@ -4065,6 +4065,8 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
             };
             ct.store_declared_public(ctx, a, 1, v, m.at);
         }
+        // (Every byte of the block is written: see `ct::Checker::wrote`.)
+        ct.wrote(ctx, dst, n);
         if fill {
             ct.stored_bytes(ctx, dst, arg, n);
         } else if ctx.region(dst).is_none() && !ct.dirty {

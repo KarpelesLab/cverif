@@ -325,7 +325,18 @@ public memory leave memory as it was (and what `memcpy` or `memset` returns is t
 destination, a public pointer); secret bytes stored into secret memory or a local object leave
 the rest public, and into the memory of a pointer parameter, or of a static object, as many as
 the length can be on the path, make only those bytes secret (in the memory of a pointer
-parameter, as the function's own store there).  Bytes copied from memory that may hold secrets (secret memory, or memory this function
+parameter, as the function's own store there).  A helper's check also records the words behind
+each pointer parameter that it writes on every path that returns (by its own stores, a
+memory routine of a constant length, or helpers that write them in turn; where a path
+returns without writing for a null pointer, only for an argument the path condition shows is
+not null).  After a call, those words hold what the helper wrote, public outside its extent,
+whatever they held before: the bytes of a local object the source left uninitialised
+(`hmac_sha256`'s context, given to `hmac_sha256_Init`, whose `sha256_Init` sets the byte count
+that `sha256_Update` then branches on), or words of memory that held a secret.  Bytes it does
+not write on every path keep what they held, and are secret where that may be a secret or
+the stack's old contents.  When a check made before those words were known took bytes as
+secret that they make public, the checks of the helpers given secrets are made once more from
+the start with them known.  Bytes copied from memory that may hold secrets (secret memory, or memory this function
 or a call it gave secrets to stored secrets in, its local objects included) count as secret.
 Any other call given secrets (a callee that stores one in a public object or through a pointer
 it loaded, a function whose code is not here, `memcpy` copying secret bytes with no bound on

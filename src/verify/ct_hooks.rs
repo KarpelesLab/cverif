@@ -387,7 +387,9 @@ pub(super) fn ct_event(
         // code, the routine is an unknown function like any other.)
         let code = library_code(job.image, job.env, routine);
         let mem = crate::ct::mem_policy(name).is_some();
-        let (policy, is_ct) = if mem && !code && !library_meaning(job, routine) {
+        // (Whether the routine's meaning is taken: its code is here, or it is given.)
+        let meant = !mem || code || library_meaning(job, routine);
+        let (policy, is_ct) = if !meant {
             (vec![Arg::Public; vals.len()], false)
         } else {
             if mem && !code {
@@ -401,6 +403,14 @@ pub(super) fn ct_event(
             ct.memory_to(m.at, name);
         }
         if let Some((dest, w)) = write {
+            // (A memory routine whose meaning is taken writes every byte of its length, which
+            // the source's range of a constant length says: see `ct::Checker::wrote`.)
+            if meant
+                && let (Some(&d), Some((_, len))) = (vals.get(dest), ev.range)
+                && let Some(n) = ctx.tm.as_const(len)
+            {
+                ct.wrote(ctx, d, n.min(u32::MAX as u64) as u32);
+            }
             // What a memory routine leaves behind is what it stores (and what it read, in
             // registers): bytes copied from where secrets may be, a secret fill byte.
             // Zeros, a public fill byte and public bytes copied leave nothing secret, the
@@ -499,6 +509,11 @@ pub(super) fn ct_event(
     // memory is secret (see `ct::Checker::secret_store_to`).  It stored them through those
     // arguments itself, as far as its own callers are concerned.
     let behind = spec.dirty_params(name);
+    // (The words the callee writes on every path that returns: written by this function, as
+    // far as its own callers are concerned, see `ct::Checker::wrote_callee`.)
+    if body.is_some() {
+        ct.wrote_callee(ctx, name, &vals);
+    }
     // (Into memory this function declares public, such a store is a violation, as a store of
     // its own there is: see `ct::Checker::store_declared_public`.)
     for &i in &behind {
@@ -506,6 +521,16 @@ pub(super) fn ct_event(
             ct.copy_into_declared_public(ctx, v, m.at, name);
         }
     }
+    // (By argument: the words behind it the callee writes on every path that returns.)
+    let written: Vec<u64> = (0..vals.len())
+        .map(|i| {
+            if body.is_some() {
+                ct.written_at(ctx, name, i, vals[i])
+            } else {
+                0
+            }
+        })
+        .collect();
     let mut world = false;
     // (Where the callee may have stored secrets, when its extent says: the places, from the
     // address each argument holds, see `ct::Checker::dirty_extents`.)
@@ -565,7 +590,7 @@ pub(super) fn ct_event(
         // stored secrets, or where the object held one at the call; the rest holds what it
         // held, or what the callee stored there, public.  See `local_secret_bytes`.)
         for (k, obj) in ev.escaped.iter().enumerate() {
-            let secret = local_secret_bytes(ctx, ct, ev, obj, &behind, &pointees, &extents);
+            let secret = local_secret_bytes(ctx, ct, ev, name, obj, &behind, &pointees, &extents, &written);
             for p in &contents[k] {
                 if secret
                     .as_ref()
@@ -587,6 +612,27 @@ pub(super) fn ct_event(
         if world {
             ct.world_secret_from(ctx, ev.epoch + 1);
         } else {
+            // (The words the callee gives a public value to, behind each argument that does
+            // not point to memory this call marks secret: those it writes on every path that
+            // returns, but the words of its extent there.  See `ct::Checker::fresh_from`.)
+            let mut fresh: Vec<(T, u32)> = Vec::new();
+            for (i, &w) in written.iter().enumerate() {
+                if w == 0 || pointees.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let w = if behind.contains(&i) {
+                    match spec.dirty_extent(name, i) {
+                        Some(e) => w & !e,
+                        None => 0,
+                    }
+                } else {
+                    w
+                };
+                for (off, n) in crate::ct::word_runs_of(w) {
+                    fresh.push((ctx.tm.add_const(vals[i], off as u64), n));
+                }
+            }
+            ct.fresh_from(ctx, ev.epoch + 1, name, &fresh);
             ct.secret_places_from(ctx, ev.epoch + 1, &places);
         }
     } else {
@@ -600,7 +646,8 @@ pub(super) fn ct_event(
 /// (`pointees`: those this call marks as pointing to secret memory; `extents`: for each of
 /// the others, the words behind it where the callee may store secrets, see
 /// `ct::Checker::dirty_extents`, and whether the argument is built of a pointer parameter of
-/// this function); `None` for every byte.
+/// this function); `None` for every byte.  `written`: by argument, the words behind it the
+/// callee writes on every path that returns (see `ct::Checker::written_words`).
 ///
 /// Soundness.  The callee is checked, for (a superset of) what this call gives it, to store
 /// values that depend on the secrets nowhere but behind those parameters, and behind each
@@ -612,53 +659,83 @@ pub(super) fn ct_event(
 /// value).  Any other argument may point into the object: every byte is secret, and so it
 /// is where the words have no bound.  Any other byte holds after the call what it held at
 /// the call, or a value the callee stored that depends on nothing but what it treats as
-/// public, which this function treats as public too: it is secret only where the object
-/// held, at the call, a value that depends on the secrets or bytes the source left
-/// indeterminate (whatever the binary held there, perhaps an earlier secret).
+/// public, which this function treats as public too.  A byte of the words the callee writes
+/// on every path that returns, from such an argument, holds such a value (or one of its
+/// extent, secret above): it is public, whatever it held at the call (the result rests on
+/// the callee's check, `assumed_written`).  Any other byte is secret where the object held,
+/// at the call, a value that depends on the secrets, or bytes the source left indeterminate
+/// (whatever the binary held there, perhaps an earlier secret).
+#[allow(clippy::too_many_arguments)]
 fn local_secret_bytes(
     ctx: &mut Ctx,
     ct: &mut Checker,
     ev: &Event,
+    callee: &str,
     obj: &crate::sym::Escaped,
     behind: &[usize],
     pointees: &[bool],
     extents: &[(usize, Option<u64>, bool)],
+    written: &[u64],
 ) -> Option<BTreeSet<u32>> {
     if obj.dynamic.is_some() {
         return None;
     }
+    // (The offset into `obj` an argument points to, where it is the object's base plus a
+    // constant on the source's side; `Err(())` where it may point into it at an offset not
+    // known; `Ok(None)` where it points into another object.)
+    let offset = |ctx: &Ctx, i: usize| -> Result<Option<u32>, ()> {
+        let c = ev.args.get(i).ok_or(())?.0;
+        let (terms, k) = ctx.tm.linear(c);
+        match terms[..] {
+            [(t, 1)] if ev.escaped.iter().any(|o| o.base == t) => Ok((t == obj.base).then_some(k as u32)),
+            _ => Err(()),
+        }
+    };
     let mut secret = BTreeSet::new();
     for &i in behind {
         if pointees.get(i).copied().unwrap_or(false) {
             continue;
         }
         let &(_, w, param) = extents.iter().find(|e| e.0 == i)?;
-        let c = ev.args.get(i)?.0;
-        let (terms, k) = ctx.tm.linear(c);
-        let base = match terms[..] {
-            [(t, 1)] if ev.escaped.iter().any(|o| o.base == t) => t,
-            _ if param => continue,
-            _ => return None,
+        let k = match offset(ctx, i) {
+            Ok(Some(k)) => k,
+            Ok(None) => continue,
+            Err(()) if param => continue,
+            Err(()) => return None,
         };
-        if base != obj.base {
-            continue;
-        }
-        let k = k as u32;
         for (off, n) in crate::ct::word_runs_of(w?) {
             secret.extend((0..n).map(|b| k.wrapping_add(off + b)));
         }
     }
+    // (The bytes the callee gives a value to, on every path that returns.)
+    let mut given = BTreeSet::new();
+    for (i, &w) in written.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let Ok(Some(k)) = offset(ctx, i) else { continue };
+        for (off, n) in crate::ct::word_runs_of(w) {
+            given.extend((0..n).map(|b| k.wrapping_add(off + b)));
+        }
+    }
     // (What the object held at the call: every byte covered by a value that depends on no
-    // secret, or secret.)
-    let mut known = BTreeSet::new();
+    // secret, or written by the callee, or secret.)
+    let (mut public, mut held) = (BTreeSet::new(), BTreeSet::new());
     for &(off, size, v) in &obj.pre {
         let bytes = off..off + size as u32;
         match v {
-            Some(v) if !ct.mentions(ctx, v) => known.extend(bytes),
-            _ => secret.extend(bytes),
+            Some(v) if !ct.mentions(ctx, v) => public.extend(bytes),
+            _ => held.extend(bytes),
         }
     }
-    secret.extend((0..obj.size).filter(|b| !known.contains(b)));
+    let held_only: Vec<u32> = (0..obj.size.max(held.last().map_or(0, |&b| b + 1)))
+        .filter(|b| !given.contains(b) && (held.contains(b) || !public.contains(b)))
+        .collect();
+    // (Bytes the callee's written words, were they known, could make public.)
+    if held_only.iter().any(|b| !secret.contains(b)) {
+        ct.wants_written.insert(callee.to_string());
+    }
+    secret.extend(held_only);
     Some(secret)
 }
 
@@ -670,6 +747,9 @@ fn local_secret_bytes(
 pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine, ret: Option<T>) {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
+    // (Before anything about the value: the words a path writes count for every path that
+    // returns, see `ct::Checker::return_written`.)
+    ct.return_written(ctx);
     let Some(v) = ret else { return };
     let got = if job.result_unused || matches!(p.ty(f.ty.ret), Type::Record(_)) {
         None
@@ -757,6 +837,11 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         dirty: c.dirty,
         dirty_params: c.dirty_params.iter().copied().collect(),
         dirty_extents: c.dirty_extents.iter().map(|(&i, &w)| (i, w)).collect(),
+        written: (c.written_words.iter())
+            .filter_map(|(&i, &(w, nonnull))| w.filter(|&w| w != 0).map(|w| (i, w, nonnull)))
+            .collect(),
+        assumed_written: c.assumed_written.iter().cloned().collect(),
+        wants_written: c.wants_written.iter().cloned().collect(),
         fatal: c.fatal.iter().cloned().collect(),
         assumed_clean: c.assumed_clean.iter().cloned().collect(),
         public_return: !c.ret_secret,
@@ -1170,6 +1255,18 @@ pub(super) fn ct_auto(
     let mut dirty: HashSet<String> = HashSet::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut dext: HashMap<String, BTreeMap<usize, Option<u64>>> = HashMap::new();
+    let mut wr: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
+    // (What the restart below starts from: the results of the first run, the words found.)
+    let mut seed: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
+    let mut restarted = false;
+    let first: Vec<FuncOutcome> = (outs.iter())
+        .map(|o| FuncOutcome {
+            report: o.report.clone(),
+            cov: o.cov.clone(),
+            bytes: o.bytes.clone(),
+        })
+        .collect();
+    let (first_fids, first_ats) = (fids.clone(), ats.clone());
     let mut secret_ret: HashSet<String> = HashSet::new();
     let mut tried: HashSet<String> = HashSet::new();
     let mut cur = spec.clone();
@@ -1230,24 +1327,110 @@ pub(super) fn ct_auto(
                     .map(|(n, _)| n),
             )
             .collect();
+        // The words the others write behind their pointer parameters on every path that
+        // returns (see `ct::Checker::written_words`): only from a check whose claim is
+        // proved (every path explored), the words every copy of the function writes.  Unlike
+        // the sets above these may shrink as well as grow: a result that took one of them is
+        // checked again whenever it changes, either way, so that in the end every result
+        // took words its callee's last check found.
+        // (A function with no check of its own in this run keeps what an earlier run of the
+        // fixed point found, `seed`: see the restart below.)
+        let mut more_wr = seed.clone();
+        for o in outs.iter().filter(|o| o.report.constant_time.is_some()) {
+            more_wr.remove(base(&o.report.name));
+        }
+        let mut no_wr: HashSet<String> = HashSet::new();
+        for o in outs.iter() {
+            let n = base(&o.report.name);
+            match o.report.constant_time.as_ref() {
+                None => {}
+                Some(c) if c.claim == "proved" && !c.written.is_empty() && !no_wr.contains(n) => {
+                    let w: BTreeMap<usize, (u64, bool)> = c.written.iter().map(|&(i, m, z)| (i, (m, z))).collect();
+                    match more_wr.get_mut(n) {
+                        None => {
+                            more_wr.insert(n.to_string(), w);
+                        }
+                        Some(have) => have.retain(|i, (m, z)| {
+                            let (wm, wz) = w.get(i).copied().unwrap_or((0, false));
+                            *m &= wm;
+                            *z |= wz;
+                            *m != 0
+                        }),
+                    }
+                }
+                _ => {
+                    no_wr.insert(n.to_string());
+                    more_wr.remove(n);
+                }
+            }
+        }
+        more_wr.retain(|_, w| !w.is_empty());
+        let changed_wr: HashSet<&String> = (more_wr.keys().chain(wr.keys()))
+            .filter(|n| more_wr.get(*n) != wr.get(*n))
+            .collect();
         // Results that took one of them not to: checked again.
         let again: Vec<usize> = (0..outs.len())
             .filter(|&i| {
                 (outs[i].report.constant_time.iter()).any(|c| {
                     (c.assumed_clean.iter()).any(|n| more.contains(n) || changed.contains(n))
                         || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
+                        || c.assumed_written.iter().any(|n| changed_wr.contains(n))
                 })
             })
             .collect();
-        if grow.is_empty() && again.is_empty() && more == dirty && changed.is_empty() && more_ret == secret_ret {
-            break;
-        }
+        let mut restart_jobs: Vec<(u32, Option<u32>)> = Vec::new();
+        let (grow, again) = if grow.is_empty()
+            && again.is_empty()
+            && more == dirty
+            && changed.is_empty()
+            && more_ret == secret_ret
+            && changed_wr.is_empty()
+        {
+            // Settled.  Where a check took bytes of a local object as secret after a call
+            // only for want of the words the callee writes, known now (`wants_written`), the
+            // fixed point is made once more from the start with them known: what such a check
+            // gave its callees, and what their checks found in turn, only ever grows (`extra`
+            // and the sets above), so a later check of the caller alone could not take it
+            // back.  The words found are kept (`seed`): each was found by a check of every
+            // path of its function, whatever that function was given, and holds in any run.
+            let wants = |c: &Outcome| c.wants_written.iter().any(|n| wr.contains_key(n));
+            if restarted || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants)) {
+                break;
+            }
+            restarted = true;
+            rounds = 0;
+            seed = wr.clone();
+            outs.clear();
+            outs.extend(first.iter().map(|o| FuncOutcome {
+                report: o.report.clone(),
+                cov: o.cov.clone(),
+                bytes: o.bytes.clone(),
+            }));
+            *fids = first_fids.clone();
+            *ats = first_ats.clone();
+            extra.clear();
+            tried.clear();
+            more = HashSet::new();
+            more_params = HashMap::new();
+            more_ext = HashMap::new();
+            more_ret = HashSet::new();
+            // (Every function checked in the first run, the marked ones, checked again with
+            // the words known: what their checks give their callees is where the rest starts.)
+            restart_jobs = (0..outs.len())
+                .filter(|&i| outs[i].report.constant_time.is_some())
+                .map(|i| (fids[i], ats[i]))
+                .collect();
+            (Vec::new(), Vec::new())
+        } else {
+            (grow, again)
+        };
         rounds += 1;
         if rounds > ROUNDS {
             for o in outs.iter_mut() {
                 let Some(c) = &mut o.report.constant_time else { continue };
                 let open = c.assumed_clean.iter().any(|n| more.contains(n))
                     || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
+                    || c.assumed_written.iter().any(|n| changed_wr.contains(n))
                     || (c.needs.iter()).any(|(n, d)| !cur.marked(n).is_some_and(|h| h.covers(d)));
                 if open && !matches!(o.report.status, Status::Mismatch(_) | Status::CtViolation(_)) {
                     c.claim = "inconclusive";
@@ -1261,6 +1444,7 @@ pub(super) fn ct_auto(
         dparams = more_params;
         dext = more_ext;
         secret_ret = more_ret;
+        wr = more_wr;
         for n in &grow {
             extra.entry(n.clone()).or_default().union(&want[n]);
             tried.insert(n.clone());
@@ -1268,6 +1452,7 @@ pub(super) fn ct_auto(
         cur = std::sync::Arc::new(
             (spec.with_callees(&extra).with_dirty(&dirty).with_dirty_params(&dparams))
                 .with_dirty_extents(&dext)
+                .with_written(&wr)
                 .with_secret_ret(&secret_ret),
         );
         let with = Options {
@@ -1275,6 +1460,7 @@ pub(super) fn ct_auto(
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
+        jobs.extend(restart_jobs);
         for n in &grow {
             let Some(fid) = body_of(prog, env, n) else {
                 continue;

@@ -2940,6 +2940,7 @@ impl Machine {
             let mut ct = ct.borrow_mut();
             ct.store_declared_public(ctx, addr, size as u32, val, self.pc);
             ct.stored(ctx, addr, val);
+            ct.wrote(ctx, addr, size as u32);
         }
         ctx.mem_write(&mut self.mem, addr, size, val);
     }

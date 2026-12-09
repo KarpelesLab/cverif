@@ -1670,6 +1670,76 @@ fn extent_clang() {
     extent(CLANG);
 }
 
+// ----- the words a helper writes (`ct_written.c`) ---------------------------------------------
+
+/// A local object the source leaves indeterminate, given to a helper that is given secrets
+/// (#74, trezor-crypto's `hmac_sha256` and its local context): after the call the words the
+/// helper writes on every path that returns are public, but those it may make secret, so the
+/// next helper may branch on the count the first one set, and on the address of the object;
+/// and a helper that writes a word of its caller's memory gives it a public value where the
+/// caller had stored a secret.  The mutants (`leak_*`) read a word that is secret: written
+/// with a secret, written on one path only (elsewhere the stack's old contents, perhaps an
+/// earlier secret), or not written at all where the pointer may be null.  They stay
+/// violations, never PROVED.
+fn written(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_written.c");
+    let mut bad = Vec::new();
+    for level in ["-O1", "-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile_with(&src, "cortex-m3", level, &[]).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        for f in &r.funcs {
+            let n = f.name.as_str();
+            let line = format!("{tag}: {} {n} [{}]: {}", f.status.label(), claim(f), f.status.detail());
+            let mutant = n == "h_peek_pad"
+                || n.ends_with("_a")
+                || n.ends_with("_b")
+                || n.ends_with("_c")
+                || n.ends_with("_d")
+                || n.ends_with("_e");
+            if n.starts_with("leak_") {
+                if !matches!(&f.status, Status::CtViolation(_)) || claim(f) == "proved" {
+                    bad.push(format!("  expected a violation: {line}"));
+                }
+            } else if !mutant
+                && (n.starts_with("ct_") || n.starts_with("h_"))
+                && !(f.status == Status::Proved && (claim(f) == "proved" || claim(f) == "none"))
+            {
+                bad.push(format!("  expected constant time: {line}"));
+            }
+        }
+        for want in [
+            "ct_local",
+            "ct_addr",
+            "ct_rewritten",
+            "h_update",
+            "h_addr",
+            "h_peek_count",
+            "h_update_r",
+            "leak_null",
+            "leak_stale",
+        ] {
+            if !r.funcs.iter().any(|f| f.name == want) {
+                bad.push(format!("  {tag}: {want} was not verified"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn written_gcc() {
+    written(GCC);
+}
+
+#[test]
+fn written_clang() {
+    written(CLANG);
+}
+
 // ----- what a loop step takes as secret (`ct_loopstate.c`) ------------------------------------
 
 /// A loop step starts from what was secret at the arrivals at the loop head: a secret that

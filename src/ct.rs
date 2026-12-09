@@ -335,6 +335,9 @@ pub const PUBLIC_WORDS: u32 = 64;
 /// tracks, word by word: below this many bytes.
 pub const EXTENT_BYTES: u32 = 4 * PUBLIC_WORDS;
 
+/// Most writes a path keeps for [`Checker::written_words`] (see [`Checker::wrote`]).
+const MAX_WRITTEN: usize = 4096;
+
 /// What a program marks, located in the image.
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -359,6 +362,11 @@ pub struct Spec {
     /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
     /// where no bound is known.  A parameter of `dirty_params` missing here has none.
     dirty_extents: HashMap<String, BTreeMap<usize, Option<u64>>>,
+    /// Functions with code in the image whose check found words behind pointer parameters
+    /// that every path that returns writes (see [`Checker::written_words`]): by position, a
+    /// mask of the 4-byte words from the address the parameter holds on, and whether that is
+    /// only for an argument that is not null.  A function missing here is taken to write none.
+    written: HashMap<String, BTreeMap<usize, (u64, bool)>>,
     /// Functions with code in the image whose return value may depend on the secrets they are
     /// given (see [`Checker::returned`]); the others are taken to return a public value until
     /// their check says otherwise (see [`Spec::returns_public`]).
@@ -1005,6 +1013,7 @@ impl Spec {
             dirty: HashSet::new(),
             dirty_params: HashMap::new(),
             dirty_extents: HashMap::new(),
+            written: HashMap::new(),
             secret_ret: HashSet::new(),
             bodies: None,
             objects,
@@ -1112,6 +1121,28 @@ impl Spec {
                 join_extent(have, i, w);
             }
         }
+        s
+    }
+
+    /// The words behind its pointer parameter `i` that a call to `name` writes on every path
+    /// that returns (see [`Checker::written_words`]), as a mask (0 where none is known), and
+    /// whether that is only where the argument is not null.
+    pub fn written_words(&self, name: &str, i: usize) -> (u64, bool) {
+        self.written
+            .get(name)
+            .and_then(|w| w.get(&i))
+            .copied()
+            .unwrap_or((0, false))
+    }
+
+    /// The same, with the functions of `written` taken to write those words behind their
+    /// pointer parameters on every path that returns (see [`Spec::written_words`]), and no
+    /// other function any.  (Unlike the extents, these may shrink from one check to the
+    /// next: every result that took one is checked again when it changes, see
+    /// `verify::ct_hooks::ct_auto`.)
+    pub fn with_written(&self, written: &HashMap<String, BTreeMap<usize, (u64, bool)>>) -> Spec {
+        let mut s = self.clone();
+        s.written = written.clone();
         s
     }
 
@@ -1260,6 +1291,12 @@ impl Spec {
             dirty: false,
             dirty_params: BTreeSet::new(),
             dirty_extents: BTreeMap::new(),
+            written: Vec::new(),
+            written_words: BTreeMap::new(),
+            assumed_written: BTreeSet::new(),
+            wants_written: BTreeSet::new(),
+            fresh: Vec::new(),
+            world_events: Vec::new(),
             base_params: HashMap::new(),
             last_pointees: Vec::new(),
             fatal: BTreeSet::new(),
@@ -1494,7 +1531,16 @@ fn enclose(ctx: &mut Ctx, addr: T, base: T, size: T, limit: u64) -> Option<(u64,
     }
     let bd = bound(ctx, d, limit)?;
     let bs = bound(ctx, size, limit)?;
-    let hi = k + bd + bs;
+    let mut hi = k + bd + bs;
+    // (Tighter where the sum has a bound of its own, as when the size is what is left of a
+    // buffer past the offset: `d + size`, both at most `limit`, does not wrap around, and
+    // the last byte is at `k + d + size - 1`.)
+    if bd > 0 && bs > 0 && ctx.tm.width(size) == 32 {
+        let sum = ctx.tm.add(d, size);
+        if let Some(b) = bound(ctx, sum, bd + bs) {
+            hi = hi.min(k + b);
+        }
+    }
     (hi <= limit).then_some((k, hi))
 }
 
@@ -1675,6 +1721,36 @@ pub struct Checker {
     /// [`Checker::secret_store_sized`]).  A caller uses it to know which bytes a call may have
     /// made secret: only those (see `verify::ct_hooks::ct_event`).
     pub dirty_extents: BTreeMap<usize, Option<u64>>,
+    /// The bytes this path has written so far, for certain: (address, count).  Kept for
+    /// [`Checker::written_words`], from the start of the path or segment (see
+    /// [`Checker::wrote`]).
+    written: Vec<(T, u32)>,
+    /// Behind each pointer parameter (by position), the 4-byte words from the address it holds
+    /// on (bit `j`: bytes `4j` to `4j + 3`, offsets below [`EXTENT_BYTES`]) that every path
+    /// that returns has written (see [`Checker::return_written`]; `None` before the first
+    /// return that constrains them), and whether a path on which the parameter is null was
+    /// left out (the words then hold for an argument that is not null only).  A caller uses
+    /// it to know which bytes of a local object a call gave a value to (see
+    /// `verify::ct_hooks::local_secret_bytes`).
+    pub written_words: BTreeMap<usize, (Option<u64>, bool)>,
+    /// Callees whose [`Checker::written_words`] the result took (see [`Spec::written_words`]):
+    /// it rests on their checks saying so.
+    pub assumed_written: BTreeSet<String>,
+    /// Callees given a local object of which some bytes were secret at the call only for
+    /// holding a secret or an indeterminate value there, outside the words the callee may
+    /// make secret (see `verify::ct_hooks::local_secret_bytes`), or callees that write words
+    /// of memory where it may hold secrets (see [`Checker::fresh_from`]): the words the callee
+    /// writes would make (or made) those public, and a check made before they were known is
+    /// made again with them (see `verify::ct_hooks::ct_auto`).
+    pub wants_written: BTreeSet<String>,
+    /// Places of memory a callee gave values that depend on no secret, on this path: (snapshot,
+    /// address, size, the number of places of `footprint` recorded before), from the snapshot
+    /// after the call on (see [`Checker::fresh_from`]).
+    fresh: Vec<(u32, T, u32, usize)>,
+    /// The snapshots from which all of memory became secret on this path (each lowering of
+    /// `from`, or not): a place of `fresh` holds only where none is between its snapshot and
+    /// the one a load reads.
+    world_events: Vec<u32>,
     /// The parameter (position) each symbol of `bases` stands for.
     base_params: HashMap<T, usize>,
     /// What the last [`Checker::call_body_public`] marked as pointing to secret memory, by argument.
@@ -2195,21 +2271,28 @@ impl Checker {
                 return false;
             }
         }
-        if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+        // (Bytes a callee gave a value to, public, since the snapshot of `fresh`: see
+        // `Checker::fresh_from`.  Memory secret as a whole before that, and the secret
+        // places recorded before it, no longer hold there.)
+        let fresh = self.fresh_at(ctx, m, a, size);
+        if fresh.is_none() && (self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f)) {
             return true;
         }
         // (Checked with all of memory secret: but the words its callers show to be public,
         // in any snapshot of memory, see `Checker::entry_public_at`; the places of `footprint`
         // below are secret all the same.)
-        if self.entry_world && !self.entry_public_at(ctx, m, a, size) {
+        if fresh.is_none() && self.entry_world && !self.entry_public_at(ctx, m, a, size) {
             return true;
         }
         if self.meets_entry_places(ctx, a, size) {
             return true;
         }
-        if (self.footprint.iter().enumerate())
-            .any(|(i, &(from, w, n))| m >= from && !apart.contains(&i) && !Self::apart(ctx, (a, size), (w, n)))
-        {
+        if (self.footprint.iter().enumerate()).any(|(i, &(from, w, n))| {
+            m >= from
+                && fresh.is_none_or(|(_, k)| i >= k)
+                && !apart.contains(&i)
+                && !Self::apart(ctx, (a, size), (w, n))
+        }) {
             return true;
         }
         if self.mentions_base(ctx, a) {
@@ -3457,6 +3540,186 @@ impl Checker {
         self.fail(reason, at, "any input".into(), None);
     }
 
+    /// The path writes the `n` bytes from `addr` on, for certain: a store of the function's
+    /// own, a memory routine's fill or copy of a known length, or the words a callee writes
+    /// on every path that returns (see [`Checker::wrote_callee`]).  Not inside an arm of a
+    /// region whose arms are merged (`Ctx::guards`), where the store is made under the arm's
+    /// condition only.  (At most [`MAX_WRITTEN`] of them are kept: past that, a write is
+    /// forgotten, which only makes fewer words written.)
+    pub fn wrote(&mut self, ctx: &Ctx, addr: T, n: u32) {
+        if n == 0 || !ctx.guards.is_empty() || self.written.len() >= MAX_WRITTEN || ctx.tm.width(addr) != 32 {
+            return;
+        }
+        self.written.push((addr, n));
+    }
+
+    /// A call to `callee` (whose code is checked here) with arguments `args` returned: the
+    /// words it writes behind its pointer parameters on every path that returns (see
+    /// [`Spec::written_words`]) are written, from the addresses the arguments hold.  The
+    /// result rests on the callee's check saying so: the callee is one it rests on already
+    /// (a call given secrets), and `assumed_written` names it, so that the result is checked
+    /// again whenever what the callee's check finds changes.
+    pub fn wrote_callee(&mut self, ctx: &mut Ctx, callee: &str, args: &[T]) {
+        for (i, &v) in args.iter().enumerate() {
+            let w = self.written_at(ctx, callee, i, v);
+            for (off, n) in word_runs_of(w) {
+                let a = ctx.tm.add_const(v, off as u64);
+                self.wrote(ctx, a, n);
+            }
+        }
+        // (Named whether or not it writes any: a result that took none is checked again
+        // when the callee's check finds some, which only makes it more precise.)
+        self.assumed_written.insert(callee.to_string());
+    }
+
+    /// The words a call to `callee` writes behind argument `i`, which holds `v` (see
+    /// [`Spec::written_words`]), as a mask: none where they hold only for an argument that is
+    /// not null and the path condition does not show `v` is not.
+    pub fn written_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T) -> u64 {
+        let (w, nonnull) = self.spec.written_words(callee, i);
+        if w == 0 || ctx.tm.width(v) != 32 {
+            return 0;
+        }
+        if nonnull {
+            let zero = ctx.tm.konst(32, 0);
+            let ne = ctx.tm.ne(v, zero);
+            if !ctx.tm.is_true(ne) && !ctx.implied_briefly(ne) {
+                return 0;
+            }
+        }
+        w
+    }
+
+    /// The path returns: behind each pointer parameter, keep in [`Checker::written_words`]
+    /// only the words this path has written as well.
+    ///
+    /// Soundness.  Every byte in [`Checker::written`] was written on this path, from its start
+    /// (a path from the entry, see [`Checker::begin_entry`]; a segment that starts elsewhere
+    /// starts with none, see [`Checker::begin_path`]): by a store of the function's own made
+    /// unconditionally on the path (not under the guard of a merged region), by a memory
+    /// routine that writes every byte of its length (`mem_write`), or by a callee that writes
+    /// those bytes on every path that returns, as its check found.  A byte at the address of
+    /// a pointer parameter (its symbol at the entry) plus a constant is that byte of its
+    /// memory, whatever the parameter's value.  Each word kept was written on every path
+    /// that returns and was explored, but those whose path condition shows the parameter is
+    /// null, which a call with an argument that is not null does not take (it is then
+    /// recorded that the words hold for such a call only); where some path was not explored,
+    /// the claim is not proved, and the words are not given to callers (see
+    /// `verify::ct_hooks::ct_auto`).
+    pub fn return_written(&mut self, ctx: &mut Ctx) {
+        let mut bytes: BTreeMap<usize, [bool; EXTENT_BYTES as usize]> = BTreeMap::new();
+        for &(a, n) in &self.written {
+            let (terms, k) = ctx.tm.linear(a);
+            let [(l, 1)] = terms[..] else { continue };
+            let Some(&i) = self.ptr_params.get(&l) else { continue };
+            let k = k as u32 as i32 as i64;
+            let b = bytes.entry(i).or_insert([false; EXTENT_BYTES as usize]);
+            for o in k.max(0)..(k + n as i64).min(EXTENT_BYTES as i64) {
+                b[o as usize] = true;
+            }
+        }
+        // (Ordered: each parameter asks the solver, in the order of its symbols.)
+        let mut params: BTreeMap<usize, Vec<T>> = BTreeMap::new();
+        for (&l, &i) in &self.ptr_params {
+            params.entry(i).or_default().push(l);
+        }
+        for (i, mut leaves) in params {
+            leaves.sort_unstable();
+            let zero = ctx.tm.konst(32, 0);
+            let null = leaves.iter().any(|&l| {
+                if ctx.tm.width(l) != 32 {
+                    return false;
+                }
+                let eq = ctx.tm.eq(l, zero);
+                ctx.tm.is_true(eq) || ctx.implied_briefly(eq)
+            });
+            let e = self.written_words.entry(i).or_insert((None, false));
+            if null {
+                e.1 = true;
+                continue;
+            }
+            let here = bytes.get(&i).map_or(0u64, |b| {
+                (0..PUBLIC_WORDS as usize)
+                    .filter(|&j| b[4 * j..4 * j + 4].iter().all(|&x| x))
+                    .fold(0u64, |m, j| m | (1 << j))
+            });
+            e.0 = Some(e.0.map_or(here, |w| w & here));
+        }
+    }
+
+    /// A call that leaves secrets in memory only at known places gave the bytes `places`
+    /// (address, size) values that depend on no secret: from snapshot `epoch` on, they are
+    /// public (see [`Checker::fresh_at`]), but where a place of `footprint` recorded from now
+    /// on meets them.  To be called after the places of the secrets stored before the call
+    /// are recorded (see [`Checker::keep_secret_stores`]), and before those of the call's
+    /// own extents (see [`Checker::secret_places_from`]).
+    ///
+    /// Soundness.  The callee writes those bytes on every path that returns (see
+    /// [`Checker::written_words`]; each place is of words behind an argument the callee
+    /// writes, the argument not null where that matters), outside the words of its extent
+    /// behind that argument: values that depend on nothing but what it treats as public,
+    /// which this function treats as public too (see [`Checker::clean_results`]).  What
+    /// memory held there before the call, a secret this function stored or memory secret as
+    /// a whole, is overwritten.  A byte the callee may also have written through another
+    /// argument that points to the same memory is in a place of that argument's extent,
+    /// recorded after this, which the load counts as secret (as any place recorded later: a
+    /// later call that may leave secrets there); a call after which every byte may be secret
+    /// is a world event, after which the place no longer counts.  So in a snapshot from
+    /// `epoch` on, until such an event, each byte of a place holds what the callee wrote,
+    /// public, or what was written there since: by a store of this function (which the
+    /// memory term holds, not a load of the snapshot), or by a later call, public or at a
+    /// place recorded later.
+    pub fn fresh_from(&mut self, ctx: &mut Ctx, epoch: u32, callee: &str, places: &[(T, u32)]) {
+        if places.is_empty() {
+            return;
+        }
+        // (Where memory may hold secrets, the words may be ones it makes public: a check made
+        // before they were known is made again with them, see `Checker::wants_written`.)
+        if self.world_secret() || !self.footprint.is_empty() || !self.entry_places.is_empty() {
+            self.wants_written.insert(callee.to_string());
+        }
+        let k = self.footprint.len();
+        for &(a, n) in places {
+            if self.fresh.len() < MAX_WRITTEN && ctx.tm.width(a) == 32 {
+                self.fresh.push((epoch, a, n, k));
+            }
+        }
+        self.refresh(ctx);
+    }
+
+    /// Whether the `size` bytes at `a`, read from snapshot `m`, lie within a place of `fresh`
+    /// that still holds (no world event since, see [`Checker::world_events`], and no snapshot
+    /// secret as a whole between): the same symbolic part, constant offsets within the place.
+    /// The latest such place: its snapshot, and the number of places of `footprint` recorded
+    /// before it.
+    fn fresh_at(&self, ctx: &Ctx, m: u32, a: T, size: u32) -> Option<(u32, usize)> {
+        if self.fresh.is_empty() || ctx.tm.width(a) != 32 {
+            return None;
+        }
+        let (mut ta, ka) = ctx.tm.linear(a);
+        ta.sort_unstable();
+        let mut best: Option<(u32, usize)> = None;
+        for &(e, p, n, k) in &self.fresh {
+            if m < e
+                || self.world_events.iter().any(|&w| w >= e && w <= m)
+                || self.epochs.iter().any(|&x| x >= e && x <= m)
+            {
+                continue;
+            }
+            let (mut tp, kp) = ctx.tm.linear(p);
+            tp.sort_unstable();
+            if tp != ta {
+                continue;
+            }
+            // (The offset of `a` into the place, modulo 2^32.)
+            let d = (ka as u32).wrapping_sub(kp as u32) as u64;
+            if d + size as u64 <= n as u64 && best.is_none_or(|b| k > b.1 || (k == b.1 && e > b.0)) {
+                best = Some((e, k));
+            }
+        }
+        best
+    }
+
     /// The function stores `val` at `addr`.  A value that depends on the secrets stored
     /// anywhere but in a private object (its own frame and locals, dead once it returns)
     /// makes the function one that may leave secrets in memory for its callers.
@@ -3628,6 +3891,11 @@ impl Checker {
     /// A path or a segment of one starts.
     pub fn begin_path(&mut self) {
         self.failing = false;
+        // (A segment that starts from a state of the middle of a path, a loop step or a
+        // join, knows of no byte written before it: see `Checker::wrote`.)
+        self.written.clear();
+        self.fresh.clear();
+        self.world_events.clear();
     }
 
     /// A library routine that computes a value and stores nothing (`abs`, see
@@ -3737,6 +4005,7 @@ impl Checker {
         self.epochs.extend(havoc.iter().copied());
         if let Dest::Param(_) = kind {
             self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
+            self.world_events.push(epoch);
         }
         self.refresh(ctx);
         false
@@ -3843,6 +4112,7 @@ impl Checker {
     /// Every byte of memory is secret from snapshot `epoch` on.
     pub fn world_secret_from(&mut self, ctx: &mut Ctx, epoch: u32) {
         self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
+        self.world_events.push(epoch);
         self.refresh(ctx);
     }
 
@@ -3856,6 +4126,7 @@ impl Checker {
         }
         self.epochs.extend(havoc.iter().copied());
         self.from = Some(self.from.map_or(epoch, |f| f.min(epoch)));
+        self.world_events.push(epoch);
         self.refresh(ctx);
     }
 
@@ -3865,6 +4136,9 @@ impl Checker {
     pub fn begin_entry(&mut self, ctx: &mut Ctx) {
         self.provisional = false;
         self.failing = false;
+        self.written.clear();
+        self.fresh.clear();
+        self.world_events.clear();
         if self.secret != self.entry.0
             || self.epochs != self.entry.1
             || self.from != self.entry.2
@@ -3927,6 +4201,9 @@ impl Checker {
         self.provisional = true;
         self.failing = false;
         self.steps = true;
+        self.written.clear();
+        self.fresh.clear();
+        self.world_events.clear();
         let mut secret = self.entry.0.clone();
         secret.extend(start.secret.iter().copied());
         secret.extend(fresh.iter().copied());
@@ -4354,6 +4631,15 @@ pub struct Outcome {
     pub dirty_params: Vec<usize>,
     /// Where behind each of them (see [`Checker::dirty_extents`]).
     pub dirty_extents: Vec<(usize, Option<u64>)>,
+    /// The words behind pointer parameters that every path that returns writes (see
+    /// [`Checker::written_words`]), by position, and whether only for an argument that is
+    /// not null.
+    pub written: Vec<(usize, u64, bool)>,
+    /// Callees whose written words the result took (see [`Checker::assumed_written`]).
+    pub assumed_written: Vec<String>,
+    /// Callees whose written words would make bytes of a local object public (see
+    /// [`Checker::wants_written`]).
+    pub wants_written: Vec<String>,
     /// Functions declared not to return whose call may depend on the secrets (see
     /// [`Checker::fatal_condition`]): the claim is for the runs that do not end in them.
     pub fatal: Vec<String>,
