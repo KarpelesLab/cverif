@@ -151,6 +151,11 @@ pub struct Machine {
     /// though it does not fix its address: the condition that it is aligned (see
     /// `align_fault`), which the source's later accesses may yet promise.
     pub(crate) align_trap: Option<T>,
+    /// The path is a sample, run only to see where it goes (`verify::loops::joins`, the
+    /// steered search of `verify::loops::search`), from which nothing is concluded but where
+    /// to cut and what to guess: an access whose alignment the path does not decide is taken
+    /// to be aligned there, without a fork (see `align_fault`).
+    pub(crate) sampling: bool,
     /// Registers the code read before writing them since this machine started (bit per
     /// register), and those it has written.  Reads made outside the instruction semantics
     /// (arguments of a call, the result) are not recorded.
@@ -1126,6 +1131,7 @@ impl Machine {
             profile: Profile::ANY,
             trap_why: None,
             align_trap: None,
+            sampling: false,
             first_reads: std::cell::Cell::new(0),
             written: 0,
             mem: Mem::default(),
@@ -4121,8 +4127,19 @@ impl Machine {
                 let ok = ctx.tm.eq(low, zero);
                 if ctx.tm.is_true(ok) || known_fact(ctx, ok) || field_zero(ctx, low) {
                     true
+                } else if self.sampling {
+                    // (A sample proves nothing, and every guess it suggests is checked by
+                    // the base case and the step, on every path, where the access forks as
+                    // below.  Its misaligned way, a trap, ends the sample where it shows
+                    // nothing of the loops; the branch would also take one of the sample's
+                    // decisions, and so move every later decision of the pattern it follows
+                    // to another branch: the samples would no longer be those of the
+                    // function without the access.)
+                    true
                 } else {
                     ctx.fork_kind = 0;
+                    // (The trap ends the path at once: see `Ctx::uncounted`.)
+                    ctx.next_uncounted = true;
                     let r = ctx.branch(ok)?;
                     if std::env::var_os("CVERIF_DEBUG_ALIGN").is_some() {
                         eprintln!("align {:#x}: {} -> {r}", self.pc, ctx.tm.show(addr));

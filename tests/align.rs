@@ -206,3 +206,56 @@ fn compiled_accesses_are_proved() {
         }
     }
 }
+
+/// `loop.c`: a loop that reads two members of a structure at every iteration and calls
+/// through one, as MicroPython's `mp_vprintf` calls `print->print_strn(print->data, ...)`.
+/// At the loop's head the source has not read them yet on the first arrival, so that no
+/// fact at the head holds the pointer aligned: each iteration's access forks, and its
+/// misaligned way (a trap) is matched against the source's.  Hand-written ARMv6-M code with
+/// word loads: proved for the ordinary structure (the source's own reads promise the
+/// alignment), a difference for the packed one (they promise none; it was proved before the
+/// accesses could fault).  The compilers' code is proved for both.
+#[test]
+fn loop_accesses_on_armv6m() {
+    let check_loop = |image: &Image| {
+        let srcs = [corpus("loop.c")];
+        let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = 2;
+        verify(&prog, image, &opts)
+    };
+    let status = |r: &Report, name: &str| {
+        (r.funcs.iter())
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} not verified\n{}", describe(r)))
+            .status
+            .clone()
+    };
+    if let Some(image) = build(
+        "arm-none-eabi-gcc",
+        &["-mthumb", "-mcpu=cortex-m0"],
+        &corpus("loop_m0.s"),
+    ) {
+        let r = check_loop(&image);
+        assert_eq!(status(&r, "out_each"), Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(status(&r, "pout_each"), Status::Mismatch(m) if m.contains("traps") && m.contains("on ARMv6-M")),
+            "{}",
+            describe(&r)
+        );
+    }
+    for opt in ["-O0", "-Os", "-O2"] {
+        let Some(image) = build(
+            "arm-none-eabi-gcc",
+            &["-mthumb", "-mcpu=cortex-m0", opt],
+            &corpus("loop.c"),
+        ) else {
+            continue;
+        };
+        let r = check_loop(&image);
+        for name in ["out_each", "pout_each"] {
+            assert_eq!(status(&r, name), Status::Proved, "gcc {opt}: {name}\n{}", describe(&r));
+        }
+    }
+}

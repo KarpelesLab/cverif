@@ -484,6 +484,18 @@ pub struct Ctx {
     /// decisions each kind opened: a profile of where the paths of a function come from.
     pub fork_kind: usize,
     pub forks: [u32; FORK_KINDS.len()],
+    /// The branch about to be decided does not count towards `Limits::max_depth`
+    /// (`uncounted`); taken by the branch like `fork_kind`.
+    pub(crate) next_uncounted: bool,
+    /// Decisions of the path so far, up to `pos`, that do not count towards
+    /// `Limits::max_depth`: those of an access that may be misaligned (see
+    /// `thumb::exec::Machine::align_fault`), whose other way ends the binary's path at once
+    /// (a trap).  The limit is a measure of how far an exploration goes into the program's
+    /// own branches, and those it leaves deeper by one per such access: the same path, with
+    /// these decisions left out, is explored at the same depth as without them.  The count is
+    /// a function of the path's decisions (a replay counts the same), so that which paths
+    /// are cut short by the limit stays a function of the decisions too.
+    pub(crate) uncounted: usize,
     /// What is known of the source branch about to be decided: that merging could join its
     /// region (`c::exec::MERGEABLE`), or, under `CVERIF_DEBUG`, why not; and how many new
     /// decisions each kind opened.
@@ -695,6 +707,8 @@ impl Ctx {
             no_compare: false,
             fork_kind: 0,
             forks: [0; FORK_KINDS.len()],
+            next_uncounted: false,
+            uncounted: 0,
             profile: false,
             fork_why: None,
             fork_whys: std::collections::BTreeMap::new(),
@@ -909,6 +923,8 @@ impl Ctx {
         self.model_sat = None;
         self.bound.clear();
         self.pos = 0;
+        self.uncounted = 0;
+        self.next_uncounted = false;
         self.steps = 0;
         self.no_fork = 0;
         self.guards.clear();
@@ -2454,6 +2470,7 @@ impl Ctx {
 
     fn branch_inner(&mut self, cond: T) -> R<bool> {
         let kind = std::mem::take(&mut self.fork_kind);
+        let free = std::mem::take(&mut self.next_uncounted);
         let why = self.fork_why.take();
         let steer = self.steer.take();
         if let Some(c) = self.tm.as_const(cond) {
@@ -2479,7 +2496,7 @@ impl Ctx {
                     .filter(|_| self.pos >= self.steer_from)
                     .unwrap_or(self.decisions[self.pos])
             } else {
-                if self.decisions.len() >= self.limits.max_depth {
+                if !free && self.decisions.len().saturating_sub(self.uncounted) >= self.limits.max_depth {
                     return Err(Stop::Truncated(DEPTH_LIMIT.into()));
                 }
                 match steer.filter(|_| self.pos >= self.steer_from) {
@@ -2530,6 +2547,7 @@ impl Ctx {
                 self.decisions.push(d);
             }
             self.pos += 1;
+            self.uncounted += usize::from(free);
             self.pc.push(if d { cond } else { n });
             return Ok(d);
         }
@@ -2548,7 +2566,7 @@ impl Ctx {
             }
             self.decisions[self.pos]
         } else {
-            if self.decisions.len() >= self.limits.max_depth {
+            if !free && self.decisions.len().saturating_sub(self.uncounted) >= self.limits.max_depth {
                 return Err(Stop::Truncated(DEPTH_LIMIT.into()));
             }
             let d = steer.filter(|_| self.pos >= self.steer_from).unwrap_or(true);
@@ -2560,6 +2578,7 @@ impl Ctx {
             d
         };
         self.pos += 1;
+        self.uncounted += usize::from(free);
         self.pc.push(if d { cond } else { n });
         Ok(d)
     }

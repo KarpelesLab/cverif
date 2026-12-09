@@ -1411,7 +1411,11 @@ the solver is asked only about the rest. Where the binary makes the access
 before the source does (a load hoisted out of a loop, a loop unrolled by four),
 the source runs on from its loop head until it has made it; and the low bits of
 registers that the source's accesses hold aligned are guessed as facts of a
-loop head, which the base case and the step check like any other.
+loop head, which the base case and the step check like any other. The paths
+run only to choose cut points and guesses (samples, which prove nothing) take
+an access whose alignment they do not decide to be aligned, and the trapping
+way of an access does not count towards the limit of branches per path (it
+ends the path at once).
 
 ## Endless loops and functions that do not return
 

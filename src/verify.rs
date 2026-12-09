@@ -5953,6 +5953,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
     };
     m.set_core(ctx, job.image);
+    m.sampling = ctl.sample || ctx.no_compare;
     if let Some(a) = job.acyclic.get() {
         m.acyclic = a.clone();
     }
@@ -7110,7 +7111,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         c_cut = c_resume(ctx, &mut cx, b, upto)?.2;
                         more += 1;
                     }
-                    if ctx.implied(ok) {
+                    let undefined = ctx.implied(ok);
+                    if std::env::var_os("CVERIF_DEBUG_ALIGN").is_some() {
+                        eprintln!(
+                            "align trap at {:#x}: source at {:?} after {} events ({more} more arrivals), undefined {undefined}",
+                            m.resume_pc(),
+                            c_cut.map(crate::c::exec::point_parts),
+                            cx.events.len(),
+                        );
+                    }
+                    if undefined {
                         return Err(Stop::Undefined);
                     }
                 }
