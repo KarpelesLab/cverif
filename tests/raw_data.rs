@@ -80,13 +80,19 @@ fn link(dir: &Path, tag: &str, ld: &str, units: &[(&str, &str)]) -> Linked {
     std::fs::write(&script, ld).unwrap();
     let mut files = Vec::new();
     for (name, text) in units {
-        let f = dir.join(format!("{tag}-{name}"));
+        // (Under its own name, where `check` puts the sources it gives cverif: the compile
+        // unit names the file as those do.  Built at once, before another tag writes it.)
+        let sub = dir.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f = sub.join(name);
         std::fs::write(&f, text).unwrap();
         files.push(f);
     }
     let elf = dir.join(format!("{tag}.elf"));
+    // (-g: the ELF records its options; the raw images made from it record nothing.)
     run(Command::new(GCC)
         .args(FLAGS)
+        .arg("-g")
         .arg("-T")
         .arg(&script)
         .args(&files)
@@ -240,19 +246,23 @@ fn constant_object_at_address_zero() {
     ] {
         let r = check(image, &d, &sources);
         eprintln!("{what}:\n{}", describe(&r));
-        // (The store through `st.dst` is told apart from `st.dst` itself only by the
-        // compilers' aliasing rule beyond ISO C's effective types, which is no longer
-        // assumed: not_sure, the difference shown where only ISO C's rules hold.)
-        assert!(
-            matches!(status(&r, "write_words"), Status::Inconclusive(w) if w.starts_with(ALIASING_NOT_SURE)),
-            "{what}:\n{}",
-            describe(&r)
-        );
+        // The store through `st.dst` (a `uint32_t`) cannot reach `st.dst` itself (a pointer
+        // member of a declared object: C11 6.5p6-7), only `st.pad`.  The ELF records its
+        // options: proved.  A raw image records nothing: whether the build had strict
+        // aliasing is not known, and the binary relies on it: not_sure.
+        let s = status(&r, "write_words");
+        if what == "ELF" {
+            assert_eq!(*s, Status::Proved, "{what}:\n{}", describe(&r));
+        } else {
+            assert!(
+                matches!(s, Status::Inconclusive(w) if w.starts_with("not_sure: proved where")
+                    && w.contains("(-fno-strict-aliasing)")),
+                "{what}:\n{}",
+                describe(&r)
+            );
+        }
     }
 }
-
-/// The start of the reason of a function proved only under the compilers' aliasing rule.
-const ALIASING_NOT_SURE: &str = "not_sure: proved where accesses through incompatible types never meet (the compilers' aliasing rule beyond ISO C's effective types)";
 
 /// A value read through a pointer before a call that may change it must be read again
 /// after it.  The pointer's constant offset (4) lies in the constant table at address 0:

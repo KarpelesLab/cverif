@@ -3705,6 +3705,79 @@ fn member_of_class_at(p: &Program, r: u32, c: Class, lo: u32, hi: u32, depth: u3
         })
 }
 
+/// The places, in an object of type `ty`, of the members (scalars, in nested records and
+/// arrays) of class `c` and size `n`: (offset of the first, stride, how many).  None where
+/// that is not known (a bit-field, an array of unknown length, a member of another kind
+/// that could hold it, too many runs): the caller then assumes nothing of where in the
+/// object an access lies.
+fn scalar_places(p: &Program, ty: TypeId, c: Class, n: u32) -> Option<Vec<(u32, u32, u32)>> {
+    fn walk(
+        p: &Program,
+        ty: TypeId,
+        c: Class,
+        n: u32,
+        at: u32,
+        out: &mut Vec<(u32, u32, u32)>,
+        depth: u32,
+    ) -> Option<()> {
+        if depth > 16 || out.len() > 16 {
+            return None;
+        }
+        match p.ty(p.unqual(ty)) {
+            Type::Record(r) => {
+                for f in &p.records[*r as usize].fields {
+                    if f.bits.is_some() {
+                        return None;
+                    }
+                    walk(p, f.ty, c, n, at.checked_add(f.offset)?, out, depth + 1)?;
+                }
+                Some(())
+            }
+            Type::Array(e, Some(k)) => {
+                let es = p.size_of(*e)?;
+                if *k == 0 || es == 0 {
+                    return Some(());
+                }
+                match p.ty(p.unqual(*e)) {
+                    Type::Record(_) | Type::Array(..) => {
+                        if *k > 8 {
+                            return None;
+                        }
+                        for i in 0..*k {
+                            walk(p, *e, c, n, at.checked_add(i.checked_mul(es)?)?, out, depth + 1)?;
+                        }
+                        Some(())
+                    }
+                    _ => {
+                        let fc = class(p, *e);
+                        if fc == Class::Other {
+                            return None;
+                        }
+                        if fc == c && es == n {
+                            out.push((at, es, *k));
+                        }
+                        Some(())
+                    }
+                }
+            }
+            Type::Array(_, None) => None,
+            _ => {
+                let fc = class(p, ty);
+                if fc == Class::Other {
+                    return None;
+                }
+                if fc == c && p.size_of(ty) == Some(n) {
+                    out.push((at, n, 1));
+                }
+                Some(())
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(p, ty, c, n, 0, &mut out, 0)?;
+    (out.len() <= 16).then_some(out)
+}
+
 /// May an object declared with type `obj` be accessed, in whole or in part, through an lvalue
 /// of type `lv` (C11 6.5p7, the effective type of a declared object being its declared type)?
 /// Character lvalues may access anything; a structure or union may be accessed through the
@@ -5436,6 +5509,50 @@ impl<'a> CExec<'a> {
             if self.aliasing() == Aliasing::Compiler && !p.may_alias {
                 self.typed_rule(ctx);
                 return inside_or_apart(ctx, a, n, base, size, false, true);
+            }
+            return Ok(());
+        }
+        // A scalar access inside a declared object reaches a member of a type it may be
+        // read with (C11 6.5p6-7: a declared object's effective type is its declared type,
+        // and each of its members has its own): it lies at one of those members' places, or
+        // the object is apart.  (Where the places are not known, inside anywhere.)
+        if typed
+            && matches!(p.ty(p.unqual(gty)), Type::Record(_) | Type::Array(..))
+            && let c = class(p, lty)
+            && !matches!(c, Class::Char | Class::Other)
+            && let Some(at) = scalar_places(p, gty, c, n)
+        {
+            self.typed_rule(ctx);
+            let d = ctx.tm.sub(a, base);
+            let mut ok = {
+                let d2 = ctx.tm.sub(base, a);
+                let nn = ctx.tm.konst(32, n as u64);
+                let before = ctx.tm.ule(nn, d2);
+                let sz = ctx.tm.konst(32, size as u64);
+                let after = ctx.tm.ule(sz, d);
+                ctx.tm.and(before, after)
+            };
+            for (start, stride, count) in at {
+                let st = ctx.tm.konst(32, start as u64);
+                let rel = ctx.tm.sub(d, st);
+                let span = ctx.tm.konst(32, stride as u64 * (count as u64 - 1) + 1);
+                let inside = ctx.tm.ult(rel, span);
+                let here = if count > 1 && stride > 1 && stride.is_power_of_two() {
+                    let mask = ctx.tm.konst(32, stride as u64 - 1);
+                    let low = ctx.tm.and(rel, mask);
+                    let zero = ctx.tm.konst(32, 0);
+                    let aligned = ctx.tm.eq(low, zero);
+                    ctx.tm.and(inside, aligned)
+                } else if count > 1 {
+                    // (A stride that is no power of two: anywhere in the run, as before.)
+                    inside
+                } else {
+                    ctx.tm.eq(d, st)
+                };
+                ok = ctx.tm.or(ok, here);
+            }
+            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
             }
             return Ok(());
         }

@@ -482,3 +482,38 @@ fn recorded_wchar_size() {
         expect(&r, &["size", "wide"], ok, tag);
     }
 }
+
+const PLACES: &str = r#"
+#include <stdint.h>
+struct s { uint32_t *p; uint32_t pad; };
+struct s g;
+uint32_t f(uint32_t *q) {
+#if MUTANT
+    uint32_t v = g.pad; *q = 1; return v;
+#else
+    *q = 1; return g.pad;
+#endif
+}
+void h(const uint32_t *src, uint32_t n) {
+    if (n == 0) return;
+    do { *g.p = *src++; g.p++; } while (--n);
+}
+"#;
+
+/// A store of a `uint32_t` through a pointer may reach a declared object only at a member
+/// it may be read with (C11 6.5p6-7): `g.pad`, never the pointer `g.p`.  So `h`, whose
+/// loop GCC runs with `g.p` in a register (stored once, after it), is proved by ISO C's
+/// rules alone; and a binary of `f` that reads
+/// `g.pad` before the store (wrong where `q` is `&g.pad`) is a difference.
+#[test]
+fn a_store_reaches_a_declared_object_at_its_members_only() {
+    let src = write("places.c", PLACES);
+    let Some(good) = compile(&src, "places", &["-O2"]) else {
+        return;
+    };
+    let r = check(&good, &src, None).unwrap();
+    expect(&r, &["f", "h"], true, "places");
+    let bad = compile(&src, "places-mutant", &["-O2", "-DMUTANT=1"]).unwrap();
+    let r = check(&bad, &src, None).unwrap();
+    expect(&r, &["f"], false, "places, mutant");
+}
