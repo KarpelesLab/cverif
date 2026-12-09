@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/KarpelesLab/cverif/compare/v0.1.13...v0.1.14) - 2026-12-09
+
+### Fixed
+
+- *(c)* the build's command line given to cverif settles what the source means where it says: -fwrapv, -fsingle-precision-constant, -ffp-contract= and -f[no-]strict-aliasing
+- *(verify)* a function proved under one reading of an unrecorded build fact and bounded under the other is INCONCLUSIVE naming both, not BOUNDED naming neither
+- *(c)* GCC's strict aliasing and __FILE_NAME__ follow each unit's own recorded producer
+- *(stack)* a stack pointer moved in a function verified for one phase of its low bits is followed on the function's stack
+- *(stack)* a call forgets stores at unknown places and ranges of unknown contents below the stack pointer
+- *(stack)* bytes the stack pointer rises past are unknown once it comes back down over them
+
+### Testing
+
+- *(upy)* strict_aliasing_as_compilers_implement_it accepts GCC's strict aliasing where the units record GCC at -Os or -O2
+- the producer tests hold with a vendor's clang that records its command line
+
 ## [0.1.13](https://github.com/KarpelesLab/cverif/compare/v0.1.12...v0.1.13) - 2026-12-09
 
 ### Fixed
