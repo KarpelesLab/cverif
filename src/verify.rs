@@ -11326,7 +11326,11 @@ fn note_meaning(job: &Job, name: &str) {
 /// result that rests on it is PROVED only where every call it rests on is proved to pass
 /// blocks aligned so (`unproved_library`).  An alignment is proved here as an access's is
 /// (`Machine::align_fault`): from the low bits of the address the terms fix, or implied by
-/// the path's conditions and the source's conditions of definedness.  Anything else counts
+/// the path's conditions and the source's conditions of definedness that hold at the call:
+/// a condition the source recorded after an event or a volatile access the binary has not
+/// yet made (the call itself, where the source makes it) is held back (`Ctx::ub_held`), so
+/// an access the source makes only after the call, past a point where the program may
+/// stop, does not excuse a trap at the call.  Anything else counts
 /// as 1 (no alignment), which asks the routine to be proved for every block.
 fn note_call_align(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) {
     // (Nothing is noted for a name with no contract of a copy or a fill: a call by it is then

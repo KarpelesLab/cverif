@@ -1354,10 +1354,11 @@ fn routines_behind_tail_jumps_are_proved() {
 /// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it
 /// (not because of the names: `words.S` names nothing it relies on), and a caller rests on
 /// them PROVED only where its blocks are proved aligned: an object of the program, or a
-/// pointer the source accesses an `int` through.  A caller that only passes a parameter on
-/// (nothing promises it aligned), or an address one or two bytes into an object, is not
-/// proved; nor is any caller of a routine that clears a byte too many or copies the wrong
-/// bytes for some aligned blocks.
+/// pointer the source accesses an `int` through before the call.  A caller that only passes a
+/// parameter on (nothing promises it aligned), passes an address one or two bytes into an
+/// object, or reads an `int` through the pointer only after the call (which may trap first),
+/// is not proved; nor is any caller of a routine that clears a byte too many or copies the
+/// wrong bytes for some aligned blocks.
 #[test]
 fn word_routines_proved_for_aligned_blocks() {
     for cpu in ["cortex-m4", "cortex-m0plus"] {
@@ -1382,7 +1383,9 @@ fn word_routines_proved_for_aligned_blocks() {
         for f in ["clear_g", "copy_g", "clear_used"] {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
         }
-        for f in ["clear_param", "clear_odd"] {
+        // (An `int` read through the pointer only after the call does not make it aligned at
+        // the call, which may trap first: undefined behaviour does not reach back before it.)
+        for f in ["clear_param", "clear_odd", "clear_then_read", "clear_stop_read"] {
             assert_ne!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
         }
         for (m, defines, victims) in [

@@ -54,3 +54,12 @@ __aeabi_memcpy4:
 	b	2b
 3:	bx	lr
 	.size __aeabi_memcpy4, .-__aeabi_memcpy4
+
+/* A function with no source, called between a word routine and a read (words_use.c):
+ * to the caller's comparison, a call that may not return. */
+	.global stop
+	.type stop, %function
+	.thumb_func
+stop:
+	bx	lr
+	.size stop, .-stop

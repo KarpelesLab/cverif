@@ -1682,11 +1682,13 @@ name gives no alignment: that the run-time ABI promises the `4` forms word-align
 a promise of their callers, and it is checked at every call instead.  Each call the binary
 makes of a library routine records the alignment its block arguments are proved to have on
 that path (from the address's low bits, or implied by the path and by the source's
-definedness conditions: an object of the program, a pointer the source accesses an `int`
-through).  A result that rests on a routine proved only for aligned blocks is `PROVED` only
-where every one of its calls is proved to pass such blocks, and `INCONCLUSIVE` otherwise (a
-pointer parameter only passed on is not known to be aligned: C lets a pointer converted from
-an integer be misaligned).
+definedness conditions that hold at the call: an object of the program, a pointer the
+source accesses an `int` through before the call; not an access the source makes after a
+point where the program may stop, which cannot excuse a trap before it).  A result that
+rests on a routine proved only for aligned blocks is `PROVED` only where every one of its
+calls is proved to pass such blocks, and `INCONCLUSIVE` otherwise (a pointer parameter only
+passed on is not known to be aligned: C lets a pointer converted from an integer be
+misaligned).
 
 A routine whose symbol is only a jump to the function that does the work (Rust's
 `compiler_builtins` gives its C names as weak wrappers that tail-jump to the mangled routines)
