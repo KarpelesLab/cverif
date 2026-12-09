@@ -118,7 +118,9 @@
 //!   stays in `[d, d + n)`; for a string, the bytes before a pointer are non-zero, which at
 //!   the terminator `Z` says the pointer does not pass it; a register the iteration loads
 //!   holds what memory holds where a moving register points, a word loaded ahead to be
-//!   tested in the next iteration) are kept where they are inductive (Houdini: every fact
+//!   tested in the next iteration, or holds it in the bits a shift by an amount the loop
+//!   keeps leaves, the last word of a copy from a misaligned source that the next store
+//!   combines with the next word) are kept where they are inductive (Houdini: every fact
 //!   that fails at the base or after a step is dropped, and the step is checked again with
 //!   the others, until none fails).  A fact about a register the invariant leaves free is
 //!   asked of the register's value in the state at hand.
@@ -934,6 +936,19 @@ impl<'a> Q<'a> {
                     let b = self.ctx.tm.ule(sn, r[d]);
                     let f = self.ctx.tm.or(a, b);
                     self.pre.push(f);
+                    // The same in 32 bits, as distances: `s - d >= n` and `d - s >= n`
+                    // (modulo 2^32).  Implied by the above: where `d + n <= s`, `s - d >= n`,
+                    // and `d - s` is `2^32 - (s - d)`, at least `n` as `s + n <= 2^32 + d`
+                    // (no wrap); where `s + n <= d`, the same with the roles exchanged.  (Only
+                    // a form the solver relates the addresses of the two blocks in with less
+                    // work: an access of one block apart from the other, at an offset below
+                    // `n`.)
+                    let sd = self.ctx.tm.sub(r[s], r[d]);
+                    let ds = self.ctx.tm.sub(r[d], r[s]);
+                    let a = self.ctx.tm.ule(r[n], sd);
+                    let b = self.ctx.tm.ule(r[n], ds);
+                    self.pre.push(a);
+                    self.pre.push(b);
                 }
                 if align > 1 {
                     let f = self.aligned(r[d], align);
@@ -2335,7 +2350,30 @@ impl<'a> Q<'a> {
         // in the next iteration): it holds what memory holds where a register the loop moves
         // points, as the probe's iteration left it.  (A statement about the free register's
         // value, checked as every fact is, with that value substituted: see `fact_holds`.)
+        //
+        // Where the iteration uses only some of the register's bits, shifted by an amount it
+        // keeps (compiler_builtins' `memcpy` for a misaligned source: each word stored is the
+        // last word loaded shifted right by 8, 16 or 24 bits ORed with the next one shifted
+        // left by the rest, and the first "last word" is built in a buffer from the source's
+        // bytes, its low bytes zero), the same with both sides shifted so: the bits the
+        // iteration uses are those memory holds there.  The point is where the probe's load
+        // was relative to a moving register: a constant, or a term of values the loop keeps
+        // (an offset the routine computed before the loop).  (Guesses: each is checked at the
+        // base and after every step as every fact is, so a wrong one is only dropped.)
         let memk = self.overlay_mem(&b.mem, overlay);
+        // (And each amount's complement, `-x mod 32`, the other way: a word put together from
+        // two, `(a >> x) | (b << (32 - x))`, shows only one of them where `a` is bytes put
+        // together, the shift folded into them.)
+        let mut shifts = shifts_in(&self.ctx.tm, second);
+        for (x, right) in shifts.clone() {
+            let z = self.k32(0);
+            let neg = self.ctx.tm.sub(z, x);
+            let m = self.k32(31);
+            let c = self.ctx.tm.and(neg, m);
+            if !shifts.contains(&(c, !right)) {
+                shifts.push((c, !right));
+            }
+        }
         for i in (0..15).filter(|&i| i != 13) {
             if deltas[i].is_some() {
                 continue;
@@ -2353,13 +2391,25 @@ impl<'a> Q<'a> {
                     if !matches!(deltas[j], Some(dl) if dl != 0) {
                         continue;
                     }
-                    let Some(c) = self.ctx.tm.const_diff(a, second.regs[j]) else {
-                        continue;
+                    let at = match self.ctx.tm.const_diff(a, second.regs[j]) {
+                        Some(c) => self.ctx.tm.add_const(regs[j], c),
+                        None if !shifts.is_empty() => {
+                            let c = self.ctx.tm.sub(a, second.regs[j]);
+                            self.ctx.tm.add(regs[j], c)
+                        }
+                        None => continue,
                     };
-                    let at = self.ctx.tm.add_const(regs[j], c);
                     let w = self.read_at(&b.pc, &memk, at, size);
                     let w = self.ctx.tm.zext(w, 32);
                     facts.push(Fact::Plain(self.ctx.tm.eq(regs[i], w)));
+                    for &(sh, right) in &shifts {
+                        let (x, y) = if right {
+                            (self.ctx.tm.lshr(regs[i], sh), self.ctx.tm.lshr(w, sh))
+                        } else {
+                            (self.ctx.tm.shl(regs[i], sh), self.ctx.tm.shl(w, sh))
+                        };
+                        facts.push(Fact::Plain(self.ctx.tm.eq(x, y)));
+                    }
                 }
             }
         }
@@ -2658,6 +2708,32 @@ impl<'a> Q<'a> {
             }
         }
     }
+}
+
+/// The amounts by which what the iteration `second` left in registers and stored shifts
+/// some value, when they are not constants, with true for a shift right.  (Candidates for
+/// facts only, see `Q::induct`: an amount that changes from one iteration to the next only
+/// makes a fact that does not hold.  Not the shifts of a register's own value at the base
+/// alone: where that value is bytes put together, the shift of it is folded into them.)
+fn shifts_in(tm: &crate::term::Terms, second: &End) -> Vec<(T, bool)> {
+    use crate::term::Node;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<T> = second.regs.to_vec();
+    stack.extend(second.mem.world.iter().map(|w| w.val));
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) || seen.len() > 4096 {
+            continue;
+        }
+        if let Node::LShr(_, s) | Node::Shl(_, s) = tm.node(x) {
+            let right = matches!(tm.node(x), Node::LShr(..));
+            if tm.as_const(*s).is_none() && !out.contains(&(*s, right)) {
+                out.push((*s, right));
+            }
+        }
+        stack.extend(children(tm, x));
+    }
+    out
 }
 
 /// Is `t` made of constants and `of` alone (no other unknown, no load)?

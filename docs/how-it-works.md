@@ -1731,6 +1731,12 @@ is proved through the jump: its comparison with the library's text looks for its
 the functions it jumps to too.  A loop whose iteration decides nothing about the inputs (its
 control is constants, as `compiler_builtins`' `memset` widening its fill byte to a word in a
 loop) is run iteration by iteration where an invariant would forget what it computes.
+`compiler_builtins`' `memcpy` for a source misaligned in its word builds the first partial
+word in a stack buffer, then stores each destination word as the last source word loaded
+shifted right by 8, 16 or 24 bits ORed with the next one shifted left by the rest: its loop
+is proved with the fact that the register holding the last word, shifted by the amount the
+loop keeps, is the source word where the moving pointer points shifted the same way (the
+bytes the next store uses are the source's, whatever the buffer left in the others).
 
 The name only proposes which contract to check; the meaning is given to a call only where it
 reaches code that is checked against it, and every meaning counts: a value computed for the

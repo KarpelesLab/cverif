@@ -1349,6 +1349,46 @@ fn routines_behind_tail_jumps_are_proved() {
     }
 }
 
+/// Rust's compiler_builtins `memcpy` (#135: the Trezor Safe 3 bootloader's), behind weak
+/// wrappers tail-jumping to it: for a source misaligned in its word it builds the first
+/// partial word in a stack buffer, then stores each destination word as the last source
+/// word loaded shifted right by 8, 16 or 24 bits ORed with the next one shifted left by the
+/// rest.  The loop is proved with the fact that the bits of the last word it uses are those
+/// of the source word where the moving pointer points (the same shift of both), and the
+/// routine and its caller are proved.  A loop that combines the words with the wrong shift
+/// or none, an aligned loop that stops a word early, and a first partial word built wrong,
+/// are not proved, and neither is what rests on them.
+#[test]
+fn misaligned_word_copy_is_proved() {
+    let build = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link_plain(
+            "rmemcpy",
+            "cortex-m4",
+            &[("rust_memcpy_use.c", &[d.as_str()]), ("rust_memcpy.S", &[d.as_str()])],
+        )
+    };
+    let Some(good) = build(0) else {
+        eprintln!("skipping: cannot build for cortex-m4");
+        return;
+    };
+    let r = check(&good, "rust_memcpy_use.c");
+    let d = describe(&r);
+    for routine in ["memcpy", "__aeabi_memcpy"] {
+        assert_eq!(func(&r, routine).status, Status::Proved, "{routine}:\n{d}");
+    }
+    assert_eq!(func(&r, "copy").status, Status::Proved, "copy:\n{d}");
+    assert_eq!(rests_on(&r, "copy", "memcpy"), "PROVED", "copy:\n{d}");
+    for m in 1..=4 {
+        let Some(elf) = build(m) else { return };
+        let r = check(&elf, "rust_memcpy_use.c");
+        let d = describe(&r);
+        for f in ["memcpy", "__aeabi_memcpy", "copy"] {
+            assert_ne!(func(&r, f).status, Status::Proved, "mutant {m}: {f}:\n{d}");
+        }
+    }
+}
+
 /// `__aeabi_memclr4` and `__aeabi_memcpy4` that store a word at a time (#134: Rust's
 /// compiler_builtins gives them so) are right only for word-aligned blocks.  They are proved
 /// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it
