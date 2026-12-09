@@ -1184,9 +1184,15 @@ fn predefined_macros_follow_the_compiler() {
         }
         assert!(t.thumb1, "{}: Cortex-M0+ is Thumb-1 only", tc.name);
         assert!(!text.lines().any(|l| l == "#define __thumb2__ 1"));
-        // GCC records its command line in the debug information; clang only its version, so
-        // what its options decide is not known (`--options` says).
-        if tc.cc == GCC {
+        // GCC records its command line in the debug information; clang only its version,
+        // unless built to record it too (Ubuntu's and Gentoo's do: "Ubuntu clang version
+        // 21.1.8 (6ubuntu1) /usr/lib/llvm-21/bin/clang -fomit-frame-pointer ...").  Without a
+        // record what its options decide is not known (`--options` says); with one it is
+        // that record's reading, or still unknown where another producer string found in the
+        // image ("clang version 22.1.8" of `.comment`) does not record its options.
+        let records = (image.units.iter()).any(|u| u.producer.contains(" -"));
+        let decided = tc.cc == GCC || (records && t.optimize.is_some());
+        if decided {
             assert_eq!(t.optimize, Some(true), "{}", tc.name);
             assert!(t.optimize_size, "{}", tc.name);
             assert_eq!(t.stdc_version, Some(199901), "{}", tc.name);

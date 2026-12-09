@@ -5513,7 +5513,8 @@ fn vendor_clang_producer_is_read() {
     }
     let src = corpus("protector_fill.c");
     // Each producer clang wrote, "Vclang version ...": its last byte (of the command line
-    // it records, the output file's name) dropped, so that nothing else moves.
+    // it records, the output file's name) dropped, so that nothing else moves.  (A vendor's
+    // clang, "Ubuntu clang version ...", already names itself first: its producer is kept.)
     let vendor = |b: Vec<u8>| {
         let pat = b"clang version ";
         let mut b = b;
@@ -5544,9 +5545,15 @@ fn vendor_clang_producer_is_read() {
         (&GCC_M3, "protector_fill_rt.c", rt),
     ];
     let image = link_patched(&units, &[], &vendor);
+    // (A vendor's name before "clang version", and the options it records after it.)
+    let vendor_producer = |p: &str| {
+        p.find("clang version ")
+            .is_some_and(|at| at > 0 && p[at..].contains(" -"))
+    };
     assert!(
-        image.units.iter().any(|u| u.producer.starts_with("Vclang version ")),
-        "no vendor's producer"
+        image.units.iter().any(|u| vendor_producer(&u.producer)),
+        "no vendor's producer: {:?}",
+        image.units.iter().map(|u| &u.producer).collect::<Vec<_>>()
     );
     let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
     let mut opts = Options::default();
