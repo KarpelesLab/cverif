@@ -895,6 +895,11 @@ pub struct Program {
     /// the text of an `asm`).  Such a body may do anything with an object it names, and with
     /// no other one of internal linkage whose address nothing takes.
     pub(crate) unread_names: std::collections::HashSet<Rc<str>>,
+    /// The string literals (indices into `strings`) whose text a not_sure answer may change:
+    /// a token of theirs depends on one (`__FILE__` where a header falls back to it for a
+    /// `__FILE_NAME__` the compiler may predefine).  In another reading of the source the
+    /// literal holds other bytes.
+    pub(crate) not_sure_strings: std::collections::HashSet<u32>,
     /// Functions declared `__attribute__((cverif_constant_time))` (see `crate::ct`).
     pub constant_time: std::collections::HashSet<Rc<str>>,
     /// Parameters declared `__attribute__((cverif_secret))` in some declaration of the

@@ -5378,6 +5378,15 @@ impl<'a> Parser<'a> {
         s
     }
 
+    /// Record string literal `id`, read from the tokens `from..self.pos`, as one whose text a
+    /// not_sure answer may change where one of those tokens depends on one (see
+    /// `Program::not_sure_strings`).
+    fn note_not_sure_string(&mut self, id: u32, from: usize) {
+        if self.toks[from..self.pos].iter().any(|t| t.dep() != 0) {
+            self.prog.not_sure_strings.insert(id);
+        }
+    }
+
     fn primary(&mut self) -> Res<Expr> {
         let loc = self.loc();
         let t = self.tok().clone();
@@ -5516,6 +5525,7 @@ impl<'a> Parser<'a> {
             }
             Tok::WStr(_, unit) => {
                 let unit = *unit;
+                let from = self.pos;
                 let mut s = Vec::new();
                 while let Tok::WStr(b, u) = &self.tok().tok {
                     if *u != unit {
@@ -5528,6 +5538,7 @@ impl<'a> Parser<'a> {
                 let n = s.len() as u32 / unit as u32;
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
+                self.note_not_sure_string(id, from);
                 let ty = self
                     .prog
                     .intern(Type::Array(if unit == 2 { USHORT } else { UINT }, Some(n)));
@@ -5538,11 +5549,13 @@ impl<'a> Parser<'a> {
                 })
             }
             Tok::Str(_) => {
+                let from = self.pos;
                 let mut s = self.string_literal();
                 s.push(0);
                 let n = s.len() as u32;
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
+                self.note_not_sure_string(id, from);
                 let ty = self.prog.intern(Type::Array(self.prog.plain_char(), Some(n)));
                 Ok(Expr {
                     kind: EK::Str(id),

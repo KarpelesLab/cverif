@@ -3030,14 +3030,37 @@ fn determinate_part(ctx: &mut Ctx, c: T, b: T) -> Option<(T, T)> {
 /// are equal (`same_literal`), and a literal that was not located in the image (a private
 /// object of the source's, `CExec::str_bases`) is wherever the binary's pointer is, if the
 /// bytes there are the literal's rest.  None when `c` is no such pointer.
+///
+/// A difference in a literal whose text a not_sure answer decides (`Program::not_sure_strings`)
+/// says so (`NOT_SURE_LITERAL`): it is what this reading of the source passes, and no callee
+/// is followed to settle it (see `not_sure_difference`).
 fn literal_pointer(ctx: &mut Ctx, job: &Job, cx: &CExec, (c, b): (T, T), what: &str) -> Option<R<()>> {
     if same_literal(ctx, job, c, b) {
         return Some(Ok(()));
     }
+    let prog = job.env.prog;
+    // A located literal of that kind, passed as another pointer that is no copy of it.
+    if ctx.tm.width(c) == 32
+        && ctx.tm.width(b) == 32
+        && let Some(ca) = ctx.tm.as_const(c)
+        && (prog.not_sure_strings.iter()).any(|&sid| {
+            let len = prog.strings[sid as usize].len() as u64;
+            job.env.str_addr[sid as usize].is_some_and(|a| (a as u64..a as u64 + len).contains(&ca))
+        })
+        && let Some(ba) = ctx.unique_value(b)
+        && ba != ca
+    {
+        return Some(Err(Stop::Mismatch(
+            format!(
+                "{what}: binary passes {ba:#x} where the source passes {ca:#x}, a string literal{NOT_SURE_LITERAL}"
+            ),
+            None,
+        )));
+    }
     let (base, off) = ctx.private_split(c)?;
     let &sid = cx.str_bases.get(&base)?;
     // A literal that was not located in the image by content search.
-    let lit = &job.env.prog.strings[sid as usize];
+    let lit = &prog.strings[sid as usize];
     if let Some(o) = ctx.tm.as_const(off)
         && let Some(ba) = ctx.unique_value(b)
         && let Some(rest) = lit.get(o as usize..)
@@ -3045,12 +3068,44 @@ fn literal_pointer(ctx: &mut Ctx, job: &Job, cx: &CExec, (c, b): (T, T), what: &
         if job.env.holds_literal(job.image, ba as u32, rest) {
             return Some(Ok(()));
         }
+        let decided = if prog.not_sure_strings.contains(&sid) {
+            NOT_SURE_LITERAL
+        } else {
+            ""
+        };
         return Some(Err(Stop::Mismatch(
-            format!("{what}: binary passes {ba:#x}, which does not hold the source's string literal"),
+            format!("{what}: binary passes {ba:#x}, which does not hold the source's string literal{decided}"),
             None,
         )));
     }
     Some(prove_eq(ctx, c, b, what))
+}
+
+/// What the reason of a difference in a string literal whose text a not_sure answer decides
+/// says (see `literal_pointer`).
+const NOT_SURE_LITERAL: &str = " (whose text a not_sure answer decides)";
+
+/// What an INCONCLUSIVE result adds to such a difference (see `not_sure_difference`).
+const NOT_FOLLOWED: &str = "; the callee is not followed for it";
+
+/// Whether `e`, the failure of an attempt that compared calls as calls, is a difference in a
+/// string literal whose text a not_sure answer decides.  Where the attempt has a callee it
+/// could follow to settle it, the callee is not followed and the path is INCONCLUSIVE.
+///
+/// The value is what this reading of the source hands over: in another reading the literal
+/// holds other bytes (`__FILE__` where a header falls back to it for a `__FILE_NAME__` the
+/// compiler may predefine, and the binary passes the base name).  Following the callee would
+/// take it on both sides with the two values as deep as its callees go (Trezor's `ensure`:
+/// `__fatal_error`, its error screen, the reboot), for every caller, at a cost of minutes per
+/// function, to find the difference again there.  Not following it is sound: an INCONCLUSIVE
+/// path keeps the function from being PROVED in this reading, and so in every reading
+/// (`readings` merges them: proved under the other one, INCONCLUSIVE naming both).  It is no
+/// difference either: a difference an attempt that compares calls as calls finds may lie on a
+/// path the callees' real results rule out, which only following them shows (Trezor's
+/// bootloader `main`, where the binary makes another call there).  Without a callee to follow
+/// (the attempt that follows them all, or a callee with no code), the difference stands.
+fn not_sure_difference(e: &Stop) -> bool {
+    matches!(e, Stop::Mismatch(w, _) if w.contains(NOT_SURE_LITERAL))
 }
 
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
@@ -8908,7 +8963,7 @@ fn verify_following_once(
         );
         let Some(c) = culprit else {
             let o = settle(o, unsettled, &mut spent);
-            return finish(with_culprit(o, &first_why), spent);
+            return finish(with_culprit(prog, fid, o, &first_why), spent);
         };
         let why_now = CULPRIT_WHY.with(|w| w.borrow_mut().take());
         // A call the binary makes to a routine whose code is not in the input, for what the
@@ -8940,13 +8995,13 @@ fn verify_following_once(
             // is run to its end (an attempt that names a callee stops early).
             let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0;
             let o = settle(o, unsettled, &mut spent);
-            return finish(with_culprit(o, &first_why), spent);
+            return finish(with_culprit(prog, fid, o, &first_why), spent);
         }
         opaque[c as usize] = false;
     }
     let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
     let o = settle(o, unsettled, &mut spent);
-    finish(with_culprit(o, &first_why), spent)
+    finish(with_culprit(prog, fid, o, &first_why), spent)
 }
 
 /// The register of a fortified library call's length, for the functions of `FORTIFIED` that
@@ -9048,7 +9103,21 @@ thread_local! {
 /// compare: the first such failure, which is what to look at (an attempt that follows a
 /// callee the binary calls has both sides run it, and may then stop at its loop or the
 /// budget, which says nothing of the call).  Said after the rest of the detail.
-fn with_culprit(mut o: FuncOutcome, first: &Option<String>) -> FuncOutcome {
+fn with_culprit(prog: &Program, fid: u32, mut o: FuncOutcome, first: &Option<String>) -> FuncOutcome {
+    // An object that could not be located, met only where a callee was followed after the
+    // calls compared as calls differed (a write-only static of the callee's unit, two levels
+    // down), and not one the function's own source names: what is not settled is in the
+    // callee, which is verified (and reported) on its own.  INCONCLUSIVE, naming both, rather
+    // than UNSUPPORTED.  (Either way nothing is proved.)
+    if let (Status::Unsupported(u), Some(why)) = (&o.report.status, first)
+        && let Some(name) = unlocated_name(u)
+        && unlocated_name(why).is_none()
+        && !names_global(prog, fid, name)
+    {
+        let why = why.split(" for ").next().unwrap_or(why);
+        let why: String = why.chars().take(200).collect();
+        o.report.status = Status::Inconclusive(format!("{u}, in a callee followed{CALLS_COMPARED}{why}"));
+    }
     if let (Status::Bounded(d), Some(why)) = (&mut o.report.status, first) {
         // (the reason without its counterexample)
         let why = why.split(" for ").next().unwrap_or(why);
@@ -9056,6 +9125,27 @@ fn with_culprit(mut o: FuncOutcome, first: &Option<String>) -> FuncOutcome {
         d.push_str(&format!("{CALLS_COMPARED}{why}"));
     }
     o
+}
+
+/// The object a reason says could not be located in the binary (see `prove_eq`).
+fn unlocated_name(why: &str) -> Option<&str> {
+    let (_, rest) = why.split_once("uses `")?;
+    let (name, rest) = rest.split_once('`')?;
+    rest.starts_with(", which could not be located").then_some(name)
+}
+
+/// Whether the source of function `fid` names a global object called `name`.
+fn names_global(prog: &Program, fid: u32, name: &str) -> bool {
+    fn walk(p: &Program, e: &crate::c::ast::Expr, name: &str) -> bool {
+        if let crate::c::ast::EK::Global(g) = e.kind
+            && &*p.globals[g as usize].name == name
+        {
+            return true;
+        }
+        e.children().into_iter().any(|x| walk(p, x, name))
+    }
+    let f = &prog.funcs[fid as usize];
+    f.body.as_ref().is_some_and(|b| b.exprs().any(|e| walk(prog, e, name)))
 }
 
 /// How the detail of a `BOUNDED` result introduces the failure of the attempt that compared
@@ -9701,6 +9791,24 @@ fn verify_attempt(
                         bounded.get_or_insert(why);
                     }
                 }
+                // (A difference in a literal a not_sure answer decides, where a callee could
+                // be followed: not followed, and no difference either, see
+                // `not_sure_difference`.)
+                Err(e @ Stop::Mismatch(..)) if not_sure_difference(&e) && job.culprit(&mut ctx).is_some() => {
+                    let Stop::Mismatch(why, _) = e else { unreachable!() };
+                    let why = format!("{why}{NOT_FOLLOWED}");
+                    if inconclusive.is_none() {
+                        why_inconclusive = Some(crate::explain::report::capture(
+                            &ctx,
+                            Some(prog),
+                            fid,
+                            "inconclusive",
+                            &why,
+                            None,
+                        ));
+                    }
+                    inconclusive.get_or_insert(why);
+                }
                 Err(e @ (Stop::Mismatch(..) | Stop::Unsupported(_))) if job.culprit(&mut ctx).is_some() => {
                     if std::env::var_os("CVERIF_DEBUG").is_some() {
                         match &e {
@@ -10326,6 +10434,14 @@ fn readings(
                 continue;
             };
             let alt = (other.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
+            if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
+                eprintln!(
+                    "readings: merge {}: {:?} with {:?}",
+                    o.report.name,
+                    o.report.status,
+                    alt.map(|a| &a.status)
+                );
+            }
             let labelled = format!("{first} ({})", o.report.status.label());
             let status = match alt {
                 None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
@@ -10362,6 +10478,11 @@ fn readings(
                             t.detail()
                         )))
                     }
+                    // (Undecided where the other reading proves it: the result names both.)
+                    (Status::Inconclusive(why), t) if ok(t) => Some(Status::Inconclusive(format!(
+                        "not_sure: where {first}: INCONCLUSIVE: {why}; but where {what}: {}",
+                        t.label()
+                    ))),
                     (s, Status::Mismatch(why)) if !ok(s) && !matches!(s, Status::Mismatch(_)) => {
                         Some(Status::Inconclusive(format!(
                             "not_sure: where {what}: MISMATCH: {why}; but where {first}: {}: {}",

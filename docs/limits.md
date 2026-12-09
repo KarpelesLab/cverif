@@ -172,7 +172,8 @@ link back.
   constant as a one-byte flag, and may split a structure into separate objects),
   cannot be
   located in the binary: functions whose results depend on it, or that store to
-  it, are `UNSUPPORTED`.
+  it, are `UNSUPPORTED`. A caller that meets it only in a callee it followed
+  (after the call compared as a call differed) is `INCONCLUSIVE`, naming it.
 - Whole firmware: link-time optimisation removes most of what identifies a
   function (file symbols, names, boundaries), so little beyond exported entry
   points is proved for LTO builds. Function-local statics of the same name in

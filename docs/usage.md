@@ -232,7 +232,11 @@ ways.
 or later (or, where the image records no compiler for the unit, `--compiler` names one),
 unless the source or `-U` undefines it; elsewhere (an older GCC, clang, no records) it is
 not_sure. The "source read as" line names the units it holds in, and whether that came
-from the image's records or cverif's command line.
+from the image's records or cverif's command line. Where it is not_sure, under a header's
+fallback to `__FILE__` (Trezor's `ensure`), the reading without it passes the name the build
+gave the file where the binary passes the base name: the error handler is not followed for
+that difference (all of it, for every caller), and the path is INCONCLUSIVE, so the function
+is INCONCLUSIVE naming both readings (a difference elsewhere in it is still a MISMATCH).
 **The types behind the standard's type names.** Which type `int32_t`, `intptr_t`,
 `int_fast8_t`, `size_t`, `wchar_t`... is (`__INT32_TYPE__` and the like: `long` for GCC,
 `int` for clang, of the same size but not compatible types, which decides which accesses

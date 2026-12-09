@@ -4808,6 +4808,73 @@ fn write_only_static() {
     }
 }
 
+/// Issue #128: Trezor's `ensure` under a header's `__FILE_NAME__` fallback.  Whether the
+/// compiler predefines `__FILE_NAME__` is not_sure; where it does not, the source passes the
+/// build's file name to the error handler where the binary passes the base name.  That
+/// difference is the reading's own: the handler is not followed for it (it was, with
+/// everything it calls, for every caller), and the function is INCONCLUSIVE naming both
+/// readings, with the handler's call as the difference.  Built from a file of another name it
+/// is not proved; returning another value, a difference.  A callee followed after an argument
+/// differed that meets an object the image does not name (linked with -x) makes the caller
+/// INCONCLUSIVE, not UNSUPPORTED; never PROVED.
+#[test]
+fn fatal_chain() {
+    let src = corpus("fatal_chain.c");
+    let keep = |t: &str| t.to_string();
+    for cc in [&GCC_M4, &GCC_M0] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check_with(&build_linked(cc, &src, &[opt], &[], &keep), &src, &[]);
+            let checked = func(&r, "checked");
+            assert!(
+                matches!(&checked.status, Status::Inconclusive(m)
+                    if m.contains("not_sure") && m.contains("__FILE_NAME__") && m.contains("to fatal")),
+                "{what}\n{}",
+                describe(&r)
+            );
+            assert_eq!(func(&r, "guard").status, Status::Proved, "{what}\n{}", describe(&r));
+            // Another file's name: not proved under either reading.
+            let r = check_with(&build_linked(cc, &src, &[opt, "-DMUTANT_FILE"], &[], &keep), &src, &[]);
+            assert!(
+                !matches!(func(&r, "checked").status, Status::Proved),
+                "{what} MUTANT_FILE\n{}",
+                describe(&r)
+            );
+            // Another value returned: a difference, on the path that does not fail.
+            let r = check_with(&build_linked(cc, &src, &[opt, "-DRET=2"], &[], &keep), &src, &[]);
+            assert!(
+                matches!(func(&r, "checked").status, Status::Mismatch(_)),
+                "{what} RET=2\n{}",
+                describe(&r)
+            );
+            // `seen` without a symbol: the handler is not verified, its caller still is.
+            let r = check_with(&build_linked(cc, &src, &[opt], &["-Wl,-x"], &keep), &src, &[]);
+            assert!(
+                !matches!(func(&r, "halt").status, Status::Proved | Status::Mismatch(_)),
+                "{what} -x\n{}",
+                describe(&r)
+            );
+            assert_eq!(func(&r, "guard").status, Status::Proved, "{what} -x\n{}", describe(&r));
+            // Another code passed: the handler, followed, stores it where the image names
+            // nothing.  Not proved; INCONCLUSIVE, the object being the handler's.
+            let r = check_with(
+                &build_linked(cc, &src, &[opt, "-DCODE=8"], &["-Wl,-x"], &keep),
+                &src,
+                &[],
+            );
+            assert!(
+                matches!(&func(&r, "guard").status, Status::Inconclusive(m) if m.contains("could not be located")),
+                "{what} -x CODE=8\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// An `_Atomic` object accessed as a plain lvalue (a load, a store, `++`, `+=`, through an
 /// atomic pointer, the whole of an atomic structure or a member of one) is `UNSUPPORTED`:
 /// the access is atomic and sequentially consistent, which the model does not represent.
