@@ -817,6 +817,25 @@ struct Cond {
     outer_skip: Dep,
 }
 
+/// The operands of `__has_feature` / `__has_extension` that ask whether a sanitizer is on
+/// (clang's names; GCC 14 and later answer the same names).
+const SANITIZER_FEATURES: &[&str] = &[
+    "address_sanitizer",
+    "hwaddress_sanitizer",
+    "memory_sanitizer",
+    "thread_sanitizer",
+    "dataflow_sanitizer",
+    "undefined_behavior_sanitizer",
+    "safe_stack",
+    "kcfi",
+    "memtag_stack",
+    "memtag_heap",
+    "memtag_globals",
+    "realtime_sanitizer",
+    "type_sanitizer",
+    "numerical_stability_sanitizer",
+];
+
 const BUILTIN_HEADERS: &[(&str, &str)] = &[
     (
         "stdint.h",
@@ -2264,6 +2283,25 @@ impl Preprocessor {
                     };
                 }
             }
+        } else if matches!(which, "__has_feature" | "__has_extension")
+            && let [a] = inner
+            && let Some(name) = a.ident()
+            && SANITIZER_FEATURES.contains(&&**name)
+            && !self.operand_is_macro(name)
+            && self.queries.sanitize == Some(false)
+        {
+            // A sanitizer is on only where the unit was built with `-fsanitize=` (or an option
+            // of that family), which the unit's own recorded options would show: they record
+            // none.  The one fact about a feature query answered from the build's records;
+            // the results say so (`c::Options::assumptions`).
+            return Opaque {
+                text: key,
+                candidates: vec![Some(0)],
+                actual: Some(0),
+                dep: 0,
+                tokdep: inner.iter().fold(0, |d, t| d | t.dep),
+                native: None,
+            };
         } else if let [a] = inner
             && let Some(name) = a.ident()
             && self.operand_is_macro(name)

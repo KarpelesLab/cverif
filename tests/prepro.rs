@@ -720,6 +720,10 @@ fn derived_macros_are_the_compilers() {
                 "__GCC_IEC_559",
                 "__GCC_IEC_559_COMPLEX",
                 "__GXX_ABI_VERSION",
+                // (Whether a sanitizer is on: these builds record nothing.)
+                "__SANITIZE_ADDRESS__",
+                "__SANITIZE_THREAD__",
+                "__SANITIZE_HWADDRESS__",
             ];
             for u in &undecided {
                 assert!(

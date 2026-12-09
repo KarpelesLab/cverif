@@ -184,6 +184,13 @@ it is one of the headers every C implementation has (`stdint.h`, `stddef.h`, `li
 absent: the compiler may have had directories cverif was not given (its own, a `-I` of the
 build). Give the directory that holds the header with `-I` to have it read. (`#include` of
 a header not found is an error, as before; `--include-paths-complete` is ignored.)
+One fact about a feature query is taken from the build's own records: a sanitizer is on
+only with `-fsanitize=`. Where every unit's recorded options (GCC's `-g`, clang's
+`-grecord-command-line`) name no option of the `-fsanitize` family,
+`__has_feature(address_sanitizer)`, `__has_feature(memory_sanitizer)` and the other
+sanitizer features are 0 and `__SANITIZE_ADDRESS__`, `__SANITIZE_THREAD__`,
+`__SANITIZE_HWADDRESS__` are not defined; the results say so (`assumptions: sanitizers`).
+Where the options are not recorded, or name one, they are not_sure.
 `__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9); whether it is,
 `defined(__FILE_NAME__)`, is not_sure.
 **The types behind the standard's type names.** Which type `int32_t`, `intptr_t`,

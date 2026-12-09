@@ -245,6 +245,14 @@ impl Options {
                 ),
             ));
         }
+        if target::Target::for_image(image).sanitize == Some(false) {
+            v.push((
+                "sanitizers".to_string(),
+                "sanitizer feature queries (__has_feature(memory_sanitizer) and the like) are answered 0, \
+                 and __SANITIZE_ADDRESS__ and the like not defined, from the recorded options: no -fsanitize"
+                    .to_string(),
+            ));
+        }
         if let Some(cl) = &self.command_line {
             v.push((
                 "options".to_string(),

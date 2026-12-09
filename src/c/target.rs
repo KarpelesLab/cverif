@@ -895,9 +895,11 @@ impl Target {
         let cmse = |p: &&str| p.split_whitespace().any(|f| f == "-mcmse");
         let all_recorded = !units.is_empty() && units.iter().all(|p| p.contains(" -"));
         self.cmse = (all_recorded && units.iter().all(cmse) == units.iter().any(cmse)).then(|| units.iter().all(cmse));
-        if !flags.is_empty() {
-            self.sanitize = Some(flags.iter().any(|f| f.starts_with("-fsanitize=")));
-        }
+        // Whether a sanitizer may be on: known off only where every unit records its
+        // options and none has an option of the `-fsanitize` family (`-fno-sanitize...` does
+        // not turn one on).
+        self.sanitize =
+            all_recorded.then(|| (units.iter()).any(|p| p.split_whitespace().any(|f| f.starts_with("-fsanitize"))));
         // The options that decide predefined macros: each producer's reading, kept where
         // every producer reads the same (otherwise a unit not matched to its own producer
         // could be read with another unit's options).
@@ -927,6 +929,7 @@ impl Target {
         let mut t = self.clone();
         Reading::default().apply(&mut t);
         t.cmse = None;
+        t.sanitize = None;
         t
     }
 
@@ -1163,6 +1166,17 @@ impl Target {
         v.push(("__PIE__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
         v.push(("__pie__", each(&|f| if f.pie { val(f.pic) } else { Def::Undef })));
         // Plain char is unsigned in the ARM ABI, signed in a unit built with `-fsigned-char`.
+        // GCC's macros for a sanitizer that is on: not defined where the recorded options
+        // show none (see `sanitize`), not known where they are not recorded.
+        for n in ["__SANITIZE_ADDRESS__", "__SANITIZE_THREAD__", "__SANITIZE_HWADDRESS__"] {
+            v.push((
+                n,
+                match self.sanitize {
+                    Some(false) => Def::Undef,
+                    _ => Def::Unknown("whether a sanitizer is on: only -fsanitize= recorded in the image says"),
+                },
+            ));
+        }
         v.push((
             "__CHAR_UNSIGNED__",
             flag(!self.flags.as_ref().is_some_and(|f| f.signed_char)),

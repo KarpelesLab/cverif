@@ -558,3 +558,41 @@ fn readings_the_image_refutes() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// Issue #119: a sanitizer is on only where the unit was built with `-fsanitize=`, which a
+/// unit's recorded options show.  Where they are recorded and name none,
+/// `__has_feature(memory_sanitizer)` is 0 (trezor-crypto's memzero is PROVED, and the
+/// results name what was answered so); where they are not recorded, it is not_sure as any
+/// query (INCONCLUSIVE); where they name one (`-fsanitize=address`), it is not answered.
+#[test]
+fn sanitizer_queries_follow_the_recorded_options() {
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    }
+    let src = corpus("sanitizer.c");
+    let status = |flags: &[&str]| {
+        let image = build("arm-none-eabi-gcc", flags, &src);
+        let r = check(&image, &src);
+        let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
+        (
+            f.status.clone(),
+            describe(&r),
+            cverif::c::Options::for_image(&image).assumptions(&image),
+        )
+    };
+    let (s, d, named) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g"]);
+    assert_eq!(s, Status::Proved, "{d}");
+    assert!(named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
+    let (s, d, _) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g0"]);
+    assert!(
+        matches!(&s, Status::Inconclusive(w) if w.contains("memory_sanitizer")),
+        "{d}"
+    );
+    let (s, d, named) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g", "-fsanitize=address"]);
+    assert!(
+        s != Status::Proved || !named.iter().any(|(n, _)| n == "sanitizers"),
+        "{d}"
+    );
+    assert!(!named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
+}
