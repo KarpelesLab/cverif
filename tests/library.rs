@@ -1389,6 +1389,49 @@ fn misaligned_word_copy_is_proved() {
     }
 }
 
+/// `strncpy` against its contract (copy up to `n` bytes, stop after the terminator, pad
+/// with zeros up to `n`), where the comparison with the text's byte loop does not settle it:
+/// newlib-nano's byte loop (#135: the Trezor Safe 3 bootloader's) is proved, and its callers
+/// rest on it PROVED.  A copy that stops after 100 bytes as at a terminator (beyond what the
+/// comparison reaches: the contract's proof rejects it), padding a byte too far, a first byte
+/// copied for `n = 0`, and newlib's word-at-a-time version with its zero-byte test, its
+/// bound or its padding wrong, are not proved, and neither is what rests on them.
+#[test]
+fn strncpy_is_proved_against_its_contract() {
+    let build = |variant: u32, m: u32| {
+        let v = format!("-DVARIANT={variant}");
+        let d = format!("-DMUTANT={m}");
+        link_plain(
+            "strncpy",
+            "cortex-m4",
+            &[("strncpy_use.c", &[]), ("strncpy.S", &[v.as_str(), d.as_str()])],
+        )
+    };
+    let Some(good) = build(1, 0) else {
+        eprintln!("skipping: cannot build for cortex-m4");
+        return;
+    };
+    let r = check(&good, "strncpy_use.c");
+    let d = describe(&r);
+    assert_eq!(func(&r, "strncpy").status, Status::Proved, "strncpy:\n{d}");
+    for f in ["set_name", "copy_n"] {
+        assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
+        assert_eq!(rests_on(&r, f, "strncpy"), "PROVED", "{f}:\n{d}");
+    }
+    for (variant, m) in [(1, 4), (1, 5), (1, 6), (0, 1), (0, 2), (0, 3)] {
+        let Some(elf) = build(variant, m) else { return };
+        let r = check(&elf, "strncpy_use.c");
+        let d = describe(&r);
+        for f in ["strncpy", "set_name", "copy_n"] {
+            assert_ne!(
+                func(&r, f).status,
+                Status::Proved,
+                "variant {variant} mutant {m}: {f}:\n{d}"
+            );
+        }
+    }
+}
+
 /// `__aeabi_memclr4` and `__aeabi_memcpy4` that store a word at a time (#134: Rust's
 /// compiler_builtins gives them so) are right only for word-aligned blocks.  They are proved
 /// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it

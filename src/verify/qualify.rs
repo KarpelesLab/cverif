@@ -47,6 +47,16 @@
 //!   read, as a doubleword load of a string routine (newlib's `strlen` for ARMv7E-M) relies
 //!   on; what it reads past the terminator cannot change the result, which is pinned to `L`
 //!   above.)
+//! * Strncpy (`strncpy(d, s, n)`, C11 7.24.2.4): with `Z` the offset of the source's
+//!   terminator or `n`, whichever is less, the byte at `x` is `M0[s + (x - d)]` for `x` in
+//!   `[d, d + Z)`, zero in `[d + Z, d + n)`, `M0[x]` elsewhere; it returns `d`.  `Z` is an
+//!   unknown with the domain `Z <= n`, `M0[s + Z] == 0` where `Z < n`, and every byte of
+//!   `[s, s + Z)` non-zero (a statement about every byte, assumed only as instances: at each
+//!   byte a path loads and at the byte the memory goal is about); every argument has one
+//!   such `Z`, so what is proved for every `Z` the domain allows is proved for it.  Domain:
+//!   neither `[d, d + n)` nor `[s, s + Zc)`, `Zc = min(Z + 1, n)` (what C reads of the
+//!   source), wraps, and they do not overlap.  Stores only to `[d, d + n)`; loads only of
+//!   bytes in the aligned 8-byte block of a byte of `[s, s + Zc)` (the argument of `strlen`).
 //!
 //! * Non-secure call (`__gnu_cmse_nonsecure_call`, through which GCC makes a call through a
 //!   `cmse_nonsecure_call` pointer, with the target in r4 and the arguments in r0-r3): every
@@ -113,6 +123,8 @@
 //!   of the source, the fill byte): `[d, hi(k))` growing upwards, or `[lo(k), d + n)` growing
 //!   downwards, the moving end a register's value plus a constant (where the iteration's
 //!   stores end, relative to it); a loop that stores nothing leaves memory as at the base;
+//!   for `strncpy`, `[d, hi(k))` with the source's bytes, or (a second invariant tried) the
+//!   source's bytes on `[d, d + Z)` and zeros on `[d + Z, hi(k))`, the padding;
 //! * facts guessed from the registers (a counter does not pass zero, a pointer does not pass
 //!   an end, nor with room for another iteration, and stays aligned; the overlaid range
 //!   stays in `[d, d + n)`; for a string, the bytes before a pointer are non-zero, which at
@@ -198,6 +210,8 @@ pub(crate) enum Contract {
         ret: bool,
     },
     Strlen,
+    /// `strncpy(d, s, n)` (see the module's documentation).
+    Strncpy,
     /// A call into the non-secure state (see the module's documentation).
     NsCall,
     /// Division of r0 by r1 (C's, signed or unsigned), the remainder in r1 if `rem`: proved
@@ -246,6 +260,7 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
             ret: false,
         },
         "strlen" => Contract::Strlen,
+        "strncpy" => Contract::Strncpy,
         "__gnu_cmse_nonsecure_call" => Contract::NsCall,
         "__aeabi_uidiv" | "__udivsi3" => Contract::Divide {
             signed: false,
@@ -349,7 +364,7 @@ pub(crate) fn with_align(c: Contract, align: u32) -> Option<Contract> {
             ret,
         }),
         Contract::Fill { d, n, c, ret, .. } => Some(Contract::Fill { d, n, c, align, ret }),
-        Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => None,
+        Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => None,
     }
 }
 
@@ -359,7 +374,7 @@ pub(crate) fn block_args(c: Contract) -> Vec<usize> {
     match c {
         Contract::Copy { d, s, .. } => vec![d, s],
         Contract::Fill { d, .. } => vec![d],
-        Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => Vec::new(),
+        Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => Vec::new(),
     }
 }
 
@@ -793,6 +808,9 @@ struct Base {
 struct Overlay {
     lo: T,
     hi: T,
+    /// For `strncpy`: the range is past the end of what is copied (the padding, `[d, d + Z)`
+    /// copied and `[d + Z, hi)` zero), else within it (`[d, hi)` copied).  See `overlay_mem`.
+    pad: bool,
 }
 
 /// A fact of an invariant, guessed and kept while inductive.
@@ -818,6 +836,9 @@ struct Q<'a> {
     pre: Vec<T>,
     /// For a string: the offset from `s` of a zero byte (see the domain).
     zero: Option<T>,
+    /// For `strncpy`: `Z`, the offset of the string's terminator or `n`, whichever is less,
+    /// and what the domain says of every offset below it (see `domain`).
+    upto: Option<(T, Forall)>,
     /// The floating-point registers are not the routine's to keep (no unit).
     fp_absent: bool,
     /// For a non-secure call: r0 and r1 as the call left them, on the path being explored
@@ -862,6 +883,7 @@ impl<'a> Q<'a> {
             sp0,
             pre: Vec::new(),
             zero: None,
+            upto: None,
             fp_absent: crate::thumb::exec::fp_absent(image),
             ns_result: None,
             fresh: 0,
@@ -977,6 +999,50 @@ impl<'a> Q<'a> {
                 self.pre.push(f);
                 self.zero = Some(z);
             }
+            Contract::Strncpy => {
+                // `Z` stands for the number of bytes of the source before its terminator, or
+                // `n` where the first `n` bytes hold none: `Z <= n`, the byte at `Z` is zero
+                // where `Z < n`, and every byte before `Z` is not (the universal statement is
+                // assumed only as instances, see `dom_instances`).  For every argument there
+                // is such a `Z` (the least of the terminator's offset and `n`), and what is
+                // proved for every `Z` the domain allows is proved for that one.  The source
+                // C reads is `[s, s + Zc)`, `Zc = min(Z + 1, n)`: the bytes before the
+                // terminator and the terminator, but no more than `n`.  Neither block wraps,
+                // and the blocks do not overlap (C11 7.24.2.4: undefined otherwise), which
+                // is also stated as distances (see the copy's domain): `s - d >= n` and
+                // `d - s >= Zc`.
+                let z = self.ctx.named_sym("q.upto", 32);
+                let (d, s, n) = (r[0], r[1], r[2]);
+                let f = self.ctx.tm.ule(z, n);
+                self.pre.push(f);
+                let below = self.ctx.tm.ult(z, n);
+                let at = self.ctx.tm.add(s, z);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let zb = self.ctx.tm.konst(8, 0);
+                let is0 = self.ctx.tm.eq(b, zb);
+                let f = self.ctx.tm.implies(below, is0);
+                self.pre.push(f);
+                let zc = self.read_extent(z);
+                let f = self.no_wrap(d, n);
+                self.pre.push(f);
+                let f = self.no_wrap(s, zc);
+                self.pre.push(f);
+                let dn = self.ctx.tm.add(d, n);
+                let sn = self.ctx.tm.add(s, zc);
+                let a = self.ctx.tm.ule(dn, s);
+                let b = self.ctx.tm.ule(sn, d);
+                let f = self.ctx.tm.or(a, b);
+                self.pre.push(f);
+                let sd = self.ctx.tm.sub(s, d);
+                let ds = self.ctx.tm.sub(d, s);
+                let a = self.ctx.tm.ule(n, sd);
+                let b = self.ctx.tm.ule(zc, ds);
+                self.pre.push(a);
+                self.pre.push(b);
+                let o = self.ctx.named_sym("q.upto.o", 32);
+                let body = self.nonzero_before(o, z);
+                self.upto = Some((z, Forall { var: o, body }));
+            }
             Contract::Divide { signed, .. } => {
                 let f = self.divisible(r[0], r[1], signed);
                 self.pre.push(f);
@@ -1008,6 +1074,42 @@ impl<'a> Q<'a> {
         } else {
             (self.ctx.tm.udiv(n, d), self.ctx.tm.urem(n, d))
         }
+    }
+
+    /// For `strncpy`: `Zc = min(Z + 1, n)`, the number of bytes of the source C reads (see
+    /// `domain`), from `Z <= n`.
+    fn read_extent(&mut self, z: T) -> T {
+        let n = self.regs0[2];
+        let below = self.ctx.tm.ult(z, n);
+        let z1 = self.ctx.tm.add_const(z, 1);
+        self.ctx.tm.ite(below, z1, n)
+    }
+
+    /// The register of the string a string routine reads.
+    fn string(&self) -> T {
+        match self.contract {
+            Contract::Strncpy => self.regs0[1],
+            _ => self.regs0[0],
+        }
+    }
+
+    /// For `strncpy`: the instances of the domain's statement about every byte before `Z`
+    /// (see `domain`) at the offsets of the bytes the accesses `accesses` load and at
+    /// `more`.  (An instance of a statement about every value holds.)  Empty for any other
+    /// contract.
+    fn dom_instances(&mut self, accesses: &[(T, u8, bool)], more: &[T]) -> Vec<T> {
+        let Some((_, fa)) = self.upto else {
+            return Vec::new();
+        };
+        let mut points = self.load_points(accesses);
+        points.extend_from_slice(more);
+        points.sort_unstable();
+        points.dedup();
+        let mut out = Vec::new();
+        for p in points {
+            out.extend(self.instances_at(&[fa], p));
+        }
+        out
     }
 
     fn prove(&mut self, assumptions: &[T], goal: T) -> bool {
@@ -1123,6 +1225,18 @@ impl<'a> Q<'a> {
                 };
                 self.ctx.tm.ite(inside, v, old)
             }
+            Contract::Strncpy => {
+                // `M0[s + off]` before `Z`, zero from there to `n`.
+                let (z, _) = self.upto.expect("the domain of strncpy");
+                let off = self.ctx.tm.sub(x, r[0]);
+                let inside = self.ctx.tm.ult(off, r[2]);
+                let copied = self.ctx.tm.ult(off, z);
+                let from = self.ctx.tm.add(r[1], off);
+                let v = self.ctx.tm.load(E0, from, 1);
+                let zb = self.ctx.tm.konst(8, 0);
+                let v = self.ctx.tm.ite(copied, v, zb);
+                self.ctx.tm.ite(inside, v, old)
+            }
             Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => old,
         }
     }
@@ -1151,7 +1265,7 @@ impl<'a> Q<'a> {
     /// variable offset `o`: `o <u upto -> M0[s + o] != 0`.
     fn nonzero_before(&mut self, o: T, upto: T) -> T {
         let inside = self.ctx.tm.ult(o, upto);
-        let at = self.ctx.tm.add(self.regs0[0], o);
+        let at = self.ctx.tm.add(self.string(), o);
         let b = self.ctx.tm.load(E0, at, 1);
         let zb = self.ctx.tm.konst(8, 0);
         let nz = self.ctx.tm.ne(b, zb);
@@ -1221,7 +1335,8 @@ impl<'a> Q<'a> {
             }
             for i in 0..size as u64 {
                 let b = self.ctx.tm.add_const(a, i);
-                out.push(self.ctx.tm.sub(b, self.regs0[0]));
+                let s0 = self.string();
+                out.push(self.ctx.tm.sub(b, s0));
             }
         }
         out.sort_unstable();
@@ -1236,15 +1351,26 @@ impl<'a> Q<'a> {
         // are read in are then ranges of `y`, which the solver compares with less work.)
         let base = match self.contract {
             Contract::Copy { d, .. } | Contract::Fill { d, .. } => self.regs0[d],
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => self.regs0[0],
+            Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => self.regs0[0],
         };
         let y = self.sym("y", 32);
         let x = self.ctx.tm.add(base, y);
-        let g = self.read_byte(pc, got, x);
-        let w = match want {
+        let mut g = self.read_byte(pc, got, x);
+        let mut w = match want {
             Some(m) => self.read_byte(pc, m, x),
             None => self.final_byte(x),
         };
+        // (For `strncpy`, `Z` replaced by an offset the path condition makes it equal to,
+        // where there is one: the terms compared then line up.  The same question under
+        // `pc`, where both are the same value.)
+        let mut known_z = None;
+        if let Some((z, _)) = self.upto
+            && let Some(c) = self.terminator_at(pc)
+        {
+            g = self.put(g, z, c);
+            w = self.put(w, z, c);
+            known_z = Some(self.ctx.tm.eq(z, c));
+        }
         if g == w {
             return true;
         }
@@ -1268,7 +1394,49 @@ impl<'a> Q<'a> {
         }
         let mut a = pc.to_vec();
         a.extend_from_slice(extra);
+        // (For `strncpy`, the domain's statement about the bytes before `Z` at the byte the
+        // contract copies there, `y` bytes into the source.)
+        a.extend(self.dom_instances(&[], &[y]));
+        a.extend(known_z);
         self.prove_every(&a, y, goal, &points)
+    }
+
+    /// For `strncpy`: an offset `c` that `pc` proves `Z` equal to, found among the bytes of
+    /// the source `pc` holds zero (a terminator the code found).  None where there is none
+    /// (or for any other contract).
+    fn terminator_at(&mut self, pc: &[T]) -> Option<T> {
+        use crate::term::Node;
+        let (z, _) = self.upto?;
+        let s0 = self.regs0[1];
+        let mut offsets = Vec::new();
+        for &t in pc {
+            let Node::Eq(a, b) = *self.ctx.tm.node(t) else { continue };
+            let side = match (self.ctx.tm.as_const(a), self.ctx.tm.as_const(b)) {
+                (_, Some(0)) => a,
+                (Some(0), _) => b,
+                _ => continue,
+            };
+            let side = match *self.ctx.tm.node(side) {
+                Node::ZExt(x) => x,
+                _ => side,
+            };
+            if let Node::Load(E0, at) = *self.ctx.tm.node(side)
+                && self.ctx.tm.width(side) == 8
+            {
+                offsets.push(self.ctx.tm.sub(at, s0));
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        for o in offsets {
+            let mut a = pc.to_vec();
+            a.extend(self.dom_instances(&[], &[o]));
+            let g = self.ctx.tm.eq(z, o);
+            if self.prove(&a, g) {
+                return Some(o);
+            }
+        }
+        None
     }
 
     /// Run every path from `start` under `pre` to its end.  With `probe`, stop at the first
@@ -1343,14 +1511,21 @@ impl<'a> Q<'a> {
             match (event, probe) {
                 (Ok(ev), _) => {
                     let hit = probe.is_some_and(|h| ev == Event::Cut(h));
+                    let accesses = m.accesses.take().unwrap_or_default();
+                    // (For `strncpy`, with the domain's statement about the bytes before `Z`
+                    // at each byte the path loaded: what the path learnt of a byte it tested
+                    // is then known of `Z`, on this path and from the cut point it arrives
+                    // at, whose base keeps the path condition.)
+                    let mut pc = self.ctx.pc.clone();
+                    pc.extend(self.dom_instances(&accesses, &[]));
                     out.push(End {
                         event: ev,
                         ns_result: self.ns_result,
                         regs: m.regs,
                         fregs: m.fregs,
                         mem: m.mem.clone(),
-                        accesses: m.accesses.take().unwrap_or_default(),
-                        pc: self.ctx.pc.clone(),
+                        accesses,
+                        pc,
                     });
                     if hit {
                         self.ctx.decisions.clear();
@@ -1774,8 +1949,28 @@ impl<'a> Q<'a> {
                 let points = self.load_points(&e.accesses);
                 proved = self.prove(&assumptions, same) && self.prove_every(&asm, o, nz, &points);
             }
+            // (For `strncpy`, likewise: a load within one aligned block whose first byte is
+            // one of `[s, s + Zc)`, the rule below with that byte for `c`.)
+            if !proved && !write && self.contract == Contract::Strncpy {
+                let (z, _) = self.upto.expect("the domain of strncpy");
+                let zc = self.read_extent(z);
+                let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
+                let last = self.ctx.tm.add_const(a, size as u64 - 1);
+                let (wa, wl) = (self.ctx.tm.and(a, m), self.ctx.tm.and(last, m));
+                let same = self.ctx.tm.eq(wa, wl);
+                let off = self.ctx.tm.sub(a, r[1]);
+                let within = self.ctx.tm.ult(off, zc);
+                let g = self.ctx.tm.and(same, within);
+                proved = self.prove(&assumptions, g);
+            }
             for wide in [false, true] {
-                if proved || (wide && !matches!((self.contract, write), (Contract::Copy { .. }, false))) {
+                if proved
+                    || (wide
+                        && !matches!(
+                            (self.contract, write),
+                            (Contract::Copy { .. } | Contract::Strncpy, false)
+                        ))
+                {
                     continue;
                 }
                 let mut goal = self.ctx.tm.tru();
@@ -1802,6 +1997,33 @@ impl<'a> Q<'a> {
                             let w4 = self.ctx.tm.add_const(w, 4);
                             let above = self.ctx.tm.ult(s6, w4);
                             self.ctx.tm.and(below, above)
+                        }
+                        (Contract::Strncpy, true) => {
+                            // A byte of [d, d + n).
+                            let off = self.ctx.tm.sub(b, r[0]);
+                            self.ctx.tm.ult(off, r[2])
+                        }
+                        (Contract::Strncpy, false) => {
+                            // A byte of [s, s + Zc), or (wide) a byte in the aligned block
+                            // of one: `c = max(s, w)` is in `b`'s aligned block and below
+                            // `s + Zc`.  (The same argument as for `strlen`: such a block
+                            // never crosses a protection region.)
+                            let (z, _) = self.upto.expect("the domain of strncpy");
+                            let zc = self.read_extent(z);
+                            if wide {
+                                let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
+                                let w = self.ctx.tm.and(b, m);
+                                let before = self.ctx.tm.ult(w, r[1]);
+                                let c = self.ctx.tm.ite(before, r[1], w);
+                                let cw = self.ctx.tm.and(c, m);
+                                let same = self.ctx.tm.eq(cw, w);
+                                let off = self.ctx.tm.sub(c, r[1]);
+                                let within = self.ctx.tm.ult(off, zc);
+                                self.ctx.tm.and(same, within)
+                            } else {
+                                let off = self.ctx.tm.sub(b, r[1]);
+                                self.ctx.tm.ult(off, zc)
+                            }
                         }
                         (Contract::Fill { .. }, false)
                         | (Contract::Strlen, true)
@@ -1872,6 +2094,12 @@ impl<'a> Q<'a> {
         match self.contract {
             Contract::Copy { d, ret: true, .. } | Contract::Fill { d, ret: true, .. } => {
                 let g = self.ctx.tm.eq(e.regs[0], r[d]);
+                if !self.prove(&assumptions, g) {
+                    return Err("the value returned is not the destination".into());
+                }
+            }
+            Contract::Strncpy => {
+                let g = self.ctx.tm.eq(e.regs[0], r[0]);
                 if !self.prove(&assumptions, g) {
                     return Err("the value returned is not the destination".into());
                 }
@@ -1989,13 +2217,24 @@ impl<'a> Q<'a> {
             return Ok(());
         }
         let mut last = String::from("no invariant found");
+        // (For `strncpy`, each range as a part of what is copied, and as one that reaches
+        // into the padding: two invariants, each proved or not as any.)
+        let pads: &[bool] = match self.contract {
+            Contract::Strncpy => &[false, true],
+            _ => &[false],
+        };
         for ov in self.overlays(&b, &second) {
-            let before = bases.len();
-            match self.induct(&b, &second, ov, bases) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    bases.truncate(before);
-                    last = e
+            for &pad in pads {
+                if pad && ov.is_none() {
+                    continue;
+                }
+                let before = bases.len();
+                match self.induct(&b, &second, ov, pad, bases) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        bases.truncate(before);
+                        last = e
+                    }
                 }
             }
         }
@@ -2095,7 +2334,10 @@ impl<'a> Q<'a> {
                 None if ends.len() == 1 => ends[0],
                 None => continue,
             };
-            out.push(Some((r, off, up)));
+            // (For `strncpy`, the range from `d` up only: see `overlay_mem`.)
+            if up || self.contract != Contract::Strncpy {
+                out.push(Some((r, off, up)));
+            }
         }
         out
     }
@@ -2134,6 +2376,34 @@ impl<'a> Q<'a> {
                 };
                 mem.fill = Some((E0, ov.lo, size, byte));
             }
+            Contract::Strncpy => {
+                // `[d, hi)` (`lo` is `d`, see `overlays`) as the contract leaves it: the
+                // source's bytes on `[d, hi)` where it is within what is copied (`hi - d <=
+                // Z`), and on `[d, d + Z)` with zeros on `[d + Z, hi)` where it reaches into
+                // the padding (`pad`).  (Which one holds is part of the invariant, and proved
+                // with it: the base and every step compare memory with the range so.)
+                let (z, _) = self.upto.expect("the domain of strncpy");
+                let span = self.ctx.tm.sub(ov.hi, ov.lo);
+                let copied = if ov.pad { z } else { span };
+                mem.world.push(Write {
+                    addr: ov.lo,
+                    size: 0,
+                    val: copied,
+                    guard: None,
+                    havoc: Some(Havoc {
+                        size: copied,
+                        mem: E0,
+                        canon: r[1],
+                    }),
+                    float: false,
+                });
+                if ov.pad {
+                    let zeros_at = self.ctx.tm.add(ov.lo, copied);
+                    let zeros = self.ctx.tm.sub(span, copied);
+                    let zero = self.k32(0);
+                    mem.fill = Some((E0, zeros_at, zeros, zero));
+                }
+            }
             Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => return base.clone(),
         }
         mem
@@ -2160,6 +2430,7 @@ impl<'a> Q<'a> {
         b: &Base,
         second: &End,
         ov: Option<(usize, T, bool)>,
+        pad: bool,
         bases: &mut Vec<Base>,
     ) -> Result<(), String> {
         let r0 = self.regs0;
@@ -2191,12 +2462,25 @@ impl<'a> Q<'a> {
             match self.contract {
                 Contract::Copy { d, n, .. } | Contract::Fill { d, n, .. } => {
                     if up {
-                        Overlay { lo: r0[d], hi: moving }
+                        Overlay {
+                            lo: r0[d],
+                            hi: moving,
+                            pad,
+                        }
                     } else {
                         let end = self.ctx.tm.add(r0[d], r0[n]);
-                        Overlay { lo: moving, hi: end }
+                        Overlay {
+                            lo: moving,
+                            hi: end,
+                            pad,
+                        }
                     }
                 }
+                Contract::Strncpy => Overlay {
+                    lo: r0[0],
+                    hi: moving,
+                    pad,
+                },
                 Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => {
                     unreachable!("no stores to world memory")
                 }
@@ -2238,6 +2522,13 @@ impl<'a> Q<'a> {
                 .map(|j| b.regs[j])
                 .collect();
             ends.push(zero);
+            // (For `strncpy`, where a pointer into each block meets the end of what is
+            // copied: `s + Z`, `d + Z`.)
+            if let Some((z, _)) = self.upto {
+                for blk in [r0[0], r0[1]] {
+                    ends.push(self.ctx.tm.add(blk, z));
+                }
+            }
             ends.sort_unstable();
             ends.dedup();
             // The distance is from the register's value at the base; for a merged base (see
@@ -2282,6 +2573,17 @@ impl<'a> Q<'a> {
             if let Contract::Copy { n, .. } | Contract::Fill { n, .. } = self.contract {
                 let size = self.ctx.tm.sub(o.hi, o.lo);
                 facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[n])));
+            }
+            if let Some((z, _)) = self.upto {
+                // (And within what is copied, or past it: see `Overlay::pad`.)
+                let size = self.ctx.tm.sub(o.hi, o.lo);
+                facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[2])));
+                let f = if o.pad {
+                    self.ctx.tm.ule(z, size)
+                } else {
+                    self.ctx.tm.ule(size, z)
+                };
+                facts.push(Fact::Plain(f));
             }
         }
         if self.contract == Contract::Strlen {
@@ -2449,6 +2751,7 @@ impl<'a> Q<'a> {
             let ov0 = overlay.map(|o| Overlay {
                 lo: subst(self, o.lo),
                 hi: subst(self, o.hi),
+                pad: o.pad,
             });
             let mem0 = self.overlay_mem(&b.mem, ov0);
             let extra = self.instances_at_zero(&a.foralls);
@@ -2501,6 +2804,7 @@ impl<'a> Q<'a> {
         let ov1 = overlay.map(|o| Overlay {
             lo: self.at_k(o.lo, k, k1),
             hi: self.at_k(o.hi, k, k1),
+            pad: o.pad,
         });
         let mem1 = self.overlay_mem(&b.mem, ov1);
         for _ in 0..MAX_ROUNDS {

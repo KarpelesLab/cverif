@@ -1738,6 +1738,18 @@ is proved with the fact that the register holding the last word, shifted by the 
 loop keeps, is the source word where the moving pointer points shifted the same way (the
 bytes the next store uses are the source's, whatever the buffer left in the others).
 
+`strncpy` is proved against its contract where the comparison with the library's text does
+not settle it (newlib-nano's byte loop, the Trezor bootloader's): every byte of `[d, d + n)`
+is the source's before `Z` and zero from there, where `Z` is the offset of the source's
+terminator or `n`, whichever is less.  `Z` is an unknown that the domain says is at most
+`n`, holds a zero where it is below `n`, and has only non-zero bytes before it (a statement
+about every byte, used only at the bytes the code loads and at the byte the memory goal is
+about); the code may read only bytes in the aligned 8-byte block of a byte C reads (the
+string to its terminator, at most `n` bytes), and store only into `[d, d + n)`.  A loop's
+range of the destination is either within what is copied or reaches into the padding (two
+invariants, each proved or not).  newlib's version that copies a word at a time is not
+proved within the work allowed yet (the solver's questions about its three loops in a row).
+
 The name only proposes which contract to check; the meaning is given to a call only where it
 reaches code that is checked against it, and every meaning counts: a value computed for the
 call, what it writes and does not write (a pure function called again, a copy that leaves
