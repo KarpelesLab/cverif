@@ -2571,6 +2571,7 @@ impl Machine {
                     narrow: None,
                     half: 0,
                     ordinary: false,
+                    ub_len: 0,
                 });
                 return Ok(val);
             }
@@ -2578,6 +2579,11 @@ impl Machine {
         }
         if self.volatile_access(ctx, addr, size, false) == Some(true) {
             self.vol_pos += 1;
+            // (What the source must not do after this access holds from now on: see
+            // `Ctx::ub_held`.)
+            if ctx.ub_release(self.nev as usize, self.vol_pos) {
+                return Err(Stop::Undefined);
+            }
             let v = self.vol[self.vol_pos - 1].val;
             if let Some(d) = self.vol_narrow.take() {
                 // (The bytes of the source's read of the container that the access covers.)
@@ -2621,6 +2627,7 @@ impl Machine {
                     narrow: None,
                     half: 0,
                     ordinary: false,
+                    ub_len: 0,
                 });
                 return;
             }
@@ -2704,6 +2711,11 @@ impl Machine {
                         ));
                     }
                 }
+            }
+            // (What the source must not do after this access holds from now on: see
+            // `Ctx::ub_held`.  Where that ends its path, the path ends here.)
+            if ctx.ub_release(self.nev as usize, self.vol_pos) {
+                self.vol_err.get_or_insert(Stop::Undefined);
             }
             // (A store to ordinary memory: the object holds the value written, as on the
             // source side, see `CExec::volatile_write`.)

@@ -354,6 +354,23 @@ pub struct Ctx {
     pub stack_facts: Vec<T>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
+    /// Conditions of `ub` the binary may not be compared under yet, each replaced in `ub` by
+    /// `true` until it may (see `ub_release`): (position in `ub`, the condition, the number of
+    /// the source's events and of its volatile accesses made before the source recorded it).
+    ///
+    /// Undefined behaviour does not reach back past a point where the program may stop: a
+    /// call to a function that may not return (it may exit, loop for ever, jump away), an
+    /// inline assembly statement or a volatile access (a write to a register may reset the
+    /// device).  The source's behaviour up to such a point is defined whatever comes after
+    /// it, so the binary must do what the source does up to it, on every input that gets
+    /// there without undefined behaviour, even where the source has undefined behaviour
+    /// after it.  A condition of definedness the source records after one of its events or
+    /// volatile accesses therefore holds for the binary only once the binary has made every
+    /// event and volatile access the source made before recording it (and so got past it):
+    /// until then it is held here, and the binary's path is compared without it.
+    pub(crate) ub_held: Vec<(usize, T, u32, u32)>,
+    /// Some condition was held back on the current segment (see `ub_held`).
+    pub(crate) ub_delayed: bool,
     /// Conditions of `ub` the solver is asked without until a counterexample breaks one
     /// (see `prove_lazily`): a store through a pointer misses each read-only object, one
     /// condition per object and store, of which a question about anything else needs none.
@@ -701,6 +718,8 @@ impl Ctx {
             steer_from: usize::MAX,
             sample_model: None,
             sample_prover: None,
+            ub_held: Vec::new(),
+            ub_delayed: false,
             follow_model: false,
             free: Vec::new(),
             goals_at: None,
@@ -919,6 +938,7 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.ub_held.clear();
         self.model.clear();
         self.model_sat = None;
         self.bound.clear();
@@ -2645,6 +2665,69 @@ impl Ctx {
         Ok(())
     }
 
+    /// Hold back the conditions of `ub` from position `from` on that the source recorded
+    /// after an event or a volatile access the binary has not yet made (see `ub_held`):
+    /// `events` and `vols` are the lengths of `ub` when the source made each of its events
+    /// and volatile accesses, in order; the binary has made the first `k` events and `v`
+    /// volatile accesses.  A condition at position `i` was recorded after every event or
+    /// access whose length is at most `i`.  Err(Undefined) where a condition that is
+    /// certainly false (the source's path ends in undefined behaviour) is not held: no
+    /// input the source defines takes the path from here.
+    pub(crate) fn ub_hold(&mut self, from: usize, events: &[usize], vols: &[usize], k: usize, v: usize) -> R<()> {
+        let tru = self.tm.tru();
+        let mut dead = false;
+        for i in from..self.ub.len() {
+            let u = self.ub[i];
+            if u == tru {
+                continue;
+            }
+            let ev = events.iter().filter(|&&n| n <= i).count();
+            let vol = vols.iter().filter(|&&n| n <= i).count();
+            if ev > k || vol > v {
+                self.ub[i] = tru;
+                self.ub_held.push((i, u, ev as u32, vol as u32));
+                self.ub_delayed = true;
+            } else if self.tm.is_false(u) {
+                dead = true;
+            }
+        }
+        self.model_sat = None;
+        if dead { Err(Stop::Undefined) } else { Ok(()) }
+    }
+
+    /// The binary has made the source's first `k` events and `v` volatile accesses: the
+    /// conditions held back until then hold for it from now on (see `ub_held`).  True where
+    /// one of them is certainly false: the source's path ends in undefined behaviour here,
+    /// and no input it defines takes the binary's path further.
+    pub(crate) fn ub_release(&mut self, k: usize, v: usize) -> bool {
+        if self.ub_held.is_empty() {
+            return false;
+        }
+        let tru = self.tm.tru();
+        let mut dead = false;
+        let mut i = 0;
+        while i < self.ub_held.len() {
+            let (at, u, ev, vol) = self.ub_held[i];
+            if ev as usize <= k && vol as usize <= v {
+                self.ub_held.swap_remove(i);
+                if self.ub.get(at) == Some(&tru) {
+                    self.ub[at] = u;
+                    dead |= self.tm.is_false(u);
+                }
+                self.model_sat = None;
+            } else {
+                i += 1;
+            }
+        }
+        dead
+    }
+
+    /// Put every condition held back (see `ub_held`) in its place again: the path is over,
+    /// and what follows looks at the source's conditions as a whole.
+    pub(crate) fn ub_restore(&mut self) {
+        self.ub_release(usize::MAX, usize::MAX);
+    }
+
     /// If the path condition pins `t` to a single value, return it.
     #[track_caller]
     pub fn unique_value(&mut self, t: T) -> Option<u64> {
@@ -4184,6 +4267,10 @@ pub struct Event {
     /// The source gave the call a meaning of the C library (its value, what it writes, that
     /// it does not return): the binary's call rests on the code it reaches doing that.
     pub library: bool,
+    /// How many conditions `Ctx::ub` held when the source made the call: those it holds
+    /// before the call, and only those, are the source's conditions of definedness up to it
+    /// (see `Ctx::ub_held`).
+    pub(crate) ub_len: usize,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

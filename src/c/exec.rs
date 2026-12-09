@@ -4850,6 +4850,9 @@ pub struct VolAccess {
     /// therefore not defined volatile: the store gives it its value in memory, on both sides
     /// (see `CExec::volatile_write`).
     pub ordinary: bool,
+    /// How many conditions `Ctx::ub` held when the source made the access (see
+    /// `Ctx::ub_held`).
+    pub(crate) ub_len: usize,
 }
 
 /// Functions that may return a second time, besides those declared `returns_twice`: the
@@ -5933,6 +5936,7 @@ impl<'a> CExec<'a> {
     /// or for 8 bytes two word events, the low word first, each with its half of `val`.
     fn push_volatile(&mut self, ctx: &mut Ctx, write: bool, addr: T, size: u8, val: T, float: bool) {
         let event = self.events.len();
+        let ub_len = ctx.ub.len();
         let push = |s: &mut Self, addr: T, size: u8, val: T, half: u8| {
             s.volatile.push(VolAccess {
                 write,
@@ -5945,6 +5949,7 @@ impl<'a> CExec<'a> {
                 narrow: None,
                 half,
                 ordinary: false,
+                ub_len,
             })
         };
         if size == 8 {
@@ -6089,6 +6094,7 @@ impl<'a> CExec<'a> {
             narrow: field.2,
             half: 0,
             ordinary: false,
+            ub_len: ctx.ub.len(),
         });
         val
     }
@@ -7469,6 +7475,7 @@ impl<'a> CExec<'a> {
                         range: None,
                         fill: None,
                         library: false,
+                        ub_len: ctx.ub.len(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -7524,6 +7531,7 @@ impl<'a> CExec<'a> {
                 range: None,
                 fill: None,
                 library: false,
+                ub_len: ctx.ub.len(),
             });
             ret.map(|r| r.0)
         };
@@ -9125,7 +9133,14 @@ impl<'a> CExec<'a> {
         {
             return false;
         }
-        self.events[range].rotate_right(1);
+        // (The lengths of `ub` stay with the places: each still counts the conditions
+        // recorded before the call made at its place, see `Ctx::ub_held`.  The calls moved
+        // all return and write nothing, see `verify::skippable`.)
+        let lens: Vec<usize> = self.events[range.clone()].iter().map(|e| e.ub_len).collect();
+        self.events[range.clone()].rotate_right(1);
+        for (e, n) in self.events[range].iter_mut().zip(lens) {
+            e.ub_len = n;
+        }
         for c in &mut self.pure_calls {
             c.0 = match c.0 {
                 i if i == j => k,
@@ -9583,6 +9598,7 @@ impl<'a> CExec<'a> {
             range: range.filter(|_| !keeps_world),
             fill: fill.filter(|_| !keeps_world),
             library: std::mem::take(&mut self.pending_library),
+            ub_len: ctx.ub.len(),
         });
         if !keeps_world {
             // The callee may have changed any world memory.
@@ -11025,7 +11041,14 @@ impl<'a> CExec<'a> {
             };
             format!("source arms: {} / {}", show(&ra), show(&rb))
         });
+        // (An arm that made an event or a volatile access is not kept by itself: the
+        // conditions it recorded after that point are recorded again at the end of `ub`
+        // below, behind the position the event or access was given, which would take them
+        // for conditions from before it (see `Ctx::ub_held`).  Arms that are merged make
+        // neither, see `join`.)
+        let quiet = |s: &Self| s.events.len() == base.events.len() && s.volatile.len() == base.volatile.len();
         let done = match (ra, rb) {
+            (Err(Stop::Undefined), Ok(_)) | (Ok(_), Err(Stop::Undefined)) if !quiet(&a) || !quiet(self) => None,
             (Ok(x), Ok(y)) => match self.join(ctx, cond, &base, a, x, y) {
                 Some((end, cov_a)) => {
                     let cov_b = self.cov.split_off(ncov);

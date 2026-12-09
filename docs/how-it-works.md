@@ -111,6 +111,24 @@ behaviour (no signed overflow, no division by zero, in-range shifts, in-bounds
 accesses to known objects). The machine code only has to match on inputs that
 satisfy them, which is precisely the freedom the C standard gives a compiler.
 
+That freedom does not reach back past a point where the program may stop: a
+call to a function defined elsewhere (it may exit, loop for ever or jump
+away), an inline assembly statement, or a volatile access (a write to a
+register may reset the device). What the source does up to such a point is
+defined whatever it does after it, so a condition the source records after one
+of its calls or volatile accesses holds for the binary only once the binary
+has made that call or access (and every one before it), not before. A binary
+that makes an access that may fault (misaligned, on a core where that faults)
+before a call, where the source makes the access only after it, differs; so
+does one that leaves the call or a volatile access out on the inputs for which
+the source has undefined behaviour later (an index out of bounds, a signed
+overflow, a null pointer, `__builtin_unreachable()`):
+
+    MISMATCH  after_call  14 bytes  binary traps (the access at 0x10004 is at an address that is not a multiple of 4, which faults on ARMv6-M) where the source is calling stop
+
+A source path that is certainly undefined after its last call or volatile
+access is dropped only once the binary has made all of them.
+
 Memory is a log of stores per side. A read whose relation to a store is not
 known (a pointer of unknown target may or may not have pointed there) yields a
 choice: the stored byte where the store covers it, the older contents

@@ -5703,12 +5703,75 @@ struct SegEnd<'a> {
     rt_readers: Vec<RtReader>,
 }
 
+/// `c_resume` while the binary has made the source's first `k` events and `v` volatile
+/// accesses: the conditions the source records from here on are held back as at the start
+/// (see `hold_ub`).  A source that runs into undefined behaviour on the way ends there, its
+/// last condition false (see `run_seg_body`): the binary must still make the calls and
+/// volatile accesses the source made before.
+fn c_resume_held(
+    ctx: &mut Ctx,
+    cx: &mut CExec,
+    b: usize,
+    upto: usize,
+    k: usize,
+    v: usize,
+) -> R<(Option<T>, bool, Option<usize>)> {
+    let from = ctx.ub.len();
+    let r = match c_resume(ctx, cx, b, upto) {
+        Err(Stop::Undefined) => {
+            let never = ctx.tm.fals();
+            ctx.ub.push(never);
+            Ok((None, false, None))
+        }
+        r => r,
+    };
+    hold_ub(ctx, cx, from, k, v)?;
+    r
+}
+
+/// Hold back the source's conditions of definedness from position `from` of `Ctx::ub` on
+/// that it recorded after an event or volatile access the binary has not made yet (the
+/// binary has made the first `k` events and `v` volatile accesses): see `Ctx::ub_held`.
+fn hold_ub(ctx: &mut Ctx, cx: &CExec, from: usize, k: usize, v: usize) -> R<()> {
+    let events: Vec<usize> = cx.events.iter().map(|e| e.ub_len).collect();
+    let vols: Vec<usize> = cx.volatile.iter().map(|a| a.ub_len).collect();
+    ctx.ub_hold(from, &events, &vols, k, v)
+}
+
 fn cut_error(what: &str) -> Stop {
     Stop::Unsupported(format!("loop proof: {what}"))
 }
 
 fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
+    // (Conditions a segment that stopped short left held belong to that segment's
+    // conditions, which the caller may since have replaced: they are not put back.)
+    ctx.ub_held.clear();
+    ctx.ub_delayed = false;
     let r = run_seg_body(ctx, job, ctl);
+    // A path the binary could not be followed on, on which conditions of the source were
+    // held back for a while (see `Ctx::ub_held`): the binary's branches were taken without
+    // them, so it may have gone where no input the source defines takes it, which those
+    // conditions would have ruled out at the branch.  Such a path is dropped, as one
+    // ruled out at its branch is: no input takes it under what holds where it stopped
+    // (and that is all the source's conditions recorded before the binary's last event or
+    // volatile access).
+    let r = match r {
+        Err(Stop::Unsupported(why)) if ctx.ub_delayed => {
+            let never = ctx.tm.fals();
+            match ctx.check(never) {
+                Ok(()) => Err(Stop::Undefined),
+                _ => Err(Stop::Unsupported(why)),
+            }
+        }
+        r => r,
+    };
+    // A segment that ended well has had every condition of the source given back (the
+    // binary made all its events and volatile accesses); one that stopped short keeps
+    // those it had not reached held, so that a difference found on it is asked about
+    // (`verify_attempt`) with what held where the binary was.  (`Ctx::restart` drops them.)
+    if r.is_ok() {
+        ctx.ub_restore();
+    }
     // Under a proof by induction of a modular attempt: a path from the function's entry on
     // which the binary calls a function where the source calls another one, and which some
     // input takes.  It is a path of the function as it is (a segment from the entry runs
@@ -5831,6 +5894,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         Ok(BodyEnd::Cut(b)) => (None, false, Some(b)),
         Ok(BodyEnd::Join) => unreachable!("a segment does not end inside a merged region"),
         Err(Stop::Halt) => (None, true, None),
+        // The source's path ends in undefined behaviour after it made calls or volatile
+        // accesses: what it did up to the last of them is defined (see `Ctx::ub_held`), and
+        // the binary must do the same up to there.  The path's conditions of definedness end
+        // with one that is false, held back until the binary has made all of them; then
+        // the path is dropped as before.  (A path of a sample or a prefix proves nothing and
+        // is dropped at once, as before.)
+        Err(Stop::Undefined)
+            if !ctl.sample && ctl.prefix.is_none() && (!cx.events.is_empty() || !cx.volatile.is_empty()) =>
+        {
+            let never = ctx.tm.fals();
+            ctx.ub.push(never);
+            (None, false, None)
+        }
         Err(e) => return Err(e),
     };
     crate::explain::report::note_source(&cx, ret, halted);
@@ -5851,6 +5927,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let stopped_at = cx.cut_snaps.len();
     // (The source's path condition ends here: see `bind_at_parting`.)
     let src_pc = ctx.pc.len();
+    // The binary starts before the source's first event and volatile access: what the
+    // source must not do after either does not hold for it yet (see `Ctx::ub_held`).
+    hold_ub(ctx, &cx, 0, 0, 0)?;
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
@@ -6111,6 +6190,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     loop {
         job.trace.borrow_mut().1 = k;
         m.nev = k as u32;
+        // (What the source must not do once the binary has made its events and volatile
+        // accesses so far: see `Ctx::ub_held`.)
+        if ctx.ub_release(k, m.vol_pos) {
+            return Err(Stop::Undefined);
+        }
         if cx.fell_off && k == cx.events.len() {
             // The source ran off the end of a naked function: the binary has done all the
             // source did, and what either does next is not defined.
@@ -6713,7 +6797,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     (ret, halted, c_cut) = {
                         let next = cx.cut_snaps.len() + 1;
-                        c_resume(ctx, &mut cx, b, next)?
+                        c_resume_held(ctx, &mut cx, b, next, k, m.vol_pos)?
                     };
                     m.vol = cx.volatile.clone();
                     m.plain = cx.plain_accesses(ctx);
@@ -7045,7 +7129,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         }
                         let (_, _, next) = {
                             let next = cx.cut_snaps.len() + 1;
-                            c_resume(ctx, &mut cx, b, next)?
+                            c_resume_held(ctx, &mut cx, b, next, k, m.vol_pos)?
                         };
                         let Some(next) = next else {
                             return Err(cut_error(
@@ -7072,6 +7156,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     return Err(cut_error("the binary reaches a loop head before the source's calls"));
                 }
                 check_volatile(ctx, &cx, &m, usize::MAX)?;
+                if ctx.ub_release(k, m.vol_pos) {
+                    return Err(Stop::Undefined);
+                }
                 let rt_readers = record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
                 job.rt_volatile.borrow_mut().extend(cx.rt_volatile.iter().copied());
                 let res = path_result(ctx, &cx, &m);
@@ -7108,7 +7195,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         && !ctx.implied(ok)
                     {
                         let upto = cx.cut_snaps.len() + 1;
-                        c_cut = c_resume(ctx, &mut cx, b, upto)?.2;
+                        c_cut = c_resume_held(ctx, &mut cx, b, upto, k, m.vol_pos)?.2;
                         more += 1;
                     }
                     let undefined = ctx.implied(ok);
@@ -7127,7 +7214,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    c_cut = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?.2;
+                    c_cut = c_resume_held(ctx, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?.2;
                 }
                 if c_cut.is_some() {
                     job.cut_miss.set((c_cut, None));
@@ -7174,7 +7261,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    (ret, halted, c_cut) = c_resume(ctx, &mut cx, b, stopped_at + ctl.finish + 1)?;
+                    (ret, halted, c_cut) = c_resume_held(ctx, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?;
                 }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
@@ -7205,6 +7292,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ));
                 }
                 check_volatile(ctx, &cx, &m, usize::MAX)?;
+                // (The binary has made every event and volatile access of the source.)
+                if ctx.ub_release(k, m.vol_pos) {
+                    return Err(Stop::Undefined);
+                }
                 if let Some(v) = ret
                     && matches!(p.ty(f.ty.ret), Type::Record(_))
                 {
