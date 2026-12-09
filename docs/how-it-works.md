@@ -706,8 +706,8 @@ unit's recorded options ask for is part of what its source means, as `-fwrapv` i
   library routine checked against its reference text mean their C text alone.
 
 The binary's call of `__stack_chk_fail` is accepted only at the end of the source's path
-(all its calls made, or all but a last one with nothing written after it, for a check made
-before a tail call), with the memory the handler sees the same on both sides, and where the
+(all its calls made, or all but a last one with nothing written after it and no object of
+the frame reachable by its callee, for a check made before a tail call), with the memory the handler sees the same on both sides, and where the
 path implies that the guard's bytes in the source's memory, as one of its calls saw them
 or as they are at the end, differ from those at entry. `__stack_chk_fail` must not come
 back: its code in the image is checked never to return (no return or computed jump
@@ -717,6 +717,23 @@ any callee (`modulo __stack_chk_fail`). A call of it where the guard may be inta
 canary kept or read back where a callee may write, another object checked in place of the
 guard, and a store of the binary to the guard are differences.
 
+The check is made where the function's frame is released. Where the function's last
+observable action is a call it makes itself, GCC may release the frame before that call
+and make it a sibling call (`b memset`, `bx r3`), checking the guard first: the function
+then reaches its exit point at the branch, and the callee runs after it. So the binary's
+call of `__stack_chk_fail` is also accepted just before the source's last call, where the
+function verified made that call itself (not a function it follows), the call returned,
+the callee can reach no object of the frame (none given to it or to an earlier call, no
+argument pointing into one: only such a call can be made once the frame is gone),
+and nothing observable was done after it (no call, volatile access, store to memory the
+caller can reach or to an object whose address was given away), with every call and
+volatile access of the source before it made and none after, the memory the handler sees
+the same as the source's just before the call, and the guard's bytes changed before the
+call (a change the callee makes is seen only by a check after it, which the first rule
+covers). The callee's effects are then made by neither side. A check before a call followed
+by anything observable, the handler called where the guard may be intact, and part of the
+callee's work done before the check are still differences.
+
 The same holds of a function the source follows rather than compares as a call, such as
 `sha256_Init` where the image has only GCC's piece of it, `sha256_Init.part.0`, which
 `sha256_Raw` calls: the binary's call of `__stack_chk_fail` is also accepted where the
@@ -724,8 +741,8 @@ source has just returned from such a function whose unit asks for the protector,
 call and volatile access of the source up to that point made and none after, the memory
 the handler sees the same as the source's there, and the guard's bytes changed while that
 function ran (from its entry to one of its calls or its return; a change before it was
-entered does not count). The program ends there, so what the source does afterwards is done
-by neither side.
+entered does not count), whether or not the source makes calls after it. The program ends
+there, so what the source does afterwards is done by neither side.
 
 The options are read from the unit's records (`DW_AT_producer`: GCC writes them with `-g`,
 clang with `-g -grecord-command-line`) or given to cverif (`--options`). Where neither

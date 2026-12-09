@@ -53,3 +53,14 @@ void ctx_raw_wiped(uint8_t *out)
     ctx_update(&c, out);
     ctx_final(&c, out);
 }
+
+/* The piece is the last call, followed only by a store (issue #138): where its check
+ * fails, the source has made every call. */
+uint32_t g_inits;
+
+void ctx_raw_last(void)
+{
+    ctx_t c;
+    ctx_init(&c);
+    g_inits += c.state[0];
+}

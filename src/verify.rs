@@ -10938,8 +10938,9 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 ///
 /// Soundness.  The call is the protector's (`May`) only
 /// - at the end of the source's path: every call of the source made, or every one but the
-///   last with nothing written after it (the check is made where the function's frame is
-///   released, which comes before a call made as a tail call), with the volatile accesses and
+///   last with nothing written after it, a call given no object of the frame (the check is
+///   made where the function's frame is released, which comes before a call made as a tail
+///   call, and only such a call can be made after the frame is gone), with the volatile accesses and
 ///   the memory the handler sees (every byte either side wrote) the same on both sides;
 /// - where the path condition implies that the guard's bytes did not stay the same while the
 ///   function ran: in the source's memory as one of its earlier calls saw them, or as they
@@ -10952,7 +10953,8 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 ///   rests on it as on any callee whose code is elsewhere (`modulo`).  Code of it that may
 ///   return leaves the path inconclusive: the build's meaning is that the program exits there.
 ///
-/// Elsewhere, the call may be that of a function the source follows: see `returned_abort`.
+/// Elsewhere, the call may be that of a function the source follows (see `returned_abort`),
+/// or the check made before the source's last call, a sibling call (see `tail_abort`).
 #[allow(clippy::too_many_arguments)]
 fn protector_abort(
     ctx: &mut Ctx,
@@ -10997,14 +10999,57 @@ fn protector_abort(
         && cx.events[k].asm.is_none()
         && !cx.events[k].noreturn
         && !cx.events[k].returns_twice
+        // (A callee that may reach an object of the frame cannot be called after the frame
+        // is released: the check made before it is not at the function's exit point.)
+        && cx.events[k].escaped.is_empty()
     {
         Some(Some(&cx.events[k]))
     } else {
         None
     };
-    let Some(last) = last else {
-        return returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
+    // Each reading under which the build may call the handler here is tried in turn, until
+    // one accepts the binary's call: the end of the source's path, the end of a function
+    // the source follows (see `returned_abort`: also where every call was made, a followed
+    // function then having returned last), and the check before the source's last call
+    // (see `tail_abort`).  Each is sound on its own; a difference under one of them, or a
+    // point that is none of them, leaves the others to try.  (Where none accepts it, the
+    // first one's answer is given.)
+    let first = match last {
+        None => returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs),
+        Some(last) => end_abort(ctx, job, cx, m, k, last, name, &guard_in, &differs),
     };
+    let retry = |r: &R<Option<usize>>| matches!(r, Ok(None) | Err(Stop::Mismatch(..)));
+    if !retry(&first) {
+        return first;
+    }
+    if last.is_some() {
+        let r = returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
+        if !retry(&r) {
+            return r;
+        }
+    }
+    let r = tail_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
+    if !retry(&r) {
+        return r;
+    }
+    first
+}
+
+/// The binary calls the stack protector's handler `name` at the end of the source's path
+/// (`last`: None where every call of the source was made, the last call where every one but
+/// it was, with nothing written after it).  See `protector_abort`.
+#[allow(clippy::too_many_arguments)]
+fn end_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    last: Option<&Event>,
+    name: &str,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+) -> R<Option<usize>> {
     // The memory the handler sees, the same on both sides.
     match last {
         None => {
@@ -11036,24 +11081,127 @@ fn protector_abort(
     }
     // The guard's bytes at entry, in the source's memory as each of its earlier calls saw
     // them, and now (the binary's memory, which is the source's: compared above).
-    let entry = env.initial(ctx, ga, 4, 0);
-    let mut init = image_init(job.image, m.mem.epoch, None);
-    let now = ctx.mem_read(&m.mem, ga, 4, &mut init);
-    let mut changed = differs(ctx, entry, now);
-    for ev in &cx.events[..k] {
-        let v = guard_in(ctx, &ev.writes, ev.epoch);
-        let ne = differs(ctx, entry, v);
-        changed = ctx.tm.or(changed, ne);
-    }
-    if !ctx.implied(changed) {
+    if !guard_changed(ctx, job, cx, m, k, None, guard_in, differs) {
         return Ok(None);
     }
     protector_handler(job, job.protector, cx, name)
 }
 
-/// The binary calls the stack protector's handler `name` at event `k` of the source, not at
-/// the end of the source's path (or the function verified has no protector): the check that
-/// ends a function the source follows, inlined in neither (GCC 10's `sha256_Init.part.0`,
+/// Does the path condition imply that the guard's bytes did not stay the same while the
+/// function verified ran, up to the binary's call of the handler at event `k` of the
+/// source?  They differ from those at entry in the source's memory as one of its first `k`
+/// calls saw them, in `also` (a snapshot of the source's world memory: writes since it, and
+/// its epoch), or in the binary's memory now (which the caller has proved the same as the
+/// source's at that point).
+#[allow(clippy::too_many_arguments)]
+fn guard_changed(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    also: Option<(&[crate::sym::Write], u32)>,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+) -> bool {
+    let Some(g) = ctx.stack_guard else {
+        return false;
+    };
+    let ga = ctx.tm.konst(32, g as u64);
+    let entry = job.env.initial(ctx, ga, 4, 0);
+    let mut init = image_init(job.image, m.mem.epoch, None);
+    let now = ctx.mem_read(&m.mem, ga, 4, &mut init);
+    let mut changed = differs(ctx, entry, now);
+    for ev in &cx.events[..k.min(cx.events.len())] {
+        let v = guard_in(ctx, &ev.writes, ev.epoch);
+        let ne = differs(ctx, entry, v);
+        changed = ctx.tm.or(changed, ne);
+    }
+    if let Some((writes, epoch)) = also {
+        let v = guard_in(ctx, writes, epoch);
+        let ne = differs(ctx, entry, v);
+        changed = ctx.tm.or(changed, ne);
+    }
+    ctx.implied(changed)
+}
+
+/// The binary calls the stack protector's handler `name` at event `k` of the source, before
+/// the source's last call (GCC 13's check before a sibling call that ends the function:
+/// `b.w memset`, `bx r3`, issue #138), where neither `end_abort` nor `returned_abort`
+/// accepts it.
+///
+/// Soundness.  The build's meaning of a protected function is its C text, except that where
+/// the guard did not keep its contents while it ran, it may call `__stack_chk_fail` instead
+/// of returning (see `Protector`), the check being made where the function's frame is
+/// released.  Where the function's last observable action is a call it makes itself, its
+/// frame may be released before that call (a sibling call: the callee then returns to the
+/// function's caller), and the check made there: the function has then reached its exit
+/// point, and the callee runs after it.  So the call of the handler there, which ends the
+/// program, is the build's meaning only where a failure was already reachable at that point:
+/// the guard changed before the call, not by the callee (a change the callee makes is seen
+/// only by a check after it, which `end_abort` covers).  The binary's call is accepted only
+/// - where the source's last call (`CExec::tail_call`) is one the function verified made
+///   itself, not one a function it follows made, and it returned (not a call that does not
+///   return, nor one that may return twice), one that can be made after the frame is
+///   released: no argument points into an object of the frame, no call it makes is given
+///   one (`Event::escaped`), and a callee the source follows is not one where the address of
+///   such an object was given away before; with nothing observable done after it on the
+///   path, which then returned (`ended`): the same calls, volatile accesses, stores to world
+///   memory and to exposed objects, and exposed objects, at the return as just after the call
+///   (`CExec::observed`: a merged region whose arms made a call leaves no last call);
+/// - where the binary has made every call of the source before that one and none after
+///   (`k`), every volatile access before it and none after, and the memory the handler sees
+///   (world memory as the source has it just before the call) is the same on both sides;
+/// - where the path condition implies that the guard's bytes changed before the call: in
+///   the source's memory as one of its earlier calls saw them, or just before the call (the
+///   binary's memory now, proved the same);
+/// - where the function's unit asks for the protector, and `__stack_chk_fail` does not come
+///   back (`protector_handler`).
+///
+/// A binary that calls the handler where the guard may be intact, before a call that is not
+/// the last thing the function does, or with the callee's effects or anything else
+/// missing or extra, is not accepted here; one that skips the check returns as the C text
+/// does, which is the build's meaning (see `Protector`).
+#[allow(clippy::too_many_arguments)]
+fn tail_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    name: &str,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+) -> R<Option<usize>> {
+    if job.protector == Protector::Off {
+        return Ok(None);
+    }
+    let Some(t) = &cx.tail_call else {
+        return Ok(None);
+    };
+    if t.after.is_none() || t.after != cx.end_observed || t.event != k || t.volatile != m.vol_pos {
+        return Ok(None);
+    }
+    compare_world(
+        ctx,
+        job,
+        &t.writes,
+        t.epoch,
+        &t.exposed,
+        m,
+        "memory at the call of __stack_chk_fail",
+        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+    )?;
+    if !guard_changed(ctx, job, cx, m, k, Some((&t.writes, t.epoch)), guard_in, differs) {
+        return Ok(None);
+    }
+    protector_handler(job, job.protector, cx, name)
+}
+
+/// The binary calls the stack protector's handler `name` at event `k` of the source, where
+/// the end of the source's path does not account for it (or the function verified has no
+/// protector; also where every call of the source was made, the source then doing more
+/// after the function returned, issue #138): the check that ends a function the source follows, inlined in neither (GCC 10's `sha256_Init.part.0`,
 /// the piece of `sha256_Init` past its test of a null context, called by `sha256_Raw` where
 /// the source's `sha256_Init` is followed, issue #120).  `guard_in` reads the guard's bytes
 /// in a snapshot of world memory, `differs` says two values of them differ.

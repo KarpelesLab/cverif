@@ -4487,7 +4487,48 @@ pub struct CExec<'a> {
     pub(crate) note_returns: bool,
     /// The returns of followed functions, in the order they happened (see `Returned`).
     pub(crate) returns: Vec<Returned>,
+    /// The last call the outermost function made, where `note_returns` is set (see
+    /// `TailCall`), and the number of such calls made so far.
+    pub(crate) tail_call: Option<TailCall>,
+    tail_seq: u64,
+    /// How many calls are being evaluated (`call`), one inside the arguments of another.
+    call_nest: u32,
+    /// What had been observably done (`observed`) as the outermost function returned, its
+    /// locals still live.
+    pub(crate) end_observed: Option<Observed>,
 }
+
+/// A call the function verified made itself (not one made by a function it follows), as it
+/// was about to be made, its arguments evaluated: what the stack protector's check made
+/// before a sibling call sees, if the binary has one there (see `verify::tail_abort`).
+#[derive(Clone, Debug)]
+pub(crate) struct TailCall {
+    /// The number of events and volatile accesses made before the call.
+    pub(crate) event: usize,
+    pub(crate) volatile: usize,
+    /// World memory before the call: the writes since the snapshot, the snapshot, and the
+    /// objects exposed then.
+    pub(crate) writes: Vec<crate::sym::Write>,
+    pub(crate) epoch: u32,
+    pub(crate) exposed: Vec<crate::sym::Exposed>,
+    /// What had been observably done once the call returned (`CExec::observed`); None until
+    /// it returns, for one that made a call that may return twice, and for one whose callee
+    /// may reach an object of the function's frame (`reach`, or a call it made that was
+    /// given one: `Event::escaped`), which the frame cannot be released before.
+    pub(crate) after: Option<Observed>,
+    /// An argument points into an object of the function's frame, or the callee is followed
+    /// where the address of one was given away.
+    reach: bool,
+    /// `CExec::call_nest` and `CExec::tail_seq` when it was made.
+    nest: u32,
+    seq: u64,
+}
+
+/// What a path has done so far that the outside may see, as far as the stack protector's
+/// check before a sibling call needs it (see `CExec::observed`): two points of a path with
+/// the same `Observed` have the same calls, volatile accesses, world memory, exposed
+/// objects and stores to them.
+pub(crate) type Observed = (usize, usize, u64, u32, usize, u64);
 
 /// A function the source followed (a call it did not compare as a call) as it returned on
 /// the path: what the stack protector's check at its end sees, if the binary has one there
@@ -5180,6 +5221,10 @@ impl<'a> CExec<'a> {
             iter_lits: Vec::new(),
             note_returns: false,
             returns: Vec::new(),
+            tail_call: None,
+            tail_seq: 0,
+            call_nest: 0,
+            end_observed: None,
         }
     }
 
@@ -7102,6 +7147,51 @@ impl<'a> CExec<'a> {
         (self.events.len() + self.volatile.len(), self.loads)
     }
 
+    /// What has been observably done so far (see `Observed`): the calls and volatile accesses
+    /// made, the stores to world memory (`Mem::stores`, which counts every store a merged
+    /// region's arms made too: `Ctx::join_mem`) and its snapshot, the objects exposed, and
+    /// the stores to them.
+    pub(crate) fn observed(&self) -> Observed {
+        let mut bases: Vec<T> = self.mem.exposed.iter().map(|e| e.base).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        let exposed_stores = bases
+            .iter()
+            .map(|b| self.mem.private_stores.get(b).copied().unwrap_or(0))
+            .sum();
+        (
+            self.events.len(),
+            self.volatile.len(),
+            self.mem.stores,
+            self.mem.epoch,
+            self.mem.exposed.len(),
+            exposed_stores,
+        )
+    }
+
+    /// The outermost function is about to make a call, its arguments `args` evaluated:
+    /// remember what the stack protector's check made before it would see (see `TailCall`).
+    /// `followed`: the source follows the callee (its body may reach an object of the
+    /// function's frame whose address was given away before).
+    fn note_tail_call(&mut self, ctx: &Ctx, args: &[T], followed: bool) {
+        if !self.note_returns || self.frames.len() != 1 {
+            return;
+        }
+        self.tail_seq += 1;
+        let reach = args.iter().any(|&v| ctx.mentions_private(v)) || (followed && !self.mem.exposed.is_empty());
+        self.tail_call = Some(TailCall {
+            reach,
+            event: self.events.len(),
+            volatile: self.volatile.len(),
+            writes: self.mem.world.clone(),
+            epoch: self.mem.epoch,
+            exposed: self.mem.exposed.clone(),
+            after: None,
+            nest: self.call_nest,
+            seq: self.tail_seq,
+        });
+    }
+
     /// Two parts of an expression were evaluated one after the other where the language
     /// leaves the order open (`before`, `mid`, and now): another order is a different
     /// execution if one part did something observable and the other observed or did
@@ -8252,6 +8342,29 @@ impl<'a> CExec<'a> {
     }
 
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
+        // (Where this call is one the outermost function makes, what has been done once it
+        // returns: see `TailCall`.)
+        let (seq, events) = (self.tail_seq, self.events.len());
+        self.call_nest += 1;
+        let r = self.call_inner(ctx, e, callee, args);
+        self.call_nest -= 1;
+        let v = r?;
+        // (The entry this call made, not one a call in its arguments made.)
+        let mine = (self.tail_call.as_ref())
+            .filter(|t| t.seq > seq && t.nest == self.call_nest + 1 && !t.reach)
+            .map(|t| t.event.max(events).min(self.events.len()));
+        if let Some(from) = mine
+            && !(self.events[from..].iter()).any(|ev| ev.returns_twice || !ev.escaped.is_empty())
+        {
+            let after = self.observed();
+            if let Some(t) = &mut self.tail_call {
+                t.after = Some(after);
+            }
+        }
+        Ok(v)
+    }
+
+    fn call_inner(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         let p = self.prog();
         // The function designator of a call through a pointer and the arguments are
         // evaluated in any order (C11 6.5.2.2p10): here the designator after the arguments,
@@ -8498,6 +8611,7 @@ impl<'a> CExec<'a> {
             } else {
                 None
             };
+            self.note_tail_call(ctx, &vals, true);
             let r = self.run_function(ctx, fid, &vals, site)?;
             return match r {
                 Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
@@ -9694,6 +9808,8 @@ impl<'a> CExec<'a> {
             fp.groups.push((vals.len() - before, class));
         }
         self.pending_fp = fp;
+        let words: Vec<T> = vals.iter().map(|v| v.0).collect();
+        self.note_tail_call(ctx, &words, false);
         Ok(vals)
     }
 
@@ -11243,6 +11359,9 @@ impl<'a> CExec<'a> {
             self.fell_off = true;
             return Err(Stop::Halt);
         }
+        if self.frames.len() == 1 && matches!(r, Ok(BodyEnd::Ret(_))) {
+            self.end_observed = Some(self.observed());
+        }
         let live_restricts = self.frames.last().expect("an activation").restricts;
         let va = self.frames.last().expect("an activation").va;
         self.restricts.truncate(live_restricts);
@@ -11550,6 +11669,12 @@ impl<'a> CExec<'a> {
             self.vol_pending = None;
         }
         self.world_loads = self.world_loads.max(a.world_loads);
+        // (A call the outermost function made in an arm was made on that side only: after
+        // the region no call is the last one it made, until it makes another.)
+        if a.tail_seq != base.tail_seq || self.tail_seq != base.tail_seq {
+            self.tail_call = None;
+            self.tail_seq = self.tail_seq.max(a.tail_seq);
+        }
         self.last_br = None;
         let mut cov = a.cov;
         Some((end, cov.split_off(base.cov.len())))

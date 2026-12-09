@@ -5427,13 +5427,19 @@ fn check_branch(f: &str, to: Option<&dyn Fn(&str) -> String>) -> String {
 /// linked with `--gc-sections` with what it calls (the whole `ctx_init` is then not linked
 /// in, only the piece of it GCC splits off, `ctx_init.part.0`).
 fn protector_piece(cc: &Cc, flags: &[&str], edit: &dyn Fn(&str) -> String) -> Image {
-    let text = assembly(cc, &corpus("protector_piece.c"), flags);
+    protector_linked(cc, "protector_piece", flags, edit)
+}
+
+/// `<name>.c` compiled by `cc` with `flags` to assembly, changed by `edit`, and linked with
+/// `--gc-sections` with `<name>_rt.c`.
+fn protector_linked(cc: &Cc, name: &str, flags: &[&str], edit: &dyn Fn(&str) -> String) -> Image {
+    let text = assembly(cc, &corpus(&format!("{name}.c")), flags);
     let asm = unique("s");
     std::fs::write(&asm, edit(&text)).unwrap();
     let obj = unique("o");
     let rt = unique("o");
     let elf = unique("elf");
-    for (from, to) in [(&asm, &obj), (&corpus("protector_piece_rt.c"), &rt)] {
+    for (from, to) in [(&asm, &obj), (&corpus(&format!("{name}_rt.c")), &rt)] {
         let out = Command::new(cc.name)
             .args(cc.flags)
             .args(["-Os", "-w", "-c"])
@@ -5473,8 +5479,10 @@ fn protector_piece(cc: &Cc, flags: &[&str], edit: &dyn Fn(&str) -> String) -> Im
 /// called by `sha256_Raw`).  A callee whose code is not under proof (`wipe`) may change the
 /// guard while that function runs, and its check then calls `__stack_chk_fail` before the
 /// caller makes its next calls: what the build means, as for the function verified, where the
-/// options are recorded.  The caller checking its own canary right after the piece returns is
-/// the same run.  Not proved: the options not recorded; the piece's canary overwritten by its
+/// options are recorded, also where the piece is the caller's last call, followed only by a
+/// store (issue #138: every call of the source is then made where the check fails).  The
+/// caller checking its own canary right after the piece returns is the same run.  Not
+/// proved: the options not recorded; the piece's canary overwritten by its
 /// own code; the piece calling the handler whatever the guard; the caller checking its canary
 /// between the piece and its next call where the guard changed before the piece ran (the
 /// piece's check would not fail, the caller's comes after its calls).
@@ -5501,7 +5509,7 @@ fn stack_protector_in_a_piece() {
         }
         // Without the options, whether the check is part of the build is not known.
         let r = check(&protector_piece(cc, &flags, &same), &src);
-        for name in ["ctx_raw", "ctx_raw_wiped"] {
+        for name in ["ctx_raw", "ctx_raw_wiped", "ctx_raw_last"] {
             assert!(
                 matches!(func(&r, name).status, Status::Inconclusive(_)),
                 "{what}: {name} without options\n{}",
@@ -5567,6 +5575,255 @@ fn stack_protector_in_a_piece() {
                 "{what}: {name}: {victim}\n{}",
                 describe(&r)
             );
+        }
+    }
+}
+
+/// The lines of the canary check of `f` (split in lines): from the load of the guard's
+/// address (`ldr r3, .L..`) to the label the check's branch over `bl __stack_chk_fail`
+/// goes to, both included.
+fn check_span(lines: &[&str]) -> (usize, usize) {
+    let at = (lines.iter())
+        .position(|l| *l == "\tbl\t__stack_chk_fail")
+        .unwrap_or_else(|| panic!("no call of __stack_chk_fail in\n{}", lines.join("\n")));
+    let start = (0..at)
+        .rev()
+        .find(|&i| lines[i].starts_with("\tldr\tr3, .L"))
+        .unwrap_or_else(|| panic!("no load of the guard's address in\n{}", lines.join("\n")));
+    let label = (start..at)
+        .find_map(|i| lines[i].strip_prefix("\tbeq\t"))
+        .unwrap_or_else(|| panic!("no branch over the call in\n{}", lines.join("\n")));
+    let end = (at + 1..lines.len())
+        .find(|&i| lines[i] == format!("{label}:"))
+        .unwrap_or_else(|| panic!("no label {label} after the call in\n{}", lines.join("\n")));
+    (start, end)
+}
+
+/// The index of the first line of `lines` from `from` on that starts with `prefix`.
+fn line_at(lines: &[&str], from: usize, prefix: &str) -> usize {
+    (from..lines.len())
+        .find(|&i| lines[i].starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} in\n{}", lines.join("\n")))
+}
+
+/// `f`, whose canary check comes before the sibling call `branch` (after the frame is
+/// released by `add sp` and `pop {.., lr}`), with the call made first (`call`) and the check
+/// after it, before the frame is released (`pop {.., pc}`).  `rename`: registers the check
+/// uses instead of those GCC gave it.
+fn check_after_sibling(f: &str, branch: &str, call: &str, rename: &[(&str, &str)]) -> String {
+    let lines: Vec<&str> = f.lines().collect();
+    let (start, end) = check_span(&lines);
+    let b = line_at(&lines, end, branch);
+    let add = line_at(&lines, end, "\tadd\tsp, sp, #");
+    let pop = line_at(&lines, end, "\tpop\t{");
+    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
+    out.extend(
+        (end + 1..b)
+            .filter(|&i| i != add && i != pop)
+            .map(|i| lines[i].to_string()),
+    );
+    out.push(call.to_string());
+    out.extend(lines[start..=end].iter().map(|l| renamed(l, rename)));
+    out.push(lines[add].to_string());
+    out.push(lines[pop].replace("lr}", "pc}"));
+    out.extend(lines[b + 1..].iter().map(|l| l.to_string()));
+    out.join("\n") + "\n"
+}
+
+/// `f`, whose canary check comes after its last call `call` (and before the frame is
+/// released by `add sp` and `pop {.., pc}`), with the check first and the call made as a
+/// sibling call `branch` after the frame is released.  `rename`: registers the check uses
+/// instead of those GCC gave it (the call's target is in one of them).
+fn check_before_sibling(f: &str, call: &str, branch: &str, rename: &[(&str, &str)]) -> String {
+    let lines: Vec<&str> = f.lines().collect();
+    let c = (lines.iter())
+        .position(|l| *l == call)
+        .unwrap_or_else(|| panic!("no {call:?} in\n{f}"));
+    let (start, end) = check_span(&lines);
+    assert!(c < start, "the check comes before {call:?} in\n{f}");
+    let add = line_at(&lines, end, "\tadd\tsp, sp, #");
+    let pop = line_at(&lines, end, "\tpop\t{");
+    let mut out: Vec<String> = lines[..c].iter().map(|l| l.to_string()).collect();
+    out.extend(lines[c + 1..start].iter().map(|l| l.to_string()));
+    out.extend(lines[start..=end].iter().map(|l| renamed(l, rename)));
+    out.extend((end + 1..add).map(|i| lines[i].to_string()));
+    out.push(lines[add].to_string());
+    out.push(lines[pop].replace("pc}", "lr}"));
+    out.push(branch.to_string());
+    out.extend(lines[pop + 1..].iter().map(|l| l.to_string()));
+    out.join("\n") + "\n"
+}
+
+/// The instruction `l` with the registers `rename` gives replaced (a directive as it is).
+fn renamed(l: &str, rename: &[(&str, &str)]) -> String {
+    let mut l = l.to_string();
+    if l.starts_with('\t') && !l.starts_with("\t.") {
+        for (from, to) in rename {
+            l = l.replace(from, to);
+        }
+    }
+    l
+}
+
+/// `f` with its canary check moved to just after the line `line` (`before`: just before it).
+fn check_moved(f: &str, line: &str, before: bool) -> String {
+    let lines: Vec<&str> = f.lines().collect();
+    let (start, end) = check_span(&lines);
+    let a = (lines.iter())
+        .position(|l| *l == line)
+        .unwrap_or_else(|| panic!("no {line:?} in\n{f}"));
+    assert!(a < start, "the check comes before {line:?} in\n{f}");
+    let a = if before { a } else { a + 1 };
+    let mut out: Vec<String> = lines[..a].iter().map(|l| l.to_string()).collect();
+    out.extend(lines[start..=end].iter().map(|l| l.to_string()));
+    out.extend(lines[a..start].iter().map(|l| l.to_string()));
+    out.extend(lines[end + 1..].iter().map(|l| l.to_string()));
+    out.join("\n") + "\n"
+}
+
+/// `f` with `text` inserted before its canary check.
+fn before_check(f: &str, text: &str) -> String {
+    let lines: Vec<&str> = f.lines().collect();
+    let (start, _) = check_span(&lines);
+    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
+    out.push(text.to_string());
+    out.extend(lines[start..].iter().map(|l| l.to_string()));
+    out.join("\n") + "\n"
+}
+
+/// cverif issue #138: GCC makes the stack protector's check before a sibling call that ends
+/// the function (`b memset` in Trezor's touch_deinit, `bx r3` in ui_progress): the function's
+/// frame is released there, and the callee runs after the function's exit point.  Where a
+/// callee whose code is not under proof changed the guard before that call, the binary calls
+/// `__stack_chk_fail` without making the call, which is what the build means with the
+/// options recorded (a change the last callee makes is seen only by a check after it).  Also
+/// proved: the check after the last call (C's own order), and no check at all (the build's
+/// meaning where the guard does not change, see `verify::Protector`).  Not proved: the
+/// handler called whatever the guard, the check reading the canary from a slot a callee
+/// wrote, the check before a call that is not the last thing the function does, the check
+/// before a last call that may reach a local (given to an earlier callee), with the frame
+/// kept or released, and part of the last callee's work done before the check.  Without the options recorded, a function
+/// whose check is before its sibling call is not proved.
+#[test]
+fn stack_protector_before_a_sibling_call() {
+    let same = |t: &str| t.to_string();
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let src = corpus("protector_tail.c");
+        let flags = [
+            "-Os",
+            "-fstack-protector-strong",
+            "-ffunction-sections",
+            "-fdata-sections",
+        ];
+        let recorded = [&flags[..], &["-g"]].concat();
+        let build = |edit: &dyn Fn(&str) -> String| protector_linked(cc, "protector_tail", &recorded, edit);
+        let text = assembly(cc, &src, &recorded);
+        if !function_text(&text, "dev_deinit").contains("\n\tb\tmemset\n") {
+            eprintln!("skipping {what}: dev_deinit does not end in a sibling call of memset");
+            continue;
+        }
+        if !function_text(&text, "notify").contains("\n\tbx\tr3") {
+            eprintln!("skipping {what}: notify does not end in a sibling call through a pointer");
+            continue;
+        }
+        let proved: [(&str, Edit); 4] = [
+            ("as compiled", Box::new(same)),
+            (
+                "notify's check after its call through a pointer",
+                Box::new(|t: &str| {
+                    in_function(t, "notify", |f| {
+                        check_after_sibling(f, "\tbx\tr3", "\tblx\tr3", &[("r3", "r1"), ("r2", "ip")])
+                    })
+                }),
+            ),
+            (
+                "dev_deinit's check after memset",
+                Box::new(|t: &str| {
+                    in_function(t, "dev_deinit", |f| {
+                        check_after_sibling(f, "\tb\tmemset", "\tbl\tmemset", &[])
+                    })
+                }),
+            ),
+            (
+                "dev_deinit without its check",
+                Box::new(|t: &str| in_function(t, "dev_deinit", |f| replace_nth(f, "\tbl\t__stack_chk_fail\n", "", 0))),
+            ),
+        ];
+        for (name, edit) in &proved {
+            let r = check(&build(&**edit), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}: {name}: {}\n{}", f.name, describe(&r));
+                assert!(f.assumes.is_empty(), "{what}: {name}\n{}", describe(&r));
+            }
+        }
+        // Without the options, whether the check is part of the build is not known.
+        let r = check(&protector_linked(cc, "protector_tail", &flags, &same), &src);
+        assert!(
+            matches!(func(&r, "dev_deinit").status, Status::Inconclusive(_)),
+            "{what}: dev_deinit without options\n{}",
+            describe(&r)
+        );
+        let mutants: [(&str, &str, Edit); 7] = [
+            (
+                "the handler called whatever the guard, before the sibling call",
+                "dev_deinit",
+                Box::new(|t: &str| in_function(t, "dev_deinit", |f| check_branch(f, None))),
+            ),
+            (
+                "the check reads the canary from the slot poll writes",
+                "dev_deinit",
+                Box::new(|t: &str| {
+                    in_function(t, "dev_deinit", |f| {
+                        replace_nth(f, "\tldr\tr3, [sp, #4]\n", "\tldr\tr3, [sp]\n", 0)
+                    })
+                }),
+            ),
+            (
+                "part of memset's work done before the check",
+                "dev_deinit",
+                Box::new(|t: &str| {
+                    in_function(t, "dev_deinit", |f| before_check(f, "\tmovs\tr2, #0\n\tstr\tr2, [r4]"))
+                }),
+            ),
+            (
+                "the check before a call followed by a store",
+                "dev_reset",
+                Box::new(|t: &str| in_function(t, "dev_reset", |f| check_moved(f, "\tbl\tpoll", false))),
+            ),
+            (
+                "the handler called whatever the guard, before a call through a pointer",
+                "notify",
+                Box::new(|t: &str| in_function(t, "notify", |f| check_branch(f, None))),
+            ),
+            (
+                "the check before a last call that may read a local through a pointer kept",
+                "forward",
+                Box::new(|t: &str| in_function(t, "forward", |f| check_moved(f, "\tbl\treport", true))),
+            ),
+            (
+                "the frame released before a call that may read a local through a pointer kept",
+                "forward",
+                Box::new(|t: &str| {
+                    in_function(t, "forward", |f| {
+                        check_before_sibling(f, "\tbl\treport", "\tb\treport", &[])
+                    })
+                }),
+            ),
+        ];
+        for (name, victim, edit) in &mutants {
+            let r = check(&build(&**edit), &src);
+            assert!(
+                matches!(func(&r, victim).status, Status::Mismatch(_)),
+                "{what}: {name}: {victim}\n{}",
+                describe(&r)
+            );
+            for f in r.funcs.iter().filter(|f| f.name != *victim) {
+                assert_eq!(f.status, Status::Proved, "{what}: {name}: {}\n{}", f.name, describe(&r));
+            }
         }
     }
 }

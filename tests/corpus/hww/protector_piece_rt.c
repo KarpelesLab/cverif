@@ -6,11 +6,13 @@ void ctx_update(void *c, const uint8_t *data) { *(uint8_t *)c = data[0]; }
 void ctx_final(void *c, uint8_t *out) { out[0] = *(uint8_t *)c; }
 void ctx_raw(uint8_t *out);
 void ctx_raw_wiped(uint8_t *out);
+void ctx_raw_last(void);
 void _start(void)
 {
     uint8_t out[4];
     ctx_raw(out);
     ctx_raw_wiped(out);
+    ctx_raw_last();
     for (;;)
         ;
 }
