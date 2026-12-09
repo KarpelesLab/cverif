@@ -18,6 +18,10 @@ const FRAME: u64 = 1 << 20;
 /// each release at a fresh base of its own.
 const RELEASED_MEM: u32 = 0x6000_0000;
 
+/// Memory the stack below the stack pointer is read from after a call where it held stores
+/// at unknown places or ranges of unknown contents (`Machine::forget_unplaced_below_sp`).
+const CLOBBERED_MEM: u32 = 0x6000_0001;
+
 /// A range of the stack the stack pointer rose past (`Machine::release_stack`).
 fn released(w: &crate::sym::Write) -> bool {
     w.havoc.is_some_and(|h| h.mem == RELEASED_MEM)
@@ -1503,8 +1507,11 @@ impl Machine {
     }
 
     /// A callee (or an interrupt) may overwrite the stack below the stack pointer: what the
-    /// binary stored there before a call is gone when the call returns.
+    /// binary stored there before a call is gone when the call returns.  Plain stores are
+    /// rewritten in place (below); stores through a pointer of unknown target and ranges of
+    /// unknown contents that may lie there are hidden as a whole (`forget_unplaced_below_sp`).
     fn forget_below_sp(&mut self, ctx: &mut Ctx) {
+        self.forget_unplaced_below_sp(ctx);
         let Some(sp) = ctx.tm.const_diff(self.regs[13], self.sp0) else {
             self.forget_below_dynamic_sp(ctx);
             return;
@@ -1588,6 +1595,65 @@ impl Machine {
                 self.clobbers += 1;
                 w.val = ctx.event_sym(&format!("clob.stack{}", self.clobbers), w.size * 8);
             }
+        }
+    }
+
+    /// `forget_below_sp` for the entries of the stack's log that are not plain stores at an
+    /// address of their own: a store through a pointer of unknown target (which lands, if in
+    /// this memory, inside the object of its guard, at or above the object's start) and a
+    /// range of unknown contents (from its base up).  Where one of them may start below the
+    /// stack pointer, everything below the stack pointer (the 2^31 bytes under it) is laid
+    /// over with unknown contents of its own (memory `CLOBBERED_MEM` at a fresh base, as in
+    /// `release_stack`), newer than every entry, so no read finds what such an entry held
+    /// there.  Bytes at or above the stack pointer are apart from that range.  (The ranges
+    /// the stack pointer released, `release_stack`, are unknown already; what lies under
+    /// them is what this forgets, for the reads that see through them.)  An entry is left
+    /// alone only where its start is shown at or above the stack pointer: at known offsets,
+    /// or by the prover in frame positions, as `forget_below_dynamic_sp` does.
+    fn forget_unplaced_below_sp(&mut self, ctx: &mut Ctx) {
+        let (sp, sp0) = (self.regs[13], self.sp0);
+        let Some(key) = ctx.region(sp0) else { return };
+        let Some(log) = self.mem.private.get(&key) else {
+            return;
+        };
+        let starts: Vec<T> = log
+            .iter()
+            .filter_map(|w| match (w.guard, w.havoc) {
+                (_, Some(_)) if released(w) => None,
+                (Some((gb, _)), _) => Some(gb),
+                (None, Some(_)) => Some(w.addr),
+                (None, None) => None,
+            })
+            .collect();
+        if starts.is_empty() {
+            return;
+        }
+        let spd = ctx.tm.const_diff(sp, sp0).map(|d| d as u32 as i32 as i64);
+        let mut seen = HashSet::new();
+        let mut below = false;
+        for a in starts {
+            if !seen.insert(a) {
+                continue;
+            }
+            let above = match (spd, ctx.tm.const_diff(a, sp0)) {
+                (Some(s), Some(d)) => d as u32 as i32 as i64 >= s,
+                _ => {
+                    let (psp, pa) = (self.frame_pos(ctx, sp), self.frame_pos(ctx, a));
+                    let ok = ctx.tm.ule(psp, pa);
+                    ctx.check(ok).is_ok()
+                }
+            };
+            if !above {
+                below = true;
+                break;
+            }
+        }
+        if below {
+            self.clobbers += 1;
+            let canon = ctx.event_sym(&format!("clob.under{}", self.clobbers), 32);
+            let base = ctx.tm.add_const(sp, 0x8000_0000);
+            let size = ctx.tm.konst(32, 0x8000_0000);
+            ctx.mem_havoc(&mut self.mem, base, size, CLOBBERED_MEM, canon);
         }
     }
 

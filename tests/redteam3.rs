@@ -511,6 +511,16 @@ fn stack_released_and_taken_again() {
     );
 }
 
+/// A call overwrites the stack below the stack pointer whatever was there: contents a
+/// callee gave an array of run-time size (unknown, the source's), and a store through a
+/// pointer of unknown target that may land in it, as well as plain stores.  The wrong
+/// ones release the array before a call and read it afterwards, below the stack pointer;
+/// the controls read it first, or with no call in between (a hazard).
+#[test]
+fn called_over_below_the_stack_pointer() {
+    case("calledover", &["k1", "k2"], &["ok1", "ok2", "ok3"]);
+}
+
 /// A compiler may drop such a store (GCC does): the binary that stores nothing is accepted,
 /// and the result says what it relies on.
 #[test]
