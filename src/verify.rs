@@ -5365,6 +5365,23 @@ fn division_call(
     Err(why)
 }
 
+/// The kinds of division (`CExec::divides`) a call of `name` the binary makes where the
+/// source does not may stand for (see `stray_division`): none where the source itself calls
+/// `name` on this path.  Such a call is the source's own call of that function, made out of
+/// the place the source makes it (calls in another order, one call more or less, a
+/// difference): the comparison of calls decides it as for any other function, and it is
+/// never taken for a division.  (Only fewer calls are taken for divisions so: what is then
+/// proved needs no division routine, and what is not stays unproved, as before such calls
+/// were taken for divisions at all.  A compiler makes a division a call of its run-time
+/// routine, which a C source does not call by name for its `/` and `%`.)
+fn division_kinds(cx: &CExec, name: &str) -> u8 {
+    if cx.events.iter().any(|e| e.name == name) {
+        0
+    } else {
+        cx.divides
+    }
+}
+
 /// `division_call` for a call (address, name) the source does not make here: true where it
 /// was applied as the source's division; false where the source does not divide on this path
 /// (the call is compared as any); INCONCLUSIVE where the routine is not proved to divide, a
@@ -7137,7 +7154,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let stray_before = job.stray.get();
                 let Some(ev) = cx.events.get(k) else {
                     job.stray.set(job.opaque_names.get(name.as_str()).copied());
-                    if stray_division(ctx, job, &mut m, (called, &name), cx.divides, &mut helper_calls)? {
+                    let kinds = division_kinds(&cx, &name);
+                    if stray_division(ctx, job, &mut m, (called, &name), kinds, &mut helper_calls)? {
                         job.stray.set(stray_before);
                         continue;
                     }
@@ -7186,7 +7204,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             ev.name
                         )));
                     }
-                    if stray_division(ctx, job, &mut m, (called, &name), cx.divides, &mut helper_calls)? {
+                    let kinds = division_kinds(&cx, &name);
+                    if stray_division(ctx, job, &mut m, (called, &name), kinds, &mut helper_calls)? {
                         job.stray.set(stray_before);
                         continue;
                     }
