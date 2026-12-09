@@ -5,8 +5,10 @@ int r4(int x, int y) { return x; }
 int r5(int x, int y) { return x; }
 int r6(int x, unsigned n) { return x; }
 int r7(int x, int y) { return x; }
+int r8(int x, int y) { return x; }
 int ok1(int x, int y) { return x; }
 int ok2(int x, int y) { return y; }
 int ok3(int x, int y) { return y; }
 int ok4(int x, unsigned n) { return x; }
 int ok5(int x, int y) { return x; }
+int ok6(int x, int y) { return x; }

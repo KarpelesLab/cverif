@@ -1692,7 +1692,12 @@ impl Machine {
             return Ok(());
         }
         let sp0 = self.sp0;
-        let ours = |ctx: &mut Ctx, x: T| matches!(ctx.private_split(x), Some((b, _)) if b == sp0);
+        // (The entry stack pointer is the stack's base plus a known phase where the low bits
+        // of the stack pointer are taken case by case (`sp_phase` in `verify`): an address
+        // on the function's stack is one at an offset from that base, the entry stack
+        // pointer's own, which mentions no private base.  `frame_pos` measures from `sp0`.)
+        let root = ctx.private_split(sp0).map(|(b, _)| b);
+        let ours = |ctx: &mut Ctx, x: T| root.is_some() && ctx.private_split(x).map(|(b, _)| b) == root;
         if !ours(ctx, old) || !ours(ctx, new) {
             return Err(Stop::Unsupported(format!(
                 "instruction at {:#x} moves the stack pointer off the function's stack",

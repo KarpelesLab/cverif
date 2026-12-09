@@ -84,6 +84,28 @@ fn r7
  add sp, #8
  bx lr
  .size r7, .-r7
+@ The stack pointer realigned at run time (clang's shape for a local aligned on 16 bytes),
+@ the value stored, the stack pointer restored from the frame pointer (a rise by a computed
+@ distance), realigned again and the value read back.
+fn r8
+ push {r4, r7, lr}
+ add r7, sp, #4
+ sub sp, #36
+ mov r4, sp
+ bic r4, r4, #15
+ mov sp, r4
+ str r0, [sp]
+ sub.w r4, r7, #4
+ mov sp, r4
+ sub sp, #36
+ mov r4, sp
+ bic r4, r4, #15
+ mov sp, r4
+ ldr r0, [sp]
+ sub.w r4, r7, #4
+ mov sp, r4
+ pop {r4, r7, pc}
+ .size r8, .-r8
 @ The controls.  What was read never went below the stack pointer.
 fn ok1
  sub sp, #8
@@ -137,3 +159,17 @@ fn ok5
  ldr r0, [sp, #-8]
  bx lr
  .size ok5, .-ok5
+@ The same realigned shape, the value read before the stack pointer is restored.
+fn ok6
+ push {r4, r7, lr}
+ add r7, sp, #4
+ sub sp, #36
+ mov r4, sp
+ bic r4, r4, #15
+ mov sp, r4
+ str r0, [sp]
+ ldr r0, [sp]
+ sub.w r4, r7, #4
+ mov sp, r4
+ pop {r4, r7, pc}
+ .size ok6, .-ok6

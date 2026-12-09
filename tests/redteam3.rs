@@ -497,7 +497,8 @@ fn below_the_stack_pointer_across_an_exception() {
 }
 
 /// A value stored above the stack pointer, which then rises past it (`add sp`, a pop, a
-/// load-multiple with writeback, `mov sp`, a computed distance) and comes back down, is
+/// load-multiple with writeback, `mov sp`, a computed distance, a restore from the frame
+/// pointer after a run-time realignment) and comes back down, is
 /// what an exception taken in between left there: read back, it is not the value.  The
 /// controls read only what never went below the stack pointer, or was stored again, or read
 /// it while it is still below the stack pointer (a hazard, verified where no exception is
@@ -506,8 +507,8 @@ fn below_the_stack_pointer_across_an_exception() {
 fn stack_released_and_taken_again() {
     case(
         "released",
-        &["r1", "r2", "r3", "r4", "r5", "r6", "r7"],
-        &["ok1", "ok2", "ok3", "ok4", "ok5"],
+        &["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"],
+        &["ok1", "ok2", "ok3", "ok4", "ok5", "ok6"],
     );
 }
 
