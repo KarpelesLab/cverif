@@ -423,6 +423,11 @@ fn link(units: &[(&Cc, &str, &[&str])]) -> Image {
 
 /// `link`, with more options for the linker.
 fn link_with(units: &[(&Cc, &str, &[&str])], ld: &[&str]) -> Image {
+    link_patched(units, ld, &|b| b)
+}
+
+/// `link_with`, the linked file's bytes changed by `patch` before they are loaded.
+fn link_patched(units: &[(&Cc, &str, &[&str])], ld: &[&str], patch: &dyn Fn(Vec<u8>) -> Vec<u8>) -> Image {
     let mut objs = Vec::new();
     for (cc, file, flags) in units {
         let obj = unique("o");
@@ -450,7 +455,7 @@ fn link_with(units: &[(&Cc, &str, &[&str])], ld: &[&str]) -> Image {
         .output()
         .unwrap();
     assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
-    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    let image = Image::from_elf(&patch(std::fs::read(&elf).unwrap())).expect("load ELF");
     for o in objs.iter().chain([&elf]) {
         let _ = std::fs::remove_file(o);
     }
@@ -5480,6 +5485,62 @@ fn stack_protector_fill_through_argument() {
                 }
             }
         }
+    }
+}
+
+/// A vendor's clang names itself before "clang version" in its producer ("Ubuntu clang
+/// version 21.1.6 ..."): the unit's recorded options count all the same.  Its unit, built
+/// hosted, linked with one built `-ffreestanding`: the build is read as hosted, and clang's
+/// use of what `memset` writes is proved (it was read as freestanding, and INCONCLUSIVE).
+#[test]
+fn vendor_clang_producer_is_read() {
+    if !have(&CLANG_M3) || !have(&GCC_M3) {
+        return;
+    }
+    let src = corpus("protector_fill.c");
+    // Each producer clang wrote, "Vclang version ...": its last byte (of the command line
+    // it records, the output file's name) dropped, so that nothing else moves.
+    let vendor = |b: Vec<u8>| {
+        let pat = b"clang version ";
+        let mut b = b;
+        let mut at = 0;
+        while let Some(p) = b[at..].windows(pat.len()).position(|w| w == pat) {
+            let st = at + p;
+            if st > 0 && b[st - 1] == 0 {
+                let end = st + b[st..].iter().position(|&c| c == 0).unwrap();
+                b.copy_within(st..end - 1, st + 1);
+                b[st] = b'V';
+            }
+            at = st + pat.len();
+        }
+        b
+    };
+    let flags: Vec<&str> = ["-Os", "-fstack-protector-all"]
+        .into_iter()
+        .chain(recorded(&CLANG_M3).iter().copied())
+        .collect();
+    let rt: &[&str] = &[
+        "-Os",
+        "-ffreestanding",
+        "-fno-tree-loop-distribute-patterns",
+        "-DGUARD_IN_C",
+    ];
+    let units: [(&Cc, &str, &[&str]); 2] = [
+        (&CLANG_M3, "protector_fill.c", &flags),
+        (&GCC_M3, "protector_fill_rt.c", rt),
+    ];
+    let image = link_patched(&units, &[], &vendor);
+    assert!(
+        image.units.iter().any(|u| u.producer.starts_with("Vclang version ")),
+        "no vendor's producer"
+    );
+    let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    let r = verify(&prog, &image, &opts);
+    for name in ["clear", "inspect", "put", "twice"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{name}\n{}", describe(&r));
     }
 }
 

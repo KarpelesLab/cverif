@@ -805,9 +805,19 @@ impl Target {
                 t.compiler = compiler_of(text);
             }
         }
-        let producers: Vec<&str> = (image.producer.iter().chain(&image.meta.producers))
+        // (And every unit's own `DW_AT_producer`, read from its compile unit: the strings
+        // found by their start in the sections miss a vendor's clang, whose producer starts
+        // "Ubuntu clang version" or the like, and a hosted unit built so then went uncounted,
+        // which made the build read as freestanding where another unit records
+        // `-ffreestanding`.)
+        let mut producers: Vec<&str> = (image.producer.iter().chain(&image.meta.producers))
             .map(String::as_str)
             .collect();
+        for u in &image.units {
+            if !u.producer.is_empty() && !producers.contains(&u.producer.as_str()) {
+                producers.push(&u.producer);
+            }
+        }
         t.apply_records(&producers);
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
