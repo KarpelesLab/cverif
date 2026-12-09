@@ -23,7 +23,7 @@ const RELEASED_MEM: u32 = 0x6000_0000;
 const CLOBBERED_MEM: u32 = 0x6000_0001;
 
 /// A range of the stack the stack pointer rose past (`Machine::release_stack`).
-fn released(w: &crate::sym::Write) -> bool {
+pub(crate) fn released(w: &crate::sym::Write) -> bool {
     w.havoc.is_some_and(|h| h.mem == RELEASED_MEM)
 }
 

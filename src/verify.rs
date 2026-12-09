@@ -1007,12 +1007,23 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
             continue;
         };
         let kept = (0..15).all(|i| i == 12 || m.regs[i] == regs[i]);
+        // (A slot the stub pushed and popped again is, once the stack pointer has risen past
+        // it, a range of unknown contents (`Machine::release_stack`): it too must lie wholly
+        // below the entry stack pointer, which it does where it starts below it and is no
+        // longer than the distance; it stores nothing the caller can read.)
         let below = |ctx: &mut Ctx, w: &crate::sym::Write| {
-            w.havoc.is_none()
-                && ctx
-                    .tm
-                    .const_diff(w.addr, regs[13])
-                    .is_some_and(|d| (d as u32 as i32) < 0)
+            let d = ctx.tm.const_diff(w.addr, regs[13]).map(|d| d as u32 as i32 as i64);
+            match w.havoc {
+                None => d.is_some_and(|d| d < 0),
+                Some(_) => {
+                    crate::thumb::exec::released(w)
+                        && d.is_some_and(|d| d < 0)
+                        && ctx
+                            .tm
+                            .as_const(w.val)
+                            .is_some_and(|n| d.is_some_and(|d| d + n as i64 <= 0))
+                }
+            }
         };
         // (By base, in order: the terms `below` builds do not depend on a hashed map's order.)
         let mut bases: Vec<&T> = m.mem.private.keys().collect();
