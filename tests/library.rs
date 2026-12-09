@@ -1279,3 +1279,33 @@ fn newlib_routines_qualified() {
         }
     }
 }
+
+/// A routine proved against its contract returns: newlib's `memset` for ARMv7-M (newlib 4.6,
+/// `bad.S` BAD=25) is proved, and its caller rests on it PROVED; made to store the same byte
+/// for ever where the destination is not word-aligned (BAD=24: its pointer does not move, and
+/// the loop compares it with the end again and again) it is not, though every path that
+/// leaves its loop does what the contract says, and neither is its caller.
+#[test]
+fn a_routine_that_never_returns_is_not_qualified() {
+    for (bad, good) in [(25, true), (24, false)] {
+        let flag = format!("-DBAD={bad}");
+        let Some(elf) = link(
+            &format!("fill-{bad}"),
+            "cortex-m3",
+            &[("fill_use.c", &[]), ("bad.S", &[flag.as_str()])],
+        ) else {
+            eprintln!("skipping: cannot build for cortex-m3");
+            return;
+        };
+        let r = check(&elf, "fill_use.c");
+        let d = describe(&r);
+        if good {
+            assert_eq!(func(&r, "memset").status, Status::Proved, "BAD={bad}:\n{d}");
+            assert_eq!(func(&r, "fill").status, Status::Proved, "BAD={bad}:\n{d}");
+            assert_eq!(rests_on(&r, "fill", "memset"), "PROVED", "BAD={bad}:\n{d}");
+        } else {
+            assert_ne!(func(&r, "memset").status, Status::Proved, "BAD={bad}:\n{d}");
+            assert_ne!(func(&r, "fill").status, Status::Proved, "BAD={bad}:\n{d}");
+        }
+    }
+}

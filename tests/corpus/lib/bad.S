@@ -13,7 +13,9 @@
    __popcountsi2 whose first mask drops bit 0 of each pair (18), __paritysi2 with a wrong bit
    in its table (19), __clrsbsi2 that gives 32, not 31, for 0 and -1 (20), __ffsdi2 that adds
    32, not 33, for a set bit in the high word (21), __clrsbdi2 that takes a high word of -1
-   for one of 0 (22), __ctzdi2 that adds 31, not 32, for a low word of zero (23). */
+   for one of 0 (22), __ctzdi2 that adds 31, not 32, for a low word of zero (23).
+   BAD=24, 25: newlib's memset for ARMv7-M that never returns for an unaligned destination
+   (24), and as it is (25). */
 	.syntax unified
 	.thumb
 	.text
@@ -354,4 +356,80 @@ __ctzdi2:
 	adds	r0, r4, r0
 	pop	{r4, pc}
 	.size __ctzdi2, . - __ctzdi2
+#endif
+#if BAD == 24 || BAD == 25
+/* newlib's memset for ARMv7-M (newlib 4.6, Ubuntu's libnewlib-arm-none-eabi 4.6.0.20260123:
+   memset.c at -Os), as it is (25), or with the first byte store not moving its pointer (24):
+   where the destination is not word-aligned the head loop then stores the same byte for ever,
+   compares the same pointer with the end, and never returns. */
+	.global memset
+	.thumb_func
+	.type memset, %function
+memset:
+	lsls	r3, r0, #30
+	push	{r4, r5, lr}
+	beq	9f
+	mov	ip, r0
+	adds	r4, r0, r2
+	b	2f
+1:	mov	r3, ip
+#if BAD == 24
+	strb	r1, [r3], #0
+#else
+	strb	r1, [r3], #1
+#endif
+	lsls	r5, r3, #30
+	beq	3f
+	mov	ip, r3
+2:	cmp	ip, r4
+	bne	1b
+4:	pop	{r4, r5, pc}
+3:	subs	r2, #1
+	add	r2, r0
+	sub	r2, r2, ip
+5:	cmp	r2, #3
+	bls	7f
+	uxtb	r4, r1
+	add	r4, r4, r4, lsl #8
+	cmp	r2, #15
+	add	r4, r4, r4, lsl #16
+	bls	11f
+	sub	ip, r2, #16
+	bic	ip, ip, #15
+	add	r5, r3, #16
+	add	ip, r5
+6:	strd	r4, r4, [r3]
+	strd	r4, r4, [r3, #8]
+	adds	r3, #16
+	cmp	r3, ip
+	bne	6b
+	tst	r2, #12
+	and	lr, r2, #15
+	beq	10f
+12:	mov	r2, r3
+	bic	ip, lr, #3
+	add	ip, r3
+	sub	r5, lr, #4
+13:	str	r4, [r2], #4
+	cmp	r2, ip
+	bne	13b
+	bic	r4, r5, #3
+	adds	r3, #4
+	and	r2, lr, #3
+	add	r3, r4
+7:	cmp	r2, #0
+	beq	4b
+	uxtb	r1, r1
+	add	r2, r3
+8:	strb	r1, [r3], #1
+	cmp	r3, r2
+	bne	8b
+	pop	{r4, r5, pc}
+10:	mov	r2, lr
+	b	7b
+9:	mov	r3, r0
+	b	5b
+11:	mov	lr, r2
+	b	12b
+	.size memset, . - memset
 #endif

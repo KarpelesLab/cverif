@@ -102,7 +102,10 @@
 //! is sound (an instance of a universal statement holds).  By induction every arrival at a
 //! cut point of every execution is in the state of its instance's invariant, so the paths
 //! explored cover every execution within the domain, and each one's accesses and result are
-//! proved as the contract asks.  A cut point that no probe path comes back to is not a loop:
+//! proved as the contract asks.  That is what the routine does where it returns; that it
+//! returns is proved too: no path that comes back to the head can be taken from a state of
+//! the invariant at the count `0xffffffff` (`k` is 32 bits wide), so no loop iterates for
+//! ever (see `induct`).  A cut point that no probe path comes back to is not a loop:
 //! the run goes on from the base exactly as it was (no invariant), and a path that does come
 //! back there fails the proof.
 //!
@@ -2160,6 +2163,27 @@ impl<'a> Q<'a> {
                         Fact::Every(a) => a.body,
                     };
                     eprintln!("  fact {}", self.ctx.tm.show(t).chars().take(300).collect::<String>());
+                }
+            }
+            // The loop ends.  The invariant describes the arrival at the head after `k`
+            // iterations, `k` counted in 32 bits from 0 at the base: an execution that
+            // iterates for ever arrives with every count, `0xffffffff` included, and goes on
+            // from there.  Where no path that comes back to the head can be taken from a state
+            // the invariant describes with that count (its facts rule the count out, or rule
+            // out going on with it: a pointer at the end it is compared with), no execution
+            // iterates more than `0xffffffff` times; each iteration is a path of finitely many
+            // instructions, so the loop is left.  Without this the proof is of what the
+            // routine does if it returns: a `memset` whose pointer does not move stays in its
+            // loop where the contract has it return, and was proved.  (The other cut points a
+            // run goes on to are bases of their own, each with its own loop proved to end,
+            // and a run passes each base once: the routine returns.)
+            let last = self.k32(0xffff_ffff);
+            let not_last = self.ctx.tm.ne(k, last);
+            for e in ends.iter().filter(|e| e.event == Event::Cut(b.head)) {
+                let mut a = e.pc.clone();
+                a.extend(self.instances_at_zero(&known));
+                if !self.prove(&a, not_last) {
+                    return Err("the loop is not proved to end".into());
                 }
             }
             // The invariant is inductive: the runs that leave the loop.
