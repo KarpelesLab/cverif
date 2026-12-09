@@ -4187,6 +4187,9 @@ pub type RtLocal = (u32, u8, T, T);
 pub(crate) const DIV_UNSIGNED: u8 = 1;
 pub(crate) const DIV_SIGNED: u8 = 2;
 pub(crate) const DIV_WIDE: u8 = 4;
+/// A division wider than 32 bits (`DIV_WIDE`), unsigned and signed.
+pub(crate) const DIV_WIDE_UNSIGNED: u8 = 8;
+pub(crate) const DIV_WIDE_SIGNED: u8 = 16;
 
 #[derive(Clone)]
 pub struct CExec<'a> {
@@ -8197,7 +8200,8 @@ impl<'a> CExec<'a> {
             }
             BinOp::Div | BinOp::Rem => {
                 self.divides |= match (w > 32, signed) {
-                    (true, _) => DIV_WIDE,
+                    (true, true) => DIV_WIDE | DIV_WIDE_SIGNED,
+                    (true, false) => DIV_WIDE | DIV_WIDE_UNSIGNED,
                     (false, true) => DIV_SIGNED,
                     (false, false) => DIV_UNSIGNED,
                 };

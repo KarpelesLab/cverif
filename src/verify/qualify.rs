@@ -220,6 +220,11 @@ pub(crate) enum Contract {
         signed: bool,
         rem: bool,
     },
+    /// Division of r1:r0 by r3:r2 (C's 64-bit division, signed or unsigned), the quotient in
+    /// r1:r0 and the remainder in r3:r2: proved by its code (see `div64`).
+    Divide64 {
+        signed: bool,
+    },
 }
 
 /// The contract a routine of that name is tried against.  (The name only chooses what is
@@ -278,6 +283,8 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
             signed: true,
             rem: true,
         },
+        "__aeabi_uldivmod" => Contract::Divide64 { signed: false },
+        "__aeabi_ldivmod" => Contract::Divide64 { signed: true },
         _ => return None,
     })
 }
@@ -364,7 +371,11 @@ pub(crate) fn with_align(c: Contract, align: u32) -> Option<Contract> {
             ret,
         }),
         Contract::Fill { d, n, c, ret, .. } => Some(Contract::Fill { d, n, c, align, ret }),
-        Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => None,
+        Contract::Strlen
+        | Contract::Strncpy
+        | Contract::NsCall
+        | Contract::Divide { .. }
+        | Contract::Divide64 { .. } => None,
     }
 }
 
@@ -374,7 +385,11 @@ pub(crate) fn block_args(c: Contract) -> Vec<usize> {
     match c {
         Contract::Copy { d, s, .. } => vec![d, s],
         Contract::Fill { d, .. } => vec![d],
-        Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => Vec::new(),
+        Contract::Strlen
+        | Contract::Strncpy
+        | Contract::NsCall
+        | Contract::Divide { .. }
+        | Contract::Divide64 { .. } => Vec::new(),
     }
 }
 
@@ -408,6 +423,9 @@ const MAX_INSNS: usize = 4096;
 pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -> Result<(), String> {
     if let Contract::Divide { signed, rem } = contract {
         return divide(image, addr, signed, rem, work, 0);
+    }
+    if let Contract::Divide64 { signed } = contract {
+        return super::div64::prove(image, addr, signed, work);
     }
     by_execution(image, addr, contract, work, 0)
 }
@@ -1043,6 +1061,7 @@ impl<'a> Q<'a> {
                 let body = self.nonzero_before(o, z);
                 self.upto = Some((z, Forall { var: o, body }));
             }
+            Contract::Divide64 { .. } => {}
             Contract::Divide { signed, .. } => {
                 let f = self.divisible(r[0], r[1], signed);
                 self.pre.push(f);
@@ -1237,7 +1256,7 @@ impl<'a> Q<'a> {
                 let v = self.ctx.tm.ite(copied, v, zb);
                 self.ctx.tm.ite(inside, v, old)
             }
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => old,
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => old,
         }
     }
 
@@ -1351,7 +1370,11 @@ impl<'a> Q<'a> {
         // are read in are then ranges of `y`, which the solver compares with less work.)
         let base = match self.contract {
             Contract::Copy { d, .. } | Contract::Fill { d, .. } => self.regs0[d],
-            Contract::Strlen | Contract::Strncpy | Contract::NsCall | Contract::Divide { .. } => self.regs0[0],
+            Contract::Strlen
+            | Contract::Strncpy
+            | Contract::NsCall
+            | Contract::Divide { .. }
+            | Contract::Divide64 { .. } => self.regs0[0],
         };
         let y = self.sym("y", 32);
         let x = self.ctx.tm.add(base, y);
@@ -2027,7 +2050,9 @@ impl<'a> Q<'a> {
                         }
                         (Contract::Fill { .. }, false)
                         | (Contract::Strlen, true)
-                        | (Contract::NsCall | Contract::Divide { .. }, _) => self.ctx.tm.fals(),
+                        | (Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. }, _) => {
+                            self.ctx.tm.fals()
+                        }
                         (Contract::Strlen, false) => {
                             // c = max(s, w) is in b's aligned block, and every byte of [s, c)
                             // is non-zero.
@@ -2404,7 +2429,9 @@ impl<'a> Q<'a> {
                     mem.fill = Some((E0, zeros_at, zeros, zero));
                 }
             }
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => return base.clone(),
+            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => {
+                return base.clone();
+            }
         }
         mem
     }
@@ -2481,7 +2508,7 @@ impl<'a> Q<'a> {
                     hi: moving,
                     pad,
                 },
-                Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => {
+                Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => {
                     unreachable!("no stores to world memory")
                 }
             }

@@ -581,6 +581,11 @@ pub struct Ctx {
     /// sides of its condition and the results joined into if-then-else terms, instead of
     /// one path per side.
     pub merge: bool,
+    /// Where set, an unsigned divide instruction gives an unknown of its own instead of the
+    /// quotient, recorded here as (unknown, dividend, divisor): the same for the same operand
+    /// terms.  A run with it covers every execution (whatever the quotient is), and its
+    /// results are made exact by substituting the quotients afterwards (see `div64`).
+    pub(crate) opaque_div: Option<Vec<(T, T, T)>>,
     /// Inside an arm of such a region (nesting depth): a branch that would open a new path
     /// stops the arm instead (`Stop::Truncated(NO_FORK)`), and the region is then not merged.
     pub no_fork: u32,
@@ -762,6 +767,7 @@ impl Ctx {
             fork_why: None,
             fork_whys: std::collections::BTreeMap::new(),
             merge: false,
+            opaque_div: None,
             no_fork: 0,
             guards: Vec::new(),
             arms: Vec::new(),

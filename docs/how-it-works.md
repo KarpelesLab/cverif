@@ -1618,7 +1618,7 @@ library unproved: __aeabi_fadd (1052 bytes) (no contract their code is proved ag
   routine (a call of a program's own function is different: both sides call the same code,
   and nothing is assumed of what it does).
 * A routine cverif models at call sites but has no contract for (soft-float arithmetic and
-  conversions, the atomic library, 64-bit division) is never verified: every result that
+  conversions, the atomic library) is never verified: every result that
   rests on it is `INCONCLUSIVE`, and the routine is listed, with its size.  Nothing is taken
   from a name.
 
@@ -1631,10 +1631,12 @@ the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq
 the image uses the base calling standard: their texts are C's comparisons, which the model
 gives exactly for every input, NaNs included), library functions written as loops over bytes
 (the size-optimised C libraries), memory routines whose loops do not pair with a loop over
-bytes (below), the 32-bit division routines (below) and the routine through which GCC calls
+bytes (below), the 32-bit division routines (below), 64-bit division routines built as Rust's
+compiler_builtins builds them (below) and the routine through which GCC calls
 into the non-secure state ([below](#calls-into-the-non-secure-state-cmse_nonsecure_call)).  Not proved: soft-float arithmetic and conversions (the
 model keeps their IEEE rounding as functions it knows nothing of, so no code can be proved to
-compute them), 64-bit division, and 64-bit multiplication on cores without a long multiply.
+compute them), libgcc's 64-bit division, and 64-bit multiplication on cores without a long
+multiply.
 `strcmp`, `strncmp` and `memcmp` promise only the sign of their result: they are compared
 with one conforming implementation, so they can be proved but are never reported as
 different on the returned value alone.
@@ -1677,6 +1679,32 @@ difference found later is not claimed, since the binary may read the remainder r
 not proved, the function is `INCONCLUSIVE` naming the routine; and it is a `MISMATCH` only
 where the routine is shown to compute something else (run on a few dividends and divisors,
 it returns another quotient or stores to memory).
+
+### 64-bit division routines
+
+`__aeabi_uldivmod` and `__aeabi_ldivmod` are proved by their code against the 64-bit division
+contract: for every dividend in r1:r0 and every non-zero divisor in r3:r2 (and not
+`INT64_MIN / -1` for the signed one) they return the quotient in r1:r0 and the remainder in
+r3:r2 as C's `/` and `%` give them, keep r4-r11 and the stack pointer, and touch no memory
+but their own frame and read-only data.  The code (with the routines it calls) is run with
+every input unknown; each state carries what the division so far is, `n * 2^s = Q * d + X`,
+and a path from one state to the next must carry that relation, which is checked as an
+identity of polynomials (the products a quotient digit makes with the divisor are the same
+on both sides, so no multiplier circuit is needed).  Loops are proved by induction over
+invariants guessed from one iteration: the divisor shifted right with a one-bit mask
+(compiler_builtins' `u64_div_rem`), or the dividend shifted left with the quotient bits in
+the same registers (libgcc without a divide instruction).  At every return the solver proves
+the remainder below the divisor.  Signed division is proved case by case of the signs, on the
+magnitudes.
+
+Proved today: Rust's compiler_builtins as rustc builds it for thumbv7em (the unsigned
+routine; the Trezor Safe 3 bootloader).  Not yet: libgcc's routines (for ARMv7-M they
+estimate each 16-bit quotient digit and correct it, whose bound is Knuth's theorem; for
+ARMv6-M the shift-and-subtract loop is reached by many paths through `__clzdi2`), and the
+signed compiler_builtins routine.  A caller of a routine not proved is `INCONCLUSIVE`, naming
+it.  As for 32-bit division, a call the source does not make, on a path where the source
+divides 64-bit values, is the source's division where the routine it reaches (whatever its
+name) is proved to meet the contract.
 
 A routine the program defines itself (its own `memcpy`) is verified against its own source
 like any function; whether it does what the library function does is a separate question,

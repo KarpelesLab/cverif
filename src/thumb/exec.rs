@@ -3086,7 +3086,20 @@ impl Machine {
                     ct.borrow_mut()
                         .variable_latency(ctx, &insn.op, &[a, b], self.pc, &|| insn.to_string());
                 }
-                let v = if signed { ctx.tm.sdiv(a, b) } else { ctx.tm.udiv(a, b) };
+                let v = if signed {
+                    ctx.tm.sdiv(a, b)
+                } else if let Some(tab) = &ctx.opaque_div {
+                    match tab.iter().find(|x| x.1 == a && x.2 == b) {
+                        Some(x) => x.0,
+                        None => {
+                            let q = ctx.named_sym(&format!("udiv.{a}.{b}"), 32);
+                            ctx.opaque_div.as_mut().expect("set").push((q, a, b));
+                            q
+                        }
+                    }
+                } else {
+                    ctx.tm.udiv(a, b)
+                };
                 self.set(rd, v)
             }
             Op::Load { rt, size, signed, addr } => {

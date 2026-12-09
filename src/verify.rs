@@ -15,8 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 mod ct_hooks;
+mod div64;
 mod euclid;
 mod loops;
+mod poly;
 mod progress;
 pub(crate) mod qualify;
 mod recursion;
@@ -5343,8 +5345,14 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
 /// it (unknown), and a difference the function is then found to have is not claimed: it may
 /// come from what the binary read there (`Job::partial_division`).
 ///
+/// A 64-bit division of the source (`DIV_WIDE_*`) is tried against the 64-bit contract
+/// (`div64`: the quotient in r1:r0 and the remainder in r3:r2 of r1:r0 by r3:r2 for every
+/// divisor it covers, the callee-saved registers kept, no memory but the routine's frame),
+/// proved of the code whatever its name, and applied as the run-time ABI's `__aeabi_uldivmod`
+/// or `__aeabi_ldivmod` (the contract's meaning) where the divisor is covered on the path.
+///
 /// Where the code is not proved to divide (another routine, one the proof cannot follow, a
-/// division of more than 32 bits, a divisor that may be zero), nothing is known of what the
+/// divisor that may be zero), nothing is known of what the
 /// call computes: the result rests on an unproved routine, which `stray_division` reports as
 /// INCONCLUSIVE naming it, and as a difference only where the routine is shown not to divide
 /// (`qualify::refuted_division`: an input on which it returns something else).
@@ -5356,11 +5364,47 @@ fn division_call(
     divides: u8,
     count: &mut usize,
 ) -> Result<(), String> {
-    use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED};
+    use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE_SIGNED, DIV_WIDE_UNSIGNED};
     let Some(at) = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1)) else {
         return Err("a call through a pointer".into());
     };
-    let mut why = String::from("the source's division is wider than 32 bits, which no division contract covers");
+    let mut why = String::from("no division contract covers the source's division");
+    // A 64-bit division: the routine proved to meet the 64-bit contract (`div64`), the
+    // dividend in r1:r0 and the divisor in r3:r2 as the run-time ABI passes them.
+    for signed in [false, true] {
+        if divides & if signed { DIV_WIDE_SIGNED } else { DIV_WIDE_UNSIGNED } == 0 {
+            continue;
+        }
+        let c = qualify::Contract::Divide64 { signed };
+        let once = job.env.dividers.lock().unwrap().entry((at, c)).or_default().clone();
+        if let Err(e) = once
+            .get_or_init(|| qualified(job.image, at, &[c], DIVIDE64_WORK, None))
+            .clone()
+        {
+            why = e;
+            continue;
+        }
+        let n = ctx.tm.concat(m.regs[1], m.regs[0]);
+        let d = ctx.tm.concat(m.regs[3], m.regs[2]);
+        let zero = ctx.tm.konst(64, 0);
+        let dz = ctx.tm.eq(d, zero);
+        let mut ok = ctx.tm.not(dz);
+        if signed {
+            let (min, m1) = (ctx.tm.konst(64, 1 << 63), ctx.tm.konst(64, u64::MAX));
+            let (a, b) = (ctx.tm.eq(n, min), ctx.tm.eq(d, m1));
+            let both = ctx.tm.and(a, b);
+            let fine = ctx.tm.not(both);
+            ok = ctx.tm.and(ok, fine);
+        }
+        if !ctx.implied(ok) {
+            return Err("a divisor the division contract does not cover may be given to it here".into());
+        }
+        // (The contract's meaning, by the name of the run-time ABI's routine that has it.)
+        let meaning = if signed { "__aeabi_ldivmod" } else { "__aeabi_uldivmod" };
+        let applied = model_runtime_call(ctx, m, meaning, count);
+        debug_assert!(applied);
+        return Ok(());
+    }
     for signed in [false, true] {
         if divides & if signed { DIV_SIGNED } else { DIV_UNSIGNED } == 0 {
             continue;
@@ -12103,16 +12147,23 @@ fn library_routines(
         let wanted = match crate::library::spec(name) {
             // (A routine with no text, only a contract its code is proved against: the call
             // into the non-secure state.)
+            // (And the 64-bit division routines, proved against their contract alone.)
             None if opts.only.is_empty() => {
                 relied.contains(name)
                     && opts.ct_spec.is_none()
-                    && matches!(qualify::contract(name), Some(qualify::Contract::NsCall))
+                    && matches!(
+                        qualify::contract(name),
+                        Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
+                    )
             }
             // (With `--only`, the routines asked for and those the results asked for rest on.)
             None => {
                 (opts.only.iter().any(|o| o == name) || relied.contains(name))
                     && opts.ct_spec.is_none()
-                    && matches!(qualify::contract(name), Some(qualify::Contract::NsCall))
+                    && matches!(
+                        qualify::contract(name),
+                        Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
+                    )
             }
             Some(_) if opts.only.is_empty() => relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name),
             Some(_) => opts.only.iter().any(|o| o == name) || relied.contains(name),
@@ -12154,13 +12205,21 @@ fn library_routine(
     }
     let Some(spec) = crate::library::spec(name) else {
         let c = qualify::contract(name)?;
-        let status = match qualified(image, known.addr, &[c], QUALIFY_WORK, kept) {
+        let (work, what) = match c {
+            qualify::Contract::Divide64 { .. } => (DIVIDE64_WORK, "64-bit division"),
+            _ => (QUALIFY_WORK, "a call into the non-secure state"),
+        };
+        let t0 = Instant::now();
+        let contracts = qualify::contracts_at(image, known.addr, None);
+        let contracts = if contracts.contains(&c) { contracts } else { vec![c] };
+        let status = match qualified(image, known.addr, &contracts, work, kept) {
             Ok(()) => Status::Proved,
             Err(why) => Status::Inconclusive(format!("not proved to meet its contract: {why}")),
         };
         let mut o = assembly_report(image, name, known.addr, status, &[]);
         o.report.assembly = false;
-        o.report.library = Some("a call into the non-secure state");
+        o.report.library = Some(what);
+        o.report.millis = t0.elapsed().as_millis();
         if matches!(o.report.status, Status::Proved) {
             o.bytes = (known.addr & !1..(known.addr & !1) + known.size).collect();
         }
@@ -12462,6 +12521,9 @@ const QUALIFY_WORK: u64 = 600_000;
 /// The same for a division routine (`euclid`): some hundred cut arrivals, each a handful of
 /// small questions.
 const DIVIDE_WORK: u64 = 4_000_000;
+
+/// The same for a 64-bit division routine (`div64`).
+const DIVIDE64_WORK: u64 = 3_000_000;
 
 /// Where the outcomes of `qualified` are kept across runs: under the cache directory, for
 /// the runs that keep results (see `cache::Qualified`).
