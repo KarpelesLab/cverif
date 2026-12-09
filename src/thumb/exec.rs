@@ -1692,6 +1692,18 @@ impl Machine {
             return Ok(());
         }
         let sp0 = self.sp0;
+        // (A machine started at a stack pointer that is a known number has no function stack
+        // at all: the stack is plain memory, no access is checked against the stack pointer
+        // (`check_above_sp`) and no call forgets what lies below it (`forget_below_sp`).  It
+        // is the bare instruction set without exceptions, which the executor's own tests
+        // compare with QEMU's.  The verifier never starts one: its entry stack pointer is
+        // always a private base (`SP0`), and an inline asm text's starts at unknown values
+        // (and refuses every instruction that names the stack pointer).  So a move between two
+        // known numbers is followed as the instruction set defines it; any other move off the
+        // function's stack is refused below.)
+        if ctx.tm.as_const(sp0).is_some() && ctx.tm.as_const(old).is_some() && ctx.tm.as_const(new).is_some() {
+            return Ok(());
+        }
         if self.stack_off(ctx, old).is_none() || self.stack_off(ctx, new).is_none() {
             return Err(Stop::Unsupported(format!(
                 "instruction at {:#x} moves the stack pointer off the function's stack",
