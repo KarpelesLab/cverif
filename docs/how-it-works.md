@@ -250,7 +250,10 @@ about types. A program that declares any type `may_alias` gets no
 type-based assumption about distinct lvalue types. Nor does a program one of
 whose units records (or is given with `--options`) `-fno-strict-aliasing`.
 Where a unit's options are not recorded (clang without
-`-grecord-command-line`; no `-g`), whether it was built with strict aliasing is
+`-grecord-command-line`; no `-g`) and the command line given to cverif
+(`--options`, a compilation database) does not settle it (it names neither
+`-fstrict-aliasing` nor `-fno-strict-aliasing`, and the unit is not one GCC
+built at `-O2`, `-O3` or `-Os`), whether it was built with strict aliasing is
 not known: a function whose proof assumed something of the types of accesses
 made in that unit's code is verified again with no type-based rule there, and
 is proved only if proved both ways (otherwise INCONCLUSIVE, `not_sure`).
@@ -266,15 +269,14 @@ negative value divided by -1 is itself, the remainder 0), and the binary must
 give the wrapped value there too, so a binary that saturates or folds
 `x + 1 > x` to 1 is a mismatch. Which applies is read from the unit's recorded
 options (GCC's `-g`; clang's `-grecord-command-line`), a compilation database's
-command line (`-fwrapv` given to cverif is taken too: it asks more of the
-binary). Where none says, which the build did is not known: a function whose
-proof relied on overflow being undefined is verified again with overflow
+command line, or the command line given to cverif (`--options`, a fact about
+the build as the records are: without `-fwrapv`, overflow is undefined). Where
+none says, which the build did is not known: a function whose proof relied on overflow being undefined is verified again with overflow
 wrapping (and with strict aliasing and contraction read the strict way too, see
 [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit)), and
 is proved only if proved both ways; otherwise it is INCONCLUSIVE (`not_sure:
 proved where signed overflow is undefined, but where signed overflow wraps
-around (-fwrapv): ...`), never a difference. (`--options` without `-fwrapv`
-does not settle it: the image does not back it.)
+around (-fwrapv): ...`), never a difference.
 
 Options that change the meaning of the source in ways cverif does not model
 refuse the unit: `-ftrapv` (overflow traps), `-fwrapv-pointer` and

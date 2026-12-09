@@ -168,8 +168,8 @@ const OVERFLOW_FUNCS: &[&str] = &["inc_gt", "add", "sub", "mul", "neg", "quo", "
 /// proved.  With no records, whether the unit was built with `-fwrapv` is not known: a
 /// function is proved only if proved both ways (overflow undefined, and wrapping around),
 /// and one proved only where overflow is undefined is not_sure (INCONCLUSIVE), never a
-/// MISMATCH and never proved.  `--options` without `-fwrapv`, which the image does not back,
-/// changes nothing of that; with it, it asks more of the binary than any build, and is taken.
+/// MISMATCH and never proved.  `--options`, the command line the build was made with, is
+/// a fact about the build as the records are: with `-fwrapv` or without it.
 #[test]
 fn signed_overflow_wraps_with_fwrapv() {
     let src = write("overflow.c", OVERFLOW);
@@ -211,14 +211,18 @@ fn signed_overflow_wraps_with_fwrapv() {
         "{}",
         describe(&r)
     );
-    // Code that relies on overflow being undefined (`x + 1 > x` is 1): not_sure, with or
-    // without `--options -Os` (which does not say how the image was built).
+    // Code that relies on overflow being undefined (`x + 1 > x` is 1): not_sure where
+    // nothing says how the image was built.  `--options -Os` is the build's whole command
+    // line, a fact as the records are (issue #132): no -fwrapv, proved; with it, the
+    // folded comparison is a difference.
     let ub = compile(&src, "ub", &["-Os", "-g0"]).unwrap();
-    for given in [None, Some("-Os")] {
-        let r = check(&ub, &src, given).unwrap();
-        expect_not_sure(&r, &["inc_gt"], "folded x + 1 > x, no records");
-        expect(&r, &["add", "sub", "mul", "neg", "quo", "ab"], true, "no records");
-    }
+    let r = check(&ub, &src, None).unwrap();
+    expect_not_sure(&r, &["inc_gt"], "folded x + 1 > x, no records");
+    expect(&r, &["add", "sub", "mul", "neg", "quo", "ab"], true, "no records");
+    let r = check(&ub, &src, Some("-Os")).unwrap();
+    expect(&r, OVERFLOW_FUNCS, true, "folded x + 1 > x, --options -Os");
+    let r = check(&ub, &src, Some("-Os -fwrapv")).unwrap();
+    expect(&r, &["inc_gt"], false, "folded x + 1 > x, --options -Os -fwrapv");
 
     // Built without -fwrapv (recorded): overflow is undefined, the mutants are right, and
     // nothing is assumed of the options.
@@ -326,10 +330,12 @@ fn recorded_no_strict_aliasing() {
 
 /// Where the unit's options are not recorded, whether it was built with strict aliasing is
 /// not known: a binary that relies on it (returns the `int` it stored though a `float` was
-/// stored in between) is not_sure, never proved, with or without `--options -O2` (which the
-/// image does not back); one that reads the `int` again is proved whichever way it was
-/// built, nothing assumed.  (`-fno-strict-aliasing` given to cverif asks more of the
-/// binary than any build: the first is then a difference.)
+/// stored in between) is not_sure, never proved, also with `--options -O2` where no compiler
+/// is known (that `-O2` turns strict aliasing on is GCC's default, not the language's); a
+/// command line that names `-fstrict-aliasing` settles it for any compiler (issue #132:
+/// the command line given is a fact about the build).  One that reads the `int` again is
+/// proved whichever way it was built, nothing assumed.  (`-fno-strict-aliasing` given to
+/// cverif settles it the other way: the first is then a difference.)
 #[test]
 fn unrecorded_strict_aliasing_is_not_sure() {
     let src = write("aliasing-nog.c", ALIASING);
@@ -338,8 +344,19 @@ fn unrecorded_strict_aliasing_is_not_sure() {
     };
     for given in [None, Some("-O2")] {
         let r = check(&strict, &src, given).unwrap();
-        expect_not_sure(&r, &["pun"], "strict-aliasing code, no records");
+        expect_not_sure(
+            &r,
+            &["pun"],
+            &format!("strict-aliasing code, {given:?}, no compiler known"),
+        );
     }
+    let r = check(&strict, &src, Some("-O2 -fstrict-aliasing")).unwrap();
+    expect(
+        &r,
+        &["pun"],
+        true,
+        "strict-aliasing code, --options -O2 -fstrict-aliasing",
+    );
     let off = compile(&src, "nog-O2-nsa", &["-O2", "-g0", "-fno-strict-aliasing"]).unwrap();
     let r = check(&off, &src, None).unwrap();
     expect(&r, &["pun"], true, "reloading code, no records");

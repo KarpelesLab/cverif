@@ -149,6 +149,19 @@ fn elf(l: &Linked) -> Image {
 }
 
 fn check(image: Image, dir: &Path, sources: &[(&str, &str)]) -> Report {
+    check_given(image, dir, sources, None, None)
+}
+
+/// `check` with `--compiler` and `--options` (the command line every unit was built with).
+fn check_given(
+    image: Image,
+    dir: &Path,
+    sources: &[(&str, &str)],
+    compiler: Option<&str>,
+    options: Option<&str>,
+) -> Report {
+    let options: Option<Vec<String>> = options.map(|o| o.split_whitespace().map(String::from).collect());
+    let compiler = compiler.map(|c| cverif::c::target::Compiler::parse(c).expect("compiler"));
     let mut files = Vec::new();
     for (name, text) in sources {
         let sub = dir.join("src");
@@ -160,7 +173,10 @@ fn check(image: Image, dir: &Path, sources: &[(&str, &str)]) -> Report {
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
+            let mut copts = cverif::c::Options::for_image(&image);
+            copts.command_line = options;
+            copts.compiler = compiler;
+            let prog = cverif::c::parse_files(&files, &copts).expect("parse C");
             let mut opts = Options::default();
             opts.work_limit = 30_000;
             opts.jobs = 1;
@@ -707,8 +723,11 @@ fn literal_bytes_not_in_the_binary() {
 /// passes the pointer stored.  The function is proved under strict aliasing only, and under
 /// the other reading the callee is too costly to follow within the work limit: the result
 /// is INCONCLUSIVE naming both readings (it was BOUNDED, "0 paths proved", naming neither).
-/// The ELF, whose options GCC recorded (`-g`), is proved; so is the raw image for a source
-/// that reads the count once, which means the same under both readings.  A binary that
+/// The ELF, whose options GCC recorded (`-g`), is proved; so is the raw image given the
+/// compiler and the build's command line (`--compiler gcc-... --options -Os`: GCC turns
+/// strict aliasing on at `-Os`), but not given `--options -Os` alone (that `-Os` turns it
+/// on is GCC's default, not the language's); and the raw image for a source that reads the
+/// count once, which means the same under both readings.  A binary that
 /// passes another slot is not proved.
 const SCREEN: &str = "volatile unsigned int sink;
 void draw(unsigned int x, unsigned int y) { sink = x ^ (y << 3); }
@@ -789,6 +808,33 @@ fn unrecorded_strict_aliasing_names_both_readings() {
         matches!(status(&r, "button"), Status::Inconclusive(why)
             if why.starts_with("not_sure: proved where accesses through incompatible types do not meet (strict aliasing), but where they may (-fno-strict-aliasing): ")),
         "raw image:\n{}",
+        describe(&r)
+    );
+    // The compiler and the build's command line given (a fact as the records are): GCC at
+    // -Os, strict aliasing, proved; -fstrict-aliasing named, proved whatever the compiler;
+    // -Os without a compiler known settles nothing; -fno-strict-aliasing, not proved.
+    let gcc = Some("gcc-13.2.1");
+    let given =
+        |compiler: Option<&str>, options: &str| check_given(raw_at(&l, 0x100000), &d, &units, compiler, Some(options));
+    for (compiler, options) in [(gcc, "-Os"), (None, "-Os -fstrict-aliasing")] {
+        let r = given(compiler, options);
+        assert_eq!(
+            *status(&r, "button"),
+            Status::Proved,
+            "{compiler:?} --options {options}:\n{}",
+            describe(&r)
+        );
+    }
+    let r = given(None, "-Os");
+    assert!(
+        matches!(status(&r, "button"), Status::Inconclusive(why) if why.starts_with("not_sure: proved where")),
+        "--options -Os, no compiler:\n{}",
+        describe(&r)
+    );
+    let r = given(gcc, "-Os -fno-strict-aliasing");
+    assert!(
+        *status(&r, "button") != Status::Proved,
+        "--options -Os -fno-strict-aliasing:\n{}",
         describe(&r)
     );
     // Read once, the count means the same under both readings: proved, nothing assumed.

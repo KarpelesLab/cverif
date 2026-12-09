@@ -72,6 +72,21 @@ fn check(image: &Image, src: &Path) -> Report {
     r
 }
 
+/// Like `check`, with `--options` (the command line every unit was built with, where the
+/// image does not record it).
+fn check_given(image: &Image, src: &Path, options: &[&str]) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.command_line = Some(options.iter().map(|o| o.to_string()).collect());
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
+}
+
 /// Like `check`, the source read as `compiler` built it (`--compiler`).
 fn check_as(image: &Image, src: &Path, compiler: Compiler) -> Report {
     let srcs = [src.to_path_buf()];
@@ -642,6 +657,26 @@ fn single_precision_constants_follow_the_recorded_options() {
             "{flags:?}: {d}"
         );
     }
+    // Where the image records nothing, the command line given to cverif (`--options`) is
+    // what the build was (issue #132): with the option, or without it, each proved, and a
+    // binary built with the option where the command line given does not name it differs.
+    let given = |built: &str, flags: &[&str], options: &[&str]| {
+        let flags: Vec<&str> = base.iter().chain(flags).copied().collect();
+        let p = unique("c");
+        std::fs::copy(corpus(built), &p).unwrap();
+        let image = build("arm-none-eabi-gcc", &flags, &p);
+        let r = check_given(&image, &p, options);
+        let _ = std::fs::remove_file(&p);
+        let f = r.funcs.iter().find(|f| f.name == "ntc").expect("ntc");
+        (f.status.clone(), describe(&r))
+    };
+    let single = ["-Os", "-fsingle-precision-constant"];
+    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &single);
+    assert_eq!(s, Status::Proved, "{d}");
+    let (s, d) = given(src, &["-g0", "-Os"], &["-Os"]);
+    assert_eq!(s, Status::Proved, "{d}");
+    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &["-Os"]);
+    assert!(matches!(s, Status::Mismatch(_)), "{d}");
     // Mutants: a binary computing in single precision where the records say the constant
     // is a double, and one where the source's constant is `long double`.
     let (s, d) = status("single_constant_f.c", &["-g"], src);

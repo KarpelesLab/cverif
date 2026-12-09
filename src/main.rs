@@ -87,13 +87,14 @@ OPTIONS:
                            that depend on them (__OPTIMIZE__, __STDC_VERSION__,
                            __STRICT_ANSI__, __STDC_HOSTED__...), as -D does.  Without it, an
                            #if that depends on them is not_sure: read both ways.  How the
-                           source is read is named in the results.  What the image does not
-                           record of the meaning (-fwrapv, strict aliasing, -ffp-contract) is
-                           verified both ways whatever --options says; of these, only
-                           -fwrapv and -fno-strict-aliasing, which ask more of the binary,
-                           are taken from it, and GCC's strict aliasing (-O2, -O3, -Os,
-                           -fstrict-aliasing) in units GCC built (as recorded, or as
-                           --compiler names)
+                           source is read is named in the results.  It is the build's whole
+                           command line, a fact as the image's records are: it also says
+                           whether signed overflow wraps (-fwrapv), and the type of
+                           unsuffixed floating constants (-fsingle-precision-constant, GCC
+                           only); strict aliasing where -f[no-]strict-aliasing is named, or
+                           in units GCC built (as recorded, or as --compiler names) at -O2,
+                           -O3 or -Os; -ffp-contract only where named.  What it does not
+                           settle is verified both ways
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)
     --mmio <HEX>-<HEX>     Peripheral address range, where the binary may access memory only as the
@@ -187,8 +188,8 @@ OPTIONS:
                            with on or fast).  Default: what each unit's debug information
                            records; where nothing records it, not known: a function proved
                            where contraction is allowed is verified again where it is not,
-                           and proved only if proved both ways.  Only off is taken from
-                           here (it asks the most of the binary; on and fast are not)
+                           and proved only if proved both ways.  Given here (or in
+                           --options), it is what the build did, for every unit
     -ftrivial-auto-var-init=<uninitialized|zero|pattern>
                            What the compiler stored in each local declared without an
                            initialiser: nothing, zero bytes, or its pattern (0xFE for GCC,

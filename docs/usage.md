@@ -133,29 +133,44 @@ still comes first); `-D` overrides everything. The options also say what the sou
 means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing`,
 `-ffp-contract=` and `-fsigned-char` are read as recorded, and `-ftrapv`,
 `-fwrapv-pointer`, `-fno-strict-overflow` and `-fno-delete-null-pointer-checks` refuse
-the unit (see [how-it-works.md](how-it-works.md#signed-overflow-and--fwrapv)). Where
-the image does not record whether signed overflow wraps, whether strict aliasing holds
-or whether floating-point expressions may be contracted, those are not known whatever
-`--options` says: a function whose proof relied on the reading that asks least of the
-binary is verified again with all of them read the way that asks most (`-fwrapv`,
-`-fno-strict-aliasing`, `-ffp-contract=off`), and is proved only if proved both ways
-(otherwise INCONCLUSIVE, `not_sure: proved where ..., but where ...`). Given to cverif
-(in `--options` or alone), `-fwrapv`, `-fno-strict-aliasing` and `-ffp-contract=off`
-are taken, as they ask more of the binary than any build; the others are not, but for
-GCC's strict aliasing: where `--compiler` names GCC for a unit whose compiler the image
-does not record, `--options` (or the unit's compilation database entry) with `-O2`, `-O3`,
-`-Os` or `-fstrict-aliasing` decides it as the unit's records would (see
-[how-it-works.md](how-it-works.md#strict-aliasing)).
-A function proved under one reading only says which (`INCONCLUSIVE  not_sure: proved
-where accesses through incompatible types do not meet (strict aliasing), but where they
-may (-fno-strict-aliasing): ...`, followed by what the other reading found). A source
-can also be written so that what it means does not depend on the fact. For example, GCC
-at `-Os` may keep a count read at a fixed address (`*(unsigned int *)0x200010e4`) in a
-register across stores of pointers into a fixed-address array, where the source reads
-the count again after them; read without strict aliasing, one of those stores may land
-on the count, and the source then passes another value. Reading the count once into a
-local, as the binary does, gives a source that means the same under both readings, and
-it is proved (issue #132).
+the unit (see [how-it-works.md](how-it-works.md#signed-overflow-and--fwrapv)).
+`--options` is the build's whole command line, a fact about the build as the image's
+records are, and it also says what the source means where it settles it: signed overflow
+is undefined unless it names `-fwrapv`, and unsuffixed floating constants are `double`
+unless it names `-fsingle-precision-constant` (taken where the compiler is GCC); strict
+aliasing holds or not where it names `-fstrict-aliasing` or `-fno-strict-aliasing`, and,
+GCC's default, in a unit GCC built (as its records say, or `--compiler gcc-...` where the
+image does not name the compiler) at `-O2`, `-O3` or `-Os` (see
+[how-it-works.md](how-it-works.md#strict-aliasing)); floating-point contraction only
+where it names `-ffp-contract=` (or `-ffast-math`), since the default is the compiler's
+(GCC's is `fast` in its GNU modes). `-ffp-contract=` given to cverif alone does the same
+for every unit. What neither the image nor the command line settles is not known: a
+function whose proof relied on the reading that asks least of the binary is verified
+again with all of them read the way that asks most (`-fwrapv`, `-fno-strict-aliasing`,
+`-ffp-contract=off`), and is proved only if proved both ways (otherwise INCONCLUSIVE,
+`not_sure: proved where ..., but where ...`, followed by what the other reading found).
+Wrong options give wrong results, as a wrong `-D` does; the results name them
+(`assumptions: options`).
+
+**A raw image** (`--base`, `--symbols`), a memory dump or an ELF built without `-g`
+records none of this: give the compiler and the build's command line (whole, since an
+option it does not name counts as not given):
+
+```
+cverif --base 0x100000 --cpu cortex-m0 --symbols fw.nm \
+       --compiler gcc-13.2.1 --options "-Os -std=gnu11" fw.bin src/
+```
+
+Without `--compiler`, `--options "-Os"` does not settle strict aliasing (that `-Os` turns
+it on is GCC's default, not the language's): name it (`-fstrict-aliasing`) or the
+compiler. Issue #132 was such a function: GCC at `-Os` keeps a count read at a fixed
+address (`*(unsigned int *)0x200010e4`) in a register across stores of pointers into a
+fixed-address array, where the source reads the count again after them; without strict
+aliasing one of those stores may land on the count. With nothing given it is
+INCONCLUSIVE (`not_sure: proved where accesses through incompatible types do not meet
+(strict aliasing), but where they may (-fno-strict-aliasing): ...`); with `--compiler
+gcc-... --options "-Os"` it is proved. A source that reads the count once into a local,
+as the binary does, means the same under both readings and is proved with nothing given.
 
 **The core.** `__ARM_ARCH`, `__ARM_ARCH_7EM__` and the like, `__thumb2__`, the ACLE
 feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_IDIV`,
@@ -206,12 +221,12 @@ sanitizer features are 0 and `__SANITIZE_ADDRESS__`, `__SANITIZE_THREAD__`,
 `__SANITIZE_HWADDRESS__` are not defined; the results say so (`assumptions: sanitizers`).
 Where the options are not recorded, or name one, they are not_sure.
 The type of an unsuffixed floating constant (`1.0`) is likewise taken from a unit's
-recorded options only: `float` where GCC recorded `-fsingle-precision-constant` (as if it
-were written `1.0f`; an `L`-suffixed one is unchanged), `double` where the options are
-recorded without it. Where they are not recorded (or a compiler other than GCC recorded the
-option), whether the build had it is not_sure: a function whose source has such a constant
-is proved only if it is proved both ways. Neither `--options` nor a compilation database
-decides it.
+options (recorded, in a compilation database, or `--options`): `float` where GCC built
+it with `-fsingle-precision-constant` (as if it were written `1.0f`; an `L`-suffixed one
+is unchanged), `double` where the options are known without it. Where they are not known
+(or a compiler other than GCC is named with the option), whether the build had it is
+not_sure: a function whose source has such a constant is proved only if it is proved both
+ways.
 `__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9). Whether it is,
 `defined(__FILE_NAME__)` (and `#ifdef`), is 1 where the unit's own producer records GCC 12
 or later (or, where the image records no compiler for the unit, `--compiler` names one),

@@ -71,11 +71,15 @@ pub struct Options {
     /// records come first, and so do its options in `per_file`).  They decide the predefined
     /// macros that depend on the options (`__OPTIMIZE__`, `__STDC_VERSION__`,
     /// `__STRICT_ANSI__`...), which are otherwise not known there: how the source is read,
-    /// as `-D` does, which the results name.  Not what it means: whether signed overflow
-    /// wraps, strict aliasing and floating-point contraction are verified both ways where
-    /// the image does not record them, and of those only `-fwrapv` and
-    /// `-fno-strict-aliasing`, which ask more of the binary than any build, are taken from
-    /// here, and GCC's strict aliasing in a unit GCC built (see `GccFacts`).
+    /// as `-D` does, which the results name.  It is the build's whole command line, a fact
+    /// about the build as the image's records are (issue #132), and also decides what the
+    /// source means where it says: signed overflow is undefined unless `-fwrapv` is named,
+    /// unsuffixed floating constants are `double` unless `-fsingle-precision-constant` is
+    /// (taken for GCC only); strict aliasing where `-fstrict-aliasing` or
+    /// `-fno-strict-aliasing` is named, or for a unit GCC built at `-O2`, `-O3` or `-Os`
+    /// (see `GccFacts`); contraction only where `-ffp-contract=` (or `-ffast-math`) is named.
+    /// What it does not settle is verified both ways.  (Not the stack protector, which only
+    /// the records decide.)
     pub command_line: Option<Vec<String>>,
     /// `-std=c..` / `-std=gnu..` given to cverif (with `std`): `__STRICT_ANSI__`.
     pub strict_ansi: Option<bool>,
@@ -257,7 +261,7 @@ impl Options {
             v.push((
                 "options".to_string(),
                 format!(
-                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does; not what it means: -fwrapv, strict aliasing and contraction are verified both ways where not recorded, but for GCC's strict aliasing in units GCC built, see source read as)",
+                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does), and what it means where it says: no -fwrapv, the type of unsuffixed floating constants, -ffp-contract= where named, strict aliasing where named or, in units GCC built, at -O2, -O3 or -Os (see source read as)",
                     cl.join(" ")
                 ),
             ));
@@ -331,6 +335,7 @@ impl Options {
         let mut t = match &self.command_line {
             Some(cl) if target.flags.is_none() => {
                 let mut t = target.with_command_line(cl);
+                given_facts(&mut t, cl);
                 // (The language GCC names, where it records no options, unless they say.)
                 let std_given = cl
                     .iter()
@@ -355,20 +360,47 @@ impl Options {
     }
 }
 
+/// What a command line cverif was given for a unit (`--options`, or the unit's entry in a
+/// compilation database) says of the build beyond the predefined macros and the flags
+/// `Target::with_command_line` reads, as the image's records would (issue #132): the type
+/// of unsuffixed floating constants (`-fsingle-precision-constant`) and floating-point
+/// contraction (`-ffp-contract=`, `-ffast-math`, `-Ofast`).  Without
+/// `-fsingle-precision-constant` a constant has the standard's type (C11 6.4.4.2p4), the
+/// language's own meaning, whatever the compiler; with it, GCC's documented meaning is
+/// taken only where the compiler is GCC, as for records (`Target::apply_records`).
+/// Contraction is known only where the command line names it: where it does not, the
+/// default is the compiler's (GCC's is `fast` in its GNU modes), which a command line does
+/// not show, and it stays not known.
+fn given_facts(t: &mut target::Target, cl: &[String]) {
+    let single = (cl.iter().rev())
+        .find_map(|a| match a.as_str() {
+            "-fsingle-precision-constant" => Some(true),
+            "-fno-single-precision-constant" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    t.single_constant = (!single || matches!(t.compiler, target::Compiler::Gcc(..))).then_some(single);
+    for a in cl {
+        if let Some(v) = a.strip_prefix("-ffp-contract=") {
+            t.fp_contract_flag = FpContract::parse(v).or(t.fp_contract_flag);
+        } else if a == "-ffast-math" || a == "-Ofast" {
+            t.fp_contract_flag = Some(FpContract::Fast);
+        }
+    }
+}
+
 /// Whether a unit's floating-point expressions may be contracted (`a * b + c` computed as a
 /// fused multiply-add, rounded once), where something other than a belief about the
-/// compiler says: the unit's own command line (a compilation database), else what its
-/// debug information records (`-ffp-contract=`, `-ffast-math`), or `-ffp-contract=off`
-/// given to cverif (which asks more of the binary than any build: whatever the build did,
-/// a proof under it holds).  Otherwise None: the C standard leaves the default to the
-/// implementation (C11 6.5p8, 7.12.2), and what GCC or clang choose is not something the
-/// image shows.  Such a unit is read as allowing contraction, and a proof that relied on it
-/// is verified again with contraction off (see `verify::verify_function`): proved only if
-/// proved both ways.  (A value other than `off` given to cverif would let a proof rest on
-/// it: it is not taken.)
+/// compiler says: the unit's own command line (a compilation database), else
+/// `-ffp-contract=` given to cverif, else what its debug information records
+/// (`-ffp-contract=`, `-ffast-math`) or `--options` names (see `given_facts`): a command
+/// line given to cverif is a fact about the build, as the records are.  Otherwise None: the
+/// C standard leaves the default to the implementation (C11 6.5p8, 7.12.2), and what GCC or
+/// clang choose is not something the image shows.  Such a unit is read as allowing
+/// contraction, and a proof that relied on it is verified again with contraction off (see
+/// `verify::verify_function`): proved only if proved both ways.
 fn given_contract(unit: Option<FpContract>, opts: &Options, target: &target::Target) -> Option<FpContract> {
-    unit.or(opts.fp_contract.filter(|c| *c == FpContract::Off))
-        .or(target.fp_contract_flag)
+    unit.or(opts.fp_contract).or(target.fp_contract_flag)
 }
 
 /// The `__STDC_VERSION__` (0 for C90) of a unit whose records `t` say it was built in a
@@ -531,11 +563,24 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
     // (GCC's strict aliasing known to hold, from the command line where the image records
     // no options: then whether the unit was built with -fno-strict-aliasing is known too.)
     let gcc_aliasing = strict_aliasing && facts.aliasing.is_some();
+    // `--options` (in `t`, where the unit records no options of its own) is the build's
+    // whole command line, a fact about the build as records are (issue #132).  Without
+    // `-fwrapv` signed overflow is undefined, whatever the compiler (it is the language's
+    // own meaning, no compiler's default).  Strict aliasing is known where the command line
+    // names it explicitly (`-fstrict-aliasing` last), whatever the compiler; GCC's default at
+    // `-O2`, `-O3` and `-Os` only where the compiler is GCC (`facts`).  Neither is taken from
+    // a command line that merely does not name `-fno-strict-aliasing`.
+    let given = recorded.flags.is_none() && t.flags.is_some();
+    let explicit_strict = given && t.flags.as_ref().is_some_and(|f| f.strict_aliasing == Some(true));
     match &recorded.flags {
         None => Semantics {
-            wrapv: given_wrapv.then_some(true),
+            wrapv: if given {
+                Some(given_wrapv)
+            } else {
+                given_wrapv.then_some(true)
+            },
             strict_aliasing,
-            aliasing_known: !strict_aliasing || gcc_aliasing,
+            aliasing_known: !strict_aliasing || gcc_aliasing || explicit_strict,
             signed_char,
             ssp: None,
             gcc_aliasing,
@@ -706,13 +751,18 @@ fn parse_units_collect(
         }
         // (What the unit's own records say, before what cverif was told of every unit.)
         let recorded = match &unit.command_line {
-            Some(cl) => target.with_command_line(cl),
+            Some(cl) => {
+                let mut t = target.with_command_line(cl);
+                given_facts(&mut t, cl);
+                t
+            }
             None => target.clone(),
         };
         let mut target = opts.told(&target);
         let mut defs: Vec<(String, Option<String>)> = Vec::new();
         if let Some(cl) = &unit.command_line {
             target = target.with_command_line(cl);
+            given_facts(&mut target, cl);
         }
         if let Some(v) = unit.std {
             (target.stdc_version, target.std_known) = (v, true);
