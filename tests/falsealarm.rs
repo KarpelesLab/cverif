@@ -109,8 +109,9 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
 }
 
 /// Functions whose binary is right only under the compilers' aliasing rule beyond ISO C's
-/// effective types, which is no longer assumed: not_sure (proved under that rule, not under
-/// ISO C alone), never proved.
+/// effective types, which is not assumed: not_sure (proved under that rule, not under ISO C
+/// alone), unless the build is known to have that rule on (GCC at `-O2`/`-Os`, as recorded),
+/// where it is proved and says so.
 /// - `members` (`paths.c`): the store to `g_pks.b` may, under ISO C alone, change `p->v`, which
 ///   the binary reads once (see `members_are_not_apart_by_the_standard_alone`).
 const BEYOND_ISO: &[(&str, &str)] = &[("paths.c", "members")];
@@ -210,9 +211,13 @@ fn members_of_one_structure_type_and_builtins() {
 }
 
 /// The members are told apart by the compilers' rule only: without it the binary, which
-/// reads the member once, is not what the source says.
+/// reads the member once, is not what the source says.  The build records GCC at `-Os`
+/// (the test builds record their options, see `support/cc_cache.rs`), where GCC's strict
+/// aliasing is on: under that rule, a fact of the build, it is proved and says so.  Never
+/// by the standard alone, nor where the build turns the rule off or records nothing.
 #[test]
 fn members_are_not_apart_by_the_standard_alone() {
+    use cverif::verify::GCC_ALIASING;
     let src = corpus("paths.c");
     if !have(&GCC) {
         return;
@@ -222,11 +227,26 @@ fn members_are_not_apart_by_the_standard_alone() {
         let r = check(&image, &src, aliasing);
         assert!(matches!(status(&r, "members"), Status::Mismatch(_)), "{}", describe(&r));
     }
-    // The compilers' rule is no longer assumed: under it the binary is right, under ISO C's
-    // effective types alone it is not, so the verdict is not_sure, never proved.
     let r = check(&image, &src, Aliasing::Compiler);
     let f = r.funcs.iter().find(|f| f.name == "members").unwrap();
-    assert!(beyond_iso(&f.status), "{:?}", f.status);
+    assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+    assert!(f.assumes.iter().any(|a| a == GCC_ALIASING), "{:?}", f.assumes);
+    // GCC built it with -fno-strict-aliasing (recorded): the standard's rules alone.
+    let r = check(
+        &build(&GCC, &src, &["-Os", "-fno-strict-aliasing"]),
+        &src,
+        Aliasing::Compiler,
+    );
+    assert!(matches!(status(&r, "members"), Status::Mismatch(_)), "{}", describe(&r));
+    // The options not recorded (`-g0`): the compilers' rule is not assumed, so the verdict
+    // is not_sure (proved under it, not under ISO C's effective types alone), never proved.
+    let r = check(&build(&GCC, &src, &["-Os", "-g0"]), &src, Aliasing::Compiler);
+    let f = r.funcs.iter().find(|f| f.name == "members").unwrap();
+    assert!(
+        matches!(&f.status, Status::Inconclusive(d) if d.starts_with("not_sure: ")),
+        "{:?}",
+        f.status
+    );
     assert!(!f.assumes.iter().any(|a| a.contains("aliasing")), "{:?}", f.assumes);
 }
 
