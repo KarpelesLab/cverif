@@ -4200,18 +4200,37 @@ impl Machine {
     /// A5.1.3; the pseudocode, ARMv6-M and ARMv8-M ignore them, so `add sp, #2` leaves SP as it
     /// was).  The stack pointer is word-aligned at entry, so a change by a multiple of four keeps
     /// it aligned.
-    fn sp_stays_aligned(&self, ctx: &mut Ctx, before: T) -> bool {
+    ///
+    /// Ok when the value written is a multiple of 4 on every input of the path; Err(true) when
+    /// the solver found an input where it is not, Err(false) when it could not decide.
+    ///
+    /// Why the cheap answers are exact: `before` is the stack pointer as it was, itself
+    /// checked when it was written (or the entry value, a multiple of 4 on every M-profile core
+    /// and of 8 at a public interface), so a constant change keeps it aligned exactly when the
+    /// change is a multiple of 4.  `Terms::known_zero` reads the low bits off the term's form:
+    /// a sum is a multiple of `2^k` where every summand is (`sp - (n << 5)`: the entry stack
+    /// pointer, a multiple of 8 by what the run was started with, see `Terms::set_aligned`,
+    /// minus the frame's constant and a multiple of 32), whatever the path did before, loops
+    /// included.  The facts it rests on are those of the path's start, which `Ctx::pc` holds
+    /// too, so it answers only what the solver would, without depending on whether the solver
+    /// is still able to answer (a function's solver that has reached its size cap answers
+    /// nothing, and the write was then refused as possibly unaligned).
+    fn sp_stays_aligned(&self, ctx: &mut Ctx, before: T) -> Result<(), bool> {
         let sp = self.regs[13];
+        let yes = |b: bool| if b { Ok(()) } else { Err(true) };
         if let Some(d) = ctx.tm.const_diff(sp, before) {
-            return d & 3 == 0;
+            return yes(d & 3 == 0);
         }
         if let Some(v) = ctx.tm.as_const(sp) {
-            return v & 3 == 0;
+            return yes(v & 3 == 0);
+        }
+        if ctx.tm.known_zero(sp, 0) & 3 == 3 {
+            return Ok(());
         }
         let low = ctx.tm.extract(sp, 0, 2);
         let zero = ctx.tm.konst(2, 0);
         let aligned = ctx.tm.eq(low, zero);
-        ctx.implied(aligned)
+        ctx.check(aligned).map_err(|e| e.is_some())
     }
 
     /// Execute both sides of the branch on `cond`, which the path leaves undetermined (the
@@ -5399,10 +5418,18 @@ impl Machine {
             if let Some(e) = self.vol_err.take() {
                 return Err(e);
             }
-            if self.regs[13] != sp_before && !self.sp_stays_aligned(ctx, sp_before) {
-                return Err(Stop::Unsupported(format!(
-                    "instruction at {pc:#x} may write an unaligned value to the stack pointer (UNPREDICTABLE)"
-                )));
+            if self.regs[13] != sp_before
+                && let Err(refuted) = self.sp_stays_aligned(ctx, sp_before)
+            {
+                return Err(if refuted {
+                    Stop::Unsupported(format!(
+                        "instruction at {pc:#x} may write an unaligned value to the stack pointer (UNPREDICTABLE)"
+                    ))
+                } else {
+                    Stop::Inconclusive(format!(
+                        "whether the value instruction at {pc:#x} writes to the stack pointer is aligned is not decided"
+                    ))
+                });
             }
             let exit = match flow {
                 Flow::Next => {

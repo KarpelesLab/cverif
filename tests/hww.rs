@@ -5776,3 +5776,106 @@ fn copy_from_a_pointer_a_callee_wrote() {
         }
     }
 }
+
+/// Issue #127: an array of run-time size, 32 bytes an element, allocated after a loop
+/// (`sub rX, rX, n, lsl #5; mov sp, rX`).  Whether the value written to the stack pointer is
+/// a multiple of 4 is read off the term (the entry stack pointer, a multiple of 8, less a
+/// constant and a multiple of 32), not left to the solver: once a function's solver has
+/// reached its size cap it answers nothing, and the write was then refused as one that "may
+/// write an unaligned value to the stack pointer" (0.1.10, on the Trezor bootloader's
+/// `compute_pubkey`).  A binary that does misalign the stack pointer (2 or 6 bytes more) is
+/// still refused, by the solver's counterexample.
+#[test]
+fn array_of_run_time_size_after_a_loop() {
+    let src = corpus("vla_after_loop.c");
+    let cc = &GCC_M4;
+    if !have(cc) {
+        eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+        return;
+    }
+    let accepted = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+    let r = check(&build(cc, &src, &["-Os"]), &src);
+    assert!(accepted(&func(&r, "pick_keys").status), "{}", describe(&r));
+    // The instruction that allocates the array, followed by one that takes `k` bytes more.
+    let misalign = |text: &str, k: u32| {
+        in_function(text, "pick_keys", |f| {
+            let line = f
+                .lines()
+                .find(|l| l.starts_with("\tsub") && l.ends_with(", lsl #5"))
+                .unwrap_or_else(|| panic!("no allocation in\n{f}"));
+            let dst = line.split_whitespace().nth(1).unwrap().trim_end_matches(',');
+            f.replacen(line, &format!("{line}\n\tsub\t{dst}, {dst}, #{k}"), 1)
+        })
+    };
+    for k in [2, 6] {
+        let image = build_edited(cc, &src, &["-Os"], |t| misalign(t, k));
+        let r = check(&image, &src);
+        let st = &func(&r, "pick_keys").status;
+        assert!(
+            matches!(st, Status::Unsupported(_)) && st.detail().contains("unaligned value to the stack pointer"),
+            "stack pointer misaligned by {k}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// Issue #127 as reported: GCC 13.3's `compute_pubkey` of the Trezor bootloader (`iss127/`,
+/// the assembly copied from the image), linked with the C library, explored with a large work
+/// limit.  The function's solver reaches its size cap before the array is allocated; the
+/// allocation (`sub.w r3, r3, r5, lsl #5; mov sp, r3` at the end of the population count's
+/// loop) is not refused for that.  (What the run ends with is not asserted beyond: no
+/// difference, the source and the binary computing the same.)
+#[test]
+fn array_of_run_time_size_after_a_loop_as_reported() {
+    if !have(&GCC_M4) {
+        return;
+    }
+    let (cp, m, elf) = (unique("o"), unique("o"), unique("elf"));
+    let f = [
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-Os",
+        "-ffreestanding",
+        "-std=gnu11",
+        "-fstack-protector-strong",
+        "-ffunction-sections",
+        "-fdata-sections",
+    ];
+    let steps: [(&[&str], &Path); 3] = [
+        (&["-c", "-x", "assembler"], &corpus("iss127/cp.s")),
+        (&["-c"], &corpus("iss127/m.c")),
+        (&["-nostartfiles", "-Wl,-e,main"], &cp),
+    ];
+    for (i, (args, input)) in steps.iter().enumerate() {
+        let mut c = Command::new("arm-none-eabi-gcc");
+        c.args(f).args(*args).arg(input);
+        match i {
+            0 => c.arg("-o").arg(&cp),
+            1 => c.arg("-o").arg(&m),
+            _ => c.arg(&m).arg("-lc").arg("-o").arg(&elf),
+        };
+        let out = c.output().unwrap();
+        if !out.status.success() {
+            // (The C library is needed for `memcpy`; without it the test says so and skips.)
+            eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+    }
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    for p in [&cp, &m, &elf] {
+        let _ = std::fs::remove_file(p);
+    }
+    let srcs = [corpus("iss127/t.c"), corpus("iss127/m.c")];
+    let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 2_000_000;
+    opts.jobs = 2;
+    opts.only.push("compute_pubkey".into());
+    let r = verify(&prog, &image, &opts);
+    let st = &func(&r, "compute_pubkey").status;
+    assert!(
+        !matches!(st, Status::Mismatch(_)) && !st.detail().contains("stack pointer"),
+        "{}",
+        describe(&r)
+    );
+}
