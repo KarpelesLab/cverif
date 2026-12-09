@@ -457,3 +457,25 @@ fn nested_functions_out_of_line() {
         );
     }
 }
+
+/// `fill` as GCC 14 builds it for Cortex-M0 at -Os, whatever compiler is installed: the
+/// nested function kept apart saves the frame address below the loop head's stack pointer,
+/// and leaves it there.  The loop is proved (the frame cell is never read before the callee
+/// writes it again); a binary that reads that address back from there and stores through it
+/// is a difference.
+#[test]
+fn nested_function_leaves_the_frame_address_below_the_stack() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("nested_fn_apart.c");
+    let asm = corpus("nested_fn_stale.S");
+    let r = check(&build(&asm, &["-mcpu=cortex-m0"]), &src);
+    assert_eq!(*status(&r, "fill"), Status::Proved, "{}", describe(&r));
+    let r = check(&build(&asm, &["-mcpu=cortex-m0", "-DMUTANT=1"]), &src);
+    assert!(
+        matches!(status(&r, "fill"), Status::Mismatch(_)),
+        "mutant 1: fill\n{}",
+        describe(&r)
+    );
+}

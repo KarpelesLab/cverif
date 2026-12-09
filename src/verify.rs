@@ -5577,6 +5577,9 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
 
 /// State both sides start a proof segment from, when that is not the function entry.
 struct SegInit {
+    /// The binary's accesses to its frame are recorded (`Machine::trace`): the start state
+    /// has cells whose reads are checked (see `loops::stale_cell_read`).
+    trace: bool,
     c_block: usize,
     c_mem: Mem,
     m_pc: u32,
@@ -6098,6 +6101,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     }
     m.cut_stop = m_stop;
     m.ct = job.ct.clone();
+    if ctl.init.is_some_and(|i| i.trace) {
+        m.trace = Some(Vec::new());
+    }
     if job.rt_fn && ctl.init.is_some() {
         // (A call made in an earlier iteration may return a second time: see `record_rt`.)
         m.trace = Some(Vec::new());

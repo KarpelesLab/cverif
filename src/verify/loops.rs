@@ -858,6 +858,10 @@ struct Cut {
     /// Registers that hold a stack address at some arrival and about which the relation says
     /// nothing: neither the code nor a callee may read them before the code writes them.
     stale: u16,
+    /// The same for cells of the binary's frame below the stack pointer of the loop head (offset
+    /// from the entry stack pointer, size): what a callee followed in the loop left there, such
+    /// as the stack address it saved.  See `stale_cell_read`.
+    stale_mem: Vec<(i64, u8)>,
     /// The branch that leads into the cut block, known to have been taken on arrival.
     pred: Option<(usize, bool)>,
     pred_exprs: Vec<(Expr, bool)>,
@@ -2256,6 +2260,56 @@ pub(super) fn may_point_private(ctx: &Ctx, t: T) -> bool {
 /// counts as such, see `start_state`.)  Every other operation is walked into as before, so
 /// a value computed from a private address in any other way (a sum, a mask, a shift) still
 /// counts.
+/// Whether a path of the step from a cut point may have read one of the cut's stale frame
+/// cells (`Cut::stale_mem`) before writing it, or let a callee read it.  The path's accesses
+/// to the frame (`Machine::trace`, kept for such steps: `SegInit::trace`) are gone through in
+/// order; a byte of a stale cell is no longer stale once a store at a known offset covers it.
+///
+/// Why such a cell may start the step with any value (the relation says nothing of it): the
+/// step's behaviour does not depend on what the cell holds when no instruction reads it before
+/// writing it and nothing else reads it.  A read at an offset that is not a constant may be of
+/// one of those cells and counts as a read of it; so does any event (a call; the driver's
+/// reads on the code's behalf, such as a stack argument read with `Machine::read32`, are not
+/// traced) while a stale byte is left, and so does a path without the trace.  The cells are
+/// below the stack pointer of the loop head, where a callee followed in the loop (a nested
+/// function GCC keeps apart, called with the frame in r12) leaves the registers it saved, a
+/// stack address among them.
+fn stale_cell_read(m: &crate::thumb::exec::Machine, cells: &[(i64, u8)]) -> bool {
+    let Some(trace) = &m.trace else {
+        return true;
+    };
+    let mut stale: BTreeSet<i64> = BTreeSet::new();
+    for &(off, size) in cells {
+        stale.extend(off..off + size as i64);
+    }
+    let mut ev = 0;
+    for a in trace {
+        if a.ev != ev && !stale.is_empty() {
+            return true;
+        }
+        ev = a.ev;
+        // (A frame released by a call that may return twice: no access, see `record_rt`.)
+        if a.size == 0 {
+            continue;
+        }
+        match (a.write, a.off) {
+            (false, None) => return true,
+            (false, Some(o)) => {
+                if stale.range(o..o + a.size as i64).next().is_some() {
+                    return true;
+                }
+            }
+            (true, Some(o)) => {
+                for b in o..o + a.size as i64 {
+                    stale.remove(&b);
+                }
+            }
+            (true, None) => {}
+        }
+    }
+    m.nev != ev && !stale.is_empty()
+}
+
 fn may_hold_private(ctx: &Ctx, t: T) -> bool {
     let mut seen = HashSet::new();
     let mut stack = vec![t];
@@ -5262,6 +5316,7 @@ fn build_cut_in(
         dyns,
         pointed: Vec::new(),
         stale: 0,
+        stale_mem: Vec::new(),
         not_old: BTreeSet::new(),
         fail_old: BTreeSet::new(),
         pred,
@@ -6744,6 +6799,24 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                                 cut.grew = true;
                             }
                         }
+                        // A cell of the frame wholly below the stack pointer of the arrival,
+                        // likewise: the step is checked for reading it before writing it (see
+                        // `stale_cell_read`).
+                        Place::Mem { base, off, size }
+                            if base == sp0
+                                && ctx
+                                    .tm
+                                    .const_diff(end.m.regs[13], sp0)
+                                    .is_some_and(|d| off + size as i64 <= d as u32 as i32 as i64) =>
+                        {
+                            if !cut.stale_mem.contains(&(off, size)) {
+                                if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                                    eprintln!("  stale frame cell {off}:{size} = {}", ctx.tm.show(got));
+                                }
+                                cut.stale_mem.push((off, size));
+                                cut.grew = true;
+                            }
+                        }
                         _ => {
                             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                                 eprintln!("  machine {i} {:?} = {}", l.place, ctx.tm.show(got));
@@ -7662,6 +7735,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         }
     }
     Some(SegInit {
+        trace: !cut.stale_mem.is_empty(),
         c_block: cut.c_block,
         c_mem,
         m_pc: cut.m_pc,
@@ -9356,6 +9430,20 @@ fn rounds(
                                     "  stale read from cut {j}: {:#x} (path ends at {:?})",
                                     end.m.first_reads.get() & cuts[j].stale,
                                     end.cut
+                                );
+                            }
+                            return Err(fail(
+                                "a stack address changes in the loop in a way that is not understood",
+                            ));
+                        }
+                        if let Some(j) = start
+                            && !cuts[j].stale_mem.is_empty()
+                            && stale_cell_read(&end.m, &cuts[j].stale_mem)
+                        {
+                            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                                eprintln!(
+                                    "  stale frame cell read from cut {j}: {:?} (path ends at {:?})",
+                                    cuts[j].stale_mem, end.cut
                                 );
                             }
                             return Err(fail(
