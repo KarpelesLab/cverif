@@ -488,6 +488,29 @@ fn plain_store_before_an_endless_loop() {
     case("hang", &["h1"], &[]);
 }
 
+/// What the binary keeps below its stack pointer is gone after a call, and after an
+/// instruction that takes an exception or lets one in (`svc`, `wfi`, `cpsie`): the
+/// exception frame is pushed there.  Without either it is a hazard, not a difference.
+#[test]
+fn below_the_stack_pointer_across_an_exception() {
+    case("below", &["g1", "g2", "g3", "g4"], &["g6"]);
+}
+
+/// A value stored above the stack pointer, which then rises past it (`add sp`, a pop, a
+/// load-multiple with writeback, `mov sp`, a computed distance) and comes back down, is
+/// what an exception taken in between left there: read back, it is not the value.  The
+/// controls read only what never went below the stack pointer, or was stored again, or read
+/// it while it is still below the stack pointer (a hazard, verified where no exception is
+/// taken).
+#[test]
+fn stack_released_and_taken_again() {
+    case(
+        "released",
+        &["r1", "r2", "r3", "r4", "r5", "r6", "r7"],
+        &["ok1", "ok2", "ok3", "ok4", "ok5"],
+    );
+}
+
 /// A compiler may drop such a store (GCC does): the binary that stores nothing is accepted,
 /// and the result says what it relies on.
 #[test]

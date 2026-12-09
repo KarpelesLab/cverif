@@ -1419,6 +1419,14 @@ per function. `--strict-stack` turns every such access into a `MISMATCH`
 stack pointer survives a call, and an object whose address the function
 passes to a callee must lie above it.
 
+Nor does it survive the stack pointer coming back down over it. When the stack
+pointer rises (`add sp`, a pop, a load-multiple with writeback, `mov sp`), the
+bytes it passes are where an exception may push its frame from then on: once
+the stack pointer is lowered over them again, a read finds unknown bytes, not
+what the code stored there before the rise. (A read made while they are still
+below the stack pointer is a hazard as above, and verified where no exception
+is taken: it finds what was stored.)
+
 ## Accesses that must be aligned
 
 `ldm`, `stm`, `push`, `pop`, `ldrd`, `strd`, the exclusive and acquire/release

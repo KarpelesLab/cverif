@@ -14,6 +14,15 @@ use std::collections::{HashMap, HashSet};
 /// Extent of the stack below the entry stack pointer that a function may own.
 const FRAME: u64 = 1 << 20;
 
+/// Memory the bytes the stack pointer rose past are read from (`Machine::release_stack`),
+/// each release at a fresh base of its own.
+const RELEASED_MEM: u32 = 0x6000_0000;
+
+/// A range of the stack the stack pointer rose past (`Machine::release_stack`).
+fn released(w: &crate::sym::Write) -> bool {
+    w.havoc.is_some_and(|h| h.mem == RELEASED_MEM)
+}
+
 mod fpu;
 
 #[non_exhaustive]
@@ -1272,6 +1281,10 @@ impl Machine {
                 self.regs[r] = ctx.tm.ite(c, self.regs[r], old);
             }
         }
+        // (A stack pointer moved where `c` holds: see `release_stack`.)
+        if self.regs[13] != regs[13] {
+            self.release_stack(ctx, regs[13])?;
+        }
         if self.flags != flags {
             let new = self.nzcv(ctx);
             self.flags = flags;
@@ -1509,15 +1522,13 @@ impl Machine {
                 && (d as u32 as i32 as i64) < sp
             {
                 self.clobbers += 1;
-                let k = ctx.event_sym(&format!("clob.stack{}", self.clobbers), 8);
-                // Bytes of the entry still above the stack pointer keep their value.
+                // Bytes of the entry still above the stack pointer keep their value.  (The
+                // others are unknown each on its own: one fresh value as wide as they are,
+                // not a byte repeated, which would hold them equal.)
                 let d = d as u32 as i32 as i64;
                 let keep = (d + w.size as i64 - sp).clamp(0, w.size as i64) as u8;
                 let dead = w.size - keep;
-                let mut v = k;
-                for _ in 1..dead {
-                    v = ctx.tm.concat(k, v);
-                }
+                let mut v = ctx.event_sym(&format!("clob.stack{}", self.clobbers), dead * 8);
                 if keep > 0 {
                     let hi = ctx.tm.extract(w.val, dead * 8, keep * 8);
                     v = ctx.tm.concat(hi, v);
@@ -1575,14 +1586,102 @@ impl Machine {
         for w in log.iter_mut() {
             if w.guard.is_none() && w.havoc.is_none() && verdict.get(&w.addr) == Some(&false) {
                 self.clobbers += 1;
-                let k = ctx.event_sym(&format!("clob.stack{}", self.clobbers), 8);
-                let mut v = k;
-                for _ in 1..w.size {
-                    v = ctx.tm.concat(k, v);
-                }
-                w.val = v;
+                w.val = ctx.event_sym(&format!("clob.stack{}", self.clobbers), w.size * 8);
             }
         }
+    }
+
+    /// The stack pointer moved, from `old` to where it is now.  Where it rose, the bytes
+    /// between the two are below it now: from then on an exception may push its frame over
+    /// them at any time (ARMv7-M B1.5.6, ARMv6-M B1.5.6, ARMv8-M B3.19: the frame is stored
+    /// below the stack pointer the exception finds), so once the stack pointer comes back
+    /// down over them they hold whatever the handler left, not what the code stored there.
+    /// The model makes them so at the rise: each of those bytes is unknown from here on.
+    ///
+    /// Why this is enough.  The bytes below the stack pointer are the only ones an
+    /// exception overwrites; a byte joins them only when the stack pointer rises past it,
+    /// which is here (every instruction that writes the stack pointer comes through `run`
+    /// or `predicated`).  A store made to it afterwards, while it is below the stack pointer
+    /// (a hazard, `check_above_sp`) or once the stack pointer is back below it, is newer
+    /// than the release and read as any store.
+    ///
+    /// The bytes passed are covered by a range of unknown contents (`Ctx::mem_havoc`):
+    /// memory `RELEASED_MEM` read from a fresh base of its own, which nothing else reads
+    /// from (should another read alias it, the proof holds for the contents chosen apart as
+    /// well, so for every content).  It hides every older store and range, and never-written
+    /// bytes too (two reads of one uninitialised byte would otherwise be equal across the
+    /// release).  Where the distance moved is not a known constant its length is the
+    /// distance where the stack pointer rose and zero where it fell.
+    ///
+    /// A read below the stack pointer is a hazard, verified in the model in which no
+    /// exception is taken (see `check_above_sp`): it reads through these ranges (`rd_mem`),
+    /// finding what was stored before the release, as before this was modelled.  Every
+    /// other read finds the unknown bytes.
+    ///
+    /// A stack pointer that leaves the function's stack (not at an offset from the entry
+    /// one) cannot be followed: unsupported.
+    fn release_stack(&mut self, ctx: &mut Ctx, old: T) -> R<()> {
+        let new = self.regs[13];
+        if new == old {
+            return Ok(());
+        }
+        let sp0 = self.sp0;
+        let ours = |ctx: &mut Ctx, x: T| matches!(ctx.private_split(x), Some((b, _)) if b == sp0);
+        if !ours(ctx, old) || !ours(ctx, new) {
+            return Err(Stop::Unsupported(format!(
+                "instruction at {:#x} moves the stack pointer off the function's stack",
+                self.pc
+            )));
+        }
+        if ctx.region(sp0).is_none() {
+            return Err(Stop::Unsupported(format!(
+                "instruction at {:#x} moves a stack pointer of no known stack",
+                self.pc
+            )));
+        }
+        // (A move by a known distance: down, nothing to do; up, that many bytes.)
+        if let Some(d) = ctx.tm.const_diff(new, old)
+            && d as u32 as i32 <= 0
+        {
+            return Ok(());
+        }
+        // (Frame positions are in the order of the addresses while both stack pointers lie
+        // in one stretch of the address space that does not wrap: the old one at most
+        // `FRAME` bytes below the entry one and less than 2^30 above it, the new one
+        // anywhere above it.  Where the old one may lie outside that, the stack pointer is
+        // taken as possibly risen: the range released is then the distance as it is, which
+        // forgets more than was released, never less.)
+        let rise = match ctx.tm.const_diff(new, old) {
+            Some(_) => ctx.tm.tru(),
+            None => {
+                let (po, pn) = (self.frame_pos(ctx, old), self.frame_pos(ctx, new));
+                let up = ctx.tm.ult(po, pn);
+                let lim = ctx.tm.konst(32, FRAME + (1 << 30));
+                let sane = ctx.tm.ult(po, lim);
+                let odd = ctx.tm.not(sane);
+                ctx.tm.or(up, odd)
+            }
+        };
+        let fell = ctx.tm.not(rise);
+        if ctx.tm.is_true(fell) || ctx.implied(fell) {
+            return Ok(());
+        }
+        let dist = ctx.tm.sub(new, old);
+        let size = if ctx.tm.is_true(rise) || ctx.implied(rise) {
+            dist
+        } else {
+            let zero = ctx.tm.konst(32, 0);
+            ctx.tm.ite(rise, dist, zero)
+        };
+        self.release_havoc(ctx, old, size);
+        Ok(())
+    }
+
+    /// `release_stack` by a range of unknown contents of `size` bytes at `base`.
+    fn release_havoc(&mut self, ctx: &mut Ctx, base: T, size: T) {
+        self.clobbers += 1;
+        let canon = ctx.event_sym(&format!("released{}", self.clobbers), 32);
+        ctx.mem_havoc(&mut self.mem, base, size, RELEASED_MEM, canon);
     }
 
     /// Position of a stack address in the span the function may own: its distance from
@@ -1689,7 +1788,7 @@ impl Machine {
             self.vol_err = Some(e);
             return;
         }
-        self.check_above_sp(ctx, addr, size, true);
+        let _ = self.check_above_sp(ctx, addr, size, true);
     }
 
     /// An access to the stack should be at or above the stack pointer: the procedure call
@@ -1703,15 +1802,17 @@ impl Machine {
     /// recorded as a hazard next to the verdict.  With `strict_stack` it is a difference.
     /// What is below the stack pointer does not survive a call either way
     /// (`forget_below_sp`), and what a callee must be able to reach has to be above it.
-    fn check_above_sp(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) {
+    /// Nor does it survive for a read made once the stack pointer is back below it
+    /// (`release_stack`).  True if the access was recorded as a hazard.
+    fn check_above_sp(&mut self, ctx: &mut Ctx, addr: T, size: u8, write: bool) -> bool {
         if self.vol_err.is_some() || self.sp_store {
-            return;
+            return false;
         }
         let Some((base, off)) = ctx.private_split(addr) else {
-            return;
+            return false;
         };
         if base != self.sp0 {
-            return;
+            return false;
         }
         let sp = self.regs[13];
         let verb = if write { "stores" } else { "reads" };
@@ -1724,6 +1825,7 @@ impl Machine {
             let (d, spd) = (d as u32 as i32, spd as u32 as i32);
             if d < spd && !ctx.limits.strict_stack {
                 ctx.hazards.insert(hazard);
+                return true;
             } else if d < spd {
                 self.vol_err = Some(Stop::Mismatch(
                     format!(
@@ -1733,7 +1835,7 @@ impl Machine {
                     None,
                 ));
             }
-            return;
+            return false;
         }
         let (psp, pa) = (self.frame_pos(ctx, sp), self.frame_pos(ctx, addr));
         let ok = ctx.tm.ule(psp, pa);
@@ -1742,6 +1844,7 @@ impl Machine {
             Err(_) if !ctx.limits.strict_stack => {
                 // Not shown to be at or above the stack pointer.
                 ctx.hazards.insert(hazard);
+                return true;
             }
             Err(Some(env)) => {
                 self.vol_err = Some(Stop::Mismatch(
@@ -1760,6 +1863,7 @@ impl Machine {
                 ));
             }
         }
+        false
     }
 
     /// Overwrite the Z and C flags (a run-time routine that reports through them).
@@ -2600,7 +2704,7 @@ impl Machine {
             }
             return Ok(v);
         }
-        self.check_above_sp(ctx, addr, size, false);
+        let hazard = self.check_above_sp(ctx, addr, size, false);
         self.trace_stack(ctx, addr, size, false);
         // (Read-only memory is read without the write log, see `load`.)
         if !ctx
@@ -2609,6 +2713,21 @@ impl Machine {
             .is_some_and(|a| image.read_const(a as u32, size as u32).is_some())
         {
             ctx.alias_split(&self.mem.world, addr, size)?;
+        }
+        // A read below the stack pointer, verified where no exception is taken: through the
+        // ranges the stack pointer released (see `release_stack`).
+        if hazard
+            && let Some(key) = ctx.region(self.sp0)
+            && let Some(log) = self.mem.private.get(&key)
+            && log.iter().any(released)
+        {
+            let kept: Vec<_> = log.iter().filter(|w| !released(w)).cloned().collect();
+            let all = self.mem.private.insert(key, kept);
+            let v = load(ctx, image, &self.mem, &mut self.data_covered, addr, size);
+            if let Some(all) = all {
+                self.mem.private.insert(key, all);
+            }
+            return Ok(v);
         }
         Ok(load(ctx, image, &self.mem, &mut self.data_covered, addr, size))
     }
@@ -5418,18 +5537,23 @@ impl Machine {
             if let Some(e) = self.vol_err.take() {
                 return Err(e);
             }
-            if self.regs[13] != sp_before
-                && let Err(refuted) = self.sp_stays_aligned(ctx, sp_before)
-            {
-                return Err(if refuted {
-                    Stop::Unsupported(format!(
-                        "instruction at {pc:#x} may write an unaligned value to the stack pointer (UNPREDICTABLE)"
-                    ))
-                } else {
-                    Stop::Inconclusive(format!(
-                        "whether the value instruction at {pc:#x} writes to the stack pointer is aligned is not decided"
-                    ))
-                });
+            if self.regs[13] != sp_before {
+                if let Err(refuted) = self.sp_stays_aligned(ctx, sp_before) {
+                    return Err(if refuted {
+                        Stop::Unsupported(format!(
+                            "instruction at {pc:#x} may write an unaligned value to the stack pointer (UNPREDICTABLE)"
+                        ))
+                    } else {
+                        Stop::Inconclusive(format!(
+                            "whether the value instruction at {pc:#x} writes to the stack pointer is aligned is not decided"
+                        ))
+                    });
+                }
+                // (Not where the function returns to its caller: nothing it left on its stack
+                // is read again by it.)
+                if !matches!(flow, Flow::Jump(t) if t == lr0) {
+                    self.release_stack(ctx, sp_before)?;
+                }
             }
             let exit = match flow {
                 Flow::Next => {
