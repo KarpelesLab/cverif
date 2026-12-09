@@ -882,8 +882,11 @@ pub struct Program {
     /// The strings in attributes of the program (`alias("x")`, `section(".s")`...): an object
     /// of one of these names may be referred to by them.
     pub(crate) attr_names: std::collections::HashSet<Rc<str>>,
-    /// Translation units with a function definition the front end could not read.
-    pub(crate) unread_units: std::collections::HashSet<u16>,
+    /// The names the function definitions the front end could not read mention: their
+    /// identifiers, and the words of their string literals (adjacent literals joined, as in
+    /// the text of an `asm`).  Such a body may do anything with an object it names, and with
+    /// no other one of internal linkage whose address nothing takes.
+    pub(crate) unread_names: std::collections::HashSet<Rc<str>>,
     /// Functions declared `__attribute__((cverif_constant_time))` (see `crate::ct`).
     pub constant_time: std::collections::HashSet<Rc<str>>,
     /// Parameters declared `__attribute__((cverif_secret))` in some declaration of the

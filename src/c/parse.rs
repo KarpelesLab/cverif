@@ -204,6 +204,44 @@ pub struct Parser<'a> {
     body_at: Option<usize>,
 }
 
+/// The names `toks` (the preprocessed tokens of a function body the front end could not read)
+/// mention: every identifier, and every word of every string literal, adjacent literals
+/// joined as translation phase 6 joins them (the text of an `asm` may name a symbol, split
+/// over several literals), with the part of a word before its first `.` too (`name.0`, a
+/// section `.data.name`...: as `write_only_statics` reads the text of an `asm`).  The tokens
+/// are those after preprocessing, so a macro cannot hide a name.
+fn unread_names(toks: &[Token]) -> Vec<Rc<str>> {
+    let mut out: Vec<Rc<str>> = Vec::new();
+    let mut text: Vec<u8> = Vec::new();
+    let words = |text: &mut Vec<u8>, out: &mut Vec<Rc<str>>| {
+        let s = String::from_utf8_lossy(text);
+        for w in s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.')) {
+            for part in w.split('.') {
+                out.push(part.into());
+            }
+            out.push(w.into());
+        }
+        text.clear();
+    };
+    for t in toks {
+        match &t.tok {
+            Tok::Str(b) => text.extend_from_slice(b),
+            Tok::WStr(b, n) => {
+                // (Each code unit's low byte: a name in it, if any, reads as in a narrow one.)
+                text.extend(b.chunks(usize::from((*n).max(1))).map(|c| c[0]));
+            }
+            other => {
+                words(&mut text, &mut out);
+                if let Tok::Ident(name) = other {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    words(&mut text, &mut out);
+    out
+}
+
 /// Attributes that make an object visible to the linker or to code the unit does not show
 /// (see `Program::pinned`).
 const PINNING: &[&str] = &[
@@ -2366,9 +2404,9 @@ impl<'a> Parser<'a> {
                             format!("{} ({file}:{})", e.msg, e.loc.line)
                         });
                         self.prog.funcs[id as usize].opaque = asm_body;
-                        // (The unit being parsed is the next one `units` will list.)
-                        let unit = self.prog.units.len() as u16;
-                        self.prog.unread_units.insert(unit);
+                        // What the skipped body names (see `Program::unread_names`).
+                        let names = unread_names(&self.toks[start..self.pos]);
+                        self.prog.unread_names.extend(names);
                     }
                     return Ok(());
                 }

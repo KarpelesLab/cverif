@@ -4672,10 +4672,11 @@ fn array_broken_up() {
 
 /// A static its unit only stores to, never reads, whose address it never takes (issue #95):
 /// GCC removes it with its stores, and the functions that store to it are proved all the same,
-/// in a linked image as in an object file; so are they where the compiler keeps it (-O0).
+/// in a linked image as in an object file; so are they where the compiler keeps it (-O0), and
+/// where other functions of its unit are ones the front end cannot read (issue #128).
 /// It stays an object that must be located (the function unsupported where it is not) when
 /// another function reads it or takes its address (even one the compiler removed), when a
-/// function of its unit is one the front end cannot read, when it is
+/// function the front end cannot read names it (in C or in the text of its assembly), when it is
 /// `volatile`, when an attribute puts it in a section of its own, and when the image does not
 /// keep the local symbols of the unit (`-Wl,-x`: the object may be there without a name).  A
 /// binary that stores the value somewhere else is a difference.
@@ -4708,7 +4709,7 @@ fn write_only_static() {
             }
             // Observable, or kept: what the compiler does with it decides (located and proved
             // where it keeps it), never the rule.
-            for m in ["READ", "ADDR", "UNREAD", "VOLATILE", "SECTION"] {
+            for m in ["READ", "ADDR", "UNREAD", "UNREAD_ASM", "VOLATILE", "SECTION"] {
                 let d = format!("-D{m}");
                 let flags = [base, &[opt, &d]].concat();
                 let defs = [defs, &[m]].concat();
@@ -4723,6 +4724,19 @@ fn write_only_static() {
                 if !clang && opt != "-O0" {
                     assert_eq!(unlocated(set), m != "VOLATILE", "{what} {m}\n{}", describe(&r));
                 }
+            }
+            // Functions of the unit the front end cannot read that do not name it (issue #128):
+            // proved as without them.
+            {
+                let flags = [base, &[opt, "-DUNREAD_OTHER"]].concat();
+                let defs = [defs, &["UNREAD_OTHER"]].concat();
+                let r = check_with(&build_linked(cc, &src, &flags, &[], &keep), &src, &defs);
+                assert_eq!(
+                    func(&r, "set").status,
+                    Status::Proved,
+                    "{what} UNREAD_OTHER\n{}",
+                    describe(&r)
+                );
             }
             // Without the local symbols the object may be there without a name: not proved.
             if !clang {

@@ -1284,9 +1284,14 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
 ///   to be indexed and stored through at once).  Never read (no load, no compound assignment
 ///   or increment), its address never taken otherwise (not kept, passed, returned, compared,
 ///   in an initialiser), not named by the text of any `asm` (statement, block or file-scope);
-/// - belongs to a unit every function of which the front end read (none unsupported, none
-///   written in assembly): a function it could not read may do anything with the unit's
-///   statics.
+/// - is not named by a function definition the front end could not read (by an identifier
+///   or a word of a string literal of its body, see `Program::unread_names`): such a body
+///   may do anything with an object it names.  One that does not name it cannot reach it
+///   (internal linkage, and no pointer to it exists), so a unit with unread functions (the
+///   inline functions of a header with assembly the front end does not model: CMSIS) keeps
+///   its other statics in;
+/// - belongs to a unit with no `naked` function, or other body in assembly, that the front
+///   end read (whose text it compares rather than models).
 ///
 /// No other unit can name it (internal linkage), and no pointer to it exists, so no code of
 /// the program, in the unit or out of it, can read what it holds: its contents are not part of
@@ -1353,10 +1358,11 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
             walk(p, x, used);
         }
     }
-    // Units with a function the front end did not read.
-    let mut partial: HashSet<u16> = prog.unread_units.clone();
+    // Units with a function in assembly the front end read.  (A body it could not read is
+    // `unsupported`: what it names is in `unread_names`, below.)
+    let mut partial: HashSet<u16> = HashSet::new();
     for (i, f) in prog.funcs.iter().enumerate() {
-        if f.unsupported.is_some() || f.opaque || f.asm.is_some() {
+        if f.unsupported.is_none() && (f.opaque || f.asm.is_some()) {
             partial.extend(prog.func_unit.get(i).copied());
             partial.extend(prog.func_def_unit.get(i).copied().flatten());
         }
@@ -1380,6 +1386,7 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
     for (_, text) in &prog.file_asm {
         asm_words(prog, text, &mut used);
     }
+    used.extend((0..prog.globals.len() as u32).filter(|&g| prog.unread_names.contains(&prog.globals[g as usize].name)));
     (0..prog.globals.len() as u32)
         .filter(|&i| {
             let g = &prog.globals[i as usize];

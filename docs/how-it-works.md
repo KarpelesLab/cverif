@@ -93,9 +93,11 @@ its stores are not compared, and a result that depends on its contents is
 observe, when the image has no symbol for it and keeps the local symbols of
 its units: the program only ever stores to it by name (never reads it, never
 takes its address otherwise, names it in no `asm`), it is neither `volatile`
-nor given an attribute such as `used`, `section` or `alias`, and every
-function of its unit was read. A store the binary makes anywhere else is
-still a difference.
+nor given an attribute such as `used`, `section` or `alias`, no function the
+front end could not read names it (no identifier and no word of a string
+literal of its body is the object's name), and no function of its unit is a
+`naked` one or other body in assembly. A store the binary makes anywhere else
+is still a difference.
 
 clang replaces a static structure or array whose address is never used as a
 whole by one object per member or element the program uses (`st.0`, `args.0`),

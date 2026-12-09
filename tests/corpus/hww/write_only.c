@@ -44,6 +44,26 @@ static int unread(int n, int m)
     a[0][0] = command;
     return a[0][0];
 }
+#elif defined(UNREAD_ASM)
+/* A function the front end cannot read that names it only in the text of its assembly (a
+   comment, split over two literals). */
+static inline int unread(int n, int m)
+{
+    int a[n][m];
+    __asm__ volatile("@ comm" "and");
+    a[0][0] = n;
+    return a[0][0];
+}
+#elif defined(UNREAD_OTHER)
+/* Issue #128: functions the front end cannot read (CMSIS's exclusive accesses, in every unit
+   that includes the header) that do not name it: it stays unobservable. */
+static inline unsigned ldrex(volatile unsigned *p)
+{
+    unsigned r;
+    __asm__ volatile("ldrex %0, %1" : "=r"(r) : "Q"(*p));
+    return r;
+}
+static inline void clrex(void) { __asm__ volatile("clrex" ::: "memory"); }
 #endif
 
 void _start(void) {}
