@@ -1309,3 +1309,54 @@ fn a_routine_that_never_returns_is_not_qualified() {
         }
     }
 }
+
+/// `__aeabi_memclr4` and `__aeabi_memcpy4` that store a word at a time (#134: Rust's
+/// compiler_builtins gives them so) are right only for word-aligned blocks.  They are proved
+/// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it
+/// (not because of the names: `words.S` names nothing it relies on), and a caller rests on
+/// them PROVED only where its blocks are proved aligned: an object of the program, or a
+/// pointer the source accesses an `int` through.  A caller that only passes a parameter on
+/// (nothing promises it aligned), or an address one or two bytes into an object, is not
+/// proved; nor is any caller of a routine that clears a byte too many or copies the wrong
+/// bytes for some aligned blocks.
+#[test]
+fn word_routines_proved_for_aligned_blocks() {
+    for cpu in ["cortex-m4", "cortex-m0plus"] {
+        let build = |m: u32| {
+            let d = format!("-DMUTANT={m}");
+            link_plain(
+                "words",
+                cpu,
+                &[("words_use.c", &[d.as_str()]), ("words.S", &[d.as_str()])],
+            )
+        };
+        let Some(good) = build(0) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            return;
+        };
+        let r = check(&good, "words_use.c");
+        let d = describe(&r);
+        for routine in ["__aeabi_memclr4", "__aeabi_memcpy4"] {
+            assert_eq!(func(&r, routine).status, Status::Proved, "{cpu} {routine}:\n{d}");
+            assert!(func(&r, routine).given.is_some(), "{cpu} {routine}:\n{d}");
+        }
+        for f in ["clear_g", "copy_g", "clear_used"] {
+            assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
+        }
+        for f in ["clear_param", "clear_odd"] {
+            assert_ne!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
+        }
+        for (m, defines, victims) in [
+            (1, &["MUTANT"][..], &["clear_g"][..]),
+            (2, &[][..], &["__aeabi_memclr4", "clear_g", "clear_used"][..]),
+            (3, &[][..], &["__aeabi_memcpy4", "copy_g"][..]),
+        ] {
+            let Some(elf) = build(m) else { return };
+            let r = check_with(&elf, "words_use.c", defines);
+            let d = describe(&r);
+            for f in victims {
+                assert_ne!(func(&r, f).status, Status::Proved, "{cpu} mutant {m}: {f}:\n{d}");
+            }
+        }
+    }
+}

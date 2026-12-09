@@ -829,6 +829,13 @@ fn render(e: &Entry) -> String {
     for a in &r.assumes {
         let _ = writeln!(o, "assumes\t{}", esc(a));
     }
+    // (What the result asks of the alignment of library calls, see `verify::unproved_library`.)
+    if r.given_align != 1 {
+        let _ = writeln!(o, "given_align\t{}", r.given_align);
+    }
+    for (name, a) in &r.call_align {
+        let _ = writeln!(o, "call_align\t{}\t{a}", esc(name));
+    }
     if let Some(g) = &r.given {
         let _ = writeln!(o, "given\t{}", esc(g));
     }
@@ -874,6 +881,8 @@ fn parse(text: &str) -> Option<Entry> {
         assembly: false,
         library: None,
         library_pending: None,
+        given_align: 1,
+        call_align: Vec::new(),
         note: None,
         no_snan: false,
         constant_time: None,
@@ -927,6 +936,11 @@ fn parse(text: &str) -> Option<Entry> {
                 r.work = f.next()?.parse().ok()?;
             }
             "modulo" => r.modulo.push((unesc(f.next()?), String::new())),
+            "given_align" => r.given_align = f.next()?.parse().ok()?,
+            "call_align" => {
+                let name = unesc(f.next()?);
+                r.call_align.push((name, f.next()?.parse().ok()?));
+            }
             "cov" => cov = set(f.next().unwrap_or(""))?,
             "bytes" => bytes = set(f.next().unwrap_or(""))?,
             "end" => complete = true,

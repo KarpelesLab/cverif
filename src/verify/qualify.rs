@@ -20,12 +20,20 @@
 //!   bytes from `s` to `d`: afterwards the byte at `x` is `M0[s + (x - d)]` for `x` in `[d,
 //!   d + n)` and `M0[x]` elsewhere; `memcpy`, `memmove` return `d`.  Domain: neither block
 //!   wraps around the end of the address space (C has no such object), and for the
-//!   `memcpy` forms the blocks do not overlap (C11 7.24.2.1); the `4` and `8` forms are
-//!   given blocks aligned so (the run-time ABI's promise to them).  Stores only to bytes of
+//!   `memcpy` forms the blocks do not overlap (C11 7.24.2.1).  Stores only to bytes of
 //!   `[d, d + n)`; loads only of bytes in an aligned word that holds a byte of `[s, s + n)`.
 //! * Fill (`memset`, `__aeabi_memset{,4,8}`, `__aeabi_memclr{,4,8}`) of `n` bytes at `d`
 //!   with the low byte of `c` (zero for `memclr`): the byte at `x` is that byte in `[d, d +
 //!   n)`, `M0[x]` elsewhere; `memset` returns `d`.  Stores only to `[d, d + n)`, no loads.
+//!
+//! A copy or a fill may also be proved with a precondition: its blocks (`d`, and `s` for a
+//! copy) aligned to 2, 4 or 8 bytes (the field `align`, see `with_align`).  The name never
+//! gives it (that the run-time ABI promises the `4` and `8` forms aligned blocks is a promise
+//! of their callers, which nothing here can see kept): the precondition is the least one
+//! the code is proved under (`verify::library_routine` tries 1, then 2, 4 and 8), and a
+//! result that rests on the routine is PROVED only where every call of it the binary makes
+//! is proved to pass blocks aligned so (`verify::unproved_library`); elsewhere the routine
+//! may trap, or do anything, and the result is not PROVED.
 //! * Strlen of `s`: the value `L` returned has `M0[s + L] == 0` and every byte before it
 //!   non-zero (so it is the length, the least such offset); memory is unchanged and nothing
 //!   is stored.  Domain: a zero byte at some `Z >= s` (the string ends before the end of the
@@ -148,7 +156,8 @@ pub(crate) enum Contract {
         n: usize,
         /// The blocks may overlap (`memmove`).
         overlap: bool,
-        /// Both blocks are aligned so.
+        /// Both blocks are given aligned so: a precondition, which a call of the routine
+        /// relies on only where it is proved to meet it (see the module's documentation).
         align: u32,
         /// Returns `d`.
         ret: bool,
@@ -158,6 +167,7 @@ pub(crate) enum Contract {
         n: usize,
         /// The register of the fill value, or zero.
         c: Option<usize>,
+        /// The block is given aligned so (a precondition, as for a copy).
         align: u32,
         ret: bool,
     },
@@ -173,25 +183,21 @@ pub(crate) enum Contract {
 }
 
 /// The contract a routine of that name is tried against.  (The name only chooses what is
-/// tried: the proof is of the code.)
+/// tried: the proof is of the code.  No precondition of alignment: see `with_align`.)
 pub(crate) fn contract(name: &str) -> Option<Contract> {
-    let copy = |overlap, align, ret| Contract::Copy {
+    let copy = |overlap, ret| Contract::Copy {
         d: 0,
         s: 1,
         n: 2,
         overlap,
-        align,
+        align: 1,
         ret,
     };
     Some(match name {
-        "memcpy" => copy(false, 1, true),
-        "__aeabi_memcpy" => copy(false, 1, false),
-        "__aeabi_memcpy4" => copy(false, 4, false),
-        "__aeabi_memcpy8" => copy(false, 8, false),
-        "memmove" => copy(true, 1, true),
-        "__aeabi_memmove" => copy(true, 1, false),
-        "__aeabi_memmove4" => copy(true, 4, false),
-        "__aeabi_memmove8" => copy(true, 8, false),
+        "memcpy" => copy(false, true),
+        "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" => copy(false, false),
+        "memmove" => copy(true, true),
+        "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8" => copy(true, false),
         "memset" => Contract::Fill {
             d: 0,
             n: 2,
@@ -203,26 +209,14 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
             d: 0,
             n: 1,
             c: Some(2),
-            align: if name.ends_with('4') {
-                4
-            } else if name.ends_with('8') {
-                8
-            } else {
-                1
-            },
+            align: 1,
             ret: false,
         },
         "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" | "bzero" | "explicit_bzero" => Contract::Fill {
             d: 0,
             n: 1,
             c: None,
-            align: if name.ends_with('4') {
-                4
-            } else if name.ends_with('8') {
-                8
-            } else {
-                1
-            },
+            align: 1,
             ret: false,
         },
         "strlen" => Contract::Strlen,
@@ -313,6 +307,38 @@ pub(crate) fn contracts_at(image: &Image, addr: u32, also: Option<&str>) -> Vec<
     }
     out
 }
+
+/// `c` with its blocks given aligned to `align` bytes (a precondition, see the module's
+/// documentation), for a copy or a fill; None for any other contract.
+pub(crate) fn with_align(c: Contract, align: u32) -> Option<Contract> {
+    match c {
+        Contract::Copy {
+            d, s, n, overlap, ret, ..
+        } => Some(Contract::Copy {
+            d,
+            s,
+            n,
+            overlap,
+            align,
+            ret,
+        }),
+        Contract::Fill { d, n, c, ret, .. } => Some(Contract::Fill { d, n, c, align, ret }),
+        Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => None,
+    }
+}
+
+/// The argument registers that hold the blocks of a copy or a fill (those an alignment
+/// precondition is about); none for any other contract.
+pub(crate) fn block_args(c: Contract) -> Vec<usize> {
+    match c {
+        Contract::Copy { d, s, .. } => vec![d, s],
+        Contract::Fill { d, .. } => vec![d],
+        Contract::Strlen | Contract::NsCall | Contract::Divide { .. } => Vec::new(),
+    }
+}
+
+/// How a proof that failed on an access taken misaligned says so (see `with_align`).
+pub(crate) const MISALIGNED: &str = "the code may access an address that is not aligned";
 
 /// The memory at entry.
 const E0: u32 = 0x3000_0000;
@@ -1028,6 +1054,11 @@ impl<'a> Q<'a> {
             let event = match r {
                 Ok(Exit::Return) => Ok(Event::Return),
                 Ok(Exit::Cut(t)) => Ok(Event::Cut(t)),
+                // (An access whose alignment the path does not fix, taken misaligned: a
+                // precondition of alignment may be what the code needs, see `with_align`.)
+                Ok(Exit::Trap) if m.align_trap.is_some() => {
+                    Err(format!("{MISALIGNED} ({})", m.trap_why.as_deref().unwrap_or("a trap")))
+                }
                 Ok(Exit::Trap) => Err("the code traps".to_string()),
                 Ok(Exit::Hang) => Err("the code stays in a loop for ever".to_string()),
                 Ok(Exit::Call { name }) => Err(format!("the code calls {name}, which is not code of the image")),

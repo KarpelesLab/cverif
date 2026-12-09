@@ -1673,6 +1673,21 @@ whole image, the routine's address and the contracts.  The name only says which 
 with several names is proved against the contract of each (the plain `__aeabi_memcpy` for
 `__aeabi_memcpy4` at the same address).
 
+A copy or a fill that is not proved for every block, because its code accesses a block a
+halfword or a word at a time and would trap where the block is not aligned (Rust's
+`compiler_builtins` gives `__aeabi_memclr4` and `__aeabi_memcpy4` as `STM` / `LDM` loops), is
+tried again with a precondition: blocks aligned to 2, then 4, then 8 bytes.  The first one
+it is proved under is reported with the routine ("for blocks aligned to 4 bytes").  The
+name gives no alignment: that the run-time ABI promises the `4` forms word-aligned blocks is
+a promise of their callers, and it is checked at every call instead.  Each call the binary
+makes of a library routine records the alignment its block arguments are proved to have on
+that path (from the address's low bits, or implied by the path and by the source's
+definedness conditions: an object of the program, a pointer the source accesses an `int`
+through).  A result that rests on a routine proved only for aligned blocks is `PROVED` only
+where every one of its calls is proved to pass such blocks, and `INCONCLUSIVE` otherwise (a
+pointer parameter only passed on is not known to be aligned: C lets a pointer converted from
+an integer be misaligned).
+
 The name only proposes which contract to check; the meaning is given to a call only where it
 reaches code that is checked against it, and every meaning counts: a value computed for the
 call, what it writes and does not write (a pure function called again, a copy that leaves

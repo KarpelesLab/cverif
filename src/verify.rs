@@ -271,6 +271,14 @@ pub struct FuncReport {
     /// whether those are the library's was still being settled (see `Options::defer_library`):
     /// the place in `assumes` where that assumption goes, and the functions.
     pub(crate) library_pending: Option<(usize, Vec<u32>)>,
+    /// For a routine of the library proved only for blocks aligned to this many bytes (see
+    /// `qualify::with_align`): what every call that a result rests on it for must be proved
+    /// to pass (see `unproved_library`).  1 where it is proved for every block.
+    pub(crate) given_align: u32,
+    /// For each routine of the library with blocks for arguments (see `qualify::block_args`)
+    /// that the binary calls: the alignment that every such call on every path is proved to
+    /// pass its blocks with, in bytes (1 where nothing more is proved of one).
+    pub(crate) call_align: Vec<(String, u32)>,
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -535,6 +543,10 @@ struct Job<'a> {
     /// Library routines the image has code for and no source, whose meaning some path relied
     /// on (see `library`).
     lib_used: std::cell::RefCell<BTreeSet<String>>,
+    /// For each routine of `lib_used` with blocks for arguments: the alignment the binary's
+    /// calls of it are proved to pass them with, the least over the calls (see
+    /// `note_call_align`).
+    lib_align: std::cell::RefCell<BTreeMap<String, u32>>,
     /// A binary call was given the meaning of a routine whose code is not in the input, as
     /// `CEnv::unlinked_as_library` has it (see `HYPOTHETICAL`).
     hypothetical: std::cell::Cell<bool>,
@@ -6696,6 +6708,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // the result rests on, whatever is made of the call.)
                 if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
                     job.lib_used.borrow_mut().insert(name.clone());
+                    note_call_align(ctx, job, &m, &name);
                 }
                 let no_code = |name: &str| {
                     Stop::Unsupported(format!(
@@ -7555,6 +7568,8 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             assembly: true,
             library: None,
             library_pending: None,
+            given_align: 1,
+            call_align: Vec::new(),
             note: None,
             no_snan: false,
             constant_time: None,
@@ -8431,6 +8446,8 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     assembly: false,
                     library: None,
                     library_pending: None,
+                    given_align: 1,
+                    call_align: Vec::new(),
                     note: None,
                     no_snan: false,
                     constant_time: None,
@@ -9100,6 +9117,8 @@ fn verify_attempt(
             assembly: false,
             library: None,
             library_pending: None,
+            given_align: 1,
+            call_align: Vec::new(),
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -9521,6 +9540,7 @@ fn verify_attempt(
         acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
+        lib_align: Default::default(),
         hypothetical: Default::default(),
         call_map: Default::default(),
         result_unused,
@@ -10185,6 +10205,7 @@ fn verify_attempt(
             out.report.modulo.push((name.clone(), String::new()));
         }
     }
+    out.report.call_align = (job.lib_align.borrow().iter()).map(|(n, &a)| (n.clone(), a)).collect();
     for name in job.one_name_used.borrow().iter() {
         out.report.assumes.push(format!(
             "the {} addresses named {name} are one function",
@@ -10337,6 +10358,7 @@ fn readings(
                         o.report.modulo.push(m.clone());
                     }
                 }
+                merge_call_align(&mut o.report.call_align, &a.call_align);
                 for x in &a.assumes {
                     if !o.report.assumes.contains(x) {
                         o.report.assumes.push(x.clone());
@@ -11294,6 +11316,75 @@ fn note_meaning(job: &Job, name: &str) {
     }
 }
 
+/// The binary calls `name`, a routine of the library whose code is in the image: where its
+/// contract has blocks for arguments (a copy or a fill, `qualify::block_args`), the alignment
+/// the call passes them with on this path, as far as proved, kept as the least over the
+/// function's calls (`Job::lib_align`, then `FuncReport::call_align`).
+///
+/// What it is for: the routine may be proved only for blocks aligned to 2, 4 or 8 bytes
+/// (`qualify::with_align`, chosen by what its code is proved to do, never by its name); a
+/// result that rests on it is PROVED only where every call it rests on is proved to pass
+/// blocks aligned so (`unproved_library`).  An alignment is proved here as an access's is
+/// (`Machine::align_fault`): from the low bits of the address the terms fix, or implied by
+/// the path's conditions and the source's conditions of definedness.  Anything else counts
+/// as 1 (no alignment), which asks the routine to be proved for every block.
+fn note_call_align(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) {
+    // (Nothing is noted for a name with no contract of a copy or a fill: a call by it is then
+    // taken as passing unaligned blocks, which only asks more of the routine.)
+    if qualify::contract(name).is_none_or(|c| qualify::block_args(c).is_empty()) {
+        return;
+    }
+    let Some(sym) = job.image.func(name) else {
+        return;
+    };
+    let regs: BTreeSet<usize> = (qualify::contracts_at(job.image, sym.addr, None).into_iter())
+        .flat_map(qualify::block_args)
+        .collect();
+    if regs.is_empty() {
+        return;
+    }
+    let proved = |ctx: &mut Ctx, v: T, align: u32| {
+        let mask = align as u64 - 1;
+        if ctx.tm.known_zero(v, 0) & mask == mask {
+            return true;
+        }
+        let bits = align.trailing_zeros() as u8;
+        let low = ctx.tm.extract(v, 0, bits);
+        let zero = ctx.tm.konst(bits, 0);
+        let ok = ctx.tm.eq(low, zero);
+        match ctx.tm.as_const(ok) {
+            Some(c) => c != 0,
+            None => ctx.implied(ok),
+        }
+    };
+    let mut align = 8;
+    for &r in &regs {
+        let v = m.regs[r];
+        let a = if proved(ctx, v, 4) {
+            if align >= 8 && proved(ctx, v, 8) { 8 } else { 4 }
+        } else if proved(ctx, v, 2) {
+            2
+        } else {
+            1
+        };
+        align = align.min(a);
+    }
+    let mut kept = job.lib_align.borrow_mut();
+    let e = kept.entry(name.to_string()).or_insert(align);
+    *e = (*e).min(align);
+}
+
+/// `into` with the alignments of `from` (see `FuncReport::call_align`): the least of the
+/// two for a routine both have calls of, the one there is otherwise.
+fn merge_call_align(into: &mut Vec<(String, u32)>, from: &[(String, u32)]) {
+    for (name, a) in from {
+        match into.iter_mut().find(|x| x.0 == *name) {
+            Some(x) => x.1 = x.1.min(*a),
+            None => into.push((name.clone(), *a)),
+        }
+    }
+}
+
 /// Does the binary's call of `name` reach code verified against the meaning of the library
 /// routine of that name (see `library_meaning`)?
 fn library_verified(job: &Job, name: &str) -> bool {
@@ -11549,13 +11640,55 @@ fn library_routine(
     {
         r.report.status = Status::Inconclusive(format!("not proved to meet its contract: {why}"));
     }
-    if !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
+    let mut why = None;
+    if !matches!(r.report.status, Status::Proved | Status::Mismatch(_)) && opts.ct_spec.is_none() && !divides {
+        match qualified(image, known.addr, &contracts, QUALIFY_WORK, kept) {
+            Ok(()) => {
+                r.report.status = Status::Proved;
+                r.report.assumes.clear();
+            }
+            Err(e) => why = Some(e),
+        }
+    }
+    // Not proved for every block: for blocks aligned to 2, 4 or 8 bytes, the least the code
+    // is proved under (see `qualify::with_align`).  Tried where the proof for every block
+    // failed on an access taken misaligned, or where the comparison with the text found a
+    // difference (which may be a trap on a misaligned block: `__aeabi_memclr4` storing words).
+    //
+    // Soundness.  The routine is then proved to meet its contract for every argument whose
+    // blocks are aligned so, and its report says what it is given (`given_align`); a result
+    // that rests on it is PROVED only where every call of it the binary makes is proved to
+    // pass blocks aligned so (`unproved_library`, from `note_call_align`).  A difference the
+    // comparison found is at blocks that are not (were it at aligned ones, the proof would
+    // be wrong), so it is no difference at a call a result rests on.  Not in a constant-time
+    // run, whose claims the contract does not cover.
+    let misaligned = |w: &Option<String>| w.as_ref().is_some_and(|w| w.contains(qualify::MISALIGNED));
+    if !matches!(r.report.status, Status::Proved)
         && opts.ct_spec.is_none()
         && !divides
-        && qualified(image, known.addr, &contracts, QUALIFY_WORK, kept).is_ok()
+        && (matches!(r.report.status, Status::Mismatch(_)) || misaligned(&why))
     {
-        r.report.status = Status::Proved;
-        r.report.assumes.clear();
+        for align in [2, 4, 8] {
+            let Some(given) = (contracts.iter())
+                .map(|&c| qualify::with_align(c, align))
+                .collect::<Option<Vec<_>>>()
+            else {
+                break;
+            };
+            match qualified(image, known.addr, &given, QUALIFY_WORK, kept) {
+                Ok(()) => {
+                    r.report.status = Status::Proved;
+                    r.report.assumes.clear();
+                    r.report.given_align = align;
+                    r.report.given = Some(format!(
+                        "for blocks aligned to {align} bytes: a result resting on it is proved only where its calls pass such blocks"
+                    ));
+                    break;
+                }
+                Err(e) if e.contains(qualify::MISALIGNED) => {}
+                Err(_) => break,
+            }
+        }
     }
     r.cov.clear();
     r.report.library = Some(spec.what);
@@ -11578,17 +11711,36 @@ fn library_routine(
 /// meaning the comparison used, and a result PROVED on it is not a proof: it is
 /// INCONCLUSIVE, naming the routine.  (A program's function called as a call is different:
 /// both sides call the same code, and the comparison assumes nothing of what it does.)
+///
+/// A routine proved only for blocks aligned to `A` bytes (`FuncReport::given_align`, see
+/// `qualify::with_align`) is proved to have the meaning only at a call that passes blocks
+/// aligned so: a result that rests on it is PROVED only where every call of it the binary
+/// makes on every path is proved to (`FuncReport::call_align`, see `note_call_align`).  At
+/// any other call the routine may trap or do anything: what the comparison gave the call
+/// is not proved, and the result is INCONCLUSIVE, naming the routine and the alignment.
 fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
     let verdict: HashMap<String, &'static str> = (funcs.iter()).map(|f| (f.name.clone(), f.status.label())).collect();
+    let given: HashMap<String, u32> = (funcs.iter())
+        .filter(|f| f.given_align > 1)
+        .map(|f| (f.name.clone(), f.given_align))
+        .collect();
     for f in funcs.iter_mut() {
         if !matches!(f.status, Status::Proved) {
             continue;
         }
+        let passed = |name: &str| f.call_align.iter().find(|c| c.0 == name).map_or(1, |c| c.1);
         let open: Vec<String> = (f.modulo.iter())
-            .filter(|m| m.0 != f.name && verdict.get(&m.0) != Some(&"PROVED") && library_code(image, env, &m.0))
-            .map(|m| match verdict.get(&m.0) {
-                None => format!("{} (no contract its code is proved against)", m.0),
-                Some(v) => format!("{} ({v} against its contract)", m.0),
+            .filter(|m| m.0 != f.name && library_code(image, env, &m.0))
+            .filter_map(|m| match verdict.get(&m.0) {
+                None => Some(format!("{} (no contract its code is proved against)", m.0)),
+                Some(&"PROVED") => match given.get(&m.0) {
+                    Some(&a) if passed(&m.0) < a => Some(format!(
+                        "{} (proved only for blocks aligned to {a} bytes, which a call here is not proved to pass)",
+                        m.0
+                    )),
+                    _ => None,
+                },
+                Some(v) => Some(format!("{} ({v} against its contract)", m.0)),
             })
             .collect();
         if !open.is_empty() {
@@ -13987,6 +14139,7 @@ fn private_conventions(
             .collect();
         if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
             let mut modulo: Vec<(String, String)> = Vec::new();
+            let mut call_align: Vec<(String, u32)> = Vec::new();
             let mut paths = 0;
             for (o, &c) in again.into_iter().zip(&callers) {
                 paths += o.report.paths;
@@ -13995,6 +14148,7 @@ fn private_conventions(
                         modulo.push(m.clone());
                     }
                 }
+                merge_call_align(&mut call_align, &o.report.call_align);
                 match todo.iter().position(|&t| t == c) {
                     Some(k) => outs[k] = o,
                     None => {
@@ -14007,6 +14161,7 @@ fn private_conventions(
             r.status = Status::Proved;
             r.paths = paths;
             r.modulo = modulo;
+            r.call_align = call_align;
             r.detail = None;
             r.given = Some(format!(
                 "as called from {}: the compiler changed how this internal function is called",
@@ -14055,6 +14210,8 @@ mod tests {
                 assembly: false,
                 library: None,
                 library_pending: None,
+                given_align: 1,
+                call_align: Vec::new(),
                 note: None,
                 no_snan: false,
                 constant_time: None,
