@@ -129,6 +129,13 @@ overflow, a null pointer, `__builtin_unreachable()`):
 A source path that is certainly undefined after its last call or volatile
 access is dropped only once the binary has made all of them.
 
+A call of a pure function of a hosted program's C library (`strlen`, `memcmp`,
+`strncmp`...), which writes nothing and returns, is no such point: what the
+source must not do after it holds from the last call or volatile access before
+it that is one. So a binary that leaves such a call out (GCC computes
+`memcmp(p, "TRZC", 4) != 0` in line) is compared under the standard's facts of
+its result and the conditions the source records after it.
+
 Memory is a log of stores per side. A read whose relation to a store is not
 known (a pointer of unknown target may or may not have pointed there) yields a
 choice: the stored byte where the store covers it, the older contents

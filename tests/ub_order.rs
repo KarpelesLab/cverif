@@ -167,3 +167,48 @@ fn compiled_code_is_proved() {
         }
     }
 }
+
+/// `pure.c` read as a hosted program (`strlen` is the C library's), against hand-written
+/// ARMv6-M code.
+fn check_pure(image: &Image) -> Report {
+    let srcs = [corpus("pure.c")];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.hosted = Some(true);
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// A call of a pure function of the C library, which the binary may leave out, is no point
+/// where the program may stop: an access after it may be made where the call was, or before
+/// it, and the binary that leaves the call out is proved (it was a difference: the access
+/// was compared as if the source's conditions after the call did not hold).  A call before
+/// it that may stop still is one: the access made before that call differs.
+#[test]
+fn a_pure_library_call_is_no_point_of_stopping() {
+    let (cc, flags): (&str, &[&str]) = ("arm-none-eabi-gcc", &["-mthumb", "-mcpu=cortex-m0"]);
+    let Some(good) = build(cc, flags, &corpus("pure_good.s")) else {
+        return;
+    };
+    let r = check_pure(&good);
+    for name in ["stop_then_strlen", "strlen_then_load"] {
+        let f = (r.funcs.iter())
+            .find(|f| f.name == name)
+            .expect("a function of the corpus");
+        assert_eq!(f.status, Status::Proved, "{name}\n{}", describe(&r));
+    }
+    let Some(bad) = build(cc, flags, &corpus("pure_bad.s")) else {
+        return;
+    };
+    let r = check_pure(&bad);
+    let f = (r.funcs.iter())
+        .find(|f| f.name == "stop_then_strlen")
+        .expect("a function of the corpus");
+    assert!(
+        matches!(&f.status, Status::Mismatch(m) if m.contains("traps")),
+        "stop_then_strlen should differ (traps)\n{}",
+        describe(&r)
+    );
+}

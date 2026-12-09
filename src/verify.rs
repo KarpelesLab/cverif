@@ -5743,6 +5743,7 @@ struct SegEnd<'a> {
 /// volatile accesses the source made before.
 fn c_resume_held(
     ctx: &mut Ctx,
+    job: &Job,
     cx: &mut CExec,
     b: usize,
     upto: usize,
@@ -5758,15 +5759,36 @@ fn c_resume_held(
         }
         r => r,
     };
-    hold_ub(ctx, cx, from, k, v)?;
+    hold_ub(ctx, job, cx, from, k, v)?;
     r
 }
 
 /// Hold back the source's conditions of definedness from position `from` of `Ctx::ub` on
 /// that it recorded after an event or volatile access the binary has not made yet (the
 /// binary has made the first `k` events and `v` volatile accesses): see `Ctx::ub_held`.
-fn hold_ub(ctx: &mut Ctx, cx: &CExec, from: usize, k: usize, v: usize) -> R<()> {
-    let events: Vec<usize> = cx.events.iter().map(|e| e.ub_len).collect();
+///
+/// A call the binary may leave out (`skippable`: a pure function of a hosted program's C
+/// library, which writes nothing, does not fail to return, cannot return twice and is no
+/// `asm`) is no point where the program may stop: the C standard defines it to return, with
+/// a result, and its own undefined behaviour (a string without a terminator) is at the call.
+/// So what the source must not do after such a call holds from the last event before it
+/// that is such a point: each such call is given the length of `ub` of the event after it
+/// (none: never reached), so that a condition counts only the events before it that may
+/// stop.  (The lengths stay in order, the events counted for a condition stay the first
+/// ones, as `Ctx::ub_hold` takes them.)  Without this, a binary that leaves the call out
+/// never gets past it: GCC computes `memcmp(p, "TRZC", 4) != 0` inline and reads `a[3]`
+/// where the source does so after a `strncmp` whose result it no longer needs, and was
+/// compared as if the standard's facts of the result and the alignment of `a` did not hold.
+fn hold_ub(ctx: &mut Ctx, job: &Job, cx: &CExec, from: usize, k: usize, v: usize) -> R<()> {
+    let mut events: Vec<usize> = cx.events.iter().map(|e| e.ub_len).collect();
+    let mut next = usize::MAX;
+    for (n, e) in events.iter_mut().zip(&cx.events).rev() {
+        if skippable(job, e) {
+            *n = next;
+        } else {
+            next = *n;
+        }
+    }
     let vols: Vec<usize> = cx.volatile.iter().map(|a| a.ub_len).collect();
     ctx.ub_hold(from, &events, &vols, k, v)
 }
@@ -5962,7 +5984,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let src_pc = ctx.pc.len();
     // The binary starts before the source's first event and volatile access: what the
     // source must not do after either does not hold for it yet (see `Ctx::ub_held`).
-    hold_ub(ctx, &cx, 0, 0, 0)?;
+    hold_ub(ctx, job, &cx, 0, 0, 0)?;
     // --- binary side ---
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
@@ -6838,7 +6860,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     (ret, halted, c_cut) = {
                         let next = cx.cut_snaps.len() + 1;
-                        c_resume_held(ctx, &mut cx, b, next, k, m.vol_pos)?
+                        c_resume_held(ctx, job, &mut cx, b, next, k, m.vol_pos)?
                     };
                     m.vol = cx.volatile.clone();
                     m.plain = cx.plain_accesses(ctx);
@@ -7170,7 +7192,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         }
                         let (_, _, next) = {
                             let next = cx.cut_snaps.len() + 1;
-                            c_resume_held(ctx, &mut cx, b, next, k, m.vol_pos)?
+                            c_resume_held(ctx, job, &mut cx, b, next, k, m.vol_pos)?
                         };
                         let Some(next) = next else {
                             return Err(cut_error(
@@ -7236,7 +7258,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         && !ctx.implied(ok)
                     {
                         let upto = cx.cut_snaps.len() + 1;
-                        c_cut = c_resume_held(ctx, &mut cx, b, upto, k, m.vol_pos)?.2;
+                        c_cut = c_resume_held(ctx, job, &mut cx, b, upto, k, m.vol_pos)?.2;
                         more += 1;
                     }
                     let undefined = ctx.implied(ok);
@@ -7255,7 +7277,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    c_cut = c_resume_held(ctx, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?.2;
+                    c_cut = c_resume_held(ctx, job, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?.2;
                 }
                 if c_cut.is_some() {
                     job.cut_miss.set((c_cut, None));
@@ -7302,7 +7324,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    (ret, halted, c_cut) = c_resume_held(ctx, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?;
+                    (ret, halted, c_cut) =
+                        c_resume_held(ctx, job, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?;
                 }
                 crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
                 if c_cut.is_some() {
