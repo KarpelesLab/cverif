@@ -66,4 +66,16 @@ static inline unsigned ldrex(volatile unsigned *p)
 static inline void clrex(void) { __asm__ volatile("clrex" ::: "memory"); }
 #endif
 
+#if defined(NAKED_ELSEWHERE) || defined(NAKED_HERE)
+/* Issue #128, Trezor's bootutils.c: a `naked` function (sysutils.c's call_with_new_stack)
+   that this unit declares first, through a header's prototype, and calls.  Defined in
+   another unit (write_only_naked.c), its text cannot name this unit's statics: `command`
+   stays unobservable.  Defined here, it keeps every static of the unit observable. */
+void stack_switch(void);
+void go(void) { stack_switch(); }
+#endif
+#if defined(NAKED_HERE)
+__attribute__((naked)) void stack_switch(void) { __asm__ volatile("bx lr"); }
+#endif
+
 void _start(void) {}

@@ -95,8 +95,10 @@ its units: the program only ever stores to it by name (never reads it, never
 takes its address otherwise, names it in no `asm`), it is neither `volatile`
 nor given an attribute such as `used`, `section` or `alias`, no function the
 front end could not read names it (no identifier and no word of a string
-literal of its body is the object's name), and no function of its unit is a
-`naked` one or other body in assembly. A store the binary makes anywhere else
+literal of its body is the object's name), and its unit defines no `naked`
+function or other body in assembly (one the unit only declares, defined in
+another unit, cannot name it: Trezor's `bootutils.c` calls the `naked`
+`call_with_new_stack` of `sysutils.c`). A store the binary makes anywhere else
 is still a difference.
 
 clang replaces a static structure or array whose address is never used as a

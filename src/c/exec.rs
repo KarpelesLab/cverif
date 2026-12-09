@@ -1298,8 +1298,13 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
 ///   (internal linkage, and no pointer to it exists), so a unit with unread functions (the
 ///   inline functions of a header with assembly the front end does not model: CMSIS) keeps
 ///   its other statics in;
-/// - belongs to a unit with no `naked` function, or other body in assembly, that the front
-///   end read (whose text it compares rather than models).
+/// - belongs to a unit that defines no `naked` function, nor other body in assembly that the
+///   front end read (whose text it compares rather than models).  Only the unit with the
+///   body counts: a function declared in the unit (by a header it includes) and defined in
+///   another is assembled with that other unit, where the static's local symbol is not
+///   visible (internal linkage: another object file cannot name it), so its text cannot
+///   reach the static (Trezor's `bootutils.c`, which calls the `naked` `call_with_new_stack`
+///   of `sysutils.c`).
 ///
 /// No other unit can name it (internal linkage), and no pointer to it exists, so no code of
 /// the program, in the unit or out of it, can read what it holds: its contents are not part of
@@ -1366,13 +1371,19 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
             walk(p, x, used);
         }
     }
-    // Units with a function in assembly the front end read.  (A body it could not read is
-    // `unsupported`: what it names is in `unread_names`, below.)
+    // Units that define a function in assembly the front end read.  (A body it could not read
+    // is `unsupported`: what it names is in `unread_names`, below.)  The unit of its body, not
+    // the one that first declared it (a header's prototype); where no unit is recorded for
+    // its body, every unit it is known in.
     let mut partial: HashSet<u16> = HashSet::new();
     for (i, f) in prog.funcs.iter().enumerate() {
         if f.unsupported.is_none() && (f.opaque || f.asm.is_some()) {
-            partial.extend(prog.func_unit.get(i).copied());
-            partial.extend(prog.func_def_unit.get(i).copied().flatten());
+            match prog.func_def_unit.get(i).copied().flatten() {
+                Some(u) => {
+                    partial.insert(u);
+                }
+                None => partial.extend(prog.func_unit.get(i).copied()),
+            }
         }
     }
     let mut used: HashSet<u32> = HashSet::new();

@@ -3201,12 +3201,16 @@ const NS_HELPER: &str = "__gnu_cmse_nonsecure_call";
 
 /// Verify `image` against `src` read with the macros `defs`.
 fn check_with(image: &Image, src: &Path, defs: &[&str]) -> Report {
-    let srcs = [src.to_path_buf()];
+    check_units(image, &[src.to_path_buf()], defs)
+}
+
+/// Verify `image` against the units `srcs` (in that order), read with the macros `defs`.
+fn check_units(image: &Image, srcs: &[PathBuf], defs: &[&str]) -> Report {
     let mut copts = cverif::c::Options::for_image(image);
     copts
         .defines
         .extend(defs.iter().map(|d| (d.to_string(), "1".to_string())));
-    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 2;
@@ -4737,6 +4741,40 @@ fn write_only_static() {
                     "{what} UNREAD_OTHER\n{}",
                     describe(&r)
                 );
+            }
+            // A `naked` function the unit declares first and calls, defined in another unit
+            // (issue #128, Trezor's bootutils.c and sysutils.c): proved as without it.  The
+            // other unit's code is its text, added to this unit's assembly.
+            {
+                let naked = |t: &str| {
+                    format!(
+                        "{t}\n\t.text\n\t.align 1\n\t.global stack_switch\n\t.syntax unified\n\t.thumb\n\t.thumb_func\n\t.type stack_switch, %function\nstack_switch:\n\tbx\tlr\n\t.size stack_switch, .-stack_switch\n"
+                    )
+                };
+                let flags = [base, &[opt, "-DNAKED_ELSEWHERE"]].concat();
+                let elsewhere = [defs, &["NAKED_ELSEWHERE"]].concat();
+                let units = [src.clone(), corpus("write_only_naked.c")];
+                let r = check_units(&build_linked(cc, &src, &flags, &[], &naked), &units, &elsewhere);
+                assert_eq!(
+                    func(&r, "set").status,
+                    Status::Proved,
+                    "{what} NAKED_ELSEWHERE\n{}",
+                    describe(&r)
+                );
+                // Defined in this unit, it keeps the static observable: located and proved
+                // where the compiler keeps it, never where GCC removes it.
+                let flags = [base, &[opt, "-DNAKED_HERE"]].concat();
+                let defs = [defs, &["NAKED_HERE"]].concat();
+                let r = check_with(&build_linked(cc, &src, &flags, &[], &keep), &src, &defs);
+                let set = func(&r, "set");
+                assert!(
+                    set.status == Status::Proved || unlocated(set),
+                    "{what} NAKED_HERE\n{}",
+                    describe(&r)
+                );
+                if !clang && opt != "-O0" {
+                    assert!(unlocated(set), "{what} NAKED_HERE\n{}", describe(&r));
+                }
             }
             // Without the local symbols the object may be there without a name: not proved.
             if !clang {
