@@ -1190,7 +1190,12 @@ than inlining the callee. A callee the source calls (or calls from what it
 follows) and the binary's code never calls is followed from the start: where
 the function's code, followed from its entry, calls only named functions
 directly, that callee is inline or folded away (the program's own `strcmp` on
-constant strings), and comparing its calls could only fail. The program's own
+constant strings), and comparing its calls could only fail. Where calls compared as
+calls differ, the callee the source was calling is followed and the function verified
+again, up to six times, and then with every callee followed; that last attempt gets a
+quarter of the budget when each of the six left the binary at the same call (the stack
+protector's handler, called where the source calls the function the binary calls after
+its check): following the source's callees did not bring the two closer there. The program's own
 `strcmp` on two string literals is given its value also where an attempt
 compares its calls as calls (reached through a callee the binary has a copy of
 as well as inline, MP_ERROR_TEXT's chain of comparisons inside a loop): a

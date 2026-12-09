@@ -7219,6 +7219,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         );
                     }
                     bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
+                    PARTED_AT.with(|p| p.set(Some(m.resume_pc())));
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
@@ -9159,9 +9160,13 @@ fn verify_following_once(
     };
     // (why the first attempt that named a callee to follow failed)
     let mut first_why: Option<String> = None;
+    // Where the binary was at each attempt's failure, while every one failed at a call the
+    // binary made where the source was doing something else: `Some(None)` once one did not.
+    let mut parted: Option<Option<u32>> = None;
     for _ in 0..MODULAR_RETRIES {
         GAVE_UP.with(|g| g.set(false));
         CULPRIT_WHY.with(|w| w.borrow_mut().take());
+        PARTED_AT.with(|p| p.set(None));
         let (o, culprit) = verify_attempt(
             prog,
             image,
@@ -9176,6 +9181,12 @@ fn verify_following_once(
             return finish(with_culprit(prog, fid, o, &first_why), spent);
         };
         let why_now = CULPRIT_WHY.with(|w| w.borrow_mut().take());
+        let at = PARTED_AT.with(|p| p.take());
+        parted = match (parted, at) {
+            (None, Some(a)) => Some(Some(a)),
+            (Some(Some(b)), Some(a)) if a == b => Some(Some(a)),
+            _ => Some(None),
+        };
         // A call the binary makes to a routine whose code is not in the input, for what the
         // source does itself: no callee the source follows changes that, and nothing is
         // proved (rather than the budget spent following them).
@@ -9209,7 +9220,42 @@ fn verify_following_once(
         }
         opaque[c as usize] = false;
     }
+    // Every callee followed one after the other left the binary at the same call, which it
+    // makes where the source was doing something else (the stack protector's handler,
+    // called where the source calls a function that the binary calls after its check): what
+    // the source follows has not brought the two any closer there, and following every
+    // callee is not likely to either.  That attempt gets a share of the budget instead of
+    // all of it (where its search ends then, it says so: it is bounded).  Whatever the budget,
+    // it proves only what it proves.
+    let shared;
+    let opts = if let Some(Some(_)) = parted {
+        shared = Options {
+            work_limit: opts.work_limit / FOLLOW_SHARE,
+            limits: crate::sym::Limits {
+                max_paths: (opts.limits.max_paths / FOLLOW_SHARE as usize).max(1),
+                ..opts.limits
+            },
+            ..opts.clone()
+        };
+        &shared
+    } else {
+        opts
+    };
     let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
+    if std::env::var_os("CVERIF_DEBUG").is_some() {
+        eprintln!(
+            "following every callee {}{}: {} work {} first {:?}",
+            prog.funcs[fid as usize].name,
+            if matches!(parted, Some(Some(_))) {
+                " (shared)"
+            } else {
+                ""
+            },
+            o.report.status.label(),
+            o.report.work,
+            first_why.as_deref().map(|w| w.chars().take(80).collect::<String>())
+        );
+    }
     let o = settle(o, unsettled, &mut spent);
     finish(with_culprit(prog, fid, o, &first_why), spent)
 }
@@ -9307,7 +9353,15 @@ thread_local! {
     /// Why the attempt in progress named a callee to follow: what failed where the call was
     /// compared as a call.
     static CULPRIT_WHY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Where the binary was (the address of its call) when it last called a function where
+    /// the source was doing something else (see `verify_following_once`).
+    static PARTED_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
+
+/// The attempt that follows every callee, after callees followed one after the other all
+/// left the binary at the same call (see `verify_following_once`), gets this fraction of a
+/// function's budget (work and paths).
+const FOLLOW_SHARE: u64 = 4;
 
 /// Where a function is not proved after the source followed callees whose calls failed to
 /// compare: the first such failure, which is what to look at (an attempt that follows a
