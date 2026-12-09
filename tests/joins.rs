@@ -124,6 +124,22 @@ fn unrecorded(tc: &Tc, s: &Status) -> bool {
     tc.cc == "clang" && matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure: proved where"))
 }
 
+/// Not proved because the binary is right only under the compilers' aliasing rule beyond ISO
+/// C, which is not assumed (see `verify::verify_following`): `em_label` stores the depth
+/// through `e->scope` (an `unsigned short` of a `struct scope`) and then reads `e->pass` and
+/// `e->suppress` (`unsigned char`s of the `struct em`).  GCC 13 keeps the bytes it read
+/// before the store, as GCC's rule allows (a `struct scope` never overlaps a `struct em`);
+/// under ISO C's effective types alone, with `e` in allocated storage and `e->scope` pointing
+/// at `e` itself, the store gives those bytes the type `unsigned short` and a character read
+/// sees the new value: the binary differs there, so the result is not_sure (GCC 16 reads them
+/// again and is proved).  Only that reason, and only for the function that has it.
+fn beyond_iso(name: &str, s: &Status) -> bool {
+    name == "em_label"
+        && matches!(s, Status::Inconclusive(why) if why.starts_with(
+            "not_sure: proved where accesses through incompatible types never meet"
+        ))
+}
+
 fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
     r.funcs
         .iter()
@@ -205,7 +221,7 @@ fn joined_paths_are_proved() {
                     b.paths,
                     b.work
                 );
-                if unrecorded(tc, &a.status) {
+                if unrecorded(tc, &a.status) || beyond_iso(name, &a.status) {
                     continue;
                 }
                 assert!(
@@ -285,7 +301,7 @@ fn cuts_do_not_hide_differences(tc: &Tc, level: &str) {
                 );
             } else if EVERYWHERE.contains(&f.name.as_str()) {
                 assert!(
-                    matches!(f.status, Status::Proved) || unrecorded(tc, &f.status),
+                    matches!(f.status, Status::Proved) || unrecorded(tc, &f.status) || beyond_iso(&f.name, &f.status),
                     "{} {level} mutant {mutant}: {} is {:?}",
                     tc.name,
                     f.name,
