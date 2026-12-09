@@ -157,14 +157,24 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
         ("gcc-m4-O2", "pop_into"),
     ];
     let complaints: Vec<String> = (complaints.into_iter())
-        .filter(|c| {
-            c.contains("mutant")
-                || !NO_LONGER_ASSUMED
-                    .iter()
-                    .any(|(b, n)| c.contains(&format!("{b}: {n} is BOUNDED")))
-        })
+        .filter(|c| c.contains("mutant") || !NO_LONGER_ASSUMED.iter().any(|(b, n)| bounded_only(c, b, n)))
         .collect();
     assert!(complaints.is_empty(), "\n{}", complaints.join("\n"));
+}
+
+/// `complaint` says that `name` of build `build` is not proved only for being explored to a
+/// bound: BOUNDED, or (where the build does not record an option a proof relied on) proved
+/// under one reading of it and BOUNDED under the other, which names both (INCONCLUSIVE
+/// "not_sure: proved where ..., but where ...: BOUNDED: ...").  Never a difference.
+fn bounded_only(complaint: &str, build: &str, name: &str) -> bool {
+    if complaint.contains(&format!("{build}: {name} is BOUNDED ")) {
+        return true;
+    }
+    complaint
+        .split_once(&format!("{build}: {name} is INCONCLUSIVE not_sure: proved where "))
+        .and_then(|(_, rest)| rest.split_once(", but where "))
+        .and_then(|(_, other)| other.split_once(": "))
+        .is_some_and(|(_, verdict)| verdict.starts_with("BOUNDED: "))
 }
 
 #[test]

@@ -229,6 +229,17 @@ fn aliasing_not_sure(s: &Status) -> bool {
     matches!(s, Status::Inconclusive(w) if w.starts_with(ALIASING_NOT_SURE))
 }
 
+/// Proved under one reading of an option the build does not record and BOUNDED under the
+/// other (INCONCLUSIVE "not_sure: proved where ..., but where ...: BOUNDED: ..."): explored to
+/// a bound, as a BOUNDED result is, and never a difference.
+fn bounded_under_the_other(s: &Status) -> bool {
+    matches!(s, Status::Inconclusive(w) if w
+        .strip_prefix("not_sure: proved where ")
+        .and_then(|rest| rest.split_once(", but where "))
+        .and_then(|(_, other)| other.split_once(": "))
+        .is_some_and(|(_, verdict)| verdict.starts_with("BOUNDED: ")))
+}
+
 /// `all_proved`, where the functions of `aliasing` may also be not_sure for want of the
 /// compilers' aliasing rule beyond ISO C.
 fn all_proved_but(r: &Report, ctx: &str, bounded: &[&str], aliasing: &[&str]) {
@@ -237,6 +248,7 @@ fn all_proved_but(r: &Report, ctx: &str, bounded: &[&str], aliasing: &[&str]) {
         let ok = match &f.status {
             Status::Proved => true,
             Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+            s if bounded_under_the_other(s) => bounded.contains(&f.name.as_str()),
             s if aliasing_not_sure(s) => aliasing.contains(&f.name.as_str()),
             _ => false,
         };
