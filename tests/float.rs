@@ -252,7 +252,7 @@ fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
             // (Every build here but those of the contraction tests is made with
             // `-ffp-contract=off`, which nothing records without `-g`: told to cverif, which
             // takes it as it asks the most of the binary.)
-            let mut copts = cverif::c::Options::default();
+            let mut copts = cverif::c::Options::for_image(&image);
             copts.fp_contract = Some(cverif::c::FpContract::Off);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let opts = {

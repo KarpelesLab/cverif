@@ -596,3 +596,56 @@ fn sanitizer_queries_follow_the_recorded_options() {
     );
     assert!(!named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
 }
+
+/// Issue #126: with GCC's `-fsingle-precision-constant` an unsuffixed floating constant is a
+/// `float`, and `1024.0 / adc - 1` is computed in single precision.  Where the image records
+/// the option the source is read so (PROVED); where it records the options without it, as
+/// C says (`double`: PROVED against the build without it, and a binary computing in single
+/// precision is a MISMATCH); where it records none, whether the build had it is not_sure
+/// (INCONCLUSIVE, naming it).  An `L`-suffixed constant stays `long double` under it.
+#[test]
+fn single_precision_constants_follow_the_recorded_options() {
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    }
+    let base = ["-mthumb", "-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-d16"];
+    // (The source read is put where the one built was: a unit's records are found by the
+    // name it was built under.)
+    let status = |built: &str, flags: &[&str], read: &str| {
+        let flags: Vec<&str> = base.iter().chain(flags).copied().collect();
+        let p = unique("c");
+        std::fs::copy(corpus(built), &p).unwrap();
+        let image = build("arm-none-eabi-gcc", &flags, &p);
+        std::fs::copy(corpus(read), &p).unwrap();
+        let r = check(&image, &p);
+        let _ = std::fs::remove_file(&p);
+        let f = r.funcs.iter().find(|f| f.name == "ntc").expect("ntc");
+        (f.status.clone(), describe(&r))
+    };
+    let src = "single_constant.c";
+    let (s, d) = status(src, &["-g", "-fsingle-precision-constant"], src);
+    assert_eq!(s, Status::Proved, "{d}");
+    let (s, d) = status(src, &["-g"], src);
+    assert_eq!(s, Status::Proved, "{d}");
+    // (The last of the option and its negation: GCC records only that one.)
+    let (s, d) = status(
+        src,
+        &["-g", "-fsingle-precision-constant", "-fno-single-precision-constant"],
+        src,
+    );
+    assert_eq!(s, Status::Proved, "{d}");
+    for flags in [&["-g0", "-fsingle-precision-constant"][..], &["-g0"]] {
+        let (s, d) = status(src, flags, src);
+        assert!(
+            matches!(&s, Status::Inconclusive(w) if w.contains("-fsingle-precision-constant")),
+            "{flags:?}: {d}"
+        );
+    }
+    // Mutants: a binary computing in single precision where the records say the constant
+    // is a double, and one where the source's constant is `long double`.
+    let (s, d) = status("single_constant_f.c", &["-g"], src);
+    assert!(matches!(s, Status::Mismatch(_)), "{d}");
+    let (s, d) = status(src, &["-g", "-fsingle-precision-constant"], "single_constant_l.c");
+    assert!(matches!(s, Status::Mismatch(_)), "{d}");
+}

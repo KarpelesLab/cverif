@@ -191,6 +191,13 @@ only with `-fsanitize=`. Where every unit's recorded options (GCC's `-g`, clang'
 sanitizer features are 0 and `__SANITIZE_ADDRESS__`, `__SANITIZE_THREAD__`,
 `__SANITIZE_HWADDRESS__` are not defined; the results say so (`assumptions: sanitizers`).
 Where the options are not recorded, or name one, they are not_sure.
+The type of an unsuffixed floating constant (`1.0`) is likewise taken from a unit's
+recorded options only: `float` where GCC recorded `-fsingle-precision-constant` (as if it
+were written `1.0f`; an `L`-suffixed one is unchanged), `double` where the options are
+recorded without it. Where they are not recorded (or a compiler other than GCC recorded the
+option), whether the build had it is not_sure: a function whose source has such a constant
+is proved only if it is proved both ways. Neither `--options` nor a compilation database
+decides it.
 `__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9); whether it is,
 `defined(__FILE_NAME__)`, is not_sure.
 **The types behind the standard's type names.** Which type `int32_t`, `intptr_t`,

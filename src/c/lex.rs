@@ -71,6 +71,23 @@ pub(crate) type Dep = u128;
 /// The atoms past the 127th of a unit.
 pub(crate) const DEP_MANY: Dep = 1 << 127;
 
+/// The atom of whether the unit was built with `-fsingle-precision-constant` (see
+/// `Preprocessor::single_constants`).
+pub(crate) const SINGLE_CONSTANT: &str = "-fsingle-precision-constant";
+
+/// Whether the preprocessing number `s` is a floating constant without a suffix (one that
+/// ends in a digit or a `.`: `1.0`, `1.`, `1e5`, `0x1p3`).  A hexadecimal one is floating
+/// only with its binary exponent (`0x1.8` is no constant).
+fn unsuffixed_float(s: &str) -> bool {
+    let hex = s.starts_with("0x") || s.starts_with("0X");
+    let floating = if hex {
+        s.contains(['p', 'P'])
+    } else {
+        s.contains(['.', 'e', 'E'])
+    };
+    floating && s.ends_with(|c: char| c.is_ascii_digit() || c == '.')
+}
+
 /// The not_sure answers of one translation unit: what cverif cannot know of the compiler
 /// that built it, so that the unit is read under each answer (see `Preprocessor::eval_if`).
 /// An atom is either
@@ -147,7 +164,9 @@ impl Atoms {
             .map(|i| {
                 let v = self.value(i, flips);
                 let k = &self.spelled(i);
-                if k.starts_with("#if ") || k.starts_with("defined(") {
+                if k == SINGLE_CONSTANT {
+                    format!("built {} {k}", if v { "with" } else { "without" })
+                } else if k.starts_with("#if ") || k.starts_with("defined(") {
                     format!("{k} is {v}")
                 } else {
                     format!("{k} is {}", if v { "nonzero" } else { "0" })
@@ -536,6 +555,9 @@ pub struct Preprocessor {
     line_named: Vec<u16>,
     /// The compiler whose answers `__has_builtin(x)` and the like give (see `c::has`).
     queries: super::target::Target,
+    /// `queries` was set (`set_target_queries`): the unit is read for a build, whose
+    /// floating constants' type its records decide (see `single_constants`).
+    for_build: bool,
     /// Names a `#define` or `#undef` has decided (in the predefined text, by `-D` or `-U`,
     /// or in the source): of these it is known whether they are defined, whatever the
     /// compiler (see [`COMPILER_MACROS`]).
@@ -1069,6 +1091,7 @@ impl Preprocessor {
             names: FileNames::default(),
             line_named: Vec::new(),
             queries: super::target::Target::default(),
+            for_build: false,
             settled: Default::default(),
             predefined_names: Default::default(),
             substituted: false,
@@ -1145,6 +1168,7 @@ impl Preprocessor {
     /// is the one whose `predefines` this preprocessor was made with.
     pub fn set_target_queries(&mut self, target: &super::target::Target) {
         self.queries = target.clone();
+        self.for_build = true;
         self.undecided = target.undecided().into_iter().collect();
     }
 
@@ -1267,6 +1291,7 @@ impl Preprocessor {
         }
         let toks = self.load(path, Loc::default())?;
         out.extend(self.run(toks.into(), true, Some(path.to_path_buf()))?);
+        self.single_constants(&mut out);
         let loc = out.last().map(|t| t.loc).unwrap_or_default();
         out.push(Token {
             tok: Tok::Eof,
@@ -1285,6 +1310,7 @@ impl Preprocessor {
         self.base_file = Some(name.display().to_string());
         let toks = self.load_text(name.to_path_buf(), src)?;
         let mut out = self.run(toks.into(), true, Some(name.to_path_buf()))?;
+        self.single_constants(&mut out);
         let loc = out.last().map(|t| t.loc).unwrap_or_default();
         out.push(Token {
             tok: Tok::Eof,
@@ -1295,6 +1321,45 @@ impl Preprocessor {
             dep: 0,
         });
         Ok(out)
+    }
+
+    /// The type of the unsuffixed floating constants of the preprocessed tokens `out`.
+    ///
+    /// C11 6.4.4.2p4 gives an unsuffixed floating constant type `double`; GCC's
+    /// `-fsingle-precision-constant` gives it type `float`, its value the text rounded once
+    /// to single precision, exactly as if it had the suffix `f` (an `l`- or `f`-suffixed
+    /// constant is unchanged; `__FLT_EVAL_METHOD__` stays 0, so nothing is evaluated in a
+    /// wider type).  So under the option each such token is read with an `f` appended, after
+    /// preprocessing (stringizing and pasting saw the source's spelling, as the compiler's
+    /// did).
+    ///
+    /// Whether the unit was built with it is what the image's records of the unit's options
+    /// say (`Target::single_constant`).  Where they do not say, it is a not_sure answer of
+    /// the unit, an atom (`-fsingle-precision-constant`, made where the unit has such a
+    /// constant) that every such token depends on: the first reading reads them as `double`,
+    /// another as `float`, and a function whose source has one is proved only if proved
+    /// under both (see `readings`).  A wrong type would have the source compute in another
+    /// precision than the build did (issue #126: `1024.0 / adc - 1` divided in single
+    /// precision by the binary, in double by the source, one unit in the last place apart).
+    fn single_constants(&mut self, out: &mut [Token]) {
+        if !self.for_build || self.queries.single_constant == Some(false) {
+            return;
+        }
+        let known = self.queries.single_constant.is_some();
+        for t in out.iter_mut() {
+            let Tok::Num(s) = &t.tok else { continue };
+            if !unsuffixed_float(s) {
+                continue;
+            }
+            let single = known || {
+                let (i, bit) = self.atoms.atom(SINGLE_CONSTANT);
+                t.dep |= bit;
+                self.atoms.value(i, self.flips)
+            };
+            if single {
+                t.tok = Tok::Num(format!("{s}f").into());
+            }
+        }
     }
 
     fn load(&mut self, path: &Path, loc: Loc) -> Res<Vec<Token>> {

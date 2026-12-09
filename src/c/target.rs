@@ -77,6 +77,16 @@ pub struct Target {
     /// with one, `Some(false)` when units record their flags and none was, None when none
     /// records its flags (what `__has_feature(address_sanitizer)` says depends on it).
     pub sanitize: Option<bool>,
+    /// Whether an unsuffixed floating constant has type `float` (GCC's
+    /// `-fsingle-precision-constant`) rather than `double` (C11 6.4.4.2p4), as the image's
+    /// own records of the unit's options say: `Some(true)` where GCC recorded the option (the
+    /// last of it and `-fno-single-precision-constant`), `Some(false)` where the options are
+    /// recorded without it, None where they are not recorded, or where a compiler other
+    /// than GCC recorded it (what that compiler makes of it is not something the image
+    /// shows).  None is not_sure: the preprocessor makes it an atom of the unit (see
+    /// `lex::Preprocessor::single_constants`).  Only the image's records decide it, never
+    /// what cverif was told (`--options`, a compilation database).
+    pub(crate) single_constant: Option<bool>,
     /// Whether `stdc_version` is known: recorded (`-std=`, or the language GCC names in its
     /// producer string), given to cverif, or the compiler's default where the unit's options
     /// are known.  `stdc_version` None is then a standard without `__STDC_VERSION__` (C89).
@@ -900,6 +910,26 @@ impl Target {
         // not turn one on).
         self.sanitize =
             all_recorded.then(|| (units.iter()).any(|p| p.split_whitespace().any(|f| f.starts_with("-fsanitize"))));
+        // Whether unsuffixed floating constants are `float`: known where every unit records
+        // its options and they agree (see `single_constant`).
+        let single = |p: &&str| -> Option<bool> {
+            let given = (p.split_whitespace())
+                .rev()
+                .find_map(|f| match f {
+                    "-fsingle-precision-constant" => Some(true),
+                    "-fno-single-precision-constant" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            // (Without the option a constant has the standard's type, whatever the compiler;
+            // with it, GCC documents what it does: no other compiler's meaning is taken.)
+            (!given || matches!(compiler_of(p), Compiler::Gcc(..))).then_some(given)
+        };
+        let mut singles = units.iter().map(single);
+        self.single_constant = match (all_recorded, singles.next()) {
+            (true, Some(first)) if singles.all(|s| s == first) => first,
+            _ => None,
+        };
         // The options that decide predefined macros: each producer's reading, kept where
         // every producer reads the same (otherwise a unit not matched to its own producer
         // could be read with another unit's options).
@@ -930,6 +960,7 @@ impl Target {
         Reading::default().apply(&mut t);
         t.cmse = None;
         t.sanitize = None;
+        t.single_constant = None;
         t
     }
 
