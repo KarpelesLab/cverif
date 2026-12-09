@@ -137,6 +137,13 @@ fn raw(l: &Linked, nm: &str) -> Image {
     image
 }
 
+/// The raw image loaded at `base` (`--base`), with its own `nm` (`--symbols`).
+fn raw_at(l: &Linked, base: u32) -> Image {
+    let mut image = Image::from_raw(&l.bin, base, &l.nm).expect("load raw image");
+    image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+    image
+}
+
 fn elf(l: &Linked) -> Image {
     Image::from_elf(&l.elf).expect("load ELF")
 }
@@ -689,5 +696,118 @@ fn literal_bytes_not_in_the_binary() {
                 describe(&r)
             );
         }
+    }
+}
+
+/// Issue #132, as reported: a raw image records none of its build's options, so whether it
+/// was built with strict aliasing is not known.  GCC at `-Os` (strict aliasing on) keeps the
+/// screen count of a fixed-address stack in a register across stores of pointers into the
+/// stack, and passes it to the next call; read with `-fno-strict-aliasing`, one of those
+/// stores lands on the count when the count is one past the last slot, and the source then
+/// passes the pointer stored.  The function is proved under strict aliasing only, and under
+/// the other reading the callee is too costly to follow within the work limit: the result
+/// is INCONCLUSIVE naming both readings (it was BOUNDED, "0 paths proved", naming neither).
+/// The ELF, whose options GCC recorded (`-g`), is proved; so is the raw image for a source
+/// that reads the count once, which means the same under both readings.  A binary that
+/// passes another slot is not proved.
+const SCREEN: &str = "volatile unsigned int sink;
+void draw(unsigned int x, unsigned int y) { sink = x ^ (y << 3); }
+unsigned int onboarded(void) { return sink; }
+void display(unsigned int slot)
+{
+    unsigned int h = slot;
+    for (unsigned int i = 0; i < slot; i++) {
+        h = h * 33 + sink;
+        if (h & 1)
+            draw(h, i);
+        else if (h & 2)
+            sink = h ^ i;
+    }
+    sink = h;
+}
+unsigned int next(unsigned int b) { return b + 1; }
+";
+
+/// The button handler of issue #132: the count read where it is used, the slot passed being
+/// `passed`; or (`once`) the count read once, after the call that may change it.
+fn button(once: bool, passed: &str) -> String {
+    let body = if once {
+        "        if (!onboarded()) {
+            unsigned int top = COUNT - 1;
+            STACK[top].elements = (const void *)0x123074;
+            STACK[top].callback = (void *)next;
+            display(top);
+        } else {
+            display(COUNT - 1);
+        }
+"
+        .to_string()
+    } else {
+        format!(
+            "        if (!onboarded()) {{
+            STACK[COUNT - 1].elements = (const void *)0x123074;
+            STACK[COUNT - 1].callback = (void *)next;
+        }}
+        display({passed});
+"
+        )
+    };
+    format!(
+        "typedef struct {{ const void *elements; void *callback; }} slot_t;
+#define STACK ((slot_t *)0x20001000)
+#define COUNT (*(unsigned int *)0x20001020)
+extern unsigned int onboarded(void);
+extern void display(unsigned int slot);
+extern unsigned int next(unsigned int b);
+unsigned int button(unsigned int b)
+{{
+    if (b == 0x80000003u) {{
+{body}    }}
+    return 1;
+}}
+"
+    )
+}
+
+#[test]
+fn unrecorded_strict_aliasing_names_both_readings() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("issue-132");
+    let ld =
+        "SECTIONS { .text 0x100000 : { *(.text*) *(.rodata*) } .bss 0x20000000 (NOLOAD) : { *(.bss*) *(COMMON) } }";
+    let source = button(false, "COUNT - 1");
+    let units = [("ux.c", source.as_str()), ("screen.c", SCREEN)];
+    let l = link(&d, "fw", ld, &units);
+    // The ELF records -Os: strict aliasing, proved.
+    let r = check(elf(&l), &d, &units);
+    assert_eq!(*status(&r, "button"), Status::Proved, "ELF:\n{}", describe(&r));
+    // The raw image records nothing: proved under one reading only.
+    let r = check(raw_at(&l, 0x100000), &d, &units);
+    assert!(
+        matches!(status(&r, "button"), Status::Inconclusive(why)
+            if why.starts_with("not_sure: proved where accesses through incompatible types do not meet (strict aliasing), but where they may (-fno-strict-aliasing): ")),
+        "raw image:\n{}",
+        describe(&r)
+    );
+    // Read once, the count means the same under both readings: proved, nothing assumed.
+    let once = button(true, "");
+    let once_units = [("ux.c", once.as_str()), ("screen.c", SCREEN)];
+    let l = link(&d, "fw-once", ld, &once_units);
+    let r = check(raw_at(&l, 0x100000), &d, &once_units);
+    assert_eq!(*status(&r, "button"), Status::Proved, "read once:\n{}", describe(&r));
+    let f = r.funcs.iter().find(|f| f.name == "button").unwrap();
+    assert!(f.assumes.is_empty(), "read once: {:?}", f.assumes);
+    // A wrong binary: another slot passed.
+    let wrong = button(false, "COUNT - 2");
+    let l = link(&d, "fw-wrong", ld, &[("ux.c", &wrong), ("screen.c", SCREEN)]);
+    for (form, image) in [("raw", raw_at(&l, 0x100000)), ("ELF", elf(&l))] {
+        let r = check(image, &d, &units);
+        assert!(
+            *status(&r, "button") != Status::Proved,
+            "{form}: wrong binary proved:\n{}",
+            describe(&r)
+        );
     }
 }

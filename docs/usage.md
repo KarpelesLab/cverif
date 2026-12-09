@@ -146,6 +146,16 @@ GCC's strict aliasing: where `--compiler` names GCC for a unit whose compiler th
 does not record, `--options` (or the unit's compilation database entry) with `-O2`, `-O3`,
 `-Os` or `-fstrict-aliasing` decides it as the unit's records would (see
 [how-it-works.md](how-it-works.md#strict-aliasing)).
+A function proved under one reading only says which (`INCONCLUSIVE  not_sure: proved
+where accesses through incompatible types do not meet (strict aliasing), but where they
+may (-fno-strict-aliasing): ...`, followed by what the other reading found). A source
+can also be written so that what it means does not depend on the fact. For example, GCC
+at `-Os` may keep a count read at a fixed address (`*(unsigned int *)0x200010e4`) in a
+register across stores of pointers into a fixed-address array, where the source reads
+the count again after them; read without strict aliasing, one of those stores may land
+on the count, and the source then passes another value. Reading the count once into a
+local, as the binary does, gives a source that means the same under both readings, and
+it is proved (issue #132).
 
 **The core.** `__ARM_ARCH`, `__ARM_ARCH_7EM__` and the like, `__thumb2__`, the ACLE
 feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_IDIV`,

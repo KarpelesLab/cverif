@@ -7846,7 +7846,13 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 /// the first.  cverif does not know which reading the build made (the image does not record
 /// it), so the result is the weaker of the two, as for the readings of the source (see
 /// `readings`): proved only if proved under both, and then nothing is assumed of the build.
-/// Proved under the first only, it is INCONCLUSIVE (not_sure), naming both.
+/// Proved under the first only, it is INCONCLUSIVE (not_sure), naming both, also where the
+/// second is BOUNDED: a BOUNDED result that does not say it is a proof under one reading
+/// only hides why the function is not proved (issue #132: a function GCC compiled relying on
+/// strict aliasing, BOUNDED with "0 paths proved" where the binary differs, under
+/// `-fno-strict-aliasing`, at a call whose callee the budget could not follow).  BOUNDED
+/// under both, it is the weaker of the two: no difference found within the bounds under
+/// either.
 fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], first: &str, other: &str) {
     o.report.assumes.retain(|a| !assumptions.contains(&a.as_str()));
     let a = &again.report.status;
@@ -7858,9 +7864,9 @@ fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], firs
         }
         return;
     }
-    // (No difference found within the bounds under the second, none at all or within its
-    // own under the first: the weaker, bounded.)
-    if matches!(a, Status::Bounded(_)) && matches!(o.report.status, Status::Proved | Status::Bounded(_)) {
+    // (No difference found within the bounds under the second, nor within its own under the
+    // first: the weaker, bounded.)
+    if matches!(a, Status::Bounded(_)) && matches!(o.report.status, Status::Bounded(_)) {
         o.report.status = a.clone();
         return;
     }
@@ -10287,7 +10293,13 @@ fn readings(
                 None => None,
                 Some(a) => match (&o.report.status, &a.status) {
                     (Status::Proved, Status::Proved) => None,
-                    (Status::Proved, Status::Bounded(_)) => Some(a.status.clone()),
+                    // (Bounded under the other reading only: not proved, and the result says
+                    // why, naming both, as `both_ways` does.)
+                    (Status::Proved, Status::Bounded(_)) => Some(Status::Inconclusive(format!(
+                        "not_sure: proved where {first}, but where {what}: {}: {}",
+                        a.status.label(),
+                        a.status.detail()
+                    ))),
                     (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
                         "not_sure: where {what}: {why} (proved where {first})"
                     ))),
