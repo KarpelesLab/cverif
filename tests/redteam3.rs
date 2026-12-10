@@ -84,6 +84,22 @@ fn check_jobs(
     cache: Option<PathBuf>,
     jobs: usize,
 ) -> Report {
+    check_ct(case, modular, aliasing, defs, cache, jobs, &[])
+}
+
+/// The same with functions marked constant time (`--constant-time FUNC:p,...`).
+fn check_ct(
+    case: &str,
+    modular: bool,
+    aliasing: cverif::c::exec::Aliasing,
+    defs: &[(&str, &str)],
+    cache: Option<PathBuf>,
+    jobs: usize,
+    ct: &[(&str, &[&str])],
+) -> Report {
+    let ct: Vec<(String, Vec<String>)> = (ct.iter())
+        .map(|(f, ps)| (f.to_string(), ps.iter().map(|p| p.to_string()).collect()))
+        .collect();
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("redteam3");
     std::fs::create_dir_all(&tmp).unwrap();
     let extra: Vec<String> = files(case, "FLAGS")
@@ -138,6 +154,7 @@ fn check_jobs(
                 built.modular = modular;
                 built.aliasing = aliasing;
                 built.cache = cache;
+                built.ct.funcs = ct;
                 built
             };
             // (The results of the library routines linked in, see `support/minilib.rs`, are what
@@ -757,4 +774,90 @@ fn a_pure_value_refuted_at_a_join_cut_is_dropped() {
 #[test]
 fn a_caller_of_a_function_proved_under_both_readings_is_verified_under_both() {
     case("readingcaller", &["f"], &["g"]);
+}
+
+/// `f` marked constant time in `s`, built with options nobody recorded.
+fn check_marked(case: &str, modular: bool) -> Report {
+    check_ct(case, modular, Default::default(), &[], None, 2, &[("f", &["s"])])
+}
+
+fn claim(f: &cverif::verify::FuncReport) -> &str {
+    f.constant_time.as_ref().map_or("none", |c| c.claim)
+}
+
+/// Not constant time, and not proved if checked for it.  (A helper a caller follows instead
+/// of comparing its call, `modular` false, is checked as part of the caller and not on its
+/// own: its own result may be a proof of equivalence alone, with no claim.)
+fn not_established(r: &Report, name: &str, modular: bool) {
+    let f = find(r, name);
+    assert!(
+        !matches!(claim(f), "proved" | "bounded") && (claim(f) == "none" || !accepted(&f.status)),
+        "modular {modular}: {name} is {} with constant time {}\n{}",
+        f.status.label(),
+        claim(f),
+        describe(r)
+    );
+}
+
+/// The marked caller `f`: checked, and neither proved nor constant time.
+fn caller_not_established(r: &Report, modular: bool) {
+    let f = find(r, "f");
+    assert!(
+        claim(f) != "none" && !accepted(&f.status),
+        "modular {modular}: f is {} with constant time {}\n{}",
+        f.status.label(),
+        claim(f),
+        describe(r)
+    );
+    not_established(r, "f", modular);
+}
+
+/// A helper given secrets is constant time where signed overflow is undefined, and branches
+/// on the secret at INT_MAX where it wraps around: whether the build used `-fwrapv` is not
+/// recorded, so the helper's result is not_sure.  Its constant-time claim must say not
+/// established too: its caller's claim rests on it (it said "proved", and the caller was
+/// PROVED constant time).
+#[test]
+fn a_constant_time_claim_under_one_build_reading_is_not_one_for_callers() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check_marked("ctwrapv", modular);
+        not_established(&r, "g", modular);
+        caller_not_established(&r, modular);
+    }
+}
+
+/// The same where the helper is proved under both readings and only the second one's paths
+/// give the secret to a callee that branches on it: the verdict stands, and the
+/// constant-time result is the check made under `-fwrapv` (the first one's never saw the
+/// call, and was kept: the caller was PROVED constant time).
+#[test]
+fn a_secret_given_to_a_callee_only_under_fwrapv_is_seen() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check_marked("ctwrapvcallee", modular);
+        not_established(&r, "g", modular);
+        caller_not_established(&r, modular);
+    }
+}
+
+/// A helper whose source is read both ways (a `__has_builtin` nobody knows the answer to):
+/// one way, it divides by zero at INT_MAX; the other way it returns the truth of the secret
+/// there, which the binary computes with a branch on it.  Proved under both, its
+/// constant-time claim was the first reading's only (the run under the other does not check
+/// it for its callers' secrets), and the caller was PROVED constant time: not established.
+#[test]
+fn a_constant_time_claim_under_one_source_reading_is_not_one_for_callers() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check_marked("ctreading", modular);
+        not_established(&r, "g", modular);
+        caller_not_established(&r, modular);
+    }
 }

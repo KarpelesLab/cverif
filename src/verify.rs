@@ -8375,6 +8375,8 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 /// `-fno-strict-aliasing`, at a call whose callee the budget could not follow).  BOUNDED
 /// under both, it is the weaker of the two: no difference found within the bounds under
 /// either.
+///
+/// Where the verdict stands, the constant-time result is the second's (`ct_strictest`).
 fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], first: &str, other: &str) {
     o.report.assumes.retain(|a| !assumptions.contains(&a.as_str()));
     let a = &again.report.status;
@@ -8384,12 +8386,14 @@ fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], firs
                 o.report.assumes.push(x.clone());
             }
         }
+        ct_strictest(o, again.report.constant_time, other);
         return;
     }
     // (No difference found within the bounds under the second, nor within its own under the
     // first: the weaker, bounded.)
     if matches!(a, Status::Bounded(_)) && matches!(o.report.status, Status::Bounded(_)) {
         o.report.status = a.clone();
+        ct_strictest(o, again.report.constant_time, other);
         return;
     }
     o.report.status = Status::Inconclusive(format!(
@@ -8400,6 +8404,57 @@ fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], firs
     o.cov.clear();
     o.bytes.clear();
     ct_hooks::ct_unsettled(&mut o.report);
+}
+
+/// Whether two constant-time results say the same to every caller: the claim, and all that
+/// callers' checks and claims read of it (see `ct_hooks::ct_auto` and `ct_callees`).
+fn ct_same_summary(a: &crate::ct::Outcome, b: &crate::ct::Outcome) -> bool {
+    let rests = |o: &crate::ct::Outcome| o.rests_on.iter().map(|r| r.0.clone()).collect::<BTreeSet<String>>();
+    a.claim == b.claim
+        && rests(a) == rests(b)
+        && a.needs == b.needs
+        && a.dirty == b.dirty
+        && a.dirty_params == b.dirty_params
+        && a.dirty_extents == b.dirty_extents
+        && a.written == b.written
+        && a.assumed_written == b.assumed_written
+        && a.wants_written == b.wants_written
+        && a.fatal == b.fatal
+        && a.assumed_clean == b.assumed_clean
+        && a.public_return == b.public_return
+        && a.assumed_public_return == b.assumed_public_return
+        && a.assumed_public == b.assumed_public
+}
+
+/// The constant-time result of a function whose verdict `both_ways` keeps: the check made
+/// under the reading that asks most (`again`), not the first's.  The two verdicts agree, but
+/// the checks need not: the first reading took the paths it excludes as undefined (a signed
+/// overflow, where `-fwrapv` gives it a meaning) for paths no run takes, and its check never
+/// saw what the binary does on them, a branch on a secret, a secret given to a callee or left
+/// in memory.  The second's paths are every path of the first with the same values, and
+/// more: what its check establishes holds under either reading, and what it records (the
+/// callees given secrets, what is left in memory, ...) is what callers must be checked
+/// against.  Kept, the first's claim was "constant time" for a function that, built with
+/// `-fwrapv`, gives a secret to a callee that branches on it, and its callers' claims rested
+/// on it.  A second run with no check at all establishes nothing.
+fn ct_strictest(o: &mut FuncOutcome, again: Option<crate::ct::Outcome>, other: &str) {
+    if o.report.constant_time.is_none() {
+        return;
+    }
+    match again {
+        Some(c) => o.report.constant_time = Some(c),
+        None => {
+            if let Some(c) = &mut o.report.constant_time {
+                c.claim = "inconclusive";
+                c.note = format!("constant time not checked where {other}");
+            }
+            if matches!(o.report.status, Status::Proved | Status::Bounded(_)) {
+                o.report.status = Status::Inconclusive(format!("not_sure: constant time not checked where {other}"));
+                o.cov.clear();
+                o.bytes.clear();
+            }
+        }
+    }
 }
 
 /// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on
@@ -11079,6 +11134,31 @@ fn readings(
                         o.report.assumes.push(x.clone());
                     }
                 }
+            }
+            // Constant time: what the first reading's check found must hold under this one.
+            // That check took the paths its source leaves undefined (a division by zero, an
+            // overflow) for paths no run takes; this reading may define them, and the binary's
+            // code there may branch on a secret or give it to a callee.  The other reading's
+            // result counts only if its check is the same check (not one made for callers,
+            // which the run of the other reading does not make: `checked_for`), and found the
+            // same of everything callers read of it.  Otherwise the claim is not established.
+            let ct_kept = match (&o.report.constant_time, alt) {
+                (Some(c), _) if !matches!(c.claim, "proved" | "bounded") => true,
+                (None, _) => true,
+                (Some(c), Some(a)) => {
+                    c.checked_for.is_empty() && a.constant_time.as_ref().is_some_and(|x| ct_same_summary(c, x))
+                }
+                (Some(_), None) => false,
+            };
+            let status = match status {
+                None if !ct_kept && ok(&o.report.status) => Some(Status::Inconclusive(format!(
+                    "not_sure: proved where {labelled}, but constant time is not established where {what}"
+                ))),
+                s => s,
+            };
+            if !ct_kept && let Some(c) = &mut o.report.constant_time {
+                c.claim = "inconclusive";
+                c.note = "constant time not established under every reading of the build or source".into();
             }
             if let Some(s) = status {
                 if !ok(&s) {
