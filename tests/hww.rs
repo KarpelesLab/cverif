@@ -5939,6 +5939,133 @@ fn stack_protector_before_a_sibling_call() {
     }
 }
 
+/// cverif issue #135 (Trezor Safe 3 bootloader 2.1.18): the stack protector's check before
+/// a sibling call that ends a function the caller's source follows (`random_delays_init`,
+/// whose definition has no prototype, ends in `b.w systimer_set_periodic` after its check;
+/// the bootloader's `main` follows it).  Where a callee whose code is not under proof changed
+/// the guard while that function ran, before its last call, the binary calls
+/// `__stack_chk_fail` without making that call: what the build means with the options
+/// recorded, for the function followed as for the one verified (`main` was a false
+/// MISMATCH: "binary calls __stack_chk_fail where the source is executing `mrs primask`").
+/// Proved, in a caller that returns and in one that does not: the check before the sibling
+/// call, and no check.  Not proved: the handler called whatever the guard; the check before
+/// a call that is not the last thing the function does (its frame is still needed); a store
+/// the source makes before the last call left until after the check (the handler would see
+/// memory the source never has).
+#[test]
+fn stack_protector_before_a_sibling_call_followed() {
+    let same = |t: &str| t.to_string();
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let src = corpus("protector_followed_tail.c");
+        let flags = [
+            "-Os",
+            "-fstack-protector-strong",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-g",
+        ];
+        let build = |edit: &dyn Fn(&str) -> String| protector_linked(cc, "protector_followed_tail", &flags, edit);
+        let text = assembly(cc, &src, &flags);
+        if !function_text(&text, "delays_init").contains("\tbl\t__stack_chk_fail\n") {
+            eprintln!("skipping {what}: delays_init has no canary check");
+            continue;
+        }
+        // The Trezor build's shape (GCC 13; GCC 16 makes it too): the check, then
+        // `b start_timer`, whichever order this compiler chose.
+        let sibling = |t: &str| -> String {
+            in_function(t, "delays_init", |f| {
+                if f.contains("\n\tb\tstart_timer\n") {
+                    f.to_string()
+                } else {
+                    check_before_sibling(f, "\tbl\tstart_timer", "\tb\tstart_timer", &[])
+                }
+            })
+        };
+        let proved: [(&str, Edit); 3] = [
+            ("the check before the sibling call", Box::new(sibling)),
+            ("as compiled", Box::new(same)),
+            (
+                "delays_init without its check",
+                Box::new(|t: &str| {
+                    in_function(t, "delays_init", |f| replace_nth(f, "\tbl\t__stack_chk_fail\n", "", 0))
+                }),
+            ),
+        ];
+        for (name, edit) in &proved {
+            let r = check(&build(&**edit), &src);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}: {name}: {}\n{}", f.name, describe(&r));
+                assert!(f.assumes.is_empty(), "{what}: {name}\n{}", describe(&r));
+            }
+            for c in ["delays_init", "boot", "boot_halt"] {
+                assert!(
+                    r.funcs.iter().any(|f| f.name == c),
+                    "{what}: {name}: no {c}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        let mutants: [(&str, Edit); 3] = [
+            (
+                "the handler called whatever the guard, before the sibling call",
+                Box::new(move |t: &str| in_function(&sibling(t), "delays_init", |f| check_branch(f, None))),
+            ),
+            (
+                "the check before a call that is not the last",
+                Box::new(move |t: &str| {
+                    in_function(&sibling(t), "delays_init", |f| check_moved(f, "\tbl\tmake_timer", true))
+                }),
+            ),
+            (
+                "the store to g_state left until after the check",
+                Box::new(move |t: &str| {
+                    in_function(&sibling(t), "delays_init", |f| {
+                        // (The store of make_timer's result, r0, and the load of g_state's
+                        // address before it, made again just before the branch to
+                        // start_timer, where r0 still holds that result.)
+                        let lines: Vec<&str> = f.lines().collect();
+                        let call = (lines.iter())
+                            .position(|l| *l == "\tbl\tmake_timer")
+                            .unwrap_or_else(|| panic!("no call of make_timer in\n{f}"));
+                        let st = (call..lines.len())
+                            .find(|&i| lines[i].starts_with("\tstr\tr0, [r"))
+                            .unwrap_or_else(|| panic!("no store of g_state in\n{f}"));
+                        assert!(
+                            lines[st - 1].starts_with("\tldr\t"),
+                            "no load of g_state's address in\n{f}"
+                        );
+                        let reg = &lines[st]["\tstr\tr0, [".len()..lines[st].len() - 1];
+                        let rest: Vec<&str> = (lines.iter().enumerate())
+                            .filter(|(i, _)| *i != st && *i + 1 != st)
+                            .map(|(_, l)| *l)
+                            .collect();
+                        replace_nth(
+                            &(rest.join("\n") + "\n"),
+                            "\tb\tstart_timer\n",
+                            &format!("\tldr\t{reg}, =g_state\n{}\n\tb\tstart_timer\n", lines[st]),
+                            0,
+                        )
+                    })
+                }),
+            ),
+        ];
+        for (name, edit) in &mutants {
+            let r = check(&build(&**edit), &src);
+            for victim in ["delays_init", "boot", "boot_halt"] {
+                assert!(
+                    matches!(func(&r, victim).status, Status::Mismatch(_)),
+                    "{what}: {name}: {victim}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// cverif issue #110: a `memset` through a pointer argument (and a store through one), in
 /// functions built with a stack protector, may reach `__stack_chk_guard`, whether the guard
 /// is an object of the program or an address the linker gives (KeepKey).  Nothing is assumed

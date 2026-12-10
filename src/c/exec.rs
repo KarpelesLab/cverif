@@ -4499,6 +4499,12 @@ pub struct CExec<'a> {
     /// `TailCall`), and the number of such calls made so far.
     pub(crate) tail_call: Option<TailCall>,
     tail_seq: u64,
+    /// The last call each function the source follows made itself, by the depth of its
+    /// activation (index 0 unused: the outermost one's is `tail_call`), where `note_returns`
+    /// is set: kept in `Returned::tail` as the function returns.  And the number of such
+    /// calls made so far (see `TailCall`).
+    inner_tails: Vec<Option<TailCall>>,
+    inner_seq: u64,
     /// How many calls are being evaluated (`call`), one inside the arguments of another.
     call_nest: u32,
     /// What had been observably done (`observed`) as the outermost function returned, its
@@ -4556,6 +4562,11 @@ pub(crate) struct Returned {
     pub(crate) exposed: Vec<crate::sym::Exposed>,
     /// The number of volatile accesses made before it returned.
     pub(crate) volatile: usize,
+    /// The last call the function made itself, where nothing observable was done after it
+    /// returned until the function returned (`TailCall::after`), the call not reaching an
+    /// object of a frame: what the stack protector's check before a sibling call that ends
+    /// the function sees (see `verify::followed_tail_abort`).  None otherwise.
+    pub(crate) tail: Option<TailCall>,
 }
 
 /// Most literals kept in `CExec::iter_lits`.
@@ -5232,6 +5243,8 @@ impl<'a> CExec<'a> {
             returns: Vec::new(),
             tail_call: None,
             tail_seq: 0,
+            inner_tails: Vec::new(),
+            inner_seq: 0,
             call_nest: 0,
             end_observed: None,
         }
@@ -7182,13 +7195,23 @@ impl<'a> CExec<'a> {
     /// remember what the stack protector's check made before it would see (see `TailCall`).
     /// `followed`: the source follows the callee (its body may reach an object of the
     /// function's frame whose address was given away before).
+    /// A function the source follows records its calls the same way, in `inner_tails` (see
+    /// `Returned::tail`).
     fn note_tail_call(&mut self, ctx: &Ctx, args: &[T], followed: bool) {
-        if !self.note_returns || self.frames.len() != 1 {
+        let depth = self.frames.len();
+        if !self.note_returns || depth == 0 {
             return;
         }
-        self.tail_seq += 1;
+        let seq = if depth == 1 {
+            self.tail_seq += 1;
+            self.tail_seq
+        } else {
+            self.inner_seq += 1;
+            self.inner_seq
+        };
+        // (Any object of any frame: the function's own, and its callers', conservatively.)
         let reach = args.iter().any(|&v| ctx.mentions_private(v)) || (followed && !self.mem.exposed.is_empty());
-        self.tail_call = Some(TailCall {
+        let t = TailCall {
             reach,
             event: self.events.len(),
             volatile: self.volatile.len(),
@@ -7197,8 +7220,16 @@ impl<'a> CExec<'a> {
             exposed: self.mem.exposed.clone(),
             after: None,
             nest: self.call_nest,
-            seq: self.tail_seq,
-        });
+            seq,
+        };
+        if depth == 1 {
+            self.tail_call = Some(t);
+        } else {
+            // (What deeper activations recorded is theirs, and they have returned.)
+            self.inner_tails.truncate(depth);
+            self.inner_tails.resize(depth, None);
+            self.inner_tails[depth - 1] = Some(t);
+        }
     }
 
     /// Two parts of an expression were evaluated one after the other where the language
@@ -8356,11 +8387,24 @@ impl<'a> CExec<'a> {
     fn call(&mut self, ctx: &mut Ctx, e: &Expr, callee: &Expr, args: &[Expr]) -> R<T> {
         // (Where this call is one the outermost function makes, what has been done once it
         // returns: see `TailCall`.)
-        let (seq, events) = (self.tail_seq, self.events.len());
+        let (seq, inner_seq, events) = (self.tail_seq, self.inner_seq, self.events.len());
         self.call_nest += 1;
         let r = self.call_inner(ctx, e, callee, args);
         self.call_nest -= 1;
         let v = r?;
+        // (The same for a call a function the source follows made itself.)
+        let depth = self.frames.len();
+        if depth >= 2
+            && let Some(from) = (self.inner_tails.get(depth - 1).and_then(|t| t.as_ref()))
+                .filter(|t| t.seq > inner_seq && t.nest == self.call_nest + 1 && !t.reach)
+                .map(|t| t.event.max(events).min(self.events.len()))
+            && !(self.events[from..].iter()).any(|ev| ev.returns_twice || !ev.escaped.is_empty())
+        {
+            let after = self.observed();
+            if let Some(Some(t)) = self.inner_tails.get_mut(depth - 1) {
+                t.after = Some(after);
+            }
+        }
         // (The entry this call made, not one a call in its arguments made.)
         let mine = (self.tail_call.as_ref())
             .filter(|t| t.seq > seq && t.nest == self.call_nest + 1 && !t.reach)
@@ -11056,8 +11100,23 @@ impl<'a> CExec<'a> {
         let entered = (self.note_returns && !self.frames.is_empty())
             .then(|| (self.events.len(), self.mem.world.clone(), self.mem.epoch));
         self.enter(ctx, fid, Some(args), site, &[])?;
+        let depth = self.frames.len();
+        if entered.is_some() {
+            self.inner_tails.truncate(depth - 1);
+            self.inner_tails.resize(depth, None);
+        }
         let body = self.prog().funcs[fid as usize].body.as_ref().expect("entered");
         let r = self.run_body(ctx, body, self.prog().funcs[fid as usize].ty.ret, 0, true, None);
+        // The last call it made itself, where nothing observable was done after it returned
+        // (its locals still live, as when `TailCall::after` was taken).
+        let tail = (entered.is_some() && matches!(r, Ok(BodyEnd::Ret(_))))
+            .then(|| {
+                let now = self.observed();
+                (self.inner_tails.get_mut(depth - 1))
+                    .and_then(|t| t.take())
+                    .filter(|t| !t.reach && t.after == Some(now))
+            })
+            .flatten();
         match self.leave(ctx, r)? {
             BodyEnd::Ret(v) => {
                 if let Some((n, world, epoch)) = entered {
@@ -11070,6 +11129,7 @@ impl<'a> CExec<'a> {
                         epoch: self.mem.epoch,
                         exposed: self.mem.exposed.clone(),
                         volatile: self.volatile.len(),
+                        tail,
                     });
                 }
                 Ok(v)
@@ -11811,6 +11871,15 @@ impl<'a> CExec<'a> {
         if a.tail_seq != base.tail_seq || self.tail_seq != base.tail_seq {
             self.tail_call = None;
             self.tail_seq = self.tail_seq.max(a.tail_seq);
+        }
+        // (Likewise for the functions the source follows; and a function that returned in
+        // the region did so on one side only: its last call is not kept.)
+        if a.inner_seq != base.inner_seq || self.inner_seq != base.inner_seq {
+            self.inner_tails.clear();
+            self.inner_seq = self.inner_seq.max(a.inner_seq);
+        }
+        for r in self.returns.iter_mut().skip(base.returns.len()) {
+            r.tail = None;
         }
         self.last_br = None;
         let mut cov = a.cov;

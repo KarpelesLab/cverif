@@ -11313,8 +11313,15 @@ fn protector_abort(
             env.initial(ctx, a, s, epoch)
         })
     };
+    let retry = |r: &R<Option<usize>>| matches!(r, Ok(None) | Err(Stop::Mismatch(..)));
     if halted {
-        return match returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs) {
+        // (The check before the last call of a function the source follows, a sibling call,
+        // ends that function too: see `followed_tail_abort`.)
+        let r = returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
+        if !retry(&r) {
+            return r;
+        }
+        return match followed_tail_abort(ctx, job, cx, m, k, name, &guard_in, &differs) {
             Err(Stop::Mismatch(..)) => Ok(None),
             r => r,
         };
@@ -11347,7 +11354,6 @@ fn protector_abort(
         None => returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs),
         Some(last) => end_abort(ctx, job, cx, m, k, last, name, &guard_in, &differs),
     };
-    let retry = |r: &R<Option<usize>>| matches!(r, Ok(None) | Err(Stop::Mismatch(..)));
     if !retry(&first) {
         return first;
     }
@@ -11358,6 +11364,10 @@ fn protector_abort(
         }
     }
     let r = tail_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
+    if !retry(&r) {
+        return r;
+    }
+    let r = followed_tail_abort(ctx, job, cx, m, k, name, &guard_in, &differs);
     if !retry(&r) {
         return r;
     }
@@ -11595,6 +11605,96 @@ fn returned_abort(
         &r.writes,
         r.epoch,
         &r.exposed,
+        m,
+        "memory at the call of __stack_chk_fail",
+        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+    )?;
+    protector_handler(job, protector, cx, name)
+}
+
+/// The binary calls the stack protector's handler `name` at event `k` of the source, before
+/// the last call a function the source follows made itself (a sibling call that ends it),
+/// where the other readings do not account for it: GCC's check before `b.w
+/// systimer_set_periodic` at the end of Trezor's `random_delays_init`, followed inside `main`
+/// because its definition has no prototype (`void random_delays_init()`).  This is
+/// `tail_abort` for a function the source follows, as `returned_abort` is `end_abort` for one.
+///
+/// Soundness.  Each function means its C text, except that a function whose unit's options
+/// ask for the protector may, where the guard did not keep its contents while it ran, call
+/// `__stack_chk_fail` instead of returning (see `Protector`), the check being made where its
+/// frame is released, which may come before a call that is the last thing it does (see
+/// `tail_abort`); that holds of a function the source follows as of the one verified, and
+/// `__stack_chk_fail` not returning, the program ends there.  So the binary's call is
+/// accepted only
+/// - where a function `f` the source follows returned on the path (`CExec::returns`), and
+///   its last call (`Returned::tail`) is one `f` made itself, not one a function it follows
+///   made, a call that returned (not one that does not return, nor one that may return
+///   twice), given no object of any frame (no argument points into one, no call it makes is
+///   given one: `Event::escaped`; a callee the source follows not one where the address of
+///   such an object was given away before), with nothing observable done after it until `f`
+///   returned: the same calls, volatile accesses, stores to world memory and to exposed
+///   objects, and exposed objects, at `f`'s return as just after the call.  So `f` may
+///   release its frame just before that call, and only the callee runs after the check;
+/// - where the binary has made every call of the source before that one and none after
+///   (`k`), every volatile access before it and none after, and the memory the handler
+///   sees (world memory as the source has it just before the call) is the same on both
+///   sides.  What the source does from that call on is then done by neither side: the
+///   program ends;
+/// - where `f`'s unit asks for the protector (`protector`: `Unknown` leaves the path
+///   inconclusive, `Off` is no such point);
+/// - where the path condition implies that the guard's bytes changed while `f` ran, before
+///   that call: in the source's memory as `f` was entered, they differ from those as one of
+///   the calls made in `f` before it saw them, or as they are just before it (a change the
+///   callee makes is seen only by a check after it, which `returned_abort` covers);
+/// - where `__stack_chk_fail` does not come back (`protector_handler`).
+///
+/// A binary that calls the handler where the guard may be intact, before a call that is not
+/// the last thing `f` does, or with anything else missing or extra, is not accepted here.
+#[allow(clippy::too_many_arguments)]
+fn followed_tail_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    name: &str,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+) -> R<Option<usize>> {
+    let mut found = None;
+    for r in cx.returns.iter().rev() {
+        let Some(t) = &r.tail else {
+            continue;
+        };
+        if t.event != k || t.volatile != m.vol_pos || t.event < r.entered || t.event > r.event {
+            continue;
+        }
+        let protector = protector(job.prog, job.image, r.fid);
+        if protector == Protector::Off {
+            continue;
+        }
+        let entry = guard_in(ctx, &r.entry.0, r.entry.1);
+        let before = guard_in(ctx, &t.writes, t.epoch);
+        let mut changed = differs(ctx, entry, before);
+        for ev in &cx.events[r.entered..k] {
+            let v = guard_in(ctx, &ev.writes, ev.epoch);
+            let ne = differs(ctx, entry, v);
+            changed = ctx.tm.or(changed, ne);
+        }
+        if ctx.implied(changed) {
+            found = Some((t, protector));
+            break;
+        }
+    }
+    let Some((t, protector)) = found else {
+        return Ok(None);
+    };
+    compare_world(
+        ctx,
+        job,
+        &t.writes,
+        t.epoch,
+        &t.exposed,
         m,
         "memory at the call of __stack_chk_fail",
         &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
