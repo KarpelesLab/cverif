@@ -1075,7 +1075,10 @@ compared wherever it lands, its bytes in the cell included.
 A local the loop's callees can see (a buffer handed to an iterator, an
 out-parameter filled on every iteration) is carried across the loop head
 as the same memory on both sides, at the place of the frame where the
-binary keeps it. A store `p[i]` through a pointer the function was given is
+binary keeps it; so is a local whose address a pointer of the source holds on one way into
+the loop and that the binary walks with a pointer of its own (`items = &classinfo; len = 1`
+on one way, the items of a tuple on the other, walked as `items + 4 * i - 4`), its place
+read off that pointer. A store `p[i]` through a pointer the function was given is
 in the object `p` points into whatever `i` is (C11 6.5.6p8), so it does not
 reach such a local even where the step starts with `i` unknown; and an
 unsigned count computed for pointer arithmetic (`n - 1 - i`) moves the

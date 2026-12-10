@@ -853,8 +853,9 @@ struct Cut {
     dyns: Vec<DynCut>,
     /// Locals whose address a location of the source held at some arrival, with the place of
     /// the frame a machine location paired with it held then (see `note_pointed`).
-    /// (with the machine location and the source location paired)
-    pointed: Vec<(ExposedLocal, usize, usize)>,
+    /// (with the machine location, the source location paired, and the candidate that paired
+    /// them: `Rel` or `Lin2` based on the source location)
+    pointed: Vec<(ExposedLocal, usize, usize, Cand)>,
     /// Registers that hold a stack address at some arrival and about which the relation says
     /// nothing: neither the code nor a callee may read them before the code writes them.
     stale: u16,
@@ -3802,17 +3803,36 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
         let Some((size, align, name)) = end.cx.object(base) else {
             continue;
         };
-        // (the machine location the explored path showed holding this one's value)
-        let at = cut.m_locs.iter().enumerate().find_map(|(mi, m)| {
-            if !m.cands.iter().any(|c| matches!(c, Cand::Rel(j, View::Same) if *j == i)) {
-                return None;
-            }
-            let v = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, m.place);
+        // (the machine location the explored path showed holding this one's value, or this
+        // one's value moved by a multiple of another source location and a constant: a
+        // pointer `items + 4 * i - 4` that walks the array `items` points to, where `items`
+        // is `&classinfo` on one way into the loop.  The place is what the machine location
+        // holds less the part the candidate adds, at this arrival.)
+        let at = (0..cut.m_locs.len()).find_map(|mi| {
+            let m = &cut.m_locs[mi];
+            let cand = m.cands.iter().find(|c| match c {
+                Cand::Rel(j, View::Same) => *j == i,
+                Cand::Lin2(_, _, _, Base::Loc(k), _) => *k == i,
+                _ => false,
+            });
+            let cand = cand?.clone();
+            let place = m.place;
+            let v = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, place);
+            let v = match &cand {
+                Cand::Lin2(j, view, a, _, dd) => {
+                    let w = ctx.tm.width(v);
+                    let x = apply_view(ctx, cvals[*j], *view, w)?;
+                    let s = ctx.tm.scale(x, *a);
+                    let s = ctx.tm.add(s, *dd);
+                    ctx.tm.sub(v, s)
+                }
+                _ => v,
+            };
             ctx.tm
                 .const_diff(v, sp0)
-                .map(|k| ((k as u32 as i32 as i64) - (d as u32 as i32 as i64), mi))
+                .map(|k| ((k as u32 as i32 as i64) - (d as u32 as i32 as i64), mi, cand))
         });
-        let Some((at, mi)) = at else { continue };
+        let Some((at, mi, cand)) = at else { continue };
         let clash = cut
             .exposed
             .iter()
@@ -3830,7 +3850,7 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("    pointed: source {i} at frame {at} by machine {mi}");
         }
-        cut.pointed.push((e, mi, i));
+        cut.pointed.push((e, mi, i, cand));
     }
 }
 
@@ -6631,7 +6651,15 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                 {
                     // (carried as visible to external code from now on, the machine location
                     // paired again: see `note_pointed`)
-                    let (e, mi, ci) = cut.pointed.remove(k);
+                    let (e, mi, ci, cand) = cut.pointed.remove(k);
+                    if let Cand::Lin2(..) = cand {
+                        // (the pointer that walks the array from the local's address: the
+                        // candidate that placed the local, which the arrivals that had it
+                        // elsewhere than the binary's frame refuted, given again)
+                        cut.m_locs[mi].cands.push(cand);
+                        expose_at_arrival(cut, job.regs[13], e);
+                        return Ok(());
+                    }
                     // (and every other location of the source that holds the same address
                     // here and that nothing ties to the binary either: the copy a function
                     // the source follows inline was passed, `needle` of `find_subbytes` for
