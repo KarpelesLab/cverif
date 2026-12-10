@@ -2172,6 +2172,24 @@ fn attempt_dirty(
                 });
                 changed = true;
             }
+            // (A pure call's value an arrival refuted, and a value an arrival showed may point
+            // into a local visible to external code: as in `loops::rounds`.  Kept, the
+            // segment from the cut went on starting from a relation an arrival had refuted,
+            // and proved what no execution reaching the cut need do.)
+            let dead = std::mem::take(&mut cut.fail_pures);
+            if !dead.is_empty() {
+                let mut k = 0;
+                cut.pures.retain(|_| {
+                    k += 1;
+                    !dead.contains(&(k - 1))
+                });
+                changed = true;
+            }
+            let dead = std::mem::take(&mut cut.fail_old);
+            if !dead.is_empty() {
+                cut.not_old.extend(dead);
+                changed = true;
+            }
             if std::mem::take(&mut cut.fail_pred) {
                 cut.pred = None;
                 changed = true;
@@ -2201,6 +2219,12 @@ fn attempt_dirty(
                 dirty[j + 1] = true;
             }
         }
+    }
+    // (Every refutation an arrival recorded was acted on above, and the segments it concerns
+    // run again: one still pending is a relation no execution was shown to keep, and no
+    // proof rests on it.)
+    if cuts.iter().any(|c| c.refuted() || !c.fail_old.is_empty()) {
+        return Err(fail("a refuted relation at a join point was not dropped"));
     }
     let mut proof = Proof { ..Proof::default() };
     for (s, r) in results.into_iter().enumerate() {

@@ -702,3 +702,24 @@ fn shift_amounts_and_masks_of_extended_bytes() {
 fn a_recursive_function_that_calls_another_callee() {
     case("selfmodel", &["f"], &["g", "h"]);
 }
+
+/// A binary that takes `strlen` once before a loop whose source calls it on every round, and
+/// a round past the reach of the exploration path by path changes the string.  The pure
+/// call's value the source would reuse at a cut point is refuted by that round's arrival, and
+/// is dropped from the relation (the induction's, and since this test the join cuts' as
+/// well, which kept it): the wrong binary is not proved.
+#[test]
+fn a_pure_value_refuted_at_a_join_is_not_assumed_after_it() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("joinpure", modular);
+        let f = find(&r, "f");
+        assert!(
+            f.status != Status::Proved,
+            "modular {modular}: the wrong binary of f is proved\n{}",
+            describe(&r)
+        );
+    }
+}
