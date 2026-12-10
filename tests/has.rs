@@ -574,6 +574,112 @@ fn readings_the_image_refutes() {
     }
 }
 
+/// The same refutation where the image does not record the units' options (clang records
+/// its version only) and cverif's command line says how they were built (`--options
+/// -std=c99`: a fact about the build, as the records are): a strict ISO mode, so the
+/// reading where `_Static_assert` is a call of `static_assert` is refuted by `a`, whose code
+/// would make that call first thing, and, the same compiler with the same options
+/// answering alike, in `refute_b.c`'s unit too, where only an inlined function shows it.
+/// Where nothing says the mode (no `--options`), or where it is a GNU one (`-std=gnu99`:
+/// the compiler may know names the standard does not reserve), nothing is refuted.  Mutants:
+/// an image that defines `static_assert` (the reading is not refuted, and the binary, which
+/// does not call it, is not proved), and a binary that adds 2 where the source adds 1.
+#[test]
+fn readings_the_command_line_refutes() {
+    if Command::new("clang").arg("--version").output().is_err()
+        || Command::new("arm-none-eabi-ld").arg("--version").output().is_err()
+    {
+        eprintln!("skipping: no clang or arm-none-eabi-ld");
+        return;
+    }
+    let object = |src: &Path| {
+        let obj = unique("o");
+        let out = cc_cache::output(
+            Command::new("clang")
+                .args([
+                    "--target=armv6m-none-eabi",
+                    "-mthumb",
+                    "-mcpu=cortex-m0plus",
+                    "-g",
+                    "-std=c99",
+                ])
+                .args(["-Os", "-c"])
+                .arg(src)
+                .arg("-o")
+                .arg(&obj),
+        )
+        .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        obj
+    };
+    let link = |objs: &[&PathBuf]| {
+        let out = unique("o");
+        let r = Command::new("arm-none-eabi-ld")
+            .arg("-r")
+            .arg("-o")
+            .arg(&out)
+            .args(objs)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        out
+    };
+    let run = |obj: &Path, srcs: &[PathBuf], options: Option<&[&str]>| {
+        let image = Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.command_line = options.map(|o| o.iter().map(|o| o.to_string()).collect());
+        let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = 2;
+        verify(&prog, &image, &opts)
+    };
+    let status = |r: &Report, n: &str| r.funcs.iter().find(|f| f.name == n).map(|f| f.status.clone());
+    let not_sure = |s: Option<Status>| matches!(s, Some(Status::Inconclusive(w) | Status::Unsupported(w)) if w.contains("not_sure"));
+    let c99: &[&str] = &["-Os", "-std=c99"];
+    let (a, b) = (corpus("refute_a.c"), corpus("refute_b.c"));
+    let (oa, ob) = (object(&a), object(&b));
+    let both = link(&[&oa, &ob]);
+    let srcs = [a.clone(), b.clone()];
+    // Nothing says how the units were built: not refuted.
+    let r = run(&both, &srcs, None);
+    assert!(not_sure(status(&r, "a")), "no options: {}", describe(&r));
+    // A GNU mode: not refuted.
+    let r = run(&both, &srcs, Some(&["-Os", "-std=gnu99"]));
+    assert!(not_sure(status(&r, "a")), "gnu99: {}", describe(&r));
+    // Strict C99, as cverif is told: refuted in both units.
+    let r = run(&both, &srcs, Some(c99));
+    assert_eq!(status(&r, "a"), Some(Status::Proved), "c99: {}", describe(&r));
+    assert_eq!(status(&r, "b"), Some(Status::Proved), "c99: {}", describe(&r));
+    // (Alone, b's unit shows no call: nothing refutes the reading there.)
+    let r = run(&ob, std::slice::from_ref(&b), Some(c99));
+    assert!(not_sure(status(&r, "b")), "b alone: {}", describe(&r));
+    // Mutant: an image that defines static_assert.
+    let def = unique("c");
+    std::fs::write(
+        &def,
+        "int hits;\nint static_assert(int c, const char *m) { hits += c + (m != 0); return c; }\n",
+    )
+    .unwrap();
+    let od = object(&def);
+    let with = link(&[&oa, &od]);
+    let r = run(&with, &[a.clone(), def.clone()], Some(c99));
+    assert!(not_sure(status(&r, "a")), "static_assert defined: {}", describe(&r));
+    // Mutant: a binary that computes something else.
+    let wrong = unique("c");
+    std::fs::write(&wrong, "int a(int x) { return x + 2; }\n").unwrap();
+    let ow = object(&wrong);
+    let r = run(&ow, std::slice::from_ref(&a), Some(c99));
+    assert!(
+        matches!(status(&r, "a"), Some(Status::Mismatch(_))),
+        "x + 2: {}",
+        describe(&r)
+    );
+    for f in [oa, ob, od, ow, both, with, def, wrong] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 /// Issue #119: a sanitizer is on only where the unit was built with `-fsanitize=`, which a
 /// unit's recorded options show.  Where they are recorded and name none,
 /// `__has_feature(memory_sanitizer)` is 0 (trezor-crypto's memzero is PROVED, and the

@@ -100,9 +100,13 @@ read: [strict aliasing](how-it-works.md#strict-aliasing) and
   `__STRICT_ANSI__`, as newlib's headers do, is read both ways, and most functions
   depend on more answers than cverif reads them under). The command line given is
   a fact about the build, as records are: it also says that signed overflow is
-  undefined (no `-fwrapv`). It does not settle strict aliasing for clang (that
+  undefined (no `-fwrapv`), and that the units were built in a strict ISO mode, where
+  the reading of newlib's `<sys/cdefs.h>` that makes `_Static_assert` a call of
+  `static_assert` is refuted by the image (see
+  [readings the image refutes](usage.md)), as in the GCC builds whose units record
+  `-std=c99`. It does not settle strict aliasing for clang (that
   `-Os` turns it on is a compiler's default, taken for GCC only): a function whose
-  proof relied on it is verified again with `-fno-strict-aliasing`, and some thirty
+  proof relied on it is verified again with `-fno-strict-aliasing`, and some twenty
   functions the clang build compiles relying on strict aliasing are not_sure. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
   has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
   compiler); a fortified copy or fill (`__memcpy_chk`) where the source makes

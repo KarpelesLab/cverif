@@ -261,7 +261,7 @@ impl Options {
             v.push((
                 "options".to_string(),
                 format!(
-                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does), and what it means where it says: no -fwrapv, the type of unsuffixed floating constants, -ffp-contract= where named, strict aliasing where named or, in units GCC built, at -O2, -O3 or -Os (see source read as)",
+                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does), and what it means where it says: no -fwrapv, the type of unsuffixed floating constants, -ffp-contract= where named, strict aliasing where named or, in units GCC built, at -O2, -O3 or -Os (see source read as), and, where it names a strict ISO mode (-std=c99, not -std=gnu99), that a call of a name the standard leaves to the program is made as a call: a reading of an answer only the compiler knows under which a function the image has would call, first thing, a function the image lacks is not the build, in any unit the same compiler built with the same options",
                     cl.join(" ")
                 ),
             ));
@@ -407,6 +407,25 @@ fn given_contract(unit: Option<FpContract>, opts: &Options, target: &target::Tar
 /// strict ISO mode.
 fn iso_recorded(t: &target::Target) -> Option<u32> {
     (t.std_known && t.strict_ansi_known && t.strict_ansi).then_some(t.stdc_version.unwrap_or(0))
+}
+
+/// The `__STDC_VERSION__` (0 for C90) of a unit built in a strict ISO mode, with where that
+/// was read: the unit's own records (`recorded`), else what cverif was told of it (`told`:
+/// `--options`, its compilation database entry, `-std=` given to cverif), which is a fact
+/// about the build as the records are.  What cverif was told is taken only where the records
+/// say nothing against it: neither another standard nor a GNU mode.
+fn iso_known(recorded: &target::Target, told: &target::Target) -> Option<(u32, FactSource)> {
+    if recorded.std_known && recorded.strict_ansi_known {
+        return iso_recorded(recorded).map(|v| (v, FactSource::Recorded));
+    }
+    let v = iso_recorded(told)?;
+    if recorded.std_known && recorded.stdc_version.unwrap_or(0) != v {
+        return None;
+    }
+    if recorded.strict_ansi_known && !recorded.strict_ansi {
+        return None;
+    }
+    Some((v, FactSource::CommandLine))
 }
 
 /// What a unit's options say about the meaning of its source beyond the predefined macros:
@@ -657,7 +676,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
-            iso: iso_recorded(&opts.target),
+            iso: iso_recorded(&opts.target).map(|v| (v, FactSource::Recorded)),
         })
     };
     let (name_owned, opts_owned) = (name.to_string(), opts.clone());
@@ -844,17 +863,35 @@ fn parse_units_collect(
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
-            iso: iso_recorded(&recorded),
+            iso: iso_known(&recorded, &target),
             facts,
         })
     };
     // (Units whose producer records their options, the same: the same compiler with the same
-    // options answered the queries of each alike.)
+    // options answered the queries of each alike.  A unit whose producer records the
+    // compiler but not its options, with the command line cverif was told it was built with
+    // (its compilation database entry, else `--options`, with what else cverif was told of
+    // its language), is grouped by those: a command line given to cverif is a fact about
+    // the build, as the records are.)
     let groups: Vec<Option<String>> = (paths.iter())
         .map(|p| {
-            target::unit_producer(&opts.units, p)
-                .filter(|s| s.contains(" -"))
-                .map(String::from)
+            let producer = target::unit_producer(&opts.units, p)?;
+            if producer.contains(" -") {
+                return Some(producer.to_string());
+            }
+            let unit = (opts.per_file.iter()).find(|(q, _)| q == p).map_or(&none, |(_, u)| u);
+            let cl = unit.command_line.as_ref().or(opts.command_line.as_ref())?;
+            Some(format!(
+                "{producer}\n{cl:?}\n{:?}",
+                (
+                    opts.std,
+                    opts.strict_ansi,
+                    opts.hosted,
+                    unit.std,
+                    unit.strict_ansi,
+                    unit.hosted
+                )
+            ))
         })
         .collect();
     let names = opts.image_names.clone();
@@ -1151,9 +1188,10 @@ struct Pre {
     /// See `lex::Preprocessor::derived` and `weak_names`.
     derived: std::collections::HashMap<usize, (String, lex::Dep)>,
     weak_names: std::collections::HashSet<String>,
-    /// The unit's `__STDC_VERSION__` (0 for C90) where its own records say it was built in a
-    /// strict ISO mode (`-std=c99`, not `-std=gnu99`): see `readings::missing_call`.
-    iso: Option<u32>,
+    /// The unit's `__STDC_VERSION__` (0 for C90) where its own records, or what cverif was
+    /// told of it, say it was built in a strict ISO mode (`-std=c99`, not `-std=gnu99`), with
+    /// which of the two said so: see `readings::missing_call`.
+    iso: Option<(u32, FactSource)>,
     /// What is known of the unit's compiler beyond its records (see `GccFacts`).
     facts: GccFacts,
 }

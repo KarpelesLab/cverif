@@ -53,9 +53,10 @@
 //! - A reading the image's bytes refute is not verified (see `missing_call` and `finish`):
 //!   one where a function whose code the image has would call, first thing, a function the
 //!   image neither defines nor refers to (the link would have failed).  The same compiler
-//!   with the same recorded options answers the queries alike in every unit it builds, so
-//!   the answers a refuted reading gives are refuted in each of them.  Nothing else refutes
-//!   a reading: what a compiler would accept or reject is compiler knowledge.
+//!   with the same options (recorded, or the command line cverif was told the unit was
+//!   built with) answers the queries alike in every unit it builds, so the answers a
+//!   refuted reading gives are refuted in each of them.  Nothing else refutes a reading:
+//!   what a compiler would accept or reject is compiler knowledge.
 
 use super::ast::{Program, Reading, ReadingCaller};
 use super::lex::{Atoms, DEP_MANY, Dep, Tok};
@@ -688,9 +689,10 @@ fn native_of(atoms: &Atoms, pre: &Pre, dep: Dep, flips: Dep) -> Option<BTreeMap<
 /// - the callee has no declaration of its own in the unit (only the implicit one of the
 ///   call: no attribute says it is pure, weak or anything else), is not named by a
 ///   `#pragma weak`, and is no name the compiler may know a meaning of, which it could
-///   expand in place: the unit's own records (its debug information, never what cverif was
-///   told) say it was built in a strict ISO mode (`-std=c99`, not `-std=gnu99`) of a
-///   standard before C23, and the name is not one that standard reserves or gives a
+///   expand in place: the unit's own records (its debug information), or where they do not
+///   say, the command line cverif was told it was built with (`--options`, its compilation
+///   database entry: a fact about the build, as the records are), say it was built in a
+///   strict ISO mode (`-std=c99`, not `-std=gnu99`) of a standard before C23, and the name is not one that standard reserves or gives a
 ///   meaning (`reserved_by_standard`: its library's names and their future directions,
 ///   names that begin with an underscore).  No table of what a compiler knows is consulted.
 ///
@@ -702,7 +704,8 @@ fn native_of(atoms: &Atoms, pre: &Pre, dep: Dep, flips: Dep) -> Option<BTreeMap<
 /// link then needs.  (The call's implicit declaration is C90's, an extension in C99 and
 /// later that gives the name no other meaning; GCC and clang document that their built-in
 /// forms of names outside the ISO standard are off in the strict modes, which is what the
-/// standard asks.)  A unit of a GNU mode, or of a mode not recorded, refutes nothing.
+/// standard asks.)  A unit of a GNU mode, or of a mode neither recorded nor given, refutes
+/// nothing.
 fn missing_call(prog: &Program, v: &View, pre: &Pre, image: &ImageNames) -> Option<(Rc<str>, String)> {
     use super::ast::{BinOp, EK, Expr, OpKind, Term};
     fn constant(e: &Expr) -> Option<i128> {
@@ -744,9 +747,9 @@ fn missing_call(prog: &Program, v: &View, pre: &Pre, image: &ImageNames) -> Opti
             _ => false,
         }
     }
-    // Only in a unit the image records was built in a strict ISO mode of a standard before
-    // C23 (see the comment above).
-    let stdc = pre.iso.filter(|&v| v < 202311)?;
+    // Only in a unit the image records, or cverif was told, was built in a strict ISO mode
+    // of a standard before C23 (see the comment above).
+    let (stdc, _) = pre.iso.filter(|&(v, _)| v < 202311)?;
     let known = |g: &str| {
         image.defined.contains(g)
             || image.referenced.contains(g)
@@ -1228,9 +1231,9 @@ impl Refutations {
 }
 
 /// Drop from every unit the readings the image refutes (see `missing_call`): those of the
-/// unit itself, and those of every unit its compiler built with the same recorded options
-/// (`groups`: per unit, its producer where it records its options), which answers the
-/// queries alike; and, of what no reading left could not be read, the failures.
+/// unit itself, and those of every unit its compiler built with the same options (`groups`:
+/// per unit, its producer where it records its options, else its producer with the command
+/// line cverif was told it was built with), which answers the queries alike; and, of what no reading left could not be read, the failures.
 pub(super) fn finish(explored: &mut [Explored], groups: &[Option<String>]) {
     // (The answers of refuted readings, per group; a unit without a group only its own.)
     let mut refuted: Vec<(Option<String>, usize, Answers, String)> = Vec::new();

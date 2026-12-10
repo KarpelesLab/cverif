@@ -296,13 +296,17 @@ is not verified. The evidence is the image's own bytes: in that reading, a funct
 code the image has (one with external linkage, not weak, whose symbol the image has) would
 call, as the first thing it does, a function the image neither defines nor refers to (an
 undefined symbol of an object file), with constant operands, and declared only by the call
-itself. The compiler had to emit that call, and the link could not have succeeded.
+itself, in a unit built in a strict ISO mode of a standard before C23 (`-std=c99`, not
+`-std=gnu99`, as its debug information records or, where it does not, as `--options` or a
+compilation database entry tells cverif), and the name is not one that standard reserves.
+The compiler had to emit that call, and the link could not have succeeded.
 (newlib's `<sys/cdefs.h>` in a C99 unit turns `_Static_assert` into a call of
 `static_assert` where `__has_extension(c_static_assert)` is 0 and
 `__has_extension(cxx_static_assert)` nonzero: MicroPython's `MP_STATIC_ASSERT` at the top
 of a function shows that this was not how it was built.) The same compiler with the same
-options (units whose debug information records the same producer, options included)
-answers the queries alike, so the answers of a refuted reading are refuted in every such
+options (units whose debug information records the same producer, options included, or
+the same producer and, where it records no options, the same command line cverif was told
+they were built with) answers the queries alike, so the answers of a refuted reading are refuted in every such
 unit. Where the call is not certain (a branch, a call or anything before it, a name the
 compiler may know as a built-in, a declaration of the callee, a `#pragma weak`), nothing is
 refuted; nothing else refutes a reading.
