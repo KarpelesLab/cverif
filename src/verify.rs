@@ -3230,6 +3230,7 @@ fn match_value(
             // after an allocation whose size the path determines)
             let rel = ctx.tm.sub(bb, sp0);
             let Some(d) = ctx.unique_value(rel) else {
+                UNPLACED.with(|u| u.set(true));
                 return Err(Stop::Unsupported(format!(
                     "{what}: source passes the address of local {name}, binary passes {} which is not a fixed stack slot",
                     ctx.tm.show(b)
@@ -8383,11 +8384,19 @@ fn time_limited(r: &mut FuncReport, mismatch: bool) {
 
 /// Verify a function: see `verify_contracted`, and below for the stack pointer's low bits.
 fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let was = UNPLACED.with(|u| u.replace(false));
     let first = verify_contracted(prog, image, env, fid, opts);
-    if !matches!(
-        first.report.status,
-        Status::Mismatch(_) | Status::Inconclusive(_) | Status::Unsupported(_)
-    ) || opts.sp_phase.is_some()
+    // (A `BOUNDED` first verdict too where a call's argument was the address of a local that
+    // the binary placed by rounding (`UNPLACED`): comparing the calls then failed, and
+    // following the callees instead ran out of budget.  Which functions are split decides
+    // what can be proved, never whether a proof holds.)
+    let unplaced = UNPLACED.with(|u| u.replace(was)) && matches!(first.report.status, Status::Bounded(_));
+    if !(unplaced
+        || matches!(
+            first.report.status,
+            Status::Mismatch(_) | Status::Inconclusive(_) | Status::Unsupported(_)
+        ))
+        || opts.sp_phase.is_some()
         || opts.dump != 0
     {
         return first;
@@ -8445,8 +8454,10 @@ fn verify_aligned(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
         }
         if !proved {
             // (A case not proved gives the verdict: a difference, or an open question,
-            // which the first verdict, found without the cases, does not settle either.)
-            out = Some(o);
+            // which the first verdict, found without the cases, does not settle either.
+            // Where that was `BOUNDED`, it stands unless a case differs: what it explored
+            // covers every case.)
+            out = (!unplaced || matches!(o.report.status, Status::Mismatch(_))).then_some(o);
             break;
         }
         out.get_or_insert(o);
@@ -9571,6 +9582,9 @@ thread_local! {
     /// Where the binary was (the address of its call) when it last called a function where
     /// the source was doing something else (see `verify_following_once`).
     static PARTED_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The binary passed the address of a local at a place in the frame that depends on the
+    /// stack pointer's value, since this was last cleared (see `verify_aligned`).
+    static UNPLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The attempt that follows every callee, after callees followed one after the other all

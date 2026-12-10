@@ -2214,6 +2214,49 @@ fn locals_realigned_at_run_time() {
     }
 }
 
+/// cverif issue #135 (Trezor Safe 3 bootloader: `curve25519_recip`,
+/// `curve25519_pow_two252m3`, `curve25519_pow_two5mtwo0_two250mtwo0`): locals aligned on 16
+/// bytes given to a callee too large to follow within the budget.  Comparing the calls as
+/// calls needs the place of the locals, which depends on the stack pointer's low bits;
+/// following the callees instead ran out of budget, and the function was BOUNDED without
+/// being verified for each value of those bits.  Proved now; the mutants (the input passed
+/// where the source passes a local, the other local written) are not.
+#[test]
+fn locals_realigned_given_to_a_callee_too_large_to_follow() {
+    let src = corpus("realign_follow.c");
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let run = |m: &str| {
+            let image = build(cc, &src, &["-Os", &format!("-DMUTANT={m}")]);
+            let srcs = [src.clone()];
+            let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+            let mut opts = Options::default();
+            // (A budget that following the callee three times exceeds, and comparing its
+            // calls does not.)
+            opts.work_limit = 10_000;
+            opts.jobs = 2;
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
+        };
+        let r = run("0");
+        assert_eq!(func(&r, "fe_pow").status, Status::Proved, "{what}\n{}", describe(&r));
+        // (Not proved: a call whose argument differs is followed in each case, which runs
+        // out of budget as before.)
+        for m in ["1", "2"] {
+            let r = run(m);
+            assert!(
+                matches!(func(&r, "fe_pow").status, Status::Mismatch(_) | Status::Bounded(_)),
+                "{what} mutant {m}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// No object wraps around the end of the address space or ends with its last byte:
 /// `memcpy` and `memset` written as loops that compare the pointer with the end of the
 /// block, checked against the C library's contract, are not given a block at 0xffffffff
