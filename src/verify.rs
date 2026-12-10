@@ -6226,6 +6226,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    cx.search_split = job.ct.is_none();
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();
     cx.modular = job.modular;
@@ -7462,6 +7463,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // not compute it (see `c::callers`).
                     Some(_) if (job.opaque_names.get(name.as_str())).is_some_and(|&f| job.unused_result(f)) => {
                         (None, None)
+                    }
+                    // A pointer into what the call searched: the binary's pointer plus the
+                    // source's offset (see `CExec::searched_at`).  (The argument the binary
+                    // passed in r0, which `match_call` proved to be the source's.)
+                    Some(_) if let Some((0, o)) = ev.ret_at => {
+                        if call_locs(ctx, ev, job.call_map.borrow().as_ref()).first() != Some(&Some(ArgLoc::Reg(0))) {
+                            return Err(Stop::Unsupported(format!(
+                                "the pointer {name} searches is not passed in r0"
+                            )));
+                        }
+                        (Some(ctx.tm.add(m.regs[0], o)), None)
                     }
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {

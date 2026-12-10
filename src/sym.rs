@@ -4344,6 +4344,10 @@ pub struct Event {
     /// The source gave the call a meaning of the C library (its value, what it writes, that
     /// it does not return): the binary's call rests on the code it reaches doing that.
     pub library: bool,
+    /// The value returned is a pointer into the bytes an argument points to: (the argument,
+    /// the offset `o`), `ret` being that argument plus `o` (see `CExec::searched_at`).  The
+    /// binary's value is the argument it passed plus `o`.
+    pub(crate) ret_at: Option<(usize, T)>,
     /// How many conditions `Ctx::ub` held when the source made the call: those it holds
     /// before the call, and only those, are the source's conditions of definedness up to it
     /// (see `Ctx::ub_held`).

@@ -4205,6 +4205,11 @@ pub struct CExec<'a> {
     pub rt_ended: Vec<(usize, usize)>,
     /// The path ended by running off the end of a `naked` function.
     pub fell_off: bool,
+    /// A call of the library's `strchr`, `strrchr` or `memchr` is given its two outcomes as
+    /// two paths (see `searched_at`).  Not in a constant-time check, where which outcome
+    /// the call has is a decision on what it read, made by the binary's branch on its value:
+    /// with the outcomes on paths of their own, that branch would be on no unknown.
+    pub(crate) search_split: bool,
     /// Such calls made from activations still running: (index of the event, depth).
     rt_open: Vec<(usize, usize)>,
     /// After such a call the path reads (`false`) or writes (`true`) a volatile local.
@@ -5128,6 +5133,7 @@ impl<'a> CExec<'a> {
             declassified: Vec::new(),
             rt_ended: Vec::new(),
             fell_off: false,
+            search_split: true,
             rt_open: Vec::new(),
             rt_volatile: Vec::new(),
             rt_model: std::rc::Rc::from([]),
@@ -7896,6 +7902,7 @@ impl<'a> CExec<'a> {
                         range: None,
                         fill: None,
                         library: false,
+                        ret_at: None,
                         ub_len: ctx.ub.len(),
                     });
                     ret.map(|r| r.0)
@@ -7952,6 +7959,7 @@ impl<'a> CExec<'a> {
                 range: None,
                 fill: None,
                 library: false,
+                ret_at: None,
                 ub_len: ctx.ub.len(),
             });
             ret.map(|r| r.0)
@@ -9297,6 +9305,22 @@ impl<'a> CExec<'a> {
         if noreturn {
             return Err(Stop::Halt);
         }
+        // The C library's searches return a null pointer or a pointer into what they search
+        // (see `searched_at`).
+        let r = match r {
+            Some(r)
+                if pure.is_some()
+                    && again.is_none()
+                    && self.search_split
+                    && matches!((&*f.name, pure_args.len()), ("strchr" | "strrchr", 2) | ("memchr", 3))
+                    && matches!(p.ty(ret_ty), Type::Ptr(_))
+                    && ctx.tm.width(r) == 32
+                    && pure_args.iter().all(|&v| ctx.tm.width(v) == 32) =>
+            {
+                Some(self.searched_at(ctx, &f.name, args, &pure_args)?)
+            }
+            r => r,
+        };
         if let (Some(dest), Some(r)) = (returns_dest, r)
             && ctx.tm.width(r) == 32
         {
@@ -9766,6 +9790,83 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// The value of the call of the C library's `strchr(s, c)`, `strrchr(s, c)` or `memchr(s,
+    /// c, n)` (`name`, arguments `args`, values `vals`) just made, the last event: a null
+    /// pointer, or `s + o` for an unknown offset `o`, the two cases taken as two paths.  The
+    /// event's value becomes that term (`Event::ret_at`: the binary's value is the pointer
+    /// it passed plus the same `o`).  On the second path `o` is the offset of a byte equal to
+    /// `c` converted to a character (its low byte), below `n` for `memchr` and within the
+    /// array `s` designates where that is known for the string searches (`array_extent`, as
+    /// for `strlen`), and at most `PTRDIFF_MAX - 1`, and `s + o` is not null; on the first,
+    /// `c`'s low byte is not zero for the string searches.
+    ///
+    /// Sound: C11 7.24.5.1, 7.24.5.2 and 7.24.5.5 say each returns a pointer to the character
+    /// it located (the terminating null being part of the string, so a search for it finds
+    /// it), or a null pointer where there is none.  The located character is one of the `n`
+    /// characters of the object `memchr` is given, and one of the string's (with its
+    /// terminator) for the others, which lies in the object `s` points into; no object is
+    /// larger than `PTRDIFF_MAX` bytes (as for `strlen`); the routines write nothing, so the
+    /// byte at `s + o` is read in memory as it is now.  Every value the call can return is
+    /// one of the two cases with some value of `o`, so the two paths cover every execution.
+    /// The call is given this meaning only where the source gives it the library's (`pure`,
+    /// a hosted program's call of a function it does not define): the event is then the
+    /// library's (`Event::library`), and a result rests on the routine's code in the image
+    /// doing what the library's does (`verify::unproved_library`).  The binary passes its own
+    /// pointer, which the comparison of the call's arguments proves to be the source's (or
+    /// the binary's place of the same local), so `o` past it is the same byte.
+    ///
+    /// The point: the pointer is then seen to lie in what was searched.  A store through it
+    /// into a local is a store into that local, not anywhere in memory of the world: GCC
+    /// knows it points into its first argument and keeps a value it loaded from elsewhere
+    /// across such a store.
+    fn searched_at(&mut self, ctx: &mut Ctx, name: &str, args: &[Expr], vals: &[T]) -> R<T> {
+        let k = self.events.len() - 1;
+        let zero = ctx.tm.konst(32, 0);
+        let byte = ctx.tm.trunc(vals[1], 8);
+        let zb = ctx.tm.konst(8, 0);
+        let string = name != "memchr";
+        let found = ctx.event_sym(&format!("ret{k}:{name}.found"), 1);
+        if !ctx.branch(found)? {
+            if string {
+                let not_terminator = ctx.tm.ne(byte, zb);
+                ctx.assume(not_terminator)?;
+            }
+            if let Some(ev) = self.events.last_mut() {
+                ev.ret = Some((zero, false));
+            }
+            return Ok(zero);
+        }
+        // (Named as the call's result, which exists from the call on: see `Ctx::young`.)
+        let o = ctx.event_sym(&format!("ret{k}:{name}.at"), 32);
+        let r = ctx.tm.add(vals[0], o);
+        let most = ctx.tm.konst(32, i32::MAX as u64 - 1);
+        let ok = ctx.tm.ule(o, most);
+        ctx.assume(ok)?;
+        // (A pointer to a byte of an object is not a null pointer: C11 6.3.2.3p3.)
+        let not_null = ctx.tm.ne(r, zero);
+        ctx.assume(not_null)?;
+        if string {
+            if let Some(n) = args.first().and_then(|a| self.array_extent(a)).filter(|&n| n > 0) {
+                let most = ctx.tm.konst(32, n as u64 - 1);
+                let ok = ctx.tm.ule(o, most);
+                ctx.assume(ok)?;
+            }
+        } else {
+            let ok = ctx.tm.ult(o, vals[2]);
+            ctx.assume(ok)?;
+        }
+        let loads = self.loads;
+        let b = self.read(ctx, r, 1);
+        self.loads = loads;
+        let is_c = ctx.tm.eq(b, byte);
+        ctx.assume(is_c)?;
+        if let Some(ev) = self.events.last_mut() {
+            ev.ret = Some((r, false));
+            ev.ret_at = Some((0, o));
+        }
+        Ok(r)
+    }
+
     /// The size of the array the argument `e` of a string function designates, when it is a
     /// whole array: a variable, or a member of a structure that another member follows (a
     /// trailing array may be used as a flexible one, which GCC allows for).
@@ -10053,6 +10154,7 @@ impl<'a> CExec<'a> {
             range: range.filter(|_| !keeps_world),
             fill: fill.filter(|_| !keeps_world),
             library: std::mem::take(&mut self.pending_library),
+            ret_at: None,
             ub_len: ctx.ub.len(),
         });
         if !keeps_world {

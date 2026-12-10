@@ -3949,6 +3949,74 @@ fn strchr_on_a_local_buffer_the_source_knows() {
     }
 }
 
+/// A store through the pointer `strchr`, `memchr` or `strrchr` returns lands in what was
+/// searched, which the compilers know: GCC keeps a byte it loaded from a parameter, or a
+/// global it loaded, in a register across the store, where the source reads it again.  The
+/// result is a null pointer or a pointer into the searched bytes (resting on the routine's
+/// code, verified as the library's), so each function is proved with each compiler.  A store
+/// one byte off, a store when nothing was found, a byte of the searched local kept across the
+/// store, or a search of another string are differences.
+#[test]
+fn stores_through_a_search_result_stay_in_what_was_searched() {
+    let src = corpus("strchr_result.c");
+    const FUNCS: [&str; 5] = ["cut_at_colon", "cut_line", "cut_block", "cut_last", "cut_first"];
+    for cc in ALL {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for f in FUNCS {
+                assert_eq!(
+                    func(&r, f).status,
+                    Status::Proved,
+                    "{f} {} {:?} {opt}\n{}",
+                    cc.name,
+                    cc.flags,
+                    describe(&r)
+                );
+            }
+        }
+    }
+    if !have(&GCC_M3) {
+        return;
+    }
+    type Edit = fn(&str) -> String;
+    let mutants: [(&str, Edit); 6] = [
+        // The store one byte past the colon found.
+        ("cut_at_colon", |t| {
+            replace_nth(t, "strb\tr3, [r0]", "strb\tr3, [r0, #1]", 0)
+        }),
+        // The search of the parameter, not of the local.
+        ("cut_at_colon", |t| {
+            replace_nth(t, "movs\tr1, #58\n\tmov\tr0, sp", "movs\tr1, #58\n\tmov\tr0, r4", 0)
+        }),
+        // A store at the null pointer where no comma was found.
+        ("cut_line", |t| replace_nth(t, "\tcbz\tr0, .L", "\t@cbz\tr0, .L", 0)),
+        // The store one byte before the semicolon found.
+        ("cut_block", |t| {
+            replace_nth(t, "strb\tr3, [r0]", "strb\tr3, [r0, #-1]", 0)
+        }),
+        ("cut_last", |t| {
+            replace_nth(t, "strb\tr3, [r0]", "strb\tr3, [r0, #1]", 0)
+        }),
+        // The first byte of the local kept across a store that may be to it.
+        ("cut_first", |t| replace_nth(t, "ldrb\tr2, [sp]", "mov\tr2, r4", 0)),
+    ];
+    for (n, (f, edit)) in mutants.iter().enumerate() {
+        let r = check(
+            &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, f, edit)),
+            &src,
+        );
+        assert!(
+            matches!(func(&r, f).status, Status::Mismatch(_)),
+            "mutant {n} of {f}\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// A handler that looks its coin up in a table the program defines through a `static inline`
 /// helper the binary inlines, whose loop returns early on error, with many paths after the
 /// lookup (issue #69).  The attempts at a proof by induction from a whole path have too many
