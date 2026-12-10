@@ -861,3 +861,18 @@ fn a_constant_time_claim_under_one_source_reading_is_not_one_for_callers() {
         caller_not_established(&r, modular);
     }
 }
+
+/// The checks of the callees given secrets stop after 64 rounds: what was not settled then
+/// is not established, and that includes a check that took a callee to store nothing
+/// secret behind its pointer parameter when the callee's latest check says it does (it kept
+/// "constant time", and `f`, which indexes a table with what `h1` stored, was PROVED).
+#[test]
+fn a_check_left_out_of_date_by_the_round_cap_is_not_established() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check_marked("ctcap", modular);
+        caller_not_established(&r, modular);
+    }
+}

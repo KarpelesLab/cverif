@@ -1466,13 +1466,13 @@ pub(super) fn ct_auto(
                 }
             }
         }
-        let changed: HashSet<&String> = (more_params.iter())
+        let changed: HashSet<String> = (more_params.iter())
             .filter(|(n, p)| dparams.get(*n) != Some(*p))
-            .map(|(n, _)| n)
+            .map(|(n, _)| n.clone())
             .chain(
                 (more_ext.iter())
                     .filter(|(n, e)| dext.get(*n) != Some(*e))
-                    .map(|(n, _)| n),
+                    .map(|(n, _)| n.clone()),
             )
             .collect();
         // The words the others write behind their pointer parameters on every path that
@@ -1575,9 +1575,44 @@ pub(super) fn ct_auto(
         };
         rounds += 1;
         if rounds > ROUNDS {
+            // Not settled: every check the next round would have made again (`again`: one
+            // that took a callee clean whose check now says it leaves secrets in memory or
+            // behind a pointer parameter, `changed`, ...; `grow`: a function to check for
+            // more than it was), and every check that took what one of those says of itself
+            // (its callers', in turn).  Their claims rest on checks that are out of date.
+            // (Only the callees' claims were followed, through `needs`, and a caller that
+            // took a callee clean whose last check found it stores the secret behind its
+            // pointer parameter, `dirty_params`, kept "constant time" while it indexed a
+            // table with what the callee stored.)
+            let mut stale: HashSet<String> = grow.iter().cloned().collect();
+            stale.extend(again.iter().map(|&i| base(&outs[i].report.name).to_string()));
+            loop {
+                let mut grew = false;
+                for o in outs.iter() {
+                    let Some(c) = &o.report.constant_time else { continue };
+                    let n = base(&o.report.name);
+                    if stale.contains(n) {
+                        continue;
+                    }
+                    let took = |x: &String| stale.contains(x.as_str());
+                    if c.assumed_clean.iter().any(took)
+                        || c.assumed_public_return.iter().any(took)
+                        || c.assumed_written.iter().any(took)
+                        || c.needs.iter().any(|(x, _)| took(x))
+                        || c.rests_on.iter().any(|(x, _)| took(x))
+                    {
+                        stale.insert(n.to_string());
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
             for o in outs.iter_mut() {
                 let Some(c) = &mut o.report.constant_time else { continue };
-                let open = c.assumed_clean.iter().any(|n| more.contains(n))
+                let open = stale.contains(base(&o.report.name))
+                    || c.assumed_clean.iter().any(|n| more.contains(n) || changed.contains(n))
                     || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
                     || c.assumed_written.iter().any(|n| changed_wr.contains(n))
                     || (c.needs.iter()).any(|(n, d)| !cur.marked(n).is_some_and(|h| h.covers(d)));
