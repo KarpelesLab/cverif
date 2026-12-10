@@ -1238,33 +1238,40 @@ fn mutate(image: &mut cverif::image::Image, name: &str) {
     panic!("no instruction of {name} to make wrong");
 }
 
-/// newlib's `memcpy`, `memmove`, `memset` and `strlen` (`-lc`) for ARMv6-M, ARMv7-M, ARMv7E-M
-/// and ARMv8-M Mainline (the multilibs of the installed toolchain: the assembly routines
-/// copying 64 bytes at a time, testing a word or a doubleword of a string with the
-/// `(x - 0x01010101) & ~x & 0x80808080` trick or UADD8 / SEL, and the C ones a word at a
-/// time where the blocks are aligned) are proved to meet their contracts by their code
-/// (`verify::qualify`), and their callers rest on them PROVED.  Each made wrong by one
-/// instruction is not proved.
+/// newlib's `memcpy`, `memmove`, `memset`, `strlen` and `strchr` (`-lc`) for ARMv6-M,
+/// ARMv7-M, ARMv7E-M and ARMv8-M Mainline (the multilibs of the installed toolchain: the
+/// assembly routines copying 64 bytes at a time, testing a word or a doubleword of a string
+/// with the `(x - 0x01010101) & ~x & 0x80808080` trick or UADD8 / SEL, and the C ones a word
+/// at a time where the blocks are aligned, `strchr` testing each word for the terminator and
+/// the character) are proved to meet their contracts by their code (`verify::qualify`), and
+/// their callers rest on them PROVED; so is `memchr` (a word at a time in C) for ARMv6-M and
+/// ARMv7-M (ARMv7E-M's, a doubleword at a time with UADD8 / SEL, is not yet).  Each made
+/// wrong by one instruction is not proved.
 #[test]
 fn newlib_routines_qualified() {
-    const ROUTINES: [(&str, &str); 4] = [
+    const ROUTINES: [(&str, &str); 5] = [
         ("memcpy", "copy"),
         ("memmove", "move"),
         ("memset", "fill"),
         ("strlen", "len"),
+        ("strchr", "chr"),
     ];
     // (ARMv8-M Mainline's routines are ARMv7-M's.)
     for cpu in ["cortex-m0plus", "cortex-m3", "cortex-m4"] {
         let Some(elf) = link_newlib(cpu) else { continue };
         let r = check(&elf, "newlib_use.c");
         let d = describe(&r);
-        for (routine, caller) in ROUTINES {
+        let mut routines = ROUTINES.to_vec();
+        if cpu != "cortex-m4" {
+            routines.push(("memchr", "mchr"));
+        }
+        for &(routine, caller) in &routines {
             assert_eq!(func(&r, routine).status, Status::Proved, "{cpu} {routine}:\n{d}");
             assert_eq!(func(&r, caller).status, Status::Proved, "{cpu} {caller}:\n{d}");
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu} {caller}:\n{d}");
         }
         let bytes = std::fs::read(&elf).unwrap();
-        for (routine, _) in ROUTINES {
+        for &(routine, _) in &routines {
             let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
             mutate(&mut image, routine);
             let copts = cverif::c::Options::for_image(&image);
@@ -1583,6 +1590,46 @@ fn strncpy_is_proved_against_its_contract() {
                 Status::Proved,
                 "variant {variant} mutant {m}: {f}:\n{d}"
             );
+        }
+    }
+}
+
+/// A `strchr` of the image (its source not given) that tests a word at a time for the
+/// terminator and the character, as newlib's, is proved to meet the C library's contract
+/// (`verify::qualify`), and its caller rests on it PROVED.  Made to return the byte after the
+/// one found (1), to run past the terminator (2), to compare the next byte (3), to read the
+/// word after the one it stops at (4), or to skip the character in the bytes before the
+/// first aligned word (5), neither it nor its caller is proved.
+#[test]
+fn strchr_is_proved_against_its_contract() {
+    for cpu in ["cortex-m4", "cortex-m0plus"] {
+        let build = |m: u32| {
+            let d = format!("-DMUTANT={m}");
+            link_plain(
+                "strchr",
+                cpu,
+                &[
+                    ("wstrchr_use.c", &[]),
+                    ("wstrchr.c", &["-ffreestanding", "-fno-builtin", d.as_str()]),
+                ],
+            )
+        };
+        let Some(good) = build(0) else {
+            eprintln!("skipping: cannot build for {cpu}");
+            return;
+        };
+        let r = check(&good, "wstrchr_use.c");
+        let d = describe(&r);
+        assert_eq!(func(&r, "strchr").status, Status::Proved, "{cpu}:\n{d}");
+        assert_eq!(func(&r, "find").status, Status::Proved, "{cpu}:\n{d}");
+        assert_eq!(rests_on(&r, "find", "strchr"), "PROVED", "{cpu}:\n{d}");
+        for m in 1..=5 {
+            let Some(elf) = build(m) else { return };
+            let r = check(&elf, "wstrchr_use.c");
+            let d = describe(&r);
+            for f in ["strchr", "find"] {
+                assert_ne!(func(&r, f).status, Status::Proved, "{cpu} mutant {m}: {f}:\n{d}");
+            }
         }
     }
 }

@@ -57,6 +57,25 @@
 //!   neither `[d, d + n)` nor `[s, s + Zc)`, `Zc = min(Z + 1, n)` (what C reads of the
 //!   source), wraps, and they do not overlap.  Stores only to `[d, d + n)`; loads only of
 //!   bytes in the aligned 8-byte block of a byte of `[s, s + Zc)` (the argument of `strlen`).
+//! * Strchr (`strchr(s, c)`, C11 7.24.5.2), `ch` the low byte of `c` (C converts it to
+//!   `char`): with `Z` the offset of the string's terminator (an unknown with the domain
+//!   `M0[s + Z] == 0` and every byte of `[s, s + Z)` non-zero, the latter assumed only as
+//!   instances, as for `strncpy`: every string has one such `Z`, its length), it returns a
+//!   null pointer where no byte of `[s, s + Z]` (the terminator included) is `ch`, else
+//!   `s + i` with `i <= Z`, `M0[s + i] == ch` and no byte of `[s, s + i)` `ch`: the first.
+//!   Domain: `[s, s + Z]` does not wrap, and `s` is not a null pointer (it points to an
+//!   object, C11 6.3.2.3p3).  Memory is unchanged and nothing is stored; loads as for
+//!   `strlen` (a byte of the string, the terminator included, may be read whatever the
+//!   character found: C requires the whole string to be there).
+//! * Memchr (`memchr(s, c, n)`, C11 7.24.5.1), `ch` the low byte of `c`: with `W` the
+//!   offset of the first byte of `[s, s + n)` that is `ch`, or `n` where none is (an unknown
+//!   with the domain `W <= n`, `M0[s + W] == ch` where `W < n`, and no byte of `[s, s + W)`
+//!   `ch`, the latter assumed only as instances), it returns `s + W` where `W < n`, else a
+//!   null pointer.  C reads `[s, s + Wc)`, `Wc = min(W + 1, n)` (as if byte by byte, stopping
+//!   at the first match: `n` may reach past the object where a match comes first).  Domain:
+//!   `[s, s + Wc)` does not wrap, and `s` is not a null pointer (C11 7.24.1p2).  Memory is
+//!   unchanged and nothing is stored; loads only of bytes in the aligned 8-byte block of a
+//!   byte of `[s, s + Wc)` (as for `strncpy`'s source).
 //!
 //! * Non-secure call (`__gnu_cmse_nonsecure_call`, through which GCC makes a call through a
 //!   `cmse_nonsecure_call` pointer, with the target in r4 and the arguments in r0-r3): every
@@ -170,7 +189,15 @@
 //! * Where no invariant is found from an arrival, the first iteration is run as it is (every
 //!   path from the arrival, as from any base), and the arrivals after it are bases of their
 //!   own: a first word read with the bytes before the string masked, a word loaded ahead of
-//!   its test.
+//!   its test.  Some iterations are run as they are before any invariant is tried: those
+//!   of a loop counted by constants, of a byte loop that comes back only while a pointer is
+//!   not yet aligned (it stops at the word boundary), and, for `strchr`, of a byte loop
+//!   from an aligned pointer (the bytes of a word a word loop found the character or the
+//!   terminator in), up to a few in a row (see `Q::instance`).
+//! * For `strchr`, an arrival whose pointer is the string plus an offset made of the counts
+//!   of the loops before it (`s + p + 4k + 4`) is stated with a fresh unknown for that
+//!   offset, and only what is proved of it (see `Q::rebase`): the same states and more, so
+//!   a base like any, with smaller questions.
 //!
 //! Where the guesses are wrong (a loop of another shape, a contract the code does not meet,
 //! too little budget), nothing is proved: the routine is not qualified, and what rests on it
@@ -210,6 +237,10 @@ pub(crate) enum Contract {
         ret: bool,
     },
     Strlen,
+    /// `strchr(s, c)` (see the module's documentation).
+    Strchr,
+    /// `memchr(s, c, n)` (see the module's documentation).
+    Memchr,
     /// `strncpy(d, s, n)` (see the module's documentation).
     Strncpy,
     /// A call into the non-secure state (see the module's documentation).
@@ -265,6 +296,8 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
             ret: false,
         },
         "strlen" => Contract::Strlen,
+        "strchr" => Contract::Strchr,
+        "memchr" => Contract::Memchr,
         "strncpy" => Contract::Strncpy,
         "__gnu_cmse_nonsecure_call" => Contract::NsCall,
         "__aeabi_uidiv" | "__udivsi3" => Contract::Divide {
@@ -372,6 +405,8 @@ pub(crate) fn with_align(c: Contract, align: u32) -> Option<Contract> {
         }),
         Contract::Fill { d, n, c, ret, .. } => Some(Contract::Fill { d, n, c, align, ret }),
         Contract::Strlen
+        | Contract::Strchr
+        | Contract::Memchr
         | Contract::Strncpy
         | Contract::NsCall
         | Contract::Divide { .. }
@@ -386,6 +421,8 @@ pub(crate) fn block_args(c: Contract) -> Vec<usize> {
         Contract::Copy { d, s, .. } => vec![d, s],
         Contract::Fill { d, .. } => vec![d],
         Contract::Strlen
+        | Contract::Strchr
+        | Contract::Memchr
         | Contract::Strncpy
         | Contract::NsCall
         | Contract::Divide { .. }
@@ -407,6 +444,10 @@ const BLOCK: u64 = 8;
 const MAX_PATHS: usize = 256;
 const MAX_INSTANCES: usize = 32;
 const MAX_ROUNDS: usize = 8;
+
+/// Most bases that are arrivals after an iteration run as it is (see `Q::instance`), besides
+/// the `MAX_INSTANCES` others.
+const MAX_PEELED: usize = 64;
 
 /// Most iterations that decide nothing run as they are in a row at one cut point (see
 /// `Q::instance`).
@@ -857,6 +898,10 @@ struct Q<'a> {
     /// For `strncpy`: `Z`, the offset of the string's terminator or `n`, whichever is less,
     /// and what the domain says of every offset below it (see `domain`).
     upto: Option<(T, Forall)>,
+    /// For `strchr`: what the domain says of every offset below the terminator `zero`: the
+    /// byte there is not zero (see `domain`).  For `memchr`, of every offset below `W`
+    /// (`zero`): the byte there is not the character.
+    first: Option<Forall>,
     /// The floating-point registers are not the routine's to keep (no unit).
     fp_absent: bool,
     /// For a non-secure call: r0 and r1 as the call left them, on the path being explored
@@ -875,6 +920,9 @@ struct Q<'a> {
     callees: HashMap<(u32, bool, bool), Result<(), String>>,
     /// For a division routine: the targets of its calls (`direct_calls`).
     calls: BTreeSet<u32>,
+    /// The unknowns that stand for iteration counts and merged bases' parameters (see
+    /// `rebase`).
+    counts: std::collections::HashSet<T>,
 }
 
 impl<'a> Q<'a> {
@@ -902,6 +950,7 @@ impl<'a> Q<'a> {
             pre: Vec::new(),
             zero: None,
             upto: None,
+            first: None,
             fp_absent: crate::thumb::exec::fp_absent(image),
             ns_result: None,
             fresh: 0,
@@ -912,6 +961,7 @@ impl<'a> Q<'a> {
             work: 0,
             callees: HashMap::new(),
             calls: BTreeSet::new(),
+            counts: std::collections::HashSet::new(),
         };
         q.domain();
         q
@@ -1017,6 +1067,62 @@ impl<'a> Q<'a> {
                 self.pre.push(f);
                 self.zero = Some(z);
             }
+            Contract::Strchr => {
+                // `Z` stands for the offset of the string's terminator: the byte at `Z` is
+                // zero and every byte before it is not (a statement about every byte, assumed
+                // only as instances, see `dom_instances`).  Every string has one such `Z`,
+                // its length, and what is proved for every `Z` the domain allows is proved for
+                // it.  `s + Z` does not wrap (a string is an object, and ends before the end
+                // of the address space), and `s` is not a null pointer (it points to an
+                // object: C11 6.3.2.3p3), so no byte of the string is at address zero.
+                let z = self.ctx.named_sym("q.zero", 32);
+                let f = self.no_wrap(r[0], z);
+                self.pre.push(f);
+                let at = self.ctx.tm.add(r[0], z);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let zb = self.ctx.tm.konst(8, 0);
+                let f = self.ctx.tm.eq(b, zb);
+                self.pre.push(f);
+                let zero = self.k32(0);
+                let f = self.ctx.tm.ne(r[0], zero);
+                self.pre.push(f);
+                self.zero = Some(z);
+                let o = self.ctx.named_sym("q.zero.o", 32);
+                let body = self.nonzero_before(o, z);
+                self.first = Some(Forall { var: o, body });
+            }
+            Contract::Memchr => {
+                // `W` (in `zero`) stands for the offset of the first byte of `[s, s + n)` that
+                // is the character `ch` (the low byte of `c`), or `n` where none is: `W <=
+                // n`, the byte at `W` is `ch` where `W < n`, and no byte before `W` is (a
+                // statement about every byte, assumed only as instances, see
+                // `dom_instances`).  Every argument has one such `W`, and what is proved for
+                // every `W` the domain allows is proved for it.  What C reads is `[s, s +
+                // Wc)`, `Wc = min(W + 1, n)` (C11 7.24.5.1: as if byte by byte, stopping at
+                // the first match, so `n` may reach past the object where a match comes
+                // first): it does not wrap, and `s` is not a null pointer (C11 7.24.1p2).
+                let (s0, n) = (r[0], r[2]);
+                let w = self.ctx.named_sym("q.found", 32);
+                let f = self.ctx.tm.ule(w, n);
+                self.pre.push(f);
+                let below = self.ctx.tm.ult(w, n);
+                let at = self.ctx.tm.add(s0, w);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let ch = self.ctx.tm.trunc(r[1], 8);
+                let hit = self.ctx.tm.eq(b, ch);
+                let f = self.ctx.tm.implies(below, hit);
+                self.pre.push(f);
+                let wc = self.found_extent(w);
+                let f = self.no_wrap(s0, wc);
+                self.pre.push(f);
+                let zero = self.k32(0);
+                let f = self.ctx.tm.ne(s0, zero);
+                self.pre.push(f);
+                self.zero = Some(w);
+                let o = self.ctx.named_sym("q.found.o", 32);
+                let body = self.not_ch_before(o, w);
+                self.first = Some(Forall { var: o, body });
+            }
             Contract::Strncpy => {
                 // `Z` stands for the number of bytes of the source before its terminator, or
                 // `n` where the first `n` bytes hold none: `Z <= n`, the byte at `Z` is zero
@@ -1104,6 +1210,67 @@ impl<'a> Q<'a> {
         self.ctx.tm.ite(below, z1, n)
     }
 
+    /// For `memchr`: `Wc = min(W + 1, n)`, the number of bytes C reads (see `domain`), from
+    /// `W <= n`.
+    fn found_extent(&mut self, w: T) -> T {
+        let n = self.regs0[2];
+        let below = self.ctx.tm.ult(w, n);
+        let w1 = self.ctx.tm.add_const(w, 1);
+        self.ctx.tm.ite(below, w1, n)
+    }
+
+    /// For `memchr`: "no byte of the block before offset `upto` is the character searched
+    /// for (the low byte of `c`)", as a statement about a variable offset `o`.
+    fn not_ch_before(&mut self, o: T, upto: T) -> T {
+        let inside = self.ctx.tm.ult(o, upto);
+        let at = self.ctx.tm.add(self.regs0[0], o);
+        let b = self.ctx.tm.load(E0, at, 1);
+        let c = self.ctx.tm.trunc(self.regs0[1], 8);
+        let nc = self.ctx.tm.ne(b, c);
+        self.ctx.tm.implies(inside, nc)
+    }
+
+    /// `prove`, and for `memchr` asked as two cases, which cover every value of `W` the
+    /// domain allows (`W <= n`, part of every path condition): `W < n`, the terms `Wc` and the result the contract makes of `W` (`found_extent`, `post`)
+    /// replaced by what they are then (`W + 1`, `s + W`), and split further on `W` equal to
+    /// each of `points` or none (see `prove_every`), and `W = n`, `W` replaced by `n`.
+    /// (The same question: in each case the terms replaced are equal to what replaces them.
+    /// It is asked so because the solver does badly with the choices in those terms.)
+    fn prove_found(&mut self, assumptions: &[T], goal: T, points: &[T]) -> bool {
+        let (Contract::Memchr, Some(w)) = (self.contract, self.zero) else {
+            return self.prove(assumptions, goal);
+        };
+        let (s0, n) = (self.regs0[0], self.regs0[2]);
+        let below = self.ctx.tm.ult(w, n);
+        let wc = self.found_extent(w);
+        let at = self.ctx.tm.add(s0, w);
+        let zero = self.k32(0);
+        let want = self.ctx.tm.ite(below, at, zero);
+        let w1 = self.ctx.tm.add_const(w, 1);
+        let tru = self.ctx.tm.tru();
+        let mut map = HashMap::new();
+        map.insert(below, tru);
+        map.insert(wc, w1);
+        map.insert(want, at);
+        let mut memo = HashMap::new();
+        let mut a: Vec<T> = (assumptions.iter())
+            .map(|&t| self.ctx.tm.subst_deep(t, &map, &mut memo))
+            .collect();
+        a.push(below);
+        let g = self.ctx.tm.subst_deep(goal, &map, &mut memo);
+        if !self.prove_every(&a, w, g, points) {
+            return false;
+        }
+        let mut map = HashMap::new();
+        map.insert(w, n);
+        let mut memo = HashMap::new();
+        let a: Vec<T> = (assumptions.iter())
+            .map(|&t| self.ctx.tm.subst_deep(t, &map, &mut memo))
+            .collect();
+        let g = self.ctx.tm.subst_deep(goal, &map, &mut memo);
+        self.prove(&a, g)
+    }
+
     /// The register of the string a string routine reads.
     fn string(&self) -> T {
         match self.contract {
@@ -1112,12 +1279,12 @@ impl<'a> Q<'a> {
         }
     }
 
-    /// For `strncpy`: the instances of the domain's statement about every byte before `Z`
-    /// (see `domain`) at the offsets of the bytes the accesses `accesses` load and at
-    /// `more`.  (An instance of a statement about every value holds.)  Empty for any other
+    /// For `strncpy` and `strchr`: the instances of the domain's statement about every byte
+    /// before `Z` (see `domain`) at the offsets of the bytes the accesses `accesses` load and
+    /// at `more`.  (An instance of a statement about every value holds.)  Empty for any other
     /// contract.
     fn dom_instances(&mut self, accesses: &[(T, u8, bool)], more: &[T]) -> Vec<T> {
-        let Some((_, fa)) = self.upto else {
+        let Some(fa) = self.upto.map(|u| u.1).or(self.first) else {
             return Vec::new();
         };
         let mut points = self.load_points(accesses);
@@ -1256,7 +1423,12 @@ impl<'a> Q<'a> {
                 let v = self.ctx.tm.ite(copied, v, zb);
                 self.ctx.tm.ite(inside, v, old)
             }
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => old,
+            Contract::Strlen
+            | Contract::Strchr
+            | Contract::Memchr
+            | Contract::NsCall
+            | Contract::Divide { .. }
+            | Contract::Divide64 { .. } => old,
         }
     }
 
@@ -1289,6 +1461,21 @@ impl<'a> Q<'a> {
         let zb = self.ctx.tm.konst(8, 0);
         let nz = self.ctx.tm.ne(b, zb);
         self.ctx.tm.implies(inside, nz)
+    }
+
+    /// For `strchr`: "every byte of the string before offset `upto` is neither zero nor the
+    /// character searched for (the low byte of `c`)", as a statement about a variable offset
+    /// `o`.
+    fn none_before(&mut self, o: T, upto: T) -> T {
+        let inside = self.ctx.tm.ult(o, upto);
+        let at = self.ctx.tm.add(self.string(), o);
+        let b = self.ctx.tm.load(E0, at, 1);
+        let zb = self.ctx.tm.konst(8, 0);
+        let nz = self.ctx.tm.ne(b, zb);
+        let c = self.ctx.tm.trunc(self.regs0[1], 8);
+        let nc = self.ctx.tm.ne(b, c);
+        let both = self.ctx.tm.and(nz, nc);
+        self.ctx.tm.implies(inside, both)
     }
 
     /// `t` with `var` replaced by `by`.
@@ -1352,6 +1539,10 @@ impl<'a> Q<'a> {
             if write || self.ctx.region(a).is_some() {
                 continue;
             }
+            // (For the searches, not the constants of the code: no byte of the string.)
+            if matches!(self.contract, Contract::Strchr | Contract::Memchr) && self.ctx.tm.as_const(a).is_some() {
+                continue;
+            }
             for i in 0..size as u64 {
                 let b = self.ctx.tm.add_const(a, i);
                 let s0 = self.string();
@@ -1363,6 +1554,52 @@ impl<'a> Q<'a> {
         out
     }
 
+    /// The points a statement about every byte of the string is split on: the bytes the
+    /// path `accesses` loaded (`load_points`), and for `strchr` also those the assumptions
+    /// `terms` load (`word_points`, of more than a byte, or of any size with `bytes`): a word
+    /// loaded ahead and tested for the character in the
+    /// iteration, whose bytes the iteration itself does not load, a byte tested before the
+    /// base.
+    fn string_points(&mut self, accesses: &[(T, u8, bool)], terms: &[T], bytes: bool) -> Vec<T> {
+        let mut points = self.load_points(accesses);
+        if matches!(self.contract, Contract::Strchr | Contract::Memchr) {
+            points.extend(self.word_points(terms, bytes));
+            points.sort_unstable();
+            points.dedup();
+        }
+        points
+    }
+
+    /// The offsets from the string's start of the bytes of the loads of the entry memory
+    /// that `terms` make: more points to split a statement about every byte on (see
+    /// `prove_every`; only a choice of cases, which cover every value whichever they are).
+    /// The bytes a path tested before the base it starts from, and those of a word loaded
+    /// whole and tested in an earlier iteration, are among them, which `load_points` (the
+    /// path's own loads) are not.
+    fn word_points(&mut self, terms: &[T], bytes: bool) -> Vec<T> {
+        use crate::term::Node;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<T> = terms.to_vec();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            if let Node::Load(E0, a) = *self.ctx.tm.node(x)
+                && (bytes || self.ctx.tm.width(x) > 8)
+            {
+                for i in 0..(self.ctx.tm.width(x) / 8) as u64 {
+                    let b = self.ctx.tm.add_const(a, i);
+                    let s0 = self.string();
+                    out.push(self.ctx.tm.sub(b, s0));
+                }
+                continue;
+            }
+            stack.extend(children(&self.ctx.tm, x));
+        }
+        out
+    }
+
     /// Is world memory `got` the same as `want` (a memory, or the contract's at the return
     /// for None) at every address, under the path condition `pc` and `extra`?
     fn same_memory(&mut self, pc: &[T], extra: &[T], got: &Mem, want: Option<&Mem>) -> bool {
@@ -1371,6 +1608,8 @@ impl<'a> Q<'a> {
         let base = match self.contract {
             Contract::Copy { d, .. } | Contract::Fill { d, .. } => self.regs0[d],
             Contract::Strlen
+            | Contract::Strchr
+            | Contract::Memchr
             | Contract::Strncpy
             | Contract::NsCall
             | Contract::Divide { .. }
@@ -1710,12 +1949,16 @@ impl<'a> Q<'a> {
         for e in ends {
             self.ends(e, &[], &mut bases)?;
         }
+        let mut peeled = 0;
         while !bases.is_empty() {
             self.instances += 1;
-            if self.instances > MAX_INSTANCES {
+            let b = self.next_base(&mut bases);
+            if b.concrete > 0 {
+                peeled += 1;
+            }
+            if self.instances - peeled > MAX_INSTANCES || peeled > MAX_PEELED {
                 return Err("too many loop instances".into());
             }
-            let b = self.next_base(&mut bases);
             self.instance(b, &mut bases)?;
         }
         Ok(())
@@ -1855,6 +2098,7 @@ impl<'a> Q<'a> {
                 };
             } else {
                 let p = self.sym("p", 32);
+                self.counts.insert(p);
                 regs[i] = self.ctx.tm.add(b1.regs[i], p);
                 params.push((p, diffs));
             }
@@ -1913,7 +2157,7 @@ impl<'a> Q<'a> {
         match e.event {
             Event::Return => self.post(&e, foralls),
             Event::Cut(t) => {
-                bases.push(Base {
+                let b = Base {
                     head: t,
                     regs: e.regs,
                     fregs: e.fregs,
@@ -1925,9 +2169,184 @@ impl<'a> Q<'a> {
                     alone: false,
                     peeled: false,
                     concrete: 0,
-                });
+                };
+                let b = if matches!(self.contract, Contract::Strchr | Contract::Memchr) {
+                    self.rebase(b)
+                } else {
+                    b
+                };
+                bases.push(b);
                 Ok(())
             }
+        }
+    }
+
+    /// Does `t` mention one of the unknowns `of`?
+    fn mentions(&self, t: T, of: &std::collections::HashSet<T>, memo: &mut HashMap<T, bool>) -> bool {
+        if let Some(&m) = memo.get(&t) {
+            return m;
+        }
+        let m = of.contains(&t)
+            || children(&self.ctx.tm, t)
+                .into_iter()
+                .any(|c| self.mentions(c, of, memo));
+        memo.insert(t, m);
+        m
+    }
+
+    /// An arrival at a cut point `b` whose pointer into the string is an offset made of
+    /// iteration counts (or parameters) of the loops before it, `s + p + 4k + 4`, stated
+    /// with a fresh unknown `B` for that offset, `s + B`, and only what is known of `B`.
+    ///
+    /// Soundness.  First a change of unknowns: one count `x` of the offset (coefficient 1)
+    /// is replaced everywhere (registers, path condition, the statements about every byte,
+    /// the accesses) by `B - rest`, `rest` the offset's other terms.  `x = B - rest` and
+    /// `B = x + rest` are inverse maps between the values of `x` and of `B` (the other
+    /// unknowns fixed), so the states the base describes are the same states.  Then facts
+    /// proved of them are added (the pointer aligned to 4 or 8), and what still mentions a
+    /// count is let go: a conjunct of the path condition or a statement about every byte is
+    /// dropped, a register is given a fresh unknown value.  That only lets the base stand for
+    /// more states: every execution through the arrival is one through the new base, whose
+    /// every path is then explored and proved as from any base.  (Where memory mentions a
+    /// count, or no register is such a pointer, the arrival is kept as it is.)
+    fn rebase(&mut self, b: Base) -> Base {
+        let s0 = self.string();
+        let mut memo = HashMap::new();
+        let counts = self.counts.clone();
+        if counts.is_empty() {
+            return b;
+        }
+        let mem_free = (b.mem.world.iter().chain(b.mem.private.values().flatten()))
+            .all(|w| !self.mentions(w.addr, &counts, &mut memo) && !self.mentions(w.val, &counts, &mut memo))
+            && b.mem.fill.is_none()
+            && b.mem.exposed.is_empty();
+        if !mem_free {
+            return b;
+        }
+        let mut pick = None;
+        for i in (0..13).filter(|&i| i != 13) {
+            let off = self.ctx.tm.sub(b.regs[i], s0);
+            let (ts, _) = self.ctx.tm.linear(off);
+            if ts.iter().any(|&(t, _)| !counts.contains(&t)) {
+                continue;
+            }
+            if let Some(&(x, _)) = ts.iter().find(|&&(t, c)| c == 1 && counts.contains(&t)) {
+                pick = Some((i, off, x));
+                break;
+            }
+        }
+        let Some((i, off, x)) = pick else { return b };
+        let bsym = self.sym("b", 32);
+        let rest = self.ctx.tm.sub(off, x);
+        let xv = self.ctx.tm.sub(bsym, rest);
+        let mut map = HashMap::new();
+        map.insert(x, xv);
+        let mut sm = HashMap::new();
+        let mut sub = |q: &mut Self, t: T| q.ctx.tm.subst_deep(t, &map, &mut sm);
+        let regs: [T; 16] = std::array::from_fn(|j| sub(self, b.regs[j]));
+        let fregs: [T; 32] = std::array::from_fn(|j| sub(self, b.fregs[j]));
+        let pc: Vec<T> = b.pc.iter().map(|&t| sub(self, t)).collect();
+        let foralls: Vec<Forall> = (b.foralls.iter())
+            .map(|f| Forall {
+                var: f.var,
+                body: sub(self, f.body),
+            })
+            .collect();
+        let accesses: Vec<(T, u8, bool)> = b.accesses.iter().map(|&(a, n, w)| (sub(self, a), n, w)).collect();
+        if self.ctx.tm.sub(regs[i], s0) != bsym {
+            return b;
+        }
+        // (The facts, proved of the same states before anything is let go.)
+        let mut added = Vec::new();
+        let mut a = pc.clone();
+        a.extend(self.instances_at_zero(&foralls));
+        // (The pointer aligned to 4 or 8; not past the terminator, `B <= Z`; not wrapping,
+        // `B <= -s`.)
+        let mut candidates = Vec::new();
+        for align in [4u32, 8] {
+            candidates.push(self.aligned(regs[i], align));
+        }
+        if let Some(z) = self.zero {
+            candidates.push(self.ctx.tm.ule(bsym, z));
+        }
+        let zero = self.k32(0);
+        let top = self.ctx.tm.sub(zero, s0);
+        candidates.push(self.ctx.tm.ule(bsym, top));
+        for g in candidates {
+            let full = self.ctx.prover.budget;
+            self.ctx.prover.budget = full.min(FACT_CONFLICTS);
+            let ok = self.prove(&a, g);
+            self.ctx.prover.budget = full;
+            if ok {
+                added.push(g);
+            }
+        }
+        // (And what the search says of every byte before the pointer: a word the path tested
+        // whole is then known byte by byte.)
+        let mut every = Vec::new();
+        let kinds: &[u8] = match self.contract {
+            Contract::Strchr => &[0, 1],
+            Contract::Memchr => &[2],
+            _ => &[],
+        };
+        for &kind in kinds {
+            let o = self.sym("o", 32);
+            let body = match kind {
+                0 => self.nonzero_before(o, bsym),
+                1 => self.none_before(o, bsym),
+                _ => self.not_ch_before(o, bsym),
+            };
+            let mut a = a.clone();
+            a.extend(self.instances_at(&foralls, o));
+            a.extend(self.dom_instances(&accesses, &[o]));
+            let points = self.string_points(&accesses, &a, true);
+            if self.prove_every(&a, o, body, &points) {
+                every.push(Forall { var: o, body });
+            }
+        }
+        let mut memo = HashMap::new();
+        let mut pc: Vec<T> = pc
+            .into_iter()
+            .filter(|&t| !self.mentions(t, &counts, &mut memo))
+            .collect();
+        pc.extend(added);
+        let mut foralls: Vec<Forall> = (foralls.into_iter())
+            .filter(|f| !self.mentions(f.body, &counts, &mut memo))
+            .collect();
+        foralls.extend(every);
+        let accesses: Vec<(T, u8, bool)> = (accesses.into_iter())
+            .filter(|a| !self.mentions(a.0, &counts, &mut memo))
+            .collect();
+        let mut regs = regs;
+        for (j, r) in regs.iter_mut().enumerate() {
+            if self.mentions(*r, &counts, &mut memo) {
+                *r = self.sym(&format!("r{j}"), 32);
+            }
+        }
+        let mut fregs = fregs;
+        for (j, r) in fregs.iter_mut().enumerate() {
+            if self.mentions(*r, &counts, &mut memo) {
+                *r = self.sym(&format!("s{j}"), 32);
+            }
+        }
+        if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
+            eprintln!(
+                "qualify: rebased arrival at {:#x}: r{i} = {}, {} of {} conditions kept, {} of {} statements",
+                b.head,
+                self.ctx.tm.show(regs[i]),
+                pc.len(),
+                b.pc.len(),
+                foralls.len(),
+                b.foralls.len()
+            );
+        }
+        Base {
+            regs,
+            fregs,
+            pc,
+            foralls,
+            accesses,
+            ..b
         }
     }
 
@@ -1959,7 +2378,7 @@ impl<'a> Q<'a> {
             // (A load of a string within one aligned block, from a byte every byte before
             // which is non-zero: the per-byte rule above with the load's first byte for `c`,
             // asked in this form first, which spares the solver the arithmetic of `max`.)
-            if !proved && !write && self.contract == Contract::Strlen {
+            if !proved && !write && matches!(self.contract, Contract::Strlen | Contract::Strchr) {
                 let s0 = r[0];
                 let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
                 let last = self.ctx.tm.add_const(a, size as u64 - 1);
@@ -1969,29 +2388,41 @@ impl<'a> Q<'a> {
                 let nz = self.nonzero_before(o, upto);
                 let mut asm = assumptions.clone();
                 asm.extend(self.instances_at(foralls, o));
-                let points = self.load_points(&e.accesses);
+                let points = self.string_points(&e.accesses, &asm, true);
                 proved = self.prove(&assumptions, same) && self.prove_every(&asm, o, nz, &points);
             }
             // (For `strncpy`, likewise: a load within one aligned block whose first byte is
-            // one of `[s, s + Zc)`, the rule below with that byte for `c`.)
-            if !proved && !write && self.contract == Contract::Strncpy {
-                let (z, _) = self.upto.expect("the domain of strncpy");
-                let zc = self.read_extent(z);
+            // one of `[s, s + Zc)`, the rule below with that byte for `c`; for `memchr`, of
+            // `[s, s + Wc)`.)
+            if !proved && !write && matches!(self.contract, Contract::Strncpy | Contract::Memchr) {
+                let (s0, zc) = if self.contract == Contract::Memchr {
+                    let w = self.zero.expect("the domain of memchr");
+                    (r[0], self.found_extent(w))
+                } else {
+                    let (z, _) = self.upto.expect("the domain of strncpy");
+                    (r[1], self.read_extent(z))
+                };
                 let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
                 let last = self.ctx.tm.add_const(a, size as u64 - 1);
                 let (wa, wl) = (self.ctx.tm.and(a, m), self.ctx.tm.and(last, m));
                 let same = self.ctx.tm.eq(wa, wl);
-                let off = self.ctx.tm.sub(a, r[1]);
+                let off = self.ctx.tm.sub(a, s0);
                 let within = self.ctx.tm.ult(off, zc);
                 let g = self.ctx.tm.and(same, within);
-                proved = self.prove(&assumptions, g);
+                let mut asm = assumptions.clone();
+                if self.contract == Contract::Memchr {
+                    asm.extend(self.instances_at(foralls, off));
+                    asm.extend(self.dom_instances(&e.accesses, &[off]));
+                }
+                let points = self.load_points(&e.accesses);
+                proved = self.prove_found(&asm, g, &points);
             }
             for wide in [false, true] {
                 if proved
                     || (wide
                         && !matches!(
                             (self.contract, write),
-                            (Contract::Copy { .. } | Contract::Strncpy, false)
+                            (Contract::Copy { .. } | Contract::Strncpy | Contract::Memchr, false)
                         ))
                 {
                     continue;
@@ -2048,12 +2479,32 @@ impl<'a> Q<'a> {
                                 self.ctx.tm.ult(off, zc)
                             }
                         }
+                        (Contract::Memchr, false) => {
+                            // A byte of [s, s + Wc), or (wide) a byte in the aligned block of
+                            // one (see `strncpy`'s).
+                            let w = self.zero.expect("the domain of memchr");
+                            let wc = self.found_extent(w);
+                            if wide {
+                                let m = self.k32(!(BLOCK - 1) & 0xffff_ffff);
+                                let bw = self.ctx.tm.and(b, m);
+                                let before = self.ctx.tm.ult(bw, r[0]);
+                                let c = self.ctx.tm.ite(before, r[0], bw);
+                                let cw = self.ctx.tm.and(c, m);
+                                let same = self.ctx.tm.eq(cw, bw);
+                                let off = self.ctx.tm.sub(c, r[0]);
+                                let within = self.ctx.tm.ult(off, wc);
+                                self.ctx.tm.and(same, within)
+                            } else {
+                                let off = self.ctx.tm.sub(b, r[0]);
+                                self.ctx.tm.ult(off, wc)
+                            }
+                        }
                         (Contract::Fill { .. }, false)
-                        | (Contract::Strlen, true)
+                        | (Contract::Strlen | Contract::Strchr | Contract::Memchr, true)
                         | (Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. }, _) => {
                             self.ctx.tm.fals()
                         }
-                        (Contract::Strlen, false) => {
+                        (Contract::Strlen | Contract::Strchr, false) => {
                             // c = max(s, w) is in b's aligned block, and every byte of [s, c)
                             // is non-zero.
                             every = true;
@@ -2074,8 +2525,16 @@ impl<'a> Q<'a> {
                 proved = if every {
                     let mut a = assumptions.clone();
                     a.extend(self.instances_at(foralls, o));
-                    let points = self.load_points(&e.accesses);
+                    let points = self.string_points(&e.accesses, &a, true);
                     self.prove_every(&a, o, goal, &points)
+                } else if self.contract == Contract::Memchr {
+                    // (With what the domain and the loops say of every byte at the one loaded.)
+                    let off = self.ctx.tm.sub(a, r[0]);
+                    let mut asm = assumptions.clone();
+                    asm.extend(self.instances_at(foralls, off));
+                    asm.extend(self.dom_instances(&e.accesses, &[off]));
+                    let points = self.load_points(&e.accesses);
+                    self.prove_found(&asm, goal, &points)
                 } else {
                     self.prove(&assumptions, goal)
                 };
@@ -2142,6 +2601,72 @@ impl<'a> Q<'a> {
                 let points = self.load_points(&e.accesses);
                 if !self.prove(&assumptions, ends) || !self.prove_every(&a, o, nz, &points) {
                     return Err("the value returned is not the length of the string".into());
+                }
+            }
+            Contract::Strchr => {
+                // A null pointer where no byte of the string, its terminator included, is the
+                // character; else a pointer to the first byte that is (at most the
+                // terminator's offset, so in the string).  Asked of an unknown offset `o` of
+                // the string: none of the bytes up to the terminator, or before the one
+                // returned, is the character.
+                let (s, ret) = (r[0], e.regs[0]);
+                let z = self.zero.expect("the domain of strchr");
+                let c = self.ctx.tm.trunc(r[1], 8);
+                let zero = self.k32(0);
+                let null = self.ctx.tm.eq(ret, zero);
+                let o = self.sym("o", 32);
+                let at = self.ctx.tm.add(s, o);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let not_c = self.ctx.tm.ne(b, c);
+                let mut a = assumptions.clone();
+                a.extend(self.instances_at(foralls, o));
+                a.extend(self.dom_instances(&[], &[o]));
+                // (Split on the bytes the path loaded, and on those of the words the
+                // assumptions hold loaded whole: see `word_points`.)
+                let points = self.string_points(&e.accesses, &a, false);
+                // Null: every byte of [s, s + Z] is not the character.
+                let upto = self.ctx.tm.ule(o, z);
+                let g = self.ctx.tm.implies(upto, not_c);
+                let mut an = a.clone();
+                an.push(null);
+                let none = self.ctx.tm.as_const(null) == Some(0) || self.prove_every(&an, o, g, &points);
+                // Not null: `ret = s + i` with `i <= Z`, the byte at `i` the character, and
+                // every byte before it not.
+                let i = self.ctx.tm.sub(ret, s);
+                let within = self.ctx.tm.ule(i, z);
+                let bi = self.ctx.tm.load(E0, ret, 1);
+                let hit = self.ctx.tm.eq(bi, c);
+                let at_i = self.ctx.tm.and(within, hit);
+                let before = self.ctx.tm.ult(o, i);
+                let g = self.ctx.tm.implies(before, not_c);
+                let mut af = a;
+                af.push(self.ctx.tm.not(null));
+                let mut assumed = assumptions.clone();
+                assumed.push(self.ctx.tm.not(null));
+                let first = self.ctx.tm.as_const(null) == Some(1)
+                    || (self.prove(&assumed, at_i) && self.prove_every(&af, o, g, &points));
+                if !none || !first {
+                    return Err("the value returned is not where the character is first found in the string".into());
+                }
+            }
+            Contract::Memchr => {
+                // `s + W` where `W < n`, else a null pointer: the first byte that is the
+                // character, or none.  (`W` is that byte's offset, see `domain`; asked with
+                // what the domain and the loops say of every byte at the offset returned.)
+                let (s, ret) = (r[0], e.regs[0]);
+                let w = self.zero.expect("the domain of memchr");
+                let below = self.ctx.tm.ult(w, r[2]);
+                let at = self.ctx.tm.add(s, w);
+                let zero = self.k32(0);
+                let want = self.ctx.tm.ite(below, at, zero);
+                let g = self.ctx.tm.eq(ret, want);
+                let i = self.ctx.tm.sub(ret, s);
+                let mut a = assumptions.clone();
+                a.extend(self.instances_at(foralls, i));
+                a.extend(self.dom_instances(&e.accesses, &[i]));
+                let points = self.load_points(&e.accesses);
+                if !self.prove_found(&a, g, &points) {
+                    return Err("the value returned is not where the character is first found in the block".into());
                 }
             }
             Contract::NsCall => {
@@ -2217,16 +2742,26 @@ impl<'a> Q<'a> {
         // An invariant would keep only what changes by constants, and lose the rest (the
         // widened byte).  Only a choice of how the run from the base is proved: every path
         // from it is explored and its end proved, as from any base.
+        //
+        // Likewise an iteration that comes back only where a pointer it moves is not yet
+        // aligned (a string routine's byte loop up to a word boundary, see `aligning`): it
+        // comes back at most a few times, and the arrivals after it, with the pointer the
+        // base's plus a constant, are what the word loop after it starts from.  (An invariant
+        // would put the pointer an unknown count of bytes on, and the questions of the word
+        // loop that offset is part of are hard for the solver.)
         let deltas = self.deltas(&b, &second);
         let moving: Vec<usize> = (0..15)
             .filter(|&i| i != 13 && deltas[i].is_some_and(|d| d != 0))
             .collect();
-        if b.arrivals.is_empty()
-            && second.pc.len() == b.pc.len()
+        let counted = second.pc.len() == b.pc.len()
             && !moving.is_empty()
-            && moving.iter().all(|&i| self.ctx.tm.as_const(b.regs[i]).is_some())
+            && moving.iter().all(|&i| self.ctx.tm.as_const(b.regs[i]).is_some());
+        if b.arrivals.is_empty()
             && b.concrete < MAX_CONCRETE
             && self.budget().is_ok()
+            && (counted
+                || self.aligning(&b.pc, &b.regs, &second, &deltas, &moving)
+                || self.within_word(&b, &deltas, &moving))
         {
             let before = bases.len();
             let ends = self.explore(&start, &b.pc, None)?;
@@ -2294,6 +2829,81 @@ impl<'a> Q<'a> {
         Err(format!("loop at {:#x}: {last}", b.head))
     }
 
+    /// Does the path `second` come back to the head only where a register it moves by a
+    /// constant `d` (`deltas`, `moving`) is not aligned to `A = 4` bytes, `d < A`, at the
+    /// base (`base`) or after the iteration, which the base's path condition `pc` does not
+    /// already say?  The loop then iterates fewer than `A` times (see `instance`).  (Only a
+    /// choice of how a base is proved: asked with a short search.)
+    fn aligning(
+        &mut self,
+        pc: &[T],
+        base: &[T; 16],
+        second: &End,
+        deltas: &[Option<u64>; 16],
+        moving: &[usize],
+    ) -> bool {
+        // (For the searches of a string alone: the others are proved as they were.)
+        if !matches!(self.contract, Contract::Strchr | Contract::Memchr) {
+            return false;
+        }
+        for &i in moving {
+            let Some(d) = deltas[i] else { continue };
+            // (Not 8: a loop of up to seven bytes, run as it is, leaves as many arrivals at the
+            // loop after it, whose questions together cost more than an invariant's.)
+            for a in [4u64] {
+                if d >= a {
+                    continue;
+                }
+                // (The pointer the iteration starts from, tested at the loop's top, or the
+                // one it leaves, tested at its bottom.)
+                for reg in [base[i], second.regs[i]] {
+                    let m = self.k32(a - 1);
+                    let low = self.ctx.tm.and(reg, m);
+                    let z = self.k32(0);
+                    let is0 = self.ctx.tm.eq(low, z);
+                    let g = self.ctx.tm.not(is0);
+                    let full = self.ctx.prover.budget;
+                    self.ctx.prover.budget = full.min(FACT_CONFLICTS);
+                    let r = self.prove(&second.pc, g) && !self.prove(pc, g);
+                    self.ctx.prover.budget = full;
+                    if r {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// For a search of a string: does the iteration from `b` move a register by one byte
+    /// (`deltas`, `moving`) that is, or was `b.concrete` iterations ago, aligned to 4 by the
+    /// base's path condition, and is still in that word?  A byte loop that finishes, a byte
+    /// at a time, the word a word loop found the character or the terminator in: it ends
+    /// within the word (see `instance`).  (Only a choice of how a base is proved.)
+    fn within_word(&mut self, b: &Base, deltas: &[Option<u64>; 16], moving: &[usize]) -> bool {
+        if !matches!(self.contract, Contract::Strchr | Contract::Memchr) || b.concrete >= 3 {
+            return false;
+        }
+        for &i in moving {
+            if deltas[i] != Some(1) {
+                continue;
+            }
+            let at = self
+                .ctx
+                .tm
+                .add_const(b.regs[i], (b.concrete as u64).wrapping_neg() & 0xffff_ffff);
+            let g = self.aligned(at, 4);
+            let full = self.ctx.prover.budget;
+            self.ctx.prover.budget = full.min(FACT_CONFLICTS);
+            let r = self.prove(&b.pc, g);
+            self.ctx.prover.budget = full;
+            if r {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The constant each register changes by from `b` to `second` (one iteration).
     fn deltas(&mut self, b: &Base, second: &End) -> [Option<u64>; 16] {
         std::array::from_fn(|i| {
@@ -2310,7 +2920,7 @@ impl<'a> Q<'a> {
     fn overlays(&mut self, b: &Base, second: &End) -> Vec<Option<(usize, T, bool)>> {
         if matches!(
             self.contract,
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. }
+            Contract::Strlen | Contract::Strchr | Contract::Memchr | Contract::NsCall | Contract::Divide { .. }
         ) {
             return vec![None];
         }
@@ -2429,7 +3039,12 @@ impl<'a> Q<'a> {
                     mem.fill = Some((E0, zeros_at, zeros, zero));
                 }
             }
-            Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => {
+            Contract::Strlen
+            | Contract::Strchr
+            | Contract::Memchr
+            | Contract::NsCall
+            | Contract::Divide { .. }
+            | Contract::Divide64 { .. } => {
                 return base.clone();
             }
         }
@@ -2466,6 +3081,7 @@ impl<'a> Q<'a> {
             return Err("the stack pointer moves in the loop".into());
         }
         let k = self.sym("k", 32);
+        self.counts.insert(k);
         let one = self.k32(1);
         let k1 = self.ctx.tm.add(k, one);
         let zero = self.k32(0);
@@ -2508,7 +3124,12 @@ impl<'a> Q<'a> {
                     hi: moving,
                     pad,
                 },
-                Contract::Strlen | Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. } => {
+                Contract::Strlen
+                | Contract::Strchr
+                | Contract::Memchr
+                | Contract::NsCall
+                | Contract::Divide { .. }
+                | Contract::Divide64 { .. } => {
                     unreachable!("no stores to world memory")
                 }
             }
@@ -2613,9 +3234,11 @@ impl<'a> Q<'a> {
                 facts.push(Fact::Plain(f));
             }
         }
-        if self.contract == Contract::Strlen {
+        if matches!(self.contract, Contract::Strlen | Contract::Strchr | Contract::Memchr) {
             // The bytes before a moving end are non-zero (and so the end does not pass the
-            // terminator); the end where the iteration's loads end, relative to a register.
+            // terminator), and for `strchr` not the character either (for `memchr`, only not
+            // the character); the end where the iteration's loads end, relative to a
+            // register.
             let loads: Vec<(T, u8)> = (second.accesses.iter())
                 .filter(|a| !a.2 && self.ctx.region(a.0).is_none())
                 .map(|a| (a.0, a.1))
@@ -2668,10 +3291,22 @@ impl<'a> Q<'a> {
                     let hi = self.ctx.tm.add(regs[i], off);
                     let upto = self.ctx.tm.sub(hi, r0[0]);
                     let o = self.sym("o", 32);
+                    if self.contract == Contract::Memchr {
+                        let body = self.not_ch_before(o, upto);
+                        facts.push(Fact::Every(Forall { var: o, body }));
+                        continue;
+                    }
                     let body = self.nonzero_before(o, upto);
                     // (That the end does not pass the terminator is this one's instance at
                     // the terminator, which every question is given: see `instances_at_zero`.)
                     facts.push(Fact::Every(Forall { var: o, body }));
+                    // (For `strchr`, also that none is the character: a word the loop tested
+                    // for a zero byte only is not yet tested for the character.)
+                    if self.contract == Contract::Strchr {
+                        let o = self.sym("o", 32);
+                        let body = self.none_before(o, upto);
+                        facts.push(Fact::Every(Forall { var: o, body }));
+                    }
                 }
             }
         }
@@ -3030,7 +3665,7 @@ impl<'a> Q<'a> {
                 let mut memo = HashMap::new();
                 let g = self.ctx.tm.subst_deep(body, &map, &mut memo);
                 a.extend(self.instances_at(known, o));
-                let points = self.load_points(accesses);
+                let points = self.string_points(accesses, &a, false);
                 if self.prove_every(&a, o, g, &points) {
                     Ok(())
                 } else {

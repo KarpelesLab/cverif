@@ -5,9 +5,13 @@ void *memcpy(void *, const void *, size_t);
 void *memmove(void *, const void *, size_t);
 void *memset(void *, int, size_t);
 size_t strlen(const char *);
+char *strchr(const char *, int);
+void *memchr(const void *, int, size_t);
 
 void *copy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 void *move(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 void *fill(void *d, int c, size_t n) { return memset(d, c, n); }
 size_t len(const char *s) { return strlen(s); }
+char *chr(const char *s, int c) { return strchr(s, c); }
+void *mchr(const void *s, int c, size_t n) { return memchr(s, c, n); }
 void _start(void) { for (;;); }

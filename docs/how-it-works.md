@@ -1763,6 +1763,24 @@ whole image, the routine's address and the contracts.  The name only says which 
 with several names is proved against the contract of each (the plain `__aeabi_memcpy` for
 `__aeabi_memcpy4` at the same address).
 
+`strchr` and `memchr` a word at a time (newlib's C routines, which test each word for the
+terminator and for the character with the same trick) are proved the same way against what
+C11 says of them: `strchr` returns the first byte of the string, its terminator included,
+that is the character (the low byte of `c`), or a null pointer where none is; `memchr` the
+first such byte of the `n` bytes, or a null pointer, and is read as C reads it, byte by
+byte until the first match, so that `n` may reach past the object where a match comes
+first.  Both may load what `strlen` may (for `memchr`, bytes in the aligned 8-byte blocks of
+the bytes C reads), and store nothing.  Their byte loops are run as they are where they end
+within a word (up to a word boundary, or within the word the word loop stopped at), and the
+pointer a word loop leaves is restated as the string plus a fresh unknown offset, with what
+is proved of it (aligned, not past the terminator or the match, every byte before it not
+the character), which keeps the questions about the bytes after it small.  newlib's `memchr`
+for ARMv7E-M (a doubleword at a time with UADD8 and SEL) and `strrchr` (which calls `strchr`
+in a loop) are not proved yet, and results that rest on them are not `PROVED`.  A
+`strchr` that returns the byte after the one found, runs past the terminator, compares the
+wrong byte, skips the character in its first bytes, or reads a word past the one it stops
+at, is not proved.
+
 A copy or a fill that is not proved for every block, because its code accesses a block a
 halfword or a word at a time and would trap where the block is not aligned (Rust's
 `compiler_builtins` gives `__aeabi_memclr4` and `__aeabi_memcpy4` as `STM` / `LDM` loops), is
