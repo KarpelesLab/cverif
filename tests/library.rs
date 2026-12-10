@@ -1314,9 +1314,13 @@ fn a_routine_that_never_returns_is_not_qualified() {
 /// `rust_div64.S`) is proved by its code against the 64-bit division contract (`div64`): its
 /// shift-and-subtract loops by invariants of the shifted divisor, its `udiv` steps through the
 /// identity of their products, and the callers that divide `uint64_t` values with it are
-/// PROVED.  A remainder one too large, a quotient with the wrong high word on one path, a
-/// quotient left positive for some negative divisors and a store outside the routine's frame
-/// leave the routine, and what rests on it, unproved.
+/// PROVED, and so is the signed `__aeabi_ldivmod`, case by case of the signs (a negative
+/// dividend's magnitude 2^63 a case of its own), and the callers dividing `int64_t` values.
+/// A remainder one too large, a quotient with the wrong high word on one path, a quotient left
+/// positive for some negative divisors, a store outside the routine's frame, a negative
+/// divisor's magnitude one too small, and a dividend's magnitude one too large only for
+/// negative divisors above -2^16 or only for `INT64_MIN` leave the routine, and what rests on
+/// it, unproved.
 #[test]
 fn rust_64bit_division_is_proved_by_its_code() {
     let build = |m: u32| {
@@ -1350,16 +1354,20 @@ fn rust_64bit_division_is_proved_by_its_code() {
         assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
         assert_eq!(rests_on(&r, f, "__aeabi_uldivmod"), "PROVED", "{f}:\n{d}");
     }
-    // (The signed callers are PROVED exactly where the signed routine is.)
-    let signed_proved = func(&r, "__aeabi_ldivmod").status == Status::Proved;
+    assert_eq!(func(&r, "__aeabi_ldivmod").status, Status::Proved, "{d}");
     for f in ["sdiv64", "smod64"] {
-        assert_eq!(func(&r, f).status == Status::Proved, signed_proved, "{f}:\n{d}");
+        assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
+        assert_eq!(rests_on(&r, f, "__aeabi_ldivmod"), "PROVED", "{f}:\n{d}");
     }
+    let signed = ["sdiv64", "smod64"];
     for (m, routine, victims) in [
         (1, "__aeabi_uldivmod", &unsigned[..]),
         (2, "__aeabi_uldivmod", &unsigned[..]),
-        (3, "__aeabi_ldivmod", &["sdiv64", "smod64"][..]),
+        (3, "__aeabi_ldivmod", &signed[..]),
         (4, "__aeabi_uldivmod", &unsigned[..]),
+        (5, "__aeabi_ldivmod", &signed[..]),
+        (6, "__aeabi_ldivmod", &signed[..]),
+        (7, "__aeabi_ldivmod", &signed[..]),
     ] {
         let Some(elf) = build(m) else { return };
         let r = check_only(&elf, victims);

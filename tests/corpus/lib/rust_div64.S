@@ -10,7 +10,12 @@
  * MUTANT 2: the quotient's high word is 0 instead of 1 where the dividend's high word equals
  *           the divisor (below 2^32);
  * MUTANT 3: `__divmoddi4` does not negate the quotient for a divisor in [-2^32, -1];
- * MUTANT 4: `__aeabi_uldivmod` stores the remainder at 0x20000000, outside its frame. */
+ * MUTANT 4: `__aeabi_uldivmod` stores the remainder at 0x20000000, outside its frame;
+ * MUTANT 5: `__divmoddi4` takes a negative divisor's magnitude with a high word one too small;
+ * MUTANT 6: `__divmoddi4` divides a dividend's magnitude one too large where the divisor is
+ *           negative and its magnitude below 2^16 (the 16-bit-step path);
+ * MUTANT 7: `__divmoddi4` divides a dividend's magnitude one too large where the dividend is
+ *           INT64_MIN. */
 #ifndef MUTANT
 #define MUTANT 0
 #endif
@@ -242,7 +247,29 @@ cb_divmoddi4:
 	eor.w	r1, r5, r5, asr #31
 	sbc.w	r1, r1, r5, asr #31
 	subs.w	r2, r2, r4, asr #31
+#if MUTANT == 5
+	sbc.w	r3, r3, #0
+#else
 	sbc.w	r3, r3, r4, asr #31
+#endif
+#if MUTANT == 6
+	cmp	r4, #0
+	bpl.n	1f
+	cmp	r3, #0
+	bne.n	1f
+	cmp.w	r2, #0x10000
+	bcs.n	1f
+	adds	r0, #1
+1:
+#endif
+#if MUTANT == 7
+	cmp.w	r1, #0x80000000
+	bne.n	1f
+	cmp	r0, #0
+	bne.n	1f
+	adds	r0, #1
+1:
+#endif
 	bl	.L803595a
 	ldrd	r3, r2, [sp, #8]
 	cmp	r5, #0
