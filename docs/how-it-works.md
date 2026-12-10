@@ -1091,7 +1091,10 @@ unsigned counters in which every way round the body (which may branch, but
 not call, leave the loop or loop itself) increments `i` once and computes
 some `p + i`: the iteration with `i == n - 1` then forms a pointer that far
 into an object, which lies with the address one past its end in the 32-bit
-address space, so `(n - 1)` elements fit in `2^32 - 1` bytes (nothing is
+address space, so `(n - 1)` elements fit in `2^32 - 1` bytes, and `n` of them
+where every way round also reads or writes the element `p[i]` itself (the
+access is inside the object: `n * 4 <= 2^32 - 1` for words, so `p + 4 * n`
+does not wrap) (nothing is
 assumed: an object larger than `PTRDIFF_MAX` is not undefined in C, and a loop
 that needs that limit is not proved). An attempt that runs out of
 budget is resumed once, with the prover's answers so far and as much again as

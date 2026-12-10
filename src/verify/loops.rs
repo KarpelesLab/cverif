@@ -9940,7 +9940,9 @@ fn rounds(
 /// object, or the behaviour is undefined (C11 6.5.6p8).  An object lies in the address
 /// space with the address one past its end (which C requires to exist and compare above
 /// every element): on this ABI pointers are 32 bits (AAPCS), so it is at most `2^32 - 1`
-/// bytes and `(n - 1) * size <= 2^32 - 1`: `i >= n || n <= (2^32 - 1) / size + 1`.  That
+/// bytes and `(n - 1) * size <= 2^32 - 1`: `i >= n || n <= (2^32 - 1) / size + 1` (or
+/// `n <= (2^32 - 1) / size` where every way round also reads or writes the element `p[i]`
+/// itself, whose bytes are then all in the object).  That
 /// is what the address space allows, nothing assumed of the compiler (GCC's own limit,
 /// `PTRDIFF_MAX`, is not: an object larger than that is not undefined in C).  Compilers
 /// rely on a bound when they replace the test `i < n` by a comparison of a walking pointer
@@ -9972,9 +9974,36 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         bad: bool,
         steps: usize,
         size: Option<u32>,
+        /// The element size of a `p[i]` accessed whole (read or written), not only computed.
+        dsize: Option<u32>,
     }
     fn walk(p: &Program, e: &Expr, always: bool, in_loop: bool, s: &mut Seen) {
         let is = |x: &Expr, v: u32| matches!(x.kind, EK::Local(w) if w == v);
+        // (`p[i]` as an lvalue: the element itself, of `size` bytes, at `p + i`)
+        let element = |x: &Expr, s: &Seen| -> Option<u32> {
+            let EK::Deref(a) = &x.kind else { return None };
+            let EK::PtrAdd(_, idx, size) = &a.kind else {
+                return None;
+            };
+            let mut y: &Expr = idx;
+            while let EK::Cast(z) = &y.kind {
+                if p.bits(y.ty) != 32 {
+                    return None;
+                }
+                y = z;
+            }
+            match &y.kind {
+                EK::Load(v) if is(v, s.i) && p.size_of(x.ty) == Some(*size) => Some(*size),
+                _ => None,
+            }
+        };
+        if in_loop
+            && always
+            && let EK::Load(x) | EK::Assign(x, _) | EK::AssignOp(x, _, _) = &e.kind
+            && let Some(z) = element(x, s)
+        {
+            s.dsize = Some(s.dsize.map_or(z, |w| w.max(z)));
+        }
         match &e.kind {
             EK::Addr(x) if is(x, s.i) || is(x, s.n) => s.bad = true,
             _ if !in_loop => {}
@@ -10037,14 +10066,15 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         bad: false,
         steps: 0,
         size: None,
+        dsize: None,
     };
-    // Per block of the loop: the increments of `i` and the element size of a `p + i` it
-    // computes every time it runs.
-    let mut per: BTreeMap<usize, (usize, Option<u32>)> = BTreeMap::new();
+    // Per block of the loop: the increments of `i`, the element size of a `p + i` it
+    // computes every time it runs, and that of a `p[i]` it accesses every time it runs.
+    let mut per: BTreeMap<usize, (usize, Option<u32>, Option<u32>)> = BTreeMap::new();
     for (k, b) in body.blocks.iter().enumerate() {
         let in_loop = l.inside.contains(&k);
-        let (steps, size) = (s.steps, s.size);
-        (s.steps, s.size) = (0, None);
+        let (steps, size, dsize) = (s.steps, s.size, s.dsize);
+        (s.steps, s.size, s.dsize) = (0, None, None);
         for op in &b.ops {
             match &op.kind {
                 OpKind::Eval(e) => walk(p, e, true, in_loop, &mut s),
@@ -10059,9 +10089,9 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
             _ => {}
         }
         if in_loop {
-            per.insert(k, (s.steps, s.size));
+            per.insert(k, (s.steps, s.size, s.dsize));
         }
-        (s.steps, s.size) = (steps + s.steps, size.max(s.size));
+        (s.steps, s.size, s.dsize) = (steps + s.steps, size.max(s.size), dsize.max(s.dsize));
     }
     // The body may branch (an `if` in it), as long as every way round the loop, from the
     // head back to it, increments `i` exactly once and computes some `p + i`, and nothing
@@ -10070,10 +10100,13 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     // (A way that increments twice, or not at all, or computes no `p + i`, gives no bound.)
     let head = l.head;
     let mut sizes: Option<u32> = None;
-    // (block, increments so far, element size seen so far): every state is explored once
-    let mut seen: HashSet<(usize, usize, Option<u32>)> = HashSet::new();
-    let mut work = vec![(*t, per.get(&head).map_or(0, |x| x.0), per.get(&head).and_then(|x| x.1))];
-    while let Some((k, steps, size)) = work.pop() {
+    // (the least element size of a `p[i]` accessed on every way round, if every way has one)
+    let mut dsizes: Option<Option<u32>> = None;
+    // (block, increments so far, element sizes seen so far): every state is explored once
+    let mut seen: HashSet<(usize, usize, Option<u32>, Option<u32>)> = HashSet::new();
+    let at_head = per.get(&head).copied().unwrap_or((0, None, None));
+    let mut work = vec![(*t, at_head.0, at_head.1, at_head.2)];
+    while let Some((k, steps, size, dsize)) = work.pop() {
         if k == head {
             // (back at the head: one way round)
             let z = size?;
@@ -10081,35 +10114,41 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
                 return None;
             }
             sizes = Some(sizes.map_or(z, |w| w.min(z)));
+            dsizes = Some(match (dsizes, dsize) {
+                (None, d) => d,
+                (Some(Some(w)), Some(d)) => Some(w.min(d)),
+                _ => None,
+            });
             continue;
         }
         if !l.inside.contains(&k) {
             return None;
         }
-        if !seen.insert((k, steps, size)) {
+        if !seen.insert((k, steps, size, dsize)) {
             continue;
         }
         if seen.len() > 4096 {
             return None;
         }
-        let (st, sz) = per.get(&k).copied().unwrap_or((0, None));
-        let (steps, size) = ((steps + st).min(2), size.max(sz));
+        let (st, sz, dz) = per.get(&k).copied().unwrap_or((0, None, None));
+        let (steps, size, dsize) = ((steps + st).min(2), size.max(sz), dsize.max(dz));
         let b = &body.blocks[k];
         if matches!(b.term, Term::Ret(_) | Term::Unreachable) {
             return None;
         }
         for next in successors(&b.term) {
-            work.push((next, steps, size));
+            work.push((next, steps, size, dsize));
         }
     }
     // No cycle inside the body other than through the head.
     if body_has_cycle(body, l, *t) {
         return None;
     }
+    let dsize = dsizes.flatten();
     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
         eprintln!(
-            "counted loop at block {}: size {:?} bad {} steps {}",
-            l.head, sizes, s.bad, s.steps
+            "counted loop at block {}: size {:?} accessed {:?} bad {} steps {}",
+            l.head, sizes, dsize, s.bad, s.steps
         );
     }
     let size = sizes.filter(|&z| z >= 2 && !s.bad)?;
@@ -10118,8 +10157,19 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         ty: cond.ty,
         loc: cond.loc,
     };
+    // Where every way round also accesses the element `p[i]` itself (reads or writes its
+    // `dsize` bytes), the iteration with `i == n - 1` accesses `dsize` bytes that end
+    // `n * dsize` bytes or more into an object, which are all inside it (C11 6.5.6p8, 6.5.3.2p4:
+    // an access outside the object is undefined), so `n * dsize <= 2^32 - 1` as well: one
+    // element fewer than the pointer alone allows.  (A `p` that is not at the start of its
+    // object puts the element further in: the bound only grows tighter.  An increment of `i`
+    // made before the access in the way round has it access `p[n]`: further in again.)
+    let bound = match dsize {
+        Some(d) if d >= 1 => (((1u64 << 32) - 1) / size as u64 + 1).min(((1u64 << 32) - 1) / d as u64),
+        _ => ((1u64 << 32) - 1) / size as u64 + 1,
+    };
     let limit = Expr {
-        kind: EK::Const(((1u64 << 32) - 1) / size as u64 + 1),
+        kind: EK::Const(bound),
         ty: b.ty,
         loc: b.loc,
     };
