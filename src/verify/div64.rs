@@ -18,9 +18,11 @@
 //! and `r < d` (the division theorem).  Signed, with n, d, q, r read as signed values, exactly
 //! where `n = q d + r`, `|r| < |d|` and r is 0 or has the sign of n (C11 6.5.5p6).  The signed
 //! form is proved case by case of the signs of n and d (each case is every input with those
-//! signs: the high words are a constant sign bit and an unknown of 31 bits), with the
-//! magnitudes `|n|`, `|d|` in place of n and d below, and at a return `|n| = Q |d| + R` for
-//! `Q = ±q`, `R = ±r` as the signs say (see `ret_signed`), which gives `n = q d + r`.
+//! signs: the high words are a constant sign bit and an unknown of 31 bits; a negative n is
+//! two cases, `INT64_MIN` as constant words and every other n), each with a budget of its
+//! own, with the magnitudes `|n|`, `|d|` in place of n and d below, and at a return
+//! `|n| = Q |d| + R` for `Q = ±q`, `R = ±r` modulo 2^64 as the signs say (see `ret_signed`),
+//! which gives `n = q d + r`.
 //!
 //! # The proof
 //!
@@ -170,7 +172,9 @@ enum Tpl {
 }
 
 /// The roles of a loop's registers, and the pairs of registers that shift right as one.
-type Roles = ([Role; 16], Vec<(usize, usize)>);
+/// The roles of the registers, the pairs that shift right, and the paths of the probe back
+/// to the head (see `roles`).
+type Roles = ([Role; 16], Vec<(usize, usize)>, Vec<(Vec<T>, [T; 16])>);
 
 #[derive(Clone)]
 struct Inst {
@@ -241,6 +245,8 @@ struct E<'a> {
     nfresh: u32,
     paths: usize,
     splits: u32,
+    /// The work budget (of each case of the signs, for the signed form).
+    work: u64,
 }
 
 /// Is the code at `addr` proved to meet the 64-bit division contract (see the module's
@@ -327,6 +333,7 @@ fn prove_code(
         nfresh: 0,
         paths: 0,
         splits: 0,
+        work,
     };
     let t0 = std::time::Instant::now();
     for c in calls {
@@ -337,10 +344,12 @@ fn prove_code(
     let r = e.run();
     if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() || debug() {
         eprintln!(
-            "div64 {addr:#x} signed {signed}: {r:?} ({} ms, work {}, {} paths)",
+            "div64 {addr:#x} signed {signed}: {r:?} ({} ms, work {}, {} paths, terms {}, counters {:?})",
             t0.elapsed().as_millis(),
             e.ctx.work(),
             e.paths,
+            e.ctx.tm.len(),
+            e.ctx.prover.counters(),
         );
     }
     r
@@ -574,18 +583,42 @@ impl E<'_> {
         // of their magnitudes.
         // (In each case the high words are their sign bit, a constant, and an unknown of 31
         // bits: the case is every input with those signs, and the code's sign tests and
-        // masks fold away.)
+        // masks fold away.  A negative n is two cases: `INT64_MIN`, the one n whose
+        // magnitude is 2^63, as constant words, and every other, whose magnitude is below
+        // 2^63, which a loop's invariant may need.)
         let h1 = self.ctx.named_sym("l.r1.low", 31);
         let h3 = self.ctx.named_sym("l.r3.low", 31);
-        for (sn, sd) in [(false, false), (false, true), (true, false), (true, true)] {
+        let r0 = self.regs0[0];
+        let min = self.ctx.tm.konst(64, 1 << 63);
+        for (sn, sd, is_min) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             for (r, low, neg) in [(1, h1, sn), (3, h3, sd)] {
                 let top = self.ctx.tm.konst(1, neg as u64);
                 self.regs0[r] = self.ctx.tm.concat(top, low);
             }
+            self.regs0[0] = r0;
+            if is_min {
+                self.regs0[0] = self.k32(0);
+                self.regs0[1] = self.k32(1 << 31);
+            }
             self.n = self.ctx.tm.concat(self.regs0[1], self.regs0[0]);
             self.d = self.ctx.tm.concat(self.regs0[3], self.regs0[2]);
-            let pre = self.domain();
+            let mut pre = self.domain();
+            if sn && !is_min {
+                let m = self.ctx.tm.eq(self.n, min);
+                pre.push(self.ctx.tm.not(m));
+            }
             self.signs = (sn, sd);
+            // (Each case is a division of magnitudes, as the unsigned form's, with a budget
+            // of its own.)
+            let (base, mt) = (self.ctx.work(), self.ctx.max_terms);
+            self.ctx.set_budget(base.saturating_add(self.work), mt, None);
             self.ng = if sn { self.ctx.tm.neg(self.n) } else { self.n };
             self.dg = if sd { self.ctx.tm.neg(self.d) } else { self.d };
             self.run_from(pre)?;
@@ -955,6 +988,9 @@ impl E<'_> {
     fn transport(&mut self, pc: Vec<T>, from: &View, to: &View) -> Result<(), String> {
         let (n, d) = (self.ng, self.dg);
         self.splits = 0;
+        // (A solver with no circuit of earlier questions, see `Prover::renew`: the questions of
+        // one return or step, asked of terms of their own, are cheaper so.)
+        self.ctx.prover.renew();
         let mut todo = vec![pc];
         while let Some(pc) = todo.pop() {
             let mut cv = Conv::new(&mut self.ctx, pc.clone());
@@ -1067,10 +1103,17 @@ impl E<'_> {
 
     /// The signed contract at a return `e` from `st` with quotient `q` and remainder `r`, in
     /// the case `signs` of the signs of n and d (see `run`): with q, r read as signed values,
-    /// r is zero or has the sign of n, `|r| < |d|`, and, case by case of the signs of q and r,
-    /// `|n| = Q |d| + R` for `Q = ±q` (negated where exactly one of n and d is negative) and
-    /// `R = ±r` (negated where n is): then `n = q d + r` (multiply by the sign of n), which
-    /// with the two conditions is C's truncating division (C11 6.5.5p6).
+    /// r is zero or has the sign of n, `|r| < |d|`, and `n = q d + r`, which with the two
+    /// conditions is C's truncating division (C11 6.5.5p6).
+    ///
+    /// With `Q = -q` (modulo 2^64) where exactly one of n and d is negative, else q, and
+    /// `R = -r` where n is, else r, read as unsigned values, it is proved that r is zero or
+    /// has n's sign, that `R < |d|`, and that `|n| = Q |d| + R` as integers (the view
+    /// `(S = 1, Q, R)` carried).  Then `Q <= |n| / |d| <= 2^63`, and `Q = 2^63` only for
+    /// `|n| = 2^63, |d| = 1`, which with n's and d's signs equal is `INT64_MIN / -1`, outside
+    /// the domain; so the signed reading of q, congruent to `±Q`, is `±Q` (in `[-2^63, 0]`
+    /// where negated, in `[0, 2^63)` where not), and likewise r is `±R` (`R < |d| <= 2^63`).
+    /// Multiplying `|n| = Q |d| + R` by n's sign gives `n = q d + r`.
     fn ret_signed(&mut self, st: &State, e: &End, q: T, r: T) -> Result<(), String> {
         let pc = e.pc.clone();
         let (sn, sd) = self.signs;
@@ -1087,40 +1130,14 @@ impl E<'_> {
         if !self.prove(&pc, lt) {
             return Err("the remainder returned is not below the divisor".into());
         }
+        let qa = if sn != sd { self.ctx.tm.neg(q) } else { q };
         let (pc, from) = self.solved(st, pc);
-        let qneg = self.ctx.tm.slt(q, z);
-        let one = self.ctx.tm.konst(64, 1);
-        let k64 = self.k32(64);
-        for sq in [false, true] {
-            for sr in [false, true] {
-                let mut pc2 = pc.clone();
-                pc2.push(if sq { qneg } else { self.ctx.tm.not(qneg) });
-                pc2.push(if sr { rneg } else { self.ctx.tm.not(rneg) });
-                let f = self.ctx.tm.fals();
-                if self.prove(&pc2, f) {
-                    continue;
-                }
-                // (A signed value is the unsigned one less 2^64 where negative.)
-                let signed = |t: T, neg: bool, c: i128| {
-                    let mut v = vec![Part { t, e: None, c }];
-                    if neg {
-                        v.push(Part {
-                            t: one,
-                            e: Some(k64),
-                            c: -c,
-                        });
-                    }
-                    v
-                };
-                let to = View {
-                    s: None,
-                    q: signed(q, sq, if sn != sd { -1 } else { 1 }),
-                    x: signed(r, sr, if sn { -1 } else { 1 }),
-                };
-                self.transport(pc2, &from, &to)?;
-            }
-        }
-        Ok(())
+        let to = View {
+            s: None,
+            q: vec![Part { t: qa, e: None, c: 1 }],
+            x: vec![Part { t: ra, e: None, c: 1 }],
+        };
+        self.transport(pc, &from, &to)
     }
 
     /// Where the path condition fixes the iteration count of a general state (a linear
@@ -1404,19 +1421,38 @@ impl E<'_> {
         if back.iter().any(|a| a.fregs != e.fregs) {
             return Err("a loop changes the floating-point registers".into());
         }
-        Ok(Some((roles, pairs)))
+        let back = back.into_iter().map(|a| (a.pc.clone(), a.regs)).collect();
+        Ok(Some((roles, pairs, back)))
     }
 
     /// The guesses of a template for the loop at the arrival `e` (roles `roles`), the most
     /// likely first: those whose facts and view hold on a model of the arrival.
-    fn guesses(&mut self, e: &End, roles: &[Role; 16], pairs: &[(usize, usize)]) -> Vec<(Tpl, [Role; 16])> {
+    fn guesses(
+        &mut self,
+        e: &End,
+        roles: &[Role; 16],
+        pairs: &[(usize, usize)],
+        back: &[(Vec<T>, [T; 16])],
+    ) -> Vec<(Tpl, [Role; 16])> {
         // (On a few models of the arrival, each one with another dividend than the ones
         // before: a guess must hold on all.)
         let mut pc = e.pc.clone();
         let mut out: Option<Vec<(Tpl, [Role; 16])>> = None;
+        // (Guesses that do not hold again after the probe's iteration on a model: tried last.)
+        let mut late: Vec<Tpl> = Vec::new();
         for _ in 0..3 {
             let Some(env) = self.model(&pc) else { break };
             let got = self.guesses_on(&env, e, roles, pairs);
+            if let Some((_, regs)) = back
+                .iter()
+                .find(|a| a.0.iter().all(|&c| val(&self.ctx, c, &env) & 1 == 1))
+            {
+                for g in &got {
+                    if !late.contains(&g.0) && !self.again(&env, regs, g.0) {
+                        late.push(g.0);
+                    }
+                }
+            }
             if debug() {
                 eprintln!(
                     "div64: {} guesses on this model: {:?}",
@@ -1450,9 +1486,31 @@ impl E<'_> {
                 Tpl::T2 { r, q0, .. } => moved(r.0) + moved(r.1) + 2 * u32::from(odd(q0.0) || odd(q0.1)),
             }
         };
-        out.sort_by_key(score);
+        out.sort_by_key(|g| (late.contains(&g.0), score(g)));
         out.truncate(MAX_GUESSES);
         out
+    }
+
+    /// Does the T1 guess `tpl` hold of the registers `regs` one iteration on, on the model
+    /// `env` (the mask a power of two, `ds = d * mask`, Q zero at and below the mask's bit,
+    /// `X / 2 < ds`, `n = Q d + X`)?  Only an order of the guesses: T2 guesses are not looked at.
+    fn again(&self, env: &crate::term::Env, regs: &[T; 16], tpl: Tpl) -> bool {
+        let Tpl::T1 { mask, ds, x, q, qhi } = tpl else {
+            return true;
+        };
+        let r = |i: usize| val(&self.ctx, regs[i], env) as u128;
+        let rp = |(lo, hi): (usize, usize)| r(hi) << 32 | r(lo);
+        let (nv, dv) = (
+            val(&self.ctx, self.ng, env) as u128,
+            val(&self.ctx, self.dg, env) as u128,
+        );
+        let mv = r(mask);
+        let qq = r(q) + qhi.map_or(0, |h| r(h) << 32);
+        mv.is_power_of_two()
+            && rp(ds) == dv * mv
+            && r(q) & (2 * mv - 1) == 0
+            && rp(x) / 2 < rp(ds)
+            && qq.checked_mul(dv).and_then(|p| p.checked_add(rp(x))) == Some(nv)
     }
 
     /// The guesses that hold on the model `env` (see `guesses`).
@@ -1623,7 +1681,7 @@ impl E<'_> {
             view: st.view.clone(),
             inst: None,
         };
-        let Some((mut roles, pairs)) = self.roles(e, st)? else {
+        let Some((mut roles, pairs, back)) = self.roles(e, st)? else {
             return Ok((exact, None));
         };
         let mut last = format!("no invariant guessed for the loop at {:#x}", e.at);
@@ -1633,7 +1691,7 @@ impl E<'_> {
             if debug() {
                 eprintln!("div64: loop at {:#x} roles {roles:?}", e.at);
             }
-            let guesses = self.guesses(e, &roles, &pairs);
+            let guesses = self.guesses(e, &roles, &pairs, &back);
             if debug() {
                 eprintln!("div64: guesses {guesses:?}");
             }
@@ -1807,8 +1865,18 @@ impl E<'_> {
             }
         }
         let (must, opt) = self.facts_all(&inst, k1, &want);
+        // (The same facts of the path's own registers: equal to the template's under the
+        // path condition, every register the template fixes having just been proved equal
+        // to it, the others being the path's in both.  Asked where the template's form is
+        // not proved: the path's shifts its divisor by one place where the template's
+        // shifts d by the count again, which can keep the solver from an answer.)
+        let mut own = None;
         for (j, f) in must.into_iter().enumerate() {
-            if !self.prove(&e.pc, f) {
+            if self.prove(&e.pc, f) {
+                continue;
+            }
+            let g = own.get_or_insert_with(|| self.facts_all(&inst, k1, &e.regs).0)[j];
+            if !self.prove(&e.pc, g) {
                 if debug() {
                     eprintln!("div64: fact {j} not kept; path:");
                     for &c in &e.pc {

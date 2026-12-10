@@ -1695,13 +1695,14 @@ invariants guessed from one iteration: the divisor shifted right with a one-bit 
 (compiler_builtins' `u64_div_rem`), or the dividend shifted left with the quotient bits in
 the same registers (libgcc without a divide instruction).  At every return the solver proves
 the remainder below the divisor.  Signed division is proved case by case of the signs, on the
-magnitudes.
+magnitudes (a negative dividend is two cases: `INT64_MIN`, whose magnitude is 2^63, and the
+others), each case with a budget of its own.
 
-Proved today: Rust's compiler_builtins as rustc builds it for thumbv7em (the unsigned
-routine; the Trezor Safe 3 bootloader).  Not yet: libgcc's routines (for ARMv7-M they
-estimate each 16-bit quotient digit and correct it, whose bound is Knuth's theorem; for
-ARMv6-M the shift-and-subtract loop is reached by many paths through `__clzdi2`), and the
-signed compiler_builtins routine.  A caller of a routine not proved is `INCONCLUSIVE`, naming
+Proved today: Rust's compiler_builtins as rustc builds it for thumbv7em (both routines; the
+Trezor Safe 3 bootloader).  The signed one takes some two million work units (a minute and a
+half), once per image.  Not yet: libgcc's routines (for ARMv7-M they estimate each 16-bit
+quotient digit and correct it, whose bound is Knuth's theorem; for ARMv6-M the
+shift-and-subtract loop is reached by many paths through `__clzdi2`).  A caller of a routine not proved is `INCONCLUSIVE`, naming
 it.  A routine not proved is not tried again in the same run, nor in the same process for
 another image where the same code (every instruction reached, and the bytes around them where
 constants are read, the same relative to the entry) is linked at another address: a failure is

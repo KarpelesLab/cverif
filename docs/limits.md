@@ -120,8 +120,9 @@ link back.
 - `malloc` and friends are ordinary external functions: the freshness of the
   memory they return is not known.
 - 64-bit division routines are proved by their code only where they are built
-  as Rust's compiler_builtins builds them (unsigned); libgcc's `__aeabi_uldivmod`
-  / `__aeabi_ldivmod` are not proved, and what rests on them is `INCONCLUSIVE`.
+  as Rust's compiler_builtins builds them (unsigned and signed); libgcc's
+  `__aeabi_uldivmod` / `__aeabi_ldivmod` are not proved, and what rests on them is
+  `INCONCLUSIVE`.
 - Some compiler arithmetic is beyond the prover. 64-bit division and
   remainder by a constant are compared when they go through
   `__aeabi_uldivmod` / `__aeabi_ldivmod` (any divisor), and when expanded

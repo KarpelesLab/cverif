@@ -12522,9 +12522,10 @@ const QUALIFY_WORK: u64 = 600_000;
 /// small questions.
 const DIVIDE_WORK: u64 = 4_000_000;
 
-/// The same for a 64-bit division routine (`div64`).  (compiler_builtins' unsigned division,
-/// proved, takes some 350 000; libgcc's for ARMv8-M Mainline, not proved, went on to 3 000 000
-/// in four and a half minutes, in every image it is linked into.)
+/// The same for a 64-bit division routine (`div64`), and for each case of the signs of a
+/// signed one.  (compiler_builtins' unsigned division, proved, takes some 350 000, its signed
+/// division at most 700 000 a case; libgcc's for ARMv8-M Mainline, not proved, went on to
+/// 3 000 000 in four and a half minutes, in every image it is linked into.)
 const DIVIDE64_WORK: u64 = 1_000_000;
 
 /// Where the outcomes of `qualified` are kept across runs: under the cache directory, for
