@@ -8346,6 +8346,7 @@ fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], firs
     ));
     o.cov.clear();
     o.bytes.clear();
+    ct_hooks::ct_unsettled(&mut o.report);
 }
 
 /// Run `run`, and if a wall-clock deadline was reached meanwhile (a solver query given up on
@@ -11024,6 +11025,7 @@ fn readings(
                     o.bytes.clear();
                 }
                 o.report.status = s;
+                ct_hooks::ct_unsettled(&mut o.report);
             }
         }
     };

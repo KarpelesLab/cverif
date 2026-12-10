@@ -1221,6 +1221,21 @@ pub(super) fn ct_settle(o: FuncOutcome, plain: impl FnOnce() -> FuncOutcome) -> 
     e
 }
 
+/// A result whose verdict was made weaker after its constant-time claim was settled (a build
+/// fact or a reading of the source under which it is not proved, see `both_ways` and
+/// `readings`): a claim that said constant time says it is not established, as the verdict
+/// does.  Left as it was, callers that give it secrets rested on a claim made under one
+/// reading only (`ct_callees` reads the claim, not the verdict).
+pub(super) fn ct_unsettled(r: &mut FuncReport) {
+    if let Some(c) = &mut r.constant_time
+        && matches!(c.claim, "proved" | "bounded")
+        && !matches!(r.status, Status::Proved | Status::Bounded(_))
+    {
+        c.claim = "inconclusive";
+        c.note = "constant time not established under every reading of the build or source".into();
+    }
+}
+
 /// The functions a call giving them secrets checks as constant time (see
 /// [`crate::ct::Checker::call_body_public`]): those of the source whose code is in the image and is
 /// verified against it, by name with their number of parameters.  Not: a routine written in
@@ -1658,6 +1673,16 @@ pub(super) fn ct_auto(
                             cov: std::mem::take(&mut outs[i].cov),
                             bytes: std::mem::take(&mut outs[i].bytes),
                         };
+                        // (Its constant time not established, the result is not proved
+                        // either, as everywhere else a claim is not: see `ct_verdict`.)
+                        if o.report.constant_time.is_some()
+                            && matches!(o.report.status, Status::Proved | Status::Bounded(_))
+                        {
+                            o.report.status = Status::Inconclusive(
+                                "constant time not checked: the binary differs from the source as verified alone"
+                                    .into(),
+                            );
+                        }
                     }
                     outs[i] = o;
                 }
