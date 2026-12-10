@@ -2976,12 +2976,13 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 
 // ----- output ---------------------------------------------------------------------------
 
-/// The constant-time marks the given tables put on a name, as written after it (with a
+/// The marks (constant time, caller frame) the given tables put on a name, as written after it (with a
 /// leading space; empty when there are none): the parameters of every `ct` mark in one list.
 fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
     let mut ct: Option<Vec<String>> = None;
     let mut secret = false;
     let mut public = false;
+    let mut frame: Option<u32> = None;
     for t in image.tags.iter().filter(|t| t.name == name) {
         match &t.tag {
             inputs::Tag::ConstantTime(p) if kind == SymKind::Func => {
@@ -2994,6 +2995,7 @@ fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
             }
             inputs::Tag::Secret if kind == SymKind::Object => secret = true,
             inputs::Tag::Public if kind == SymKind::Object => public = true,
+            inputs::Tag::CallerFrame(n) if kind == SymKind::Func => frame = frame.max(Some(*n)),
             _ => {}
         }
     }
@@ -3006,6 +3008,9 @@ fn marks_of(image: &Image, name: &str, kind: SymKind) -> String {
     }
     if public {
         o.push_str(" public");
+    }
+    if let Some(n) = frame {
+        let _ = write!(o, " {}", inputs::Tag::CallerFrame(n).text());
     }
     o
 }

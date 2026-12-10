@@ -3783,7 +3783,7 @@ fn expose_at_arrival(cut: &mut Cut, sp0: T, e: ExposedLocal) {
 /// the object's bytes, and a wrong place fails the proof.
 fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[T]) {
     let sp0 = job.regs[13];
-    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    let top = job.frame_top() as i64;
     let depth = *job.frame_depth.get_or_init(|| super::frame_depth(job.image, job.entry));
     for (i, &v) in cvals.iter().enumerate() {
         let Some((base, off)) = ctx.private_split(v) else {
@@ -7179,7 +7179,7 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
 /// in the fixed part; that a block lies below is checked at every arrival in any case.
 fn frame_floor(job: &Job, cut: &Cut) -> i64 {
     let sp0 = job.regs[13];
-    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    let top = job.frame_top() as i64;
     (cut.m_locs.iter())
         .filter_map(|l| match l.place {
             Place::Mem { base, off, .. } if base == sp0 => Some(off),
@@ -8616,6 +8616,9 @@ fn falls_into(ctx: &mut Ctx, job: &Job, from: u32, to: u32) -> bool {
         return false;
     }
     let mut m = Machine::new(ctx, from, job.regs);
+    // (A store into the frame is no way out of the line: the frame as `verify_function`
+    // gives it.)
+    m.stack_top = job.frame_top();
     // (A misaligned access, which faults, leaves the line too.)
     m.set_profile(job.image);
     m.blocks = job.blocks.clone();

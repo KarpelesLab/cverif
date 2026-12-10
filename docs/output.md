@@ -279,6 +279,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(assuming volatile bit-field: an access to the byte or halfword of its container that holds it is the access to it ...)` | [Volatile bit-fields](how-it-works.md#volatile-bit-fields) |
 | `(assuming nothing reads what the source stores before a loop that never ends)` | [Endless loops](how-it-works.md#endless-loops-and-functions-that-do-not-return) |
 | `(assuming the 2 addresses named foo are one function)` | [One name at several addresses](how-it-works.md#one-name-at-several-addresses) |
+| `(assuming caller frame of 724 bytes for f)` (`--caller-frame`, the mark `caller-frame=N`) | [usage.md](usage.md#functions-that-run-in-their-callers-frame---caller-frame) |
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
 | `compiler`, `options` (`--compiler`, `--options`: how the source was preprocessed; in the JSON `assumptions` without a `functions` list, as they apply to every function) | [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |

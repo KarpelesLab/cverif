@@ -31,7 +31,9 @@ option). A map also works
 alongside an ELF file, and gives binary coverage per object file, with
 library code that has no source counted as unverified. An `nm` table may also
 carry constant-time marks after its names, for an ELF file as well (see
-[Marks in the symbol table](constant-time.md#marks-in-the-symbol-table)).
+[Marks in the symbol table](constant-time.md#marks-in-the-symbol-table)), and the
+mark `caller-frame=N` (see [Functions that run in their caller's
+frame](#functions-that-run-in-their-callers-frame---caller-frame)).
 
 In a linked image, `.data` is compared where its initial values are stored
 (the load address), the vector table is compared as the array of function
@@ -505,6 +507,54 @@ directory can plant a `PROVED`, and the key is a fast hash, not a cryptographic 
 directory where only the verifying user writes, and do not share it with the party whose
 binary is being checked.
 
+## Functions that run in their caller's frame: `--caller-frame`
+
+Under `-Os` a compiler may share code between functions so that one of them has no
+prologue and runs in a frame its caller set up: its first instruction already loads and
+stores at positive offsets from the stack pointer it was entered with
+(`str r3, [sp, #100]`). cverif models every function as owning its frame and nothing
+above its incoming stack arguments, so such a store is one into the caller's frame and
+the function is a `MISMATCH` at 0 paths, whatever the source says.
+
+`--caller-frame NAME:N` (N in decimal, or hex with `0x`; up to `0x10000`; may be
+repeated), or the mark `caller-frame=N` after the name in a `--symbols` table, states
+a fact cverif cannot see in the code:
+
+> the `N` bytes at and above NAME's entry stack pointer belong to NAME for as long as it
+> runs, and its caller does not read back what NAME leaves there.
+
+With that statement those bytes are part of NAME's frame, exactly as its own stack is:
+
+- what NAME reads there before writing it is unknown, a value of its own that equals
+  nothing the source computes (C cannot name its caller's frame), so a body that uses
+  what the caller left in a slot is a difference;
+- what NAME writes there is its scratch, and its locals may be placed there; it is not
+  compared at return;
+- a store at offset `N` or above is still a store into the caller's frame, a difference.
+
+Every result of NAME names the statement: `assumes: caller frame of N bytes for NAME`.
+It is yours to check, for every way NAME is entered (by `bl`, or by a branch from the
+function that owns the frame: the entry stack pointer is the one at the first
+instruction either way, and is 8-byte aligned as at any call, see
+[How it works](how-it-works.md)). NAME must return as a function does, to the link
+register with the stack pointer it was entered with.
+
+The other reading, that the region is the caller's memory and every store into it an
+effect the result must compare, would need the source to say what the caller keeps
+there, which C cannot. So the statement is the one the source can be checked under,
+and it is made only where you give it.
+
+A caller does not rest on the statement: a call to NAME is never compared as a call
+(as a function verified on its own would be), its code is followed instead and runs in
+the caller's own frame under the caller's rules, so its stores must land in the
+caller's frame and the caller's result assumes nothing about NAME's frame.
+
+Only the frame is declared for now. Values the frame's owner leaves in registers for
+NAME (live-in registers) are not: a body that reads a register the calling convention
+does not pass is compared against the source as it is. A later mark will extend the
+same line (`caller-frame=0x2d4 live-in=r4,r6`); until then such a word is refused as an
+unknown mark rather than ignored.
+
 ## Other options
 
 - `-fshort-enums` / `-fno-short-enums`: enumerated types take the smallest type that fits,
@@ -543,3 +593,4 @@ binary is being checked.
 | `--no-joins` | [Cutting a function](how-it-works.md#cutting-a-function-where-its-paths-join) |
 | `--standard-aliasing`, `-fno-strict-aliasing` | [Strict aliasing](how-it-works.md#strict-aliasing) |
 | `--strict-stack` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
+| `--caller-frame` | [Functions that run in their caller's frame](#functions-that-run-in-their-callers-frame---caller-frame) |

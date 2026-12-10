@@ -232,11 +232,13 @@ impl SymInfo {
 /// 08001500 T ct_zeroize ct
 /// 20000100 00000010 D round_keys secret
 /// 20000200 00000004 D SystemCoreClock public
+/// 08101200 00000a60 T apdu_loop caller-frame=0x2d4
 /// ```
 ///
 /// `ct` is the command line's `--constant-time NAME`, `ct=p,*q,2` its `--constant-time
 /// NAME:p,*q,2` (parameters by name or position, `*` for the memory a pointer points to, no
-/// spaces in the list), `secret` its `--secret NAME`, `public` its `--public NAME`.  In the POSIX format (`nm -P`) the marks
+/// spaces in the list), `secret` its `--secret NAME`, `public` its `--public NAME`,
+/// `caller-frame=N` its `--caller-frame NAME:N` (N in decimal or, with `0x`, in hex).  In the POSIX format (`nm -P`) the marks
 /// follow the value and size, in the System V format (`nm -f sysv`) they are an eighth
 /// `|`-separated field.  They come before the provenance column (`# ...`) of a table that
 /// `--emit-symbols` wrote.  Any other word after the name is left alone, as before (`nm -l`
@@ -251,6 +253,10 @@ pub enum Tag {
     Secret,
     /// `public`: the object never holds a value that depends on the secrets.
     Public,
+    /// `caller-frame=N`: the function runs in a frame its caller set up, and the `N` bytes
+    /// at and above its entry stack pointer are its own for as long as it runs (see
+    /// `verify::Options::caller_frames`).
+    CallerFrame(u32),
 }
 
 /// A mark with the line that carries it.
@@ -292,12 +298,16 @@ impl Tag {
                     )));
                 }
                 out.push(Tag::ConstantTime(params));
+            } else if let Some(n) = w.strip_prefix("caller-frame=") {
+                out.push(Tag::CallerFrame(
+                    frame_size(n).map_err(|why| bad(format!("`{w}`: {why}")))?,
+                ));
             } else if let Some((k, _)) = w.split_once('=')
                 && !k.is_empty()
-                && k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                && k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_' || c == b'-')
             {
                 return Err(bad(format!(
-                    "unknown mark `{w}` (the marks are ct, ct=PARAMS, secret and public)"
+                    "unknown mark `{w}` (the marks are ct, ct=PARAMS, secret, public and caller-frame=N)"
                 )));
             }
         }
@@ -311,8 +321,39 @@ impl Tag {
             Tag::ConstantTime(p) => format!("ct={}", p.join(",")),
             Tag::Secret => "secret".into(),
             Tag::Public => "public".into(),
+            Tag::CallerFrame(n) => format!("caller-frame={n:#x}"),
         }
     }
+}
+
+/// The largest frame `caller-frame=N` / `--caller-frame NAME:N` may declare.  The model
+/// keeps the stack a megabyte away from both ends of the address space (`verify`'s
+/// `FRAME_SPAN`); a declared frame stays well inside that span.
+pub const MAX_CALLER_FRAME: u32 = 1 << 16;
+
+/// The size of a declared caller frame: decimal, or hex with `0x`; from 1 to
+/// [`MAX_CALLER_FRAME`] bytes.
+pub fn frame_size(text: &str) -> Result<u32, String> {
+    let n = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => text.parse::<u32>().ok(),
+    };
+    match n {
+        Some(n) if (1..=MAX_CALLER_FRAME).contains(&n) => Ok(n),
+        Some(_) => Err(format!("a caller frame is from 1 to {MAX_CALLER_FRAME:#x} bytes")),
+        None => Err(format!("`{text}` is not a size (decimal, or hex with 0x)")),
+    }
+}
+
+/// The caller frames the marks declare (`caller-frame=N`), by function name, in the form of
+/// [`crate::verify::Options::caller_frames`].
+pub fn caller_frames(tags: &[SymTag]) -> Vec<(String, u32)> {
+    (tags.iter())
+        .filter_map(|t| match t.tag {
+            Tag::CallerFrame(n) => Some((t.name.clone(), n)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Check the marks of the symbol tables against the image and keep them in it.  A mark names
@@ -324,7 +365,7 @@ impl Tag {
 pub fn attach_tags(image: &mut Image, tags: &[SymTag]) -> Result<(), String> {
     for t in tags {
         let kind = match t.tag {
-            Tag::ConstantTime(_) => SymKind::Func,
+            Tag::ConstantTime(_) | Tag::CallerFrame(_) => SymKind::Func,
             Tag::Secret | Tag::Public => SymKind::Object,
         };
         let what = if kind == SymKind::Func { "function" } else { "object" };
@@ -364,6 +405,8 @@ pub fn tag_options(tags: &[SymTag]) -> crate::ct::Options {
                     o.public.push(t.name.clone())
                 }
             }
+            // (Not a constant-time mark: see `caller_frames`.)
+            Tag::CallerFrame(_) => {}
         }
     }
     o
@@ -476,7 +519,7 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
         let addr = addr & !((kind == SymKind::Func) as u32);
         for tag in tags {
             let fits = match tag {
-                Tag::ConstantTime(_) => kind == SymKind::Func,
+                Tag::ConstantTime(_) | Tag::CallerFrame(_) => kind == SymKind::Func,
                 Tag::Secret | Tag::Public => kind == SymKind::Object,
             };
             if !fits {
@@ -1176,5 +1219,28 @@ mod tests {
         // The addresses of a relocatable object are cverif's own: the name and kind count.
         attach_tags(&mut image(true), &info("00000001 T f ct\n00000000 D k secret\n")).unwrap();
         assert!(attach_tags(&mut image(true), &info("00000001 T g ct\n")).is_err());
+        // `caller-frame=N`: a function's, in decimal or hex, written back in hex.
+        let mut img = image(false);
+        attach_tags(
+            &mut img,
+            &info("00000101 T f caller-frame=0x2d4\n00000101 T f caller-frame=16 ct\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            caller_frames(&img.tags),
+            vec![("f".to_string(), 0x2d4), ("f".to_string(), 16)]
+        );
+        assert_eq!(tag_options(&img.tags).funcs, vec![("f".to_string(), Vec::new())]);
+        assert_eq!(Tag::CallerFrame(0x2d4).text(), "caller-frame=0x2d4");
+        for (t, why) in [
+            ("00000101 T f caller-frame=\n", "not a size"),
+            ("00000101 T f caller-frame=0\n", "from 1 to"),
+            ("00000101 T f caller-frame=0x10001\n", "from 1 to"),
+            ("00000101 T f live-in=r4\n", "unknown mark"),
+            ("20000000 D k caller-frame=8\n", "marks a function"),
+        ] {
+            let e = parse_symbols(t).map(|_| ()).unwrap_err();
+            assert!(e.contains(why), "{t:?}: {e}");
+        }
     }
 }

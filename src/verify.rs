@@ -101,6 +101,12 @@ pub struct Options {
     pub ct: crate::ct::Options,
     /// What the program and the command line mark, located in the image (set by `verify_with`).
     pub ct_spec: Option<std::sync::Arc<crate::ct::Spec>>,
+    /// Functions that run in a frame their caller set up (`--caller-frame NAME:N`, the mark
+    /// `caller-frame=N` of a symbol table): (name, N).  The `N` bytes at and above the entry
+    /// stack pointer are the function's own for as long as it runs, as its frame is: a fact
+    /// the user states, which the function's result names (see `CallerFrame`).  Several
+    /// entries for one name: the largest counts.
+    pub caller_frames: Vec<(String, u32)>,
     /// (Set by the verifier.)  The library contracts (see `library_contracts`) are settled
     /// apart from the function (while it is verified, or for a result kept in the cache): the
     /// assumption about the program's library functions is left to `settle_library`, once
@@ -165,6 +171,7 @@ impl Default for Options {
             no_snan: false,
             ct: Default::default(),
             ct_spec: None,
+            caller_frames: Vec::new(),
             defer_library: false,
             contract: crate::sym::CONTRACT_NONE,
             sp_phase: None,
@@ -495,6 +502,9 @@ struct Job<'a> {
     protector: Protector,
     args: Vec<T>,
     stack_args: Vec<(u32, T)>,
+    /// The caller frame declared for the function (`Options::caller_frames`), in bytes from
+    /// the entry stack pointer up; 0 if none.  See `frame_top`.
+    caller_frame: u32,
     /// Structure arguments: (the C-side object, the words the caller passed).
     struct_args: Vec<(T, Vec<T>)>,
     /// Caller-provided memory for a structure result.
@@ -725,6 +735,26 @@ impl CallMap {
 }
 
 impl Job<'_> {
+    /// Where the stack the function owns ends, as an offset from the entry stack pointer:
+    /// above its incoming stack arguments, or above the caller frame declared for it
+    /// (`Options::caller_frames`), whichever is higher.  Everything below is the function's
+    /// frame: its stores there are its own scratch, which nothing reads after it returns,
+    /// and its locals may be placed there.
+    ///
+    /// For a declared caller frame that is the user's statement (named in the result, see
+    /// `CallerFrame`): the region at `[sp0, sp0 + N)` is memory of the function's caller
+    /// that the caller lets this function use as its own for as long as it runs, and does
+    /// not read back once it returns.  Under that statement the region is exactly part of
+    /// the function's frame, and the frame's rules are sound for it: what the function
+    /// reads there before writing it is unknown (`image_init` gives never-written stack
+    /// memory a value of its own, equal to nothing the source computes), what it writes
+    /// there is not part of what it does as seen from outside, and a store one byte above
+    /// it is still a store into the caller's frame (`Machine::check_stack_write`).
+    fn frame_top(&self) -> u32 {
+        let args = self.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
+        args.max(self.caller_frame)
+    }
+
     /// Is `f` an internal function whose result none of its callers uses, with a local
     /// symbol in the binary?
     fn unused_result(&self, f: u32) -> bool {
@@ -951,6 +981,22 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
                         .all(|s| env.func_addr[fid] == Some(s.addr) || env.copies.get(&s.addr) == Some(&(fid as u32))))
         })
         .collect()
+}
+
+/// The caller frame declared for the function `name` (`Options::caller_frames`): the
+/// largest of the sizes given for it, 0 if none.
+fn caller_frame(opts: &Options, name: &str) -> u32 {
+    (opts.caller_frames.iter())
+        .filter(|c| c.0 == name)
+        .map(|c| c.1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The assumption a result rests on where a caller frame was declared for its function
+/// (see `Job::frame_top`).
+pub(crate) fn caller_frame_assumption(name: &str, size: u32) -> String {
+    format!("caller frame of {size} bytes for {name}")
 }
 
 /// How a further copy of a function is listed: `name @ address`.
@@ -2476,7 +2522,7 @@ fn bind_dangling(
         };
         let name = name.trim_start_matches('&');
         let sp0 = job.regs[13];
-        let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+        let top = job.frame_top() as i64;
         let depth = *job.frame_depth.get_or_init(|| frame_depth(job.image, job.entry));
         let fits = |ctx: &mut Ctx, d: i64| -> Option<T> {
             if d + size as i64 > top
@@ -2694,7 +2740,7 @@ fn bind_dynamic(
                     ctx.tm.show(b)
                 )));
             }
-            let top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
+            let top = job.frame_top();
             let pos = frame_pos(ctx, job, bb);
             let lim = ctx.tm.konst(32, (FRAME_SPAN + top) as u64);
             let below = ctx.tm.ule(pos, lim);
@@ -3255,7 +3301,7 @@ fn bind_from_bits(
             continue;
         }
         let sp0 = job.regs[13];
-        let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+        let top = job.frame_top() as i64;
         // Between the stack pointer at the call (below it, the callee's own frame would be over
         // the local) and the top of the frame; or as deep as the function's code can take the
         // stack pointer, when the one at the call is not a known distance from the entry's.
@@ -3480,7 +3526,7 @@ fn bind_slot(
     let name = obj.name.trim_start_matches('&');
     let base = obj.base;
     let sp0 = job.regs[13];
-    let top = job.stack_args.iter().map(|a| a.0 as i64 + 4).max().unwrap_or(0);
+    let top = job.frame_top() as i64;
     if d + obj.size as i64 > top {
         return Err(Stop::Mismatch(
             format!(
@@ -6412,7 +6458,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     m.mmio = job.mmio.to_vec();
     m.plain = cx.plain_accesses(ctx);
     m.plain_terms = cx.plain_terms();
-    m.stack_top = job.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
+    m.stack_top = job.frame_top();
     let mut k = 0usize;
     let mut helper_calls = 0usize;
     // Of those, calls taken as the value of an earlier pure library call (see `pure_repeat`).
@@ -9889,6 +9935,7 @@ fn verify_attempt(
         hard,
         args,
         stack_args,
+        caller_frame: caller_frame(opts, &f.name),
         struct_args,
         ret_slot,
         lr0,
@@ -10602,6 +10649,12 @@ fn verify_attempt(
     }
     if job.hypothetical.get() {
         out.report.assumes.push(HYPOTHETICAL.into());
+    }
+    if job.caller_frame > 0 {
+        out.report.assumes.push(caller_frame_assumption(
+            &prog.funcs[fid as usize].name,
+            job.caller_frame,
+        ));
     }
     for name in job.lib_used.borrow().iter() {
         if !out.report.modulo.iter().any(|m| m.0 == *name) && *name != *prog.funcs[fid as usize].name {
@@ -13583,7 +13636,17 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     aliases(prog, image, &mut env);
     several_addresses(prog, image, &mut env);
     crate::timing::mark("resolve ambiguous");
-    let events = callable(prog, image, &env);
+    let mut events = callable(prog, image, &env);
+    // A function declared to run in its caller's frame (`Options::caller_frames`) is not
+    // compared as a call: its result rests on the statement that the region above its entry
+    // stack pointer is its own while it runs, which a caller's would then rest on too,
+    // without naming it.  A call to it is followed instead: its code then runs in the
+    // caller's own frame, under the caller's rules, and assumes nothing.
+    for (e, f) in events.iter_mut().zip(&prog.funcs) {
+        if caller_frame(opts, &f.name) > 0 {
+            *e = false;
+        }
+    }
     env.library = (events.iter().enumerate())
         .map(|(i, &c)| c && env.is_library(&prog.funcs[i]))
         .collect();

@@ -50,8 +50,8 @@ OPTIONS:
                            link map; may be repeated (a map also names the object files).
                            A line may mark its name after it, for an ELF image too:
                            `ct` / `ct=p,*q` (as --constant-time NAME[:p,*q]), `secret` (as
-                           --secret NAME), `public` (as --public NAME); a marked name must be
-                           the image's
+                           --secret NAME), `public` (as --public NAME), `caller-frame=N` (as
+                           --caller-frame NAME:N); a marked name must be the image's
     --base <HEX>           Load address of a raw binary (default 0)
     --discover             The image has no symbol table, or an incomplete or wrong one: find its
                            functions from the vector table (and the symbols given, which are
@@ -149,6 +149,11 @@ OPTIONS:
                            *OBJECT (the memory a pointer member or object points to): what the
                            PUBLIC annotation of include/cverif.h says in the source; may be
                            repeated
+    --caller-frame <FUNC>:<SIZE>
+                           FUNC runs in a frame its caller set up: the SIZE bytes (decimal, or
+                           hex with 0x) at and above its entry stack pointer are its own while
+                           it runs, and its caller does not read them back (a statement the
+                           results name: `caller frame of SIZE bytes for FUNC`); may be repeated
     --no-ct-callees        Do not check the functions a constant-time function gives secrets
                            to as constant time for them: such a call is a violation unless
                            the callee is marked constant time
@@ -490,6 +495,14 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .secrets
                 .push(it.next().ok_or("--secret needs an object name")?),
             "--public" => a.opts.ct.public.push(it.next().ok_or("--public needs a name")?),
+            "--caller-frame" => {
+                let v = it.next().ok_or("--caller-frame needs NAME:SIZE")?;
+                let (name, n) = v
+                    .split_once(':')
+                    .ok_or_else(|| format!("--caller-frame {v}: give the frame's size, NAME:SIZE"))?;
+                let n = cverif::inputs::frame_size(n).map_err(|e| format!("--caller-frame {v}: {e}"))?;
+                a.opts.caller_frames.push((name.to_string(), n));
+            }
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
             "--certify" => a.opts.certify = true,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
@@ -813,6 +826,13 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     a.opts.ct.secrets.extend(tagged.secrets);
     a.opts.ct.public.extend(tagged.public);
     cverif::ct::validate(&prog, &a.opts.ct)?;
+    // (`caller-frame=N` marks mean what --caller-frame NAME:N means.)
+    a.opts.caller_frames.extend(cverif::inputs::caller_frames(&image.tags));
+    for (name, _) in &a.opts.caller_frames {
+        if !prog.funcs.iter().any(|f| *f.name == **name && f.body.is_some()) {
+            return Err(format!("--caller-frame {name}: the source defines no function {name}"));
+        }
+    }
     cverif::timing::mark("parse sources");
     let mut preset = cverif::verify::Preset::default();
     // (An explanation is not kept in the cache: with --explain everything is established afresh.)

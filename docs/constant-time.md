@@ -96,7 +96,8 @@ is the same (names, positions, `*` for the memory a pointer points to) and has n
 eighth `|`-separated field, and in a table written by `--emit-symbols` they come before the
 provenance column (`  # ...`).  Other words after a name are left alone as before (`nm -l` puts
 `file:line` there), so a marked table is still read by tools that take the first columns; a word
-`key=value` with an unknown lower-case key is refused as a misspelt mark.  A link map carries no
+`key=value` with an unknown lower-case key is refused as a misspelt mark (the other
+mark is `caller-frame=N`, see [usage.md](usage.md#functions-that-run-in-their-callers-frame---caller-frame)).  A link map carries no
 marks.
 
 Marks are checked, not trusted to fit: `ct` is accepted only on a function line (`T`, `t`, `W`,
