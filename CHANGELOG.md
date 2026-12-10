@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/KarpelesLab/cverif/compare/v0.1.14...v0.1.15) - 2026-12-10
+
+### Added
+
+- *(calls)* a call of a function of the program whose source writes nothing, made again over the same memory, is the first call's value
+- *(loops)* a counted loop that reads or writes its element p[i] has n elements inside one object, not n - 1
+- *(loops)* a local the source points to on one way into a loop is placed in the frame through the pointer the binary walks it with
+- *(qualify)* newlib's strrchr, strchr called in a loop, is proved by its code against C11's contract
+- *(qualify)* newlib's memchr for ARMv7E-M, a doubleword at a time with UADD8 and SEL, is proved by its code against C11's contract
+
+### Fixed
+
+- *(verify)* a function proved from its callers' proofs names what they rest on
+- *(ct)* a result made weaker under another reading of the build or source no longer keeps a constant-time claim
+- *(joins)* a pure call's value or an old value an arrival refuted is dropped from the relation at a join, as in the induction
+- *(cache)* a result resting on what stores elsewhere leave in a static is no hit once they change
+- *(verify)* an attempt that stopped to name a callee to follow is never PROVED, whoever reads it
+- *(recursion)* the attempt with the recursive call given the binary's value is no proof where it stopped to name a callee to follow
+- *(aliasing)* only an `optimize` attribute, not an identifier of that name, keeps GCC's strict aliasing out of a unit
+
 ## [0.1.14](https://github.com/KarpelesLab/cverif/compare/v0.1.13...v0.1.14) - 2026-12-10
 
 ### Added
