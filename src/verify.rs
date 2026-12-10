@@ -15012,12 +15012,19 @@ fn private_conventions(
         if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
             let mut modulo: Vec<(String, String)> = Vec::new();
             let mut call_align: Vec<(String, u32)> = Vec::new();
+            // (What the callers' proofs rest on is what this one rests on: it is theirs.)
+            let mut assumes: Vec<String> = Vec::new();
             let mut paths = 0;
             for (o, &c) in again.into_iter().zip(&callers) {
                 paths += o.report.paths;
                 for m in &o.report.modulo {
                     if !modulo.contains(m) {
                         modulo.push(m.clone());
+                    }
+                }
+                for a in &o.report.assumes {
+                    if !assumes.contains(a) {
+                        assumes.push(a.clone());
                     }
                 }
                 merge_call_align(&mut call_align, &o.report.call_align);
@@ -15033,6 +15040,7 @@ fn private_conventions(
             r.status = Status::Proved;
             r.paths = paths;
             r.modulo = modulo;
+            r.assumes = assumes;
             r.call_align = call_align;
             r.detail = None;
             r.given = Some(format!(
