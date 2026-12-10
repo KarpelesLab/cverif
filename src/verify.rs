@@ -10932,11 +10932,11 @@ fn verify_attempt(
 ///
 /// Then the callers.  A function that calls a changed one (directly or not, in any unit)
 /// may have been proved following that callee's code, or what its source says (the range of
-/// its result...).  Where the callee is proved under every reading, each of its readings
-/// means what its binary does, and what the caller's proof read of the one holds of the
-/// others: the proof holds under each.  Where it is not (or it has no code of its own: it
-/// was inlined), the caller is verified again under the readings that change the callee,
-/// with the same weakest result.  (A caller whose own source differs too is not verified
+/// its result...).  The caller is verified again under the readings that change the callee,
+/// with the same weakest result, also where the callee is proved under every reading: its
+/// binary is then each reading's on the inputs that reading defines, but an input that only
+/// the other reading defines (the first divides by zero there) was no path of the caller's
+/// proof, and the caller's binary may do anything there.  (A caller whose own source differs too is not verified
 /// under the combinations: UNSUPPORTED.)
 ///
 /// A function whose source depends on more not_sure answers than cverif reads it under
@@ -11111,13 +11111,15 @@ fn readings(
     // Per reading: the functions it changes, or whose callers it may change, that are not
     // known to mean the same under it (not proved under every reading, or without code of
     // their own), and the callers verified under it so far.
+    // (Every function a reading changes, also one proved under every reading: the caller's
+    // proof read the first reading's source of it, and a path on which that source is
+    // undefined (a division by zero) was no path of the caller's, while the other reading
+    // may define it.  Proved under both, the callee's binary is each reading's on the inputs
+    // that reading defines, not the first's where only the other defines them, and the
+    // caller's binary was checked on none of those inputs.  Taken as meaning the same, a
+    // caller that returns something else at such an input was PROVED.)
     let mut differ: Vec<HashSet<(String, u16)>> = (prog.readings.iter())
-        .map(|r| {
-            (r.funcs.iter())
-                .map(|(n, u, ..)| key(n, *u))
-                .filter(|k| !in_binary.contains(k))
-                .collect()
-        })
+        .map(|r| (r.funcs.iter()).map(|(n, u, ..)| key(n, *u)).collect())
         .collect();
     let mut done: Vec<HashSet<(String, u16)>> = vec![HashSet::new(); prog.readings.len()];
     let mut first_round = true;

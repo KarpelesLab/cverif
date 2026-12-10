@@ -749,3 +749,12 @@ fn a_pure_value_refuted_at_a_join_cut_is_dropped() {
         );
     }
 }
+
+/// A callee proved under both readings of its source, one of which leaves an input undefined
+/// that the other defines: its caller's proof under the first reading never ran its binary
+/// on that input, and is no proof under the second (the caller was PROVED returning 42
+/// where the second reading says 2).
+#[test]
+fn a_caller_of_a_function_proved_under_both_readings_is_verified_under_both() {
+    case("readingcaller", &["f"], &["g"]);
+}
