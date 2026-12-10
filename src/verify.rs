@@ -9110,22 +9110,59 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     let mut opaque = if opts.modular { env.callable.clone() } else { Vec::new() };
     opaque.resize(prog.funcs.len(), false);
     opaque[fid as usize] = false;
-    let modular = opaque.iter().any(|&b| b);
-    let o2 = verify_attempt(
-        prog,
-        image,
-        env,
-        fid,
-        opts,
-        (std::sync::Arc::new(opaque), modular),
-        true,
-    )
-    .0;
-    if std::env::var_os("CVERIF_DEBUG").is_some() {
-        eprintln!("self model: {:?}", o2.report.status);
-    }
-    if o2.report.status == Status::Proved {
-        return add(o2);
+    // An attempt that names a callee to follow stops at the path where the two sides call
+    // different functions (or where the induction met one), before the paths it has not
+    // explored yet: its status is still the one it started with, and says nothing.  Only an
+    // attempt that ran to its end proves the function (taken as a proof, a binary that calls
+    // `h` where the source calls `g` was reported PROVED with 0 paths).  The callee named is
+    // followed and the attempt made again, as `verify_following_once` does: following a
+    // callee is the source's own meaning of the call, so which ones are followed decides
+    // what can be proved, never whether a proof holds.
+    let mut spent: Effort = (0, 0, 0, 0);
+    for _ in 0..MODULAR_RETRIES {
+        let modular = opaque.iter().any(|&b| b);
+        let (o2, culprit) = verify_attempt(
+            prog,
+            image,
+            env,
+            fid,
+            opts,
+            (std::sync::Arc::new(opaque.clone()), modular),
+            true,
+        );
+        if std::env::var_os("CVERIF_DEBUG").is_some() {
+            eprintln!(
+                "self model: {:?} (callee named to follow: {culprit:?})",
+                o2.report.status
+            );
+        }
+        let Some(c) = culprit else {
+            if o2.report.status == Status::Proved {
+                return add(with_spent(o2, spent, (0, 0, 0, 0)));
+            }
+            break;
+        };
+        let r = &o2.report;
+        spent = (
+            spent.0 + r.millis,
+            spent.1 + r.sat_calls,
+            spent.2 + r.conflicts,
+            spent.3 + r.work,
+        );
+        // (Not one the linker may replace, nor one the model cannot follow: see `pinned` in
+        // `verify_following_once`.  Its call stays a call, and the attempt is no proof.)
+        let cu = c as usize;
+        if c == fid
+            || !opaque.get(cu).copied().unwrap_or(false)
+            || env.replaceable.get(cu).copied().unwrap_or(false)
+            || prog.funcs[cu].unsupported.is_some()
+            || prog.funcs[cu].asm.is_some()
+            || !prog.funcs[cu].asm_blocks.is_empty()
+            || &*prog.funcs[cu].name == "__stack_chk_fail"
+        {
+            break;
+        }
+        opaque[c as usize] = false;
     }
     o
 }

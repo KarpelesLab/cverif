@@ -692,3 +692,13 @@ fn shift_amounts_and_masks_of_extended_bytes() {
         &["sh_ok", "frame_ok", "low_ok"],
     );
 }
+
+/// The attempt made for a recursive function with its other calls compared as calls and the
+/// recursive call given the binary's value stops, like every modular attempt, at the first
+/// path where the two sides call different functions, to name the callee to follow: it has
+/// not explored the other paths, and is no proof.  A binary that calls `h` where the source
+/// calls `g` was reported PROVED with 0 paths.
+#[test]
+fn a_recursive_function_that_calls_another_callee() {
+    case("selfmodel", &["f"], &["g", "h"]);
+}
