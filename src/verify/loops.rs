@@ -5278,6 +5278,20 @@ fn build_cut_in(
         (&cv1, cv2.as_deref()),
         (&mv1, mv2.as_deref()),
     ));
+    // A machine location that counts down where the source counts up (`m == k - c`, see
+    // `counting_down`): the source's count stays at most `k - 1` or `k - 2`.
+    for l in &m_locs {
+        if l.width() != 32 {
+            continue;
+        }
+        for c in &l.cands {
+            for f in counting_down(ctx, c, &cv1) {
+                if !vfacts.contains(&f) && vfacts.iter().filter(|f| matches!(f, VFact::AtMost(..))).count() < 6 {
+                    vfacts.push(f);
+                }
+            }
+        }
+    }
     // A counter the explored path shows going up from a constant that is not negative stays
     // below 2^31 (see `counting_up`).
     if let Some(cv2) = &cv2 {
@@ -5984,6 +5998,28 @@ fn counting_up(ctx: &mut Ctx, j: usize, a: T, b: T) -> Option<VFact> {
     let d = ctx.tm.const_diff(b, a)?;
     (ctx.tm.width(a) == 32 && ctx.tm.width(b) == 32 && k <= 0x7fff_ffff && (1..=16).contains(&d))
         .then_some(VFact::AtMost(VRef::C(j), 0x7fff_ffff))
+}
+
+/// `VFact::AtMost(C(j), k - 1)` and `AtMost(C(j), k - 2)` where candidate `c` of a 32-bit
+/// machine location is `k - (source location j)`: the binary counts down to zero where the
+/// source counts up to a bound (`if (++count > 200000) return HAL_TIMEOUT;` in the STM32
+/// HAL's `USB_FlushRxFifo`, kept as `subs r1, #1; beq` from 200001).  The binary's count does
+/// not wrap round, and is still at least 1 (2 where it is decremented before it is tested
+/// at the loop head) wherever the source has not yet left the loop; without the bound, the
+/// step starts from source counts past the bound, where the binary leaves the loop one round
+/// early.  Only guesses, which the base case and the step check like every fact (a bound
+/// too tight is refuted, and the round proves nothing).
+fn counting_down(ctx: &Ctx, c: &Cand, cv1: &[T]) -> Vec<VFact> {
+    let Cand::Lin(j, View::Same, a, b) = *c else {
+        return Vec::new();
+    };
+    let Some(k) = ctx.tm.as_const(b) else {
+        return Vec::new();
+    };
+    if a as u32 != u32::MAX || cv1.get(j).is_none_or(|&v| ctx.tm.width(v) != 32) || !(3..=0xffff_ffff).contains(&k) {
+        return Vec::new();
+    }
+    vec![VFact::AtMost(VRef::C(j), k - 1), VFact::AtMost(VRef::C(j), k - 2)]
 }
 
 /// Pairs of 32-bit machine locations, a base that keeps its value and a counter that moves,

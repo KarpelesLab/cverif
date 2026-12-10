@@ -2214,6 +2214,70 @@ fn locals_realigned_at_run_time() {
     }
 }
 
+/// cverif issue #135 (Trezor Safe 3 bootloader: the STM32 HAL's `USB_FlushRxFifo`,
+/// `USB_FlushTxFifo`, `USB_CoreReset`): a count going up to a bound (`if (++count > 200000)
+/// return HAL_TIMEOUT;`) that the binary keeps as a count going down to zero (`subs r1, #1;
+/// beq`, from 200001), with a volatile register read each round.  The step of the induction
+/// started from counts past the bound, where the binary leaves the loop one round before the
+/// source, unless the bound is part of the relation (`counting_down` in `verify::loops`).
+/// Proved as GCC compiles it and in the Trezor build's shape (the count tested before the
+/// read); not proved: the bound one more or one less (C mutants), the register read once
+/// before the loop (a difference), the binary counting from one more or one less (assembly
+/// mutants).
+#[test]
+fn count_kept_going_down_to_zero() {
+    let src = corpus("usb_flush.c");
+    // The Trezor build's code (GCC 13 -Os), `usb` in r2 and the count in r1.
+    let trezor = |k: u32| {
+        move |t: &str| {
+            in_function(t, "flush_rx", |f| {
+                // (GCC's instructions dropped, its labels and directives kept.)
+                let kept: Vec<&str> = (f.lines().skip(1))
+                    .filter(|l| !l.starts_with('\t') || l.starts_with("\t."))
+                    .collect();
+                format!(
+                    "flush_rx:\n\tmovs\tr3, #16\n\tldr\tr1, ={k:#x}\n\tstr\tr3, [r0, #16]\n\tmov\tr2, r0\n\
+                     .Lfl1:\n\tsubs\tr1, r1, #1\n\tbeq\t.Lfl2\n\tldr\tr0, [r2, #16]\n\tands\tr0, r0, #16\n\t\
+                     bne\t.Lfl1\n\tbx\tlr\n.Lfl2:\n\tmovs\tr0, #3\n\tbx\tlr\n\t.ltorg\n{}\n",
+                    kept.join("\n")
+                )
+            })
+        }
+    };
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(func(&r, "flush_rx").status, Status::Proved, "{what}\n{}", describe(&r));
+            // (A bound off by one shows only after 200000 rounds, past what is explored:
+            // not proved, not a difference found either.  Reading the register once is.)
+            for (m, late) in [("1", true), ("2", true), ("3", false)] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                let s = &func(&r, "flush_rx").status;
+                assert!(
+                    matches!(s, Status::Mismatch(_)) || (late && matches!(s, Status::Bounded(_))),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+        let what = format!("{} {:?} Trezor's shape", cc.name, cc.flags);
+        let r = check(&build_edited(cc, &src, &["-Os"], trezor(200_001)), &src);
+        assert_eq!(func(&r, "flush_rx").status, Status::Proved, "{what}\n{}", describe(&r));
+        for k in [200_000, 200_002] {
+            let r = check(&build_edited(cc, &src, &["-Os"], trezor(k)), &src);
+            assert!(
+                matches!(func(&r, "flush_rx").status, Status::Mismatch(_) | Status::Bounded(_)),
+                "{what} counting from {k}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// cverif issue #135 (Trezor Safe 3 bootloader: `curve25519_recip`,
 /// `curve25519_pow_two252m3`, `curve25519_pow_two5mtwo0_two250mtwo0`): locals aligned on 16
 /// bytes given to a callee too large to follow within the budget.  Comparing the calls as
