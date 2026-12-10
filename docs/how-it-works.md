@@ -547,6 +547,20 @@ the result in any other way (`s[0] != 0` for `strlen(s) > 1`, three bytes
 compared for four, a test of another byte) is a `MISMATCH`; a trailing array
 member is not bounded, as compilers allow it to be used as a flexible one.
 
+The searches `strchr`, `strrchr` and `memchr` return a null pointer or a
+pointer to the character they found, in what they searched. The source's call
+has the two outcomes on two paths: null, or the pointer passed plus an unknown
+offset, the byte there the character searched for (below `n` for `memchr`,
+within the array searched where that is known), and the binary's call returns
+the pointer the binary passed plus the same offset. A store through the result
+into a local is then a store into that local: GCC keeps a byte it loaded from
+elsewhere in a register across such a store. A search for the terminator,
+`strchr(s, 0)` or `strrchr(s, '\0')`, finds it: GCC and clang compute it as
+`s + strlen(s)`, which is accepted where the source's character is zero. As for
+every meaning of the library, the result rests on the image's code of the
+routine being verified as the library's. Not in a constant-time check, where
+the call keeps one unknown value, on which the binary's branch is made.
+
 Two such calls made with nothing stored in between, over the same memory, may
 be made in either order: GCC at `-O2` computes `strlen(b->namespace)` before
 `strlen(a->namespace)` in `nem_mosaicCompare`. Where the binary calls such a
