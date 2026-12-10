@@ -194,10 +194,13 @@
 //!   not yet aligned (it stops at the word boundary), and, for `strchr`, of a byte loop
 //!   from an aligned pointer (the bytes of a word a word loop found the character or the
 //!   terminator in), up to a few in a row (see `Q::instance`).
-//! * For `strchr`, an arrival whose pointer is the string plus an offset made of the counts
-//!   of the loops before it (`s + p + 4k + 4`) is stated with a fresh unknown for that
-//!   offset, and only what is proved of it (see `Q::rebase`): the same states and more, so
-//!   a base like any, with smaller questions.
+//! * For `strchr` and `memchr`, an arrival whose pointer is the string plus an offset made
+//!   of the counts of the loops before it (`s + p + 4k + 4`) is stated with a fresh unknown
+//!   `B` for that offset, and only what is proved of it (see `Q::rebase`): the same states
+//!   and more, so a base like any, with smaller questions.  A register proved equal to an
+//!   argument plus or minus `B` (the bytes left, `n - B`) is stated so; and `B` counts as a
+//!   count for the arrivals after it (the bytes after a doubleword loop that starts from
+//!   such an arrival: newlib's `memchr` for ARMv7E-M).
 //!
 //! Where the guesses are wrong (a loop of another shape, a contract the code does not meet,
 //! too little budget), nothing is proved: the routine is not qualified, and what rests on it
@@ -1497,6 +1500,17 @@ impl<'a> Q<'a> {
     /// the same term, and with `var` none of them, the bytes compared are loaded at the same
     /// terms on both sides.
     fn prove_every(&mut self, assumptions: &[T], var: T, goal: T, points: &[T]) -> bool {
+        // (For the searches, not a point made of `var` itself, as the offset of a load of an
+        // instance at `var` among the assumptions: the case `var = var` is the question
+        // unsplit.  The cases left, with `var` none of them, still cover every value.  The
+        // other contracts' questions are asked as they were.)
+        let search = matches!(self.contract, Contract::Strchr | Contract::Memchr);
+        let of: std::collections::HashSet<T> = [var].into_iter().collect();
+        let mut memo = HashMap::new();
+        let points: Vec<T> = (points.iter().copied())
+            .filter(|&p| !search || !self.mentions(p, &of, &mut memo))
+            .collect();
+        let points = &points[..];
         for &p in points {
             let a: Vec<T> = assumptions.iter().map(|&a| self.put(a, var, p)).collect();
             let g = self.put(goal, var, p);
@@ -1508,6 +1522,32 @@ impl<'a> Q<'a> {
         for &p in points {
             let e = self.ctx.tm.eq(var, p);
             a.push(self.ctx.tm.not(e));
+        }
+        // (For the searches, the same said of each run of consecutive points `[p, p + m)` at
+        // once, `var - p >= m` (modulo 2^32, the same values): a comparison the solver reasons
+        // with more easily than with `m` disequalities, as where the bytes of a doubleword
+        // tested whole meet what a loop's invariant says of the bytes before them.)
+        let set: std::collections::HashSet<T> = points.iter().copied().collect();
+        let runs = search && self.ctx.tm.width(var) == 32;
+        for &p in points.iter().filter(|_| runs) {
+            let back = self.ctx.tm.add_const(p, 0xffff_ffff);
+            if set.contains(&back) {
+                continue;
+            }
+            let mut m = 1u64;
+            while m < 64 {
+                let next = self.ctx.tm.add_const(p, m);
+                if !set.contains(&next) {
+                    break;
+                }
+                m += 1;
+            }
+            if m >= 2 {
+                let d = self.ctx.tm.sub(var, p);
+                let km = self.k32(m);
+                let inside = self.ctx.tm.ult(d, km);
+                a.push(self.ctx.tm.not(inside));
+            }
         }
         self.prove(&a, goal)
     }
@@ -2203,12 +2243,16 @@ impl<'a> Q<'a> {
     /// the accesses) by `B - rest`, `rest` the offset's other terms.  `x = B - rest` and
     /// `B = x + rest` are inverse maps between the values of `x` and of `B` (the other
     /// unknowns fixed), so the states the base describes are the same states.  Then facts
-    /// proved of them are added (the pointer aligned to 4 or 8), and what still mentions a
-    /// count is let go: a conjunct of the path condition or a statement about every byte is
-    /// dropped, a register is given a fresh unknown value.  That only lets the base stand for
-    /// more states: every execution through the arrival is one through the new base, whose
-    /// every path is then explored and proved as from any base.  (Where memory mentions a
-    /// count, or no register is such a pointer, the arrival is kept as it is.)
+    /// proved of them are added (the pointer aligned to 4 or 8, `B < 8`, `B <= Z`, `B <= n`
+    /// for `memchr`, every byte before it not the character), and a register proved equal in
+    /// them to an argument plus or minus `B` is given that value (the same value in every
+    /// state).  Then what still mentions a count is let go: a conjunct of the path condition
+    /// or a statement about every byte is dropped, a register is given a fresh unknown value.
+    /// That only lets the base stand for more states: every execution through the arrival is
+    /// one through the new base, whose every path is then explored and proved as from any
+    /// base.  (Where memory mentions a count, or no register is such a pointer, the arrival is
+    /// kept as it is.)  `B` is then a count like the others: it is an unknown of this base
+    /// alone (and of the bases after it), so the same change of unknowns may be made of it.
     fn rebase(&mut self, b: Base) -> Base {
         let s0 = self.string();
         let mut memo = HashMap::new();
@@ -2266,8 +2310,16 @@ impl<'a> Q<'a> {
         for align in [4u32, 8] {
             candidates.push(self.aligned(regs[i], align));
         }
+        // (Less than an aligned block on, `B < 8`: after a byte loop up to the doubleword
+        // boundary.)
+        let blk = self.k32(BLOCK);
+        candidates.push(self.ctx.tm.ult(bsym, blk));
         if let Some(z) = self.zero {
             candidates.push(self.ctx.tm.ule(bsym, z));
+        }
+        // (For `memchr`, not past the end of the block, `B <= n`.)
+        if self.contract == Contract::Memchr {
+            candidates.push(self.ctx.tm.ule(bsym, self.regs0[2]));
         }
         let zero = self.k32(0);
         let top = self.ctx.tm.sub(zero, s0);
@@ -2317,10 +2369,43 @@ impl<'a> Q<'a> {
         let accesses: Vec<(T, u8, bool)> = (accesses.into_iter())
             .filter(|a| !self.mentions(a.0, &counts, &mut memo))
             .collect();
+        // (A register that mentions a count or `B` (other than the pointer) is restated as
+        // an argument plus or minus `B` where that is proved of the same states, `a` (a
+        // count of bytes left, `n - B`, which the code may hold as `(n - B) & 7`: newlib's
+        // `memchr` for ARMv7E-M), an equal value; else one that mentions a count is given a
+        // fresh unknown value.)
         let mut regs = regs;
+        let only_b: std::collections::HashSet<T> = [bsym].into_iter().collect();
+        let mut memo_b = HashMap::new();
         for (j, r) in regs.iter_mut().enumerate() {
-            if self.mentions(*r, &counts, &mut memo) {
-                *r = self.sym(&format!("r{j}"), 32);
+            let counted = self.mentions(*r, &counts, &mut memo);
+            if j == i || j == 13 || j == 15 || !(counted || self.mentions(*r, &only_b, &mut memo_b)) {
+                continue;
+            }
+            let args: [T; 4] = std::array::from_fn(|v| self.regs0[v]);
+            let mut restated = None;
+            'find: for arg in args {
+                for minus in [true, false] {
+                    let t = if minus {
+                        self.ctx.tm.sub(arg, bsym)
+                    } else {
+                        self.ctx.tm.add(arg, bsym)
+                    };
+                    let g = self.ctx.tm.eq(*r, t);
+                    let full = self.ctx.prover.budget;
+                    self.ctx.prover.budget = full.min(FACT_CONFLICTS);
+                    let ok = self.prove(&a, g);
+                    self.ctx.prover.budget = full;
+                    if ok {
+                        restated = Some(t);
+                        break 'find;
+                    }
+                }
+            }
+            match restated {
+                Some(t) => *r = t,
+                None if counted => *r = self.sym(&format!("r{j}"), 32),
+                None => {}
             }
         }
         let mut fregs = fregs;
@@ -2340,6 +2425,9 @@ impl<'a> Q<'a> {
                 b.foralls.len()
             );
         }
+        // (`B` is an unknown of this base alone, like a count: an arrival after it whose
+        // pointer is `s + B` plus counts may be restated in turn.)
+        self.counts.insert(bsym);
         Base {
             regs,
             fregs,
@@ -2416,6 +2504,21 @@ impl<'a> Q<'a> {
                 }
                 let points = self.load_points(&e.accesses);
                 proved = self.prove_found(&asm, g, &points);
+                // (Or with the block's first byte for `c`: the load within one aligned block
+                // whose first byte is one of `[s, s + Zc)` (`[s, s + Wc)`), as where a
+                // doubleword loop reads the word after the one the search stops in.  `c` is
+                // then a byte of the range, and every byte loaded is in its aligned block.)
+                if !proved {
+                    let off = self.ctx.tm.sub(wa, s0);
+                    let within = self.ctx.tm.ult(off, zc);
+                    let g = self.ctx.tm.and(same, within);
+                    let mut asm = assumptions.clone();
+                    if self.contract == Contract::Memchr {
+                        asm.extend(self.instances_at(foralls, off));
+                        asm.extend(self.dom_instances(&e.accesses, &[off]));
+                    }
+                    proved = self.prove_found(&asm, g, &points);
+                }
             }
             for wide in [false, true] {
                 if proved
@@ -3157,6 +3260,17 @@ impl<'a> Q<'a> {
                     let f = self.aligned(regs[i], align);
                     facts.push(Fact::Plain(f));
                 }
+            }
+            // For a search of a string, a pointer moved up by less than an aligned block
+            // (8 bytes) stays in the aligned block it started in: a byte loop that comes back
+            // only while the pointer is not yet aligned (up to the doubleword boundary of
+            // newlib's `memchr` for ARMv7E-M).  A guess like the others, kept only where it is
+            // proved at the base and after every step.
+            if matches!(self.contract, Contract::Strchr | Contract::Memchr) && sd > 0 && m < BLOCK {
+                let mask = self.k32(!(BLOCK - 1) & 0xffff_ffff);
+                let now = self.ctx.tm.and(regs[i], mask);
+                let then = self.ctx.tm.and(b.regs[i], mask);
+                facts.push(Fact::Plain(self.ctx.tm.eq(now, then)));
             }
             if m > 1 && !no_wrap.contains(&m) {
                 no_wrap.push(m);

@@ -1773,13 +1773,16 @@ first.  Both may load what `strlen` may (for `memchr`, bytes in the aligned 8-by
 the bytes C reads), and store nothing.  Their byte loops are run as they are where they end
 within a word (up to a word boundary, or within the word the word loop stopped at), and the
 pointer a word loop leaves is restated as the string plus a fresh unknown offset, with what
-is proved of it (aligned, not past the terminator or the match, every byte before it not
-the character), which keeps the questions about the bytes after it small.  newlib's `memchr`
-for ARMv7E-M (a doubleword at a time with UADD8 and SEL) and `strrchr` (which calls `strchr`
-in a loop) are not proved yet, and results that rest on them are not `PROVED`.  A
-`strchr` that returns the byte after the one found, runs past the terminator, compares the
-wrong byte, skips the character in its first bytes, or reads a word past the one it stops
-at, is not proved.
+is proved of it (aligned, less than a doubleword on, not past the terminator, the match or
+the end of the block, every byte before it not the character, a count of bytes left
+restated as `n` minus the offset), which keeps the questions about the bytes after it
+small.  So newlib's `memchr` for ARMv7E-M (a byte loop up to a doubleword boundary, then a
+doubleword at a time with UADD8 and SEL, then the bytes left) is proved too.  `strrchr`
+(which calls `strchr` in a loop) is not proved yet, and results that rest on it are not
+`PROVED`.  A `strchr` that returns the byte after the one found, runs past the terminator,
+compares the wrong byte, skips the character in its first bytes, or reads a word past the
+one it stops at, is not proved; nor is a doubleword `memchr` that returns the wrong byte of
+the doubleword, takes SEL's operands the wrong way round, or reads past the bytes it may.
 
 A copy or a fill that is not proved for every block, because its code accesses a block a
 halfword or a word at a time and would trap where the block is not aligned (Rust's
