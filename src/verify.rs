@@ -10539,6 +10539,21 @@ fn verify_attempt(
         }
     }
     let mut induction_note: Option<(&'static str, String)> = None;
+    // An attempt that names a callee to follow stopped at the first path where the two sides
+    // call different functions (or where the induction met one), before the paths it had not
+    // explored: the status it started with says nothing of those.  It is no proof, whoever
+    // reads it (a caller that took it for one reported a binary calling `h` where the source
+    // calls `g` PROVED with 0 paths).  The callers that retry read only the callee named.
+    if let Some(c) = retry
+        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
+    {
+        out.report.status = Status::Inconclusive(format!(
+            "attempt stopped to follow {} before exploring every path",
+            prog.funcs[c as usize].name
+        ));
+        out.cov.clear();
+        out.bytes.clear();
+    }
     if out.report.status == Status::Proved {
         if let Some(why) = rt_conflict(&job.rt.borrow()) {
             // The proofs of the paths hold for the first return only: none of them counts.
