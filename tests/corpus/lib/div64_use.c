@@ -3,6 +3,11 @@
 typedef unsigned long long u64;
 typedef long long i64;
 
+#ifdef PAD
+/* (More code before the callers: the routines linked after them move.) */
+unsigned pad(unsigned a, unsigned b) { return a * 7 + (b ^ a) * 13 - (a >> 3) + b * 5; }
+#endif
+
 u64 udiv64(u64 a, u64 b) { return a / b; }
 u64 umod64(u64 a, u64 b) { return a % b; }
 i64 sdiv64(i64 a, i64 b) { return a / b; }

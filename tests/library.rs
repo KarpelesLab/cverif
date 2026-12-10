@@ -1371,6 +1371,92 @@ fn rust_64bit_division_is_proved_by_its_code() {
     }
 }
 
+/// libgcc's 64-bit division from the installed toolchain (#135), for ARMv6-M, ARMv7-M and
+/// ARMv7E-M: the callers dividing `uint64_t` and `int64_t` values are PROVED exactly where
+/// the routine they call is, and never different.  The same routine linked at another address
+/// (more code before it) has the same verdict in the same process, where a failure is kept
+/// (see `div64::FAILED`).  Wrappers of libgcc's `__udivmoddi4` with a remainder one too large,
+/// a remainder left positive for a negative dividend, and a store outside the frame are not
+/// proved, nor is what rests on them; and a routine that was not proved keeps no other routine
+/// from being tried (compiler_builtins' division, proved after a mutant of it failed).
+#[test]
+fn libgcc_64bit_division_has_one_verdict_per_code() {
+    let unsigned = ["udiv64", "umod64", "us_ms"];
+    let signed = ["sdiv64", "smod64"];
+    let check_only = |elf: &Path| {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_files(&[corpus("div64_use.c")], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        opts.only = unsigned.iter().chain(&signed).map(|n| n.to_string()).collect();
+        verify(&prog, &image, &opts)
+    };
+    let consistent = |r: &Report, what: &str| {
+        let d = describe(r);
+        assert!(!r.has_mismatch(), "{what}:\n{d}");
+        for (routine, callers) in [("__aeabi_uldivmod", &unsigned[..]), ("__aeabi_ldivmod", &signed[..])] {
+            let proved = func(r, routine).status == Status::Proved;
+            for f in callers {
+                assert_eq!(func(r, f).status == Status::Proved, proved, "{what}: {f}:\n{d}");
+            }
+        }
+    };
+    for cpu in ["cortex-m0", "cortex-m3", "cortex-m4"] {
+        let mut verdicts = Vec::new();
+        for pad in [&[][..], &["-DPAD"][..]] {
+            let Some(elf) = link_plain("lgdiv64", cpu, &[("div64_use.c", pad)]) else {
+                eprintln!("skipping: cannot build for {cpu}");
+                return;
+            };
+            let r = check_only(&elf);
+            consistent(&r, &format!("{cpu} {pad:?}"));
+            verdicts.push(["__aeabi_uldivmod", "__aeabi_ldivmod"].map(|n| format!("{:?}", func(&r, n).status)));
+        }
+        assert_eq!(verdicts[0], verdicts[1], "{cpu}: the same routine at another address");
+    }
+    for cpu in ["cortex-m3", "cortex-m4"] {
+        for (m, routine, victims) in [
+            (1, "__aeabi_uldivmod", &unsigned[..]),
+            (2, "__aeabi_ldivmod", &signed[..]),
+            (3, "__aeabi_uldivmod", &unsigned[..]),
+        ] {
+            let d = format!("-DMUTANT={m}");
+            let Some(elf) = link_plain(
+                "lgdiv64m",
+                cpu,
+                &[("div64_use.c", &[]), ("libgcc_div64.S", &[d.as_str()])],
+            ) else {
+                return;
+            };
+            let r = check_only(&elf);
+            let dd = describe(&r);
+            assert_ne!(func(&r, routine).status, Status::Proved, "{cpu} mutant {m}:\n{dd}");
+            for f in victims {
+                assert_ne!(func(&r, f).status, Status::Proved, "{cpu} mutant {m}: {f}:\n{dd}");
+            }
+        }
+    }
+    // A failure kept is that code's only: compiler_builtins' unsigned division, after its
+    // mutant with the remainder one too large failed in this process, is proved.
+    let rust = |m: u32| {
+        let d = format!("-DMUTANT={m}");
+        link_plain(
+            "rdiv64k",
+            "cortex-m4",
+            &[("div64_use.c", &[d.as_str()]), ("rust_div64.S", &[d.as_str()])],
+        )
+    };
+    let (Some(bad), Some(good)) = (rust(1), rust(0)) else {
+        return;
+    };
+    let r = check_only(&bad);
+    assert_ne!(func(&r, "__aeabi_uldivmod").status, Status::Proved, "{}", describe(&r));
+    let r = check_only(&good);
+    assert_eq!(func(&r, "__aeabi_uldivmod").status, Status::Proved, "{}", describe(&r));
+}
+
 /// Rust's compiler_builtins gives `memset` and `memcmp` as weak wrappers that tail-jump to
 /// the mangled routines holding the loops (#135, rustc nightly at opt-level "z" with frame
 /// pointers): both are proved through the jump, `memset`'s loop widening the fill byte to a
