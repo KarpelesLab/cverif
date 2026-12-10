@@ -1702,7 +1702,12 @@ routine; the Trezor Safe 3 bootloader).  Not yet: libgcc's routines (for ARMv7-M
 estimate each 16-bit quotient digit and correct it, whose bound is Knuth's theorem; for
 ARMv6-M the shift-and-subtract loop is reached by many paths through `__clzdi2`), and the
 signed compiler_builtins routine.  A caller of a routine not proved is `INCONCLUSIVE`, naming
-it.  As for 32-bit division, a call the source does not make, on a path where the source
+it.  A routine not proved is not tried again in the same run, nor in the same process for
+another image where the same code (every instruction reached, and the bytes around them where
+constants are read, the same relative to the entry) is linked at another address: a failure is
+kept, never a proof.  The attempt is bounded by a budget of work (some three times what the
+proved routine takes), so that a routine that cannot be proved costs seconds, not minutes.
+As for 32-bit division, a call the source does not make, on a path where the source
 divides 64-bit values, is the source's division where the routine it reaches (whatever its
 name) is proved to meet the contract.
 

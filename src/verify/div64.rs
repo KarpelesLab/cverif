@@ -199,6 +199,13 @@ struct State {
     inst: Option<(usize, T)>,
 }
 
+/// What `run_from` has left to do: a state whose paths are to be followed (those found
+/// already with it), or an arrival from a state at the head of a loop.
+enum Item {
+    State(State, Option<Vec<End>>),
+    Arrival(Box<State>, End),
+}
+
 struct End {
     ret: bool,
     at: u32,
@@ -250,7 +257,32 @@ pub(crate) fn prove(image: &Image, addr: u32, signed: bool, work: u64) -> Result
     {
         return Err("a weak definition the link may replace".into());
     }
-    let (heads, calls) = loop_heads(image, entry).ok_or("code whose control flow cannot be read")?;
+    let (heads, calls, insns) = loop_heads(image, entry).ok_or("code whose control flow cannot be read")?;
+    let key = key(image, entry, signed, work, &insns);
+    let failed = FAILED.get_or_init(Default::default);
+    if let Some(why) = key.as_ref().and_then(|k| failed.lock().unwrap().get(k).cloned()) {
+        if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() || debug() {
+            eprintln!("div64 {addr:#x} signed {signed}: {why} (as the same code before)");
+        }
+        return Err(why);
+    }
+    let r = prove_code(image, addr, signed, work, heads, calls);
+    if let (Err(why), Some(k)) = (&r, key) {
+        failed.lock().unwrap().insert(k, why.clone());
+    }
+    r
+}
+
+/// `prove` for the routine at `addr`, its loop heads and calls found.
+fn prove_code(
+    image: &Image,
+    addr: u32,
+    signed: bool,
+    work: u64,
+    heads: Vec<u32>,
+    calls: Vec<u32>,
+) -> Result<(), String> {
+    let entry = addr & !1;
     let _prof = crate::workprof::begin();
     let mut ctx = Ctx::new(Limits {
         max_depth: 64,
@@ -314,10 +346,15 @@ pub(crate) fn prove(image: &Image, addr: u32, signed: bool, work: u64) -> Result
     r
 }
 
+/// What `loop_heads` finds: loop heads, routines called, instructions (address, length).
+type Flow = (Vec<u32>, Vec<u32>, Vec<(u32, u8)>);
+
 /// The targets of the backward edges of the control flow from `entry` (calls followed):
-/// where loops are cut (only a choice).  None where the flow cannot be read.
-fn loop_heads(image: &Image, entry: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+/// where loops are cut (only a choice); the routines called; and every instruction reached
+/// (address and length).  None where the flow cannot be read.
+fn loop_heads(image: &Image, entry: u32) -> Option<Flow> {
     let mut succ: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut insns: Vec<(u32, u8)> = Vec::new();
     // (Instructions inside an IT block: a run cut there would lose the block's condition.)
     let mut in_it = std::collections::HashSet::new();
     let mut calls: Vec<u32> = Vec::new();
@@ -376,6 +413,7 @@ fn loop_heads(image: &Image, entry: u32) -> Option<(Vec<u32>, Vec<u32>)> {
             todo.push((s, s_it));
         }
         succ.insert(a, out);
+        insns.push((a, insn.len));
     }
     let mut heads = Vec::new();
     let mut state: HashMap<u32, u8> = HashMap::new();
@@ -408,8 +446,49 @@ fn loop_heads(image: &Image, entry: u32) -> Option<(Vec<u32>, Vec<u32>)> {
         return None;
     }
     calls.sort_unstable();
-    Some((heads, calls))
+    insns.sort_unstable();
+    Some((heads, calls, insns))
 }
+
+/// Bytes past the last instruction of a routine that its key holds (see `key`): constants
+/// it reads after its code (a table of `__clzsi2`).
+const KEY_SLACK: u32 = 256;
+
+/// What a run of `prove` for the routine at `entry` is told of the image, the routine's
+/// code taken relative to its entry: the contract and budget, the core, and every
+/// instruction reached (its offset from the entry and its bytes) with the bytes from the
+/// lowest of them to `KEY_SLACK` past the highest (the constants it reads with them).  See
+/// `FAILED`.
+fn key(image: &Image, entry: u32, signed: bool, work: u64, insns: &[(u32, u8)]) -> Option<Vec<u8>> {
+    let mut k = Vec::new();
+    k.extend(format!("{signed} {work} {:?} {}|", image.profile, image.hard_float).bytes());
+    for &(a, len) in insns {
+        k.extend(a.wrapping_sub(entry).to_le_bytes());
+        k.extend(image.read(a, len as u32)?);
+    }
+    let lo = insns.first()?.0;
+    let (last, len) = *insns.last()?;
+    let seg = image.segment_at(lo)?;
+    let end = (seg.addr as u64 + seg.data.len() as u64).min(last as u64 + len as u64 + KEY_SLACK as u64);
+    if (end as u32) < lo || image.segment_at(last).map(|s| s.addr) != Some(seg.addr) {
+        return None;
+    }
+    k.extend(lo.wrapping_sub(entry).to_le_bytes());
+    k.extend(image.read(lo, end as u32 - lo)?);
+    Some(k)
+}
+
+/// Routines `prove` did not prove, for the rest of the process, by their `key`: a routine
+/// with the same code at another address (the same library routine linked into each image
+/// of a test suite) is not tried again, and is not proved.  Only failures are kept, so this
+/// never makes a routine proved: a routine is proved only by a run of its own on its image.
+/// What a kept failure can do is keep a proof from a routine whose run would have gone
+/// otherwise, which the run of the same instructions and constants at another address does
+/// not: the run follows the code relative to where it is (branches, calls, loads of
+/// constants by `pc` are relative to the instruction), and the budget is the same.  (Where
+/// it would anyway, a constant of the code used as an absolute address, the worst a kept
+/// failure does is withhold a proof: it never gives one.)
+static FAILED: std::sync::OnceLock<std::sync::Mutex<HashMap<Vec<u8>, String>>> = std::sync::OnceLock::new();
 
 /// The value of `t` under `env`.
 fn val(ctx: &Ctx, t: T, env: &crate::term::Env) -> u64 {
@@ -534,16 +613,32 @@ impl E<'_> {
             view,
             inst: None,
         };
-        let mut todo = vec![(start, None::<Vec<End>>)];
+        // (Depth first: an arrival at a loop is made a state of its own, and that state's
+        // paths are followed, before the next arrival's: where some path fails, it is found
+        // before the loops of every other path are proved.)
+        let mut todo = vec![Item::State(start, None)];
         let mut states = 0;
-        while let Some((st, known)) = todo.pop() {
+        while let Some(item) = todo.pop() {
+            let (st, known) = match item {
+                Item::State(st, known) => (st, known),
+                Item::Arrival(from, e) => {
+                    let (next, ends) = self.base(&from, &e)?;
+                    todo.push(Item::State(next, ends));
+                    continue;
+                }
+            };
             states += 1;
             if states > MAX_STATES {
                 return Err("too many states".into());
             }
             self.ctx.check_deadline().map_err(|e| format!("{e:?}"))?;
             if debug() {
-                eprintln!("div64: state at {:x?} inst {:?}", st.pc, st.inst.map(|i| i.0));
+                eprintln!(
+                    "div64: state at {:x?} inst {:?} (work {})",
+                    st.pc,
+                    st.inst.map(|i| i.0),
+                    self.ctx.work()
+                );
             }
             let ends = match known {
                 Some(e) => e,
@@ -561,8 +656,7 @@ impl E<'_> {
                     self.step(&st, i, kappa, &e)?;
                     continue;
                 }
-                let (next, ends) = self.base(&st, &e)?;
-                todo.push((next, ends));
+                todo.push(Item::Arrival(Box::new(st.clone()), e));
             }
         }
         Ok(())
