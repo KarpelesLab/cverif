@@ -328,3 +328,47 @@ fn a_result_the_clock_decided_says_time_limit_and_is_not_kept() {
     let fresh = options(&d.join("cache-fresh"));
     assert_eq!(content(&second), content(&check(&image, &[], &fresh)));
 }
+
+/// What every store to a static written by name only leaves in it holds at the entry of every
+/// function (`static_ranges`), and a proof may rest on it: it comes from functions outside
+/// the closure of the one proved (`set_mode` for `f`).  The key holds it, so that a store that
+/// leaves more there (3 where it was 1) is no hit: `f`, which returns 0 as if `mode` were
+/// never 2 or more, was served PROVED from the cache after the change.
+#[test]
+fn a_changed_store_elsewhere_invalidates_what_rests_on_the_range_of_a_static() {
+    if !have_gcc() {
+        return;
+    }
+    let d = dir("ranges");
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/cache_ranges");
+    let opts = options(&d.join("cache"));
+    let run = |tag: &str, defs: &[&str]| {
+        let obj = d.join(format!("{tag}.o"));
+        let out = cc_cache::output(
+            Command::new(GCC)
+                .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-Os", "-c"])
+                .args(defs.iter().map(|d| format!("-D{d}")))
+                .arg(case.join("bin.c"))
+                .arg("-o")
+                .arg(&obj),
+        )
+        .expect("run gcc");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.defines = (defs.iter())
+            .map(|d| d.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap())
+            .collect();
+        let prog = cverif::c::parse_files(&[case.join("src.c")], &copts).expect("parse C");
+        verify(&prog, &image, &opts)
+    };
+    let narrow = run("narrow", &[]);
+    assert_eq!(*status(&narrow, "f"), Status::Proved, "{:?}", content(&narrow));
+    let wide = run("wide", &["HI=3"]);
+    assert!(
+        matches!(status(&wide, "f"), Status::Mismatch(_)),
+        "{:?} (cached: {:?})",
+        content(&wide),
+        cached(&wide)
+    );
+}

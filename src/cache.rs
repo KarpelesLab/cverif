@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 355;
+const FORMAT: u32 = 356;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -198,6 +198,57 @@ impl<'a> Cache<'a> {
             },
         ));
         base.debug(&(&env.replaceable, &image.meta.weak_funcs));
+        // What the environment derives from every function of the program, whichever a
+        // proof's closure holds: what the stores to a static written by name only leave in it
+        // (`ranges`, assumed at every entry: a store elsewhere that leaves more there made a
+        // stale PROVED a hit), the objects whose address never escapes and the locals that
+        // hold such addresses, the objects and functions a relocatable object lacks, which
+        // functions write nothing, and how the code of each is shared.  (Conservative: a
+        // change to any of these discards every result.)
+        base.debug(&(
+            &env.ranges,
+            {
+                let mut v: Vec<_> = env.sealed.iter().collect();
+                v.sort();
+                v
+            },
+            {
+                let mut v: Vec<_> = env.holders.iter().collect();
+                v.sort();
+                v
+            },
+            {
+                let mut v: Vec<_> = env.ghosts.iter().collect();
+                v.sort();
+                v
+            },
+            {
+                let mut v: Vec<_> = env.unobservable.iter().collect();
+                v.sort();
+                v
+            },
+            {
+                let mut v: Vec<_> = env.ghost_funcs.iter().collect();
+                v.sort();
+                v
+            },
+        ));
+        base.debug(&(
+            &env.writes_nothing,
+            &env.same_code,
+            &env.split_unsure,
+            &env.foreign,
+            {
+                let mut v: Vec<_> = env.clones.iter().collect();
+                v.sort();
+                v
+            },
+            &env.several,
+            &env.lib_code,
+            &env.lib_unresolved,
+            env.follow_code,
+            env.unlinked_as_library,
+        ));
 
         let mut whole = Digest::new();
         whole.debug(&(&prog.funcs, &prog.globals, &prog.strings));
