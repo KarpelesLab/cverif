@@ -62,3 +62,13 @@ void cut_first(void) {
         *p = 0;
     take(a, x, a[0]);
 }
+
+/* A search for the terminator is a pointer to it: s plus the string's length, which GCC and
+   clang compute with strlen. */
+char *end_of(char *s) {
+    return strchr(s, 0);
+}
+
+char *last_end(char *s) {
+    return strrchr(s, '\0');
+}

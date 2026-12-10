@@ -3953,13 +3953,23 @@ fn strchr_on_a_local_buffer_the_source_knows() {
 /// searched, which the compilers know: GCC keeps a byte it loaded from a parameter, or a
 /// global it loaded, in a register across the store, where the source reads it again.  The
 /// result is a null pointer or a pointer into the searched bytes (resting on the routine's
-/// code, verified as the library's), so each function is proved with each compiler.  A store
+/// code, verified as the library's), so each function is proved with each compiler.  A search
+/// for the terminator, which GCC and clang make `s + strlen(s)`, is a pointer to it.  A store
 /// one byte off, a store when nothing was found, a byte of the searched local kept across the
-/// store, or a search of another string are differences.
+/// store, a search of another string, or a pointer one past the terminator or from a length
+/// taken elsewhere are differences.
 #[test]
 fn stores_through_a_search_result_stay_in_what_was_searched() {
     let src = corpus("strchr_result.c");
-    const FUNCS: [&str; 5] = ["cut_at_colon", "cut_line", "cut_block", "cut_last", "cut_first"];
+    const FUNCS: [&str; 7] = [
+        "cut_at_colon",
+        "cut_line",
+        "cut_block",
+        "cut_last",
+        "cut_first",
+        "end_of",
+        "last_end",
+    ];
     for cc in ALL {
         if !have(cc) {
             eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
@@ -3983,7 +3993,7 @@ fn stores_through_a_search_result_stay_in_what_was_searched() {
         return;
     }
     type Edit = fn(&str) -> String;
-    let mutants: [(&str, Edit); 6] = [
+    let mutants: [(&str, Edit); 8] = [
         // The store one byte past the colon found.
         ("cut_at_colon", |t| {
             replace_nth(t, "strb\tr3, [r0]", "strb\tr3, [r0, #1]", 0)
@@ -4003,6 +4013,19 @@ fn stores_through_a_search_result_stay_in_what_was_searched() {
         }),
         // The first byte of the local kept across a store that may be to it.
         ("cut_first", |t| replace_nth(t, "ldrb\tr2, [sp]", "mov\tr2, r4", 0)),
+        // One past the terminator.
+        ("end_of", |t| {
+            replace_nth(t, "add\tr0, r0, r4", "adds\tr0, r0, #1\n\tadd\tr0, r0, r4", 0)
+        }),
+        // The length of the string from its second byte.
+        ("end_of", |t| {
+            replace_nth(
+                t,
+                "mov\tr4, r0\n\tbl\tstrlen",
+                "mov\tr4, r0\n\tadds\tr0, r0, #1\n\tbl\tstrlen",
+                0,
+            )
+        }),
     ];
     for (n, (f, edit)) in mutants.iter().enumerate() {
         let r = check(

@@ -649,6 +649,13 @@ struct CallMap {
     /// conversions as `s`, where the string fits in `n`: what GCC folds them to (see
     /// `printf_copy`).
     printf_copy: bool,
+    /// `strlen(s)` for `strchr(s, c)` or `strrchr(s, c)` where `c` is a null character: the
+    /// character found is the terminator (C11 7.24.5.2, 7.24.5.5: the terminating null
+    /// character is part of the string, and the only null one), so the pointer returned is
+    /// `s` plus the string's length, which the binary adds itself (GCC and clang fold the
+    /// call so).  The entry point's value is the offset the source's value is `s` plus (see
+    /// `CExec::searched_at`).
+    terminator: bool,
 }
 
 /// See `CallMap::pos`.
@@ -684,6 +691,20 @@ impl CallMap {
                     whole_string: true,
                     beyond_literal: false,
                     printf_copy: false,
+                    terminator: false,
+                });
+            }
+            // `strchr(s, 0)` is `s + strlen(s)`: the null character searched for is the
+            // terminator (see `terminator`; the argument it stands for is compared with zero).
+            "strchr" | "strrchr" if n == 2 && name == "strlen" => {
+                return Some(CallMap {
+                    pos: vec![0, GONE],
+                    void: false,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: false,
+                    printf_copy: false,
+                    terminator: true,
                 });
             }
             "strncmp" if n == 3 && name == "strcmp" => {
@@ -694,6 +715,7 @@ impl CallMap {
                     whole_string: false,
                     beyond_literal: true,
                     printf_copy: false,
+                    terminator: false,
                 });
             }
             // The string copied comes after the destination; the bound and a format of
@@ -713,6 +735,7 @@ impl CallMap {
                     whole_string: false,
                     beyond_literal: false,
                     printf_copy: true,
+                    terminator: false,
                 });
             }
             _ => {
@@ -732,6 +755,7 @@ impl CallMap {
             whole_string: false,
             beyond_literal: false,
             printf_copy: false,
+            terminator: false,
         })
     }
 }
@@ -7473,7 +7497,21 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                                 "the pointer {name} searches is not passed in r0"
                             )));
                         }
-                        (Some(ctx.tm.add(m.regs[0], o)), None)
+                        // (`strlen` for a search of the terminator returns the offset alone:
+                        // see `CallMap::terminator`.)
+                        if job.call_map.borrow().as_ref().is_some_and(|c| c.terminator) {
+                            (Some(o), None)
+                        } else {
+                            (Some(ctx.tm.add(m.regs[0], o)), None)
+                        }
+                    }
+                    // (A search whose value is not a pointer into what it searched: a
+                    // constant-time check, see `CExec::search_split`.  The binary's length is
+                    // then no value the source has.)
+                    Some(_) if job.call_map.borrow().as_ref().is_some_and(|c| c.terminator) => {
+                        return Err(Stop::Unsupported(format!(
+                            "binary calls {entry} where the source calls {name}, whose value is not modelled as a pointer into the string here"
+                        )));
                     }
                     Some((sym, signed)) => {
                         if ctx.tm.width(sym) == 64 {
