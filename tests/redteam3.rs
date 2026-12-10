@@ -723,3 +723,29 @@ fn a_pure_value_refuted_at_a_join_is_not_assumed_after_it() {
         );
     }
 }
+
+/// As above, with a binary whose loop the cuts at its joins can relate to the source's (the
+/// running value in a register of its own; `joinpure`'s binary computes it after the loop,
+/// which no relation at a cut can say, so its cuts fail whatever they keep): the induction
+/// drops the refuted value and fails, and the cuts are tried.  The value of `strlen(s)` the
+/// relation at the loop's cut gives the source is refuted by the arrival after round 50, and
+/// the segment from the cut must not go on starting from it (it did: the wrong binary was
+/// proved).  Both cases are built hosted (their FLAGS): built freestanding, a call of
+/// `strlen` is not given the C library's meaning, and `f` was never proved whatever the
+/// relation kept, which made the test above pass with or without the fix.
+#[test]
+fn a_pure_value_refuted_at_a_join_cut_is_dropped() {
+    if !have(GCC) || !have(LD) {
+        return;
+    }
+    for modular in [true, false] {
+        let r = check("joinpure2", modular);
+        let f = find(&r, "f");
+        // (BOUNDED: the round that changes the string is past the bound.)
+        assert!(
+            f.status != Status::Proved,
+            "modular {modular}: the wrong binary of f is proved\n{}",
+            describe(&r)
+        );
+    }
+}
