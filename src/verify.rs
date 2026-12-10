@@ -4799,6 +4799,37 @@ fn pure_library(job: &Job, name: &str) -> bool {
             .any(|(i, f)| &*f.name == name && f.body.is_some() && !job.env.library.get(i).copied().unwrap_or(false))
 }
 
+/// Is `name` a function of the program whose source computes a value from its arguments and
+/// the memory it reads and changes nothing, compared as a call here (the binary side of
+/// `CExec::own_pure`: what the source's code says, never its name)?  The binary's code for
+/// it stands for that source, as for every call compared as a call (the result rests on it,
+/// `modulo`), so two of the binary's calls with the same arguments over the same memory
+/// return the same value, as two of the source's do (`pure_repeat`).  The source reads a
+/// repeated call so only where the callee is in the caller's translation unit; the binary's
+/// repeated call is taken so for any such callee: what makes it true is the callee, not
+/// what the compiler of the caller saw.
+fn own_pure_callee(job: &Job, name: &str) -> bool {
+    let p = job.prog;
+    let Some(fid) = p.funcs.iter().position(|f| &*f.name == name && f.body.is_some()) else {
+        return false;
+    };
+    let f = &p.funcs[fid];
+    job.opaque.get(fid).copied().unwrap_or(false)
+        && !job.env.library.get(fid).copied().unwrap_or(false)
+        && !job.env.replaceable.get(fid).copied().unwrap_or(false)
+        && job.env.writes_nothing.get(fid).copied().unwrap_or(false)
+        && !p.noreturn.contains(&f.name)
+        && !p.returns_twice.contains(&f.name)
+        && !crate::c::exec::RETURNS_TWICE.contains(&name)
+}
+
+/// A function whose second call with the same arguments over the same memory returns what
+/// the first did: one of the C library's pure functions (`pure_library`) or one of the
+/// program's (`own_pure_callee`).
+fn pure_callee(job: &Job, name: &str) -> bool {
+    pure_library(job, name) || own_pure_callee(job, name)
+}
+
 /// The binary calls a pure library function again with the same arguments where the source,
 /// having read the second call as the value of the first (see `c::exec::PURE_LIBRARY`), makes
 /// no call: the call is that value.  Only where the binary has stored nothing since the first
@@ -4825,11 +4856,15 @@ fn pure_repeat(
     let Some(s) = pure_repeat_of(ctx, job, m, name, (k, events), seen, *count - *repeats) else {
         return false;
     };
-    let what = (crate::c::exec::PURE_LIBRARY.iter())
-        .find(|x| x.0 == name)
-        .map(|x| x.1)
-        .expect("a pure function");
-    ctx.library_values.insert(what);
+    // (What the library's function is relied on for; the program's own rests on its code,
+    // compared as a call where it was first called.)
+    if pure_library(job, name) {
+        let what = (crate::c::exec::PURE_LIBRARY.iter())
+            .find(|x| x.0 == name)
+            .map(|x| x.1)
+            .expect("a pure function");
+        ctx.library_values.insert(what);
+    }
     let r = s.ret;
     *count += 1;
     *repeats += 1;
@@ -4912,13 +4947,12 @@ fn pure_repeat_of<'s>(
     seen: &'s [PureSeen],
     helpers: usize,
 ) -> Option<&'s PureSeen> {
-    if !pure_library(job, name) {
+    if !pure_callee(job, name) {
         return None;
     }
-    // (The source's events since are calls of pure library functions too, which change
-    // nothing.)
+    // (The source's events since are calls of pure functions too, which change nothing.)
     let only_pure = |from: usize| {
-        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_library(job, &e.name)))
+        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_callee(job, &e.name)))
     };
     // (The private objects the call can read.)
     let reach = |n: usize| {
@@ -7129,8 +7163,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     _ => true,
                 };
+                let own = !meaning && own_pure_callee(job, &name);
                 if other
-                    && meaning
+                    && (meaning || own)
                     && pure_repeat(
                         ctx,
                         job,
@@ -7141,7 +7176,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         (&mut helper_calls, &mut pure_repeats),
                     )
                 {
-                    note_meaning(job, &name);
+                    if !own {
+                        note_meaning(job, &name);
+                    }
                     continue;
                 }
                 // A call of `memcpy`, `memmove` or `memset` of a known length that the source
@@ -7547,7 +7584,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if let Some(r) = lo
                     && ev.args.len() <= 4
                     && hi.is_none()
-                    && pure_library(job, &name)
+                    && pure_callee(job, &name)
                 {
                     pure_seen.push(PureSeen {
                         name: name.clone(),

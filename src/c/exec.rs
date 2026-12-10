@@ -9167,11 +9167,16 @@ impl<'a> CExec<'a> {
         let pure = (self.env.hosted && (f.body.is_none() || library) && here && as_library && !noreturn)
             .then(|| PURE_LIBRARY.iter().find(|x| x.0 == &*f.name))
             .flatten();
-        let again = pure.and_then(|_| self.pure_again(ctx, &f.name, &vals));
+        let own_pure = self.own_pure(fid, opaque, library, twice || noreturn);
+        let again = (pure.is_some() || own_pure)
+            .then(|| self.pure_again(ctx, &f.name, &vals))
+            .flatten();
         let pure_args: Vec<T> = vals.iter().map(|v| v.0).collect();
         let r = match again {
             Some(r) => {
-                ctx.library_values.insert(pure.expect("a pure function").1);
+                if let Some(&(_, what)) = pure {
+                    ctx.library_values.insert(what);
+                }
                 self.pending_library = false;
                 Some(r)
             }
@@ -9295,7 +9300,7 @@ impl<'a> CExec<'a> {
                     || self.pending_pure && pure.is_some()
                     || (returns_dest.is_some() && !opaque && here);
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
-                if pure.is_some() {
+                if pure.is_some() || own_pure {
                     let counts = (self.mem.stores, self.mem.private_stores.clone());
                     self.pure_calls.push((self.events.len() - 1, counts.0, counts.1));
                 }
@@ -11012,6 +11017,32 @@ impl<'a> CExec<'a> {
     /// cut points inside followed functions.
     /// Is `fid` defined in the translation unit that defined the function the source is in
     /// (the innermost activation)?
+    /// Is a call of the program's function `fid`, compared as a call (`opaque`), one whose
+    /// source computes a value from its arguments and the memory it reads and changes nothing
+    /// (`results::writes_nothing`: no store but to its own locals, no volatile access, no
+    /// call but of such functions), defined in the caller's translation unit and not one the
+    /// linker may replace?  A second call of it with the same arguments over the same memory
+    /// then returns what the first did, and the caller's compiler, which sees its body, may
+    /// make one call (GCC calls `arg_looks_integer` twice where `mp_obj_str_format_helper`'s
+    /// source calls it three times, the third through `arg_looks_numeric`).  As for the C
+    /// library's pure functions (`PURE_LIBRARY`), the source's second call is read as the
+    /// first's value on the same terms (`pure_again`).  Sound because the C semantics of
+    /// such a body make its result a function of its arguments and of the memory it reads
+    /// (nothing it does can change either; an indeterminate value it reads may be any value,
+    /// the same one included); the binary's code of the callee stands for its source as for
+    /// every call compared as a call, which the result rests on (`modulo`).  Not a function
+    /// that does not return, or returns twice, nor the library's own.
+    pub(crate) fn own_pure(&self, fid: u32, opaque: bool, library: bool, special: bool) -> bool {
+        let f = &self.env.prog.funcs[fid as usize];
+        opaque
+            && !library
+            && !special
+            && f.body.is_some()
+            && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
+            && self.same_unit(fid)
+    }
+
     fn same_unit(&self, fid: u32) -> bool {
         let p = self.env.prog;
         let Some(caller) = self.frames.last().map(|f| f.func) else {

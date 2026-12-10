@@ -526,10 +526,16 @@ not change the string: `for (i = 0; i < strlen(p->pin); i++)` in KeepKey's
 [Loops and recursion](#loops-and-recursion)): a register holds the value the
 call would have in the source's state. The first call is compared as a call
 as always; the result then says `the library's strlen: the same length for
-the same unchanged string` among what it rests on. Nothing of the kind is done
-for a function the program defines itself, nor where a store or another call
-lies between: a value reused there, or calls made in another order, are
-differences. A string is an object, and GCC and clang create no object larger
+the same unchanged string` among what it rests on. A function the program defines itself, compared as a
+call, is read the same way where its source writes nothing (no store but to its
+own locals, no volatile access, no call but of such functions: its result is a
+function of its arguments and the memory it reads) and it is defined in the
+caller's translation unit, whose compiler sees that: GCC calls
+`arg_looks_integer` twice where `mp_obj_str_format_helper` calls it three times.
+That rests on nothing but the callee's code standing for its source, as every
+call compared as a call does. Nothing of the kind is done where a store or
+another call lies between: a value reused there, or calls made in another order,
+are differences. A string is an object, and GCC and clang create no object larger
 than `PTRDIFF_MAX` bytes and compile on it (`(int)strlen(s) <= 8` becomes an
 unsigned comparison): the length `strlen` returns is taken to be below that.
 
