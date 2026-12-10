@@ -556,13 +556,61 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
 /// them (see `lex::Preprocessor::function_options`).  Then what the unit's options say is not
 /// known to be what each function was built with.
 fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token]) -> GccFacts {
-    let attr = toks
-        .iter()
-        .any(|t| t.ident().is_some_and(|i| matches!(&**i, "optimize" | "__optimize__")));
-    if attr || pp.function_options {
+    if optimize_attribute(toks) || pp.function_options {
         facts.aliasing = None;
     }
     facts
+}
+
+/// Whether the preprocessed tokens `toks` name `optimize` (`__optimize__`) inside an
+/// attribute: in the parenthesised arguments of `__attribute__` (or `__attribute`), or
+/// between `[[` and its `]]`.  Only there can the name be GCC's `optimize` attribute: an
+/// attribute is written only in those two forms (GCC's manual, "Attribute Syntax"; C23
+/// 6.7.13), and the tokens are those after preprocessing, so a macro that expands to one is
+/// seen in its expansion.  Elsewhere the name is an ordinary identifier (a variable called
+/// `optimize`, as MicroPython's compile.c has) and gives no function options of its own.
+/// The regions are taken generously: `[[` begins one wherever it stands (in C no
+/// expression or declarator begins with `[`, so two in a row begin only an attribute), and
+/// an unbalanced one runs to the end; a wider region only keeps strict aliasing out of more
+/// units, which is the cautious side.
+fn optimize_attribute(toks: &[lex::Token]) -> bool {
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        let gnu = t
+            .ident()
+            .is_some_and(|s| matches!(&**s, "__attribute__" | "__attribute"));
+        let std = t.is_punct("[") && toks.get(i + 1).is_some_and(|n| n.is_punct("["));
+        if !gnu && !std {
+            i += 1;
+            continue;
+        }
+        // The region: from the opening `(` (or the first `[`) to the token that balances it.
+        let (open, close, mut j) = if gnu { ("(", ")", i + 1) } else { ("[", "]", i) };
+        if !toks.get(j).is_some_and(|n| n.is_punct(open)) {
+            // (`__attribute__` not followed by its arguments: no region, and the parser
+            // refuses it.)
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        while j < toks.len() {
+            let u = &toks[j];
+            if u.is_punct(open) {
+                depth += 1;
+            } else if u.is_punct(close) {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if u.ident().is_some_and(|s| matches!(&**s, "optimize" | "__optimize__")) {
+                return true;
+            }
+            j += 1;
+        }
+        i = j + 1;
+    }
+    false
 }
 
 fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) -> Semantics {

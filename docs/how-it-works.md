@@ -236,7 +236,10 @@ default, in two tiers:
    cverif's command line says it: `--compiler gcc-...` with the options of
    `--options` or of the unit's compilation database entry; where both say
    something, the records are taken, and the difference is listed. Elsewhere
-   (clang, GCC at `-O1`, `-Og` or without `-O`, options not known), a
+   (clang, GCC at `-O1`, `-Og` or without `-O`, options not known, or a
+   unit where an `optimize` attribute or `#pragma GCC optimize` gives a
+   function options the records do not show; an identifier merely called
+   `optimize` is not one), a
    function whose proof needed it is verified again with tier 1 only in
    that code, and is proved only if proved so; otherwise it is INCONCLUSIVE
    (`not_sure: proved where accesses through incompatible types never meet

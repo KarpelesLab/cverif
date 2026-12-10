@@ -530,6 +530,44 @@ fn function_options_keep_gcc_strict_aliasing_out() {
     }
 }
 
+/// Only an attribute gives a function options of its own: a variable, a parameter or a
+/// member called `optimize` (MicroPython's compile.c has a local one) leaves the unit's
+/// options each function's, and GCC's rule proves `f`.  Mutants: the attribute reached
+/// through a macro, among other attributes, spelled `__optimize__`, or as C23's
+/// `[[gnu::optimize]]`, in a unit that also has the identifier, still keep GCC's rule out
+/// (the code built without them, `-DBUILT`, is not_sure, never proved).
+#[test]
+fn an_identifier_called_optimize_is_no_function_option() {
+    const PLAIN: &str = "struct O { int optimize; };\n\
+        int g(int optimize, struct O *o) { int r = optimize + o->optimize; return r; }\n";
+    let text = format!("{PLAIN}{STRUCTS}");
+    let src = write("structs-ident.c", &text);
+    let Some(obj) = compile(&src, "ident", &["-Os", "-g"]) else {
+        return;
+    };
+    let r = check(&obj, &src, None).unwrap();
+    expect(&r, &["f", "g"], true, "an identifier called optimize");
+    for (tag, own) in [
+        (
+            "macro",
+            "#define OPT __attribute__((optimize(\"O1\")))\n#ifndef BUILT\nOPT\n#endif\n",
+        ),
+        (
+            "among",
+            "#ifndef BUILT\n__attribute__((noinline, __optimize__(\"O1\")))\n#endif\n",
+        ),
+        ("c23", "#ifndef BUILT\n[[gnu::optimize(\"O1\")]]\n#endif\n"),
+    ] {
+        let text = format!("{PLAIN}{}", STRUCTS.replace("int f(", &format!("{own}int f(")));
+        let src = write(&format!("structs-ident-{tag}.c"), &text);
+        let Some(obj) = compile(&src, &format!("ident-{tag}"), &["-Os", "-g", "-DBUILT"]) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect_not_sure(&r, &["f"], tag);
+    }
+}
+
 /// Issue #136: every C unit records its options, two producer strings that differ by one
 /// option that decides no predefined macro, and the image also has rustc's units ("clang LLVM
 /// (rustc version ...)", DW_LANG_Rust) and the assembler's: the source is read as optimising
