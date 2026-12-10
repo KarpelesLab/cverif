@@ -297,6 +297,24 @@ pub(crate) fn quotient_facts(ctx: &mut Ctx, goal: T) -> Vec<T> {
     out
 }
 
+/// The inputs (`Sym` nodes) in the term `t`.
+fn syms_of(ctx: &Ctx, t: T) -> std::collections::HashSet<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = std::collections::HashSet::new();
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        let node = ctx.tm.node(x);
+        if matches!(node, Node::Sym(_)) {
+            out.insert(x);
+        }
+        stack.extend(crate::bv::Prover::children_of(node));
+    }
+    out
+}
+
 /// The bit length of `v` (0 for 0).
 fn bits(v: u128) -> u32 {
     128 - v.leading_zeros()
@@ -307,6 +325,9 @@ pub(crate) struct Conv<'a> {
     pub(crate) ctx: &'a mut Ctx,
     pub(crate) pc: Vec<T>,
     memo: HashMap<T, Poly>,
+    /// Inputs the path condition says are equal to a term of other inputs (see `new`): their
+    /// polynomial is that term's.
+    alias: HashMap<T, T>,
     /// `Low` atoms: (x, m, the term of `x mod 2^m`).
     lows: Vec<(T, Poly, T)>,
     asked: HashMap<T, bool>,
@@ -318,6 +339,8 @@ impl<'a> Conv<'a> {
         // (A term the path condition says is a constant, `t == c` among its conditions, is
         // that constant.)
         let mut memo = HashMap::new();
+        let mut alias: HashMap<T, T> = HashMap::new();
+        let mut used = std::collections::HashSet::new();
         for &c in &pc {
             if let Node::Eq(a, b) = *ctx.tm.node(c) {
                 let diff = ctx.tm.sub(a, b);
@@ -342,6 +365,38 @@ impl<'a> Conv<'a> {
                     }
                     continue;
                 }
+                // `cy y + sum(c_i x_i) + k == 0` (mod 2^w) with y an input of the width w and
+                // `cy = ±1`: y's value is that of the term `-cy (sum(c_i x_i) + k)` (mod 2^w),
+                // which is congruent to it and, as y's, in `[0, 2^w)`.  (A divisor `-y` equal
+                // to a dividend's high word x: `x + y == 0`; a divisor's word y equal to the
+                // high word of a dividend's magnitude.)
+                if ts.len() >= 2 && ts.len() <= 4 {
+                    let pick = ts.iter().position(|&(y, cy)| {
+                        (cy == 1 || cy == mask(w))
+                            && ctx.tm.width(y) == w
+                            && matches!(ctx.tm.node(y), Node::Sym(_))
+                            && !alias.contains_key(&y)
+                            && !used.contains(&y)
+                            && !memo.contains_key(&y)
+                    });
+                    if let Some(i) = pick {
+                        let (y, cy) = ts[i];
+                        let f = cy.wrapping_neg() & mask(w);
+                        let rest: Vec<(T, u64)> = (ts.iter().enumerate())
+                            .filter(|&(j, _)| j != i)
+                            .map(|(_, &(x, c))| (x, c.wrapping_mul(f) & mask(w)))
+                            .collect();
+                        let v = ctx.tm.mk_sum(w, rest, k.wrapping_mul(f) & mask(w));
+                        // (No chains: the term has no aliased input, nor y; an aliased
+                        // input is then in no alias's term.)
+                        let inputs = syms_of(ctx, v);
+                        if !inputs.contains(&y) && inputs.iter().all(|x| !alias.contains_key(x)) {
+                            used.extend(inputs);
+                            alias.insert(y, v);
+                            continue;
+                        }
+                    }
+                }
                 match (ctx.tm.as_const(a), ctx.tm.as_const(b)) {
                     (Some(v), None) => drop(memo.insert(b, Poly::konst(v as i128))),
                     (None, Some(v)) => drop(memo.insert(a, Poly::konst(v as i128))),
@@ -362,6 +417,7 @@ impl<'a> Conv<'a> {
             ctx,
             pc,
             memo,
+            alias,
             lows: Vec::new(),
             asked: HashMap::new(),
             queries: 0,
@@ -658,6 +714,15 @@ impl<'a> Conv<'a> {
         if ub < 1 << 64 {
             return Some(v);
         }
+        // (A power of two alone, of an exponent proved below 64.)
+        if let [(Atom::Pow2(s), 1)] = m[..] {
+            let st = self.ctx.tm.resize(s, 64, false);
+            let lim = self.ctx.tm.konst(64, 64);
+            let small = self.ctx.tm.ult(st, lim);
+            if self.holds(small) {
+                return Some(v);
+            }
+        }
         if let [(Atom::Pow2(s), 1), (x, 1)] | [(x, 1), (Atom::Pow2(s), 1)] = m[..] {
             let xt = self.atom_term(x);
             let st = self.ctx.tm.resize(s, 64, false);
@@ -675,12 +740,20 @@ impl<'a> Conv<'a> {
     }
 
     /// Is the integer polynomial zero on every input of the path condition, computed exactly
-    /// in limbs of 16 bits?  Each monomial `c * V` (V an exact 64-bit term, see `mono_term`)
-    /// with c and V split into 16-bit limbs (c's signed) adds `c_k v_m` at level `k + m`; the
-    /// value is zero exactly where, with the carries passed up, every level is a multiple
-    /// of 2^16 and nothing is left above the last.  Every level sum is far below 2^63, so
-    /// the 64-bit terms compute them exactly.
+    /// in limbs of 16 bits (`limbs_below` with b = 0)?
     fn limbs_zero(&mut self, q: &Poly) -> bool {
+        self.limbs_below(q, 0)
+    }
+
+    /// Is the value of the integer polynomial in `[0, 2^b)` on every input of the path
+    /// condition, computed exactly in limbs of 16 bits?  Each monomial `c * V` (V an exact
+    /// 64-bit term, see `mono_term`) with c and V split into 16-bit limbs (c's signed) adds
+    /// `c_k v_m` at level `k + m`.  With the carries passed up (arithmetic shifts, so a
+    /// negative value leaves a negative carry), the value is `sum(l_i 2^(16 i)) + C 2^(16 L)`
+    /// with every l_i the low 16 bits of its level, in `[0, 2^16)`, and C the last carry: it
+    /// is in `[0, 2^b)` exactly where C is zero and every bit of the l_i at or above b is
+    /// zero.  Every level sum is far below 2^63, so the 64-bit terms compute them exactly.
+    fn limbs_below(&mut self, q: &Poly, b: u32) -> bool {
         const LEVELS: usize = 12;
         if q.terms.len() > 16 {
             return false;
@@ -727,12 +800,16 @@ impl<'a> Conv<'a> {
         let mut goal = self.ctx.tm.tru();
         let mut carry = self.ctx.tm.konst(64, 0);
         let sixteen = self.ctx.tm.konst(64, 16);
-        for &l in &levels {
+        for (i, &l) in levels.iter().enumerate() {
             let c = self.ctx.tm.add(l, carry);
-            let low = self.ctx.tm.extract(c, 0, 16);
-            let z = self.ctx.tm.konst(16, 0);
-            let ok = self.ctx.tm.eq(low, z);
-            goal = self.ctx.tm.and(goal, ok);
+            // (The bits of this level at or above b: all 16 above it, none below it.)
+            let from = b.saturating_sub(16 * i as u32);
+            if from < 16 {
+                let high = self.ctx.tm.extract(c, from as u8, 16 - from as u8);
+                let z = self.ctx.tm.konst(16 - from as u8, 0);
+                let ok = self.ctx.tm.eq(high, z);
+                goal = self.ctx.tm.and(goal, ok);
+            }
             carry = self.ctx.tm.ashr(c, sixteen);
         }
         let z = self.ctx.tm.konst(64, 0);
@@ -745,6 +822,11 @@ impl<'a> Conv<'a> {
     pub(crate) fn poly(&mut self, t: T) -> R<Poly> {
         if let Some(p) = self.memo.get(&t) {
             return Ok(p.clone());
+        }
+        if let Some(&v) = self.alias.get(&t) {
+            let p = self.poly(v)?;
+            self.memo.insert(t, p.clone());
+            return Ok(p);
         }
         let p = match self.poly_of(t) {
             Err(Fail::No(why)) => match self.widened(t)? {
@@ -829,7 +911,20 @@ impl<'a> Conv<'a> {
     /// difference is 2^n times a polynomial with integer values: the atoms are integers).
     /// The polynomial P so made is congruent to t's value modulo 2^n; where P is proved to
     /// lie in `[0, 2^n)`, as the value does, it is the value.  (With R put back as `a - q b`.)
+    ///
+    /// The dividend a in `a - R` is a's exact polynomial, and where that leaves no candidate
+    /// in range, `pm_node(a, n)` (congruent to a modulo 2^n, formed as t's own parts are, so that
+    /// the parts t and a share cancel), in the monomials `c q v rest` with c an integer and
+    /// rest no negative exponent: `c rest (a - a')` is then a multiple of 2^n for a' congruent
+    /// to a, so the result stays congruent to t's value.
     fn congruent(&mut self, t: T) -> R<Option<Poly>> {
+        match self.congruent_as(t, false)? {
+            Some(p) => Ok(Some(p)),
+            None => self.congruent_as(t, true),
+        }
+    }
+
+    fn congruent_as(&mut self, t: T, alt: bool) -> R<Option<Poly>> {
         let n = self.ctx.tm.width(t) as u32;
         let p = self.pm_node(t, n)?;
         // The quotients and their remainders.
@@ -850,7 +945,15 @@ impl<'a> Conv<'a> {
         for _round in 0..6 {
             let before = cur.clone();
             for &(q, x, b, r) in &rems {
-                let px = self.poly(x)?;
+                let wx = self.ctx.tm.width(x) as u32;
+                let alt = alt && n <= wx;
+                let px = if !alt {
+                    self.poly(x)?
+                } else if matches!(self.ctx.tm.node(x), Node::Sum(..) | Node::Mul(..)) {
+                    self.pm_node(x, n)?
+                } else {
+                    self.pm(x, n)?
+                };
                 // The divisor's value `c0 + c1 v` (v an atom, c1 = ±1): then
                 // `q v = c1 (q b - c0 q) = c1 ((x - R) - c0 q)`.
                 let pb = self.poly(b)?;
@@ -874,7 +977,8 @@ impl<'a> Conv<'a> {
                 let mut out = Poly::default();
                 for (m, &c) in &cur.terms {
                     let has = |a: Atom| m.iter().find(|x| x.0 == a).map_or(0, |x| x.1);
-                    if has(Atom::Term(q)) >= 1 && has(v) >= 1 {
+                    let integral = c.e == 0 && m.iter().all(|&(_, e)| e > 0);
+                    if has(Atom::Term(q)) >= 1 && has(v) >= 1 && (!alt || integral) {
                         // c * q * v * rest  ->  c * qv * rest
                         let mut rest: BTreeMap<Atom, i32> = m.iter().copied().collect();
                         for a in [Atom::Term(q), v] {
@@ -912,29 +1016,29 @@ impl<'a> Conv<'a> {
             };
             red.add_mono(m.clone(), c).ok_or_else(|| Fail::No("overflow".into()))?;
         }
-        // In range?
-        if !self.magnitude_bits(&red).is_some_and(|b| b <= 62) {
-            return Ok(None);
-        }
-        let mut sum = self.ctx.tm.konst(64, 0);
-        for (m, c) in &red.terms {
-            let mut v = self.ctx.tm.konst(64, c.n as u64);
-            for &(a, x) in m {
-                let at = self.atom_term(a);
-                for _ in 0..x {
-                    v = self.ctx.tm.mul(v, at);
-                }
+        // In range?  (P, else `P + 2^n` or `P - 2^n`, congruent to it: the value is the one
+        // of them proved in `[0, 2^n)`.)
+        let mut found = None;
+        for m in [0i128, 1, -1] {
+            let cand = Self::ovf(red.add(&Poly::konst(m << n)))?;
+            if self.in_range(&cand, n)? {
+                found = Some(cand);
+                break;
             }
-            sum = self.ctx.tm.add(sum, v);
         }
-        let lim = self.ctx.tm.konst(64, 1u64 << n);
-        let g = self.ctx.tm.ult(sum, lim);
-        if !self.holds(g) {
+        let Some(red) = found else {
             if std::env::var_os("CVERIF_DEBUG_DIV64").is_some() {
                 eprintln!("div64: congruent candidate not in range: {red:?}");
+                for a in red.atoms().collect::<Vec<_>>() {
+                    let t = self.atom_term(a);
+                    eprintln!(
+                        "    {a:?} = {}",
+                        self.ctx.tm.show(t).chars().take(300).collect::<String>()
+                    );
+                }
             }
             return Ok(None);
-        }
+        };
         // The remainders put back.
         let mut out = red;
         for &(q, x, b, r) in &rems {
@@ -958,6 +1062,37 @@ impl<'a> Conv<'a> {
             out = next;
         }
         Ok(Some(out))
+    }
+
+    /// Is the value of the polynomial in `[0, 2^n)` on every input of the path condition?
+    /// Asked of `2^e P`, an integer polynomial, in `[0, 2^(n + e))`, for the largest
+    /// denominator 2^e of P's coefficients (a part `x >> k` of a sum is `(x - x mod 2^k)
+    /// 2^-k`): as a 64-bit term where its atoms' bounds keep it below 2^62 in absolute value
+    /// (a negative value is then at least 2^63 as an unsigned one), else in limbs.
+    fn in_range(&mut self, p: &Poly, n: u32) -> R<bool> {
+        let e = p.terms.values().map(|c| c.e).max().unwrap_or(0);
+        if p.terms.keys().any(|m| m.iter().any(|&(_, x)| x < 0)) || n + e > 120 {
+            return Ok(false);
+        }
+        let scaled = Self::ovf(p.shift(e as i32))?;
+        Ok(if self.magnitude_bits(&scaled).is_some_and(|b| b <= 62) && n + e < 63 {
+            let mut sum = self.ctx.tm.konst(64, 0);
+            for (m, c) in &scaled.terms {
+                let mut v = self.ctx.tm.konst(64, c.n as u64);
+                for &(a, x) in m {
+                    let at = self.atom_term(a);
+                    for _ in 0..x {
+                        v = self.ctx.tm.mul(v, at);
+                    }
+                }
+                sum = self.ctx.tm.add(sum, v);
+            }
+            let lim = self.ctx.tm.konst(64, 1u64 << (n + e));
+            let g = self.ctx.tm.ult(sum, lim);
+            self.holds(g)
+        } else {
+            self.limbs_below(&scaled, n + e)
+        })
     }
 
     /// A polynomial congruent to the value of `t` modulo 2^k (k at most its width), by the
