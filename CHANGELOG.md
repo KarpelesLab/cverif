@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/KarpelesLab/cverif/compare/v0.1.13...v0.1.14) - 2026-12-10
+
+### Added
+
+- *(readings)* a strict ISO mode the command line gives cverif refutes, as a recorded one does, a reading under which a linked function would call a missing one
+- *(qualify)* newlib's strchr, and its memchr for ARMv6-M and ARMv7-M, are proved by their code against C11's contracts
+- *(verify)* a binary's strlen where the source searches for the terminator with strchr or strrchr is that search, the pointer s plus the length
+- *(verify)* the pointer strchr, strrchr or memchr returns is null or a pointer into what was searched, so a store through it stays there
+- *(verify)* compiler_builtins' signed 64-bit division is proved by its code ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(verify)* exact values of 64-bit division steps that wrap where only their sum does not ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(verify)* 64-bit division routines are proved by their code against the quotient and remainder ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(verify)* a function declared with --caller-frame NAME:N (or the mark caller-frame=N) owns the N bytes above its entry stack pointer as its frame, and its result names the statement ([#142](https://github.com/KarpelesLab/cverif/pull/142))
+- *(library)* strncpy is proved against a contract of its own ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(library)* a word copy from a misaligned source, the last word shifted into the next, is proved ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+
+### Documentation
+
+- *(how-it-works)* the pointer a search of the C library returns lies in what it searched
+
+### Fixed
+
+- *(verify)* the stack protector's check that ends a followed function is the build's meaning also where the source's path then goes on into a call that does not return
+- *(ct)* a call that gives a helper no secrets no longer keeps it from assuming what the calls that do give them show ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* a helper only checked functions call is checked assuming what every call shows of its pointer arguments, so hmac_sha256_Final knows its context is not null ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* a call of a function the source itself calls on the path is compared as its call, never taken for a division routine
+- *(thumb)* a stack pointer moved between two known numbers, on a machine started at one, is followed again
+- *(verify)* the stack protector's check before a sibling call that ends the function is the build's meaning where the guard changed before that call
+- *(ct)* the words a helper writes on every path are public after the call, in an uninitialised local context and where memory held a secret ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* a binary's strchr on a local buffer whose bytes are known is the library's value, where the source computed the search itself
+- *(qualify)* a division the binary leaves to a routine of any name is proved by the routine's code, and one that is only not proved is inconclusive, not a difference
+- *(verify)* a difference in a string literal a not_sure answer decides no longer sends the prover down the callee, and an object met only in a followed callee makes the caller INCONCLUSIVE
+- *(c)* a naked function a unit only declares, defined in another unit, no longer keeps the unit's statics observable
+- *(bv)* a solver whose circuits outgrow the cap hands the next question to a fresh one instead of giving up on every question after
+- *(stack)* accesses below the stack pointer are hazards, and differences under strict_stack, in every phase of a realigned frame
+- *(veneers)* a stub that pushes and pops a scratch register is a stub again
+- *(library)* a routine that tail-jumps to the one doing the work, and a loop counted by constants, are proved ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(library)* a word-at-a-time memory routine is proved for aligned blocks, and what rests on it only where its calls pass them ([#134](https://github.com/KarpelesLab/cverif/pull/134))
+- *(c)* the build's command line given to cverif settles what the source means where it says: -fwrapv, -fsingle-precision-constant, -ffp-contract= and -f[no-]strict-aliasing
+- *(verify)* a function proved under one reading of an unrecorded build fact and bounded under the other is INCONCLUSIVE naming both, not BOUNDED naming neither
+- *(c)* GCC's strict aliasing and __FILE_NAME__ follow each unit's own recorded producer
+- *(stack)* a stack pointer moved in a function verified for one phase of its low bits is followed on the function's stack
+- *(stack)* a call forgets stores at unknown places and ranges of unknown contents below the stack pointer
+- *(stack)* bytes the stack pointer rises past are unknown once it comes back down over them
+
+### Performance
+
+- *(verify)* a 64-bit division routine that is not proved costs seconds, once per code ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(verify)* following every callee after six callees followed one by one all left the binary at the same call gets a quarter of the budget
+- *(sym)* a loop's stores through one pointer no longer make every brief question about it carry each store's read-only conditions
+
+### Testing
+
+- *(library)* compiler_builtins' signed 64-bit division is proved, and three more mutants of it are not ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(library)* libgcc's 64-bit division has one verdict per code, and its mutants are not proved ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- *(library)* compiler_builtins' 64-bit division is proved, and four mutants of it are not ([#135](https://github.com/KarpelesLab/cverif/pull/135))
+- where a function may be BOUNDED, proved under one reading of an unrecorded option and BOUNDED under the other is accepted too
+- *(falsealarm)* members is proved under GCC's recorded strict aliasing, and never by the standard alone, with -fno-strict-aliasing or without records
+- *(library)* a pointer read as an int only after a call of a word routine does not make the call's block aligned
+- *(upy)* strict_aliasing_as_compilers_implement_it accepts GCC's strict aliasing where the units record GCC at -Os or -O2
+- the producer tests hold with a vendor's clang that records its command line
+
 ## [0.1.13](https://github.com/KarpelesLab/cverif/compare/v0.1.12...v0.1.13) - 2026-12-09
 
 ### Fixed
