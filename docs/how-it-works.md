@@ -1777,12 +1777,18 @@ is proved of it (aligned, less than a doubleword on, not past the terminator, th
 the end of the block, every byte before it not the character, a count of bytes left
 restated as `n` minus the offset), which keeps the questions about the bytes after it
 small.  So newlib's `memchr` for ARMv7E-M (a byte loop up to a doubleword boundary, then a
-doubleword at a time with UADD8 and SEL, then the bytes left) is proved too.  `strrchr`
-(which calls `strchr` in a loop) is not proved yet, and results that rest on it are not
-`PROVED`.  A `strchr` that returns the byte after the one found, runs past the terminator,
-compares the wrong byte, skips the character in its first bytes, or reads a word past the
-one it stops at, is not proved; nor is a doubleword `memchr` that returns the wrong byte of
-the doubleword, takes SEL's operands the wrong way round, or reads past the bytes it may.
+doubleword at a time with UADD8 and SEL, then the bytes left) is proved too.  `strrchr` is
+proved against what C11 says of it (the last byte of the string, its terminator included,
+that is the character, or a null pointer) where its code searches by calling a `strchr`:
+each call is of code proved to meet `strchr`'s contract, made on a part of the string, and
+is taken for what that contract says it returns; the loop around the calls keeps the last
+match and starts the next search after it (newlib's `strrchr`).  A `strchr` that returns
+the byte after the one found, runs past the terminator, compares the wrong byte, skips the
+character in its first bytes, or reads a word past the one it stops at, is not proved; nor
+is a doubleword `memchr` that returns the wrong byte of the doubleword, takes SEL's
+operands the wrong way round, or reads past the bytes it may; nor a `strrchr` that starts
+the next search two bytes on, keeps or returns the wrong register, searches for the
+character zero past the terminator, or calls a `strchr` that is not proved.
 
 A copy or a fill that is not proved for every block, because its code accesses a block a
 halfword or a word at a time and would trap where the block is not aligned (Rust's

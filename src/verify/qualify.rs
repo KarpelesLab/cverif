@@ -76,6 +76,10 @@
 //!   `[s, s + Wc)` does not wrap, and `s` is not a null pointer (C11 7.24.1p2).  Memory is
 //!   unchanged and nothing is stored; loads only of bytes in the aligned 8-byte block of a
 //!   byte of `[s, s + Wc)` (as for `strncpy`'s source).
+//! * Strrchr (`strrchr(s, c)`, C11 7.24.5.5), `ch` the low byte of `c`, `Z` as for `strchr`
+//!   (the same domain): it returns a null pointer where no byte of `[s, s + Z]` is `ch`, else
+//!   `s + i` with `i <= Z`, `M0[s + i] == ch` and no byte of `(s + i, s + Z]` `ch`: the
+//!   last.  Memory is unchanged and nothing is stored; loads as for `strchr`.
 //!
 //! * Non-secure call (`__gnu_cmse_nonsecure_call`, through which GCC makes a call through a
 //!   `cmse_nonsecure_call` pointer, with the target in r4 and the arguments in r0-r3): every
@@ -118,6 +122,23 @@
 //! the contract's quotient (and remainder) required of r0 (r1) at every return.  A call of
 //! anything else (a routine not proved to divide, a divisor not shown to be covered, a call
 //! through a register) fails the proof.
+//!
+//! # Searching by a call
+//!
+//! newlib's `strrchr` calls `strchr` from the byte after each match until it returns a null
+//! pointer, and keeps the last match.  Its calls are taken, as a division routine's, for what
+//! they are proved to be (`Q::chr_call`): the code the call reaches is proved to meet
+//! `strchr`'s contract (one level down), memory is still `M0`, and the string passed is a
+//! suffix of the routine's own (`s + j`, `j <= Z`), so in `strchr`'s domain; the call then
+//! returns a null pointer with no byte of `[s + j, s + Z]` the character `r1` holds, or `s`
+//! plus an unknown offset `I` (`j <= I <= Z`) whose byte is the character, with none of `[s +
+//! j, s + I)` (the path forks on which; the statements about every byte are the path's, of
+//! offsets from `s`, assumed only as instances), keeps what a callee keeps and stores
+//! nothing.  What it loads is in the aligned blocks of bytes of the string, which the
+//! contract allows.  The loop around the call is proved by induction as any, with guesses
+//! for the registers it sets anew from the call's result: the start `P` of the next search
+//! stays in the string and moves on (`k <= P - s <= Z`), and the match kept `L` is null with
+//! no byte of `[s, P)` the character, or the byte just before `P`, which is.
 //!
 //! # The proof
 //!
@@ -244,6 +265,8 @@ pub(crate) enum Contract {
     Strchr,
     /// `memchr(s, c, n)` (see the module's documentation).
     Memchr,
+    /// `strrchr(s, c)` (see the module's documentation).
+    Strrchr,
     /// `strncpy(d, s, n)` (see the module's documentation).
     Strncpy,
     /// A call into the non-secure state (see the module's documentation).
@@ -301,6 +324,7 @@ pub(crate) fn contract(name: &str) -> Option<Contract> {
         "strlen" => Contract::Strlen,
         "strchr" => Contract::Strchr,
         "memchr" => Contract::Memchr,
+        "strrchr" => Contract::Strrchr,
         "strncpy" => Contract::Strncpy,
         "__gnu_cmse_nonsecure_call" => Contract::NsCall,
         "__aeabi_uidiv" | "__udivsi3" => Contract::Divide {
@@ -410,6 +434,7 @@ pub(crate) fn with_align(c: Contract, align: u32) -> Option<Contract> {
         Contract::Strlen
         | Contract::Strchr
         | Contract::Memchr
+        | Contract::Strrchr
         | Contract::Strncpy
         | Contract::NsCall
         | Contract::Divide { .. }
@@ -426,6 +451,7 @@ pub(crate) fn block_args(c: Contract) -> Vec<usize> {
         Contract::Strlen
         | Contract::Strchr
         | Contract::Memchr
+        | Contract::Strrchr
         | Contract::Strncpy
         | Contract::NsCall
         | Contract::Divide { .. }
@@ -623,7 +649,7 @@ fn by_execution(image: &Image, addr: u32, contract: Contract, work: u64, depth: 
     q.reach = reach;
     q.depth = depth;
     q.work = work;
-    if let Contract::Divide { .. } = contract {
+    if let Contract::Divide { .. } | Contract::Strrchr = contract {
         q.calls = direct_calls(image, entry).ok_or("code whose control flow cannot be read")?;
     }
     let r = q.run();
@@ -830,6 +856,8 @@ struct End {
     mem: Mem,
     accesses: Vec<(T, u8, bool)>,
     pc: Vec<T>,
+    /// What the path's calls established of every byte of a range (see `Q::chr_call`).
+    foralls: Vec<Forall>,
 }
 
 /// A statement about every value of `var`: `body` holds whatever `var` is.  Assumed only as
@@ -926,6 +954,10 @@ struct Q<'a> {
     /// The unknowns that stand for iteration counts and merged bases' parameters (see
     /// `rebase`).
     counts: std::collections::HashSet<T>,
+    /// For `strrchr`: what the calls of the path being explored established of every byte
+    /// (see `chr_call`), and the outcomes of the routines its calls reach, by address.
+    call_foralls: Vec<Forall>,
+    chr_callees: HashMap<u32, Result<(), String>>,
 }
 
 impl<'a> Q<'a> {
@@ -965,6 +997,8 @@ impl<'a> Q<'a> {
             callees: HashMap::new(),
             calls: BTreeSet::new(),
             counts: std::collections::HashSet::new(),
+            call_foralls: Vec::new(),
+            chr_callees: HashMap::new(),
         };
         q.domain();
         q
@@ -1070,7 +1104,7 @@ impl<'a> Q<'a> {
                 self.pre.push(f);
                 self.zero = Some(z);
             }
-            Contract::Strchr => {
+            Contract::Strchr | Contract::Strrchr => {
                 // `Z` stands for the offset of the string's terminator: the byte at `Z` is
                 // zero and every byte before it is not (a statement about every byte, assumed
                 // only as instances, see `dom_instances`).  Every string has one such `Z`,
@@ -1429,6 +1463,7 @@ impl<'a> Q<'a> {
             Contract::Strlen
             | Contract::Strchr
             | Contract::Memchr
+            | Contract::Strrchr
             | Contract::NsCall
             | Contract::Divide { .. }
             | Contract::Divide64 { .. } => old,
@@ -1650,6 +1685,7 @@ impl<'a> Q<'a> {
             Contract::Strlen
             | Contract::Strchr
             | Contract::Memchr
+            | Contract::Strrchr
             | Contract::Strncpy
             | Contract::NsCall
             | Contract::Divide { .. }
@@ -1784,6 +1820,7 @@ impl<'a> Q<'a> {
                 }
             }
             self.ns_result = None;
+            self.call_foralls.clear();
             let r = self.run_through(&mut m, &classify);
             let event = match r {
                 Ok(Exit::Return) => Ok(Event::Return),
@@ -1828,6 +1865,7 @@ impl<'a> Q<'a> {
                         mem: m.mem.clone(),
                         accesses,
                         pc,
+                        foralls: std::mem::take(&mut self.call_foralls),
                     });
                     if hit {
                         self.ctx.decisions.clear();
@@ -1864,6 +1902,7 @@ impl<'a> Q<'a> {
                         return Err(Stop::Unsupported(why));
                     }
                 }
+                (Exit::Call { .. }, Contract::Strrchr) => self.chr_call(m)?,
                 (
                     Exit::Asm {
                         name, out: Some(rd), ..
@@ -1963,6 +2002,103 @@ impl<'a> Q<'a> {
         self.fresh += 1;
         m.finish_call(&mut self.ctx, 7000 + self.fresh as usize, Some(q), rem.then_some(r));
         Ok(())
+    }
+
+    /// A call made by `strrchr`, on the path so far: of a routine proved to meet `strchr`'s
+    /// contract (`by_execution`, one level down: such a routine calls nothing), with memory
+    /// as at entry (the routine has stored nothing to it) and a string `p` that is a suffix of
+    /// the routine's own, `p = s + j` with `j <= Z`.  Then `p` is not a null pointer (`[s, s +
+    /// Z]` does not wrap and `s` is not null), and its terminator is at `Z' = Z - j` with every
+    /// byte before it non-zero (the domain's, from `j` on): the call is in `strchr`'s domain.
+    /// For every such argument the callee returns, keeps r4-r11, the stack pointer and
+    /// s16-s31, stores nothing and loads only bytes of the aligned blocks of `[p, p + Z']`, a
+    /// part of the string (which `strrchr`'s contract lets it load); its result `R` is a null
+    /// pointer where no byte of `[p, p + Z']` is `c'`, the low byte of r1 at the call, and
+    /// else `p + i` with `i <= Z'`, the byte there `c'` and none before it.  So the call
+    /// leaves r0 one of those results: the path forks on whether it is null (both may be),
+    /// and where it is not, it is `s` plus an unknown offset with those facts (the statement
+    /// about every byte as a `Forall` of the path, of an offset `o` from `s`: assumed only as
+    /// instances).  The other registers the procedure call standard lets a callee change are
+    /// unknown (`Machine::finish_call`), and memory is as it was.  A sound account of every
+    /// execution of the call.
+    fn chr_call(&mut self, m: &mut Machine) -> Result<(), Stop> {
+        let no = |why: String| Stop::Unsupported(why);
+        let at = (m.call_addr.take()).ok_or_else(|| no("a call with no target".into()))?;
+        if !m.mem.world.is_empty() || m.mem.epoch != E0 || m.mem.fill.is_some() || !m.mem.exposed.is_empty() {
+            return Err(no(format!("the code calls {at:#x} after changing memory")));
+        }
+        let pc = self.ctx.pc.clone();
+        let s0 = self.regs0[0];
+        let z = self.zero.expect("the domain of strrchr");
+        let (p, c) = (m.regs[0], m.regs[1]);
+        let j = self.ctx.tm.sub(p, s0);
+        let within = self.ctx.tm.ule(j, z);
+        if !self.prove(&pc, within) {
+            return Err(no(format!("the code calls {at:#x} with a pointer not into the string")));
+        }
+        let r = match self.chr_callees.get(&at) {
+            Some(r) => r.clone(),
+            None => {
+                let r = if self.depth > 0 {
+                    Err("a call within a call".to_string())
+                } else {
+                    by_execution(self.image, at, Contract::Strchr, self.work, self.depth + 1)
+                };
+                self.chr_callees.insert(at, r.clone());
+                r
+            }
+        };
+        r.map_err(|why| {
+            no(format!(
+                "the code calls {at:#x}, which is not proved to be strchr: {why}"
+            ))
+        })?;
+        let c = self.ctx.tm.trunc(c, 8);
+        // (The two outcomes as two paths, the result as an offset `I` from `s`, `R = s + I`
+        // where it is not null: `i = I - j`, and with `j <= Z`, `i <= Z - j` is `j <= I <=
+        // Z`, and an offset `o - j` of `p` below `i` (up to `Z - j`) is `j <= o < I` (`j <= o
+        // <= Z`).  The same facts, said in terms the solver relates with less work.)
+        let pick = self.sym("chr.null", 1);
+        let one = self.ctx.tm.konst(1, 1);
+        let null = self.ctx.tm.eq(pick, one);
+        let null = self.ctx.branch(null)?;
+        let o = self.sym("o", 32);
+        let from = self.ctx.tm.ule(j, o);
+        let found = if null {
+            // No byte of `[p, s + Z]` is `c'`.
+            let upto = self.ctx.tm.ule(o, z);
+            let range = self.ctx.tm.and(from, upto);
+            self.forall_not(o, range, c);
+            self.k32(0)
+        } else {
+            // `R = s + I`, `j <= I <= Z`, the byte there `c'` and none of `[p, R)`.
+            let i = self.sym("chr.at", 32);
+            let lo = self.ctx.tm.ule(j, i);
+            let hi = self.ctx.tm.ule(i, z);
+            let r = self.ctx.tm.add(s0, i);
+            let b = self.ctx.tm.load(E0, r, 1);
+            let hit = self.ctx.tm.eq(b, c);
+            for f in [lo, hi, hit] {
+                self.ctx.pc.push(f);
+            }
+            let before = self.ctx.tm.ult(o, i);
+            let range = self.ctx.tm.and(from, before);
+            self.forall_not(o, range, c);
+            r
+        };
+        self.fresh += 1;
+        m.finish_call(&mut self.ctx, 7000 + self.fresh as usize, Some(found), None);
+        Ok(())
+    }
+
+    /// For `chr_call`: no byte `s + o` of the string with `range` (of `o`) is `c`, a statement
+    /// of the path about every `o`.
+    fn forall_not(&mut self, o: T, range: T, c: T) {
+        let at = self.ctx.tm.add(self.regs0[0], o);
+        let b = self.ctx.tm.load(E0, at, 1);
+        let not_c = self.ctx.tm.ne(b, c);
+        let body = self.ctx.tm.implies(range, not_c);
+        self.call_foralls.push(Forall { var: o, body });
     }
 
     /// Is the routine at `at` proved to meet the division contract (`divide`, one level down)?
@@ -2193,6 +2329,10 @@ impl<'a> Q<'a> {
     /// The obligations of a path's end that is not an arrival at its own instance's cut
     /// point: its accesses, and the contract at a return; an arrival at a cut point is a base.
     fn ends(&mut self, e: End, foralls: &[Forall], bases: &mut Vec<Base>) -> Result<(), String> {
+        // (With what the path's calls established: see `chr_call`.)
+        let mut all = foralls.to_vec();
+        all.extend(e.foralls.iter().copied());
+        let foralls = &all[..];
         self.accesses(&e, foralls)?;
         match e.event {
             Event::Return => self.post(&e, foralls),
@@ -2603,11 +2743,11 @@ impl<'a> Q<'a> {
                             }
                         }
                         (Contract::Fill { .. }, false)
-                        | (Contract::Strlen | Contract::Strchr | Contract::Memchr, true)
+                        | (Contract::Strlen | Contract::Strchr | Contract::Memchr | Contract::Strrchr, true)
                         | (Contract::NsCall | Contract::Divide { .. } | Contract::Divide64 { .. }, _) => {
                             self.ctx.tm.fals()
                         }
-                        (Contract::Strlen | Contract::Strchr, false) => {
+                        (Contract::Strlen | Contract::Strchr | Contract::Strrchr, false) => {
                             // c = max(s, w) is in b's aligned block, and every byte of [s, c)
                             // is non-zero.
                             every = true;
@@ -2750,6 +2890,54 @@ impl<'a> Q<'a> {
                     || (self.prove(&assumed, at_i) && self.prove_every(&af, o, g, &points));
                 if !none || !first {
                     return Err("the value returned is not where the character is first found in the string".into());
+                }
+            }
+            Contract::Strrchr => {
+                // A null pointer where no byte of the string, its terminator included, is the
+                // character; else a pointer to the last byte that is (at most the
+                // terminator's offset).  Asked of an unknown offset `o` of the string, as for
+                // `strchr`: none of the bytes up to the terminator, or after the one returned
+                // up to the terminator, is the character.
+                let (s, ret) = (r[0], e.regs[0]);
+                let z = self.zero.expect("the domain of strrchr");
+                let c = self.ctx.tm.trunc(r[1], 8);
+                let zero = self.k32(0);
+                let null = self.ctx.tm.eq(ret, zero);
+                let o = self.sym("o", 32);
+                let at = self.ctx.tm.add(s, o);
+                let b = self.ctx.tm.load(E0, at, 1);
+                let not_c = self.ctx.tm.ne(b, c);
+                let i = self.ctx.tm.sub(ret, s);
+                let mut a = assumptions.clone();
+                a.extend(self.instances_at(foralls, o));
+                a.extend(self.instances_at(foralls, i));
+                a.extend(self.dom_instances(&[], &[o, i]));
+                let points = self.string_points(&e.accesses, &a, false);
+                let upto = self.ctx.tm.ule(o, z);
+                // Null: every byte of [s, s + Z] is not the character.
+                let g = self.ctx.tm.implies(upto, not_c);
+                let mut an = a.clone();
+                an.push(null);
+                let none = self.ctx.tm.as_const(null) == Some(0) || self.prove_every(&an, o, g, &points);
+                // Not null: `ret = s + i` with `i <= Z`, the byte at `i` the character, and
+                // every byte after it up to the terminator not.
+                let within = self.ctx.tm.ule(i, z);
+                let bi = self.ctx.tm.load(E0, ret, 1);
+                let hit = self.ctx.tm.eq(bi, c);
+                let at_i = self.ctx.tm.and(within, hit);
+                let after = self.ctx.tm.ult(i, o);
+                let after = self.ctx.tm.and(after, upto);
+                let g = self.ctx.tm.implies(after, not_c);
+                let mut af = a.clone();
+                af.push(self.ctx.tm.not(null));
+                let mut assumed = assumptions.clone();
+                assumed.extend(self.instances_at(foralls, i));
+                assumed.extend(self.dom_instances(&[], &[i]));
+                assumed.push(self.ctx.tm.not(null));
+                let last = self.ctx.tm.as_const(null) == Some(1)
+                    || (self.prove(&assumed, at_i) && self.prove_every(&af, o, g, &points));
+                if !none || !last {
+                    return Err("the value returned is not where the character is last found in the string".into());
                 }
             }
             Contract::Memchr => {
@@ -3145,6 +3333,7 @@ impl<'a> Q<'a> {
             Contract::Strlen
             | Contract::Strchr
             | Contract::Memchr
+            | Contract::Strrchr
             | Contract::NsCall
             | Contract::Divide { .. }
             | Contract::Divide64 { .. } => {
@@ -3230,6 +3419,7 @@ impl<'a> Q<'a> {
                 Contract::Strlen
                 | Contract::Strchr
                 | Contract::Memchr
+                | Contract::Strrchr
                 | Contract::NsCall
                 | Contract::Divide { .. }
                 | Contract::Divide64 { .. } => {
@@ -3424,6 +3614,47 @@ impl<'a> Q<'a> {
                 }
             }
         }
+        if self.contract == Contract::Strrchr {
+            // For `strrchr` searching with `strchr` from a pointer `P` and keeping the last
+            // match `L` (registers the iteration sets anew: after it, `P` is one past `L`, the
+            // match the call returned): `P` stays in the string and moves on by at least one
+            // byte an iteration (`k <= P - s <= Z`), `L` is null with no byte before `P` the
+            // character, or the byte just before `P`, which is the character.  Guesses like
+            // the others, kept only where proved at the base and after every step.
+            let s0 = r0[0];
+            let z = self.zero.expect("the domain of strrchr");
+            let ch = self.ctx.tm.trunc(r0[1], 8);
+            for i in (0..15).filter(|&i| i != 13 && deltas[i].is_none()) {
+                for j in (0..15).filter(|&j| j != 13 && j != i && deltas[j].is_none()) {
+                    if self.ctx.tm.const_diff(second.regs[i], second.regs[j]) != Some(1) {
+                        continue;
+                    }
+                    let (p, l) = (regs[i], regs[j]);
+                    let off = self.ctx.tm.sub(p, s0);
+                    facts.push(Fact::Plain(self.ctx.tm.ule(off, z)));
+                    facts.push(Fact::Plain(self.ctx.tm.ule(k, off)));
+                    let zero = self.k32(0);
+                    let null = self.ctx.tm.eq(l, zero);
+                    let l1 = self.ctx.tm.add_const(l, 1);
+                    let next = self.ctx.tm.eq(l1, p);
+                    let lo = self.ctx.tm.sub(l, s0);
+                    let inside = self.ctx.tm.ult(lo, off);
+                    let b = self.ctx.tm.load(E0, l, 1);
+                    let hit = self.ctx.tm.eq(b, ch);
+                    let x = self.ctx.tm.and(next, inside);
+                    let x = self.ctx.tm.and(x, hit);
+                    facts.push(Fact::Plain(self.ctx.tm.or(null, x)));
+                    let o = self.sym("o", 32);
+                    let before = self.ctx.tm.ult(o, off);
+                    let cond = self.ctx.tm.and(null, before);
+                    let at = self.ctx.tm.add(s0, o);
+                    let bo = self.ctx.tm.load(E0, at, 1);
+                    let not_c = self.ctx.tm.ne(bo, ch);
+                    let body = self.ctx.tm.implies(cond, not_c);
+                    facts.push(Fact::Every(Forall { var: o, body }));
+                }
+            }
+        }
         // A register the iteration sets anew from memory (a word loaded ahead, to be tested
         // in the next iteration): it holds what memory holds where a register the loop moves
         // points, as the probe's iteration left it.  (A statement about the free register's
@@ -3583,6 +3814,15 @@ impl<'a> Q<'a> {
             pad: o.pad,
         });
         let mem1 = self.overlay_mem(&b.mem, ov1);
+        // (For `strrchr`, a floating-point register its call leaves unknown, s0-s15 where
+        // there is a unit, is any value in the invariant: see `chr_call`.)
+        let fregs: [T; 32] = std::array::from_fn(|i| {
+            if self.contract == Contract::Strrchr && second.fregs[i] != b.fregs[i] {
+                self.sym(&format!("s{i}"), 32)
+            } else {
+                b.fregs[i]
+            }
+        });
         for _ in 0..MAX_ROUNDS {
             let mut regs1 = regs;
             for i in 0..15 {
@@ -3593,7 +3833,7 @@ impl<'a> Q<'a> {
             let start = Start {
                 head: Some(b.head),
                 regs,
-                fregs: b.fregs,
+                fregs,
                 mem: memk.clone(),
                 tag: format!("q.k{}", self.instances),
             };
@@ -3607,6 +3847,9 @@ impl<'a> Q<'a> {
             let ends = self.explore(&start, &pre, None)?;
             let mut dropped = false;
             for e in ends.iter().filter(|e| e.event == Event::Cut(b.head)) {
+                // (With what the path's calls established: see `chr_call`.)
+                let mut known = known.clone();
+                known.extend(e.foralls.iter().copied());
                 // Registers, frame, floating-point registers and memory as the invariant says.
                 let mut a = e.pc.clone();
                 a.extend(self.instances_at_zero(&known));
@@ -3627,7 +3870,7 @@ impl<'a> Q<'a> {
                         }
                     }
                 }
-                if e.fregs != b.fregs {
+                if (0..32).any(|i| fregs[i] == b.fregs[i] && e.fregs[i] != b.fregs[i]) {
                     return Err("the loop changes floating-point registers".into());
                 }
                 if e.mem.private_stores != b.mem.private_stores || e.mem.private.len() != b.mem.private.len() {
@@ -3678,6 +3921,8 @@ impl<'a> Q<'a> {
             let last = self.k32(0xffff_ffff);
             let not_last = self.ctx.tm.ne(k, last);
             for e in ends.iter().filter(|e| e.event == Event::Cut(b.head)) {
+                let mut known = known.clone();
+                known.extend(e.foralls.iter().copied());
                 let mut a = e.pc.clone();
                 a.extend(self.instances_at_zero(&known));
                 if !self.prove(&a, not_last) {
@@ -3687,6 +3932,8 @@ impl<'a> Q<'a> {
             // The invariant is inductive: the runs that leave the loop.
             for e in ends {
                 if e.event == Event::Cut(b.head) {
+                    let mut known = known.clone();
+                    known.extend(e.foralls.iter().copied());
                     self.accesses(&e, &known)?;
                 } else {
                     self.ends(e, &known, bases)?;

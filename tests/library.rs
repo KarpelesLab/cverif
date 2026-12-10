@@ -1244,18 +1244,21 @@ fn mutate(image: &mut cverif::image::Image, name: &str) {
 /// with the `(x - 0x01010101) & ~x & 0x80808080` trick or UADD8 / SEL, and the C ones a word
 /// at a time where the blocks are aligned, `strchr` testing each word for the terminator and
 /// the character) are proved to meet their contracts by their code (`verify::qualify`), and
-/// their callers rest on them PROVED; so is `memchr` (a word at a time in C for ARMv6-M and
-/// ARMv7-M, a doubleword at a time with UADD8 / SEL in assembly for ARMv7E-M).  Each made
-/// wrong by one instruction is not proved.
+/// their callers rest on them PROVED; so are `memchr` (a word at a time in C for ARMv6-M and
+/// ARMv7-M, a doubleword at a time with UADD8 / SEL in assembly for ARMv7E-M) and `strrchr`
+/// (`strchr` called in a loop, the last match kept).  Each made wrong by one instruction is
+/// not proved (`strrchr`, which loads nothing itself: see
+/// `newlib_strrchr_mutants_are_not_proved`).
 #[test]
 fn newlib_routines_qualified() {
-    const ROUTINES: [(&str, &str); 6] = [
+    const ROUTINES: [(&str, &str); 7] = [
         ("memcpy", "copy"),
         ("memmove", "move"),
         ("memset", "fill"),
         ("strlen", "len"),
         ("strchr", "chr"),
         ("memchr", "mchr"),
+        ("strrchr", "rchr"),
     ];
     // (ARMv8-M Mainline's routines are ARMv7-M's.)
     for cpu in ["cortex-m0plus", "cortex-m3", "cortex-m4"] {
@@ -1268,7 +1271,7 @@ fn newlib_routines_qualified() {
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{cpu} {caller}:\n{d}");
         }
         let bytes = std::fs::read(&elf).unwrap();
-        for (routine, _) in ROUTINES {
+        for (routine, _) in ROUTINES.into_iter().filter(|r| r.0 != "strrchr") {
             let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
             mutate(&mut image, routine);
             let copts = cverif::c::Options::for_image(&image);
@@ -1333,6 +1336,66 @@ fn newlib_doubleword_memchr_mutants_are_not_proved() {
         let what = format!("{from:04x?} made {to:04x?}");
         assert_ne!(func(&r, "memchr").status, Status::Proved, "{what}:\n{d}");
         assert_ne!(func(&r, "mchr").status, Status::Proved, "{what}:\n{d}");
+    }
+}
+
+/// newlib's `strrchr` (C: `strchr` called from the byte after each match until it returns a
+/// null pointer, the last match kept; the character zero is `strchr`'s own search for the
+/// terminator) for ARMv6-M and ARMv7-M made wrong by one instruction is not proved, nor is its
+/// caller: the next search started two bytes on, the match kept taken from another register,
+/// the test for the character zero made one for 1 (ARMv6-M) or left out (ARMv7-M: the search
+/// for zero goes on past the terminator), the value returned taken from the next start
+/// (ARMv7-M) or from it while the last match was null (ARMv6-M); and neither is it where the
+/// `strchr` it calls is made wrong.
+#[test]
+fn newlib_strrchr_mutants_are_not_proved() {
+    // (Each: the halfword of the instruction in the routine, and what it is made.)
+    let mutants: [(&str, &[(u16, u16)]); 2] = [
+        (
+            "cortex-m0plus",
+            &[(0x1c58, 0x1c98), (0x001d, 0x0025), (0x2b00, 0x2b01), (0x0028, 0x0018)],
+        ),
+        (
+            "cortex-m3",
+            &[(0x1c43, 0x1c83), (0x4605, 0x461d), (0xd00c, 0xbf00), (0x4628, 0x4618)],
+        ),
+    ];
+    for (cpu, list) in mutants {
+        let Some(elf) = link_newlib(cpu) else { continue };
+        let bytes = std::fs::read(&elf).unwrap();
+        let run = |image: &cverif::image::Image, what: &str| {
+            let copts = cverif::c::Options::for_image(image);
+            let prog = cverif::c::parse_files(&[corpus("newlib_use.c")], &copts).expect("parse C");
+            let mut opts = Options::default();
+            opts.jobs = 2;
+            opts.work_limit = 30_000;
+            opts.only = vec!["rchr".to_string()];
+            let r = verify(&prog, image, &opts);
+            let d = describe(&r);
+            assert_ne!(func(&r, "strrchr").status, Status::Proved, "{cpu} {what}:\n{d}");
+            assert_ne!(func(&r, "rchr").status, Status::Proved, "{cpu} {what}:\n{d}");
+        };
+        for &(from, to) in list {
+            let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
+            let sym = (image.symbols.iter())
+                .find(|s| s.name == "strrchr")
+                .expect("strrchr")
+                .clone();
+            let start = sym.addr & !1;
+            let seg = (image.segments.iter_mut())
+                .find(|s| s.addr <= start && start + sym.size <= s.addr + s.data.len() as u32)
+                .expect("the routine's segment");
+            let code = &mut seg.data[(start - seg.addr) as usize..][..sym.size as usize];
+            let at = (0..code.len() - 1)
+                .step_by(2)
+                .find(|&i| code[i..i + 2] == from.to_le_bytes())
+                .unwrap_or_else(|| panic!("no {from:04x} in {cpu}'s strrchr"));
+            code[at..at + 2].copy_from_slice(&to.to_le_bytes());
+            run(&image, &format!("{from:04x} made {to:04x}"));
+        }
+        let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
+        mutate(&mut image, "strchr");
+        run(&image, "strchr made wrong");
     }
 }
 
