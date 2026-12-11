@@ -544,7 +544,7 @@ impl Sampling<'_> {
         ctx: &mut Ctx,
         job: &Job,
         pre: &[T],
-        decisions: (Vec<bool>, usize),
+        decisions: (Vec<bool>, usize, Option<u64>),
         stop: usize,
         steer: Option<crate::c::exec::Steer>,
         depth: usize,
@@ -567,13 +567,15 @@ impl Sampling<'_> {
             crate::workprof::rebase(before, (ctx.tm.len() as u64, ctx.prover.counters().3));
         }
         ctx.set_budget(ctx.work().saturating_add(cap), saved.1, saved.2);
+        let (decisions, steer_from, replay_seed) = decisions;
+        let seed = replay_seed.unwrap_or(0x5eed_0001 + i);
         let directed = steer.is_some();
-        ctx.steer_from = if directed { decisions.1 } else { usize::MAX };
+        ctx.steer_from = if directed { steer_from } else { usize::MAX };
         ctx.limits.max_depth = depth;
-        ctx.decisions = decisions.0;
+        ctx.decisions = decisions;
         ctx.restart(pre);
         let start = crate::term::Env {
-            seed: 0x5eed_0001 + i,
+            seed,
             ..Default::default()
         };
         ctx.sample_model = Some((Box::new(start), 0));
@@ -590,7 +592,9 @@ impl Sampling<'_> {
         // truncated, and not kept.)
         let max_steps = ctx.limits.max_steps;
         ctx.limits.max_steps = max_steps.min(self.max_steps.saturating_sub(self.steps));
+        let follow_model = std::mem::replace(&mut ctx.follow_model, replay_seed.is_some());
         let r = run_seg(ctx, job, &ctl);
+        ctx.follow_model = follow_model;
         ctx.limits.max_steps = max_steps;
         self.steps += ctx.steps;
         let last_model = ctx.sample_model.take();
@@ -655,7 +659,7 @@ impl Sampling<'_> {
                 };
                 if let Some(env) = found {
                     let mut model = *env;
-                    model.seed = 0x5eed_0001 + i;
+                    model.seed = seed;
                     self.taken_all.push(taken);
                     let stopped = match &end.cx.steer {
                         Some(st) => st.stopped,
@@ -742,7 +746,7 @@ impl Sampling<'_> {
             _ => pattern(i, 64),
         };
         let stop = [8, 16, 0, 32][i % 4];
-        self.run(ctx, job, pre, (decisions, usize::MAX), stop, None, 64, cap)
+        self.run(ctx, job, pre, (decisions, usize::MAX, None), stop, None, 64, cap)
             .is_some()
     }
 }
@@ -767,6 +771,7 @@ struct Directed {
 /// block) that no path came by.  A path that does not get there (its way is ruled out by what
 /// it did before) is tried again from its last open decision taken the other way, the
 /// decisions before replayed, up to `DIRECTED_TRIES` paths per goal.
+#[allow(clippy::too_many_arguments)]
 fn sample(
     ctx: &mut Ctx,
     job: &Job,
@@ -775,6 +780,7 @@ fn sample(
     heads: &HashSet<usize>,
     c_watch: &[usize],
     m_watch: &[u32],
+    seeds: &[Seed],
 ) -> Vec<Sample> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let mut st = Sampling {
@@ -795,6 +801,28 @@ fn sample(
     let w0 = ctx.work();
     let share = ctx.work_limit.saturating_sub(w0) / 2;
     let used = |ctx: &Ctx| ctx.work() - w0;
+    // Replay a path already found through the loop and vary its later choices.
+    // This gives the sampler paths through parts of the body that are hard to reach.
+    'seeds: for (decisions, seed) in seeds {
+        let _ = st.run(
+            ctx,
+            job,
+            pre,
+            (decisions.clone(), usize::MAX, *seed),
+            0,
+            None,
+            160,
+            share / 4,
+        );
+        for at in (decisions.len() / 2..decisions.len()).step_by(2).take(16) {
+            if used(ctx) >= share / 3 || !steps_left(&st) {
+                break 'seeds;
+            }
+            let mut other = decisions[..at].to_vec();
+            other.push(!decisions[at]);
+            let _ = st.run(ctx, job, pre, (other, usize::MAX, *seed), 0, None, 160, share / 4);
+        }
+    }
     let mut i = 0;
     while i < MAX_SAMPLES
         && st.out.len() < SAMPLES * 8
@@ -883,7 +911,7 @@ fn sample(
             directed += 1;
             let steer = crate::c::exec::Steer::new(goals.clone(), after.clone());
             let cap = (share / 4).min(share.saturating_sub(used(ctx)));
-            let Some(d) = st.run(ctx, job, pre, (decisions, from), 0, Some(steer), 256, cap) else {
+            let Some(d) = st.run(ctx, job, pre, (decisions, from, None), 0, Some(steer), 256, cap) else {
                 continue;
             };
             // Reached: another way there, for a second sample, from its last open decision.
@@ -1411,6 +1439,20 @@ fn widen(ctx: &mut Ctx, job: &Job, cut: &mut Cut, info: &Locals, places: &Kept, 
         }
     }
     let live: Vec<u32> = info.live.get(&cut.c_block).into_iter().flatten().copied().collect();
+    // A plain local that will be overwritten before it is read need not carry
+    // the value sampled on the preceding iteration across this join.
+    for (i, local) in f.locals.iter().enumerate() {
+        if info.plain[i] && !live.contains(&(i as u32)) {
+            let base = ctx.private_base(&format!("&{}.{}#{i}@1", f.name, local.name));
+            if let Some(l) = cut
+                .c_locs
+                .iter_mut()
+                .find(|l| matches!(l.place, Place::Mem { base: b, .. } if b == base))
+            {
+                l.cands.clear();
+            }
+        }
+    }
     for (v, e) in defs {
         if live.contains(v) {
             cut.facts.push((e.clone(), true, 0));
@@ -1617,15 +1659,16 @@ pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code)
     result
 }
 
-/// Blocks of the function's own body and the cut points (source point, address) already
-/// taken there (see `join_cuts`).
-pub(super) type Inside<'a> = (&'a HashSet<usize>, &'a [(usize, u32)]);
+/// A path through the function: its branch decisions and the seed of its input.
+pub(super) type Seed = (Vec<bool>, Option<u64>);
+
+/// Blocks of the function's own body, and paths already found through its loops.
+pub(super) type Inside<'a> = (&'a HashSet<usize>, &'a [Seed]);
 
 /// The cut points at the joins of the function, with their relations guessed from paths
 /// sampled from the entry (see the module comment).  With `inside`, for an induction whose
 /// step from a loop head has too many paths (see `loops::attempt`): only the points inside
-/// one of those blocks of the function's own body, at which the cut points `taken` (source
-/// point, address) are not, and every loop need not have one.
+/// one of those blocks of the function's own body, and every loop need not have one.
 pub(super) fn join_cuts(
     ctx: &mut Ctx,
     job: &Job,
@@ -1665,7 +1708,16 @@ pub(super) fn join_cuts(
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
         let w0 = ctx.work();
-        let samples = sample(ctx, job, pre, body, &info.heads, &c_pts, &m_pts);
+        let samples = sample(
+            ctx,
+            job,
+            pre,
+            body,
+            &info.heads,
+            &c_pts,
+            &m_pts,
+            inside.map_or(&[], |(_, seeds)| seeds),
+        );
         let w1 = ctx.work();
         if samples.is_empty() {
             return Err(Failure::new(
@@ -1675,10 +1727,8 @@ pub(super) fn join_cuts(
             ));
         }
         let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts);
-        if let Some((blocks, taken)) = inside {
-            chosen.retain(|&(s, a, _)| {
-                blocks.contains(&point_parts(s).0) && !taken.iter().any(|&(t, pc)| t == s || pc == a)
-            });
+        if let Some((blocks, _)) = inside {
+            chosen.retain(|&(s, _, _)| blocks.contains(&point_parts(s).0));
         }
         if let Ok(only) = std::env::var("CVERIF_DEBUG_JOIN_ONLY") {
             chosen.retain(|c| {
@@ -1832,7 +1882,7 @@ struct SegResult {
 ///
 /// A pair of cut points the two sides do not arrive at together (one side stops at it where the
 /// other goes on, or stops at another) was a wrong guess: the attempt starts again without it.
-fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Proof, Failure> {
+pub(super) fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     // Segments whose failure has cost a cut point already: (source point, address).
     let mut blamed: Vec<(usize, u32)> = Vec::new();
@@ -1930,10 +1980,13 @@ fn attempt_dirty(
     let mut results: Vec<SegResult> = (0..starts).map(|_| SegResult::default()).collect();
     let mut dirty = vec![true; starts];
     let mut runs = 0usize;
-    while let Some(s) = dirty.iter().position(|&d| d) {
+    let mut next = 0;
+    // Let every dirty segment propagate its refutations before revisiting a segment.
+    while let Some(s) = (next..starts).chain(0..next).find(|&s| dirty[s]) {
+        next = (s + 1) % starts;
         dirty[s] = false;
         runs += 1;
-        if runs > 8 * starts {
+        if runs > 16 * starts {
             return Err(Stop::Truncated(
                 "the relation at the join points did not stabilise".into(),
             ));
@@ -2007,7 +2060,8 @@ fn attempt_dirty(
             match run_seg(ctx, job, &ctl) {
                 Ok(mut end) => {
                     if let Some(j) = start
-                        && end.m.first_reads.get() & cuts[j].stale != 0
+                        && (end.m.first_reads.get() & cuts[j].stale != 0
+                            || !cuts[j].stale_mem.is_empty() && stale_cell_read(&end.m, &cuts[j].stale_mem))
                     {
                         return Err(fail(
                             "a stack address changes in the loop in a way that is not understood",
@@ -2049,7 +2103,9 @@ fn attempt_dirty(
                     res.bytes.extend(end.res.data);
                 }
                 Err(Stop::Undefined) => {}
-                Err(e @ Stop::Unsupported(_)) if job.cut_miss.get() != (None, None) && start.is_some() => {
+                Err(e @ (Stop::Unsupported(_) | Stop::Mismatch(..)))
+                    if job.cut_miss.get() != (None, None) && start.is_some() =>
+                {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!("join segment from {start:?}: {e:?} at {:?}", job.cut_miss.get());
                     }
@@ -2187,6 +2243,10 @@ fn attempt_dirty(
                     k += 1;
                     !dead.contains(&(k - 1))
                 });
+                changed = true;
+            }
+            for k in std::mem::take(&mut cut.fail_stable_cells).into_iter().rev() {
+                cut.stable_cells.remove(k);
                 changed = true;
             }
             let dead = std::mem::take(&mut cut.fail_old);

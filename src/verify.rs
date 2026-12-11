@@ -7358,6 +7358,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     if c_cut.is_none() {
                         bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
+                    } else {
+                        // The source stopped before this event. A join retry can drop
+                        // that destination cut and check the joined segment again.
+                        job.cut_miss.set((c_cut, None));
                     }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),

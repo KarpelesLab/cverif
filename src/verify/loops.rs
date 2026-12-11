@@ -713,6 +713,8 @@ struct Chains {
     /// more.  A path prefix for one of those loops is the start of such a path
     /// (`explore_prefix`), found again without a search.
     looping: std::cell::RefCell<Vec<Looping>>,
+    /// Whole paths through the loops, reused when sampling joins inside them.
+    join_seeds: std::cell::RefCell<Vec<joins::Seed>>,
     /// Cut points at the joins inside the function's own loops, with their relations, once
     /// an attempt has needed them (see `attempt`); empty if none could be set up.
     joined: std::cell::RefCell<Option<Vec<Cut>>>,
@@ -762,6 +764,7 @@ impl Chains {
             }])],
             range: Code::default(),
             looping: Default::default(),
+            join_seeds: Default::default(),
             joined: Default::default(),
             crowded: Default::default(),
             alternates: Default::default(),
@@ -2984,6 +2987,12 @@ fn explore_paths(
         .take()
         .map(|b| b.1)
         .filter(|b| b.0 != decisions);
+    if job.joins && !long {
+        let mut seeds = chains.join_seeds.borrow_mut();
+        if seeds.len() < 4 && !seeds.iter().any(|(d, _)| *d == decisions) {
+            seeds.push((decisions.clone(), seed));
+        }
+    }
     let mut ex = replay(ctx, job, chains, pre, &watch, decisions, back, &mut targets, seed)?;
     ex.others = others;
     ex.alt = alt;
@@ -9128,6 +9137,35 @@ fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<P
             continue;
         };
         let mut step = false;
+        // The join solver stops at first arrivals and may discard and renumber cuts.
+        // Only use it with ordinary cuts guessed from entry paths. Relations guessed
+        // from loop steps can refer to the numbered state of their predecessor.
+        let mut addresses = HashSet::new();
+        let simple = more.iter().all(|c| {
+            addresses.insert(c.m_pc)
+                && cut_chain(c.c_block) == 0
+                && c.m_from.is_empty()
+                && !c.retired
+                && !c.finish
+                && c.lead == 1
+                && c.ratio == 1
+                && !c.sync
+        });
+        if simple && cuts.len() == fresh.len() {
+            match joins::attempt(ctx, job, pre, more.clone()) {
+                Ok(proof) => {
+                    ctx.limits = saved.0;
+                    ctx.seg = saved.1;
+                    ctx.decisions.clear();
+                    return Ok(proof);
+                }
+                Err(e) => {
+                    if std::env::var_os("CVERIF_DEBUG").is_some() {
+                        eprintln!("inner join segments did not prove: {e:?}");
+                    }
+                }
+            }
+        }
         match attempt_in(ctx, job, chains, pre, &mut more, 16, &mut step) {
             Ok(proof) => {
                 ctx.limits = saved.0;
@@ -9172,7 +9210,8 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
     if chains.joined.borrow().is_none() {
         let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
         let blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
-        let found = joins::join_cuts(ctx, job, pre, chains.range, Some((&blocks, &[])));
+        let seeds = chains.join_seeds.borrow();
+        let found = joins::join_cuts(ctx, job, pre, chains.range, Some((&blocks, &seeds)));
         if std::env::var_os("CVERIF_DEBUG").is_some() {
             match &found {
                 Ok(c) => eprintln!("inner joins: {} cut points", c.len()),
@@ -11920,6 +11959,8 @@ fn prove_loops(
         let mut starved: Option<(Vec<Cut>, bool)> = None;
         // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
         let mut early = false;
+        // A body with too many paths can benefit from joins before the other loop plans.
+        let mut tried_inner = false;
         // The plans from a whole path not attempted when the budget ran out, with the paths
         // their cut points are built from.
         let mut leftover = None;
@@ -12144,7 +12185,22 @@ fn prove_loops(
                             starved = Some((fresh, capped));
                         }
                         let crowded = e.code == "body-too-large";
+                        let wide = crowded && e.detail.contains("too many paths");
                         note(e, &mut worst);
+                        if job.joins && wide && !tried_inner && !chains.crowded.borrow().is_empty() {
+                            tried_inner = true;
+                            let left = ctx.work_limit.saturating_sub(ctx.work());
+                            allow(ctx, false);
+                            let r = retry_inner(ctx, job, pre, chains);
+                            if whole.0 != u64::MAX {
+                                ctx.set_budget(ctx.work().saturating_add(left), whole.1, whole.2);
+                                ctx.prover.forget_unknown();
+                            }
+                            match r {
+                                Ok(proof) => return Some(proof),
+                                Err(f) => note(f, &mut worst),
+                            }
+                        }
                         // An attempt with too many paths through a loop body: the stage that
                         // cuts at path prefixes now, before the other plans, as where an
                         // attempt runs out of budget (which ends the plans, see above).
