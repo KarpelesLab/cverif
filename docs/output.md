@@ -136,10 +136,11 @@ are accounted for: instructions on a proved path, literal pools and tables a
 proved path reads, and **constants among the code** that equal what the source
 says (the initial value of a `const` object or a string literal, where the
 linker script puts read-only data in the text section; the summary says how
-many, `"constants"` in the JSON). Not counted at all: fill between functions,
-the halfword of fill that aligns a literal pool inside a proved function (any
-other fill inside a function is code, proved or not), a lone zero byte that aligns a constant, and
-ranges set aside as data on somebody's word. Everything else is unproved and
+many, `"constants"` in the JSON). Fill between functions, a halfword that aligns
+a literal pool inside a proved function, and a separately marked zero byte that
+aligns a proved Thumb byte jump table are excluded. A lone zero byte between
+functions that aligns a constant and ranges explicitly set aside as data are
+also excluded. Everything else is unproved and
 appears in the JSON with its section, function and offset. 100% on both sides
 therefore means: every statement that has code is on a proved path, and every
 byte of the code sections is proved code, a proved constant, or padding.

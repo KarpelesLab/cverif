@@ -14620,12 +14620,13 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 .count()
         })
         .sum();
-    bytes.extend(constants);
     let aside = |a: u32| image.set_aside.iter().find(|r| a >= r.0 && a < r.1);
     let proved_funcs: Vec<(u32, u32)> = (report.funcs.iter())
         .filter(|f| f.status == Status::Proved)
         .map(|f| (f.addr & !1, (f.addr & !1) + f.size))
         .collect();
+    let table_padding = branch_table_padding(image, &bytes, &proved_funcs);
+    bytes.extend(constants);
     for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
         // Zero-initialised memory is not in the files.  (Bytes of a raw image that are data
         // whose contents may change are: they count as other bytes of the image do.)
@@ -14667,7 +14668,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             for i in 0..n as u32 {
                 // A lone zero byte next to a constant aligns what follows.
                 let lone = covered == 1 && n == 2 && !in_func(a) && seg.data[o + i as usize] == 0;
-                let state = if padding || (lone && !bytes.contains(&(a + i))) {
+                let state = if padding || (!bytes.contains(&(a + i)) && (lone || table_padding.contains(&(a + i)))) {
                     ByteState::Padding
                 } else if set_aside {
                     ByteState::SetAside
@@ -14717,6 +14718,45 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
     }
     report
+}
+
+/// GCC can emit a separate data mapping symbol for the zero byte aligning an odd-sized
+/// `tbb` table. Require a proved branch and every table entry, with the first target at
+/// the return to code immediately after the alignment byte.
+fn branch_table_padding(image: &Image, bytes: &BTreeSet<u32>, proved_funcs: &[(u32, u32)]) -> HashSet<u32> {
+    use crate::thumb::decode::{Op, decode};
+
+    image
+        .data_ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            let at = start.checked_sub(4)?;
+            let tail = end.checked_sub(1)?;
+            if start >= tail
+                || start % 2 != 0
+                || bytes.contains(&tail)
+                || image.read(tail, 1) != Some(&[0])
+                || !image.data_ranges.contains(&(tail, end))
+                || image.is_data_in_code(at)
+                || image.is_data_in_code(end)
+                || !proved_funcs.iter().any(|&(lo, hi)| lo <= at && end < hi)
+                || !matches!(
+                    decode(image.read(at, 4)?, at, false)?.op,
+                    Op::TableBranch {
+                        rn: 15,
+                        half: false,
+                        ..
+                    }
+                )
+                || crate::thumb::exec::table_targets(image, at, false)?.first() != Some(&end)
+                || !(at..tail).all(|a| bytes.contains(&a))
+                || !bytes.contains(&end)
+            {
+                return None;
+            }
+            Some(tail)
+        })
+        .collect()
 }
 
 /// Where a function's machine code is: the span of its symbol, and the spans of the pieces

@@ -755,6 +755,54 @@ fn gcc_m35p_mutants_are_rejected() {
 
 // ----- coverage output --------------------------------------------------------------------------
 
+#[test]
+fn coverage_of_an_aligned_byte_branch_table() {
+    use cverif::verify::ByteState;
+
+    const BASE: u32 = 0x0800_0000;
+    let source = "unsigned f(unsigned n, unsigned x) {
+        switch (n) {
+        case 0: return x + 1;
+        case 1: return x + 2;
+        case 2: return x + 3;
+        default: return x;
+        }
+    }";
+    for (last_byte, marked, expected) in [
+        (0, true, ByteState::Padding),
+        (1, true, ByteState::Unproved),
+        (0, false, ByteState::Unproved),
+    ] {
+        let words: [u16; 14] = [
+            0x2802, 0xd809, // cmp r0, #2; bhi default
+            0xe8df, 0xf000, // tbb [pc, r0]
+            0x0402, 0x0006, // three entries followed by one alignment byte
+            0x1c48, 0x4770, // adds r0, r1, #1; bx lr
+            0x1c88, 0x4770, // adds r0, r1, #2; bx lr
+            0x1cc8, 0x4770, // adds r0, r1, #3; bx lr
+            0x4608, 0x4770, // default: mov r0, r1; bx lr
+        ];
+        let mut binary: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        binary[11] = last_byte;
+        let mut image = Image::from_raw(&binary, BASE, "08000000 0000001c T f\n").unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+        image.data_ranges = vec![(BASE + 8, BASE + 12)];
+        if marked {
+            image.data_ranges.push((BASE + 11, BASE + 12));
+        }
+        let prog = cverif::c::parse_text("table.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+        let report = verify(&prog, &image, &Options::default());
+        assert_eq!(report.funcs[0].status, Status::Proved);
+        let last = report
+            .bin_ranges
+            .iter()
+            .find(|r| r.start <= BASE + 11 && BASE + 11 < r.end)
+            .unwrap();
+        assert_eq!(last.state, expected);
+        assert_eq!(report.bin.0, binary.len() - 1);
+    }
+}
+
 /// The LCOV, drcov and JSON outputs agree with the report they are made from.
 #[test]
 fn coverage_outputs() {
