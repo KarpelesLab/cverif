@@ -6,14 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to a pull request supersedes its run: cancel the older one
-# instead of queueing every intermediate commit. Runs of master are never
-# cancelled: with frequent pushes, cancelling left master with no finished run.
-# A group holds at most one pending run, and a newer one replaces it even without
-# cancel-in-progress, so each master commit gets a group of its own.
+# A new run supersedes older CI runs for the same event and ref.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
