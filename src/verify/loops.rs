@@ -4176,6 +4176,42 @@ fn build_cut_in(
             c_locs[i].cands.extend(more);
         }
     }
+    // Across an inlined call, a parameter passed by value can stay equal to the
+    // caller's local even when both have different values on different paths
+    // into the loop. The compiler can keep the two in one location.
+    for (depth, site) in chains.sites[cut_chain(c_block)].iter().enumerate() {
+        let (caller, callee) = (&frames[depth], &frames[depth + 1]);
+        let Some((call, _)) = crate::c::exec::resumable(p, caller.fid, site) else {
+            continue;
+        };
+        let EK::Call(_, args) = &call.kind else { continue };
+        let f = &p.funcs[callee.fid as usize];
+        for (i, arg) in args.iter().take(f.nparams).enumerate() {
+            let EK::Load(v) = &arg.kind else { continue };
+            let EK::Local(j) = v.kind else { continue };
+            let ty = f.locals[i].ty;
+            if p.unqual(arg.ty) != p.unqual(ty) || !p.is_scalar(ty) || p.is_float(ty) {
+                continue;
+            }
+            let Some(size) = p.size_of(ty).and_then(|n| u8::try_from(n).ok()) else {
+                continue;
+            };
+            let Some(dst) = local_base(ctx, p, callee, i) else {
+                continue;
+            };
+            let Some(src) = local_base(ctx, p, caller, j as usize) else {
+                continue;
+            };
+            let loc = |base| c_locs.iter().position(|l| l.place == Place::Mem { base, off: 0, size });
+            if let (Some(from), Some(to)) = (loc(src), loc(dst))
+                && from < to
+                && cv1[from] == cv1[to]
+                && cv2.as_ref().is_none_or(|v| v[from] == v[to])
+            {
+                c_locs[to].cands.push(Cand::Rel(from, View::Same));
+            }
+        }
+    }
     let mut asks = 0;
     // (questions asked for the constants a path pins a location to, apart: the questions of
     // the other kinds about the locations before, a pointer walking an array, may use up
