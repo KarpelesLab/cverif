@@ -151,11 +151,15 @@ def run_share(bins, share, jobs, doc, record):
 def measure(bins, jobs):
     items = [(name, path, t) for name, path in bins for t in tests_of(path)]
     print("# binary\ttest\tseconds, each test run alone (scripts/ci_shard.py --measure)")
+    failed = False
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        for name, t, secs, rc, _ in ex.map(run_one, items):
+        for name, t, secs, rc, out in ex.map(run_one, items):
             print(f"{name}\t{t}\t{secs:.1f}", flush=True)
             if rc != 0:
                 print(f"{name} {t}: FAILED", file=sys.stderr)
+                print(out, file=sys.stderr, end="")
+                failed = True
+    return int(failed)
 
 
 def main():
@@ -170,12 +174,13 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="print the share's tests instead of running them")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="tests run at a time")
     a = ap.parse_args()
+    if a.jobs < 1:
+        ap.error("--jobs must be positive")
+    if not a.measure and not 0 <= a.shard < a.of:
+        ap.error("--shard must be in [0, --of)")
     bins = test_binaries()
     if a.measure:
-        measure(bins, a.jobs)
-        return 0
-    if not 0 <= a.shard < a.of:
-        ap.error("--shard must be in [0, --of)")
+        return measure(bins, a.jobs)
     shares, load = plan(bins, read_times(a.times), a.of)
     mine = shares[a.shard]
     print(
