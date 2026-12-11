@@ -9105,6 +9105,9 @@ impl<'a> CExec<'a> {
             // temporary as a hidden first argument and the callee fills it in.  The temporary is
             // reachable by the callee for the duration of this call only.
             let t = self.temp(ctx, "ret");
+            // A loop step can reuse the symbolic name of the previous result slot. This
+            // call starts with unwritten result storage regardless of the previous contents.
+            self.mem.private.remove(&t);
             self.objs.insert(t, (size, format!("&tmp.ret#{}", self.temps)));
             // (Aligned as its type requires, which may be less than a word.)
             self.obj_aligns.insert(t, p.align_of(ret_ty).clamp(1, 8));
@@ -9112,6 +9115,7 @@ impl<'a> CExec<'a> {
             vals.insert(0, (t, false));
             self.pending_masks.iter_mut().for_each(|m| m.0 += 1);
             self.pending_fp.groups.insert(0, (1, None));
+            self.pending_borrow.insert(0, true);
             self.event(ctx, &f.name, vals, None, false);
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);

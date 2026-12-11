@@ -294,6 +294,7 @@ fn calls_are_compared_as_calls() {
                 "name_len",
                 "name_str",
                 "checked_add",
+                "sum_triples",
             ] {
                 assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
             }

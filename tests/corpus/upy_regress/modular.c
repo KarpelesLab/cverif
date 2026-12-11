@@ -120,3 +120,19 @@ unsigned process_error(const unsigned *line) {
     update_error_line(&state, line);
     return format_error(state.error, state.line);
 }
+
+struct triple {
+    unsigned first, second, third;
+};
+
+struct triple make_triple(unsigned);
+
+/* A fresh result is written to the same machine stack slot on each iteration. */
+unsigned sum_triples(unsigned n, unsigned offset) {
+    unsigned sum = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        struct triple value = make_triple(offset + i);
+        sum += value.first + value.second;
+    }
+    return sum;
+}
