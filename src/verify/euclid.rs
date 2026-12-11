@@ -178,7 +178,17 @@ struct E<'a> {
 
 /// Is the code at `addr` proved to divide as the contract says (see the module's
 /// documentation)?  `signed`: C's signed division; `rem`: the remainder is returned in r1.
-pub(crate) fn prove(image: &Image, addr: u32, signed: bool, rem: bool, work: u64) -> Result<(), String> {
+pub(crate) fn prove(
+    image: &Image,
+    addr: u32,
+    signed: bool,
+    rem: bool,
+    work: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    if crate::timing::deadline_reached(deadline) {
+        return Err("time limit".into());
+    }
     let entry = addr & !1;
     if !image.segment_at(entry).is_some_and(|s| s.exec) {
         return Err("no code at the address".into());
@@ -201,7 +211,7 @@ pub(crate) fn prove(image: &Image, addr: u32, signed: bool, rem: bool, work: u64
         ..Limits::default()
     });
     ctx.merge = false;
-    ctx.set_budget(work, ctx.max_terms, None);
+    ctx.set_budget(work, ctx.max_terms, deadline);
     let mut regs0 = [0 as T; 16];
     for (i, r) in regs0.iter_mut().enumerate().take(13) {
         *r = ctx.named_sym(&format!("e.r{i}"), 32);

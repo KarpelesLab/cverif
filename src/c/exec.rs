@@ -186,10 +186,10 @@ pub(crate) type KeepsMemo = std::sync::Arc<std::sync::Mutex<HashMap<(u32, u32, b
 
 /// The outcomes of proving routines of one image against division contracts (see
 /// `CEnv::dividers`).
-/// (Each outcome is computed once: a function that needs one being computed waits for it.)
+/// A caller can wait for a proof up to its own deadline. Only completed outcomes are kept.
 pub(crate) type DividersMemo = std::sync::Arc<
     std::sync::Mutex<
-        HashMap<(u32, crate::verify::qualify::Contract), std::sync::Arc<std::sync::OnceLock<Result<(), String>>>>,
+        HashMap<(u32, crate::verify::qualify::Contract), std::sync::Arc<crate::verify::qualify::DividerProof>>,
     >,
 >;
 

@@ -37,6 +37,14 @@ pub(crate) fn clock_struck() {
     CLOCK_STRUCK.with(|c| c.set(true));
 }
 
+pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
+    let reached = deadline.is_some_and(|d| Instant::now() >= d);
+    if reached {
+        clock_struck();
+    }
+    reached
+}
+
 /// Run `f`, and say whether a wall-clock deadline was reached during it.  (Nested runs see
 /// their own; the enclosing run also sees what struck in them.)
 pub(crate) fn clocked<V>(f: impl FnOnce() -> V) -> (V, bool) {

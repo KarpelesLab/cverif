@@ -488,16 +488,116 @@ const FACT_CONFLICTS: u64 = 10_000;
 /// Most instructions of the code read to find its loops.
 const MAX_INSNS: usize = 4096;
 
-/// Is the code at `addr` proved to meet `contract`?  `Err` says why not.  `work`: the budget
-/// (terms and solver work, see `Ctx::work`), so that the outcome does not depend on the clock.
-pub(crate) fn qualify(image: &Image, addr: u32, contract: Contract, work: u64) -> Result<(), String> {
+#[derive(Default)]
+enum DividerState {
+    #[default]
+    Vacant,
+    Proving,
+    Complete(Result<(), String>),
+}
+
+#[derive(Default)]
+pub(crate) struct DividerProof {
+    state: std::sync::Mutex<DividerState>,
+    changed: std::sync::Condvar,
+}
+
+impl DividerProof {
+    pub(crate) fn get_or_prove(
+        &self,
+        deadline: Option<std::time::Instant>,
+        prove: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let DividerState::Complete(result) = &*state {
+                return result.clone();
+            }
+            if crate::timing::deadline_reached(deadline) {
+                return Err("time limit".into());
+            }
+            match *state {
+                DividerState::Vacant => {
+                    *state = DividerState::Proving;
+                    break;
+                }
+                _ => {
+                    state = match deadline {
+                        Some(at) => {
+                            self.changed
+                                .wait_timeout(state, at.saturating_duration_since(std::time::Instant::now()))
+                                .unwrap()
+                                .0
+                        }
+                        None => self.changed.wait(state).unwrap(),
+                    };
+                }
+            }
+        }
+        drop(state);
+
+        // A proof that timed out or unwound leaves another caller free to try again.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(prove));
+        let mut state = self.state.lock().unwrap();
+        *state = match &result {
+            Ok(r) if !r.as_ref().is_err_and(|why| why.contains("time limit")) => DividerState::Complete(r.clone()),
+            _ => DividerState::Vacant,
+        };
+        self.changed.notify_all();
+        drop(state);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn divider_proof_allows_retry_and_bounds_waiting() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let proof = DividerProof::default();
+    assert_eq!(
+        proof.get_or_prove(None, || Err("time limit".into())),
+        Err("time limit".into())
+    );
+    let (started, running) = channel();
+    let (finish, finishing) = channel();
+    std::thread::scope(|scope| {
+        let proof = &proof;
+        let worker = scope.spawn(move || {
+            proof.get_or_prove(None, || {
+                started.send(()).unwrap();
+                finishing
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())
+            })
+        });
+        running.recv().unwrap();
+        let deadline = Some(Instant::now() + Duration::from_millis(10));
+        let waiting = proof.get_or_prove(deadline, || panic!("the proof is already running"));
+        finish.send(()).unwrap();
+        assert_eq!(waiting, Err("time limit".into()));
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert_eq!(proof.get_or_prove(None, || panic!("the proof was kept")), Ok(()));
+    });
+}
+
+/// Is the code at `addr` proved to meet `contract`? `Err` says why not. The work budget
+/// counts terms and solver work (see `Ctx::work`), with the deadline as a safety net.
+pub(crate) fn qualify(
+    image: &Image,
+    addr: u32,
+    contract: Contract,
+    work: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
     if let Contract::Divide { signed, rem } = contract {
-        return divide(image, addr, signed, rem, work, 0);
+        return divide(image, addr, signed, rem, work, 0, deadline);
     }
     if let Contract::Divide64 { signed } = contract {
-        return super::div64::prove(image, addr, signed, work);
+        return super::div64::prove(image, addr, signed, work, deadline);
     }
-    by_execution(image, addr, contract, work, 0)
+    by_execution(image, addr, contract, work, 0, deadline)
 }
 
 /// Levels of calls from a division routine into another that `divide` follows (a wrapper,
@@ -507,14 +607,22 @@ const DIVIDE_DEPTH: u32 = 2;
 /// Is the code at `addr` proved to meet the division contract, either as steps of long
 /// division (`euclid`) or as code that divides by calling routines proved to (see "Division
 /// by a call" in the module's documentation)?  `depth`: levels of such calls already made.
-fn divide(image: &Image, addr: u32, signed: bool, rem: bool, work: u64, depth: u32) -> Result<(), String> {
-    let Err(steps) = super::euclid::prove(image, addr, signed, rem, work) else {
+fn divide(
+    image: &Image,
+    addr: u32,
+    signed: bool,
+    rem: bool,
+    work: u64,
+    depth: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let Err(steps) = super::euclid::prove(image, addr, signed, rem, work, deadline) else {
         return Ok(());
     };
     if depth >= DIVIDE_DEPTH {
         return Err(steps);
     }
-    by_execution(image, addr, Contract::Divide { signed, rem }, work, depth)
+    by_execution(image, addr, Contract::Divide { signed, rem }, work, depth, deadline)
         .map_err(|call| format!("{steps}; nor does it divide by a call: {call}"))
 }
 
@@ -621,7 +729,17 @@ pub(crate) fn refuted_division(image: &Image, addr: u32, signed: bool) -> Option
 
 /// `qualify` by symbolic execution and induction (see the module's documentation), for a
 /// division routine with calls of division routines `depth` levels down.
-fn by_execution(image: &Image, addr: u32, contract: Contract, work: u64, depth: u32) -> Result<(), String> {
+fn by_execution(
+    image: &Image,
+    addr: u32,
+    contract: Contract,
+    work: u64,
+    depth: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    if crate::timing::deadline_reached(deadline) {
+        return Err("time limit".into());
+    }
     let entry = addr & !1;
     if !image.segment_at(entry).is_some_and(|s| s.exec) {
         return Err("no code at the address".into());
@@ -643,7 +761,7 @@ fn by_execution(image: &Image, addr: u32, contract: Contract, work: u64, depth: 
         ..Limits::default()
     });
     ctx.merge = false;
-    ctx.set_budget(work, ctx.max_terms, None);
+    ctx.set_budget(work, ctx.max_terms, deadline);
     let t0 = std::time::Instant::now();
     let mut q = Q::new(ctx, image, entry, heads, contract);
     q.reach = reach;
@@ -2042,7 +2160,14 @@ impl<'a> Q<'a> {
                 let r = if self.depth > 0 {
                     Err("a call within a call".to_string())
                 } else {
-                    by_execution(self.image, at, Contract::Strchr, self.work, self.depth + 1)
+                    by_execution(
+                        self.image,
+                        at,
+                        Contract::Strchr,
+                        self.work,
+                        self.depth + 1,
+                        self.ctx.deadline,
+                    )
                 };
                 self.chr_callees.insert(at, r.clone());
                 r
@@ -2106,7 +2231,15 @@ impl<'a> Q<'a> {
         if let Some(r) = self.callees.get(&(at, signed, rem)) {
             return r.clone();
         }
-        let r = divide(self.image, at, signed, rem, self.work, self.depth + 1);
+        let r = divide(
+            self.image,
+            at,
+            signed,
+            rem,
+            self.work,
+            self.depth + 1,
+            self.ctx.deadline,
+        );
         self.callees.insert((at, signed, rem), r.clone());
         r
     }

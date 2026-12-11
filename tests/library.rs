@@ -79,19 +79,23 @@ fn check(elf: &Path, source: &str) -> Report {
 }
 
 fn check_with(elf: &Path, source: &str, defines: &[&str]) -> Report {
-    let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
-    let mut copts = cverif::c::Options::for_image(&image);
-    copts
-        .defines
-        .extend(defines.iter().map(|d| (d.to_string(), "1".to_string())));
-    let prog = cverif::c::parse_files(&[corpus(source)], &copts).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.jobs = 2;
         built.work_limit = 30_000;
         built
     };
-    verify(&prog, &image, &opts)
+    check_with_options(elf, source, defines, &opts)
+}
+
+fn check_with_options(elf: &Path, source: &str, defines: &[&str], opts: &Options) -> Report {
+    let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+    let mut copts = cverif::c::Options::for_image(&image);
+    copts
+        .defines
+        .extend(defines.iter().map(|d| (d.to_string(), "1".to_string())));
+    let prog = cverif::c::parse_files(&[corpus(source)], &copts).expect("parse C");
+    verify(&prog, &image, opts)
 }
 
 fn describe(r: &Report) -> String {
@@ -311,6 +315,58 @@ fn division_routines_are_proved_by_their_steps() {
     if ran == 0 {
         eprintln!("skipping: no arm-none-eabi-gcc");
     }
+}
+
+#[test]
+fn division_qualification_respects_deadlines_and_retries_after_timeout() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let Some(elf) = link(
+        "div-deadline",
+        "cortex-m0plus",
+        &[("app.c", &[]), ("mini.c", &[]), ("bad.S", &["-DBAD=9"])],
+    ) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.only = vec!["__aeabi_uidiv".into()];
+    opts.time_limit = Duration::ZERO;
+
+    let report = check_with_options(&elf, "app.c", &[], &opts);
+    let status = &func(&report, "__aeabi_uidiv").status;
+    assert!(
+        matches!(status, Status::Bounded(why) if why.contains("time limit")),
+        "{status:?}"
+    );
+
+    // Keep the per-function limit fixed across these runs so the qualification cache key
+    // is the same. The whole-run deadline is reached on the first run only.
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let cache = elf.with_extension(format!("{}-{nonce}.qualification-cache", std::process::id()));
+    opts.cache = Some(cache.clone());
+    opts.time_limit = Duration::from_secs(30);
+    opts.deadline = Some(Instant::now());
+    let report = check_with_options(&elf, "app.c", &[], &opts);
+    let status = &func(&report, "__aeabi_uidiv").status;
+    assert!(
+        matches!(status, Status::Bounded(why) if why.contains("time limit")),
+        "{status:?}"
+    );
+    assert!(
+        !std::fs::read_dir(&cache)
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "qualified"))
+    );
+
+    opts.deadline = None;
+    let report = check_with_options(&elf, "app.c", &[], &opts);
+    assert_eq!(
+        func(&report, "__aeabi_uidiv").status,
+        Status::Proved,
+        "{}",
+        describe(&report)
+    );
 }
 
 /// libgcc's bit-counting routines (`__popcountsi2`, `__paritysi2`, `__paritydi2`, `__ffsdi2`,

@@ -434,7 +434,8 @@ take the whole run. These are the only decisions that depend on the clock, so th
 paths and work of a run are the same whatever `-j` and however busy the machine,
 unless one of them is reached: then every result the clock may have decided says
 `time limit` in its detail, wherever the clock struck (a solver query it stopped as much as
-the exploration), and the cache does not keep it. A proof or a difference found stands
+the exploration), and the cache does not keep it. Specialized division proofs and callers
+waiting for a shared division proof also honor these limits. A proof or a difference found stands
 however long it took. Discovery (`--discover`) also stops trying further candidates once
 `--timeout` has passed; the functions it did not find then say so.
 The terms a function's verification builds are capped as well (20 million term nodes,

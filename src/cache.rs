@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 361;
+const FORMAT: u32 = 362;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -723,8 +723,7 @@ impl Contracts {
 /// (see `tool`), the image as a whole (every byte of every segment, the symbols, what the
 /// loader found out about it and the core it is for: the code a routine calls, the literals
 /// it loads and the instructions the core has are all in it), the routine's address and the
-/// contracts, and the work allowed.  The proof is bounded in work, not in time: its outcome
-/// does not depend on the clock.
+/// contracts, and the work allowed. Outcomes that the clock cut short are never kept.
 pub(crate) struct Qualified {
     dir: PathBuf,
     base: Digest,

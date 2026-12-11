@@ -251,7 +251,16 @@ struct E<'a> {
 
 /// Is the code at `addr` proved to meet the 64-bit division contract (see the module's
 /// documentation)?  `signed`: C's signed division.
-pub(crate) fn prove(image: &Image, addr: u32, signed: bool, work: u64) -> Result<(), String> {
+pub(crate) fn prove(
+    image: &Image,
+    addr: u32,
+    signed: bool,
+    work: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    if crate::timing::deadline_reached(deadline) {
+        return Err("time limit".into());
+    }
     let entry = addr & !1;
     if !image.segment_at(entry).is_some_and(|s| s.exec) {
         return Err("no code at the address".into());
@@ -272,8 +281,8 @@ pub(crate) fn prove(image: &Image, addr: u32, signed: bool, work: u64) -> Result
         }
         return Err(why);
     }
-    let r = prove_code(image, addr, signed, work, heads, calls);
-    if let (Err(why), Some(k)) = (&r, key) {
+    let (r, clocked) = crate::timing::clocked(|| prove_code(image, addr, signed, work, heads, calls, deadline));
+    if !clocked && let (Err(why), Some(k)) = (&r, key) {
         failed.lock().unwrap().insert(k, why.clone());
     }
     r
@@ -287,6 +296,7 @@ fn prove_code(
     work: u64,
     heads: Vec<u32>,
     calls: Vec<u32>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
     let entry = addr & !1;
     let _prof = crate::workprof::begin();
@@ -296,7 +306,7 @@ fn prove_code(
         ..Limits::default()
     });
     ctx.merge = std::env::var_os("CVERIF_DIV64_MERGE").is_some();
-    ctx.set_budget(work, ctx.max_terms, None);
+    ctx.set_budget(work, ctx.max_terms, deadline);
     // (The bytes of memory that is not written are the image's: a table of constants read
     // at an address that is not a constant, as `__clzsi2` reads one.)
     ctx.prover.rom = (image.segments.iter())
@@ -618,7 +628,8 @@ impl E<'_> {
             // (Each case is a division of magnitudes, as the unsigned form's, with a budget
             // of its own.)
             let (base, mt) = (self.ctx.work(), self.ctx.max_terms);
-            self.ctx.set_budget(base.saturating_add(self.work), mt, None);
+            self.ctx
+                .set_budget(base.saturating_add(self.work), mt, self.ctx.deadline);
             self.ng = if sn { self.ctx.tm.neg(self.n) } else { self.n };
             self.dg = if sd { self.ctx.tm.neg(self.d) } else { self.d };
             self.run_from(pre)?;

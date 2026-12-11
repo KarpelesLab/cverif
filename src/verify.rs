@@ -5436,6 +5436,11 @@ fn division_call(
     let Some(at) = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1)) else {
         return Err("a call through a pointer".into());
     };
+    let deadline = ctx.deadline;
+    let proved = |c, work| {
+        let proof = job.env.dividers.lock().unwrap().entry((at, c)).or_default().clone();
+        proof.get_or_prove(deadline, || qualified(job.image, at, &[c], work, deadline, None))
+    };
     let mut why = String::from("no division contract covers the source's division");
     // A 64-bit division: the routine proved to meet the 64-bit contract (`div64`), the
     // dividend in r1:r0 and the divisor in r3:r2 as the run-time ABI passes them.
@@ -5444,11 +5449,7 @@ fn division_call(
             continue;
         }
         let c = qualify::Contract::Divide64 { signed };
-        let once = job.env.dividers.lock().unwrap().entry((at, c)).or_default().clone();
-        if let Err(e) = once
-            .get_or_init(|| qualified(job.image, at, &[c], DIVIDE64_WORK, None))
-            .clone()
-        {
+        if let Err(e) = proved(c, DIVIDE64_WORK) {
             why = e;
             continue;
         }
@@ -5477,12 +5478,7 @@ fn division_call(
         if divides & if signed { DIV_SIGNED } else { DIV_UNSIGNED } == 0 {
             continue;
         }
-        let proved = |rem: bool| {
-            let c = qualify::Contract::Divide { signed, rem };
-            let once = job.env.dividers.lock().unwrap().entry((at, c)).or_default().clone();
-            once.get_or_init(|| qualified(job.image, at, &[c], DIVIDE_WORK, None))
-                .clone()
-        };
+        let proved = |rem| proved(qualify::Contract::Divide { signed, rem }, DIVIDE_WORK);
         if let Err(e) = proved(false) {
             why = e;
             continue;
@@ -5557,6 +5553,9 @@ fn stray_division(
     if divides == 0 || called.is_some_and(|a| a & !1 == job.entry & !1) {
         return Ok(false);
     }
+    if crate::timing::deadline_reached(ctx.deadline) {
+        return Err(Stop::Truncated("time limit".into()));
+    }
     // A routine shown to compute something else is a call the source does not make, a
     // difference; that is asked first (a few runs, once for each routine), so that the proof
     // is attempted only of a routine that may divide.
@@ -5568,6 +5567,7 @@ fn stray_division(
     }
     match division_call(ctx, job, m, (called, name), divides, count) {
         Ok(()) => Ok(true),
+        Err(why) if why.contains("time limit") => Err(Stop::Truncated("time limit".into())),
         Err(why) => Err(Stop::Inconclusive(format!(
             "binary calls {name} where the source divides, and its code is not proved to divide: {why}"
         ))),
@@ -12439,7 +12439,12 @@ fn library_routines(
         qualified_store(image, opts)
     };
     run_jobs(&todo, opts.jobs, |addr| {
-        library_routine(image, env, opts, &copts, addr, kept.as_ref())
+        let (mut outcome, clocked) =
+            crate::timing::clocked(|| library_routine(image, env, opts, &copts, addr, kept.as_ref()));
+        if clocked && let Some(o) = &mut outcome {
+            time_limited(&mut o.report, false);
+        }
+        outcome
     })
     .into_iter()
     .flatten()
@@ -12455,6 +12460,8 @@ fn library_routine(
     addr: u32,
     kept: Option<&crate::cache::Qualified>,
 ) -> Option<FuncOutcome> {
+    let start = Instant::now();
+    let division_deadline = opts.deadline_for(start);
     let known = image.func_at(addr)?;
     let name = known.name.as_str();
     // (The run-time ABI's floating-point routines take their arguments by the base standard,
@@ -12465,21 +12472,21 @@ fn library_routine(
     }
     let Some(spec) = crate::library::spec(name) else {
         let c = qualify::contract(name)?;
-        let (work, what) = match c {
-            qualify::Contract::Divide64 { .. } => (DIVIDE64_WORK, "64-bit division"),
-            _ => (QUALIFY_WORK, "a call into the non-secure state"),
+        let (work, what, deadline) = match c {
+            qualify::Contract::Divide64 { .. } => (DIVIDE64_WORK, "64-bit division", division_deadline),
+            _ => (QUALIFY_WORK, "a call into the non-secure state", None),
         };
-        let t0 = Instant::now();
         let contracts = qualify::contracts_at(image, known.addr, None);
         let contracts = if contracts.contains(&c) { contracts } else { vec![c] };
-        let status = match qualified(image, known.addr, &contracts, work, kept) {
+        let status = match qualified(image, known.addr, &contracts, work, deadline, kept) {
             Ok(()) => Status::Proved,
+            Err(why) if why.contains("time limit") => Status::Bounded(why),
             Err(why) => Status::Inconclusive(format!("not proved to meet its contract: {why}")),
         };
         let mut o = assembly_report(image, name, known.addr, status, &[]);
         o.report.assembly = false;
         o.report.library = Some(what);
-        o.report.millis = t0.elapsed().as_millis();
+        o.report.millis = start.elapsed().as_millis();
         if matches!(o.report.status, Status::Proved) {
             o.bytes = (known.addr & !1..(known.addr & !1) + known.size).collect();
         }
@@ -12508,13 +12515,12 @@ fn library_routine(
         .any(|s| ct_relied(&s.name));
     let mut unproved = None;
     if divides && (opts.ct_spec.is_none() || !names_ct_relied) {
-        let t0 = Instant::now();
-        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, kept).err();
+        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, division_deadline, kept).err();
         let Some(why) = why else {
             let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
             o.report.assembly = false;
             o.report.library = Some(spec.what);
-            o.report.millis = t0.elapsed().as_millis();
+            o.report.millis = start.elapsed().as_millis();
             o.bytes = (known.addr & !1..(known.addr & !1) + known.size).collect();
             return Some(o);
         };
@@ -12544,6 +12550,7 @@ fn library_routine(
         jobs: 1,
         dump: 0,
         at: None,
+        deadline: if divides { division_deadline } else { opts.deadline },
         work_limit: if named {
             opts.work_limit
         } else {
@@ -12596,11 +12603,15 @@ fn library_routine(
     if let Some(why) = unproved
         && !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
     {
-        r.report.status = Status::Inconclusive(format!("not proved to meet its contract: {why}"));
+        r.report.status = if why.contains("time limit") {
+            Status::Bounded(why)
+        } else {
+            Status::Inconclusive(format!("not proved to meet its contract: {why}"))
+        };
     }
     let mut why = None;
     if !matches!(r.report.status, Status::Proved | Status::Mismatch(_)) && opts.ct_spec.is_none() && !divides {
-        match qualified(image, known.addr, &contracts, QUALIFY_WORK, kept) {
+        match qualified(image, known.addr, &contracts, QUALIFY_WORK, None, kept) {
             Ok(()) => {
                 r.report.status = Status::Proved;
                 r.report.assumes.clear();
@@ -12633,7 +12644,7 @@ fn library_routine(
             else {
                 break;
             };
-            match qualified(image, known.addr, &given, QUALIFY_WORK, kept) {
+            match qualified(image, known.addr, &given, QUALIFY_WORK, None, kept) {
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
@@ -12651,6 +12662,9 @@ fn library_routine(
     r.cov.clear();
     r.report.library = Some(spec.what);
     r.report.detail = None;
+    if divides {
+        r.report.millis = start.elapsed().as_millis();
+    }
     if spec.kind == crate::library::Kind::Sign
         && let Status::Mismatch(why) = &r.report.status
     {
@@ -12677,7 +12691,14 @@ fn library_routine(
 /// any other call the routine may trap or do anything: what the comparison gave the call
 /// is not proved, and the result is INCONCLUSIVE, naming the routine and the alignment.
 fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
-    let verdict: HashMap<String, &'static str> = (funcs.iter()).map(|f| (f.name.clone(), f.status.label())).collect();
+    let verdict: HashMap<_, _> = (funcs.iter())
+        .map(|f| {
+            (
+                f.name.clone(),
+                (f.status.label(), f.status.detail().contains("time limit")),
+            )
+        })
+        .collect();
     let given: HashMap<String, u32> = (funcs.iter())
         .filter(|f| f.given_align > 1)
         .map(|f| (f.name.clone(), f.given_align))
@@ -12691,14 +12712,17 @@ fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
             .filter(|m| m.0 != f.name && library_code(image, env, &m.0))
             .filter_map(|m| match verdict.get(&m.0) {
                 None => Some(format!("{} (no contract its code is proved against)", m.0)),
-                Some(&"PROVED") => match given.get(&m.0) {
+                Some(&("PROVED", _)) => match given.get(&m.0) {
                     Some(&a) if passed(&m.0) < a => Some(format!(
                         "{} (proved only for blocks aligned to {a} bytes, which a call here is not proved to pass)",
                         m.0
                     )),
                     _ => None,
                 },
-                Some(v) => Some(format!("{} ({v} against its contract)", m.0)),
+                Some(&(status, clocked)) => {
+                    let time = if clocked { ", time limit" } else { "" };
+                    Some(format!("{} ({status} against its contract{time})", m.0))
+                }
             })
             .collect();
         if !open.is_empty() {
@@ -12798,13 +12822,13 @@ fn qualified_store(image: &Image, opts: &Options) -> Option<crate::cache::Qualif
 }
 
 /// Is the routine at `addr` proved to meet each of `contracts` within `work` (see
-/// `qualify`)?  `Err` says why not.  The outcome is taken from `store`, and kept there,
-/// where there is one: it depends on the image and the contracts alone.
+/// `qualify`)?  `Err` says why not. An outcome the clock did not cut short can be reused.
 fn qualified(
     image: &Image,
     addr: u32,
     contracts: &[qualify::Contract],
     work: u64,
+    deadline: Option<Instant>,
     store: Option<&crate::cache::Qualified>,
 ) -> Result<(), String> {
     if contracts.is_empty() {
@@ -12813,7 +12837,14 @@ fn qualified(
     if let Some(kept) = store.and_then(|c| c.get(addr, &contracts, work)) {
         return kept;
     }
-    let r = (contracts.iter()).try_for_each(|&c| qualify::qualify(image, addr, c, work));
+    let (r, clocked) = crate::timing::clocked(|| {
+        contracts
+            .iter()
+            .try_for_each(|&c| qualify::qualify(image, addr, c, work, deadline))
+    });
+    if clocked && r.is_err() {
+        return Err("time limit".into());
+    }
     if let Some(c) = store {
         c.put(addr, &contracts, work, &r);
     }
@@ -12841,7 +12872,7 @@ fn library_qualified(
     !at.is_empty()
         && at.iter().all(|&a| {
             let contracts = qualify::contracts_at(image, a, Some(name));
-            qualified(image, a, &contracts, QUALIFY_WORK, store).is_ok()
+            qualified(image, a, &contracts, QUALIFY_WORK, None, store).is_ok()
         })
 }
 

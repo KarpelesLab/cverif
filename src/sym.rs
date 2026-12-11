@@ -1172,13 +1172,10 @@ impl Ctx {
         if self.work_limit != u64::MAX && self.work() > self.work_limit {
             return Err(Stop::Truncated("work limit".into()));
         }
-        match self.deadline {
-            Some(d) if std::time::Instant::now() > d => {
-                crate::timing::clock_struck();
-                Err(Stop::Truncated("time limit".into()))
-            }
-            _ => Ok(()),
+        if crate::timing::deadline_reached(self.deadline) {
+            return Err(Stop::Truncated("time limit".into()));
         }
+        Ok(())
     }
 
     /// Open a scope of the work profile (`CVERIF_WORKPROF`, see `crate::workprof`).
