@@ -1461,18 +1461,20 @@ impl Terms {
     /// above it are zero).  The flag says whether a division node was found, as opposed to a
     /// shift alone.
     fn as_quotient(&self, t: T, depth: u32) -> Option<(T, u128, bool)> {
-        if depth > 6 {
+        if depth > 8 {
             return None;
         }
         match *self.node(t) {
             Node::UDiv(x, dv) => {
-                let c = self.as_const(dv)?;
-                (c >= 1).then_some((x, c as u128, true))
+                let c = self.as_const(dv).filter(|&c| c != 0)?;
+                let (x, d, _) = self.as_quotient(x, depth + 1).unwrap_or((x, 1, false));
+                let d = d * c as u128;
+                (d <= u64::MAX as u128).then_some((x, d, true))
             }
-            Node::ZExt(y) => self.as_quotient(y, depth + 1),
+            Node::ZExt(y) => Some(self.as_quotient(y, depth + 1).unwrap_or((y, 1, false))),
             Node::Extract(y, lo) => {
                 let (w, wy) = (self.width(t) as u32, self.width(y) as u32);
-                if lo as u32 + w != wy && (self.ubound(y, 0) as u128) >> (lo as u32 + w) != 0 {
+                if lo as u32 + w != wy && (self.ubound(y, depth + 1) as u128) >> (lo as u32 + w) != 0 {
                     return None;
                 }
                 let (x, d, div) = self.as_quotient(y, depth + 1).unwrap_or((y, 1, false));
@@ -1481,6 +1483,24 @@ impl Terms {
             }
             _ => None,
         }
+    }
+
+    /// Bound a scaled unsigned remainder. Dividing `floor(x/d)` by `k` gives
+    /// `floor(x/(d*k))`, so the rule also works when the dividend is itself a quotient.
+    fn remainder_bound(&self, w: u8, terms: &[(T, u64)], depth: u32) -> Option<u64> {
+        let width = mask(w);
+        [(0, 1), (1, 0)].into_iter().find_map(|(i, j)| {
+            let ((dividend, scale), (quotient, coefficient)) = (terms[i], terms[j]);
+            let (num, factor, _) = self.as_quotient(quotient, depth)?;
+            let (x, divisor, _) = self.as_quotient(dividend, depth).unwrap_or((dividend, 1, false));
+            if num != x || !factor.is_multiple_of(divisor) {
+                return None;
+            }
+            let k = (factor / divisor) as u64;
+            let top = scale as u128 * (k - 1) as u128;
+            (scale != 0 && coefficient == scale.wrapping_mul(k).wrapping_neg() & width && top <= width as u128)
+                .then_some(top as u64)
+        })
     }
 
     /// An upper bound on the unsigned value of a term.
@@ -1511,38 +1531,19 @@ impl Terms {
             // a multiple of it, `s*x - s*d * (x / d)` (an index scaled to the element size).
             // Exact: modulo 2^w the sum is `s * (x mod d)`, with `x mod d <= d - 1`; when
             // `s * (d - 1)` is below 2^w the product does not wrap, so the sum is at most that.
-            Node::Sum(ref ts, 0) if ts.len() == 2 => {
-                let unext = |t: T| match *self.node(t) {
-                    Node::ZExt(a) => a,
-                    _ => t,
-                };
-                let rem = [(0, 1), (1, 0)].iter().find_map(|&(i, j)| {
-                    let ((x, cx), (q, cq)) = (ts[i], ts[j]);
-                    let s = cx & mask(w);
-                    match *self.node(unext(q)) {
-                        Node::UDiv(n, d) if n == unext(x) && s != 0 => {
-                            let d = self.as_const(d).filter(|&d| d > 0)?;
-                            let top = s as u128 * (d - 1) as u128;
-                            (cq & mask(w) == s.wrapping_mul(d).wrapping_neg() & mask(w) && top <= mask(w) as u128)
-                                .then_some(top as u64)
-                        }
-                        _ => None,
+            Node::Sum(ref ts, 0) if ts.len() == 2 => match self.remainder_bound(w, ts, depth) {
+                Some(top) => top,
+                None => {
+                    let mut acc = Some(0u128);
+                    for &(x, c) in ts.iter() {
+                        acc = acc.and_then(|a| {
+                            let v = a + c as u128 * self.ubound(x, depth + 1) as u128;
+                            (v <= mask(w) as u128).then_some(v)
+                        });
                     }
-                });
-                match rem {
-                    Some(top) => top,
-                    None => {
-                        let mut acc = Some(0u128);
-                        for &(x, c) in ts.iter() {
-                            acc = acc.and_then(|a| {
-                                let v = a + c as u128 * self.ubound(x, depth + 1) as u128;
-                                (v <= mask(w) as u128).then_some(v)
-                            });
-                        }
-                        acc.map_or(mask(w), |v| v as u64)
-                    }
+                    acc.map_or(mask(w), |v| v as u64)
                 }
-            }
+            },
             Node::Sum(ref ts, k) => {
                 let mut acc = Some(k as u128);
                 for &(x, c) in ts.iter() {
@@ -3510,6 +3511,12 @@ impl Terms {
             let k = self.konst(wx, c);
             return self.ult(x, k);
         }
+        if let (Node::Sum(ts, 0), Some(c)) = (self.node(a), self.as_const(b))
+            && ts.len() == 2
+            && self.remainder_bound(w, ts, 0).is_some_and(|hi| hi < c)
+        {
+            return self.tru();
+        }
         // floor(x / d) < c  <=>  x < c * d  (unsigned, d >= 1, c >= 2 here); always true when
         // c * d exceeds every value of x.
         if let (&Node::UDiv(x, dv), Some(c)) = (self.node(a), self.as_const(b))
@@ -4542,6 +4549,40 @@ mod tests {
                     assert_eq!(tm.eval(q, &env, &mut HashMap::new()), want, "m {m} c {c} k {k} x {v}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn quotient_remainder_is_bounded_after_normalizing_shifts() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 12);
+        // The normalized forms of x / 100 and x / 1000 use different shifts.
+        let hundred = tm.konst(12, 100);
+        let thousand = tm.konst(12, 1000);
+        let a = tm.udiv(x, hundred);
+        let b = tm.udiv(x, thousand);
+        let ten_b = tm.scale(b, 10);
+        let digit = tm.sub(a, ten_b);
+        let ten = tm.konst(12, 10);
+        let below = tm.ult(digit, ten);
+        assert_eq!(tm.as_const(below), Some(1));
+
+        let scaled = tm.scale(digit, 3);
+        assert_eq!(tm.ubound(scaled, 0), 27);
+        let nine_b = tm.scale(b, 9);
+        let near_miss = tm.sub(a, nine_b);
+        let near_below = tm.ult(near_miss, ten);
+        assert_eq!(tm.as_const(near_below), None);
+        for v in 0..4096u64 {
+            let env = Env {
+                syms: [(0, v)].into_iter().collect(),
+                ..Default::default()
+            };
+            assert_eq!(tm.eval(scaled, &env, &mut HashMap::new()), 3 * (v / 100 % 10));
+            assert_eq!(
+                tm.eval(near_below, &env, &mut HashMap::new()),
+                u64::from(v / 100 - 9 * (v / 1000) < 10)
+            );
         }
     }
 
