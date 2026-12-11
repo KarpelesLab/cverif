@@ -369,11 +369,12 @@ fn fingerprint(ctx: &Ctx, t: T, model: &crate::term::Env) -> u64 {
 /// Addresses of the function's instructions, as far as they are reached from its entry by
 /// following branches (a table branch's targets are not followed).  Any of them may be where
 /// the binary's paths join in the sense that matters, after the same stores as the source.
-fn machine_points(image: &Image, range: Code) -> Vec<u32> {
+fn machine_points(image: &Image, range: Code) -> (Vec<u32>, HashSet<u32>) {
     use crate::thumb::decode::{Cond, Op, decode};
     let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut work = vec![range.start()];
+    let mut back = HashSet::new();
     while let Some(a) = work.pop() {
         if !inside(a) || image.is_data_in_code(a) || seen.len() > 20_000 || !seen.insert(a) {
             continue;
@@ -386,6 +387,12 @@ fn machine_points(image: &Image, range: Code) -> Vec<u32> {
             continue;
         };
         let next = a.wrapping_add(insn.len as u32);
+        if let Op::B { target, .. } | Op::Cbz { target, .. } = insn.op
+            && target <= a
+            && inside(target)
+        {
+            back.insert(target);
+        }
         match insn.op {
             Op::B { cond: Cond::Al, target } => work.push(target),
             Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
@@ -397,7 +404,10 @@ fn machine_points(image: &Image, range: Code) -> Vec<u32> {
     }
     // (A segment starts with the flags unknown: not where the code still tests flags an earlier
     // instruction set.)
-    seen.into_iter().filter(|&a| !flags_live(image, a, range)).collect()
+    (
+        seen.into_iter().filter(|&a| !flags_live(image, a, range)).collect(),
+        back,
+    )
 }
 
 /// Whether the instructions from `a` on may read a condition flag before setting it (followed
@@ -1255,6 +1265,7 @@ fn pairs(
     samples: &[Sample],
     c_pts: &[usize],
     m_pts: &[u32],
+    back: &HashSet<u32>,
 ) -> Vec<(usize, u32, Kept)> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     // (score, source point, addresses)
@@ -1274,8 +1285,8 @@ fn pairs(
         // Cheaply first (terms and samples of the inputs), then with the prover for the few
         // best addresses: what one path pins down (a flag that is a constant on it) the
         // binary may hold as a term equal to it on that path only.
-        // ((arrivals, progress, live locals held), address, arrivals per sample)
-        type Rank = (i64, i64, i64);
+        // ((arrivals, loop target, progress, live locals held), address, arrivals per sample)
+        type Rank = (i64, bool, i64, i64);
         let mut cheap: Vec<(Rank, u32, Vec<usize>)> = Vec::new();
         for &a in m_pts {
             let (mut n, mut progress_sum, mut held_sum) = (0i64, 0i64, 0i64);
@@ -1301,7 +1312,10 @@ fn pairs(
                 }
             }
             if whole && n > 0 {
-                cheap.push(((-n, 16 * progress_sum / n, -held_sum), a, covered));
+                // With equal sampled arrivals, prefer an address the binary can
+                // branch back to over a straight-line address before the loop.
+                let head_miss = info.heads.contains(&point_parts(s).0) && !back.contains(&a);
+                cheap.push(((-n, head_miss, 16 * progress_sum / n, -held_sum), a, covered));
             }
         }
         cheap.sort();
@@ -1694,7 +1708,7 @@ pub(super) fn join_cuts(
             );
         }
     }
-    let m_pts = machine_points(job.image, range);
+    let (m_pts, back) = machine_points(job.image, range);
     let f = &job.prog.funcs[job.fid as usize];
     let plain = plain_locals(job.prog, f, body);
     let defs = definitions(job.prog, f, body, &plain);
@@ -1726,7 +1740,7 @@ pub(super) fn join_cuts(
                 1,
             ));
         }
-        let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts);
+        let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts, &back);
         if let Some((blocks, _)) = inside {
             chosen.retain(|&(s, _, _)| blocks.contains(&point_parts(s).0));
         }
