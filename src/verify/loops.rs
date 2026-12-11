@@ -313,6 +313,11 @@
 //! that keeps world memory as it was (`Cut::world_same`), nor for constant time (where the
 //! binary's cell would have to be known public or secret).
 //!
+//! A loop that writes world memory may still keep a cell set from the function's inputs.
+//! Where both sides' sampled arrivals agree on such a store, the step starts with those
+//! bytes in both memories and fresh memory everywhere else. The base case and each step
+//! prove the cell's value at every arrival. A refuted cell is dropped and the round rerun.
+//!
 //! # What is assumed rather than guessed
 //!
 //! Every fact of the relation is a guess that the base case and the step must prove, so a
@@ -906,6 +911,10 @@ struct Cut {
     c_epoch: u32,
     m_world: Vec<Write>,
     m_epoch: u32,
+    /// Stores of an entry-dependent value to the same world cell on both sides.
+    /// Each cell is checked at every arrival when the rest of memory is abstracted.
+    stable_cells: Vec<(T, u8, T)>,
+    fail_stable_cells: BTreeSet<usize>,
     /// Cells of world memory (address, size) whose bytes in the binary's memory the relation
     /// leaves free: see `Cells the binary stores late` in the module comment.
     held: Vec<(T, u8)>,
@@ -990,6 +999,7 @@ impl Cut {
             || !self.fail_vfacts.is_empty()
             || !self.fail_inputs.is_empty()
             || !self.fail_pures.is_empty()
+            || !self.fail_stable_cells.is_empty()
             || self.fail_pred
             || self.fail_world
             || self.grew
@@ -1007,6 +1017,7 @@ impl Cut {
             vfacts: self.fail_vfacts.clone(),
             inputs: self.fail_inputs.clone(),
             pures: self.fail_pures.clone(),
+            stable_cells: self.fail_stable_cells.clone(),
             pred: self.fail_pred,
             world: self.fail_world,
             ct_c: self.ct_fail_c.clone(),
@@ -1023,6 +1034,7 @@ impl Cut {
             || self.fail_vfacts.len() > r.vfacts.len()
             || self.fail_inputs.len() > r.inputs.len()
             || self.fail_pures.len() > r.pures.len()
+            || self.fail_stable_cells.len() > r.stable_cells.len()
             || self.fail_pred != r.pred
             || self.fail_world != r.world
             || self.ct_fail_c.len() > r.ct_c.len()
@@ -1039,6 +1051,7 @@ impl Cut {
         self.fail_vfacts = r.vfacts;
         self.fail_inputs = r.inputs;
         self.fail_pures = r.pures;
+        self.fail_stable_cells = r.stable_cells;
         self.fail_pred = r.pred;
         self.fail_world = r.world;
         self.ct_fail_c = r.ct_c;
@@ -1056,6 +1069,7 @@ struct Refutations {
     vfacts: BTreeSet<usize>,
     inputs: BTreeSet<usize>,
     pures: BTreeSet<usize>,
+    stable_cells: BTreeSet<usize>,
     pred: bool,
     world: bool,
     ct_c: BTreeSet<usize>,
@@ -5335,6 +5349,34 @@ fn build_cut_in(
             && c1.mem.epoch == c2.mem.epoch
             && m1.mem.epoch == m2.mem.epoch
     });
+    // A changing write log can still contain cells set once before the loop. Keep
+    // candidates from the writes common to both sides of the sampled arrivals.
+    let mut stable_cells = Vec::new();
+    if job.ct.is_none() {
+        for w in c1.mem.world.iter().rev().take(32) {
+            // Zero-initialized counters often survive the sampled path by chance,
+            // then change on other paths. Start with values that depend on inputs.
+            if w.havoc.is_some() || w.guard.is_some() || w.float || ctx.tm.as_const(w.val).is_some() {
+                continue;
+            }
+            let cell = (w.addr, w.size, w.val);
+            if stable_cells.contains(&cell) || !entry_only(ctx, w.addr) || !entry_only(ctx, w.val) {
+                continue;
+            }
+            let wrote = |log: &[Write]| {
+                log.iter()
+                    .rev()
+                    .take(32)
+                    .any(|v| v.havoc.is_none() && v.guard.is_none() && (v.addr, v.size, v.val) == cell)
+            };
+            if wrote(&m1.mem.world) && second.is_none_or(|(c2, m2)| wrote(&c2.mem.world) && wrote(&m2.mem.world)) {
+                stable_cells.push(cell);
+                if stable_cells.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
     Some(Cut {
         id,
         c_block,
@@ -5376,6 +5418,8 @@ fn build_cut_in(
         retired: false,
         assumed: Vec::new(),
         world_same,
+        stable_cells,
+        fail_stable_cells: BTreeSet::new(),
         c_world: c1.mem.world.clone(),
         c_epoch: c1.mem.epoch,
         m_world: m1.mem.world.clone(),
@@ -7197,6 +7241,18 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.fail_world = true;
         }
     } else {
+        let mut c_init = |ctx: &mut Ctx, addr, size| job.env.initial(ctx, addr, size, end.cx.mem.epoch);
+        let mut m_init = super::image_init(job.image, end.m.mem.epoch, None);
+        for (k, &(addr, size, val)) in cut.stable_cells.iter().enumerate() {
+            if cut.fail_stable_cells.contains(&k) {
+                continue;
+            }
+            let c = ctx.read_world(&end.cx.mem.world, addr, size, &mut c_init);
+            let m = ctx.read_world(&end.m.mem.world, addr, size, &mut m_init);
+            if !holds(ctx, c, val) || !holds(ctx, m, val) {
+                cut.fail_stable_cells.insert(k);
+            }
+        }
         let held = cut.held.clone();
         let mut failed = None;
         let r = compare_world_besides(
@@ -7559,6 +7615,10 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 ctx.mark_young(v);
             }
             ctx.mem_write(&mut m_mem, a, s, v);
+        }
+        for &(addr, size, val) in &cut.stable_cells {
+            ctx.mem_write(&mut c_mem, addr, size, val);
+            ctx.mem_write(&mut m_mem, addr, size, val);
         }
     }
     // Objects of dynamic size: the source's object is that of the explored arrival, the
@@ -9797,6 +9857,7 @@ fn rounds(
                     ('o', c.fail_old.len()),
                     ('p', usize::from(c.fail_pred)),
                     ('w', usize::from(c.fail_world)),
+                    ('s', c.fail_stable_cells.len()),
                     ('g', usize::from(c.grew)),
                 ] {
                     if n > 0 {
@@ -9888,6 +9949,10 @@ fn rounds(
                     k += 1;
                     !dead.contains(&(k - 1))
                 });
+                changed = true;
+            }
+            for k in std::mem::take(&mut cut.fail_stable_cells).into_iter().rev() {
+                cut.stable_cells.remove(k);
                 changed = true;
             }
             let dead = std::mem::take(&mut cut.fail_facts);
@@ -11068,6 +11133,9 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
     }
     for v in &cut.vfacts {
         eprintln!("  vfact {v:?}");
+    }
+    for &(addr, size, val) in &cut.stable_cells {
+        eprintln!("  stable cell {}:{size} = {}", ctx.tm.show(addr), ctx.tm.show(val));
     }
     if std::env::var_os("CVERIF_DEBUG_FACTS").is_some() {
         for (k, (e, w, _)) in cut.facts.iter().enumerate() {

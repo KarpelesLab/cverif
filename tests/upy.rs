@@ -869,6 +869,26 @@ fn dead_locals_free_their_storage() {
     }
 }
 
+/// The compiler folds a comparison of a field whose value survives a loop that
+/// updates another field. The loop proof needs to retain the stored pointer.
+#[test]
+fn stable_world_cells_in_loop_proofs() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "stable_loop_cells.c";
+    let original = GCC_M4.compile(file, "-Os");
+    let r = check(&original, &[file], budget());
+    assert_eq!(*status(&r, "set_and_check"), Status::Proved, "{}", describe(&r));
+    let changed = GCC_M4.compile_with(file, "-Os", "MUTANT=1");
+    let r = check(&changed, &[file], budget());
+    assert!(
+        matches!(status(&r, "set_and_check"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// A loop after a store through a pointer argument: in every round, the pointer is still apart
 /// from what the loop reads where the code before the loop showed it to be (`loops::
 /// input_facts`), and a binary that differs where it is not is still a difference.
