@@ -539,8 +539,8 @@ struct Job<'a> {
     /// and how many events the binary has matched: says which callee to follow instead
     /// when the comparison fails.
     trace: std::cell::RefCell<(Vec<Option<u32>>, usize)>,
-    /// An opaque function the binary called where the source calls something else or nothing
-    /// (a loop back to the function's own entry, a callee inlined in the source's callee).
+    /// An opaque function to follow after an unexpected call or a difference in an argument
+    /// computed across an earlier call (see `argument_culprit`).
     stray: std::cell::Cell<Option<u32>>,
     /// A routine a call was taken for the source's division by (see `division_call`) whose
     /// code is proved to return the quotient but not the remainder: a difference found is
@@ -3773,6 +3773,30 @@ fn called_private(job: &Job, ev: &Event) -> Option<u32> {
         .then_some(f as u32)
 }
 
+/// Prefer following the call that could have changed a local if the source reloads it for
+/// a later argument and the binary uses the value from before that call. GCC can keep the
+/// value across a helper that updates other fields. This only chooses a retry. Following
+/// the helper still requires both sides to agree on its effects and on the later argument.
+fn argument_culprit(ctx: &Ctx, job: &Job, earlier: &[Event], expect: T, got: T) -> Option<u32> {
+    earlier.iter().rev().find_map(|call| {
+        let &fid = job.opaque_names.get(&call.name)?;
+        if !job.prog.funcs[fid as usize].is_static {
+            return None;
+        }
+        let changed = call.escaped.iter().any(|obj| {
+            obj.post.iter().any(|&(off, size, after)| {
+                ctx.mentions(expect, after)
+                    && !ctx.mentions(got, after)
+                    && obj
+                        .pre
+                        .iter()
+                        .any(|&(o, s, before)| o == off && s == size && before.is_some_and(|v| ctx.mentions(got, v)))
+            })
+        });
+        changed.then_some(fid)
+    })
+}
+
 fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut Machine, ev: &Event, k: usize) -> R<()> {
     let sp = m.regs[13];
     esc.sp = Some(sp);
@@ -3830,12 +3854,19 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             }
             None => (expect, got),
         };
-        if float_arg(ctx, ev, i) && ctx.tm.width(expect) == ctx.tm.width(val) {
+        let checked = if float_arg(ctx, ev, i) && ctx.tm.width(expect) == ctx.tm.width(val) {
             // A floating-point argument: which NaN is passed is left open.
-            prove_eq_as(ctx, expect, got, &what, true)?;
+            prove_eq_as(ctx, expect, got, &what, true)
         } else {
-            match_value(ctx, job, cx, esc, ev, (expect, got), &what)?;
+            match_value(ctx, job, cx, esc, ev, (expect, got), &what)
+        };
+        if matches!(checked, Err(Stop::Mismatch(..)))
+            && job.modular
+            && let Some(fid) = argument_culprit(ctx, job, &cx.events[..k], expect, got)
+        {
+            job.stray.set(Some(fid));
         }
+        checked?;
     }
     match_memory(ctx, job, cx, esc, m, ev, k)
 }

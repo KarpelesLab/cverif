@@ -92,3 +92,31 @@ int checked_mul(int a, int b, int *out) {
 int checked_add(unsigned a, int b, short *out) {
     return __builtin_add_overflow(a, b, out) ? -1 : *out;
 }
+
+struct error_state {
+    unsigned error;
+    unsigned line;
+};
+
+void read_error_state(struct error_state *);
+unsigned report_error(unsigned error, unsigned line);
+
+__attribute__((noinline)) static void update_error_line(struct error_state *state, const unsigned *line) {
+    if (state->line == 0) {
+        state->line = *line;
+    }
+}
+
+__attribute__((noinline)) static unsigned format_error(unsigned error, unsigned line) {
+    return report_error(error, line);
+}
+
+unsigned process_error(const unsigned *line) {
+    struct error_state state;
+    read_error_state(&state);
+    if (state.error == 0) {
+        return 0;
+    }
+    update_error_line(&state, line);
+    return format_error(state.error, state.line);
+}

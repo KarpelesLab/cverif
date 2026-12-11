@@ -319,6 +319,23 @@ fn calls_are_compared_as_calls() {
     }
 }
 
+#[test]
+fn retained_field_in_call_argument() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let r = check(&GCC_M4.compile("modular.c", "-Os"), &["modular.c"], budget());
+    let f = r.funcs.iter().find(|f| f.name == "process_error").unwrap();
+    assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+    // GCC can keep `error` across `update_error_line`. The verifier should follow the
+    // helper that updates the structure and still compare `format_error` as a call.
+    assert!(
+        f.modulo.iter().any(|(name, _)| name == "format_error"),
+        "{:?}",
+        f.modulo
+    );
+}
+
 /// Calls of the program's own `strcmp` on constant strings, which the compiler folds: the
 /// binary never calls it, so the source follows it from the start.  A binary that tests
 /// differently, or passes another text, is still a difference.
