@@ -371,6 +371,21 @@ fn empty_prefix_comparison_elided() {
     assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
+/// Pick the body of an inlined loop discovered during induction when its machine
+/// counterpart jumps to the test before its first iteration.
+#[test]
+fn rotated_spacing_loop() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "rotated_spacing.c";
+    let obj = GCC_M4.compile_flag(file, "-Os", "-fno-reorder-blocks");
+    let mut opts = budget();
+    opts.work_limit = 5_000;
+    let r = check(&obj, &[file], opts);
+    assert_eq!(*status(&r, "complete_words"), Status::Proved, "{}", describe(&r));
+}
+
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
 /// on inside it (an inline helper's test for null dropped); one only tested inside the loop
 /// is not, and a binary that stops testing it after some rounds is not proved.

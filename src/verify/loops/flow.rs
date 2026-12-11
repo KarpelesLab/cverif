@@ -25,6 +25,30 @@ const MAX_INSNS: usize = 4096;
 /// Instructions of one strongly connected part of the code examined at most.
 const MAX_PART: usize = 512;
 
+/// Does the test block branch back into `body` on one outcome? This is only used
+/// to rank a cut point after an observed forward entry into the test.
+pub(super) fn branches_to_body(image: &Image, test: u32, body: u32) -> bool {
+    if test <= body || test - body > 32 {
+        return false;
+    }
+    let mut at = test;
+    for _ in 0..4 {
+        let Some(insn) = image
+            .read(at, 4)
+            .or_else(|| image.read(at, 2))
+            .and_then(|b| decode(b, at, false))
+        else {
+            break;
+        };
+        match insn.op {
+            Op::B { cond, target } => return cond != Cond::Al && target == body,
+            Op::Dp { rd: None, .. } => at = at.wrapping_add(u32::from(insn.len)),
+            _ => break,
+        }
+    }
+    false
+}
+
 /// The function's instructions reachable from its entry, each with the instructions it may
 /// go to next (a call goes on after it; a return, or a jump the code does not name, goes
 /// nowhere), and the addresses its branches go to.  None where the code cannot be followed.

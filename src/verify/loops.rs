@@ -8443,13 +8443,28 @@ impl Lazy {
             .collect();
         let first = if whole.is_empty() { &l.cands } else { &whole };
         let taken = |b: usize, pc: u32| (cuts.iter().chain(&self.cuts)).any(|c| c.c_block == b && c.m_pc == pc);
-        let Some((_, pair)) = best_pair(&ex, first, 1, false, &taken) else {
+        let Some((_, original)) = best_pair(&ex, first, 1, false, &taken) else {
             if debug {
                 eprintln!("  no cut point at {block:x}: no address arrived at with the same calls made");
             }
             return false;
         };
-        let (b, pc) = (pair.block, pair.pc);
+        // A rotated machine loop enters by testing at the bottom. The backward
+        // target has already passed that test, so try the source's body there.
+        let rotated = if original.block == l.head
+            && l.cands.get(1) == Some(&l.head)
+            && first.contains(&block)
+            && !taken(block, original.pc)
+            && same_calls(&ex, block, original.pc)
+            && ex.back.contains(&original.pc)
+            && let Some(i) = ex.m.iter().position(|s| s.pc == original.pc).filter(|&i| i > 0)
+            && ex.m[i - 1].nev == ex.m[i].nev
+            && flow::branches_to_body(job.image, ex.m[i - 1].pc, original.pc)
+        {
+            Some(Pair { block, ..original })
+        } else {
+            None
+        };
         let id = cuts.len() + self.cuts.len();
         // What the size limit of objects says about the loop (`size_assumption`), assumed at
         // the start of the step from every cut point of it added here, as the plans' cut
@@ -8469,12 +8484,24 @@ impl Lazy {
             }
             c
         };
-        let Some(cut) = build_cut(ctx, job, chains, &ex, id, pair, &[]).map(sized) else {
+        let Some((pair, cut)) = rotated.into_iter().chain([original]).find_map(|pair| {
+            build_cut(ctx, job, chains, &ex, id, pair, &[])
+                .map(sized)
+                .map(|cut| (pair, cut))
+        }) else {
             if debug {
+                let Pair { block: b, pc, .. } = original;
                 eprintln!("  no cut point at {block:x}: no relation at ({b:x}, {pc:#x})");
             }
             return false;
         };
+        let (b, pc) = (pair.block, pair.pc);
+        if original != pair
+            && chains.alternates.borrow().len() < ALTERNATES
+            && let Some(c) = build_cut(ctx, job, chains, &ex, id, original, &[])
+        {
+            chains.alternates.borrow_mut().push((ctx.seg, sized(c)));
+        }
         if debug {
             eprintln!("  cut point {id} to add at ({b:x}, {pc:#x})");
             show_cut(ctx, &cut);
