@@ -9189,8 +9189,16 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
     }
     out.extend(cuts.iter().skip(fresh.len()).cloned());
     let before = out.len();
-    for c in joined.as_ref()?.iter() {
-        if out.iter().any(|o| o.c_block == c.c_block || o.m_pc == c.m_pc) {
+    let joined = joined.as_ref()?;
+    // A source join can have several machine addresses. Keep all the copies
+    // together, since the source stops at the join whichever way it was entered.
+    let conflicts: HashSet<usize> = joined
+        .iter()
+        .filter(|c| out.iter().any(|o| o.c_block == c.c_block || o.m_pc == c.m_pc))
+        .map(|c| c.c_block)
+        .collect();
+    for c in joined {
+        if conflicts.contains(&c.c_block) {
             continue;
         }
         let mut c = c.clone();
