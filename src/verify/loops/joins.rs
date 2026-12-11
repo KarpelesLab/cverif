@@ -964,6 +964,7 @@ struct Locals {
     derived: BTreeSet<u32>,
     /// Blocks at the head of loops (see `CLoop::cands`).
     heads: HashSet<usize>,
+    body_entries: HashSet<usize>,
     /// Flag words: locals the function sets or clears bits of with a constant (`flags |=
     /// 16`), which alone may be kept in part (`MASKED`).
     flag_words: BTreeSet<u32>,
@@ -1269,7 +1270,7 @@ fn pairs(
 ) -> Vec<(usize, u32, Kept)> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     // (score, source point, addresses)
-    let mut ranked: Vec<(i64, usize, Addresses)> = Vec::new();
+    let mut ranked: Vec<(bool, usize, Addresses)> = Vec::new();
     for &s in c_pts {
         if ctx.check_deadline().is_err() {
             break;
@@ -1312,8 +1313,6 @@ fn pairs(
                 }
             }
             if whole && n > 0 {
-                // With equal sampled arrivals, prefer an address the binary can
-                // branch back to over a straight-line address before the loop.
                 let head_miss = info.heads.contains(&point_parts(s).0) && !back.contains(&a);
                 cheap.push(((-n, head_miss, 16 * progress_sum / n, -held_sum), a, covered));
             }
@@ -1386,11 +1385,14 @@ fn pairs(
             );
         }
         if complete && !chosen.is_empty() {
-            ranked.push((0, s, chosen));
+            let rotated_entry =
+                info.body_entries.contains(&point_parts(s).0) && chosen.iter().any(|(pc, _)| back.contains(pc));
+            ranked.push((!rotated_entry, s, chosen));
         }
     }
     // One point per address, and the order of arrivals the same on both sides on every path.
     let mut chosen: Vec<(usize, u32, Kept)> = Vec::new();
+    ranked.sort_by_key(|&(after, _, _)| after);
     for (_, s, addrs) in ranked {
         if chosen.iter().any(|c| addrs.iter().any(|a| a.0 == c.1)) {
             continue;
@@ -1666,7 +1668,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
 /// Try to prove the function with cut points at joins.  Err: no proof.
 pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
     let saved = (ctx.limits, ctx.seg);
-    let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts));
+    let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts, &[]));
     ctx.limits = saved.0;
     ctx.seg = saved.1;
     ctx.decisions.clear();
@@ -1717,6 +1719,10 @@ pub(super) fn join_cuts(
         plain,
         derived: defs.iter().map(|d| d.0).collect(),
         heads: loops.iter().flat_map(|l| l.cands.iter().copied()).collect(),
+        body_entries: loops
+            .iter()
+            .filter_map(|l| l.cands.first().copied().filter(|&b| b != l.head))
+            .collect(),
         flag_words: flag_words(body),
     };
     let saved = (ctx.limits, ctx.seg);
@@ -1743,6 +1749,14 @@ pub(super) fn join_cuts(
         let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts, &back);
         if let Some((blocks, _)) = inside {
             chosen.retain(|&(s, _, _)| blocks.contains(&point_parts(s).0));
+            let targets = flow::join_targets(job.image, range);
+            if !targets.is_empty() {
+                let ignored: HashSet<usize> = chosen
+                    .iter()
+                    .filter_map(|&(s, a, _)| (!targets.contains(&a)).then_some(s))
+                    .collect();
+                chosen.retain(|&(s, _, _)| !ignored.contains(&s));
+            }
         }
         if let Ok(only) = std::env::var("CVERIF_DEBUG_JOIN_ONLY") {
             chosen.retain(|c| {
@@ -1896,7 +1910,13 @@ struct SegResult {
 ///
 /// A pair of cut points the two sides do not arrive at together (one side stops at it where the
 /// other goes on, or stops at another) was a wrong guess: the attempt starts again without it.
-pub(super) fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -> Result<Proof, Failure> {
+pub(super) fn attempt(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    mut cuts: Vec<Cut>,
+    chains: &[Vec<Site>],
+) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     // Segments whose failure has cost a cut point already: (source point, address).
     let mut blamed: Vec<(usize, u32)> = Vec::new();
@@ -1904,13 +1924,12 @@ pub(super) fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -
     let mut missed: Vec<(usize, u32)> = Vec::new();
     loop {
         let fresh = cuts.clone();
-        let mut step = false;
-        let mut miss = (None, None);
-        let mut from: Option<(usize, u32)> = None;
-        let e = match attempt_dirty(ctx, job, pre, &mut cuts, &mut step, &mut miss, &mut from) {
+        let mut failed = FailedSegment::default();
+        let e = match attempt_dirty(ctx, job, pre, &mut cuts, chains, &mut failed) {
             Ok(proof) => return Ok(proof),
             Err(e) => e,
         };
+        let FailedSegment { step, miss, from } = failed;
         // The pair the two sides did not arrive at together; once the segment from one cut
         // point has failed that way several times, that cut point (its relation may be what
         // lets the two sides go different ways).
@@ -1958,9 +1977,6 @@ pub(super) fn attempt(ctx: &mut Ctx, job: &Job, pre: &[T], mut cuts: Vec<Cut>) -
                 if cuts.is_empty() {
                     return Err(Failure::of(&e, step, &cuts));
                 }
-                for (id, c) in cuts.iter_mut().enumerate() {
-                    c.id = id;
-                }
             }
             _ => return Err(Failure::of(&e, step, &cuts)),
         }
@@ -1979,14 +1995,20 @@ fn settle(c: &mut Cut) {
     c.grew = false;
 }
 
+#[derive(Default)]
+struct FailedSegment {
+    step: bool,
+    miss: (Option<usize>, Option<u32>),
+    from: Option<(usize, u32)>,
+}
+
 fn attempt_dirty(
     ctx: &mut Ctx,
     job: &Job,
     pre: &[T],
     cuts: &mut [Cut],
-    step: &mut bool,
-    miss: &mut (Option<usize>, Option<u32>),
-    from: &mut Option<(usize, u32)>,
+    chains: &[Vec<Site>],
+    failed: &mut FailedSegment,
 ) -> R<Proof> {
     let blocks: Vec<usize> = cuts.iter().map(|c| c.c_block).collect();
     let pcs: Vec<u32> = cuts.iter().map(|c| c.m_pc).collect();
@@ -2006,9 +2028,11 @@ fn attempt_dirty(
             ));
         }
         let start = s.checked_sub(1);
-        *from = start.map(|j| (cuts[j].c_block, cuts[j].m_pc));
-        ctx.seg = s as u32;
-        *step = start.is_some();
+        failed.from = start.map(|j| (cuts[j].c_block, cuts[j].m_pc));
+        // Cuts discovered from a step can refer to that step's numbered
+        // symbols. Keep the numbers when a different cut is discarded.
+        ctx.seg = start.map_or(0, |j| (cuts[j].id + 1) as u32);
+        failed.step = start.is_some();
         // (with nothing known but what every path starts with, see `loops::attempt_in`)
         if start.is_some() {
             ctx.restart(pre);
@@ -2017,18 +2041,19 @@ fn attempt_dirty(
             Some(j) => Some(start_state(ctx, job, &cuts[j]).ok_or_else(|| fail("no start state"))?),
             None => None,
         };
-        // (points of the function itself: every condition is on its locals, activation 0)
+        // Conditions of the current block refer to its innermost activation.
         let mut exprs: Vec<(Expr, bool, usize)> = Vec::new();
         if let Some(j) = start {
+            let inner = cuts[j].frames.len() - 1;
             if cuts[j].pred.is_some() {
-                exprs.extend(cuts[j].pred_exprs.iter().map(|(e, w)| (e.clone(), *w, 0)));
+                exprs.extend(cuts[j].pred_exprs.iter().map(|(e, w)| (e.clone(), *w, inner)));
             }
             exprs.extend(cuts[j].facts.iter().cloned());
-            exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, 0)));
+            exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, inner)));
         }
         let mut res = SegResult::default();
         ctx.decisions.clear();
-        ctx.limits.max_depth = 24;
+        ctx.limits.max_depth = 40;
         // Constant time: a segment from a cut point starts from an arbitrary state of its
         // relation, as a loop step does (`loops::ct_step`): its unknowns secret where an
         // arrival showed they may be, and what the arrivals took as secret.  Its failures are
@@ -2048,7 +2073,7 @@ fn attempt_dirty(
                 init: init.as_ref(),
                 assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
                 c_cuts: &blocks,
-                chains: &[],
+                chains,
                 m_cuts: &pcs,
                 // (cut points at joins count every arrival)
                 m_from: &[],
@@ -2101,7 +2126,7 @@ fn attempt_dirty(
                                 }
                                 continue;
                             }
-                            *miss = (Some(b), Some(pc));
+                            failed.miss = (Some(b), Some(pc));
                             return Err(fail("the two sides arrive at different loops"));
                         };
                         match arrive(ctx, job, &mut cuts[k], &mut end) {
@@ -2127,12 +2152,12 @@ fn attempt_dirty(
                     res.miss.get_or_insert(job.cut_miss.get());
                 }
                 Err(e @ Stop::Unsupported(_)) if job.cut_miss.get() != (None, None) => {
-                    *miss = job.cut_miss.get();
+                    failed.miss = job.cut_miss.get();
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!(
                             "join segment from {:?}: {e:?} at {:?}",
                             start.map(|j| (point_parts(cuts[j].c_block), cuts[j].m_pc)),
-                            miss
+                            failed.miss
                         );
                         if let Some(j) = start {
                             for (i, l) in cuts[j].m_locs.iter().enumerate() {
@@ -2153,6 +2178,12 @@ fn attempt_dirty(
                     }
                     res.failed.get_or_insert(e);
                 }
+                // More incoming paths may still refute a relation or a pairing
+                // that led to the truncated step.
+                Err(e @ Stop::Truncated(_)) if start.is_some() && ctx.check_deadline().is_ok() => {
+                    res.failed.get_or_insert(e);
+                    break;
+                }
                 Err(e) => return Err(e),
             }
             if res.paths > MAX_SEGMENT_PATHS {
@@ -2162,7 +2193,12 @@ fn attempt_dirty(
                         start.map(|j| (point_parts(cuts[j].c_block), cuts[j].m_pc))
                     );
                 }
-                return Err(Stop::Truncated("too many paths through a loop body".into()));
+                let e = Stop::Truncated("too many paths through a loop body".into());
+                if start.is_none() {
+                    return Err(e);
+                }
+                res.failed.get_or_insert(e);
+                break;
             }
             if !ctx.next_path() {
                 break;
@@ -2310,7 +2346,7 @@ fn attempt_dirty(
             // (The segment from this cut point fails from its relation: without the cut,
             // the paths through it are those of the segment before.)
             if s > 0 {
-                (*miss, *from) = match r.miss {
+                (failed.miss, failed.from) = match r.miss {
                     // (A path of the segment on which the two sides went different ways, with
                     // the relations as weak as they get: the pairing is wrong.)
                     Some(m) => (m, Some((cuts[s - 1].c_block, cuts[s - 1].m_pc))),

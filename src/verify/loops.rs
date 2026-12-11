@@ -609,6 +609,8 @@ enum VFact {
     /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
     /// scaled, so that the scaled value is zero exactly where the count is.
     AtMost(VRef, u64),
+    /// A cursor into a read-only object, including its final byte.
+    Within(VRef, u32, u32),
     /// `a + b == c`: a total the binary keeps in two parts that it adds after the loop, where
     /// the source adds them before (`total += pad; while (pad > 0) ...; return total;`, with
     /// the binary keeping the old total and the pad as it was).  Neither part need be related
@@ -715,6 +717,8 @@ struct Chains {
     looping: std::cell::RefCell<Vec<Looping>>,
     /// Whole paths through the loops, reused when sampling joins inside them.
     join_seeds: std::cell::RefCell<Vec<joins::Seed>>,
+    /// Cut candidates inside followed callees guessed on paths from the entry.
+    entry_cuts: std::cell::RefCell<Vec<Cut>>,
     /// Cut points at the joins inside the function's own loops, with their relations, once
     /// an attempt has needed them (see `attempt`); empty if none could be set up.
     joined: std::cell::RefCell<Option<Vec<Cut>>>,
@@ -765,6 +769,7 @@ impl Chains {
             range: Code::default(),
             looping: Default::default(),
             join_seeds: Default::default(),
+            entry_cuts: Default::default(),
             joined: Default::default(),
             crowded: Default::default(),
             alternates: Default::default(),
@@ -4089,6 +4094,32 @@ fn build_cut_in(
     }
     // Values at the first and second arrival.
     let cv1: Vec<T> = c_locs.iter().map(|l| c_read(ctx, job, &c1.mem, l.place)).collect();
+    // A cursor sampled in a read-only object may move within that object. Keep
+    // those bounds and consider a fixed offset to the binary's cursor.
+    let rom_cursors: Vec<Option<(u32, u32)>> = c_locs
+        .iter()
+        .zip(&cv1)
+        .map(|(l, &v)| {
+            let Place::Mem { base, off: 0, size: 4 } = l.place else {
+                return None;
+            };
+            let &(frame, local) = named.get(&base)?;
+            if !p.is_ptr(p.funcs[frames[frame].fid as usize].locals[local].ty) {
+                return None;
+            }
+            let addr = ctx.tm.as_const(v)? as u32;
+            let i = job.env.rom_ranges.partition_point(|&(a, _)| a <= addr);
+            if i == 0 || addr >= job.env.rom_ranges[i - 1].1 {
+                return None;
+            }
+            job.env
+                .rom
+                .iter()
+                .filter(|(a, bytes)| addr.wrapping_sub(*a) < bytes.len() as u32)
+                .min_by_key(|(_, bytes)| bytes.len())
+                .map(|(start, bytes)| (*start, bytes.len() as u32))
+        })
+        .collect();
     let mv1: Vec<T> = m_locs
         .iter()
         .map(|l| m_read(ctx, job, (&m1.regs, &m1.fregs), &m1.mem, l.place))
@@ -4846,9 +4877,12 @@ fn build_cut_in(
         // Guessed from one arrival only (a copy of a loop head, see `Lazy::add_copy`): a
         // source variable plus a small constant, as a pointer the binary has not moved yet
         // where the source has (`s += 2; s++` done by one add at the next copy's top).
-        if cv2.is_none() && w == 32 && ctx.tm.as_const(mv1[i]).is_none() {
+        if cv2.is_none() && w == 32 {
+            let machine_constant = ctx.tm.as_const(mv1[i]).is_some();
             for (j, &c) in cv1.iter().enumerate() {
-                if ctx.tm.width(c) != 32 || ctx.tm.as_const(c).is_some() {
+                if ctx.tm.width(c) != 32
+                    || (machine_constant || ctx.tm.as_const(c).is_some()) && rom_cursors[j].is_none()
+                {
                     continue;
                 }
                 if let Some(d) = ctx.tm.const_diff(mv1[i], c)
@@ -5204,6 +5238,11 @@ fn build_cut_in(
         }
         _ => Vec::new(),
     };
+    for (i, bounds) in rom_cursors.iter().enumerate() {
+        if let Some((start, len)) = *bounds {
+            vfacts.push(VFact::Within(VRef::C(i), start, len));
+        }
+    }
     // (Elsewhere, the low bits of a source variable that goes up or down by a multiple of a
     // power of two, the same at both arrivals: an index going two at a time, `for (i = 1; i
     // + 1 < n; i += 2)`, which the binary compares for equality with the last value it takes,
@@ -5480,7 +5519,7 @@ fn build_cut_in(
             }
         }
     }
-    Some(Cut {
+    let cut = Cut {
         id,
         c_block,
         frames: frames.clone(),
@@ -5541,7 +5580,16 @@ fn build_cut_in(
         ct_fail_world: false,
         ct_seen: crate::ct::Secrets::default(),
         ct_start: crate::ct::Secrets::default(),
-    })
+    };
+    if job.joins && ctx.seg == 0 && cut_chain(c_block) != 0 {
+        let mut entries = chains.entry_cuts.borrow_mut();
+        if let Some(old) = entries.iter_mut().find(|c| c.c_block == c_block && c.m_pc == m_pc) {
+            *old = cut.clone();
+        } else if entries.len() < 24 {
+            entries.push(cut.clone());
+        }
+    }
+    Some(cut)
 }
 
 /// The arrivals of the source at `block` that correspond to the first two arrivals of the
@@ -5646,6 +5694,12 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
         VFact::AtMost(a, k) => {
             let k = ctx.tm.konst(32, k);
             ctx.tm.ule(val(a), k)
+        }
+        VFact::Within(a, start, len) => {
+            let start = ctx.tm.konst(32, u64::from(start));
+            let len = ctx.tm.konst(32, u64::from(len));
+            let offset = ctx.tm.sub(val(a), start);
+            ctx.tm.ult(offset, len)
         }
         VFact::NonZero(a) => {
             let zero = ctx.tm.konst(32, 0);
@@ -9136,14 +9190,14 @@ fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<P
         let Some(mut more) = inner(ctx, job, chains, pre, &fresh, &cuts) else {
             continue;
         };
+        let mut joined = more.clone();
+        align_inner_loop_heads(job, chains, &mut joined, cuts.len());
         let mut step = false;
-        // The join solver stops at first arrivals and may discard and renumber cuts.
-        // Only use it with ordinary cuts guessed from entry paths. Relations guessed
-        // from loop steps can refer to the numbered state of their predecessor.
+        // The join solver stops at first arrivals. Use the loop solver for computations
+        // that require other stopping rules, including peeled or unrolled loops.
         let mut addresses = HashSet::new();
-        let simple = more.iter().all(|c| {
+        let simple = joined.iter().all(|c| {
             addresses.insert(c.m_pc)
-                && cut_chain(c.c_block) == 0
                 && c.m_from.is_empty()
                 && !c.retired
                 && !c.finish
@@ -9151,8 +9205,8 @@ fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<P
                 && c.ratio == 1
                 && !c.sync
         });
-        if simple && cuts.len() == fresh.len() {
-            match joins::attempt(ctx, job, pre, more.clone()) {
+        if simple {
+            match joins::attempt(ctx, job, pre, joined, &chains.sites) {
                 Ok(proof) => {
                     ctx.limits = saved.0;
                     ctx.seg = saved.1;
@@ -9188,6 +9242,58 @@ fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<P
     ctx.seg = saved.1;
     ctx.decisions.clear();
     Err(worst)
+}
+
+/// Refine guesses about where the binary actually returns to a loop. A backward
+/// branch that enters a block for the first time can be a branch into shared code.
+fn align_inner_loop_heads(job: &Job, chains: &Chains, cuts: &mut Vec<Cut>, existing: usize) {
+    let headers = flow::loop_headers(job.image, chains.range);
+    if headers.is_empty() {
+        return;
+    }
+    let mut loops = HashMap::new();
+    for c in cuts.iter() {
+        if let Some((_, body)) = chains.body(job.prog, c.c_block) {
+            loops.entry(cut_chain(c.c_block)).or_insert_with(|| c_loops(body));
+        }
+    }
+    let enclosing = |block: usize| {
+        loops
+            .get(&cut_chain(block))?
+            .iter()
+            .filter(|l| l.inside.contains(&(block & BLOCK_MASK)))
+            .min_by_key(|l| l.inside.len())
+    };
+    let entries = chains.entry_cuts.borrow();
+    for old in cuts.iter_mut() {
+        let chain = cut_chain(old.c_block);
+        if chain == 0 || headers.contains(&old.m_pc) {
+            continue;
+        }
+        if let Some(l) = enclosing(old.c_block)
+            && let Some(c) = entries.iter().find(|c| {
+                headers.contains(&c.m_pc) && cut_chain(c.c_block) == chain && (c.c_block & BLOCK_MASK) == l.head
+            })
+        {
+            let id = old.id;
+            *old = c.clone();
+            old.id = id;
+        }
+    }
+    let on_loop: HashSet<usize> = cuts
+        .iter()
+        .filter(|c| headers.contains(&c.m_pc))
+        .map(|c| c.c_block)
+        .collect();
+    cuts.retain(|c| {
+        c.id >= existing
+            || headers.contains(&c.m_pc)
+            || !enclosing(c.c_block).is_some_and(|l| {
+                on_loop
+                    .iter()
+                    .any(|&b| cut_chain(b) == cut_chain(c.c_block) && l.cands.contains(&(b & BLOCK_MASK)))
+            })
+    });
 }
 
 /// The cut points of an attempt (`fresh`, as it started, and `cuts`, as it ended, with the
@@ -12185,9 +12291,8 @@ fn prove_loops(
                             starved = Some((fresh, capped));
                         }
                         let crowded = e.code == "body-too-large";
-                        let wide = crowded && e.detail.contains("too many paths");
                         note(e, &mut worst);
-                        if job.joins && wide && !tried_inner && !chains.crowded.borrow().is_empty() {
+                        if job.joins && crowded && !tried_inner && !chains.crowded.borrow().is_empty() {
                             tried_inner = true;
                             let left = ctx.work_limit.saturating_sub(ctx.work());
                             allow(ctx, false);

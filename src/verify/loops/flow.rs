@@ -68,6 +68,56 @@ pub(super) fn enters_from_outside(image: &Image, range: Code, from: u32, to: u32
     false
 }
 
+/// Targets of backward branches whose instructions are reachable only through
+/// the target. This separates loop entries from shared blocks laid out earlier.
+pub(super) fn loop_headers(image: &Image, range: Code) -> BTreeSet<u32> {
+    let Some((g, _)) = graph(image, range, true) else {
+        return BTreeSet::new();
+    };
+    let mut back = BTreeMap::<u32, Vec<u32>>::new();
+    for (&from, next) in &g {
+        for &to in next.iter().filter(|&&to| to <= from && g.contains_key(&to)) {
+            back.entry(to).or_default().push(from);
+        }
+    }
+    back.into_iter()
+        .filter_map(|(to, from)| {
+            let mut seen = BTreeSet::from([to]);
+            let mut work = vec![range.start()];
+            while let Some(a) = work.pop() {
+                if seen.insert(a) {
+                    work.extend(g.get(&a).into_iter().flatten().copied());
+                }
+            }
+            from.iter().any(|a| !seen.contains(a)).then_some(to)
+        })
+        .collect()
+}
+
+/// Addresses where machine paths meet or resume after a call.
+pub(super) fn join_targets(image: &Image, range: Code) -> BTreeSet<u32> {
+    let Some((g, _)) = graph(image, range, true) else {
+        return BTreeSet::new();
+    };
+    let mut counts = BTreeMap::<u32, usize>::new();
+    let mut targets = BTreeSet::new();
+    for (&a, edges) in &g {
+        if image
+            .read(a, 4)
+            .or_else(|| image.read(a, 2))
+            .and_then(|b| decode(b, a, false))
+            .is_some_and(|i| matches!(i.op, Op::Bl { .. } | Op::Blx { .. }))
+        {
+            targets.extend(edges.iter().copied());
+        }
+        for &to in edges {
+            *counts.entry(to).or_default() += 1;
+        }
+    }
+    targets.extend(counts.into_iter().filter_map(|(to, count)| (count > 1).then_some(to)));
+    targets
+}
+
 /// The function's instructions reachable from its entry, each with the instructions it may
 /// go to next (a call goes on after it; a return, or a jump the code does not name, goes
 /// nowhere), and the addresses its branches go to.  None where the code cannot be followed.
