@@ -869,6 +869,25 @@ fn dead_locals_free_their_storage() {
     }
 }
 
+/// A loop over a suffix has an object-size bound on its iteration count.
+#[test]
+fn relative_loop_array_bounds() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "relative_loop_bounds.c";
+    let original = GCC_M4.compile(file, "-O2");
+    let r = check(&original, &[file], budget());
+    assert_eq!(*status(&r, "suffix_sum"), Status::Proved, "{}", describe(&r));
+    let changed = GCC_M4.compile_with(file, "-O2", "MUTANT=1");
+    let r = check(&changed, &[file], budget());
+    assert!(
+        matches!(status(&r, "suffix_sum"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// The compiler folds a comparison of a field whose value survives a loop that
 /// updates another field. The loop proof needs to retain the stored pointer.
 #[test]

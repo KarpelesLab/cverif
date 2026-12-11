@@ -10112,6 +10112,11 @@ fn rounds(
 /// rely on a bound when they replace the test `i < n` by a comparison of a walking pointer
 /// with an end pointer, which is the same test only if `n * size` does not wrap: where
 /// this bound does not show it, such a loop is not proved.
+///
+/// A straight-line body that accesses an element at an index of the form
+/// `i + offset` or `offset - i` through an unchanged pointer also gives a
+/// bound. The remaining iterations access distinct elements in one object,
+/// so `(n - i) * size` must fit even when `n * size` need not fit.
 fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> {
     use crate::c::ast::OpKind;
     let Term::Br(cond, t, e) = &body.blocks[l.head].term else {
@@ -10270,10 +10275,18 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     let mut seen: HashSet<(usize, usize, Option<u32>, Option<u32>)> = HashSet::new();
     let at_head = per.get(&head).copied().unwrap_or((0, None, None));
     let mut work = vec![(*t, at_head.0, at_head.1, at_head.2)];
+    let mut uses_relative = false;
     while let Some((k, steps, size, dsize)) = work.pop() {
         if k == head {
             // (back at the head: one way round)
-            let z = size?;
+            let (z, dsize) = match size {
+                Some(z) => (z, dsize),
+                None => {
+                    let z = relative_access(p, body, l, i)?;
+                    uses_relative = true;
+                    (z, Some(z))
+                }
+            };
             if steps != 1 {
                 return None;
             }
@@ -10338,8 +10351,132 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         loc: b.loc,
     };
     let done = with(EK::Bin(BinOp::Le, b.clone(), a.clone()));
-    let small = with(EK::Bin(BinOp::Le, b.clone(), Box::new(limit)));
+    let count = if uses_relative {
+        Box::new(Expr {
+            kind: EK::Bin(BinOp::Sub, b.clone(), a.clone()),
+            ty: b.ty,
+            loc: cond.loc,
+        })
+    } else {
+        b.clone()
+    };
+    let small = with(EK::Bin(BinOp::Le, count, Box::new(limit)));
     Some((with(EK::Bin(BinOp::Or, Box::new(done), Box::new(small))), true))
+}
+
+/// The size of an element accessed on every iteration at a fixed base and an
+/// index with exactly one occurrence of the induction variable as an addend or
+/// subtrahend. The body must follow a single sequence, so the same access
+/// executes before or after the increment on every iteration.
+fn relative_access(p: &Program, body: &Body, l: &CLoop, index: u32) -> Option<u32> {
+    fn local(e: &Expr) -> Option<u32> {
+        match e.kind {
+            EK::Local(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn changes(e: &Expr, in_loop: bool, changed: &mut HashSet<u32>) {
+        let v = match &e.kind {
+            EK::Addr(v) => local(v),
+            EK::Assign(v, _) | EK::AssignOp(v, _, _) if in_loop => local(v),
+            _ => None,
+        };
+        changed.extend(v);
+        for child in e.children() {
+            changes(child, in_loop, changed);
+        }
+    }
+    fn depends(p: &Program, e: &Expr, index: u32, changed: &HashSet<u32>) -> Option<bool> {
+        if p.bits(e.ty) != 32 || !p.is_integer(e.ty) {
+            return None;
+        }
+        match &e.kind {
+            EK::Const(_) => Some(false),
+            EK::Cast(v) => depends(p, v, index, changed),
+            EK::Load(v) if !p.is_volatile(v.ty) => {
+                let v = local(v)?;
+                if v == index {
+                    Some(true)
+                } else {
+                    (!changed.contains(&v)).then_some(false)
+                }
+            }
+            EK::Bin(BinOp::Add | BinOp::Sub, a, b) => {
+                let a = depends(p, a, index, changed)?;
+                let b = depends(p, b, index, changed)?;
+                (!(a && b)).then_some(a || b)
+            }
+            _ => None,
+        }
+    }
+    fn accessed(p: &Program, e: &Expr, index: u32, changed: &HashSet<u32>) -> Option<u32> {
+        if let EK::Load(x) | EK::Assign(x, _) | EK::AssignOp(x, _, _) = &e.kind
+            && let EK::Deref(a) = &x.kind
+            && let EK::PtrAdd(base, offset, size) = &a.kind
+            && let EK::Load(v) = &base.kind
+            && let Some(base) = local(v)
+            && !p.is_volatile(v.ty)
+            && !changed.contains(&base)
+            && p.size_of(x.ty) == Some(*size)
+            && depends(p, offset, index, changed) == Some(true)
+        {
+            return Some(*size);
+        }
+        match &e.kind {
+            EK::LogAnd(a, _) | EK::LogOr(a, _) | EK::Cond(a, _, _) => accessed(p, a, index, changed),
+            _ => e
+                .children()
+                .into_iter()
+                .filter_map(|c| accessed(p, c, index, changed))
+                .max(),
+        }
+    }
+
+    let head = &body.blocks[l.head];
+    if !head.ops.is_empty()
+        || body.blocks.iter().enumerate().any(|(at, b)| {
+            !l.inside.contains(&at) && successors(&b.term).iter().any(|t| *t != l.head && l.inside.contains(t))
+        })
+    {
+        return None;
+    }
+    let Term::Br(_, mut at, _) = head.term else {
+        return None;
+    };
+    let mut path = Vec::new();
+    while at != l.head {
+        if path.contains(&at) || !l.inside.contains(&at) {
+            return None;
+        }
+        path.push(at);
+        let Term::Jump(next) = body.blocks[at].term else {
+            return None;
+        };
+        at = next;
+    }
+    let mut changed = HashSet::new();
+    for (at, block) in body.blocks.iter().enumerate() {
+        let in_loop = l.inside.contains(&at);
+        for op in &block.ops {
+            if let crate::c::ast::OpKind::Init { var, .. } = &op.kind
+                && in_loop
+            {
+                changed.insert(*var);
+            }
+        }
+        for op in 0..=block.ops.len() {
+            for e in crate::c::exec::op_exprs(block, op) {
+                changes(e, in_loop, &mut changed);
+            }
+        }
+    }
+    path.into_iter()
+        .flat_map(|at| {
+            let block = &body.blocks[at];
+            (0..block.ops.len()).flat_map(|op| crate::c::exec::op_exprs(block, op))
+        })
+        .filter_map(|e| accessed(p, e, index, &changed))
+        .max()
 }
 
 /// Whether the blocks of loop `l` other than its head, entered at `from`, have a cycle of
