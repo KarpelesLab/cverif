@@ -460,6 +460,13 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 .flat_map(|x| x.split_whitespace())
                 .collect();
         } else {
+            // `nm -A` puts the file before the address in BSD format and before the
+            // name in POSIX format, separated by a colon.
+            let first_end = line.find(char::is_whitespace).unwrap_or(line.len());
+            let line = match line[..first_end].rsplit_once(':') {
+                Some((_, first)) => line[first_end - first.len()..].trim_start(),
+                None => line,
+            };
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() < 2
                 || line.ends_with(':')
@@ -469,39 +476,38 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 continue; // headings of multi-file listings
             }
             let one = |s: &str| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '?' || c == '-');
-            if one(f[0]) {
-                // BSD line of an undefined symbol: "U name"
-                if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
-                    return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
-                }
-                continue;
-            }
-            if hex(f[0]).is_some() && f.len() >= 3 && (one(f[1]) || (hex(f[1]).is_some() && f.len() >= 4 && one(f[2])))
+            // POSIX prints unpadded values. A short hex-looking name such as `a` can
+            // otherwise look like the address of a BSD entry.
+            let posix_addr = f.get(2).and_then(|s| hex(s)).filter(|_| one(f[1]));
+            if let Some(a) = hex(f[0])
+                && f.len() >= 3
+                && (one(f[1]) || (hex(f[1]).is_some() && f.len() >= 4 && one(f[2])))
+                && (posix_addr.is_none() || f[0].len() >= 8)
             {
                 // BSD: address [size] type name
                 let sized = !one(f[1]);
-                addr = hex(f[0]).unwrap();
+                addr = a;
                 size = if sized { hex(f[1]).unwrap() } else { 0 };
                 class = f[1 + sized as usize].chars().next().unwrap();
                 name = f[2 + sized as usize];
                 marks = f[3 + sized as usize..].to_vec();
-            } else if one(f[1]) {
-                // POSIX: name type [value [size]]
-                let Some(a) = f.get(2).and_then(|v| hex(v)) else {
-                    if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
-                        return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
-                    }
-                    continue;
-                };
+            } else if let Some(a) = posix_addr {
+                // POSIX: name type value [size]
                 (name, class, addr) = (f[0], f[1].chars().next().unwrap(), a);
                 let sized = f.get(3).and_then(|v| hex(v));
                 size = sized.unwrap_or(0);
                 marks = f[3 + sized.is_some() as usize..].to_vec();
+            } else if one(f[0]) || one(f[1]) {
+                // An undefined symbol: "U name" (BSD) or "name U" (POSIX).
+                if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
+                    return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
+                }
+                continue;
             } else {
                 return Err(bad());
             }
         }
-        // `nm -A` prefixes the file name.
+        // System V `nm -A` prefixes the symbol's name.
         let name = name.rsplit(':').next().unwrap_or(name);
         let tags = Tag::parse_words(&marks, ln + 1)?;
         if name.is_empty() || name.starts_with('$') {
@@ -722,7 +728,8 @@ pub fn parse_map(text: &str) -> SymInfo {
     // come from the section name when there is one section per function or object.
     let mut extra = Vec::new();
     for c in info.contributions.iter().filter(|c| !c.object.is_empty()) {
-        let (start, end) = (c.addr, c.addr + c.size);
+        let start = c.addr;
+        let Some(end) = start.checked_add(c.size) else { continue };
         let mut inside: Vec<usize> = (0..info.symbols.len())
             .filter(|&i| {
                 let s = &info.symbols[i];
@@ -788,31 +795,58 @@ const BSS_SYMBOLS: &[(&str, &str)] = &[
 ];
 
 /// Build an image from memory contents and the layout information of a symbol table / map.
-pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image, String> {
+pub fn build_image(mut regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image, String> {
+    regions.retain(|(_, data)| !data.is_empty());
+    regions.sort_by_key(|r| r.0);
+    let mut end = 0;
+    for (base, data) in &regions {
+        if *base < end {
+            return Err(format!("memory images overlap at {base:#x}"));
+        }
+        end = u32::try_from(data.len())
+            .ok()
+            .and_then(|len| base.checked_add(len))
+            .ok_or_else(|| format!("memory image at {base:#x} has no representable 32-bit end address"))?;
+    }
+    for s in &info.symbols {
+        if s.kind != SymKind::Other && s.addr.checked_add(s.size).is_none() {
+            return Err(format!("symbol {} has no representable 32-bit end address", s.name));
+        }
+    }
     let mut img = Image::default();
     let sym = |name: &str| info.symbols.iter().find(|s| s.name == name).map(|s| s.addr);
     // Ranges of the input files that are accounted for by a segment.
     let mut used: Vec<(u32, u32)> = Vec::new();
     if !info.contributions.is_empty() {
         // A link map: one segment per run of contributions of the same kind in an output section.
-        let load_of = |section: &str, addr: u32| -> Option<u32> {
-            let s = info
+        let load_of = |section: &str, addr: u32| -> Result<Option<u32>, String> {
+            let load = info
                 .sections
                 .iter()
-                .find(|s| s.0 == section && addr >= s.1 && addr - s.1 <= s.2)?;
-            Some(s.3? + (addr - s.1))
+                .find(|s| s.0 == section && addr >= s.1 && addr - s.1 <= s.2)
+                .and_then(|s| Some((s.3?, addr - s.1)));
+            load.map(|(base, offset)| {
+                base.checked_add(offset)
+                    .ok_or_else(|| format!("section {section} has no representable 32-bit load address"))
+            })
+            .transpose()
         };
         let mut cs: Vec<&Contribution> = info.contributions.iter().collect();
         cs.sort_by_key(|c| c.addr);
         let mut run: Option<(String, u32, u32, Class)> = None; // (section, start, end, class)
         let mut runs = Vec::new();
         for c in cs {
-            let name = c.section.clone();
+            let end = c.addr.checked_add(c.size).ok_or_else(|| {
+                format!(
+                    "link map contribution {} has no representable 32-bit end address",
+                    c.input
+                )
+            })?;
             match &mut run {
-                Some(r) if r.0 == name && r.2 == c.addr && r.3 == c.class => r.2 = c.addr + c.size,
+                Some(r) if r.0 == c.section && r.2 == c.addr && r.3 == c.class => r.2 = end,
                 _ => {
                     runs.extend(run.take());
-                    run = Some((name, c.addr, c.addr + c.size, c.class));
+                    run = Some((c.section.clone(), c.addr, end, c.class));
                 }
             }
             if !c.object.is_empty() {
@@ -827,7 +861,7 @@ pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image
             let load = if class == Class::Bss {
                 None
             } else {
-                load_of(&name, start)
+                load_of(&name, start)?
             };
             let from = load.unwrap_or(start);
             let writable = matches!(class, Class::Data | Class::Bss);
@@ -922,7 +956,7 @@ pub fn build_image(regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<Image
             let unexplained = i == 0 || pieces.last().is_some_and(|p| p.2);
             push(&mut pieces, at, a, unexplained);
             let next = cuts.get(i + 1).map_or(end, |c| c.0).max(a);
-            let body_end = if size > 0 { (a + size).min(next) } else { next };
+            let body_end = if size > 0 { a + size.min(next - a) } else { next };
             let exec = is_func == Some(true);
             push(&mut pieces, a, body_end, exec);
             // After a symbol of known size: a short gap is padding or a literal pool of the
@@ -1024,12 +1058,6 @@ pub fn load(
         for (bytes, addr) in extra {
             regions.extend(regions_of(bytes, *addr)?);
         }
-        regions.sort_by_key(|r| r.0);
-        for w in regions.windows(2) {
-            if w[0].0 + w[0].1.len() as u32 > w[1].0 {
-                return Err(format!("memory images overlap at {:#x}", w[1].0));
-            }
-        }
         build_image(regions, &info)?
     };
     attach_tags(&mut image, &info.tags)?;
@@ -1074,6 +1102,41 @@ mod tests {
             (0x0800_0018, 0x50, SymKind::Func)
         );
         assert!(parse_symbols("what is this\n").is_err());
+    }
+
+    #[test]
+    fn nm_one_letter_symbols_and_file_prefixes() {
+        for table in [
+            "a B 20000000 4\nx U\nf T 8000000 e\n",
+            "fw.elf: a B 20000000 4\nfw.elf: x U\nfw.elf: f T 8000000 e\n",
+            "fw.elf:20000000 00000004 B a\nfw.elf:         U x\nfw.elf:08000000 0000000e T f\tsrc/f.c:1\n",
+        ] {
+            let info = parse_symbols(table).unwrap();
+            let symbols: Vec<_> = info
+                .symbols
+                .iter()
+                .map(|s| (s.name.as_str(), s.kind, s.addr, s.size))
+                .collect();
+            assert_eq!(
+                symbols,
+                [
+                    ("a", SymKind::Object, 0x2000_0000, 4),
+                    ("f", SymKind::Func, 0x0800_0000, 14),
+                ],
+                "{table}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_region_bounds() {
+        let high = u32::MAX - 3;
+        let info = SymInfo::default();
+        let image = build_image(vec![(high, vec![1; 3]), (0, vec![2; 2]), (1, vec![])], &info).unwrap();
+        assert_eq!(image.read(high, 3), Some(&[1; 3][..]));
+        assert_eq!(image.read(0, 2), Some(&[2; 2][..]));
+        assert!(build_image(vec![(high, vec![1; 4])], &info).is_err());
+        assert!(build_image(vec![(2, vec![1; 1]), (0, vec![2; 3])], &info).is_err());
     }
 
     #[test]

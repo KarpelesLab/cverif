@@ -99,6 +99,59 @@ fn no_c() -> Vec<PathBuf> {
 }
 
 #[test]
+fn command_line_accepts_assembly_as_the_only_source() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("asm-only");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("image.bin"), [0x07, 0x20, 0x70, 0x47]).unwrap();
+    std::fs::write(dir.join("image.nm"), "00001000 00000004 T value\n").unwrap();
+    std::fs::write(
+        dir.join("value.s"),
+        ".syntax unified\n.thumb\n.global value\n.type value, %function\nvalue:\n movs r0, #7\n bx lr\n.size value, .-value\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("compile_commands.json"),
+        r#"[{"directory":".","file":"value.s","arguments":["arm-none-eabi-gcc","-c","value.s"]}]"#,
+    )
+    .unwrap();
+    for args in [
+        &["value.s"][..],
+        &["--compile-commands", "compile_commands.json"],
+        &["--discover", "--compile-commands", "compile_commands.json"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "--base",
+                "1000",
+                "--cpu",
+                "cortex-m3",
+                "--symbols",
+                "image.nm",
+                "image.bin",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.lines().any(|l| l.starts_with("PROVED") && l.contains("value")),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.matches("discovery:\n").count(),
+            usize::from(args.contains(&"--discover")),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn assembly_files_are_proved_instruction_by_instruction() {
     if !have_gcc() {
         return;

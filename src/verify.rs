@@ -182,6 +182,15 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    pub(crate) fn deadline_for(&self, start: Instant) -> Option<Instant> {
+        self.deadline
+            .into_iter()
+            .chain(start.checked_add(self.time_limit))
+            .min()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Status {
@@ -9770,11 +9779,7 @@ fn verify_attempt(
     if opts.check_solver || opts.certify {
         ctx.prover = crate::bv::Prover::configured(opts.check_solver, opts.certify);
     }
-    let mut deadline = start + opts.time_limit;
-    if let Some(d) = opts.deadline {
-        deadline = deadline.min(d);
-    }
-    ctx.set_budget(opts.work_limit, opts.max_terms, Some(deadline));
+    ctx.set_budget(opts.work_limit, opts.max_terms, opts.deadline_for(start));
     ctx.prover.rom = image
         .segments
         .iter()
@@ -14172,7 +14177,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let deadline = opts.deadline?;
         let before = started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let left = todo.len().saturating_sub(before).max(1);
-        let share = deadline.saturating_duration_since(Instant::now()) * threads as u32 / left as u32;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let share = remaining.checked_mul(threads as u32).map_or_else(
+            || remaining / left as u32 * threads.min(left) as u32,
+            |scaled| scaled / left as u32,
+        );
         (share < fopts.time_limit).then(|| Options {
             time_limit: share,
             ..fopts.clone()

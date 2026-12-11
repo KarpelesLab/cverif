@@ -1470,6 +1470,17 @@ fn folded_functions_and_aliases() {
 // ----- command line -------------------------------------------------------------------------
 
 #[test]
+fn command_line_checks_the_number_of_comparison_inputs() {
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .args(["--compare", "--dump-binary", "main", "old.elf"])
+        .output()
+        .expect("run cverif");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("cverif: --compare expects two binaries"), "{stderr}");
+}
+
+#[test]
 fn command_line() {
     let tc = GCC_M0;
     if !tc.available() {

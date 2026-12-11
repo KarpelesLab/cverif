@@ -84,18 +84,18 @@ pub fn lcov(r: &Report) -> String {
     out
 }
 
-/// Lowest and one-past-highest address of the executable segments.
-fn module_bounds(image: &Image) -> (u32, u32) {
-    let segs = image.segments.iter().filter(|s| s.exec);
-    let lo = segs.clone().map(|s| s.addr).min().unwrap_or(0);
-    let hi = segs.map(|s| s.addr + s.data.len() as u32).max().unwrap_or(0);
-    (lo, hi)
-}
-
 /// Binary coverage in DynamoRIO's drcov format (version 2), as read by disassembler
 /// coverage plugins: one module (the binary) and one block per proved address range.
 pub fn drcov(r: &Report, image: &Image, path: &str) -> Vec<u8> {
-    let (base, end) = module_bounds(image);
+    // Coverage of raw images can also include data outside executable segments.
+    let (base, end) = image
+        .segments
+        .iter()
+        .filter(|s| s.exec)
+        .map(|s| (s.addr, s.addr + s.data.len() as u32))
+        .chain(r.bin_ranges.iter().map(|b| (b.start, b.end)))
+        .reduce(|(lo, hi), (start, end)| (lo.min(start), hi.max(end)))
+        .unwrap_or_default();
     let mut blocks: Vec<(u32, u16)> = Vec::new();
     for b in r.bin_ranges.iter().filter(|b| b.state == ByteState::Proved) {
         let mut a = b.start;
@@ -119,6 +119,26 @@ pub fn drcov(r: &Report, image: &Image, path: &str) -> Vec<u8> {
         out.extend_from_slice(&0u16.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn drcov_includes_proved_data_before_the_code() {
+    use crate::verify::BinRange;
+
+    let image = Image::from_raw(&[7, 0, 0x70, 0x47], 0x1000, "00001000 2 R k\n00001002 2 T f\n").unwrap();
+    let report = Report {
+        bin_ranges: vec![BinRange {
+            start: 0x1000,
+            end: 0x1004,
+            state: ByteState::Proved,
+        }],
+        ..Report::default()
+    };
+    let out = drcov(&report, &image, "test.bin");
+    let (header, block) = out.split_at(out.len() - 8);
+    assert!(String::from_utf8_lossy(header).contains("0, 0x1000, 0x1004"));
+    assert_eq!(block, [0, 0, 0, 0, 4, 0, 0, 0]);
 }
 
 /// Binary coverage per object file, where the image records which file each byte comes

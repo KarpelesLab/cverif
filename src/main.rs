@@ -32,7 +32,7 @@ USAGE:
 ARGS:
     <BINARY>       ELF file with symbols (object or executable), or a raw binary, Intel HEX or
                    S-record image (with --symbols)
-    <SOURCE>...    C source files or directories (searched recursively for *.c)
+    <SOURCE>...    C or assembly source files, or directories (searched recursively for *.c)
 
 OPTIONS:
     -I <DIR>               Add an include directory
@@ -507,10 +507,21 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--certify" => a.opts.certify = true,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
             "--timeout" => {
-                a.opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(num(it.next(), "--timeout")?))
+                let duration = Duration::from_secs(num(it.next(), "--timeout")?);
+                a.opts.deadline = Some(
+                    std::time::Instant::now()
+                        .checked_add(duration)
+                        .ok_or("--timeout is too large")?,
+                );
             }
             "-j" | "--jobs" => a.opts.jobs = num(it.next(), "--jobs")? as usize,
-            "--time-limit" => a.opts.time_limit = Duration::from_secs(num(it.next(), "--time-limit")?),
+            "--time-limit" => {
+                let duration = Duration::from_secs(num(it.next(), "--time-limit")?);
+                std::time::Instant::now()
+                    .checked_add(duration)
+                    .ok_or("--time-limit is too large")?;
+                a.opts.time_limit = duration;
+            }
             "-I" => a
                 .copts
                 .include_dirs
@@ -589,10 +600,6 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => pos.push(arg.into()),
         }
     }
-    if pos.len() == 1 && (!a.dump_binary.is_empty() || a.discover) {
-        a.binary = pos.remove(0);
-        return Ok(Some(a));
-    }
     // Outside --compare only `no-snan` means something; it also sets the verifier's option.
     let mut compare_only = a.assume.clone();
     compare_only.no_snan = false;
@@ -607,7 +614,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         if pos.len() < 2 {
             return Err("--compare expects two binaries".into());
         }
-    } else if pos.len() < 2 && !(pos.len() == 1 && !a.compile_commands.is_empty()) {
+    } else if pos.is_empty()
+        || (pos.len() == 1 && a.compile_commands.is_empty() && a.dump_binary.is_empty() && !a.discover)
+    {
         return Err("expected a binary and at least one source file or directory".into());
     }
     a.binary = pos.remove(0);
@@ -735,7 +744,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             .push((lo, hi, "declared by the user (--unknown)".into()));
     }
     let mut discovery: Option<cverif::discover::Discovery> = None;
-    if a.discover && a.sources.is_empty() {
+    if a.discover && a.sources.is_empty() && a.compile_commands.is_empty() {
         let found = cverif::discover::discover(&image, &a.dopts);
         print!("{}", found.discovery.render(a.verbose));
         if let Some(p) = &a.emit_symbols {
@@ -807,15 +816,15 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             }
         }
     }
-    if files.is_empty() {
-        return Err("no C source files found".into());
+    if files.is_empty() && a.opts.asm_sources.is_empty() {
+        return Err("no C or assembly source files found".into());
     }
     let copts = a.copts.with_target(&image);
     let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts)?;
     for (file, why) in &skipped {
         eprintln!("cverif: warning: skipping {}: {why}", file.display());
     }
-    if skipped.len() == files.len() {
+    if skipped.len() == files.len() && a.opts.asm_sources.is_empty() {
         return Err("none of the C source files could be parsed".into());
     }
     // The marks of the symbol table mean what the same --constant-time, --secret and --public
@@ -963,23 +972,26 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         list_unsupported(&report);
     }
     let bin_name = a.binary.display().to_string();
-    let write = |path: &Option<PathBuf>, data: Vec<u8>| -> Result<(), String> {
-        match path {
-            Some(p) => std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display())),
-            None => Ok(()),
-        }
+    let write = |path: &std::path::Path, data: &[u8]| -> Result<(), String> {
+        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
     };
-    write(&a.lcov, cverif::report::lcov(&report).into_bytes())?;
-    write(&a.drcov, cverif::report::drcov(&report, &image, &bin_name))?;
-    cverif::timing::mark("report: details, lcov, drcov");
-    let mut json = cverif::report::json(&report, &image, &bin_name);
-    if let Some(d) = &discovery
-        && let Some(i) = json.rfind('}')
-    {
-        json.truncate(i);
-        json = format!("{},\n  \"discovery\": {}\n}}\n", json.trim_end(), d.json());
+    if let Some(path) = &a.lcov {
+        write(path, cverif::report::lcov(&report).as_bytes())?;
     }
-    write(&a.json, json.into_bytes())?;
+    if let Some(path) = &a.drcov {
+        write(path, &cverif::report::drcov(&report, &image, &bin_name))?;
+    }
+    cverif::timing::mark("report: details, lcov, drcov");
+    if let Some(path) = &a.json {
+        let mut json = cverif::report::json(&report, &image, &bin_name);
+        if let Some(d) = &discovery
+            && let Some(i) = json.rfind('}')
+        {
+            json.truncate(i);
+            json = format!("{},\n  \"discovery\": {}\n}}\n", json.trim_end(), d.json());
+        }
+        write(path, json.as_bytes())?;
+    }
     cverif::timing::mark("reports");
     Ok(if report.has_mismatch() {
         ExitCode::from(1)

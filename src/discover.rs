@@ -242,12 +242,6 @@ pub fn open(
     for (bytes, addr) in extra {
         regions.extend(inputs::regions_of(bytes, *addr)?);
     }
-    regions.sort_by_key(|r| r.0);
-    for w in regions.windows(2) {
-        if w[0].0 + w[0].1.len() as u32 > w[1].0 {
-            return Err(format!("memory images overlap at {:#x}", w[1].0));
-        }
-    }
     let mut img = inputs::build_image(regions, &info)?;
     inputs::attach_tags(&mut img, &info.tags)?;
     flatten(&mut img);

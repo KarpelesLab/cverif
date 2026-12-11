@@ -3531,11 +3531,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, 
     if v.check_solver || v.certify {
         ctx.prover = crate::bv::Prover::configured(v.check_solver, v.certify);
     }
-    let mut deadline = start + v.time_limit;
-    if let Some(d) = v.deadline {
-        deadline = deadline.min(d);
-    }
-    ctx.set_budget(v.work_limit, v.max_terms, Some(deadline));
+    ctx.set_budget(v.work_limit, v.max_terms, v.deadline_for(start));
     ctx.track_overlaps = true;
     ctx.prover.rom = sp
         .db
