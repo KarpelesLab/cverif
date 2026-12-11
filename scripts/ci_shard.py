@@ -26,7 +26,7 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = 5.0
@@ -130,22 +130,22 @@ def run_share(bins, share, jobs, doc, record):
     failed = []
     rec = open(record, "w", encoding="utf-8") if record else None
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        for name, t, secs, rc, out in ex.map(run_one, items):
+        pending = [ex.submit(run_one, item) for item in items]
+        for result in as_completed(pending):
+            name, t, secs, rc, out = result.result()
             print(f"{'ok    ' if rc == 0 else 'FAILED'} {secs:7.1f} s  {name} {t}", flush=True)
             if rec:
                 rec.write(f"{name}\t{t}\t{secs:.1f}\n")
             if rc != 0:
-                failed.append((name, t, out))
+                failed.append(f"{name} {t}")
+                print(f"::group::output of {name} {t}\n{out}\n::endgroup::", flush=True)
     if rec:
         rec.close()
-    for name, t, out in failed:
-        print(f"::group::output of {name} {t}\n{out}\n::endgroup::", flush=True)
-    names = [f"{name} {t}" for name, t, _ in failed]
     if doc:
         r = subprocess.run(["cargo", "test", "--release", "--doc"], cwd=ROOT)
         if r.returncode != 0:
-            names.append("documentation tests")
-    return names
+            failed.append("documentation tests")
+    return sorted(failed)
 
 
 def measure(bins, jobs):
