@@ -5038,8 +5038,8 @@ fn skippable(job: &Job, ev: &Event) -> bool {
         && ev.keeps_world
         && !ev.noreturn
         && !ev.returns_twice
-        && pure_library(job, &ev.name)
-        && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name)
+        && (ev.can_elide
+            || pure_library(job, &ev.name) && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name))
 }
 
 /// Where the binary calls `name` and the source's next event `k` is a call of the same pure
@@ -6428,10 +6428,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     crate::explain::report::note_source(&cx, ret, halted);
     if job.modular {
         *job.targets.borrow_mut() = cx.indirect.clone();
-        // (A function the image has several copies of rests on the copy the binary calls:
-        // that is noted where the binary's call is matched.)
+        // Note a dependency on an optional call or a particular copy of a function when
+        // the binary's call is matched.
         job.used.borrow_mut().extend(
             (cx.events.iter())
+                .filter(|ev| !ev.can_elide)
                 .filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
                 .filter(|f| !job.env.copies.values().any(|c| c == f)),
         );
@@ -7419,10 +7420,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ));
                 }
                 // Which code the proof rests on, where the name stands for several addresses.
-                if let Some(&fid) = job.opaque_names.get(name.as_str())
-                    && job.env.copies.values().any(|&c| c == fid)
-                {
+                if let Some(&fid) = job.opaque_names.get(name.as_str()) {
+                    let has_copies = job.env.copies.values().any(|&c| c == fid);
                     match called {
+                        _ if !has_copies => {
+                            if ev.can_elide {
+                                job.used.borrow_mut().insert(fid);
+                            }
+                        }
                         Some(a) if job.env.copies.get(&a) == Some(&fid) => {
                             job.used_at.borrow_mut().insert(a);
                         }

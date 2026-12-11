@@ -54,3 +54,30 @@ int sum_checked(err_t *e, const unsigned char *p, size_t n, int limit) {
     }
     return sum;
 }
+
+__attribute__((noinline)) int strncmp(const char *a, const char *b, size_t n) {
+    while (n != 0 && *a && *b) {
+        unsigned char x = *a++;
+        unsigned char y = *b++;
+        --n;
+        if (x != y) {
+            return x < y ? -1 : 1;
+        }
+    }
+    if (n == 0) {
+        return 0;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+unsigned report_match(size_t n);
+
+unsigned match_prefix(const char *a, const char *b, size_t n) {
+    if (n == 0 && *b == '_') {
+        return 0;
+    }
+    if (strncmp(a, b, n) == 0) {
+        return report_match(n);
+    }
+    return 0;
+}

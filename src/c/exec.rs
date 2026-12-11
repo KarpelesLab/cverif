@@ -7928,6 +7928,7 @@ impl<'a> CExec<'a> {
                         returns_twice: false,
                         fp: Default::default(),
                         keeps_world: false,
+                        can_elide: false,
                         kept: Vec::new(),
                         outside: Vec::new(),
                         range: None,
@@ -7985,6 +7986,7 @@ impl<'a> CExec<'a> {
                 returns_twice: false,
                 fp: Default::default(),
                 keeps_world: false,
+                can_elide: false,
                 kept: Vec::new(),
                 outside: Vec::new(),
                 range: None,
@@ -9095,8 +9097,28 @@ impl<'a> CExec<'a> {
         // library's meaning of the name, which needs its code.)
         let by_name = NORETURN.contains(&&*f.name) && here && !p.noreturn.contains(&f.name);
         let noreturn = by_name || p.noreturn.contains(&f.name);
+        let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
         self.pending_library |= by_name;
         self.fp_sig(&f.ty);
+        // A compiler may omit a call along a path where it returns immediately. A known
+        // result derived from the source body also lets us compare the call if it remains.
+        if opaque
+            && !library
+            && !noreturn
+            && !twice
+            && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
+            && (self.same_unit(fid) || PURE_WRITES_NOTHING.iter().any(|entry| entry.0 == &*f.name))
+            && let Some(value) = self.early_value(ctx, fid, args)?
+        {
+            self.pending_pure = true;
+            self.pending_borrow = vec![true; vals.len()];
+            self.event(ctx, &f.name, vals, None, false);
+            let event = self.events.last_mut().expect("the call event");
+            event.can_elide = true;
+            event.ret = Some((value, p.is_signed(ret_ty)));
+            return Ok(value);
+        }
         if let Type::Record(_) = p.ty(ret_ty)
             && let Some(size) = p.size_of(ret_ty).filter(|&s| s > 4)
             && !noreturn
@@ -9195,7 +9217,6 @@ impl<'a> CExec<'a> {
                 let k = (opaque && fixed).then(|| p.returns_param(fid)).flatten()?;
                 vals.get(k).filter(|v| ctx.tm.width(v.0) == 32).map(|v| v.0)
             });
-        let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
         if opaque
             && !twice
             // (a definition the linker may replace says nothing about the one that runs)
@@ -10131,6 +10152,69 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// An integer result reached from entry by parameter-only tests that are already
+    /// decided on this path. A block with operations needs the ordinary call model.
+    fn early_value(&mut self, ctx: &mut Ctx, fid: u32, args: &[Expr]) -> R<Option<T>> {
+        let p = self.prog();
+        let f = &p.funcs[fid as usize];
+        if f.variadic_def || !p.is_integer(f.ty.ret) || args.len() != f.nparams || !args.iter().all(|a| plain_arg(p, a))
+        {
+            return Ok(None);
+        }
+        let Some(body) = &f.body else { return Ok(None) };
+        let mut b = 0;
+        for _ in 0..8 {
+            let Some(block) = body.blocks.get(b) else { break };
+            if !block.ops.is_empty() {
+                break;
+            }
+            b = match &block.term {
+                Term::Jump(to) => *to,
+                Term::Br(e, yes, no) => match self.early_test(ctx, fid, args, e)? {
+                    Some(true) => *yes,
+                    Some(false) => *no,
+                    None => break,
+                },
+                Term::Ret(Some(e)) if plain(p, e, Some(f.nparams)) => {
+                    let result = Expr {
+                        kind: EK::Cast(Box::new(with_args(p, fid, e, args))),
+                        ty: f.ty.ret,
+                        loc: e.loc,
+                    };
+                    return self.eval(ctx, &result).map(Some);
+                }
+                _ => break,
+            };
+        }
+        Ok(None)
+    }
+
+    /// Follow short-circuit evaluation through the operands the call actually evaluates.
+    fn early_test(&mut self, ctx: &mut Ctx, fid: u32, args: &[Expr], e: &Expr) -> R<Option<bool>> {
+        let p = self.prog();
+        match &e.kind {
+            EK::LogAnd(a, b) | EK::LogOr(a, b) => {
+                let short = matches!(e.kind, EK::LogOr(..));
+                match self.early_test(ctx, fid, args, a)? {
+                    Some(value) if value != short => self.early_test(ctx, fid, args, b),
+                    known => Ok(known),
+                }
+            }
+            EK::LogNot(a) => Ok(self.early_test(ctx, fid, args, a)?.map(|value| !value)),
+            _ if plain(p, e, Some(args.len())) => {
+                let test = with_args(p, fid, e, args);
+                let value = self.eval(ctx, &test)?;
+                let cond = ctx.tm.nonzero(value);
+                if ctx.tm.is_true(cond) || ctx.implied_briefly(cond) {
+                    return Ok(Some(true));
+                }
+                let other = ctx.tm.not(cond);
+                Ok((ctx.tm.is_true(other) || ctx.implied_briefly(other)).then_some(false))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn event(
         &mut self,
         ctx: &mut Ctx,
@@ -10202,6 +10286,7 @@ impl<'a> CExec<'a> {
             returns_twice: false,
             fp: std::mem::take(&mut self.pending_fp),
             keeps_world,
+            can_elide: false,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
             range: range.filter(|_| !keeps_world),

@@ -347,7 +347,7 @@ fn folded_calls_of_the_programs_own_functions() {
             let ctx = format!("folded.c {} {level}", tc.name);
             let r = check(&tc.compile("folded.c", level), &["folded.c"], budget());
             // (strcmp's own loop is not what this is about)
-            all_proved(&r, &ctx, &["strcmp"]);
+            all_proved(&r, &ctx, &["strcmp", "strncmp", "match_prefix"]);
             assert_eq!(*status(&r, "sum_checked"), Status::Proved, "{ctx}\n{}", describe(&r));
             for define in ["MUTANT", "MUTANT_TEXT"] {
                 let r = check(&tc.compile_with("folded.c", level, define), &["folded.c"], budget());
@@ -359,6 +359,16 @@ fn folded_calls_of_the_programs_own_functions() {
             }
         }
     }
+}
+
+#[test]
+fn empty_prefix_comparison_elided() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let r = check(&GCC_M4.compile("folded.c", "-Os"), &["folded.c"], budget());
+    assert_eq!(*status(&r, "strncmp"), Status::Proved, "{}", describe(&r));
+    assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies

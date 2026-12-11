@@ -4320,6 +4320,8 @@ pub struct Event {
     /// (`memcpy`, `memmove`, `memset`): world memory is not replaced at the call and the
     /// snapshot id stays.
     pub keeps_world: bool,
+    /// The source body returns the known result from the arguments alone on this path.
+    pub(crate) can_elide: bool,
     /// World memory that a call which otherwise may change any of it leaves as it was
     /// (`memcpy`, `memmove`, `memset` into memory of the world cannot reach a `static` whose
     /// address is never taken): (address, size) of each piece, which both sides hold after
