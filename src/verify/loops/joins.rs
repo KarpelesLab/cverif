@@ -1158,9 +1158,12 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
                 }
             }
             held = held_at.iter().any(|h| h.contains(&true));
-            if let Some(n) = held_at.iter().position(|h| h.contains(&true)) {
-                let form = held_at[n].iter().position(|&x| x).unwrap_or(0);
-                found.push((i, places[n], form, 0));
+            // A sample may make several locations look equal to a local. Keep each
+            // candidate so that refuting one on another path does not lose the others.
+            for (n, forms) in held_at.iter().enumerate() {
+                if let Some(form) = forms.iter().position(|&matches| matches) {
+                    found.push((i, places[n], form, 0));
+                }
             }
             if held || matches!(konst, Some(Some(_)) | None) || matches!(fixed, Some(Some(_))) {
                 break;
