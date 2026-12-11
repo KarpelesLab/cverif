@@ -49,6 +49,25 @@ pub(super) fn branches_to_body(image: &Image, test: u32, body: u32) -> bool {
     false
 }
 
+/// Can the code reach the backward jump at `from` before ever visiting `to`?
+/// A backward jump of this kind may only join code laid out earlier in the routine.
+pub(super) fn enters_from_outside(image: &Image, range: Code, from: u32, to: u32) -> bool {
+    let Some((g, _)) = graph(image, range, true) else {
+        return false;
+    };
+    let mut seen = BTreeSet::from([to]);
+    let mut work = vec![range.start()];
+    while let Some(a) = work.pop() {
+        if seen.insert(a) {
+            if a == from {
+                return true;
+            }
+            work.extend(g.get(&a).into_iter().flatten().copied());
+        }
+    }
+    false
+}
+
 /// The function's instructions reachable from its entry, each with the instructions it may
 /// go to next (a call goes on after it; a return, or a jump the code does not name, goes
 /// nowhere), and the addresses its branches go to.  None where the code cannot be followed.

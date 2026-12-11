@@ -386,6 +386,24 @@ fn rotated_spacing_loop() {
     assert_eq!(*status(&r, "complete_words"), Status::Proved, "{}", describe(&r));
 }
 
+/// The digit pointer and buffer contents stay related across the loop that fills
+/// them and the outer loop that starts the next number.
+#[test]
+fn backward_digit_buffer() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "digit_buffer.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "print_decimal"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT"), &[file], budget());
+    assert!(
+        matches!(status(&r, "print_decimal"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
 /// on inside it (an inline helper's test for null dropped); one only tested inside the loop
 /// is not, and a binary that stops testing it after some rounds is not proved.

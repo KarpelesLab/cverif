@@ -270,6 +270,8 @@ pub struct Machine {
     /// Exploration of a path prefix (`verify::loops`): the number of events after which
     /// the first backward jump ends the path, as an arrival at its target.
     pub halt_back: Option<u32>,
+    /// End the prefix only when the jump returns to an already visited instruction.
+    pub halt_revisit: bool,
     /// Targets of backward jumps that do not end such a path (the heads of loops already cut).
     pub halt_avoid: Vec<u32>,
     /// The number of events after which the first backward jump's target is noted in
@@ -1187,6 +1189,7 @@ impl Machine {
             call_returns: Vec::new(),
             nev: 0,
             halt_back: None,
+            halt_revisit: false,
             halt_avoid: Vec::new(),
             watch_back: None,
             first_back: None,
@@ -4269,7 +4272,11 @@ impl Machine {
                     self.cond_hit = Some((self.pc, addr, ctx.pos));
                 }
                 self.pc = addr;
-                if round && self.halt_back == Some(self.nev) && !self.halt_avoid.contains(&addr) {
+                if round
+                    && self.halt_back == Some(self.nev)
+                    && !self.halt_avoid.contains(&addr)
+                    && (!self.halt_revisit || self.visits.as_ref().is_some_and(|v| v.contains_key(&addr)))
+                {
                     if self.cuts.contains(&addr) {
                         self.cut_snaps.push(MachSnap {
                             pc: addr,

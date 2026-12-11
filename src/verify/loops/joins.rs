@@ -1986,6 +1986,7 @@ fn attempt_dirty(
                 m_stop: 1,
                 prefix: None,
                 halt_avoid: &[],
+                halt_revisit: false,
                 to_cut: false,
                 finish: 0,
                 sync: None,

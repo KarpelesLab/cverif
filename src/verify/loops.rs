@@ -551,6 +551,8 @@ enum Cand {
     /// plus an unknown.  (A pointer that a loop moves by amounts it computes, as one that
     /// appends strings to a buffer.)
     Into(usize, bool),
+    /// A source pointer into a fixed-size local, with nonzero offset at most its size.
+    LocalPtr(T, u32),
     /// A machine location holds the address of the binary's block for object `.0` plus `.1`.
     DynAt(usize, u64),
     /// A machine location holds the address source location `.1` holds, as an address in the
@@ -2518,13 +2520,21 @@ impl Cover {
 /// Written extents of the private objects of `mem`: (base, offset, size).  None if some write is
 /// at a non-constant offset of an object not listed in `full`.
 fn extents(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>) -> Option<Vec<(T, i64, u32)>> {
-    extents_besides(ctx, mem, full, &[])
+    extents_besides(ctx, mem, full, &[], None)
 }
 
+/// The entry stack pointer and the locations of locals bound to the frame.
+type FrameObjects<'a> = (T, &'a [(T, i64, u32)]);
+
 /// `extents`, leaving out the stores (and unknown contents) that lie wholly inside one of the
-/// `blocks` (address, size): the binary's blocks for objects of dynamic size, compared as a
-/// whole at a cut point (see `DynCut`).
-fn extents_besides(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>, blocks: &[(T, T)]) -> Option<Vec<(T, i64, u32)>> {
+/// `blocks` (address, size): the binary's blocks already covered by the cut relation.
+fn extents_besides(
+    ctx: &mut Ctx,
+    mem: &Mem,
+    full: &HashSet<T>,
+    blocks: &[(T, T)],
+    frame: Option<FrameObjects<'_>>,
+) -> Option<Vec<(T, i64, u32)>> {
     let mut out = Vec::new();
     let mut bases: Vec<&T> = mem.private.keys().collect();
     bases.sort_unstable();
@@ -2562,8 +2572,24 @@ fn extents_besides(ctx: &mut Ctx, mem: &Mem, full: &HashSet<T>, blocks: &[(T, T)
                     continue;
                 }
             }
-            let d = ctx.tm.const_diff(e.addr, base)?;
-            out.push((base, d as u32 as i32 as i64, e.size as u32));
+            if let Some(d) = ctx.tm.const_diff(e.addr, base) {
+                out.push((base, d as u32 as i32 as i64, e.size as u32));
+                continue;
+            }
+            // A computed store in a bound local is covered by the extent of the whole
+            // local, including when it is out of scope at the destination cut.
+            let (sp0, locals) = frame.filter(|(sp0, _)| base == *sp0 && e.havoc.is_none() && e.guard.is_none())?;
+            let extent = locals.iter().find_map(|&(_, off, size)| {
+                let remaining = size.checked_sub(u32::from(e.size))?;
+                let addr = ctx.tm.add_const(sp0, off as u64);
+                let index = ctx.tm.sub(e.addr, addr);
+                let limit = ctx.tm.konst(32, u64::from(remaining));
+                let inside = ctx.tm.ule(index, limit);
+                (ctx.tm.is_true(inside) || ctx.implied(inside)).then_some((base, off, size))
+            })?;
+            if !out.contains(&extent) {
+                out.push(extent);
+            }
         }
     }
     Some(out)
@@ -3817,6 +3843,7 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
         let Some((size, align, name)) = end.cx.object(base) else {
             continue;
         };
+        let frame_delta = ctx.tm.sub(sp0, base);
         // (the machine location the explored path showed holding this one's value, or this
         // one's value moved by a multiple of another source location and a constant: a
         // pointer `items + 4 * i - 4` that walks the array `items` points to, where `items`
@@ -3824,12 +3851,15 @@ fn note_pointed(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &SegEnd, cvals: &[
         // holds less the part the candidate adds, at this arrival.)
         let at = (0..cut.m_locs.len()).find_map(|mi| {
             let m = &cut.m_locs[mi];
-            let cand = m.cands.iter().find(|c| match c {
-                Cand::Rel(j, View::Same) => *j == i,
-                Cand::Lin2(_, _, _, Base::Loc(k), _) => *k == i,
-                _ => false,
-            });
-            let cand = cand?.clone();
+            let cand = m.cands.iter().find_map(|c| match c {
+                Cand::Rel(j, View::Same) if *j == i => Some(c.clone()),
+                Cand::Lin2(_, _, _, Base::Loc(k), _) if *k == i => Some(c.clone()),
+                Cand::Lin(j, View::Same, 1, delta) if *j == i && ctx.tm.const_diff(*delta, frame_delta).is_some() => {
+                    // The same offset into a local or into its place in the machine frame.
+                    Some(c.clone())
+                }
+                _ => None,
+            })?;
             let place = m.place;
             let v = m_read(ctx, job, (&end.m.regs, &end.m.fregs), &end.m.mem, place);
             let v = match &cand {
@@ -4011,11 +4041,12 @@ fn build_cut_in(
     let mut c_skip = c_full.clone();
     c_skip.extend(dyns.iter().map(|d| d.obj.base));
     let blocks: Vec<(T, T)> = dyns.iter().map(|d| (d.at, d.obj.size)).collect();
+    let frame = Some((job.regs[13], &ex.bound[..]));
     for (c, m) in [Some((c1, m1)), second].into_iter().flatten() {
         for (base, off, size) in extents(ctx, &c.mem, &c_skip)? {
             c_cover.add(&mut c_locs, base, off, size);
         }
-        for (base, off, size) in extents_besides(ctx, &m.mem, &none, &blocks)? {
+        for (base, off, size) in extents_besides(ctx, &m.mem, &none, &blocks, frame)? {
             m_cover.add(&mut m_locs, base, off, size);
         }
     }
@@ -6357,7 +6388,7 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
 fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[(T, T)], w: u8) -> Option<T> {
     match cand {
         Cand::Inv(v) => Some(*v),
-        Cand::Obj(..) | Cand::Into(..) => None,
+        Cand::Obj(..) | Cand::Into(..) | Cand::LocalPtr(..) => None,
         Cand::DynAt(k, d) => {
             let &(_, at) = dy.get(*k)?;
             (w == 32).then(|| ctx.tm.add_const(at, *d))
@@ -6711,7 +6742,8 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         return Err(fail("the source writes a local object at a computed offset"));
     };
     let blocks: Vec<(T, T)> = dyns.iter().map(|d| (d.1, d.2)).collect();
-    let Some(m_ext) = extents_besides(ctx, &end.m.mem, &HashSet::new(), &blocks) else {
+    let frame = Some((sp0, &end.bound[..]));
+    let Some(m_ext) = extents_besides(ctx, &end.m.mem, &HashSet::new(), &blocks, frame) else {
         return Err(fail("the binary writes its stack frame at a computed offset"));
     };
     let mut c_cover = Cover::default();
@@ -6766,6 +6798,13 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     }
                     _ => false,
                 },
+                (&Cand::LocalPtr(base, size), _) => match ctx.private_split(cvals[i]) {
+                    Some((b, off)) if b == base => {
+                        let inside = local_ptr_offset(ctx, off, size);
+                        ctx.tm.is_true(inside) || ctx.implied(inside)
+                    }
+                    _ => false,
+                },
                 (_, Some(want)) => holds(ctx, cvals[i], want),
                 (_, None) => false,
             };
@@ -6795,6 +6834,14 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
                     // (carried as visible to external code from now on, the machine location
                     // paired again: see `note_pointed`)
                     let (e, mi, ci, cand) = cut.pointed.remove(k);
+                    if matches!(cand, Cand::Lin(..))
+                        && let Some((_, off)) = ctx.private_split(cvals[i])
+                    {
+                        let inside = local_ptr_offset(ctx, off, e.size);
+                        if ctx.tm.is_true(inside) || ctx.implied(inside) {
+                            cut.c_locs[i].cands.push(Cand::LocalPtr(e.base, e.size));
+                        }
+                    }
                     if let Cand::Lin2(..) = cand {
                         // (the pointer that walks the array from the local's address: the
                         // candidate that placed the local, which the arrivals that had it
@@ -7642,6 +7689,14 @@ fn fresh_epoch(cut: &Cut) -> u32 {
     0x4000_0000 + ((cut.id as u32) << 16)
 }
 
+fn local_ptr_offset(ctx: &mut Ctx, off: T, size: u32) -> T {
+    let one = ctx.tm.konst(32, 1);
+    let size = ctx.tm.konst(32, size as u64);
+    let nonzero = ctx.tm.ule(one, off);
+    let inside = ctx.tm.ule(off, size);
+    ctx.tm.and(nonzero, inside)
+}
+
 /// An arbitrary state satisfying the relation of `cut`.
 fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
     let tag = format!("hv{}", cut.id);
@@ -7722,6 +7777,11 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                     into.push((k, off));
                 }
                 ctx.tm.add(dy.get(k)?.0, off)
+            }
+            Some(&Cand::LocalPtr(base, size)) => {
+                let off = ctx.named_sym(&format!("{tag}.c{i}.inside"), 32);
+                also.push(local_ptr_offset(ctx, off, size));
+                ctx.tm.add(base, off)
             }
             Some(cand) => {
                 let v = expected(ctx, cand, &cvals, &[], &dy, size * 8)?;
@@ -8151,7 +8211,10 @@ impl Lazy {
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("  copy miss {miss:x?}");
         }
-        let back = miss.back.map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
+        let back = miss
+            .back
+            .filter(|&(pc, _, from)| miss.went_round || !flow::enters_from_outside(job.image, chains.range, from, pc))
+            .map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
         let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, via, false));
         // (The binary's own loop test first: a jump back after it is one of the next
         // iteration's, and one before it may be one inside the iteration, from the code of
@@ -8201,13 +8264,15 @@ impl Lazy {
         ctx.decisions = saved[..at].to_vec();
         ctx.limits.max_depth = at;
         ctx.restart(pre);
+        let incoming = [(pc, vec![via])];
         let ctl = SegCtl {
             chains: &chains.sites,
             init,
             assume: assume.to_vec(),
             c_cuts: &[block],
             m_cuts: &[pc],
-            m_from: &[(pc, vec![via])],
+            // A cut that will accept every entry needs the first visits on both sides.
+            m_from: if every { &[] } else { &incoming },
             stop: 1,
             m_stop: 1,
             prefix: Some(block),
@@ -8880,6 +8945,7 @@ fn explore_from(
             m_cuts: &targets,
             stop: 2,
             prefix: Some(block),
+            halt_revisit: true,
             ..Default::default()
         };
         let end = match run_seg(ctx, job, &ctl) {
@@ -9459,6 +9525,7 @@ fn rounds(
                     pending: &pending_blocks,
                     prefix: None,
                     halt_avoid: &[],
+                    halt_revisit: false,
                     to_cut: false,
                     probe: false,
                     sample: false,
@@ -11344,6 +11411,7 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                     }
                     Cand::Obj(b, off) => format!("= object {} + {off}", ctx.tm.show(*b)),
                     Cand::Into(k, w) => format!("= into dynamic {k} {w}"),
+                    Cand::LocalPtr(b, size) => format!("= into {} up to {size}", ctx.tm.show(*b)),
                     Cand::DynAt(k, d) => format!("= block {k} + {}", *d as u32 as i32),
                     Cand::DynPtr(k, j, d) => format!("= source {j} in block {k} + {}", *d as u32 as i32),
                     Cand::Lin(j, _, a, b) => {
@@ -11909,15 +11977,27 @@ fn prove_loops(
                 })
             };
             for (i, d, back, leaders, seed) in ex.others.clone() {
-                let reached = ex.c.iter().any(|s| loops[i].cands.contains(&s.block));
-                if !own_only || missing != [i] || reached || nested(i) || ctx.check_deadline().is_err() {
+                let l = &loops[i];
+                let mut entries = ex.c.iter().filter(|s| s.block == l.head);
+                let (reached, repeated) = (entries.next().is_some(), entries.next().is_some());
+                let visits = |e: &Explored| {
+                    e.c.iter()
+                        .any(|s| s.block == l.head && s.from.is_some_and(|b| l.inside.contains(&b)))
+                };
+                // Repeated tests with no iteration can be visits from an enclosing loop.
+                // The path that actually goes round the inner loop shows its own back edge.
+                let skipped = repeated && !visits(&ex);
+                if !own_only || (!skipped && (missing != [i] || reached || nested(i))) || ctx.check_deadline().is_err()
+                {
                     continue;
                 }
                 let mut targets = leaders;
                 ctx.no_compare = true;
                 let r = replay(ctx, job, chains, pre, &watch, d, back, &mut targets, seed);
                 ctx.no_compare = false;
-                if let Ok(e) = r {
+                if let Ok(e) = r
+                    && (!skipped || visits(&e))
+                {
                     let pairs = loop_pairs_scored(ctx, job, &e, &loops[i], true, stage);
                     if !pairs.is_empty() {
                         by_loop[i] = pairs.iter().map(|p| p.1).collect();

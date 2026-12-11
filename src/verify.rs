@@ -6113,6 +6113,8 @@ struct SegCtl<'s> {
     prefix: Option<usize>,
     /// Targets of backward jumps at which such a path does not end.
     halt_avoid: &'s [u32],
+    /// The path prefix ends at a backward jump to an instruction it already visited.
+    halt_revisit: bool,
     /// Such a path ends where the machine code arrives at its cut address, not at its first
     /// backward jump.
     to_cut: bool,
@@ -6580,7 +6582,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             m.need_known = Some(seg_known);
         }
     }
-    if ctl.visits {
+    if ctl.visits || ctl.halt_revisit {
         m.visits = Some(HashMap::new());
     }
     m.cut_stop = m_stop;
@@ -6595,6 +6597,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     if ctl.prefix.is_some() && !ctl.sample && !ctl.to_cut {
         m.halt_back = Some(cx.events.len() as u32);
         m.halt_avoid = ctl.halt_avoid.to_vec();
+        m.halt_revisit = ctl.halt_revisit;
     }
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();

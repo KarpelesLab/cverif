@@ -7505,10 +7505,12 @@ impl<'a> CExec<'a> {
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
                 let is_and = matches!(e.kind, EK::LogAnd(..));
                 // (Wanted true, an `&&` wants both operands true; wanted false, an `||` wants
-                // both false.  Otherwise either operand will do: the left one is left to the
-                // sample's random decisions, and the right one, if evaluated, is wanted.)
+                // both false. When either operand can give the wanted outcome, try the
+                // right operand first while steering to a goal. A later test may need the
+                // left operand's condition to hold, as when scanning up to '%' or NUL.)
                 let both = want == Some(is_and);
-                let left = want.filter(|_| both);
+                let reaching = self.steer.as_ref().is_some_and(|st| st.next < st.goals.len());
+                let left = want.filter(|_| both || reaching).map(|_| is_and);
                 self.want = left;
                 let va = self.eval(ctx, a)?;
                 self.seq_points += 1;
