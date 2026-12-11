@@ -364,7 +364,9 @@ fn direct(e: &Expr) -> Option<u32> {
 // which it is empty is not reached.  A local assigned anywhere in the condition is not
 // narrowed by it.  The function's result is the union of the sets of the values its
 // `return`s give from blocks reached; it is known when every `return` with a value gives a
-// constant or a plain local with a set.
+// value with a known set. Addition and subtraction in a return expression use the ranges
+// of their operands when all the results fit. The flow analysis keeps its existing rules
+// for assignments, since following arithmetic assignments through loops needs widening.
 //
 // A call of a function that may return twice (`setjmp`, `nlr_push`) forgets every fact: on
 // its second return the locals changed since the first hold indeterminate values (C11
@@ -466,7 +468,7 @@ fn const_value(prog: &Program, c: u64, t: TypeId) -> Option<i128> {
 type Facts = std::collections::HashMap<u32, ValueSet>;
 
 /// The set of values `e` takes, given the facts (None: not known).
-fn values(prog: &Program, e: &Expr, facts: &Facts) -> Option<ValueSet> {
+fn values(prog: &Program, e: &Expr, facts: &Facts, return_arithmetic: bool) -> Option<ValueSet> {
     let all = type_range(prog, e.ty)?;
     match &e.kind {
         EK::Const(c) => const_value(prog, *c, e.ty).map(|v| vec![(v, v)]),
@@ -475,7 +477,7 @@ fn values(prog: &Program, e: &Expr, facts: &Facts) -> Option<ValueSet> {
             _ => None,
         },
         EK::Cast(x) => {
-            let s = values(prog, x, facts)?;
+            let s = values(prog, x, facts, return_arithmetic)?;
             if matches!(prog.ty(prog.unqual(e.ty)), Type::Bool) {
                 let zero = s.iter().any(|&(lo, hi)| lo <= 0 && 0 <= hi);
                 let other = s.iter().any(|&(lo, hi)| lo != 0 || hi != 0);
@@ -490,15 +492,37 @@ fn values(prog: &Program, e: &Expr, facts: &Facts) -> Option<ValueSet> {
             // A conversion that keeps every value of the set keeps the set.
             (s.iter().all(|&(lo, hi)| all.0 <= lo && hi <= all.1)).then_some(s)
         }
-        EK::Cond(_, a, b) => Some(union(&values(prog, a, facts)?, &values(prog, b, facts)?)),
+        EK::Cond(_, a, b) => Some(union(
+            &values(prog, a, facts, return_arithmetic)?,
+            &values(prog, b, facts, return_arithmetic)?,
+        )),
         // (Of a value of the same type, the negation if the type holds it.)
         EK::Neg(x) if x.ty == e.ty => {
-            let s: ValueSet = values(prog, x, facts)?
+            let s: ValueSet = values(prog, x, facts, return_arithmetic)?
                 .iter()
                 .rev()
                 .map(|&(lo, hi)| (-hi, -lo))
                 .collect();
             (s.iter().all(|&(lo, hi)| all.0 <= lo && hi <= all.1)).then_some(s)
+        }
+        EK::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) if return_arithmetic => {
+            let left = values(prog, a, facts, true)?;
+            let right = values(prog, b, facts, true)?;
+            let mut out = Vec::with_capacity(left.len() * right.len());
+            for (al, ah) in left {
+                for &(bl, bh) in &right {
+                    let (lo, hi) = if *op == BinOp::Add {
+                        (al + bl, ah + bh)
+                    } else {
+                        (al - bh, ah - bl)
+                    };
+                    if lo < all.0 || hi > all.1 {
+                        return None;
+                    }
+                    out.push((lo, hi));
+                }
+            }
+            Some(normalize(out))
         }
         _ => None,
     }
@@ -566,7 +590,7 @@ fn narrow(
         EK::Bin(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le), a, b) => {
             // The local on the left, the constant on the right, `flip` if they were the
             // other way round.
-            let konst = |e: &Expr| match values(prog, e, &Facts::new()).as_deref() {
+            let konst = |e: &Expr| match values(prog, e, &Facts::new(), false).as_deref() {
                 Some(&[(lo, hi)]) if lo == hi => Some(lo),
                 _ => None,
             };
@@ -665,7 +689,7 @@ fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &
                         if let EK::Local(l) = a.kind
                             && range[l as usize].is_some()
                             && only_reads(v)
-                            && let Some(s) = values(prog, v, &before)
+                            && let Some(s) = values(prog, v, &before, false)
                         {
                             facts.insert(l, s);
                         }
@@ -684,7 +708,7 @@ fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &
             if range[*var as usize].is_some()
                 && items.len() == 1
                 && only_reads(&items[0].1)
-                && let Some(s) = values(prog, &items[0].1, facts)
+                && let Some(s) = values(prog, &items[0].1, facts, false)
             {
                 facts.insert(*var, s);
             }
@@ -750,7 +774,7 @@ fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &
             if !only_reads(e) {
                 return None;
             }
-            let s = values(prog, e, &facts)?;
+            let s = values(prog, e, &facts, true)?;
             out = Some(match out {
                 None => s,
                 Some(o) => union(&o, &s),

@@ -1005,6 +1005,8 @@ fn results_among_values() {
         ("r_loop_kept", vec![(1, 3)]),
         ("r_widened", vec![(4, 4), (200, 200)]),
         ("r_converted", vec![(-3, 3), (9, 9)]),
+        ("native_bases", vec![(0, 1)]),
+        ("r_subtract", vec![(5, 8), (12, 12)]),
     ] {
         assert_eq!(of(name), want, "{name}");
     }
@@ -1019,6 +1021,7 @@ fn results_among_values() {
         "r_narrowed",
         "r_unsigned_compare",
         "r_unset",
+        "r_wrap",
     ] {
         assert_eq!(of(name), vec![], "{name}");
     }
@@ -1035,6 +1038,8 @@ fn results_among_values() {
                 "repl",
                 "run_wide",
                 "repl_wide",
+                "native_bases",
+                "check_bases",
             ] {
                 assert_eq!(*status(&r, name), Status::Proved, "{ctx}: {name}\n{}", describe(&r));
             }

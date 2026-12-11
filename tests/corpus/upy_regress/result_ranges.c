@@ -123,6 +123,31 @@ int repl_wide(void *buf) {
     }
 }
 
+struct base {
+    int native;
+    const struct base *parent;
+};
+
+/* The count could be incremented in a build with multiple inheritance. With a
+ * single parent, every return is count or count + 1. */
+static __attribute__((noinline)) int native_bases(const struct base *b) {
+    int count = 0;
+    for (; b; b = b->parent) {
+        if (b->native) {
+            return count + 1;
+        }
+    }
+    return count;
+}
+
+int check_bases(const struct base *b) {
+    int count = native_bases(b);
+    if (count > 1) {
+        return ext();
+    }
+    return count;
+}
+
 /* --- for the analysis alone --- */
 
 /* Constants, one of them negated. */
@@ -257,4 +282,19 @@ int r_unset(int x) {
         y = 3;
     }
     return y;
+}
+
+unsigned r_subtract(unsigned d) {
+    if (1u <= d && d <= 4u) {
+        return 9u - d;
+    }
+    return 12;
+}
+
+unsigned r_wrap(int c) {
+    unsigned n = (unsigned)-1;
+    if (c) {
+        n = 1u;
+    }
+    return n + 1u;
 }
