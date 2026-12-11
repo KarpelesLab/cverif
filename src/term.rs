@@ -1611,6 +1611,15 @@ impl Terms {
                 Some(((a >> lo) as i128, (b >> lo) as i128))
             }
             Node::Sum(ts, k) => {
+                // The terms can be correlated. If their remainder stays below the sign
+                // bit, its unsigned bound also bounds the signed value.
+                if *k == 0
+                    && ts.len() == 2
+                    && let Some(hi) = self.remainder_bound(w, ts, depth)
+                    && hi <= full.1 as u64
+                {
+                    return (0, hi as i64);
+                }
                 let k = sext64(*k, w) as i128;
                 // Each product is below 2^126 in magnitude; a bound that leaves the range of
                 // the width is abandoned at once, so the running sums stay far inside i128.
@@ -4566,6 +4575,9 @@ mod tests {
         let ten = tm.konst(12, 10);
         let below = tm.ult(digit, ten);
         assert_eq!(tm.as_const(below), Some(1));
+        let below = tm.slt(digit, ten);
+        assert_eq!(tm.as_const(below), Some(1));
+        assert_eq!(tm.srange(digit, 0), (0, 9));
 
         let scaled = tm.scale(digit, 3);
         assert_eq!(tm.ubound(scaled, 0), 27);
@@ -4573,6 +4585,12 @@ mod tests {
         let near_miss = tm.sub(a, nine_b);
         let near_below = tm.ult(near_miss, ten);
         assert_eq!(tm.as_const(near_below), None);
+        let near_signed_below = tm.slt(near_miss, ten);
+        assert_eq!(tm.as_const(near_signed_below), None);
+        let sign_crossing = tm.scale(digit, 256);
+        let zero = tm.konst(12, 0);
+        let negative = tm.slt(sign_crossing, zero);
+        assert_eq!(tm.as_const(negative), None);
         for v in 0..4096u64 {
             let env = Env {
                 syms: [(0, v)].into_iter().collect(),
@@ -4582,6 +4600,10 @@ mod tests {
             assert_eq!(
                 tm.eval(near_below, &env, &mut HashMap::new()),
                 u64::from(v / 100 - 9 * (v / 1000) < 10)
+            );
+            assert_eq!(
+                tm.eval(negative, &env, &mut HashMap::new()),
+                u64::from(v / 100 % 10 >= 8)
             );
         }
     }
