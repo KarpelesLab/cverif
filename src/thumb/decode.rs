@@ -308,7 +308,7 @@ pub enum Op {
         rn: Option<Reg>,
         src: Operand,
     },
-    /// Register-controlled shift: rd = rn <shift> (rm & 0xff). shift is one of Lsl, Lsr, Asr, Ror.
+    /// Register-controlled shift. `rd = rn <shift> (rm & 0xff)`, where `shift` is Lsl, Lsr, Asr or Ror.
     ShiftReg {
         shift: Shift,
         s: bool,
@@ -444,7 +444,7 @@ pub enum Op {
     },
     /// LDM/STM/PUSH/POP. regs = bitmask (bit i = register i). before=false: increment-after (LDMIA/STMIA/POP);
     /// before=true: decrement-before (LDMDB/STMDB/PUSH). Single-register 32-bit PUSH/POP (encoded as
-    /// STR rt,[sp,#-4]! / LDR rt,[sp],#4) are decoded as Store/Load.
+    /// `STR rt,[sp,#-4]!` and `LDR rt,[sp],#4`) are decoded as Store/Load.
     LoadMulti {
         rn: Reg,
         regs: u16,

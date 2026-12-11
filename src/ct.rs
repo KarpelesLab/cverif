@@ -1793,7 +1793,7 @@ pub struct Checker {
     /// The first violation found (the verdict's).
     pub violation: Option<Violation>,
     /// Every distinct violation found, the first included, in the order found: at most
-    /// [`MAX_VIOLATIONS`], one per instruction and reason (see [`Checker::fail`]).
+    /// [`MAX_VIOLATIONS`], one per instruction and reason (see `Checker::fail`).
     pub violations: Vec<Violation>,
     /// The values whose obligations failed, with the path condition where they did: the checks
     /// that follow take them as revealed there (see [`Checker::continue_past`]); and whether
@@ -1902,7 +1902,7 @@ pub struct Checker {
     /// Per parameter: the label of its declaration as one whose memory is public, if it is
     /// one, and the record it points to, if it points to one.
     param_pub: Vec<(Option<String>, Option<u32>)>,
-    /// The declarations of public memory a load relied on (see [`Checker::public_at`]): the
+    /// The declarations of public memory a load relied on (see `Checker::public_at`): the
     /// claim rests on them.
     pub assumed_public: BTreeSet<String>,
     /// On some path the function returns a value that may depend on the secrets (see
@@ -2299,7 +2299,7 @@ impl Checker {
     }
 
     /// Are the `size` bytes at offset `off` of a local object of type `ty` (a record, an array
-    /// of records) declared public (see [`Checker::public_at`])?  Then they do not depend on
+    /// of records) declared public (see `Checker::public_at`)?  Then they do not depend on
     /// the secrets, whatever a call did to them; the declaration is recorded as relied on.
     pub fn public_in_object(&mut self, ty: Option<u32>, off: u32, size: u32) -> bool {
         let Some(&r) = ty.and_then(|t| self.spec.declared.types.get(&t)) else {
@@ -2334,14 +2334,14 @@ impl Checker {
         }
     }
 
-    /// Is anything declared public (see [`Checker::public_at`])?
+    /// Is anything declared public (see `Checker::public_at`)?
     pub fn declares_public(&self) -> bool {
         let p = &self.spec.declared;
         !(p.objects.is_empty() && p.members.is_empty() && p.whole.is_empty() && p.params.is_empty() && !p.pointees)
     }
 
     /// The function stores `val` (`size` bytes) at `addr`, at the instruction at `at`: into
-    /// memory declared public (see [`Checker::public_at`]), a value that depends on the
+    /// memory declared public (see `Checker::public_at`), a value that depends on the
     /// secrets is a violation.
     pub fn store_declared_public(&mut self, ctx: &mut Ctx, addr: T, size: u32, val: T, at: u32) {
         if !self.mentions(ctx, val) {
@@ -2991,7 +2991,7 @@ impl Checker {
     /// that falls through, but only the first copy is known to be there.  When it fails,
     /// it is asked again with the second copy on the same path too: each branch condition
     /// `c` found to depend on the secrets is taken as the same in both copies where the path
-    /// reached it, `A -> c = c'` ([`Checker::continue_past`], with `branch`).  So `r5` is 0
+    /// reached it, `A -> c = c'` (`Checker::continue_past`, with `branch`).  So `r5` is 0
     /// in both copies, the same value.
     ///
     /// Soundness.  What this decides (what a callee is given as secret, whether a store
@@ -3011,7 +3011,7 @@ impl Checker {
     /// fix (`r5` where only `r5 != 0` is known) still differs in two such runs, and is secret.
     /// A loop step from an arbitrary state, or a check before any violation, asks the first
     /// question only.  The second question goes to the solver of the obligations past a
-    /// violation, with its budget ([`Checker::check_past`]): when it gives up, `t` is secret.
+    /// violation, with its budget (`Checker::check_past`): when it gives up, `t` is secret.
     pub fn independent(&mut self, ctx: &mut Ctx, t: T) -> bool {
         match self.indep(ctx, t) {
             Ok(()) => true,
@@ -3462,7 +3462,7 @@ impl Checker {
     /// memory model cannot rule out, which make the load a choice among what may be there).
     /// Two runs on the same path then hold the same bytes there at the call.  The callee reads
     /// the memory at its entry as those bytes at its pointer parameter plus the same offset
-    /// (see [`Checker::entry_public_at`]): the same bytes, equal in both runs.  Every other
+    /// (see `Checker::entry_public_at`): the same bytes, equal in both runs.  Every other
     /// byte of memory is secret for it, as before.  `v` itself must be public: a pointer
     /// whose value depends on the secrets would put the words elsewhere in the two runs.
     pub fn public_words(&mut self, ctx: &mut Ctx, v: T, n: u32, read: &mut dyn FnMut(&mut Ctx, T) -> T) -> u64 {
@@ -3591,7 +3591,7 @@ impl Checker {
     /// of a value that depends on the secrets outside secret memory, and the places this
     /// function's own callers left secrets at (`entry_places`); each must be at a fixed
     /// address, or at one the path condition encloses in a range from a fixed address (see
-    /// [`enclose`]), itself independent of the secrets.  At most [`PLACE_WORDS`] words.
+    /// `enclose`), itself independent of the secrets.  At most [`PLACE_WORDS`] words.
     ///
     /// Soundness.  The bytes of memory that may differ between two runs of this function on
     /// the same path, at the call, are the ones [`Checker::secret_in_memory`] looks at: those of
@@ -3704,7 +3704,7 @@ impl Checker {
     /// own, a memory routine's fill or copy of a known length, or the words a callee writes
     /// on every path that returns (see [`Checker::wrote_callee`]).  Not inside an arm of a
     /// region whose arms are merged (`Ctx::guards`), where the store is made under the arm's
-    /// condition only.  (At most [`MAX_WRITTEN`] of them are kept: past that, a write is
+    /// condition only.  (At most `MAX_WRITTEN` of them are kept: past that, a write is
     /// forgotten, which only makes fewer words written.)
     pub fn wrote(&mut self, ctx: &Ctx, addr: T, n: u32) {
         if n == 0 || !ctx.guards.is_empty() || self.written.len() >= MAX_WRITTEN || ctx.tm.width(addr) != 32 {
@@ -3787,7 +3787,7 @@ impl Checker {
     /// The path returns: behind each pointer parameter, keep in [`Checker::written_words`]
     /// only the words this path has written as well.
     ///
-    /// Soundness.  Every byte in [`Checker::written`] was written on this path, from its start
+    /// Soundness.  Every byte in `Checker::written` was written on this path, from its start
     /// (a path from the entry, see [`Checker::begin_entry`]; a segment that starts elsewhere
     /// starts with none, see [`Checker::begin_path`]): by a store of the function's own made
     /// unconditionally on the path (not under the guard of a merged region), by a memory
@@ -3843,7 +3843,7 @@ impl Checker {
 
     /// A call that leaves secrets in memory only at known places gave the bytes `places`
     /// (address, size) values that depend on no secret: from snapshot `epoch` on, they are
-    /// public (see [`Checker::fresh_at`]), but where a place of `footprint` recorded from now
+    /// public (see `Checker::fresh_at`), but where a place of `footprint` recorded from now
     /// on meets them.  To be called after the places of the secrets stored before the call
     /// are recorded (see [`Checker::keep_secret_stores`]), and before those of the call's
     /// own extents (see [`Checker::secret_places_from`]).
@@ -3964,7 +3964,7 @@ impl Checker {
     /// function may store a value that depends on the secrets: every such store (of its own,
     /// of a memory routine, of a callee given its memory, see `verify::ct_hooks::ct_event`)
     /// comes here with its address and size, and the offsets of its bytes are enclosed in
-    /// the words recorded (see [`enclose`]: the address the parameter plus a constant plus
+    /// the words recorded (see `enclose`: the address the parameter plus a constant plus
     /// terms the path condition bounds, on this path) or the extent is unbounded.  A path
     /// not explored (a bounded result) may store elsewhere: the claim of the function is then
     /// not proved, and so neither is that of a caller that rests on it.
@@ -4221,7 +4221,7 @@ impl Checker {
     /// at one of these places, at a place of `footprint` (kept from earlier calls, for every
     /// later snapshot), in secret memory (told by the address, as ever), or where the old
     /// snapshot was secret as a whole (`epochs`, `from`: then this does not apply).  A load
-    /// is public only where its address is apart from every place (see [`Checker::apart`]);
+    /// is public only where its address is apart from every place (see `Checker::apart`);
     /// any load it cannot tell apart is secret.  Memory snapshots only grow along a path.
     pub fn keep_secret_stores(&mut self, ctx: &mut Ctx, stores: &[(T, T)], havoc: bool, now: u32, epoch: u32) -> bool {
         if havoc || self.from.is_some() || self.epochs.contains(&now) {
@@ -4446,11 +4446,11 @@ impl Checker {
     /// of the stores of secrets, unless a snapshot it rests on is secret as a whole (`from`,
     /// `epochs`: then the step takes it so) or, in a function checked with all of memory
     /// secret, outside the words its callers show to be public (which a step takes as secret
-    /// in every snapshot, see [`Checker::entry_public_at`]).  A place joins `seen` only with
+    /// in every snapshot, see `Checker::entry_public_at`).  A place joins `seen` only with
     /// an address that means the same in every state of the loop: a term of the function's
     /// parameters as they were at the entry, of memory at the entry and of constants, or one
     /// such term plus offsets the path condition here bounds, the place then widened to
-    /// cover every offset (see [`enclose`]).  Any other place makes the step take all of
+    /// cover every offset (see `enclose`).  Any other place makes the step take all of
     /// memory as secret.  A load in a step not shown apart from every place is secret.
     pub fn arrival_world(&mut self, ctx: &mut Ctx, stores: &[(T, T)], now: &[u32], seen: &mut Secrets) -> bool {
         if self.from.is_some() || now.iter().any(|m| self.epochs.contains(m)) {
@@ -4537,7 +4537,7 @@ impl Checker {
     }
 
     /// Checked with all of memory secret but the words its callers show to be public (see
-    /// [`Checker::entry_public_at`]).
+    /// `Checker::entry_public_at`).
     pub fn entry_world(&self) -> bool {
         self.entry_world
     }
@@ -4852,6 +4852,6 @@ pub struct Outcome {
     /// verdict is to be taken from a run without them.
     pub perturbed: bool,
     /// The list `violations` is cut short: some checks past the first violation were not
-    /// made, or not settled (see [`Checker::unchecked`]).  Why, with how many instructions.
+    /// made, or not settled (see `Checker::unchecked`).  Why, with how many instructions.
     pub cut_short: Option<String>,
 }

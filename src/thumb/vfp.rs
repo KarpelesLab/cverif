@@ -245,7 +245,7 @@ pub enum VfpOp {
         vd: VReg,
         vm: VReg,
     },
-    /// VSEL<cond> (cond is one of Eq, Vs, Ge, Gt).
+    /// `VSEL<cond>` where `cond` is Eq, Vs, Ge or Gt.
     Sel {
         cond: Cond,
         vd: VReg,
@@ -286,13 +286,13 @@ pub enum VfpOp {
         rt2: Reg,
         dm: u8,
     },
-    /// VMOV.32 Dd[x], Rt
+    /// `VMOV.32 Dd[x], Rt`
     ToScalar {
         dd: u8,
         x: u8,
         rt: Reg,
     },
-    /// VMOV.32 Rt, Dn[x]
+    /// `VMOV.32 Rt, Dn[x]`
     FromScalar {
         rt: Reg,
         dn: u8,

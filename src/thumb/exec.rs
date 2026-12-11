@@ -148,7 +148,7 @@ pub type Blocks = HashMap<u32, (String, Option<Reg>, u32)>;
 #[derive(Clone)]
 pub struct Machine {
     pub regs: [T; 16],
-    /// Floating-point registers s0-s31; d<n> is s<2n+1>:s<2n>.
+    /// Floating-point registers `s0` through `s31`. `d<n>` is `s<2n+1>:s<2n>`.
     pub fregs: [T; 32],
     fpflags: fpu::FpFlags,
     /// The core has no floating-point unit and the image passes nothing in its registers

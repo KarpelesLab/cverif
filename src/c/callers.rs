@@ -24,7 +24,7 @@
 //! object (`&x`, an array that decays, a string literal, a function) or of a member at a
 //! constant offset other than zero into whatever a pointer points to (`&msg->field`, the
 //! array `msg->buf` that decays to a pointer to its first element, `&msg->tab[2]`): see
-//! [`address_nonzero`].  A null pointer compares unequal to a pointer to any object or
+//! `address_nonzero`.  A null pointer compares unequal to a pointer to any object or
 //! function (C11 6.3.2.3p3), and `p->m` with `p` null designates no object (6.5.2.3p4,
 //! 6.5.3.2p4) while `p + k` that leaves an object, or would come back round to address zero,
 //! is undefined (6.5.6p8).  These are the reasons compilers give for treating the argument as
@@ -78,7 +78,7 @@ pub struct Callers {
     /// values (gcc drops `level &&` from a loop's test in the callee).
     pub nonzero: Vec<Vec<bool>>,
     /// Per parameter: `nonzero`, and some call passes the address of an object or of a member
-    /// of one (see [`address_nonzero`]), which is said in the verdict.
+    /// of one (see `address_nonzero`), which is said in the verdict.
     pub nonzero_address: Vec<Vec<bool>>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
