@@ -5028,6 +5028,33 @@ fn build_cut_in(
             Node::Load(..) => Some((vec![(mv1[i], 1)].into_boxed_slice(), false)),
             _ => None,
         };
+        // A load's fixed field offset can be part of the source address expression
+        // even though the machine register only holds the rest of the address.
+        if w == 32
+            && matches!(l.place, Place::Reg(0..=12))
+            && !l.cands.iter().any(|c| match c {
+                Cand::Inv(_) => false,
+                Cand::Lin(_, _, _, b) => entry_only(ctx, *b),
+                _ => true,
+            })
+            && let (Some(e2), Some(m2)) = (&ev2, &mv2)
+        {
+            for (k, (a, b)) in ev1.iter().zip(e2).enumerate() {
+                if !matches!(exprs[k].kind, EK::Addr(_) | EK::PtrAdd(..)) {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (*a, *b)
+                    && let Some(d) = ctx.tm.const_diff(mv1[i], a)
+                    && d != 0
+                    && crate::term::sext64(d, 32).unsigned_abs() <= 32
+                    && ctx.tm.const_diff(m2[i], b) == Some(d)
+                {
+                    let d = ctx.tm.konst(32, d);
+                    l.cands.push(Cand::LinE(k, 1, None, d));
+                    break;
+                }
+            }
+        }
         if w == 32
             && ctx.tm.as_const(mv1[i]).is_none()
             && !l.cands.iter().any(|c| matches!(c, Cand::LinE(..)))
