@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/KarpelesLab/cverif/compare/v0.1.14...v0.1.15) - 2026-12-12
+
+### Added
+
+- *(c)* a result that not_sure answers decide says what would decide them
+- *(loops)* a count the binary keeps going down to zero where the source counts up to a bound is bounded in the relation
+- *(calls)* a call of a function of the program whose source writes nothing, made again over the same memory, is the first call's value
+- *(loops)* a counted loop that reads or writes its element p[i] has n elements inside one object, not n - 1
+- *(loops)* a local the source points to on one way into a loop is placed in the frame through the pointer the binary walks it with
+- *(qualify)* newlib's strrchr, strchr called in a loop, is proved by its code against C11's contract
+- *(qualify)* newlib's memchr for ARMv7E-M, a doubleword at a time with UADD8 and SEL, is proved by its code against C11's contract
+
+### Documentation
+
+- CMSIS 3 core headers, what decides not_sure answers, mrs apsr
+- fix public Rustdoc links and instruction syntax
+
+### Fixed
+
+- *(loops)* retry with cut points at inner joins only for a step with too many paths
+- *(loops)* also pair loops entered at their test from a prefix ending at their first jump back
+- *(c)* the compilers' own <stddef.h> is read, and __TMS470__ names a compiler
+- *(ct)* a check left out of date by the cap on rounds of callee checks is not established
+- *(ct)* a constant-time claim kept under two readings of the build or source is one both readings' checks make
+- *(readings)* a caller of a function read two ways is verified under both, also where the function is proved under both
+- *(verify)* prove lexer loops across inlined calls
+- *(verify)* prefer backward branch targets for loop joins
+- *(verify)* split crowded loop proofs at inner joins
+- *(verify)* retain all sampled locations for live locals at joins
+- *(verify)* keep copies of inner loop joins together
+- *(verify)* prove formatting loops over local digit buffers
+- *(verify)* align rotated loop bodies during induction
+- *(verify)* derive elided calls from their source return paths
+- *(verify)* end the borrow of aggregate return storage
+- *(verify)* retry the callee that may change a reused argument
+- *(solver)* bound signed comparisons of unsigned remainders
+- *(verify)* bound loop counts for shifted array indices
+- *(verify)* retain fixed field displacements in loop relations
+- *(verify)* relate inlined parameters to caller locals at loop cuts
+- *(verify)* retain proved world-memory cells across loop cuts
+- *(c)* infer bounded addition and subtraction in returns
+- *(solver)* bound scaled remainders of unsigned quotients
+- *(coverage)* recognize marked alignment after proved Thumb byte tables
+- *(verify)* honor wall-clock limits in division proofs
+- *(ci)* report test results as they finish
+- *(ci)* return a failure status when timing tests fail
+- *(cli)* validate inputs and preserve assembly and image coverage
+- *(realign)* a function given a BOUNDED verdict where a local placed by rounding the stack pointer was passed to a call is verified for each value of the pointer's low bits
+- *(protector)* the canary check before the sibling call that ends a function the source follows is the build's, where the guard changed while it ran
+- *(verify)* a function proved from its callers' proofs names what they rest on
+- *(ct)* a result made weaker under another reading of the build or source no longer keeps a constant-time claim
+- *(joins)* a pure call's value or an old value an arrival refuted is dropped from the relation at a join, as in the induction
+- *(cache)* a result resting on what stores elsewhere leave in a static is no hit once they change
+- *(verify)* an attempt that stopped to name a callee to follow is never PROVED, whoever reads it
+- *(recursion)* the attempt with the recursive call given the binary's value is no proof where it stopped to name a callee to follow
+- *(aliasing)* only an `optimize` attribute, not an identifier of that name, keeps GCC's strict aliasing out of a unit
+
+### Testing
+
+- let a work budget decide where division routines are proved
+- *(library)* find the strrchr zero test in either newlib build
+- *(asm)* a CMSIS 3 core header in the shape of core_sc000.h is proved, mutants are not
+- *(joins)* a pure call's value refuted at a join cut is shown dropped by a binary the cuts can prove
+
 ## [0.1.14](https://github.com/KarpelesLab/cverif/compare/v0.1.13...v0.1.14) - 2026-12-10
 
 ### Added
