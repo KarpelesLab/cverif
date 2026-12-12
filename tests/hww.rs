@@ -6730,3 +6730,39 @@ fn array_of_run_time_size_after_a_loop_as_reported() {
     // fill being given up on (which question came first then decided the verdict).
     assert!(!st.detail().contains("prover gave up"), "{}", describe(&r));
 }
+
+/// Trezor Safe 3 bootloader: `rng_fill_buffer`, a count going down by four from a size while
+/// it is at least four (`remaining -= 4`), which the binary keeps as a pointer walking up to
+/// the start plus the size rounded down (`p != buf + (n & ~3)`).  The two exits agree only for
+/// counts whose low bits are the size's: the relation needs `(n - remaining) & 3 == 0`, a fact
+/// about the low bits of a count relative to a variable the loop does not move (`VFact::DiffLow`
+/// guessed in `verify::loops`).  Not proved: a loop left early, or a word skipped, at one count
+/// past what bounded exploration reaches (C mutants).
+#[test]
+fn count_down_by_four_from_a_size() {
+    let src = corpus("rng_fill.c");
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(
+                func(&r, "rng_fill_buffer").status,
+                Status::Proved,
+                "{what}\n{}",
+                describe(&r)
+            );
+            for m in ["1", "2", "3"] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={m}")]), &src);
+                let s = &func(&r, "rng_fill_buffer").status;
+                assert!(
+                    matches!(s, Status::Mismatch(_) | Status::Bounded(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

@@ -5276,6 +5276,32 @@ fn build_cut_in(
             {
                 vfacts.push(VFact::Low(VRef::C(x), mask, k & mask));
             }
+            // The same low bits taken relative to a variable the loop does not move: a count
+            // going down by four from a size (`remaining -= 4` while `remaining >= 4`), whose
+            // low bits are those of the size, where the binary walks a pointer up to the
+            // start plus the size rounded down (`p != buf + (n & ~3)`).  Both exits agree
+            // only for a count whose low bits are the size's, which no constant says.  A guess
+            // like the rest: assumed at the start of a step, checked at every arrival.
+            let Some(env) = &ex.env else { continue };
+            let mut memo = HashMap::new();
+            let xv = ctx.tm.eval(cv1[x], env, &mut memo);
+            let mut n = 0;
+            for y in 0..c_locs.len() {
+                if y == x
+                    || n >= 4
+                    || cv1[y] != cv2[y]
+                    || ctx.tm.width(cv1[y]) != 32
+                    || ctx.tm.as_const(cv1[y]).is_some()
+                {
+                    continue;
+                }
+                let c = ctx.tm.eval(cv1[y], env, &mut memo).wrapping_sub(xv) & mask;
+                let f = VFact::DiffLow(VRef::C(x), VRef::C(y), mask, c);
+                if !vfacts.contains(&f) {
+                    vfacts.push(f);
+                    n += 1;
+                }
+            }
         }
     }
     // A source variable the binary keeps scaled by `a` (a count kept as the distance between
