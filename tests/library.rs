@@ -1402,18 +1402,32 @@ fn newlib_doubleword_memchr_mutants_are_not_proved() {
 /// the test for the character zero made one for 1 (ARMv6-M) or left out (ARMv7-M: the search
 /// for zero goes on past the terminator), the value returned taken from the next start
 /// (ARMv7-M) or from it while the last match was null (ARMv6-M); and neither is it where the
-/// `strchr` it calls is made wrong.
+/// `strchr` it calls is made wrong.  (newlib builds differ in the register the ARMv6-M routine
+/// tests the character in: `cmp r3, #0` after `uxtb r3, r1`, or `cmp r1, #0` after `uxtb r1,
+/// r1`.  The first of the alternatives found in the routine is the one made wrong.)
 #[test]
 fn newlib_strrchr_mutants_are_not_proved() {
-    // (Each: the halfword of the instruction in the routine, and what it is made.)
-    let mutants: [(&str, &[(u16, u16)]); 2] = [
+    // (Each: alternatives of the halfword of the instruction in the routine, and what it is
+    // made.)
+    type Alternatives = &'static [(u16, u16)];
+    let mutants: [(&str, &[Alternatives]); 2] = [
         (
             "cortex-m0plus",
-            &[(0x1c58, 0x1c98), (0x001d, 0x0025), (0x2b00, 0x2b01), (0x0028, 0x0018)],
+            &[
+                &[(0x1c58, 0x1c98)],
+                &[(0x001d, 0x0025)],
+                &[(0x2b00, 0x2b01), (0x2900, 0x2901)],
+                &[(0x0028, 0x0018)],
+            ],
         ),
         (
             "cortex-m3",
-            &[(0x1c43, 0x1c83), (0x4605, 0x461d), (0xd00c, 0xbf00), (0x4628, 0x4618)],
+            &[
+                &[(0x1c43, 0x1c83)],
+                &[(0x4605, 0x461d)],
+                &[(0xd00c, 0xbf00)],
+                &[(0x4628, 0x4618)],
+            ],
         ),
     ];
     for (cpu, list) in mutants {
@@ -1431,7 +1445,7 @@ fn newlib_strrchr_mutants_are_not_proved() {
             assert_ne!(func(&r, "strrchr").status, Status::Proved, "{cpu} {what}:\n{d}");
             assert_ne!(func(&r, "rchr").status, Status::Proved, "{cpu} {what}:\n{d}");
         };
-        for &(from, to) in list {
+        for &alternatives in list {
             let mut image = cverif::inputs::load(&bytes, 0, &[], &[], None).unwrap();
             let sym = (image.symbols.iter())
                 .find(|s| s.name == "strrchr")
@@ -1442,10 +1456,14 @@ fn newlib_strrchr_mutants_are_not_proved() {
                 .find(|s| s.addr <= start && start + sym.size <= s.addr + s.data.len() as u32)
                 .expect("the routine's segment");
             let code = &mut seg.data[(start - seg.addr) as usize..][..sym.size as usize];
-            let at = (0..code.len() - 1)
-                .step_by(2)
-                .find(|&i| code[i..i + 2] == from.to_le_bytes())
-                .unwrap_or_else(|| panic!("no {from:04x} in {cpu}'s strrchr"));
+            let (at, (from, to)) = (alternatives.iter())
+                .find_map(|&(from, to)| {
+                    let at = (0..code.len() - 1)
+                        .step_by(2)
+                        .find(|&i| code[i..i + 2] == from.to_le_bytes())?;
+                    Some((at, (from, to)))
+                })
+                .unwrap_or_else(|| panic!("none of {alternatives:04x?} in {cpu}'s strrchr"));
             code[at..at + 2].copy_from_slice(&to.to_le_bytes());
             run(&image, &format!("{from:04x} made {to:04x}"));
         }
