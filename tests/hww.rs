@@ -6767,6 +6767,44 @@ fn count_down_by_four_from_a_size() {
     }
 }
 
+/// Trezor Safe 3 bootloader: nanopb's `pb_skip_field`, with `pb_skip_varint`'s loop inline
+/// (`do { if (!pb_read(stream, &byte, 1)) return false; } while (byte & 0x80);`).  The binary
+/// keeps `byte` in the low byte of a word of its frame (`View::Masked` guessed for a frame
+/// word), and returns the `true` of the last `pb_read` still in r0 where the source returns
+/// `true` (a register holding a call's result that the path pins to the same constant at
+/// every arrival).  Not proved: the byte read changed, the value returned changed, the loop
+/// left after 100000 rounds (C mutants).
+#[test]
+fn byte_filled_by_a_callee_in_a_loop() {
+    let src = corpus("pb_skip.c");
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-Os", "-O2"] {
+            let what = format!("{} {:?} {opt}", cc.name, cc.flags);
+            let flags = [opt, "-fstack-protector-strong"];
+            let r = check(&build(cc, &src, &flags), &src);
+            assert_eq!(
+                func(&r, "pb_skip_field").status,
+                Status::Proved,
+                "{what}\n{}",
+                describe(&r)
+            );
+            for m in ["1", "2", "3"] {
+                let mutant = format!("-DMUTANT={m}");
+                let r = check(&build(cc, &src, &[opt, "-fstack-protector-strong", &mutant]), &src);
+                let s = &func(&r, "pb_skip_field").status;
+                assert!(
+                    matches!(s, Status::Mismatch(_) | Status::Bounded(_)),
+                    "{what} mutant {m}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// Trezor Safe 3 bootloader: `workflow_empty_device`, `handle_wait_for_host`, loops that call
 /// functions handed a local structure of more than 256 bytes (`protob_ios_t`).  No relation
 /// was set up at their cut points, the local being too large to track byte by byte; locals up

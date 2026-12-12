@@ -4313,6 +4313,36 @@ fn build_cut_in(
         if matches!(l.cands.first(), Some(Cand::Obj(..))) {
             continue;
         }
+        // (A register holding at each arrival seen the result of another call, which the path
+        // pins to the same constant each time: the `true` of the call a loop's test follows,
+        // `while (pb_read(s, &b, 1) && (b & 0x80))` with the cut after the call, the binary
+        // returning that register where the source returns `true`.  The constant is a guess
+        // like every candidate, checked at every arrival.)
+        if !steady
+            && let (Some(m2), Some(env)) = (&mv2, &ex.env)
+            && matches!(l.place, Place::Reg(0..=12))
+            && pin_asks < 32
+        {
+            // (a call's result, or a narrower one widened: a `bool`)
+            let ret = |ctx: &Ctx, t: T| {
+                let t = match ctx.tm.node(t) {
+                    Node::ZExt(x) => *x,
+                    _ => t,
+                };
+                matches!(ctx.tm.node(t), Node::Sym(id) if ctx.tm.sym_name(*id).starts_with("ret"))
+            };
+            if ret(ctx, mv1[i]) && ret(ctx, m2[i]) {
+                let k1 = ctx.tm.eval(mv1[i], env, &mut HashMap::new());
+                let k2 = ctx.tm.eval(m2[i], env, &mut HashMap::new());
+                if k1 == k2 {
+                    let k = ctx.tm.konst(w, k1);
+                    pin_asks += 1;
+                    if same_on_path(ctx, ex, mv1[i], k) && same_on_path(ctx, ex, m2[i], k) {
+                        l.cands.push(Cand::Inv(k));
+                    }
+                }
+            }
+        }
         if steady {
             l.cands.push(Cand::Inv(mv1[i]));
             // (A term the path pins to a constant: the result of a test kept to be returned
@@ -4404,6 +4434,42 @@ fn build_cut_in(
                 };
                 if also {
                     l.cands.push(Cand::Rel(j, view));
+                }
+            }
+        }
+        // A word of the frame whose low byte or half-word is a narrower source variable at
+        // every arrival seen, its other bits not related to anything (`View::Masked`): a
+        // `uint8_t` local handed to a callee that fills it (`pb_read(stream, &byte, 1)` in a
+        // loop), its slot in the frame the word GCC's `push {r0, r1, ...}` made for it.  The
+        // two sides compare the byte at each call, so the step needs it related.  A guess
+        // like every candidate, checked at every arrival.
+        if let (Place::Mem { .. }, 32) = (l.place, w)
+            && !l.cands.iter().any(|c| matches!(c, Cand::Rel(_, View::Masked(_))))
+        {
+            for (j, &c) in cv1.iter().enumerate() {
+                let cw = ctx.tm.width(c);
+                if !matches!(cw, 8 | 16)
+                    || ctx.tm.as_const(c).is_some()
+                    || ctx.mentions_uninit(c)
+                    || l.cands.iter().any(|x| matches!(x, Cand::Rel(m, _) if *m == j))
+                {
+                    continue;
+                }
+                let low = |ctx: &mut Ctx, t: T| ctx.tm.extract(t, 0, cw);
+                if low(ctx, mv1[i]) != c {
+                    continue;
+                }
+                let also = match (&cv2, &mv2) {
+                    (Some(c2), Some(m2)) => {
+                        let l2 = low(ctx, m2[i]);
+                        ctx.tm.width(c2[j]) == cw && same_on_path(ctx, ex, c2[j], l2)
+                    }
+                    _ => true,
+                };
+                // (one such candidate per location, as where an arrival guesses it: `lows`)
+                if also {
+                    l.cands.push(Cand::Rel(j, View::Masked(crate::term::mask(cw) as u32)));
+                    break;
                 }
             }
         }
