@@ -290,6 +290,17 @@ function is `PROVED` only if it is proved under every reading of its source.
   MISMATCH ...`) or `UNSUPPORTED`, with nothing of it counted as proved. The objects'
   initial values are compared under each reading too (`not_sure: where ...` in the data
   differences).
+- Where a fact cverif may be given would decide an answer, the result says which, after
+  the reason: the build's options (`--options`) for a macro they decide, the compiler
+  (`--compiler`) for one only the compiler defines, and the toolchain's include directories
+  (`-isystem`) where cverif read its own stand-in for a standard header (`<stdint.h>`...)
+  and the answer is whether the real one defines a name reserved for the implementation
+  (an include guard such as CMSIS's `__CORE_CMINSTR_H`). A unit whose first reading
+  cannot be read at all is skipped with the same words.
+- `__building_module(x)` (clang's `<stddef.h>`) is a query like `__has_feature(x)`. Where
+  the language may be C23, the compilers' `<stddef.h>` declares `nullptr_t` as
+  `typeof(nullptr)`: the unit is read, and a function that names `nullptr_t` or `nullptr`
+  is `UNSUPPORTED`.
 
 **Readings the image refutes.** A reading no build of the image could have come from
 is not verified. The evidence is the image's own bytes: in that reading, a function whose

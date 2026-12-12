@@ -122,7 +122,16 @@ functions and file-scope `asm` (accepted and ignored: the code it defines has no
 counts as unproved binary). The real CMSIS `cmsis_gcc.h` parses and its intrinsics are proved:
 the compiler predefines that cverif derives from the binary (see [micropython.md](micropython.md#what-the-numbers-say))
 include the target's `__ARM_ARCH_*` macros, so that the header selects the same intrinsics as
-the compiler did. The fence builtins (`__sync_synchronize`, `__atomic_thread_fence`,
+the compiler did. The CMSIS 3 core headers that SDKs vendor (`core_cm0.h`, `core_sc000.h`
+with `core_cmInstr.h` and `core_cmFunc.h`: compiler detection with armcc's embedded
+assembler functions in the branches not taken, include guards on names reserved for the
+implementation, bit-field register unions) are read too, and what an application does with
+them is proved (`tests/corpus/cmsis_core`), given what the build was: the toolchain's
+include directories (without them cverif reads its own `<stdint.h>`, and which reserved
+names the real one defines is not known, so the guards are not_sure), the compiler where the
+image does not name it (`--compiler`: the header has no branch for no compiler) and the
+options where it does not record them (`--options`, as for clang). The results name what is
+missing (see [usage.md](usage.md#not-sure-what-only-the-compiler-knows)). The fence builtins (`__sync_synchronize`, `__atomic_thread_fence`,
 `__atomic_signal_fence`) and `__builtin_bswap16/32/64`, `clz`, `ctz`, `popcount`, `parity`,
 `ffs` are modelled.
 
@@ -202,7 +211,9 @@ The summary line counts them and the JSON report lists them under `"asm_lints"` 
 Not modelled (`UNSUPPORTED`, with the text of the statement and the reason): an
 instruction that reads or writes sp, lr or pc other than a branch inside the text (in a
 function that is not naked), an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
-under the running function) or to the flags, special registers other than those listed, a
+under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
+`__get_APSR`: the flags the compiler's code left, which the source does not say), special
+registers other than those listed, a
 reference to a symbol, an access to a peripheral register from the text, exclusive accesses
 (`ldrex`/`strex`), operands wider than 32 bits or in floating-point registers, `asm goto`,
 and naked functions with C statements.
