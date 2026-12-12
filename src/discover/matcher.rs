@@ -855,6 +855,8 @@ pub(crate) fn run_with(
     // What a function was last tried with: it is tried again only when that changed.
     let mut tried_with: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
     let mut attempts: HashMap<u32, usize> = HashMap::new();
+    // Functions given their one attempt past the limit, with every direct callee placed.
+    let mut last_chance: HashSet<u32> = HashSet::new();
     let mut fallback = false;
     // (Set when `--timeout` stopped the rounds: what was not found then may be found by a run
     // given more time, and says so.)
@@ -965,10 +967,26 @@ pub(crate) fn run_with(
             c.sort();
             (known(env, f), c)
         };
+        // Every function the source defines and calls directly has an address: the state in
+        // which a trial is most likely to succeed, since a call to an unnamed function is only
+        // taken for the source's call where the source makes one at that point (see
+        // `verify::trial_unifying`), and code after a call the source never returns from has
+        // none (MicroPython's nlr_jump, whose binary goes on past its call of nlr_jump_fail).
+        // A function whose attempts ran out before its callees were all placed gets one more
+        // in that state, so that what is found does not depend on the round in which its
+        // callees happened to be named.  (Scheduling only: a name still comes from a trial
+        // that succeeded.)
+        let complete = |env: &CEnv, f: u32| {
+            direct[&f]
+                .iter()
+                .all(|g| *g == f || prog.funcs[*g as usize].body.is_none() || env.func_addr[*g as usize].is_some())
+        };
         let mut batch: Vec<u32> = (pending.iter().copied())
             .filter(|f| !big || plan.contains_key(f))
             .filter(|f| !big || tried_with.get(f) != Some(&key(&env, *f)))
-            .filter(|f| !big || attempts.get(f).is_none_or(|n| *n < 3))
+            .filter(|f| {
+                !big || attempts.get(f).is_none_or(|n| *n < 3) || (complete(&env, *f) && !last_chance.contains(f))
+            })
             .collect();
         if batch.is_empty() && big && !fallback {
             // Nothing the data or the call graph points at is left: by resemblance alone.
@@ -980,7 +998,11 @@ pub(crate) fn run_with(
         }
         for &f in &batch {
             tried_with.insert(f, key(&env, f));
-            *attempts.entry(f).or_default() += 1;
+            let n = attempts.entry(f).or_default();
+            if *n >= 3 {
+                last_chance.insert(f);
+            }
+            *n += 1;
         }
         if vopts.deadline.is_some_and(|d| Instant::now() > d) {
             eprintln!("discover: time is up after {round} round(s): the names found so far are kept");
