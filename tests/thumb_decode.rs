@@ -1633,3 +1633,172 @@ fn vfp_compiled_c_matches_objdump() {
     assert!(unsupported.is_empty(), "not decoded: {unsupported:?}");
     finish("floating-point C", stats);
 }
+
+/// What the architecture makes of a floating-point data-processing encoding (coprocessor 10 or
+/// 11, bit 4 of the second halfword clear), written from the encoding tables independently of
+/// the decoder: `T = 0` (`hw1` = 0xEExx, ARMv7-M ARM A6.4, with the FPv5 VRINTR / VRINTZ /
+/// VRINTX of ARMv8-M) and `T = 1` (`hw1` = 0xFExx, the ARMv8-M additions VSEL, VMAXNM /
+/// VMINNM, VRINT{A,N,P,M}, VCVT{A,N,P,M}, unconditional and so UNPREDICTABLE in an IT block).
+/// `None` for an encoding the decoder must refuse: UNDEFINED (a double register d16-d31, which
+/// no M-profile unit has; an unallocated opcode), UNPREDICTABLE (a should-be-zero bit set, more
+/// fraction bits than the fixed-point size) or the half-precision conversions VCVTB / VCVTT,
+/// left unsupported on purpose.  `Some(text)`: the instruction, in the decoder's syntax.
+fn fp_data_processing(hw1: u32, hw2: u32, in_it: bool) -> Option<String> {
+    assert!(hw2 & 0x0e10 == 0x0a00);
+    let dbl = hw2 & 0x100 != 0;
+    let ty = if dbl { "f64" } else { "f32" };
+    let bit = |hw: u32, b: u32| (hw >> b) & 1;
+    // A register from its 4-bit field and its extra bit: `Sx` is `field:extra`, `Dx` is
+    // `extra:field`, and only d0-d15 exist.
+    let reg = |field: u32, extra: u32, double: bool| {
+        if double {
+            (extra == 0).then(|| format!("d{field}"))
+        } else {
+            Some(format!("s{}", field << 1 | extra))
+        }
+    };
+    let rd = |double: bool| reg((hw2 >> 12) & 15, bit(hw1, 6), double);
+    let rn = |double: bool| reg(hw1 & 15, bit(hw2, 7), double);
+    let rm = |double: bool| reg(hw2 & 15, bit(hw2, 5), double);
+    let three = |name: &str| Some(format!("{name}.{ty} {}, {}, {}", rd(dbl)?, rn(dbl)?, rm(dbl)?));
+    let two = |name: &str| Some(format!("{name}.{ty} {}, {}", rd(dbl)?, rm(dbl)?));
+    let (op6, op7) = (bit(hw2, 6) == 1, bit(hw2, 7) == 1);
+    if hw1 >> 8 == 0xfe {
+        if in_it {
+            return None;
+        }
+        return match (bit(hw1, 7), (hw1 >> 4) & 3) {
+            (0, cc) if !op6 => three(&format!("vsel{}", ["eq", "vs", "ge", "gt"][cc as usize])),
+            (1, 0) => three(if op6 { "vminnm" } else { "vmaxnm" }),
+            (1, 3) if hw1 & 8 != 0 && op6 => {
+                let rm_ = ["a", "n", "p", "m"][(hw1 & 3) as usize];
+                if hw1 & 4 == 0 {
+                    if op7 {
+                        return None;
+                    }
+                    two(&format!("vrint{rm_}"))
+                } else {
+                    let sign = if op7 { "s" } else { "u" };
+                    Some(format!("vcvt{rm_}.{sign}32.{ty} {}, {}", rd(false)?, rm(dbl)?))
+                }
+            }
+            _ => None,
+        };
+    }
+    assert_eq!(hw1 >> 8, 0xee);
+    // opc1 is bits 23, 21 and 20 (bit 22 is D); opc2 bits 19-16; opc3 bits 7-6.
+    match (bit(hw1, 7), (hw1 >> 4) & 3) {
+        (0, 0) => three(if op6 { "vmls" } else { "vmla" }),
+        (0, 1) => three(if op6 { "vnmla" } else { "vnmls" }),
+        (0, 2) => three(if op6 { "vnmul" } else { "vmul" }),
+        (0, 3) => three(if op6 { "vsub" } else { "vadd" }),
+        (1, 0) if !op6 => three("vdiv"),
+        (1, 0) => None,
+        (1, 1) => three(if op6 { "vfnma" } else { "vfnms" }),
+        (1, 2) => three(if op6 { "vfms" } else { "vfma" }),
+        _ if !op6 => {
+            // VMOV (immediate): bits 7 and 5 are (0).  VFPExpandImm(abcdefgh) is
+            // (-1)^a * (16 + efgh) / 16 * 2^n, n = cd + 1 if b is 0, cd - 3 if b is 1.
+            if op7 || bit(hw2, 5) == 1 {
+                return None;
+            }
+            let imm8 = (hw1 & 15) << 4 | (hw2 & 15);
+            let cd = ((imm8 >> 4) & 3) as i32;
+            let n = if imm8 & 0x40 == 0 { cd + 1 } else { cd - 3 };
+            let mag = f64::from(16 + (imm8 & 15)) / 16.0 * 2f64.powi(n);
+            let v = if imm8 & 0x80 != 0 { -mag } else { mag };
+            let text = if dbl {
+                format!("{v:?}")
+            } else {
+                format!("{:?}", v as f32)
+            };
+            Some(format!("vmov.{ty} {}, #{text}", rd(dbl)?))
+        }
+        _ => match hw1 & 15 {
+            0b0000 => two(if op7 { "vabs" } else { "vmov" }),
+            0b0001 => two(if op7 { "vsqrt" } else { "vneg" }),
+            0b0100 => two(if op7 { "vcmpe" } else { "vcmp" }),
+            // VCMP with zero: bit 5 and bits 3-0 are (0).
+            0b0101 if hw2 & 0x2f == 0 => Some(format!(
+                "{}.{ty} {}, #0.0",
+                if op7 { "vcmpe" } else { "vcmp" },
+                rd(dbl)?
+            )),
+            0b0110 => two(if op7 { "vrintz" } else { "vrintr" }),
+            0b0111 if !op7 => two("vrintx"),
+            // VCVT between double and single: the destination has the other precision.
+            0b0111 => {
+                let (d, m) = (rd(!dbl)?, rm(dbl)?);
+                Some(format!("vcvt.{}.{ty} {d}, {m}", if dbl { "f32" } else { "f64" }))
+            }
+            0b1000 => Some(format!(
+                "vcvt.{ty}.{}32 {}, {}",
+                if op7 { "s" } else { "u" },
+                rd(dbl)?,
+                rm(false)?
+            )),
+            // To or from fixed point (opc2 = 1 op 1 U): sx (bit 7) selects 32 bits, the
+            // fraction bits are the size minus imm4:i, UNPREDICTABLE below zero.
+            0b1010 | 0b1011 | 0b1110 | 0b1111 => {
+                let size = if op7 { 32 } else { 16 };
+                let imm = (hw2 & 15) << 1 | bit(hw2, 5);
+                if imm > size {
+                    return None;
+                }
+                let int = format!("{}{size}", if hw1 & 1 == 0 { "s" } else { "u" });
+                let d = rd(dbl)?;
+                let (to, from) = if hw1 & 4 != 0 {
+                    (int, ty.to_string())
+                } else {
+                    (ty.to_string(), int)
+                };
+                Some(format!("vcvt.{to}.{from} {d}, {d}, #{}", size - imm))
+            }
+            // To integer: VCVT rounds towards zero, VCVTR as FPSCR says.
+            0b1100 | 0b1101 => Some(format!(
+                "vcvt{}.{}32.{ty} {}, {}",
+                if op7 { "" } else { "r" },
+                if hw1 & 1 != 0 { "s" } else { "u" },
+                rd(false)?,
+                rm(dbl)?
+            )),
+            // 001x: VCVTB / VCVTT (half precision, not modelled); 1001: unallocated.
+            _ => None,
+        },
+    }
+}
+
+/// Every encoding of the floating-point data-processing class (`ee10 0b01` is
+/// `vnmls.f64 d0, d0, d1`): the decoder accepts exactly what the architecture defines, with the
+/// operation and registers the encoding tables give, and refuses the rest.
+#[test]
+fn vfp_data_processing_class_matches_the_encoding_tables() {
+    let mut checked = 0usize;
+    let mut accepted = 0usize;
+    let mut bad = Vec::new();
+    for hw1 in (0xee00..=0xeeffu32).chain(0xfe00..=0xfeff) {
+        // Every second halfword with coprocessor 10 or 11 and bit 4 clear.
+        for hw2 in (0..=0xffffu32).filter(|hw2| hw2 & 0x0e10 == 0x0a00) {
+            for in_it in [false, true] {
+                let bytes: Vec<u8> = [hw1 as u16, hw2 as u16].iter().flat_map(|h| h.to_le_bytes()).collect();
+                let insn = decode(&bytes, 0, in_it).expect("a 32-bit encoding always decodes to something");
+                let got = match insn.op {
+                    Op::Vfp(_) => Some(insn.to_string()),
+                    Op::Unsupported(_) => None,
+                    ref op => Some(format!("not floating point: {op:?}")),
+                };
+                let want = fp_data_processing(hw1, hw2, in_it);
+                checked += 1;
+                accepted += usize::from(got.is_some());
+                if got != want && bad.len() < 40 {
+                    bad.push(format!(
+                        "{hw1:04x} {hw2:04x} (in IT: {in_it}): decoder {got:?}, tables {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} encodings disagree:\n{}", bad.len(), bad.join("\n"));
+    assert_eq!(checked, 2 * 512 * 0x1000);
+    assert!(accepted > checked / 4, "only {accepted} of {checked} accepted");
+}

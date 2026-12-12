@@ -348,6 +348,17 @@ fn compare(code: &[u8], st: &State, mode: Mode, stats: &mut Stats) {
         *stats.declined.entry("ARMv8-M only".into()).or_default() += 1;
         return;
     }
+    // The reference has no floating-point unit: it stops at every coprocessor encoding.  The
+    // floating-point extension's space (coprocessors 10 and 11, ARMv7-M ARM A5.3.18 and A6)
+    // is compared elsewhere: the decoder against objdump and against the architecture's
+    // encoding tables (`tests/thumb_decode.rs`), the executor against QEMU's Cortex-M7
+    // (`tests/vfp_qemu.rs`), and a run for a core without the unit traps on it by the profile
+    // check, as for the ARMv8-M encodings above.  (A bit flip of a compiled `tst.w` gives
+    // `ee10 0b01`, `vnmls.f64 d0, d0, d1`: an FPv5-DP instruction, not an unsupported one.)
+    if arch::need(hw1, hw2) == arch::Need::Fp {
+        *stats.declined.entry("floating-point extension".into()).or_default() += 1;
+        return;
+    }
     let image = image_for(code);
     let (want, reads) = match run_reference(&image, st, mode) {
         Ok(x) => x,
@@ -523,6 +534,56 @@ fn blxns_is_unpredictable_before_armv8m() {
         Ok(Exit::Call { .. }) => {}
         Err(e) => panic!("blxns r1 on cortex-m33: {e:?}, want a call"),
         Ok(_) => panic!("blxns r1 on cortex-m33: not a call"),
+    }
+}
+
+/// Floating-point data processing (here `vnmls.f64 d0, d0, d1`, `ee10 0b01`, and
+/// `vnmls.f32 s0, s0, s2`, `ee10 0a01`), by the core: run on a unit that has the precision,
+/// a trap (UsageFault) on one without it or on a core without a unit, and not followed at all
+/// when whether the core has a unit is not known.
+#[test]
+fn fp_data_processing_by_the_core() {
+    let run = |code: [u16; 2], profile: arch::Profile| {
+        let bytes: Vec<u8> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let image = image_for(&bytes);
+        let mut ctx = Ctx::new(Limits::default());
+        let mut regs = [0 as T; 16];
+        for (i, r) in regs.iter_mut().enumerate() {
+            *r = ctx.tm.konst(32, 0x100 + i as u64);
+        }
+        let lr0 = ctx.tm.konst(32, RET as u64);
+        regs[14] = lr0;
+        let mut m = Machine::new(&mut ctx, AT, regs);
+        m.profile = profile;
+        m.run(&mut ctx, &image, lr0, &|_| Callee::External("elsewhere".into()))
+    };
+    let cpu = |c: &str, fpu: Option<&str>| {
+        let p = arch::Profile::from_cpu(c).unwrap();
+        fpu.map_or(p, |f| p.with_fpu(f).unwrap())
+    };
+    let double = [0xee10, 0x0b01];
+    let single = [0xee10, 0x0a01];
+    for (code, profile, want) in [
+        (double, cpu("cortex-m7", Some("fpv5-d16")), "return"),
+        (single, cpu("cortex-m7", Some("fpv5-d16")), "return"),
+        (single, cpu("cortex-m4", Some("fpv4-sp-d16")), "return"),
+        (double, cpu("cortex-m4", Some("fpv4-sp-d16")), "trap"),
+        (double, cpu("cortex-m33", Some("fpv5-sp-d16")), "trap"),
+        (double, cpu("cortex-m3", None), "trap"),
+        (single, cpu("cortex-m3", None), "trap"),
+        (double, cpu("cortex-m4", Some("none")), "trap"),
+        (double, cpu("cortex-m7", None), "unsupported"),
+        (single, cpu("cortex-m33", None), "unsupported"),
+    ] {
+        let what = format!("{:04x} {:04x} on {profile}", code[0], code[1]);
+        let got = match run(code, profile) {
+            Ok(Exit::Return) => "return",
+            Ok(Exit::Trap) => "trap",
+            Err(Stop::Unsupported(_)) => "unsupported",
+            Ok(_) => panic!("{what}: another exit"),
+            Err(e) => panic!("{what}: {e:?}"),
+        };
+        assert_eq!(got, want, "{what}");
     }
 }
 
