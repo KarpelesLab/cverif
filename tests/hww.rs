@@ -239,6 +239,10 @@ fn check_all(image: &Image, src: &Path) -> Report {
     let prog = cverif::c::parse_files(&srcs, &cverif::c::Options::for_image(image)).expect("parse C");
     let mut opts = Options::default();
     opts.work_limit = 30_000;
+    // The work budget decides, not the clock: the wall-clock limit per function is only a
+    // safety net (the proofs of the division routines linked in honor it too, and libgcc's
+    // `__aeabi_uldivmod` takes minutes on a slow machine).
+    opts.time_limit = std::time::Duration::from_secs(3600);
     opts.jobs = 2;
     verify(&prog, image, &opts)
 }
