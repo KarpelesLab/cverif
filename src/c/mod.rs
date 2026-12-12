@@ -724,6 +724,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
+            hints: pp.hints().to_vec(),
             iso: iso_recorded(&opts.target).map(|v| (v, FactSource::Recorded)),
         })
     };
@@ -911,6 +912,7 @@ fn parse_units_collect(
             unit_dep: pp.unit_dep(),
             derived: pp.derived().clone(),
             weak_names: pp.weak_names().clone(),
+            hints: pp.hints().to_vec(),
             iso: iso_known(&recorded, &target),
             facts,
         })
@@ -1111,7 +1113,22 @@ fn with_readings(
         .map(|(p, d)| (std::sync::Arc::new(p), d))
         .collect();
     let pres: Vec<&Pre> = firsts.iter().map(|p| &*p.0).collect();
-    let (mut prog, decls) = assemble(&pres)?;
+    // (A unit whose first reading cannot be read: what would decide its not_sure answers,
+    // which the reading may be wrong about.  Words only.)
+    let (mut prog, decls) = assemble(&pres).map_err(|fails| {
+        (fails.into_iter())
+            .map(|(at, msg)| match at.and_then(|i| firsts.get(i)) {
+                Some((p, _)) if !p.hints.is_empty() => (
+                    at,
+                    format!(
+                        "{msg}, as cverif first reads what only the compiler knows, which is not_sure here{}",
+                        readings::hint_of(&p.hints, !0)
+                    ),
+                ),
+                _ => (at, msg),
+            })
+            .collect::<Vec<_>>()
+    })?;
     if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
         for (i, (p, b)) in firsts.iter().enumerate() {
             eprintln!(
@@ -1168,6 +1185,8 @@ fn with_readings(
                             unsupported: Vec::new(),
                             failures: Vec::new(),
                             refuted: Vec::new(),
+                            deps: Default::default(),
+                            hints: Vec::new(),
                         }
                     } else {
                         let (names, statics) = names(i);
@@ -1207,6 +1226,25 @@ fn with_readings(
     let (readings, not_sure) = readings::plan(&prog, &explored, std::sync::Arc::new(assemble_with));
     prog.readings = readings;
     prog.not_sure = not_sure;
+    // (A function the first reading cannot read, whose source depends on not_sure answers:
+    // the results say which reading that is, and what would decide them.  Words only.)
+    for (f, func) in prog.funcs.iter_mut().enumerate() {
+        let Some(e) = (prog.func_def_unit.get(f).copied().flatten()).and_then(|u| explored.get(usize::from(u))) else {
+            continue;
+        };
+        let d = e.deps.get(&func.name).copied().unwrap_or(0) & !lex::DEP_MANY;
+        if let Some(why) = &mut func.unsupported
+            && d != 0
+            && !func.opaque
+            && !why.starts_with("not_sure")
+        {
+            *why = format!(
+                "not_sure: where {}, cverif cannot read the source: {why}{}",
+                e.atoms.describe(d, e.base),
+                readings::hint_of(&e.hints, d)
+            );
+        }
+    }
     Ok(prog)
 }
 
@@ -1236,6 +1274,8 @@ struct Pre {
     /// See `lex::Preprocessor::derived` and `weak_names`.
     derived: std::collections::HashMap<usize, (String, lex::Dep)>,
     weak_names: std::collections::HashSet<String>,
+    /// What would decide some of the not_sure answers (see `lex::Preprocessor::hints`).
+    hints: Vec<(String, lex::Dep)>,
     /// The unit's `__STDC_VERSION__` (0 for C90) where its own records, or what cverif was
     /// told of it, say it was built in a strict ISO mode (`-std=c99`, not `-std=gnu99`), with
     /// which of the two said so: see `readings::missing_call`.

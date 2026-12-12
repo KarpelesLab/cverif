@@ -580,6 +580,11 @@ pub struct Preprocessor {
     /// the real one not being found: what the real one defines beyond the standard is not
     /// known (see `compiler_dependent`).
     substituted: bool,
+    /// The standard headers read as cverif's stand-ins, in the order first read.
+    stand_ins: Vec<&'static str>,
+    /// Per hint (what would decide the answer: an option to give cverif), the atoms whose
+    /// value it would decide (see `hints`).
+    hints: Vec<(String, Dep)>,
     /// Predefined macros whose definition is not known, with what would decide it (see
     /// [`Preprocessor::set_target_queries`]).
     undecided: HashMap<&'static str, &'static str>,
@@ -1116,6 +1121,8 @@ impl Preprocessor {
             settled: Default::default(),
             predefined_names: Default::default(),
             substituted: false,
+            stand_ins: Vec::new(),
+            hints: Vec::new(),
             undecided: HashMap::new(),
             model: HashMap::new(),
             atoms: Atoms::default(),
@@ -1229,6 +1236,24 @@ impl Preprocessor {
     /// query whose answer it is here, and what decides that it is (see `derived`).
     pub(crate) fn derived(&self) -> &HashMap<usize, (String, Dep)> {
         &self.derived
+    }
+
+    /// What would decide not_sure answers of the unit, each with the atoms whose value it
+    /// would decide: the option to give cverif where a predefined macro is not known for want
+    /// of the build's options or of its compiler, the toolchain's include directories where a
+    /// name reserved for the implementation is not known because cverif read its own
+    /// stand-in for a standard header.  Only words for the results: nothing is decided by
+    /// them.
+    pub(crate) fn hints(&self) -> &[(String, Dep)] {
+        &self.hints
+    }
+
+    /// Note that `hint` would decide the atoms `dep` (see `hints`).
+    fn add_hint(&mut self, hint: String, dep: Dep) {
+        match self.hints.iter_mut().find(|(h, _)| *h == hint) {
+            Some((_, d)) => *d |= dep,
+            None => self.hints.push((hint, dep)),
+        }
     }
 
     /// The names a `#pragma weak` makes weak, in some reading.
@@ -1476,13 +1501,14 @@ impl Preprocessor {
                 return self.sub_run(toks, Some(c), loc);
             }
         }
-        if let Some((_, text)) = BUILTIN_HEADERS.iter().find(|(n, _)| *n == name) {
+        if let Some((std_name, text)) = BUILTIN_HEADERS.iter().find(|(n, _)| *n == name) {
             let p = PathBuf::from(format!("<builtin>/{name}"));
             if self.once.contains(&p) {
                 return Ok(Vec::new());
             }
             self.once.push(p.clone());
             self.substituted = true;
+            self.stand_ins.push(std_name);
             let toks = self.load_text(p.clone(), text)?;
             return self.sub_run(toks, Some(p), loc);
         }
@@ -2854,6 +2880,32 @@ impl Preprocessor {
             .collect();
         let (k, bit) = self.atoms.atom(&format!("#if {}", text.join(" ")));
         let v = self.atoms.value(k, self.flips);
+        // (What would decide it, for the results: see `hints`.)
+        for t in &post {
+            let Some(id) = t.ident().and_then(|s| s.strip_prefix(UNKNOWN)) else {
+                continue;
+            };
+            let id = id
+                .strip_prefix("defined(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(id);
+            let hint = if let Some(why) = self.undecided.get(id) {
+                why.to_string()
+            } else if self.queries.compiler == super::target::Compiler::Unknown && COMPILER_MACROS.contains(&id) {
+                "the image does not identify the compiler: name it with --compiler".to_string()
+            } else if self.library_dependent(id) {
+                format!(
+                    "cverif read its own <{}> in place of the toolchain's, not found in the \
+                     include directories given: which names reserved for the implementation \
+                     the real one defines is not known; give the toolchain's include \
+                     directories (-isystem)",
+                    self.stand_ins.first().copied().unwrap_or("?")
+                )
+            } else {
+                continue;
+            };
+            self.add_hint(hint, bit);
+        }
         Ok((v, ops.iter().fold(bit | tokdep, |d, o| d | o.dep)))
     }
 }

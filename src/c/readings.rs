@@ -317,6 +317,35 @@ pub(super) struct Explored {
     /// The answers of the readings the image refutes (see `missing_call`), where they are
     /// portable (see `native_of`), with why.
     pub refuted: Vec<(Option<BTreeMap<String, bool>>, String)>,
+    /// Per function or object of the unit, the atoms its source depends on (as far as the
+    /// readings made found).
+    pub deps: BTreeMap<Rc<str>, Dep>,
+    /// What would decide some of the atoms, from every reading made (see `hint_of`).
+    pub hints: Vec<(String, Dep)>,
+}
+
+/// What would decide the not_sure answers `dep`, of those `hints` names (see
+/// `lex::Preprocessor::hints`), as words to add to a message: empty where nothing does.
+pub(super) fn hint_of(hints: &[(String, Dep)], dep: Dep) -> String {
+    let words: Vec<&str> = (hints.iter())
+        .filter(|(_, d)| d & dep != 0)
+        .map(|(h, _)| h.as_str())
+        .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", words.join("; "))
+    }
+}
+
+/// Add the hints `more` to `hints`.
+fn merge_hints(hints: &mut Vec<(String, Dep)>, more: &[(String, Dep)]) {
+    for (h, d) in more {
+        match hints.iter_mut().find(|(x, _)| x == h) {
+            Some((_, e)) => *e |= d,
+            None => hints.push((h.clone(), *d)),
+        }
+    }
 }
 
 /// Every reading of unit `unit` that the functions and objects `names` of it need (see
@@ -340,6 +369,7 @@ pub(super) fn explore(
     let bv = view(base, base_decls);
     let bd = name_deps(&bv);
     let mut atoms = base.atoms.clone();
+    let mut hints = base.hints.clone();
     let mut explored: BTreeMap<Rc<str>, Dep> = BTreeMap::new();
     let mut unsupported: Vec<(Rc<str>, String)> = Vec::new();
     let mut pending: BTreeSet<Dep> = BTreeSet::new();
@@ -433,6 +463,7 @@ pub(super) fn explore(
             Ok(pre) => pre,
         };
         atoms = pre.atoms.clone();
+        merge_hints(&mut hints, &pre.hints);
         let flips = base_flips ^ mask;
         let (decls, rprog) = match parse(unit, &pre) {
             Ok(d) => d,
@@ -567,8 +598,9 @@ pub(super) fn explore(
                 .map(|(n, _)| n.clone())
                 .collect();
             let why = format!(
-                "not_sure: where {}, cverif cannot read the source: {why}",
-                atoms.describe(mask, base_flips ^ mask)
+                "not_sure: where {}, cverif cannot read the source: {why}{}",
+                atoms.describe(mask, base_flips ^ mask),
+                hint_of(&hints, mask)
             );
             (names, why, nat)
         })
@@ -604,6 +636,13 @@ pub(super) fn explore(
             }
         }
     }
+    // (What would decide the answers a function not verified for them depends on.)
+    for (name, why) in &mut unsupported {
+        if why.starts_with("not_sure: its source depends on") {
+            let d = explored.get(name).copied().unwrap_or(0);
+            why.push_str(&hint_of(&hints, if d & DEP_MANY != 0 { !0 } else { d }));
+        }
+    }
     Explored {
         base: base_flips,
         atoms,
@@ -611,6 +650,8 @@ pub(super) fn explore(
         unsupported,
         failures,
         refuted,
+        deps: explored,
+        hints,
     }
 }
 
