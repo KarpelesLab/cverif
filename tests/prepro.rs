@@ -980,3 +980,71 @@ fn library_macros_of_a_header_not_given_are_not_sure() {
     }
     let _ = std::fs::remove_file(src);
 }
+
+/// Mutant: an image that does not identify its compiler, of the branch for any compiler but
+/// TI's in code that tells TI's old ARM compiler by `__TMS470__` (as CMSIS 3's core headers
+/// do).  cverif used to read `__TMS470__` as not defined there, and proved the binary,
+/// although TI's compiler would have compiled the other branch.  Now the source is read both
+/// ways and it is not proved; with `--compiler`, it is.
+#[test]
+fn unidentified_compiler_may_be_tis() {
+    if !have_gcc() {
+        return;
+    }
+    let src = unique("c");
+    std::fs::write(
+        &src,
+        "#if defined(__TMS470__)\nint which(void) { return 1; }\n#else\nint which(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    let image = load(&anonymous(&src, &[]));
+    let r = check(&image, &src, &unknown()).unwrap();
+    assert!(
+        matches!(&r.funcs[0].status, Status::Inconclusive(w) if w.contains("__TMS470__")),
+        "{}",
+        describe(&r)
+    );
+    let mut named = unknown();
+    named.compiler = Some(gcc_version());
+    let r = check(&image, &src, &named).unwrap();
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    let _ = std::fs::remove_file(src);
+}
+
+/// clang's own `<stddef.h>` asks `__building_module(_Builtin_stddef)` in an `#if`: an operator
+/// whose answer is not_sure (the unit is read both ways), not an identifier followed by a
+/// parenthesis.  The `<stddef.h>` of GCC 15 and clang declare C23's `nullptr_t` as
+/// `typeof(nullptr)` where the language is C23 (which a build whose options are not recorded
+/// may be): the unit reads on, and what names `nullptr_t` or `nullptr` is not verified.
+#[test]
+fn compilers_own_stddef() {
+    for o in [gcc(), unknown()] {
+        text(
+            "#if !defined(_PTRDIFF_T) || (__has_feature(modules) && !__building_module(_Builtin_stddef))\n\
+             #define _PTRDIFF_T\ntypedef int ptrdiff_t;\n#endif\nint x;\n",
+            &o,
+        )
+        .expect("__building_module");
+    }
+    let src = "typedef __typeof__(nullptr) nullptr_t;\ntypedef typeof(nullptr) nullptr2_t;\n\
+               int plain(int a) { return a + 1; }\n\
+               int names_type(void) { nullptr_t p; (void)p; return 0; }\n\
+               int names_value(void) { return nullptr == 0; }\n";
+    let prog = text(src, &gcc()).expect("nullptr_t");
+    let refused = |name: &str| {
+        let f = prog.funcs.iter().find(|f| &*f.name == name).expect(name);
+        f.unsupported.clone()
+    };
+    assert_eq!(refused("plain"), None);
+    let w = refused("names_type");
+    assert!(
+        w.as_deref().is_some_and(|w| w.contains("nullptr_t is not modelled")),
+        "{w:?}"
+    );
+    let w = refused("names_value");
+    assert!(w.as_deref().is_some_and(|w| w.contains("nullptr")), "{w:?}");
+    // (Where the source declares `nullptr` itself, as C17 lets it, and outside a typedef, it
+    // is read as any expression.)
+    text("int nullptr;\ntypedef typeof(nullptr) t;\nt y;\n", &gcc()).expect("declared nullptr");
+    assert!(text("typeof(nullptr) z;\n", &gcc()).is_err());
+}

@@ -1293,6 +1293,25 @@ impl<'a> Parser<'a> {
                 "typeof" | "__typeof__" | "__typeof" | "typeof_unqual" => {
                     self.pos += 1;
                     self.expect("(")?;
+                    // C23's `nullptr_t`, as the compilers' own <stddef.h> declare it
+                    // (`typedef typeof(nullptr) nullptr_t;`, where the language is C23, which a
+                    // reading may say it is).  Its values are not modelled: the typedef is a
+                    // type nothing else has, and a declaration that names it is refused (see
+                    // `typedef_type`), as is the expression `nullptr`, which is undeclared
+                    // here.  So nothing that uses either is verified, and the unit reads on.
+                    if spec.typedef
+                        && self.tok().ident().is_some_and(|s| &**s == "nullptr")
+                        && self.lookup("nullptr").is_none()
+                        && self.peek_at(1).is_punct(")")
+                    {
+                        self.pos += 2;
+                        let void_ptr = self.prog.ptr_to(VOID);
+                        let t = self.prog.distinct_copy(void_ptr);
+                        self.unmodelled_typedefs
+                            .insert(t, "C23's nullptr_t is not modelled".to_string());
+                        base = Some(t);
+                        continue;
+                    }
                     let t = if self.is_typename() {
                         self.type_name()?
                     } else {

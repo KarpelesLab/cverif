@@ -119,9 +119,12 @@ impl Atoms {
     }
 
     /// Whether the atom `i` holds in the first reading, which every other reading flips some
-    /// of: the compiler has the query operators (`defined(__has_builtin)`), and nothing else.
+    /// of: the compiler has the query operators (`defined(__has_builtin)`, see
+    /// `has::is_query`), and nothing else.
     pub fn first(&self, i: usize) -> bool {
-        self.keys[i].starts_with("defined(__has_")
+        (self.keys[i].strip_prefix("defined("))
+            .and_then(|k| k.strip_suffix(')'))
+            .is_some_and(super::has::is_query)
     }
 
     /// The value of atom `i` in the reading that flips `flips`.
@@ -707,6 +710,7 @@ const COMPILER_MACROS: &[&str] = &[
     "__VER__",
     "__TASKING__",
     "__TI_ARM__",
+    "__TMS470__",
     "__TI_COMPILER_VERSION__",
     "__ti__",
     "__CSMC__",

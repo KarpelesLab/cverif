@@ -43,11 +43,14 @@ pub fn table() -> Vec<(&'static str, &'static str)> {
     Vec::new()
 }
 
-/// The query operators the preprocessor knows of.
+/// The query operators the preprocessor knows of.  (What it knows of them is that they are
+/// operators, which an `#if` must parse as such: clang's own `<stddef.h>` asks
+/// `__building_module(_Builtin_stddef)`.  What they answer stays not_sure.)
 pub fn is_query(name: &str) -> bool {
     matches!(
         name,
-        "__has_builtin"
+        "__building_module"
+            | "__has_builtin"
             | "__has_attribute"
             | "__has_c_attribute"
             | "__has_cpp_attribute"
