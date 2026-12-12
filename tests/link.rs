@@ -220,7 +220,11 @@ fn check(image: Image) -> Report {
             let prog = cverif::c::parse_files(&files, &cverif::c::Options::for_image(&image)).expect("parse C");
             let mut opts = {
                 let mut built = Options::default();
-                built.time_limit = Duration::from_secs(2);
+                // A work budget decides, not the clock: the wall-clock limit per function is
+                // only a safety net (the proofs of the division routines linked in honor it
+                // too, and take seconds on a slow machine).
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(120);
                 built
             };
             opts.limits.max_paths = 300;

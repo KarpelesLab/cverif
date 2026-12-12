@@ -1532,6 +1532,10 @@ fn rust_64bit_division_is_proved_by_its_code() {
         let mut opts = Options::default();
         opts.jobs = 2;
         opts.work_limit = 30_000;
+        // (The work budget decides: the wall-clock limit per function, which the proof of
+        // the division routine honors, only a safety net.  The signed routine's proof takes
+        // minutes on a slow machine.)
+        opts.time_limit = std::time::Duration::from_secs(3600);
         opts.only = names.iter().map(|n| n.to_string()).collect();
         verify(&prog, &image, &opts)
     };

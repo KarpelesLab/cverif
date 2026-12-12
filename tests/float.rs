@@ -243,6 +243,18 @@ fn check_obj(obj: &Path, src: &Path) -> Report {
 
 /// `check_obj` with or without the `no-snan` assumption.
 fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
+    check_obj_within(obj, src, no_snan, Duration::from_secs(10))
+}
+
+/// `check_obj` where every result must be a proof or a difference: the wall-clock limit per
+/// function only a safety net, so that the work budget decides (the proofs of the division
+/// routines linked in honor the limit too, and take seconds on a slow machine).
+fn check_obj_decided(obj: &Path, src: &Path) -> Report {
+    check_obj_within(obj, src, false, Duration::from_secs(600))
+}
+
+/// `check_obj_with`, with `time_limit` per function.
+fn check_obj_within(obj: &Path, src: &Path, no_snan: bool, time_limit: Duration) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     // Term construction recurses deeply; use a generous stack like the CLI does.
@@ -257,7 +269,7 @@ fn check_obj_with(obj: &Path, src: &Path, no_snan: bool) -> Report {
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let opts = {
                 let mut built = Options::default();
-                built.time_limit = Duration::from_secs(10);
+                built.time_limit = time_limit;
                 built.no_snan = no_snan;
                 built
             };
@@ -371,7 +383,7 @@ impl Toolchain {
         // object is not linked with, is not verified: nothing says what the call does.)
         let unlinked = |f: &cverif::verify::FuncReport| matches!(&f.status, Status::Unsupported(m) if m.contains("whose code is not in the input"));
         for level in levels {
-            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            let r = check_obj_decided(&self.compile(&src, level, &[]), &src);
             assert!(
                 r.funcs
                     .iter()
@@ -386,7 +398,7 @@ impl Toolchain {
                 if skipped.iter().any(|s| s == func) {
                     continue;
                 }
-                let r = check_obj(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
+                let r = check_obj_decided(&self.compile(&src, level, &[&format!("-DMUTANT={n}")]), &src);
                 let ctx = format!("{file} mutant {n} ({func}) with {} at {level}", self.name);
                 // (Or, where the change makes the binary call a routine of the mathematical
                 // library, not verified.)
