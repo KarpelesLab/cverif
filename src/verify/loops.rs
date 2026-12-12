@@ -3999,8 +3999,11 @@ fn build_cut_in(
             if size == 0 {
                 continue;
             }
-            if size > 256 {
-                return None; // too large to track byte by byte
+            // (Too large to track byte by byte.  Firmware hands buffers of a few hundred
+            // bytes to calls in a loop, `protob_ios_t` in Trezor's bootloader workflows; a
+            // limit only on cost, every byte tracked being a location of the relation.)
+            if size > 1024 {
+                return None;
             }
             c_cover.add(&mut c_locs, base, 0, size);
             c_full.insert(base);

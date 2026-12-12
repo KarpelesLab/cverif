@@ -6766,3 +6766,35 @@ fn count_down_by_four_from_a_size() {
         }
     }
 }
+
+/// Trezor Safe 3 bootloader: `workflow_empty_device`, `handle_wait_for_host`, loops that call
+/// functions handed a local structure of more than 256 bytes (`protob_ios_t`).  No relation
+/// was set up at their cut points, the local being too large to track byte by byte; locals up
+/// to 1024 bytes now are.  Not proved: a call made, or a byte of the structure stored, after
+/// 100000 rounds (C mutants).
+#[test]
+fn loop_with_a_large_local() {
+    let src = corpus("big_local_loop.c");
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let what = format!("{} {:?}", cc.name, cc.flags);
+        let r = check(&build(cc, &src, &["-Os"]), &src);
+        assert_eq!(
+            func(&r, "empty_device").status,
+            Status::Proved,
+            "{what}\n{}",
+            describe(&r)
+        );
+        for m in ["1", "2"] {
+            let r = check(&build(cc, &src, &["-Os", &format!("-DMUTANT={m}")]), &src);
+            let s = &func(&r, "empty_device").status;
+            assert!(
+                matches!(s, Status::Mismatch(_) | Status::Bounded(_)),
+                "{what} mutant {m}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
