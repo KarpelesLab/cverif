@@ -12375,8 +12375,13 @@ fn prove_loops(
                             starved = Some((fresh, capped));
                         }
                         let crowded = e.code == "body-too-large";
+                        // (Only where the step had too many paths: another body too large,
+                        // one gone round again without a cut point, is not what cut points at
+                        // inner joins help, and the retry takes the budget that a difference
+                        // the attempts after it would find needs.)
+                        let wide = crowded && e.detail.contains("too many paths");
                         note(e, &mut worst);
-                        if job.joins && crowded && !tried_inner && !chains.crowded.borrow().is_empty() {
+                        if job.joins && wide && !tried_inner && !chains.crowded.borrow().is_empty() {
                             tried_inner = true;
                             let left = ctx.work_limit.saturating_sub(ctx.work());
                             allow(ctx, false);
