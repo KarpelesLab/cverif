@@ -132,6 +132,12 @@ fn searched_for(obj: &Path) -> Vec<PathBuf> {
 }
 
 fn check(obj: &Path, src: &Path) -> Report {
+    check_with(obj, src, |_| {})
+}
+
+/// `check` with cverif's options for the source changed by `adjust` (after the compiler's
+/// include directories are added).
+fn check_with(obj: &Path, src: &Path, adjust: impl FnOnce(&mut cverif::c::Options) + Send + 'static) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let src = src.to_path_buf();
     let include = searched_for(obj);
@@ -140,6 +146,7 @@ fn check(obj: &Path, src: &Path) -> Report {
         .spawn(move || {
             let mut copts = cverif::c::Options::default().with_target(&image);
             copts.include_dirs.extend(include);
+            adjust(&mut copts);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             let opts = {
                 let mut built = Options::default();
@@ -453,5 +460,204 @@ fn immediate_expressions() {
         let r = check(&compile(GCC, &src, "cortex-m3", level, &["-DMUTANT=1"]), &src);
         let f = r.funcs.iter().find(|f| f.name == "clear_low").unwrap();
         assert!(matches!(f.status, Status::Mismatch(_)), "{level}\n{}", describe(&r));
+    }
+}
+
+/// A CMSIS 3 style core header (`cmsis_core/core_sc.h`, in the shape of the core_sc000.h and
+/// core_cm0.h that SDKs such as Ledger's vendor) used as an SDK application does: compiler
+/// detection with armcc's embedded assembler functions and named register variables in the
+/// branches not taken, `#warning`s, include guards on reserved names, bit-field register
+/// unions, `volatile const` register blocks, `__IO` also defined on the command line,
+/// always_inline functions of `mrs` / `msr` / `cps` / barriers without clobbers.  Built as
+/// such an SDK builds (`-std=gnu99`, clang with `-fropi`), every function is proved but those
+/// that read the flags the compiler's code left (`mrs apsr`) or switch stacks (`msr msp`),
+/// which have no meaning to verify; each mutant is a difference in the functions it changes.
+const CMSIS_CORE_UNSUPPORTED: &[(&str, &str)] = &[
+    ("flags", "`MRS r0, apsr`: instruction is not modelled"),
+    ("set_msp", "switching stacks is not modelled"),
+];
+
+/// The object of `cmsis_core/app.c` built by `cc` at `level` as mutant `mutant` (0: none),
+/// with the build's options cverif is to be told where the image does not record them
+/// (clang's), as `--options` gives them: the mutant's `-D` is not among them.
+fn cmsis_core_build(cc: &str, level: &str, mutant: u32) -> (PathBuf, PathBuf, Option<Vec<String>>) {
+    let dir = corpus("cmsis_core");
+    let src = dir.join("app.c");
+    let inc = format!("-I{}", dir.display());
+    let m = format!("-DMUTANT={mutant}");
+    let mut extra = vec!["-g", "-std=gnu99", "-D__IO=volatile", inc.as_str()];
+    let (cpu, told) = if cc == GCC {
+        ("cortex-m0", None)
+    } else {
+        extra.push("-fropi");
+        let mut cl: Vec<String> = target_args(cc, "armv6m");
+        cl.extend(["-ffreestanding", "-c", level].map(String::from));
+        cl.extend(extra.iter().map(|s| s.to_string()));
+        ("armv6m", Some(cl))
+    };
+    extra.push(m.as_str());
+    (compile(cc, &src, cpu, level, &extra), src, told)
+}
+
+fn cmsis_core_check(obj: &Path, src: &Path, told: Option<Vec<String>>) -> Report {
+    let dir = corpus("cmsis_core");
+    check_with(obj, src, move |o| {
+        o.include_dirs.insert(0, dir);
+        o.defines.push(("__IO".into(), "volatile".into()));
+        o.command_line = told;
+    })
+}
+
+/// The functions of `cmsis_core/app.c`.
+const CMSIS_CORE_APP: &[&str] = &[
+    "irq_save",
+    "irq_restore",
+    "irq_on",
+    "crit_inc",
+    "nvic_enable",
+    "nvic_prio",
+    "tick_setup",
+    "partno",
+    "vtor",
+    "sfcr_key",
+    "actlr",
+    "pending",
+    "pendsv",
+    "calib",
+    "mpu_region",
+    "mpu_regions",
+    "isr_number",
+    "spsel",
+    "control_bits",
+    "swap32",
+    "swap16",
+    "swap16s",
+    "psp",
+    "idle",
+    "reset",
+    "version",
+    "flags",
+    "set_msp",
+];
+
+/// Every function of the application there, and every function proved but those of
+/// `CMSIS_CORE_UNSUPPORTED`, which are UNSUPPORTED with their reason, and those of `mutated`
+/// (a mutant: the functions it changes, and those of the header it changes, which have code
+/// of their own at -O0), of which one at least is a difference, and each one that is there
+/// where everything is inlined (`inlined`).
+fn expect_cmsis_core(r: &Report, what: &str, mutated: &[&str], inlined: bool) {
+    for name in CMSIS_CORE_APP {
+        assert!(
+            r.funcs.iter().any(|f| f.name == *name),
+            "{what}: {name} missing\n{}",
+            describe(r)
+        );
+    }
+    if !mutated.is_empty() {
+        assert!(r.has_mismatch(), "{what} was not detected\n{}", describe(r));
+    }
+    for f in &r.funcs {
+        if mutated.contains(&f.name.as_str()) {
+            assert!(
+                !inlined || matches!(f.status, Status::Mismatch(_)),
+                "{what}: {} {:?}",
+                f.name,
+                f.status
+            );
+        } else if let Some((_, why)) = CMSIS_CORE_UNSUPPORTED.iter().find(|(n, _)| *n == f.name) {
+            let Status::Unsupported(d) = &f.status else {
+                panic!("{what}: {}: {:?}", f.name, f.status)
+            };
+            assert!(d.contains(why), "{what}: {}: {d}", f.name);
+        } else {
+            assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(r));
+        }
+    }
+}
+
+#[test]
+fn cmsis_core_header_is_proved() {
+    for cc in [GCC, CLANG] {
+        if !have(cc) {
+            continue;
+        }
+        let levels: &[&str] = if cc == GCC {
+            &["-O0", "-Os", "-O2"]
+        } else {
+            &["-O0", "-Os", "-Oz"]
+        };
+        for level in levels {
+            let (obj, src, told) = cmsis_core_build(cc, level, 0);
+            let r = cmsis_core_check(&obj, &src, told);
+            expect_cmsis_core(&r, &format!("cmsis_core {cc} {level}"), &[], false);
+        }
+    }
+}
+
+#[test]
+fn cmsis_core_mutants_are_rejected() {
+    let mutants: &[(u32, &[&str])] = &[
+        // cpsid for cpsie in the header
+        (1, &["irq_on", "__enable_irq"]),
+        // PRIMASK restored with the mask set
+        (2, &["irq_restore", "crit_inc", "__set_PRIMASK"]),
+        // reload value not decremented
+        (3, &["tick_setup", "SysTick_Config"]),
+        // barrier before the reset request left out
+        (4, &["reset", "NVIC_SystemReset"]),
+        // clear-enable register for set-enable
+        (5, &["nvic_enable"]),
+        // rev for rev16
+        (6, &["swap16", "__REV16"]),
+        // increment out of the critical section
+        (7, &["crit_inc"]),
+        // dmb for dsb
+        (8, &["mpu_region", "reset", "__DSB", "NVIC_SystemReset"]),
+        // another bit-field of the union
+        (9, &["spsel"]),
+    ];
+    for cc in [GCC, CLANG] {
+        if !have(cc) {
+            continue;
+        }
+        for level in ["-O0", "-Os"] {
+            for &(n, funcs) in mutants {
+                let (obj, src, told) = cmsis_core_build(cc, level, n);
+                let r = cmsis_core_check(&obj, &src, told);
+                let what = format!("cmsis_core {cc} {level} mutant {n}");
+                expect_cmsis_core(&r, &what, funcs, level != "-O0");
+            }
+        }
+    }
+}
+
+/// Without the toolchain's include directories cverif reads its own `<stddef.h>`, and which
+/// names reserved for the implementation the real one defines (the header's include guards,
+/// `__CORTEX_M`, `__TMS470__`) is not known: the header is read both ways, and where its
+/// guards say it was read before, the application's prototypes name types nothing declares.
+/// Where the image does not name its compiler, the header read where no compiler's macros
+/// are defined cannot be read either.  Neither is proved, and the results say what would
+/// decide it.
+#[test]
+fn cmsis_core_needs_the_toolchain_headers() {
+    if !have(GCC) {
+        return;
+    }
+    let (obj, src, _) = cmsis_core_build(GCC, "-Os", 0);
+    let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+    for unknown in [false, true] {
+        let mut copts = cverif::c::Options::default().with_target(&image);
+        copts.include_dirs.push(corpus("cmsis_core"));
+        copts.defines.push(("__IO".into(), "volatile".into()));
+        let hint = if unknown {
+            copts.target.compiler = cverif::c::target::Compiler::Unknown;
+            copts.include_dirs.extend(searched_for(&obj));
+            "name it with --compiler"
+        } else {
+            "give the toolchain's include directories (-isystem)"
+        };
+        let (_, skipped) = cverif::c::parse_files_lenient(std::slice::from_ref(&src), &copts).unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].1.contains(hint), "{skipped:?}");
     }
 }
