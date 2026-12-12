@@ -1505,20 +1505,51 @@ fn micropython_stripped() {
         defines.push(("_FORTIFY_SOURCE".into(), level));
     }
     let base = truth.segments.iter().map(|s| s.addr).min().unwrap();
-    // A raw image records no core, and without one only ARMv6-M code is executed: the core
-    // is named, as `--cpu cortex-m4` would (the ELF's build attributes say which).
-    let profile = truth.profile;
+    // A raw image records neither the core nor the compiler nor its options.  Without a core
+    // only ARMv6-M code is executed and what the core makes the compiler predefine
+    // (`__ARM_ARCH_ISA_THUMB`) is not_sure; of a compiler not known, and options not known,
+    // what only they decide (`__GNUC__`, `__STDC_VERSION__`, the feature macros nothing
+    // defines) is not_sure too.  Each not_sure answer is read both ways, and a function that
+    // depends on more than cverif reads (and every caller of one) is not proved, which left
+    // a handful of the functions proved.  They are given as a user who knows the build gives
+    // them, `--cpu cortex-m4 --compiler gcc-X.Y.Z --options "..."` (the ELF's `.comment` and
+    // its units' DW_AT_producer say which).
+    let compiler = cverif::c::target::Target::for_image(&truth).compiler;
+    assert_ne!(
+        compiler,
+        cverif::c::target::Compiler::Unknown,
+        "the ELF names its compiler"
+    );
+    let command_line: Vec<String> = (truth.units.iter())
+        .find(|u| u.producer.starts_with("GNU C"))
+        .expect("the ELF records how its units were compiled")
+        .producer
+        .split_whitespace()
+        .filter(|a| a.starts_with('-'))
+        .map(String::from)
+        .collect();
+    let cpu = (command_line.iter())
+        .find_map(|a| a.strip_prefix("-mcpu="))
+        .expect("the ELF's units record -mcpu=")
+        .to_string();
+    let unaligned = truth.profile.unaligned;
     let (d, r) = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
             let mut dopts = cverif::discover::Options::default();
             let mut image = cverif::discover::open(&bin, base, &[], &[], &mut dopts).expect("image");
-            image.profile = profile;
+            image.profile = image.profile.declared(Some(&cpu), None).expect("--cpu");
+            // (What the ELF's build attributes record of unaligned accesses, which nothing
+            // on the command line gives, stands as before.)
+            image.profile.unaligned = unaligned;
+            // (As the command line does: what it gives, then the image's target.)
             let copts = {
-                let mut built = cverif::c::Options::for_image(&image);
+                let mut built = cverif::c::Options::default();
                 built.include_dirs = include_dirs;
                 built.defines = defines;
-                built
+                built.compiler = Some(compiler);
+                built.command_line = Some(command_line);
+                built.with_target(&image)
             };
             let (prog, _) = cverif::c::parse_files_lenient(&files, &copts).expect("parse");
             let opts = {
