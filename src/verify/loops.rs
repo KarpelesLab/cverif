@@ -748,7 +748,13 @@ struct Chains {
     /// A cut point was not set up because the budget ran out while its values were read
     /// (see `build_cut_in`): the attempt that wanted it ran out of budget.
     cut_short: std::cell::Cell<bool>,
+    /// The control flow of the function's code (see `flow::successors`), once a path prefix
+    /// has needed it; None if it could not be read.
+    flow: std::cell::OnceCell<Option<FlowGraph>>,
 }
+
+/// Each instruction of a function's code with the instructions it may go on to.
+type FlowGraph = std::sync::Arc<std::collections::BTreeMap<u32, Vec<u32>>>;
 
 /// A path that went round loops (see `Chains::looping`).
 type Looping = (Vec<bool>, Option<u64>, Vec<usize>);
@@ -779,6 +785,7 @@ impl Chains {
             split_ok: Default::default(),
             saw_split: Default::default(),
             cut_short: Default::default(),
+            flow: Default::default(),
         }
     }
 
@@ -8274,10 +8281,7 @@ impl Lazy {
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("  copy miss {miss:x?}");
         }
-        let back = miss
-            .back
-            .filter(|&(pc, _, from)| miss.went_round || !flow::enters_from_outside(job.image, chains.range, from, pc))
-            .map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
+        let back = miss.back.map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
         let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, via, false));
         // (The binary's own loop test first: a jump back after it is one of the next
         // iteration's, and one before it may be one inside the iteration, from the code of
@@ -8738,6 +8742,31 @@ impl Lazy {
                 }
             }
         }
+        // The prefix ending also where the binary jumps back to code it has not run that
+        // closes a cycle (the test of a loop the binary enters at its test, at the bottom:
+        // `b test; body: ...; test: ...; bne body`), where that gives another pairing: kept
+        // as an alternative, tried first if the attempt fails (see `Chains::alternates`),
+        // checked like every cut point, never assumed.
+        if chains.alternates.borrow().len() < ALTERNATES {
+            let saved = std::mem::take(&mut ctx.decisions);
+            ctx.decisions = saved[..at].to_vec();
+            let ex2 = explore_from_by(ctx, job, chains, pre, (init, assume), &l.cands, used, &[], Halt::Cycles);
+            ctx.decisions = saved;
+            let differs = |e: &Explored| e.m.len() != ex.m.len() || e.m.iter().zip(&ex.m).any(|(x, y)| x.pc != y.pc);
+            if let Some(ex2) = ex2.filter(differs)
+                && let Some((_, p2)) = best_pair(&ex2, first, 1, false, &taken)
+                && (p2.block, p2.pc) != (b, pc)
+                && let Some(c) = build_cut(ctx, job, chains, &ex2, id, p2, &[])
+            {
+                if debug {
+                    eprintln!(
+                        "  alternative cut point at ({:x}, {:#x}), from a prefix ending at a closed cycle",
+                        p2.block, p2.pc
+                    );
+                }
+                chains.alternates.borrow_mut().insert(0, (ctx.seg, sized(c)));
+            }
+        }
         self.blocks.push(block);
         self.cuts.push(cut);
         true
@@ -8993,6 +9022,53 @@ fn explore_from(
     block: usize,
     extra: &[u32],
 ) -> Option<Explored> {
+    // (First where a jump back to an instruction the path has not visited does not end the
+    // prefix, see `Machine::halt_graph`; where that path goes on to fail, at the first jump
+    // back.)
+    let decisions = ctx.decisions.clone();
+    let found = explore_from_by(
+        ctx,
+        job,
+        chains,
+        pre,
+        (init, assume),
+        watch,
+        block,
+        extra,
+        Halt::Revisit,
+    );
+    if found.is_some() {
+        return found;
+    }
+    ctx.decisions = decisions;
+    explore_from_by(ctx, job, chains, pre, (init, assume), watch, block, extra, Halt::First)
+}
+
+/// Where a path prefix ends (see `Machine::halt_back`): at the first jump back after the
+/// source's events (`First`); only at one to an instruction the path visited (`Revisit`); or
+/// also at one to an instruction it has not visited that closes a cycle of the function's
+/// control flow (`Cycles`, see `Machine::halt_graph`).  Each only chooses where cut points
+/// are tried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    First,
+    Revisit,
+    Cycles,
+}
+
+/// `explore_from`, with the prefix ending as `halt` says.
+#[allow(clippy::too_many_arguments)]
+fn explore_from_by(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    (init, assume): (Option<&SegInit>, &[(usize, &Expr, bool)]),
+    watch: &[usize],
+    block: usize,
+    extra: &[u32],
+    halt: Halt,
+) -> Option<Explored> {
     let range = chains.range;
     let within = |a: &u32| range.contains(*a);
     ctx.limits.max_depth = ctx.decisions.len() + 16;
@@ -9008,7 +9084,15 @@ fn explore_from(
             m_cuts: &targets,
             stop: 2,
             prefix: Some(block),
-            halt_revisit: true,
+            // (where the function's control flow can be read)
+            halt_graph: match halt {
+                Halt::First => None,
+                // (no cycle known: every jump back to an unvisited instruction goes on)
+                Halt::Revisit => Some(Default::default()),
+                Halt::Cycles => (chains.flow)
+                    .get_or_init(|| flow::successors(job.image, range).map(std::sync::Arc::new))
+                    .clone(),
+            },
             ..Default::default()
         };
         let end = match run_seg(ctx, job, &ctl) {
@@ -9678,7 +9762,7 @@ fn rounds(
                     pending: &pending_blocks,
                     prefix: None,
                     halt_avoid: &[],
-                    halt_revisit: false,
+                    halt_graph: None,
                     to_cut: false,
                     probe: false,
                     sample: false,

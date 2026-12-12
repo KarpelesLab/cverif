@@ -2081,7 +2081,7 @@ fn attempt_dirty(
                 m_stop: 1,
                 prefix: None,
                 halt_avoid: &[],
-                halt_revisit: false,
+                halt_graph: None,
                 to_cut: false,
                 finish: 0,
                 sync: None,

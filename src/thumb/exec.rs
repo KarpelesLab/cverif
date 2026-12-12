@@ -270,8 +270,12 @@ pub struct Machine {
     /// Exploration of a path prefix (`verify::loops`): the number of events after which
     /// the first backward jump ends the path, as an arrival at its target.
     pub halt_back: Option<u32>,
-    /// End the prefix only when the jump returns to an already visited instruction.
-    pub halt_revisit: bool,
+    /// With the function's control flow (each instruction's successors): a backward jump to
+    /// an instruction the path has not visited ends such a path only where it closes a cycle
+    /// (see `closes_cycle`; with no instruction in it, never).
+    pub(crate) halt_graph: Option<std::sync::Arc<std::collections::BTreeMap<u32, Vec<u32>>>>,
+    /// The target of the last jump taken: the path ran in a straight line from there.
+    run_start: u32,
     /// Targets of backward jumps that do not end such a path (the heads of loops already cut).
     pub halt_avoid: Vec<u32>,
     /// The number of events after which the first backward jump's target is noted in
@@ -1189,7 +1193,8 @@ impl Machine {
             call_returns: Vec::new(),
             nev: 0,
             halt_back: None,
-            halt_revisit: false,
+            halt_graph: None,
+            run_start: entry & !1,
             halt_avoid: Vec::new(),
             watch_back: None,
             first_back: None,
@@ -4271,11 +4276,15 @@ impl Machine {
                 if self.hit_wait && ret_to.is_none() {
                     self.cond_hit = Some((self.pc, addr, ctx.pos));
                 }
-                self.pc = addr;
+                let from = std::mem::replace(&mut self.pc, addr);
+                let run_start = std::mem::replace(&mut self.run_start, addr);
                 if round
                     && self.halt_back == Some(self.nev)
                     && !self.halt_avoid.contains(&addr)
-                    && (!self.halt_revisit || self.visits.as_ref().is_some_and(|v| v.contains_key(&addr)))
+                    && self.halt_graph.as_ref().is_none_or(|g| {
+                        self.visits.as_ref().is_some_and(|v| v.contains_key(&addr))
+                            || closes_cycle(g, self.visits.as_ref(), (run_start, from), addr)
+                    })
                 {
                     if self.cuts.contains(&addr) {
                         self.cut_snaps.push(MachSnap {
@@ -5848,6 +5857,36 @@ fn decides_nonzero(ctx: &Ctx, lit: T, x: T) -> bool {
         return false;
     };
     (a == v && ctx.tm.as_const(b).is_some_and(|k| k != 0)) || (b == v && ctx.tm.as_const(a).is_some_and(|k| k != 0))
+}
+
+/// Does the jump from `from` back to `to`, an instruction the path has not visited, close a
+/// cycle of `g` of its own: can the code at `to` come back to `from` without passing an
+/// instruction the path visited, other than those it ran through in a straight line to
+/// `from` (from `run_start`)?  A loop the binary enters at its test, at the bottom (`b test;
+/// body: ...; test: ...; bne body`), is closed by the test's jump back to the body; code laid
+/// out earlier that a jump back joins (an arm of a test placed out of line, jumping back to
+/// what follows the test) comes back only through code the path has run, as the head of an
+/// enclosing loop.  Only where a path prefix ends (`Machine::halt_back`).
+fn closes_cycle(
+    g: &std::collections::BTreeMap<u32, Vec<u32>>,
+    visits: Option<&HashMap<u32, u32>>,
+    (run_start, from): (u32, u32),
+    to: u32,
+) -> bool {
+    let passable = |a: u32| (run_start..=from).contains(&a) || !visits.is_some_and(|v| v.contains_key(&a));
+    let mut seen: HashSet<u32> = HashSet::from([to]);
+    let mut work = vec![to];
+    while let Some(a) = work.pop() {
+        for &b in g.get(&a).into_iter().flatten() {
+            if b == from {
+                return true;
+            }
+            if passable(b) && seen.insert(b) {
+                work.push(b);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
