@@ -590,6 +590,22 @@ fn escaped_local_address_in_step() {
     assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// Both locals escape to the same call. The induction step must bind
+/// both frame slots before the source branches on their relative placement.
+#[test]
+fn escaped_local_pair_in_step() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "frame_pair.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// The path fixes the initial accumulator to zero or minus one. GCC can use
 /// a signed bit-field extract, avoiding a branch before the loop.
 #[test]
