@@ -1589,8 +1589,14 @@ fn try_function(
         t.last = "the source function uses something this tool does not model".into();
         return t;
     }
-    // Objects the function needs that have no address yet.
-    let unbound: Vec<u32> = sig
+    // On large images the signature includes callees to rank candidates.
+    // A wrapper may call them without using their globals itself. Start
+    // with the objects it names directly. The trial still has to resolve
+    // every object it actually uses, including in followed callees.
+    let direct = big.then(|| refs(prog, fid));
+    let unbound: Vec<u32> = direct
+        .as_ref()
+        .unwrap_or(sig)
         .globals
         .iter()
         .copied()
@@ -1863,19 +1869,17 @@ fn try_function(
                     e.set_global(image, g, at);
                 }
                 e.set_func(fid, Some(addr));
-                let (status, paths, mut modulo, bound, w) = run(&e, opts);
-                spent += w;
-                modulo.extend(bound.iter().map(|b| b.0.clone()));
+                let mut result = run(&e, opts);
+                spent += result.4;
                 // A trial that ran out of its small budget says little: such a candidate is
-                // kept only if the full budget finds no difference either.
-                let (status, paths) = match (&status, big) {
-                    (Status::Bounded(_), true) if paths > 0 => {
-                        let (s, p, _, _, w) = run(&e, full);
-                        spent += w;
-                        (s, p)
-                    }
-                    _ => (status, paths),
-                };
+                // kept only if the full budget finds no difference either. The longer
+                // trial can reach more calls, so take its dependencies and bindings too.
+                if big && matches!(result.0, Status::Bounded(_)) && result.1 > 0 {
+                    result = run(&e, full);
+                    spent += result.4;
+                }
+                let (status, paths, mut modulo, bound, _) = result;
+                modulo.extend(bound.iter().map(|b| b.0.clone()));
                 t.trials += 1;
                 tried += 1;
                 match is_good(&status, paths) {
@@ -2164,5 +2168,60 @@ mod tests {
                 offset == 5
             );
         }
+    }
+
+    /// The first path returns immediately. Only the longer trial sees
+    /// the tail call to an unnamed routine. Its global has no address
+    /// in the image, so the caller's proof must depend on that binding.
+    #[test]
+    fn retry_keeps_late_callee() {
+        let at = 0x0800_0000;
+        let mut opts = crate::discover::Options::default();
+        let img = crate::discover::open(
+            // Compare r0 with zero, return if nonzero, otherwise tail-call
+            // a routine that adds one. Nothing establishes that z is one.
+            &[0, 0x28, 0, 0xd0, 0x70, 0x47, 0xff, 0xe7, 1, 0x30, 0x70, 0x47],
+            at,
+            &[],
+            &["08000000 00000008 T fn_08000000\n08000008 00000004 T fn_08000008".into()],
+            &mut opts,
+        )
+        .unwrap();
+        let a = crate::discover::discover(&img, &opts);
+        let prog = crate::c::parse_text(
+            "retry.c",
+            "extern unsigned z;
+             unsigned later(unsigned x) { return x + z; }
+             unsigned f(unsigned x) { if (x) return x; return later(x); }",
+            &crate::c::Options::for_image(&img),
+        )
+        .unwrap();
+        let fid = prog.funcs.iter().position(|f| &*f.name == "f").unwrap() as u32;
+        let mut env = CEnv::new(&prog, &img);
+        env.callable = callable_of(&prog, &env, true);
+        let full = VerifyOptions::default();
+        let mut first = full.clone();
+        first.limits.max_paths = 1;
+        let t = try_function(
+            &prog,
+            &img,
+            &env,
+            fid,
+            &src_sig(&prog, fid),
+            &BTreeMap::from([(at, &a.discovery.funcs[0])]),
+            &BTreeMap::from([(at, Default::default())]),
+            &BTreeMap::new(),
+            None,
+            None,
+            &[],
+            (&first, &full),
+            true,
+            0,
+            None,
+            (&Failed::default(), ""),
+        );
+        assert!(matches!(t.hit, Some((_, true, 2, _))), "{:?} {}", t.hit, t.last);
+        assert_eq!(t.bound, [("later".into(), at + 8)]);
+        assert!(t.modulo.iter().any(|name| name == "later"));
     }
 }

@@ -83,6 +83,14 @@ each name how it was obtained:
   its callees, some of which are not proved; `bounded` means no difference on the paths
   explored within the budget.
 
+For images with more than 400 functions, discovery can compare a call with
+an unnamed target and record the target's identity as a hypothesis. It uses
+constants and globals from the caller and its callees to rank candidates.
+Only the caller's own globals need candidate addresses before the trial.
+For example, proving a call to the allocator can locate the allocator even
+before discovery finds the garbage collector's state. If a longer trial
+reaches more calls, its result includes those dependencies too.
+
 Only `proved` is a proof, and a proof says what code does, not what it was called. Three
 kinds of match are therefore not given as names by proof: `weak`, a source function that
 returns nothing, calls nothing and assigns nothing (any code without effects fits it; no
@@ -90,6 +98,12 @@ address is named after it); `ambiguous`, a function proved at an address where a
 is proved too, or at several addresses (functions that behave alike, or folded by the
 linker: all the names are listed); and an unproved match at an address where another
 function is proved, which is dropped.
+
+When a wrapper and its only callee have the same signature, the compiler
+can inline the wrapper everywhere and leave just the callee. If another
+function also uses that callee and its address is still unknown, discovery
+can try the wrapper's address for it. Two independent proofs at that
+address leave both names ambiguous.
 
 The verification that follows uses the recovered table as a hypothesis. A `MISMATCH` under a
 name that discovery chose takes that name back (or the unproved name of the callee the
