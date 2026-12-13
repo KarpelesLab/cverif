@@ -713,6 +713,8 @@ struct Chains {
     /// For a large set of joins, start with direct matches. The join
     /// finder already compares registers against the live variables.
     direct_only: bool,
+    /// Large dispatch with loops in the caller and in an inlined case.
+    dispatch: bool,
     /// Nested loop bodies in inlined callees. A join in the caller can
     /// lead straight into both bodies before either loop repeats.
     enclosing: BTreeMap<usize, usize>,
@@ -782,6 +784,7 @@ impl Chains {
             }])],
             range: Code::default(),
             direct_only: false,
+            dispatch: false,
             enclosing: BTreeMap::new(),
             between: None,
             looping: Default::default(),
@@ -9118,9 +9121,29 @@ impl Lazy {
             && ex.back.contains(&original.pc)
             && let Some(i) = ex.m.iter().position(|s| s.pc == original.pc).filter(|&i| i > 0)
             && ex.m[i - 1].nev == ex.m[i].nev
-            && flow::branches_to_body(job.image, ex.m[i - 1].pc, original.pc)
+            && (flow::branches_to_body(job.image, ex.m[i - 1].pc, original.pc)
+                || (chains.dispatch
+                    && cut_chain(block) == 0
+                    && flow::loop_headers(job.image, chains.range).contains(&original.pc)))
         {
             Some(Pair { block, ..original })
+        } else {
+            None
+        };
+        // An inlined do-while loop starts before the first test. Pair
+        // its head with the address the first iteration jumps to.
+        let body_pc = |pc| {
+            let first = ex.m.iter().position(|s| s.pc == pc)?;
+            ex.m[..first]
+                .iter()
+                .map(|s| s.pc)
+                .find(|&a| a > pc && a - pc <= 16)
+                .filter(|_| ex.back.contains(&pc))
+        };
+        let entering = if chains.dispatch && cut_chain(block) != 0 && original.block == l.head {
+            body_pc(original.pc)
+                .filter(|&pc| same_calls(&ex, l.head, pc) && !taken(l.head, pc))
+                .map(|pc| Pair { pc, ..original })
         } else {
             None
         };
@@ -9152,11 +9175,17 @@ impl Lazy {
             }
             c
         };
-        let Some((pair, cut)) = peeled.into_iter().chain(rotated).chain([original]).find_map(|pair| {
-            build_cut(ctx, job, chains, &ex, id, pair, &[])
-                .map(sized)
-                .map(|cut| (pair, cut))
-        }) else {
+        let Some((pair, cut)) = peeled
+            .into_iter()
+            .chain(rotated)
+            .chain(entering)
+            .chain([original])
+            .find_map(|pair| {
+                build_cut(ctx, job, chains, &ex, id, pair, &[])
+                    .map(sized)
+                    .map(|cut| (pair, cut))
+            })
+        else {
             if debug {
                 let Pair { block: b, pc, .. } = original;
                 eprintln!("  no cut point at {block:x}: no relation at ({b:x}, {pc:#x})");
@@ -9202,11 +9231,7 @@ impl Lazy {
         // made (the block a true condition leads to, whose branch the relation then knows).
         // Another pairing of the same loop, kept as an alternative to try if the attempt fails
         // (see `Chains::alternates`): checked like every cut point, never assumed.
-        let first_back = ex.m.iter().position(|s| s.pc == pc);
-        let body_pc = first_back
-            .and_then(|i| ex.m[..i].iter().map(|s| s.pc).find(|&a| a > pc && a - pc <= 16))
-            .filter(|_| ex.back.contains(&pc));
-        if let Some(body_pc) = body_pc
+        if let Some(body_pc) = body_pc(pc)
             && chains.alternates.borrow().len() < ALTERNATES
             && let Some(&b2) = l
                 .cands
@@ -9961,7 +9986,19 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
     }
     if chains.joined.borrow().is_none() {
         let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
-        let blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
+        let mut blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
+        // The cases can contain inlined loops with joins of their own.
+        // Split the shared work leading to the switch first.
+        if chains.dispatch {
+            let mut before = HashSet::new();
+            let mut stack = vec![0];
+            while let Some(b) = stack.pop() {
+                if before.insert(b) && !matches!(body.blocks[b].term, Term::Switch(..)) {
+                    stack.extend(successors(&body.blocks[b].term));
+                }
+            }
+            blocks.retain(|b| before.contains(b));
+        }
         let seeds = chains.join_seeds.borrow();
         let found = joins::join_cuts(ctx, job, pre, chains, Some(&blocks), &seeds);
         if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -12120,6 +12157,7 @@ pub(super) fn prove(
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
+    chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
     let multiple = own.len() > 1 && inlined.is_empty();
     let r = prove_all(ctx, job, pre, range, &chains, own, inlined);
     // Random samples often miss paths through several loops. Reuse
@@ -12158,6 +12196,48 @@ pub(super) fn prove(
     }
 }
 
+/// A search inlined into a loop may leave on a match, enter a common test
+/// after a failed comparison, and take either of two paths the first and
+/// subsequent times the search fails. Pair the arms by visits on a path
+/// that took them all. Unlike a single cut at the top of the loop this
+/// lets each path use the registers where that arm keeps the loop state.
+fn arm_plan(job: &Job, chains: &Chains, ex: &Explored, arms: [usize; 4]) -> Option<Vec<Pair>> {
+    let mut prev = 0;
+    let mut cuts: Vec<Pair> = Vec::new();
+    let joins = flow::join_targets(job.image, chains.range);
+    let acyclic = job.acyclic.get()?;
+    let graph = flow::successors(job.image, chains.range)?;
+    for (index, block) in arms.into_iter().enumerate() {
+        let events = ex.c.iter().filter(|s| s.block == block).map(|s| s.nev);
+        // Look for joins inside the loop. The last two arms leave the
+        // same test, so the second may be a fallthrough rather than a join.
+        let targets = |pc| {
+            if index == 3 {
+                graph
+                    .values()
+                    .any(|ss| ss.len() == 2 && ss.contains(&cuts[2].pc) && ss.contains(&pc))
+            } else {
+                joins.contains(&pc)
+            }
+        };
+        let (i, m) = ex.m.iter().enumerate().skip(prev).find(|(_, m)| {
+            targets(m.pc)
+                && acyclic.binary_search(&m.pc).is_err()
+                && !cuts.iter().any(|c| c.pc == m.pc)
+                && ex.m.iter().filter(|x| x.pc == m.pc).map(|s| s.nev).eq(events.clone())
+        })?;
+        prev = i + 1;
+        cuts.push(Pair {
+            block,
+            pc: m.pc,
+            lead: 1,
+            ratio: 1,
+            sync: false,
+        });
+    }
+    Some(cuts)
+}
+
 /// `prove` with the loops found.
 fn prove_all(
     ctx: &mut Ctx,
@@ -12169,6 +12249,27 @@ fn prove_all(
     inlined: Vec<CLoop>,
 ) -> Result<Proof, Failure> {
     let mut deferred = Vec::new();
+    if let [outer] = &own[..]
+        && inlined.len() == 2
+        && lazy_ok(job, chains)
+    {
+        let saved = (ctx.limits, ctx.seg);
+        let result = search::arms(ctx, job, chains, pre, outer, &inlined).and_then(|(ex, arms)| {
+            let plan = arm_plan(job, chains, &ex, arms)?;
+            let from = Sources {
+                ex: &ex,
+                alt: None,
+                side: &[],
+                by_loop: &[],
+            };
+            try_plan(ctx, job, chains, pre, (&own, &[]), &mut Vec::new(), &plan, &from).ok()
+        });
+        ctx.limits = saved.0;
+        ctx.seg = saved.1;
+        if let Some(proof) = result {
+            return Ok(proof);
+        }
+    }
     if own.is_empty() {
         let r = prove_loops(ctx, job, pre, range, inlined, chains, &mut deferred);
         return r.or_else(|f| retry_finishing(ctx, job, pre, chains, deferred).ok_or(f));
@@ -12635,6 +12736,35 @@ fn plans_of(
             }
         }
     }
+    // A dispatch that ends on a test at the top of the next iteration
+    // may have duplicated that test. Cut where the arms meet and leave
+    // the inner loops to the ordinary lazy search.
+    if chains.dispatch
+        && plain
+        && let Some(body) = job.prog.funcs[job.fid as usize].body.as_ref()
+    {
+        for (l, pairs) in loops.iter().zip(by_loop) {
+            if cut_chain(l.head) != 0
+                || l.cands.first() != Some(&l.head)
+                || !l
+                    .inside
+                    .iter()
+                    .any(|&b| matches!(body.blocks[b].term, Term::Switch(..)))
+            {
+                continue;
+            }
+            if let Some(&p) = pairs.iter().find(|p| {
+                p.block != l.head
+                    && p.lead == 1
+                    && p.ratio == 1
+                    && successors(&body.blocks[p.block].term).contains(&l.head)
+            }) {
+                plans.retain(|v| v != &[p]);
+                plans.insert(0, vec![p]);
+                break;
+            }
+        }
+    }
     plans
 }
 
@@ -12823,6 +12953,7 @@ fn prove_loops(
     // stage has half as much again, a fixed amount of work like the rest.)
     let whole = (ctx.work_limit, ctx.max_terms, ctx.deadline);
     let extra = whole.0.saturating_sub(work0) / 2;
+    let dispatch_limit = whole.0.saturating_add(whole.0.saturating_sub(work0));
     let allow = |ctx: &mut Ctx, renew: bool| {
         if whole.0 != u64::MAX {
             ctx.set_budget(whole.0.max(ctx.work() + extra), whole.1, whole.2);
@@ -12929,7 +13060,6 @@ fn prove_loops(
         if dispatch_loop(job, chains, &loops) || (inline_loops(&loops) && lazy_ok(job, chains)) {
             // A single plan has to cover every loop. Give it up to the
             // function's remaining budget (induction normally gets half).
-            let dispatch_limit = whole.0.saturating_add(whole.0.saturating_sub(work0));
             ctx.set_budget(dispatch_limit, whole.1, whole.2);
             let r = prefix_stage(ctx, true);
             ctx.set_budget(whole.0, whole.1, whole.2);
@@ -13185,6 +13315,12 @@ fn prove_loops(
                             tried_inner = true;
                             let left = ctx.work_limit.saturating_sub(ctx.work());
                             allow(ctx, false);
+                            if chains.dispatch {
+                                // A dispatch plan must cover all the cases.
+                                // Its joins share the same full allowance as
+                                // its initial attempt with path prefixes.
+                                ctx.set_budget(ctx.work_limit.max(dispatch_limit), whole.1, whole.2);
+                            }
                             let r = retry_inner(ctx, job, pre, chains);
                             if whole.0 != u64::MAX {
                                 ctx.set_budget(ctx.work().saturating_add(left), whole.1, whole.2);

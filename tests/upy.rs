@@ -881,6 +881,39 @@ fn nested_word_search() {
     }
 }
 
+/// GCC moves the tests of the flag and digit loops to the bottom,
+/// and enters the inlined conversion loop before its first test.
+#[test]
+fn format_dispatch() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "format_dispatch.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "render"), Status::Proved, "{}", describe(&r));
+    for mutant in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
+        assert!(matches!(status(&r, "render"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// The search and its comparison are both inlined. Keep the comparison
+/// in another translation unit so GCC can expand one-byte memcmp.
+#[test]
+fn split_search_arms() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "split_search.c";
+    let sources = &[file, "split_compare.c"];
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), sources, opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), sources, opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Segment proofs at joins can reuse cut points in inlined callees that
 /// the initial loop induction ran out of work before it could retry.
 #[test]

@@ -501,3 +501,118 @@ fn halts(p: &Program, b: &crate::c::ast::Block) -> bool {
         crate::c::exec::NORETURN.contains(&&**name) || p.noreturn.contains(name)
     })
 }
+
+/// Cover the arms of a loop with a comparison in a search in its body.
+/// The comparison's back edge and its early exit tend to produce opposite
+/// answers, and repeating the early exit can take both paths of a flag
+/// test in the caller. The goals only pick an input to sample.
+pub(super) fn arms(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    pre: &[T],
+    outer: &CLoop,
+    inner: &[CLoop],
+) -> Option<(Explored, [usize; 4])> {
+    let search = inner.iter().find(|l| chains.sites[cut_chain(l.head)].len() == 1)?;
+    let compare = inner.iter().find(|l| chains.sites[cut_chain(l.head)].len() == 2)?;
+    let [site, call] = chains.sites[cut_chain(compare.head)].as_slice() else {
+        return None;
+    };
+    if chains.sites[cut_chain(search.head)] != [*site] || !outer.inside.contains(&site.block) {
+        return None;
+    }
+    let (_, body) = chains.body(job.prog, outer.head)?;
+    let Term::Br(_, a, b) = body.blocks[site.block].term else {
+        return None;
+    };
+    let (pass, first, later) = [(a, b), (b, a)].into_iter().find_map(|(pass, other)| {
+        let test = &body.blocks[other];
+        let Term::Br(_, first, later) = test.term else {
+            return None;
+        };
+        (test.ops.is_empty() && [pass, first, later].iter().all(|x| outer.inside.contains(x)))
+            .then_some((pass, first, later))
+    })?;
+    let (_, test) = chains.body(job.prog, search.head)?;
+    let Term::Br(_, a, b) = test.blocks[call.block].term else {
+        return None;
+    };
+    let inner_block = |b| (search.head & !BLOCK_MASK) | b;
+    let inside = |x| search.inside.contains(&inner_block(x));
+    if inside(a) == inside(b) {
+        return None;
+    }
+    let next = inner_block(if inside(a) { a } else { b });
+    let (_, cmp) = chains.body(job.prog, compare.head)?;
+    let local = compare.local();
+    let latch = *local
+        .inside
+        .iter()
+        .find(|&&x| matches!(cmp.blocks[x].term, Term::Jump(y) if y == local.head))?;
+    let exit = local.inside.iter().filter(|&&x| x != local.head).find_map(|&x| {
+        successors(&cmp.blocks[x].term)
+            .into_iter()
+            .find(|s| !local.inside.contains(s))
+    })?;
+    let at = |x| (compare.head & !BLOCK_MASK) | x;
+    // Before the loop take the else arms where they too lead to the
+    // loop. The blind search starts with the then arms, which can
+    // specialise an argument to a constant instead of a symbolic value.
+    let mut guide = Guide::new(job.prog, chains, job.fid)?;
+    let distance = guide.to(job.fid, outer.head)?;
+    let mut goals = Vec::new();
+    let mut b = 0;
+    let mut seen = HashSet::new();
+    while b != outer.head && seen.insert(b) {
+        let mut succ = successors(&body.blocks[b].term);
+        succ.retain(|&n| distance[n] != u32::MAX);
+        b = *succ.last()?;
+        if succ.len() == 2 {
+            goals.push(b);
+        }
+    }
+    goals.extend([at(latch), at(exit), first, at(exit), later]);
+    let arms = [pass, next, first, later];
+    let mut watch = goals.clone();
+    watch.extend(arms);
+    watch.sort_unstable();
+    watch.dedup();
+    let steer = guide.steer(&goals, 1, true, true)?;
+    let ctl = SegCtl {
+        chains: &chains.sites,
+        c_cuts: &watch,
+        ..Default::default()
+    };
+    let share = ctx.work_limit.saturating_sub(ctx.work()) / BLIND_SHARE;
+    let mut found = None;
+    steer_runs(
+        ctx,
+        job,
+        pre,
+        &steer,
+        &ctl,
+        (share, share),
+        None,
+        &mut |ctx, end, seed| {
+            if !arms.iter().all(|&x| end.cx.cut_snaps.iter().any(|s| s.block == x)) {
+                return false;
+            }
+            found = Some((
+                ctx.decisions[..ctx.pos].to_vec(),
+                seed,
+                end.m.leaders.clone(),
+                end.m.back_targets.clone(),
+            ));
+            true
+        },
+    )
+    .ok()?;
+    let (dec, seed, mut targets, back) = found?;
+    targets.retain(|&p| chains.range.contains(p));
+    let saved = std::mem::replace(&mut ctx.no_compare, true);
+    let ex = replay(ctx, job, chains, pre, &watch, dec, back, &mut targets, Some(seed));
+    ctx.no_compare = saved;
+    let ex = ex.ok()?;
+    Some((ex, arms))
+}

@@ -6354,11 +6354,13 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     // concluded from the path, and the attempt goes on as after any failed induction.
     // (Only a source that is calling: one stopped at a cut point while the binary calls
     // is the cut's doing, not the function's.)
+    // This includes calls through pointers. When the compiler has inlined
+    // the one possible target on this path, follow that function too.
     if job.watch.get()
         && ctl.init.is_none()
         && let Err(Stop::Mismatch(why, model)) = &r
-        && why.starts_with("binary calls ")
-        && why.contains(" where the source is calling ")
+        && ((why.starts_with("binary calls ") && why.contains(" where the source is calling "))
+            || why.starts_with("target of call #"))
         && job.culprit(ctx).is_some()
     {
         let feasible = model.is_some() || {
