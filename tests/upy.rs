@@ -391,6 +391,26 @@ fn empty_prefix_comparison_elided() {
     assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
+/// A record copy cannot cross a local's boundary in either direction.
+/// A pointer to a whole record inside the local must still be considered.
+#[test]
+fn exposed_record_copy() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "exposed_copy.c";
+    let edge = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    let inside = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=2"), &[file], budget());
+    for name in ["load_pair", "store_pair"] {
+        assert_eq!(*status(&edge, name), Status::Proved, "{}", describe(&edge));
+        assert!(
+            matches!(status(&inside, name), Status::Mismatch(_)),
+            "{}",
+            describe(&inside)
+        );
+    }
+}
+
 /// GCC keeps the loop bound and pointer in registers across half-word
 /// stores. A store may still change the table's half-word member.
 #[test]

@@ -7697,6 +7697,13 @@ impl<'a> CExec<'a> {
                     let size = p.size_of(lv.ty).unwrap_or(0);
                     no_partial_overlap(ctx, addr, v, size);
                     self.deref_nonnull(ctx)?;
+                    // Both accesses are to whole records. A pointer returned
+                    // by a callee can designate a member of an exposed local,
+                    // but the copy cannot straddle the local's boundary.
+                    if size != 0 {
+                        self.whole_object_access(ctx, addr, size, lv.ty, None)?;
+                        self.whole_object_access(ctx, v, size, lv.ty, None)?;
+                    }
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
                 }
