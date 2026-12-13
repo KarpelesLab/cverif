@@ -16,13 +16,15 @@ JOBS=4 scripts/micropython.sh /tmp/upy-default
 The script needs `arm-none-eabi-gcc` with newlib headers. Set `CVERIF` to the
 path of the release binary if Cargo uses a custom target directory. The
 regular tests in [tests/upy.rs](../tests/upy.rs) use small reproducers and
-run offline. Both end-to-end tests can reuse the first build.
+run offline. All three end-to-end tests can reuse the first build.
 
 ```sh
 CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
   cargo test --release --test upy micropython_minimal -- --ignored
 CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
   cargo test --release --test upy micropython_all_functions -- --ignored
+CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
+  cargo test --release --test upy micropython_stripped -- --ignored
 ```
 
 The first test checks the coverage floor at 30,000 work units. The second
@@ -31,6 +33,11 @@ on the pinned GCC `-Os` build. The compiler version and target matter
 because they determine the machine code cverif has to match.
 Set `CVERIF_CERTIFY=1` on the second test to check the solver's UNSAT
 answers as well.
+
+The third test starts from `firmware.bin` without a symbol table. It
+checks [recovered names](discovery.md#stripped-micropython) against the
+ELF and measures how many functions verify with that table at 30,000
+work units. The results below use the linked ELF and its own symbols.
 
 ## GCC on Cortex-M4
 

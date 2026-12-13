@@ -74,7 +74,7 @@ source function at every address. `--discover` narrows the candidates first, and
 each name how it was obtained:
 
 - function pointers in constant tables reached from code are entry points (the MicroPython
-  image: 642 of 643 function starts found, 2 of them not functions, in 0.2 s);
+  build below yields 644 candidate starts, of which 640 match the 643 ELF functions);
 - constant objects of the source are located in the image by their contents; a function
   pointer in a located object names the function it points to (`by-data`, not a proof);
 - a function already named tells where its callees are (`by-calls`, not a proof);
@@ -147,15 +147,24 @@ initialised data of the source holds the symbol (the first word of a vector tabl
 when a function that uses it is proved with that address among the constants of its code.
 The second needs the proof: start-up code that is only bounded (see below) gives none.
 
-Measured on the stripped MicroPython image (`-j 4`, about 280 s): 412 functions named, 408
-of them correctly; about 60 `proved` (none wrong), 150 `conditional`, 100 `bounded`, 65
-`by-data`, 30 `by-calls`, 5 `ambiguous`. Two names were taken back; verification with the
-table then gives 311 proved and no mismatch. The conditional names rest on 109 others, most
-often `mp_map_lookup` (bounded; 18 rest on it) and `mp_printf` (conditional; 13). The wrong
-names that remain are `bounded` or `ambiguous` ones (`arg_looks_numeric` is the same code as
-`arg_looks_integer` in this configuration). No linker symbol is inferred on this image: its
-start-up code is assembly. On the small firmware of the tests `_estack` is inferred from the
+On the small firmware of the tests `_estack` is inferred from the
 vector table; `_sdata`, `_edata`, `_sbss`, `_ebss` and `_sidata` are not, because the
 start-up function that uses them is only bounded on a raw image ("path limit; 0 paths
 proved"), also when the five are given with `--symbols`, while it is proved with the ELF
 file. That difference is not understood yet.
+
+## Stripped MicroPython
+
+The [MicroPython benchmark](micropython.md) builds the minimal Cortex-M4
+port with GCC 16.2.1 at `-Os`. The stripped test gives discovery the raw
+image, source files and build options. It uses the linked ELF to check
+the names afterwards. With cverif `a5656ad1`, four jobs and a work limit
+of 30,000, verification took back four names and ran again. Of the 520
+remaining names, 510 agreed with the ELF (98.1%). None of the ten wrong
+names was marked `proved`. Verification with the recovered table proved
+421 functions and reported zero mismatches.
+
+For example, this build disables floating-point support, so
+`arg_looks_numeric` forwards to `arg_looks_integer`. Both source functions
+match the five paths in the same code. The ELF names it
+`arg_looks_integer`, but discovery reports both names as ambiguous.
