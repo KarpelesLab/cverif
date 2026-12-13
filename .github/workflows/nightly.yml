@@ -90,7 +90,13 @@ jobs:
           test "$(git -C micropython rev-parse HEAD)" = "$UPY_COMMIT"
           make -C micropython/ports/minimal CROSS=1 -j "$(nproc)"
 
-      - name: Verify MicroPython
+      - name: Certify every function in the linked firmware
         env:
           CVERIF_MICROPYTHON: ${{ github.workspace }}/micropython
-        run: cargo test --release --test upy -- --ignored --nocapture
+          CVERIF_CERTIFY: "1"
+        run: cargo test --release --test upy -- --ignored --exact micropython_all_functions --nocapture
+
+      - name: Check the smaller work budget and stripped firmware
+        env:
+          CVERIF_MICROPYTHON: ${{ github.workspace }}/micropython
+        run: cargo test --release --test upy -- --ignored --skip micropython_all_functions --nocapture

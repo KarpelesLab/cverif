@@ -32,7 +32,8 @@ uses the default work limit and checks every function and its dependencies
 on the pinned GCC `-Os` build. The compiler version and target matter
 because they determine the machine code cverif has to match.
 Set `CVERIF_CERTIFY=1` on the second test to check the solver's UNSAT
-answers as well.
+answers as well. The [nightly workflow](../.github/workflows/nightly.yml)
+runs this certified check and prints the number of answers checked.
 
 The third test starts from `firmware.bin` without a symbol table. It
 checks [recovered names](discovery.md#stripped-micropython) against the

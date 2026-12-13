@@ -1852,6 +1852,12 @@ fn micropython_all_functions() {
     let Some(r) = verify_minimal(Options::default().work_limit) else {
         return;
     };
+    if cverif::verify::certify_by_default() {
+        let cert = r.cert.as_ref().expect("missing MicroPython certificate statistics");
+        assert!(cert.failure.is_none(), "{:?}", cert.failure);
+        assert!(cert.checked > 0, "no MicroPython UNSAT answers were checked");
+        eprintln!("{}", cert.summary());
+    }
     let missing: Vec<_> = r
         .funcs
         .iter()
