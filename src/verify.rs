@@ -2243,6 +2243,37 @@ fn compare_world(
     compare_world_besides(ctx, job, c_log, c_epoch, exposed, m, (&[], &mut None), what, eq)
 }
 
+/// A sufficient test before reading every cell back through both logs. If
+/// the stores agree in order, every written byte has the same last writer
+/// even when several symbolic addresses overlap. The usual comparison
+/// handles different store orders, widths and inconclusive equalities.
+fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> bool {
+    if source.len() != binary.len() || source.len() < 2 {
+        return false;
+    }
+    let pairs = source.iter().zip(binary);
+    if !pairs.clone().all(|(a, b)| {
+        a.size == b.size && a.guard.is_none() && b.guard.is_none() && a.havoc.is_none() && b.havoc.is_none()
+    }) {
+        return false;
+    }
+    for (a, b) in pairs {
+        for (x, y) in [(a.addr, b.addr), (a.val, b.val)] {
+            if x == y {
+                continue;
+            }
+            if ctx.tm.width(x) != ctx.tm.width(y) {
+                return false;
+            }
+            let eq = ctx.tm.eq(x, y);
+            if !ctx.implied_briefly(eq) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// A cell of memory: its address and its size in bytes.
 type Cell = (T, u8);
 
@@ -2267,6 +2298,9 @@ fn compare_world_besides(
     what: &str,
     eq: &mut dyn FnMut(&mut Ctx, T, T, &str) -> R<()>,
 ) -> R<()> {
+    if held.is_empty() && exposed.is_empty() && same_stores(ctx, c_log, &m.mem.world) {
+        return Ok(());
+    }
     let mut seen: HashSet<(T, u8)> = HashSet::new();
     let entries: Vec<(T, u8)> = c_log
         .iter()

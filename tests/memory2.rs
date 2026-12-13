@@ -333,3 +333,28 @@ fn memory_model_clang_m3_rwpi() {
 fn memory_model_clang_m35p_rwpi() {
     all(CLANG_M35P_RWPI);
 }
+
+/// The two stores may write the same byte. The changed order matters only
+/// on that input, and a wider first store may only partly overlap the second.
+#[test]
+fn ordered_stores_can_overlap() {
+    let source = "void f(unsigned *p, unsigned char *q) { *p = 1; *q = 2; }";
+    for (stores, correct) in [
+        ([0x6002, 0x700b], true),  // str r2, [r0]; strb r3, [r1]
+        ([0x700b, 0x6002], false), // swapped writes
+        ([0x6003, 0x700b], false), // wrong word
+        ([0x6002, 0x7003], false), // wrong byte address
+    ] {
+        let words: [u16; 5] = [0x2201, 0x2302, stores[0], stores[1], 0x4770];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x10000, "00010000 T f").unwrap();
+        let prog = cverif::c::parse_text("ordered.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+        let report = verify(&prog, &image, &Options::default());
+        let status = &report.funcs[0].status;
+        if correct {
+            assert_eq!(status, &Status::Proved);
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+        }
+    }
+}
