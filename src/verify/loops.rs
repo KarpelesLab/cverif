@@ -11560,6 +11560,21 @@ fn split_order(job: &Job, chains: &Chains, l: &CLoop, pairs: &mut [(usize, Pair)
     if changed {
         pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
     }
+    // A path that always took the same arm can give that arm and the loop
+    // body the same score. Prefer a tied address that every machine cycle
+    // passes if the first pairing misses one of them.
+    if let [(best, p), (next, _), ..] = &*pairs
+        && best == next
+    {
+        let heads = flow::cycle_cut(job.image, chains.range, p.pc);
+        if let Some(i) = pairs
+            .iter()
+            .take_while(|(s, _)| s == best)
+            .position(|(_, q)| heads.contains(&q.pc))
+        {
+            pairs[..=i].rotate_right(1);
+        }
+    }
 }
 
 /// How far apart the stores into objects of dynamic size (`alloca` blocks, variable-length

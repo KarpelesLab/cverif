@@ -529,6 +529,26 @@ fn signed_digit_accumulator() {
     }
 }
 
+/// The path used to choose a loop head always took the same arm. Its
+/// address ties with the loop body but another path skips it entirely.
+#[test]
+fn tied_loop_arm() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "tied_arm.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 1_400;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts());
+    assert_eq!(*status(&r, "walk"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts());
+    assert!(matches!(status(&r, "walk"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// A small switch still has enough inner loops to make exploring whole
 /// paths expensive. Cut those loops as the proof reaches them.
 #[test]
