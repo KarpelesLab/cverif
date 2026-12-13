@@ -189,3 +189,48 @@ fn inner_loop_mutants_are_not_proved() {
         }
     });
 }
+
+/// A short whole path explores too few arms of a large dispatch. A prefix
+/// around the outer loop lets the induction add each operand loop as it goes.
+#[test]
+fn dispatch_with_many_operand_loops() {
+    let src = src().with_file_name("loops_dispatch.c");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops4");
+    std::fs::create_dir_all(&dir).unwrap();
+    // With 24 cases a prefix that took the decoder's back edge can
+    // mistake its head for the outer one. Keep the whole path fallback.
+    for (cases, mutant) in [(16, 0), (24, 0), (16, 1)] {
+        let obj = dir.join(format!("dispatch-{cases}-{mutant}-{}.o", std::process::id()));
+        let Some(_) = toolchain::compile_or_skip(
+            Command::new("arm-none-eabi-gcc")
+                .args(["-mthumb", "-mcpu=cortex-m3", "-Os", "-ffreestanding", "-c"])
+                .arg(format!("-DCASES={cases}"))
+                .arg(format!("-DMUTANT={mutant}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&obj),
+            "gcc-m3-Os",
+        ) else {
+            return;
+        };
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let _ = std::fs::remove_file(obj);
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.defines.push(("CASES".into(), cases.to_string()));
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).unwrap();
+        let mut opts = Options::default();
+        opts.work_limit = 10_000;
+        opts.joins = false;
+        let r = verify(&prog, &image, &opts);
+        let f = r.funcs.iter().find(|f| f.name == "dispatch").unwrap();
+        if mutant == 0 {
+            assert_eq!(f.status, Status::Proved, "{cases} cases");
+        } else {
+            assert!(
+                matches!(f.status, Status::Mismatch(_) | Status::Bounded(_)),
+                "{:?}",
+                f.status
+            );
+        }
+    }
+}

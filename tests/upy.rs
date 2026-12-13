@@ -386,6 +386,27 @@ fn rotated_spacing_loop() {
     assert_eq!(*status(&r, "complete_words"), Status::Proved, "{}", describe(&r));
 }
 
+/// The path fixes the initial accumulator to zero or minus one. GCC can use
+/// a signed bit-field extract, avoiding a branch before the loop.
+#[test]
+fn signed_digit_accumulator() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "signed_digit.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts
+    };
+    for level in LEVELS {
+        let r = check(&GCC_M4.compile(file, level), &[file], opts());
+        assert_eq!(*status(&r, "decode"), Status::Proved, "{}", describe(&r));
+        let r = check(&GCC_M4.compile_with(file, level, "MUTANT=1"), &[file], opts());
+        assert!(matches!(status(&r, "decode"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// The digit pointer and buffer contents stay related across the loop that fills
 /// them and the outer loop that starts the next number.
 #[test]

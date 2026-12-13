@@ -4507,6 +4507,32 @@ fn build_cut_in(
         // the two sides computed in different ways.)
         let saved = [4, 5, 6, 7, 8, 9, 10, 11, 14].iter().any(|&r| job.regs[r] == mv1[i]);
         let related = l.cands.iter().any(|x| matches!(x, Cand::Rel(..)));
+        // A signed variable-length operand starts at 0 or -1 according to a bit
+        // in the first byte. GCC can sign-extend that bit into a scratch register
+        // (sbfx), while the source branches to choose the initial constant. Try
+        // relating a changing accumulator at both arrivals on the explored path.
+        if !related
+            && !steady
+            && matches!(l.place, Place::Reg(0..=12))
+            && let Node::SExt(bit) = *ctx.tm.node(mv1[i])
+            && ctx.tm.width(bit) == 1
+            && let (Some(c2), Some(m2)) = (&cv2, &mv2)
+        {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) == w
+                    && matches!(ctx.tm.as_const(c), Some(0 | 0xffff_ffff))
+                    && c2[j] != c
+                    && !ctx.mentions_uninit(c2[j])
+                    && pin_asks < 32
+                {
+                    pin_asks += 1;
+                    if same_on_path(ctx, ex, c, mv1[i]) && same_on_path(ctx, ex, c2[j], m2[i]) {
+                        l.cands.push(Cand::Rel(j, View::Same));
+                        break;
+                    }
+                }
+            }
+        }
         let n = if related { &mut rel_asks } else { &mut asks };
         if (kept || halves) && !saved && ctx.tm.as_const(mv1[i]).is_none() && *n < 64 {
             for (j, &c) in cv1.iter().enumerate() {
@@ -12132,6 +12158,31 @@ fn try_plan(
     }
 }
 
+/// A switch in a loop with many inner loops (a bytecode interpreter with a
+/// decoder in each arm). A whole path shows few of these in the same execution.
+/// Start with one trip around the dispatch, cutting the inner loops as the
+/// proof reaches them. As with every plan, all arms must then be proved.
+fn dispatch_loop(job: &Job, chains: &Chains, loops: &[CLoop]) -> bool {
+    const MIN_ARMS: usize = 8;
+    if loops.len() <= MIN_ARMS || !lazy_ok(job, chains) || loops.iter().any(|l| cut_chain(l.head) != 0) {
+        return false;
+    }
+    let Some(body) = job.prog.funcs[job.fid as usize].body.as_ref() else {
+        return false;
+    };
+    loops.iter().any(|outer| {
+        outer
+            .inside
+            .iter()
+            .any(|&b| matches!(&body.blocks[b].term, Term::Switch(_, cases, _) if cases.len() >= MIN_ARMS))
+            && loops
+                .iter()
+                .filter(|inner| inner.head != outer.head && outer.inside.contains(&inner.head))
+                .count()
+                >= MIN_ARMS
+    })
+}
+
 /// Prove the function by induction over `loops` (see `Chains` for their cut blocks).
 fn prove_loops(
     ctx: &mut Ctx,
@@ -12173,7 +12224,7 @@ fn prove_loops(
             }
         }
     };
-    let prefix_stage = |ctx: &mut Ctx| {
+    let prefix_stage = |ctx: &mut Ctx, first: bool| {
         crate::workprof::note(|| format!("P@{}", ctx.work()));
         // (With a solver of the samples' own made afresh, as the function's is (see `allow`):
         // which path a steered prefix takes is the model of that solver, which depends on
@@ -12181,7 +12232,21 @@ fn prove_loops(
         // decide which cut points this stage finds.)
         ctx.sample_prover = None;
         ctx.prof_enter(|| "prefix-stage".into());
-        let r = prefix_plan(ctx, job, chains, pre, &loops, range, debug).map(|(cuts, more)| {
+        let plan = prefix_plan(ctx, job, chains, pre, &loops, range, debug);
+        let r = plan.filter(|(_, more)| {
+            // A jump back inside a decoder can end the binary prefix before
+            // it returns to the dispatch. If the source actually went round
+            // an inner loop, give the whole path search the first attempt.
+            !first
+                || !more.exs.iter().any(|(li, ex)| {
+                    loops.iter().any(|inner| {
+                        inner.head != loops[*li].head
+                            && loops[*li].inside.contains(&inner.head)
+                            && ex.c.iter().filter(|s| s.block == inner.head).nth(1).is_some()
+                    })
+                })
+        });
+        let r = r.map(|(cuts, more)| {
             let mut all = cuts.clone();
             let r = attempt(ctx, job, chains, pre, &mut all, 16);
             if r.is_err() {
@@ -12244,6 +12309,25 @@ fn prove_loops(
         let mut starved: Option<(Vec<Cut>, bool)> = None;
         // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
         let mut early = false;
+        if dispatch_loop(job, chains, &loops) {
+            // The induction budget and the extra allowance for prefixes
+            // together. A failed plan leaves the usual search what remains.
+            ctx.set_budget(whole.0.saturating_add(extra), whole.1, whole.2);
+            let r = prefix_stage(ctx, true);
+            ctx.set_budget(whole.0, whole.1, whole.2);
+            ctx.prover.forget_unknown();
+            match r {
+                Some(Ok(p)) => return Some(p),
+                Some(Err(f)) => {
+                    early = true;
+                    note(f, &mut worst);
+                }
+                None => {}
+            }
+            if ctx.check_deadline().is_err() {
+                return None;
+            }
+        }
         // A body with too many paths can benefit from joins before the other loop plans.
         let mut tried_inner = false;
         // The plans from a whole path not attempted when the budget ran out, with the paths
@@ -12506,7 +12590,7 @@ fn prove_loops(
                             early = true;
                             let left = ctx.work_limit.saturating_sub(ctx.work());
                             allow(ctx, true);
-                            let r = prefix_stage(ctx);
+                            let r = prefix_stage(ctx, false);
                             if whole.0 != u64::MAX {
                                 ctx.set_budget(ctx.work().saturating_add(left), whole.1, whole.2);
                                 ctx.prover.forget_unknown();
@@ -12651,7 +12735,7 @@ fn prove_loops(
             ctx.set_budget(whole.0, whole.1, whole.2);
             return None;
         }
-        let r = prefix_stage(ctx);
+        let r = prefix_stage(ctx, false);
         ctx.set_budget(whole.0, whole.1, whole.2);
         match r? {
             Ok(proof) => return Some(proof),
