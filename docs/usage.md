@@ -477,12 +477,11 @@ checker took:
 certified:       578 UNSAT answers checked (22115 proof steps) in 7 ms (13.2% of 55 ms verifying)
 ```
 
-The cost is CPU time, not the outcome: the work budget counts the same units with
-and without certification, so the statuses are the same. Over the test suites
-`e2e`, `realworld`, `loops`, `bindiff` and `float`, certification adds about 12%
-CPU time (2% to 19% per suite), split between writing the proof in the solver
-and checking it; the worst single function seen, a path-heavy loop, takes about
-20% more.
+Certification can take more CPU time and work units. Some range queries
+go to the SAT solver in this mode, so a function that proves in an
+ordinary run can reach its work limit with `--certify`. For example, the
+[optimized MicroPython build](micropython.md#gcc-on-cortex-m4) proves
+at 500,000 units in ordinary mode. The certified run uses 1,200,000.
 
 ## Keeping proofs between runs: `--cache`
 

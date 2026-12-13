@@ -2506,6 +2506,12 @@ fn verify_minimal(build_dir: &str, work_limit: u64) -> Option<Report> {
             let opts = {
                 let mut built = budget();
                 built.work_limit = work_limit;
+                // The certified optimized run gives each function over
+                // twice the default work. Allow that work to finish on
+                // a shared runner, including attempts that precede a retry.
+                if work_limit > Options::default().work_limit {
+                    built.time_limit = Duration::from_secs(1800);
+                }
                 built.jobs = 4;
                 built
             };

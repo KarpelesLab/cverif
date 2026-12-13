@@ -180,6 +180,12 @@ and accepts the answer only if the named clause was checked and consists of
 negated assumptions. `tests/certify_fuzz.rs` feeds it real and corrupted proofs
 and checks everything it accepts against brute-force enumeration.
 
+A proof can use only some of the assumptions supplied to the solver.
+Before reusing it, cverif asks the checker to validate the final clause
+against that smaller set and the negated goal. If the check succeeds,
+the same goal follows on any path containing those assumptions. If it
+fails, cverif keeps the original result only for the full set.
+
 For a division by a byte read from a constant table, a path condition can
 fix the index even when the original load has a symbolic address. In
 certification mode cverif asks the solver to prove the load equal to the
