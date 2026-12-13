@@ -105,6 +105,12 @@ function also uses that callee and its address is still unknown, discovery
 can try the wrapper's address for it. Two independent proofs at that
 address leave both names ambiguous.
 
+Several source functions can agree with the same code on the first few
+paths and disagree on the next. If a bounded match shares its address
+with another candidate, discovery leaves it out of the recovered table
+unless the supplied symbols, constant data or callers independently
+place it there. The report explains the conflict under the missing name.
+
 The verification that follows uses the recovered table as a hypothesis. A `MISMATCH` under a
 name that discovery chose takes that name back (or the unproved name of the callee the
 mismatch is about), and verification runs again until no such mismatch is left; the names

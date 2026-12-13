@@ -1215,6 +1215,18 @@ pub(crate) fn run_with(
         let f = &prog.funcs[fid as usize];
         let ga = given_addr(fid);
         let Some(t) = done.get_mut(&fid) else { continue };
+        // Partial agreement does not identify a function when several
+        // candidates fit the same code. Keep an independently supplied
+        // address or one inferred from data or callers.
+        if let Some((at, false, ..)) = t.hit
+            && ga != Some(at)
+            && hyp.get(&fid).is_none_or(|h| h.0 != at)
+            && claimed.get(&at).is_some_and(|fs| fs.iter().any(|&other| other != fid))
+        {
+            t.hit = None;
+            t.last = format!("another function also matches the bounded search at {at:#x}");
+            env.set_func(fid, None);
+        }
         if t.last.is_empty()
             && let Some(l) = prior_last.get(&fid)
         {
@@ -2223,5 +2235,48 @@ mod tests {
         assert!(matches!(t.hit, Some((_, true, 2, _))), "{:?} {}", t.hit, t.last);
         assert_eq!(t.bound, [("later".into(), at + 8)]);
         assert!(t.modulo.iter().any(|name| name == "later"));
+    }
+
+    /// Both candidates return x on the first path. Neither has yet
+    /// proved what the code does for zero.
+    #[test]
+    fn overlapping_bounded_names() {
+        let addr = 0x0800_0000;
+        let mut opts = crate::discover::Options::default();
+        let image = crate::discover::open(
+            // cmp r0, #0; beq zero; bx lr; zero: adds r0, #1; bx lr
+            &[0, 0x28, 0, 0xd0, 0x70, 0x47, 1, 0x30, 0x70, 0x47],
+            addr,
+            &[],
+            &["08000000 0000000a T fn_08000000".into()],
+            &mut opts,
+        )
+        .unwrap();
+        let prog = crate::c::parse_text(
+            "bounded.c",
+            "unsigned f(unsigned x) { if (x) return x; return 1; }
+             unsigned g(unsigned x) { if (x) return x; return 2; }",
+            &crate::c::Options::for_image(&image),
+        )
+        .unwrap();
+        let mut verify = VerifyOptions::default();
+        verify.limits.max_paths = 1;
+        let (a, preset) = crate::discover::discover_with_source(&image, &prog, &opts, &verify);
+        assert!(a.discovery.matches.is_empty(), "{:?}", a.discovery.matches);
+        assert!(preset.funcs.is_empty());
+        assert_eq!(a.discovery.not_found.len(), 2);
+        assert!(
+            a.discovery
+                .not_found_why
+                .iter()
+                .all(|s| s.contains("another function also matches"))
+        );
+        verify.limits.max_paths = 2;
+        let (a, _) = crate::discover::discover_with_source(&image, &prog, &opts, &verify);
+        assert!(
+            a.discovery.matches.iter().any(|m| m.source == "f" && m.how == "proved"),
+            "{:?}",
+            a.discovery.matches
+        );
     }
 }
