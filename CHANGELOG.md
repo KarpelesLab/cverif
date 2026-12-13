@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18](https://github.com/KarpelesLab/cverif/compare/v0.1.17...v0.1.18) - 2026-12-13
+
+### Added
+
+- *(verify)* compare straight-line naked calls with a noreturn tail
+- *(asm)* verify linked address operands across naked asm statements
+
+### Fixed
+
+- *(loops)* retry failed nested induction by checking the inner paths
+- *(verify)* compare division inputs through path-equivalent reads
+- *(term)* bound distributed weighted sums and normalize nonnegative shifts
+- *(c)* retry operand orders when an increment and a load interact
+- *(term)* recognize a sign-extended register pair in division
+- *(verify)* check timing marks on library aliases by name
+- *(verify)* preserve library contracts in constant-time runs ([#148](https://github.com/KarpelesLab/cverif/pull/148))
+- *(c)* keep a linker boundary at the address of a smaller object
+
+### Testing
+
+- *(library)* cover an int divisor passed to a signed 64-bit helper
+- *(loops)* check both exposed stack addresses before the next call
+
 ## [0.1.17](https://github.com/KarpelesLab/cverif/compare/v0.1.16...v0.1.17) - 2026-12-13
 
 ### Added
