@@ -710,6 +710,9 @@ struct Chains {
     /// The function's code, where the binary's backward jumps of its loops are: (start, end).
     /// Empty where no cut point is to be added during an attempt (see `attempt`).
     range: Code,
+    /// For a large set of joins, start with direct matches. The join
+    /// finder already compares registers against the live variables.
+    direct_only: bool,
     /// Paths explored that went round loops (`explore`): their decisions, the seed of a
     /// steered one's input (`search::sampled`), and the cut blocks they arrived at twice or
     /// more.  A path prefix for one of those loops is the start of such a path
@@ -773,6 +776,7 @@ impl Chains {
                 suffix: "1".into(),
             }])],
             range: Code::default(),
+            direct_only: false,
             looping: Default::default(),
             join_seeds: Default::default(),
             entry_cuts: Default::default(),
@@ -4539,6 +4543,9 @@ fn build_cut_in(
                     break;
                 }
             }
+        }
+        if chains.direct_only {
+            continue;
         }
         // Equal to a source variable without being the same term: the two sides computed the
         // value in different ways (a minimum as a conditional move, say), or the path
@@ -9804,7 +9811,7 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
         let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
         let blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
         let seeds = chains.join_seeds.borrow();
-        let found = joins::join_cuts(ctx, job, pre, chains.range, Some((&blocks, &seeds)));
+        let found = joins::join_cuts(ctx, job, pre, chains.range, Some(&blocks), &seeds);
         if std::env::var_os("CVERIF_DEBUG").is_some() {
             match &found {
                 Ok(c) => eprintln!("inner joins: {} cut points", c.len()),
@@ -11863,9 +11870,14 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
     out
 }
 
-/// A loop plan awaiting its first attempt with cuts at the inner joins.
-/// Kept only within the same function, with its original term arena.
-pub(super) struct JoinRetry(Box<Chains>);
+/// Guesses from loop induction for use by the join finder, kept within
+/// the same function and its original term arena.
+pub(super) struct JoinRetry(JoinGuesses);
+
+enum JoinGuesses {
+    Plans(Box<Chains>),
+    Paths(Vec<joins::Seed>),
+}
 
 /// Prove the whole function by induction over its loops.
 pub(super) fn prove(
@@ -11946,7 +11958,20 @@ pub(super) fn prove(
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
+    let multiple = own.len() > 1 && inlined.is_empty();
     let r = prove_all(ctx, job, pre, range, &chains, own, inlined);
+    // Random samples often miss paths through several loops. Reuse
+    // ones the induction found even when we have no inlined cuts.
+    if r.is_err()
+        && multiple
+        && job.joins
+        && !job.rt_fn
+        && lazy_ok(job, &chains)
+        && ctx.check_deadline().is_err()
+        && !chains.join_seeds.borrow().is_empty()
+    {
+        *join_retry = Some(JoinRetry(JoinGuesses::Paths(chains.join_seeds.take())));
+    }
     match r {
         Err(f) if !chains.crowded.borrow().is_empty() => {
             if ctx.check_deadline().is_ok() {
@@ -11963,7 +11988,7 @@ pub(super) fn prove(
                 .iter()
                 .any(|(_, cuts)| cuts.iter().any(|c| cut_chain(c.c_block) != 0));
             if job.joins && !job.rt_fn && lazy_ok(job, &chains) && in_callee {
-                *join_retry = Some(JoinRetry(Box::new(chains)));
+                *join_retry = Some(JoinRetry(JoinGuesses::Plans(Box::new(chains))));
             }
             Err(f)
         }

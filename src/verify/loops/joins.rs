@@ -1726,17 +1726,23 @@ pub(in crate::verify) fn prove(
 ) -> Result<Proof, Failure> {
     // Use the same allowance as the ordinary joins attempt. The saved
     // cut points are guesses. Recheck all arrivals and all segments.
-    if let Some(super::JoinRetry(chains)) = retry {
+    let mut seeds = Vec::new();
+    if let Some(super::JoinRetry(retry)) = retry {
         // Keep the answers and work counters, but avoid propagating
         // through circuits built while exploring the whole function.
         ctx.prover.renew();
         ctx.sample_prover = None;
-        if let Ok(proof) = super::retry_inner(ctx, job, pre, &chains) {
-            return Ok(proof);
+        match retry {
+            super::JoinGuesses::Plans(chains) => {
+                if let Ok(proof) = super::retry_inner(ctx, job, pre, &chains) {
+                    return Ok(proof);
+                }
+            }
+            super::JoinGuesses::Paths(paths) => seeds = paths,
         }
     }
     let saved = (ctx.limits, ctx.seg);
-    let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts, &[]));
+    let result = join_cuts(ctx, job, pre, range, None, &seeds).and_then(|cuts| attempt(ctx, job, pre, cuts, &[]));
     ctx.limits = saved.0;
     ctx.seg = saved.1;
     ctx.decisions.clear();
@@ -1746,8 +1752,22 @@ pub(in crate::verify) fn prove(
 /// A path through the function: its branch decisions and the seed of its input.
 pub(super) type Seed = (Vec<bool>, Option<u64>);
 
-/// Blocks of the function's own body, and paths already found through its loops.
-pub(super) type Inside<'a> = (&'a HashSet<usize>, &'a [Seed]);
+/// Joins reached equally often on every sample can have the same
+/// apparent pairing. Avoid building relations for every point along
+/// such a stretch. Prefer points reached from more predecessors. Keep
+/// both ends of a run of genuine merges to split the paths between them.
+fn representative_joins(points: impl Iterator<Item = (usize, Vec<usize>, usize)>) -> HashSet<usize> {
+    let mut groups = HashMap::new();
+    for (point, visits, predecessors) in points {
+        let entry = groups.entry(visits).or_insert((0, point, point));
+        if predecessors > entry.0 {
+            *entry = (predecessors, point, point);
+        } else if predecessors == entry.0 && predecessors > 1 {
+            entry.2 = point;
+        }
+    }
+    groups.values().flat_map(|&(_, first, last)| [first, last]).collect()
+}
 
 /// The cut points at the joins of the function, with their relations guessed from paths
 /// sampled from the entry (see the module comment).  With `inside`, for an induction whose
@@ -1758,7 +1778,8 @@ pub(super) fn join_cuts(
     job: &Job,
     pre: &[T],
     range: Code,
-    inside: Option<Inside>,
+    inside: Option<&HashSet<usize>>,
+    seeds: &[Seed],
 ) -> Result<Vec<Cut>, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let body = (job.prog.funcs[job.fid as usize].body.as_ref())
@@ -1796,16 +1817,7 @@ pub(super) fn join_cuts(
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
         let w0 = ctx.work();
-        let samples = sample(
-            ctx,
-            job,
-            pre,
-            body,
-            &info.heads,
-            &c_pts,
-            &m_pts,
-            inside.map_or(&[], |(_, seeds)| seeds),
-        );
+        let samples = sample(ctx, job, pre, body, &info.heads, &c_pts, &m_pts, seeds);
         let w1 = ctx.work();
         if samples.is_empty() {
             return Err(Failure::new(
@@ -1815,7 +1827,7 @@ pub(super) fn join_cuts(
             ));
         }
         let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts, &back);
-        if let Some((blocks, _)) = inside {
+        if let Some(blocks) = inside {
             chosen.retain(|&(s, _, _)| blocks.contains(&point_parts(s).0));
             let targets = flow::join_targets(job.image, range);
             if !targets.is_empty() {
@@ -1825,6 +1837,28 @@ pub(super) fn join_cuts(
                     .collect();
                 chosen.retain(|&(s, _, _)| !ignored.contains(&s));
             }
+        }
+        // In a large proof retried from sampled paths, spend the
+        // remaining work on segments instead of speculative relations.
+        let compact = inside.is_none() && !seeds.is_empty() && chosen.len() >= 16;
+        if compact {
+            let keep = representative_joins(chosen.iter().map(|&(s, _, _)| {
+                let mut from = HashSet::new();
+                let visits = samples
+                    .iter()
+                    .map(|(ex, _)| {
+                        let mut count = 0;
+                        for c in ex.c.iter().filter(|c| c.block == s) {
+                            from.insert(c.from);
+                            count += 1;
+                        }
+                        count
+                    })
+                    .collect();
+                (s, visits, from.len())
+            }));
+            // Keep all the addresses of a selected point together.
+            chosen.retain(|&(s, _, _)| keep.contains(&s));
         }
         if let Ok(only) = std::env::var("CVERIF_DEBUG_JOIN_ONLY") {
             chosen.retain(|c| {
@@ -1910,7 +1944,9 @@ pub(super) fn join_cuts(
                 ratio: 1,
                 sync: false,
             };
-            if let Some(mut cut) = build_cut(ctx, job, &Chains::new(job.fid), ex, id, pair, &[]) {
+            let mut chains = Chains::new(job.fid);
+            chains.direct_only = compact;
+            if let Some(mut cut) = build_cut(ctx, job, &chains, ex, id, pair, &[]) {
                 cut.id = cuts.len();
                 cover_all(ctx, &samples, &mut cut);
                 widen(ctx, job, &mut cut, &info, places, &defs);
@@ -2438,6 +2474,23 @@ fn attempt_dirty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_join_representatives() {
+        // Points 1 and 2 are seen from only one predecessor. At 3,
+        // 5 and 6 we see both arms join. Point 4 is visited equally
+        // often in total but by a different path.
+        let points = [
+            (1, vec![1, 1], 1),
+            (2, vec![1, 1], 1),
+            (3, vec![1, 1], 2),
+            (4, vec![0, 2], 1),
+            (5, vec![1, 1], 2),
+            (6, vec![1, 1], 2),
+            (7, vec![0, 2], 1),
+        ];
+        assert_eq!(representative_joins(points.into_iter()), HashSet::from([3, 4, 6]));
+    }
 
     #[test]
     fn machine_points_follow_absolute_jump_table() {
