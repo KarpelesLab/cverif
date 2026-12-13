@@ -1,4 +1,4 @@
-/* Each opcode pushes an operand with a different bias. The switch arms
+/* The numbered opcodes push operands with different biases, and 255 pushes a constant. The switch arms
  * have their own loop to read the operand, seven bits per byte. */
 #define PUSH(op, bias)                     \
     case op: {                             \
@@ -11,6 +11,9 @@
         break;                             \
     }
 
+#ifdef INLINE_WITNESSES
+static inline __attribute__((always_inline))
+#endif
 unsigned dispatch(const unsigned char *pc, unsigned count, unsigned *sp) {
     for (;;) {
         unsigned char op = *pc++;
@@ -32,7 +35,7 @@ unsigned dispatch(const unsigned char *pc, unsigned count, unsigned *sp) {
         PUSH(13, 13)
         PUSH(14, 14)
         PUSH(15, 15)
-#if MUTANT
+#if MUTANT == 1
         PUSH(16, 17)
 #else
         PUSH(16, 16)
@@ -47,6 +50,13 @@ unsigned dispatch(const unsigned char *pc, unsigned count, unsigned *sp) {
         PUSH(23, 23)
         PUSH(24, 24)
 #endif
+        case 255:
+#if MUTANT == 2
+            *++sp = 30;
+#else
+            *++sp = 14;
+#endif
+            break;
         default:
             ++count;
             break;

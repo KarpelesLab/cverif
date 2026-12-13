@@ -1401,6 +1401,33 @@ fn stable_world_cells_in_loop_proofs() {
     );
 }
 
+/// The general symbolic tests can run out of paths before reaching a
+/// difference. Exercise the same bodies on inputs that reach the bad step.
+#[test]
+fn concrete_loop_mutations() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "loop_witnesses.c";
+    let cases = [
+        (1, "push_operand"),
+        (2, "push_constant"),
+        (3, "sum_long_table"),
+        (7, "long_operand"),
+    ];
+    let mut opts = budget();
+    opts.only = cases.iter().map(|&(_, name)| name.into()).collect();
+    let clean = check(&GCC_M4.compile(file, "-Os"), &[file], opts);
+    for (mutant, name) in cases {
+        assert_eq!(*status(&clean, name), Status::Proved, "{}", describe(&clean));
+        let changed = GCC_M4.compile_with(file, "-Os", &format!("MUTANT={mutant}"));
+        let mut opts = budget();
+        opts.only = vec![name.into()];
+        let r = check(&changed, &[file], opts);
+        assert!(matches!(status(&r, name), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// A loop after a store through a pointer argument: in every round, the pointer is still apart
 /// from what the loop reads where the code before the loop showed it to be (`loops::
 /// input_facts`), and a binary that differs where it is not is still a difference.

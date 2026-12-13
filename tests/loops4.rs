@@ -199,7 +199,7 @@ fn dispatch_with_many_operand_loops() {
     std::fs::create_dir_all(&dir).unwrap();
     // With 24 cases a prefix that took the decoder's back edge can
     // mistake its head for the outer one. Keep the whole path fallback.
-    for (cases, mutant) in [(16, 0), (24, 0), (16, 1)] {
+    for (cases, mutant) in [(16, 0), (24, 0), (16, 1), (16, 2)] {
         let obj = dir.join(format!("dispatch-{cases}-{mutant}-{}.o", std::process::id()));
         let Some(_) = toolchain::compile_or_skip(
             Command::new("arm-none-eabi-gcc")

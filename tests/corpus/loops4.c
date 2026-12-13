@@ -98,6 +98,9 @@ unsigned d_sum(const unsigned char *ip) {
 /* Two operands, each decoded by a loop of its own, then a call with both.  5: the second
    operand passed first.  6: one value of a byte of the second operand is decoded wrong.  7: the 30th byte of
    the second operand is (no path of the bounded exploration goes that far). */
+#ifdef INLINE_WITNESSES
+static inline __attribute__((always_inline))
+#endif
 void d_pairs(const unsigned char *ip) {
     for (;;) {
         unsigned char op = *ip++;

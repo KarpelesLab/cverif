@@ -62,6 +62,9 @@ void stats_local(stats_t *st) {
 }
 
 /* A constant stored first, the bytes of the table summed. */
+#ifdef INLINE_WITNESSES
+static inline __attribute__((always_inline))
+#endif
 void stats_sum(stats_t *st) {
     pool_t *p = &the_pool;
     u32 n = 0;
