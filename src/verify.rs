@@ -2251,6 +2251,14 @@ fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> bool {
     if source.len() != binary.len() || source.len() < 2 {
         return false;
     }
+    // Fixed offsets into a single object are cheap to read back. Avoid
+    // spending solver work on intermediate values for those writes.
+    if source
+        .iter()
+        .all(|w| matches!(ctx.tm.const_diff_by_forms(w.addr, source[0].addr), Ok(Some(_))))
+    {
+        return false;
+    }
     let pairs = source.iter().zip(binary);
     if !pairs.clone().all(|(a, b)| {
         a.size == b.size && a.guard.is_none() && b.guard.is_none() && a.havoc.is_none() && b.havoc.is_none()

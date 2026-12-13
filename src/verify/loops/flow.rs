@@ -71,8 +71,12 @@ pub(super) fn loop_headers(image: &Image, range: Code) -> BTreeSet<u32> {
     let Some((g, _)) = graph(image, range, true) else {
         return BTreeSet::new();
     };
+    headers_in(&g, range.start())
+}
+
+pub(super) fn headers_in(g: &BTreeMap<u32, Vec<u32>>, entry: u32) -> BTreeSet<u32> {
     let mut back = BTreeMap::<u32, Vec<u32>>::new();
-    for (&from, next) in &g {
+    for (&from, next) in g {
         for &to in next.iter().filter(|&&to| to <= from && g.contains_key(&to)) {
             back.entry(to).or_default().push(from);
         }
@@ -80,7 +84,7 @@ pub(super) fn loop_headers(image: &Image, range: Code) -> BTreeSet<u32> {
     back.into_iter()
         .filter_map(|(to, from)| {
             let mut seen = BTreeSet::from([to]);
-            let mut work = vec![range.start()];
+            let mut work = vec![entry];
             while let Some(a) = work.pop() {
                 if seen.insert(a) {
                     work.extend(g.get(&a).into_iter().flatten().copied());

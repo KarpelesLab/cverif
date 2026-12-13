@@ -713,6 +713,8 @@ struct Chains {
     /// For a large set of joins, start with direct matches. The join
     /// finder already compares registers against the live variables.
     direct_only: bool,
+    /// A join between successive loops and the binary's loop headers.
+    between: Option<(Pair, BTreeSet<u32>)>,
     /// Paths explored that went round loops (`explore`): their decisions, the seed of a
     /// steered one's input (`search::sampled`), and the cut blocks they arrived at twice or
     /// more.  A path prefix for one of those loops is the start of such a path
@@ -777,6 +779,7 @@ impl Chains {
             }])],
             range: Code::default(),
             direct_only: false,
+            between: None,
             looping: Default::default(),
             join_seeds: Default::default(),
             entry_cuts: Default::default(),
@@ -1127,6 +1130,12 @@ struct CLoop {
 }
 
 impl CLoop {
+    fn innermost(&self, loops: &[CLoop]) -> bool {
+        !loops
+            .iter()
+            .any(|o| self.head != o.head && self.inside.contains(&o.head))
+    }
+
     /// The same loop with the blocks of its function's body (see `Chains`).
     fn local(&self) -> CLoop {
         let b = |x: &usize| x & BLOCK_MASK;
@@ -2781,7 +2790,7 @@ fn explore_paths(
     avoid: &[u32],
     long: bool,
 ) -> Result<Explored, Failure> {
-    let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    let mut watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let want = if loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
         loops.len()
     } else {
@@ -3072,6 +3081,14 @@ fn explore_paths(
         let mut seeds = chains.join_seeds.borrow_mut();
         if seeds.len() < 4 && !seeds.iter().any(|(d, _)| *d == decisions) {
             seeds.push((decisions.clone(), seed));
+        }
+    }
+    // The chosen path can enter the join by falling through from
+    // straight-line code, without a branch to mark the boundary.
+    if let Some((join, _)) = &chains.between {
+        watch.push(join.block);
+        if !targets.contains(&join.pc) {
+            targets.push(join.pc);
         }
     }
     let mut ex = replay(ctx, job, chains, pre, &watch, decisions, back, &mut targets, seed)?;
@@ -9306,10 +9323,7 @@ fn innermost(job: &Job, chains: &Chains, l: &CLoop) -> bool {
         return false;
     };
     let local = l.local();
-    if c_loops(body)
-        .iter()
-        .any(|o| o.head != local.head && local.inside.contains(&o.head))
-    {
+    if !local.innermost(&c_loops(body)) {
         return false;
     }
     let Some(sites) = chains.sites.get(k) else {
@@ -11957,6 +11971,7 @@ pub(super) fn prove(
     // The loops of the functions the source follows into, which the binary has inline.
     let mut chains = Chains::new(job.fid);
     chains.range = range;
+    chains.between = between_loops(job, body, &own, range);
     let mut inlined = Vec::new();
     if !super::trying() {
         callee_loops(job, &mut chains, 0, &mut inlined);
@@ -12261,6 +12276,70 @@ fn share_bounds(cuts: &mut [Cut]) {
     }
 }
 
+/// A search inside a retry loop can leave by several exits to a common
+/// block, then start a second loop. If GCC eliminates the outer retry,
+/// the inner loops alone can account for every binary loop header.
+/// Try cutting where the exits meet too, so the paths out of the search
+/// do not each have to prove the code before the second loop.
+fn between_loops(job: &Job, body: &Body, loops: &[CLoop], range: Code) -> Option<(Pair, BTreeSet<u32>)> {
+    if loops.len() < 3 {
+        return None;
+    }
+    let inner = loops.iter().filter(|l| l.innermost(loops)).count();
+    if inner < 2 || inner == loops.len() {
+        return None;
+    }
+    let mut incoming = vec![0; body.blocks.len()];
+    let mut seen = HashSet::new();
+    let mut pending = vec![0];
+    while let Some(b) = pending.pop() {
+        if seen.insert(b) {
+            for s in successors(&body.blocks[b].term) {
+                incoming[s] += 1;
+                pending.push(s);
+            }
+        }
+    }
+    // Two predecessors are common even for a single if. Only guess
+    // a unique join of three or more paths outside all the loops.
+    let mut joins = incoming
+        .into_iter()
+        .enumerate()
+        .filter(|(s, n)| *n >= 3 && loops.iter().all(|l| !l.inside.contains(s)));
+    let (block, count) = joins.next()?;
+    if joins.next().is_some() {
+        return None;
+    }
+    let graph = flow::successors(job.image, range)?;
+    let headers = flow::headers_in(&graph, range.start());
+    if headers.len() != inner {
+        return None;
+    }
+    let mut incoming = BTreeMap::new();
+    for next in graph.values() {
+        for &a in next {
+            *incoming.entry(a).or_insert(0) += 1;
+        }
+    }
+    let mut matches = incoming
+        .into_iter()
+        .filter(|(a, n)| *n == count && !headers.contains(a));
+    let (pc, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((
+        Pair {
+            block,
+            pc,
+            lead: 1,
+            ratio: 1,
+            sync: false,
+        },
+        headers,
+    ))
+}
+
 /// The plans of cut points to attempt from the pairings `by_loop` of each loop with the
 /// binary, found on the path `ex` (with `side`, some of them on other paths, see
 /// `prove_loops`): one loop at a time, then several together, the likeliest first.  With
@@ -12400,6 +12479,35 @@ fn plans_of(
             plans.extend(tail);
         } else {
             plans.extend(combos);
+        }
+        // Pair each rotated loop at its body entry, after the initial
+        // test, leaving the bounded retry to the ordinary step checker.
+        if let Some((join, headers)) = &chains.between
+            && ex.c.iter().any(|c| c.block == join.block)
+            && ex.m.iter().any(|m| m.pc == join.pc)
+        {
+            let mut paired = Vec::new();
+            for (l, pairs) in loops.iter().zip(by_loop) {
+                if !l.innermost(loops) {
+                    continue;
+                }
+                if let Some(&p) = pairs.iter().find(|p| {
+                    l.cands.first() == Some(&p.block)
+                        && p.block != l.head
+                        && p.lead == 1
+                        && p.ratio == 1
+                        && !p.sync
+                        && headers.contains(&p.pc)
+                        && !paired.iter().any(|q: &Pair| q.pc == p.pc)
+                }) {
+                    paired.push(p);
+                }
+            }
+            if paired.len() == headers.len() {
+                paired.push(*join);
+                paired.sort_by_key(|p| ex.c.iter().position(|c| c.block == p.block).unwrap_or(usize::MAX));
+                plans.insert(0, paired);
+            }
         }
     }
     plans

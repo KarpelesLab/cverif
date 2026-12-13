@@ -825,6 +825,22 @@ fn reset_run_length() {
     }
 }
 
+/// The scan has a one-shot retry, and four exits leading to a
+/// shared marking loop. Check induction on the two loop bodies.
+#[test]
+fn retry_before_marking_loop() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "queued_runs.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Segment proofs at joins can reuse cut points in inlined callees that
 /// the initial loop induction ran out of work before it could retry.
 #[test]
