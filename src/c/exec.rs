@@ -5813,9 +5813,16 @@ impl<'a> CExec<'a> {
             let typed = aliasing != Aliasing::Off;
             // Type-based rule: this load against an earlier store.
             if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
+                // The latest store sets the effective type of allocated
+                // storage. A compatible store through another pointer can
+                // replace y: the pointers need only agree at execution time.
+                let may_overlap = |a: &Access, b: &Access| match ctx.tm.const_diff_by_forms(a.addr, b.addr) {
+                    Ok(Some(d)) => (d as u32) < b.size || (d as u32).wrapping_neg() < a.size,
+                    _ => true,
+                };
                 let superseded = earlier[i + 1..]
                     .iter()
-                    .any(|z| z.store && z.addr == x.addr && z.size >= x.size && lvalues_may_alias(p, &x, z));
+                    .any(|z| z.store && may_overlap(&x, z) && may_overlap(y, z) && lvalues_may_alias(p, &x, z));
                 if !superseded {
                     self.pair_rule(ctx, &x, y);
                     result = self.assume_apart(ctx, &x, y, false);
@@ -5825,25 +5832,10 @@ impl<'a> CExec<'a> {
                     continue;
                 }
             }
-            // The same rule the other way round: this store against an earlier load.  The
-            // stored-to object was already accessed with this store's type before that
-            // load, with no store in between that could have given it another type; had the
-            // load read it with its incompatible type, that would have been undefined.
-            if typed
-                && x.store
-                && !y.store
-                && !lvalues_may_alias(p, &x, y)
-                && earlier[..i].iter().rev().take_while(|z| !z.store).any(|z| {
-                    z.guard.is_none() && z.addr == x.addr && z.size == x.size && z.refty == x.refty && z.base == x.base
-                })
-            {
-                self.pair_rule(ctx, &x, y);
-                result = self.assume_apart(ctx, &x, y, false);
-                if result.is_err() {
-                    break 'outer;
-                }
-                continue;
-            }
+            // A prior load alone does not set the effective type for
+            // subsequent accesses to allocated storage (C11 6.5p6). Even
+            // if we read x before y, both reads may be defined where
+            // the addresses coincide, e.g. in fresh calloc storage.
             // The compilers' model: no two accesses of incompatible types, one of them a
             // store, touch the same memory.  The cases above are the part of it that the
             // standard states; the rest (a store after a load or after another store, which

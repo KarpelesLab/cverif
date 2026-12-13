@@ -358,7 +358,7 @@ fn aliasing_tiers() {
             for f in ["t7", "t8", "t9", "t10", "t12", "t13", "t14"] {
                 assert!(!accepted(&find(&r, f).status), "{ctx}: the wrong {f} is accepted\n{d}");
             }
-            for f in ["t1", "t5", "t6"] {
+            for f in ["t1", "t5", "t6", "t15", "t16"] {
                 let x = find(&r, f);
                 let says = x.assumes.iter().any(|a| a == "strict-aliasing");
                 match aliasing {
@@ -366,6 +366,10 @@ fn aliasing_tiers() {
                         !accepted(&x.status) || says,
                         "{ctx}: {f} accepted without naming the assumption\n{d}"
                     ),
+                    // Valid reuse of allocated storage under ISO C.
+                    _ if matches!(f, "t15" | "t16") => {
+                        assert!(matches!(x.status, Status::Mismatch(_)), "{ctx}: {f}\n{d}")
+                    }
                     _ => assert!(!accepted(&x.status), "{ctx}: the wrong {f} is accepted\n{d}"),
                 }
             }

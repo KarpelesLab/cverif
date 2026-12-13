@@ -16,3 +16,18 @@ int t12(int *a, float *b) { float f = 2; *a = 1; *(volatile float *)b = f; retur
 union U { int i; float f; };
 int t13(union U *a, union U *b) { a->i = 1; b->f = 2; return 1; }
 int t14(int *a, int *b) { a[0] = 5; b[0] = 1; return 5; }
+unsigned t15(void **first, unsigned *next, unsigned *read, unsigned value) {
+    *first = 0;
+    *next = value;
+    if ((void *)first == next && next == read)
+        return value + 1;
+    return *read;
+}
+unsigned t16(unsigned *a, unsigned long *b) {
+    unsigned value = *a;
+    unsigned flag = *b != 0;
+    *a = value + 1;
+    if ((void *)a == (void *)b)
+        return flag ^ 1;
+    return flag;
+}

@@ -16,3 +16,18 @@ int t12(int *a, float *b) { float f = 2; *a = 1; memcpy(b, &f, 4); return *a; }
 union U { int i; float f; };
 int t13(union U *a, union U *b) { a->i = 1; b->f = 2; return a->i; }
 int t14(int *a, int *b) { int i = 0; a[i++] = 5; b[0] = i; return a[0]; }
+/* All three arguments may designate the same allocated storage. The
+ * second store then sets the effective type for the following load. */
+unsigned t15(void **first, unsigned *next, unsigned *read, unsigned value) {
+    *first = 0;
+    *next = value;
+    return *read;
+}
+/* A read of freshly zero-filled allocated storage does not give it a
+ * lasting effective type. Both reads can be defined at the same address. */
+unsigned t16(unsigned *a, unsigned long *b) {
+    unsigned value = *a;
+    unsigned flag = *b != 0;
+    *a = value + 1;
+    return flag;
+}
