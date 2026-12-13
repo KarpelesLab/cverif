@@ -14,4 +14,7 @@ i64 sdiv64(i64 a, i64 b) { return a / b; }
 i64 smod64(i64 a, i64 b) { return a % b; }
 unsigned us_ms(u64 t) { return (unsigned)(t / 1000); }
 
+/* The high register of the widened divisor is a copy of its sign bit in every position. */
+unsigned short scaled_div(int pos, int len) { return (unsigned short)(1000 * (i64)pos / len); }
+
 void _start(void) { for (;;); }

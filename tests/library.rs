@@ -1735,7 +1735,8 @@ fn rust_64bit_division_is_proved_by_its_code() {
         return;
     };
     let unsigned = ["udiv64", "umod64", "us_ms"];
-    let r = check_only(&good, &[&unsigned[..], &["sdiv64", "smod64"]].concat());
+    let signed = ["sdiv64", "smod64", "scaled_div"];
+    let r = check_only(&good, &[&unsigned[..], &signed[..]].concat());
     let d = describe(&r);
     assert_eq!(func(&r, "__aeabi_uldivmod").status, Status::Proved, "{d}");
     for f in unsigned {
@@ -1743,11 +1744,10 @@ fn rust_64bit_division_is_proved_by_its_code() {
         assert_eq!(rests_on(&r, f, "__aeabi_uldivmod"), "PROVED", "{f}:\n{d}");
     }
     assert_eq!(func(&r, "__aeabi_ldivmod").status, Status::Proved, "{d}");
-    for f in ["sdiv64", "smod64"] {
+    for f in signed {
         assert_eq!(func(&r, f).status, Status::Proved, "{f}:\n{d}");
         assert_eq!(rests_on(&r, f, "__aeabi_ldivmod"), "PROVED", "{f}:\n{d}");
     }
-    let signed = ["sdiv64", "smod64"];
     for (m, routine, victims) in [
         (1, "__aeabi_uldivmod", &unsigned[..]),
         (2, "__aeabi_uldivmod", &unsigned[..]),
