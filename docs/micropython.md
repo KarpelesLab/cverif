@@ -16,24 +16,35 @@ JOBS=4 scripts/micropython.sh /tmp/upy-default
 The script needs `arm-none-eabi-gcc` with newlib headers. Set `CVERIF` to the
 path of the release binary if Cargo uses a custom target directory. The
 regular tests in [tests/upy.rs](../tests/upy.rs) use small reproducers and
-run offline. The ignored end-to-end test can reuse the first build.
+run offline. Both end-to-end tests can reuse the first build.
 
 ```sh
 CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
   cargo test --release --test upy micropython_minimal -- --ignored
+CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
+  cargo test --release --test upy micropython_all_functions -- --ignored
 ```
+
+The first test checks the coverage floor at 30,000 work units. The second
+uses the default work limit and checks every function and its dependencies
+on the pinned GCC `-Os` build. The compiler version and target matter
+because they determine the machine code cverif has to match.
+Set `CVERIF_CERTIFY=1` on the second test to check the solver's UNSAT
+answers as well.
 
 ## GCC on Cortex-M4
 
-These runs used cverif `29fe3377`, GCC 16.2.1 and four verification jobs.
+These runs used cverif `91d2a42c`, GCC 16.2.1 and four verification jobs.
 The port builds with `-Os` by default. The work limit applies to each
-function. Times cover cverif alone and vary with system load.
+function. A retry that follows a callee starts a new attempt, so the
+total work reported for a function can exceed that limit. Times cover
+cverif alone on a shared machine while other tests were running.
 
 | Build | Work limit | Functions | Proved | Bounded | Binary coverage | Source coverage | Time | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 22 s | 1.2 GiB |
-| `-O2` | 30,000 | 602 | 580 | 22 | 84.1% | 83.1% | 82 s | 1.5 GiB |
-| `-Os` | 500,000 (default) | 643 | 641 | 2 | 97.3% | 96.5% | 120 s | 2.8 GiB |
+| `-Os` | 30,000 | 643 | 636 | 7 | 90.1% | 88.2% | 37 s | 1.3 GiB |
+| `-O2` | 30,000 | 602 | 580 | 22 | 84.1% | 83.5% | 320 s | 1.6 GiB |
+| `-Os` | 500,000 (default) | 643 | 643 | 0 | 99.98% | 99.5% | 427 s | 2.5 GiB |
 
 All runs parsed every source file, compared 223 initialised objects without
 a difference, and reported zero `MISMATCH`, `INCONCLUSIVE` or `UNSUPPORTED`
@@ -46,32 +57,48 @@ literals.
 
 ### How the work limit affects coverage
 
-At `-Os` and 30,000 work units, 59,643 of 66,261 bytes are proved. Of the
-6,618 remaining bytes, 6,186 are in six functions that reach the work limit.
+At `-Os` and 30,000 work units, 59,677 of 66,261 bytes are proved. Of the
+6,584 remaining bytes, 6,186 are in six functions that reach the work limit.
 The bytecode interpreter (`mp_execute_bytecode`) accounts for 3,212 of those
 bytes, the parser (`mp_parse`) for 1,066 and the compiler (`mp_compile`) for
 834. The lexer (`mp_lexer_to_next`) reaches the path limit with 384 bytes
-unproved. The last 48 bytes lie inside three proved functions,
-`mp_convert_member_lookup`, `mp_unary_op` and `Reset_Handler`.
+unproved.
 
-The same run proves 7,866 of 8,954 source statements and branches. The
+The same run proves 7,873 of 8,924 source statements and branches. The
 report lists another 229 definitions (921 statements and branches) without
-code in the image and 134 statements ruled out by constant conditions. Both
-groups are excluded from source coverage. The proofs cover the
+code in the image and 164 statements ruled out by constant conditions. The
+latter include 30 newly recognised cases where both sides of an integer
+comparison are constant. Both groups are excluded from source coverage.
+Seven additional source points and 34 bytes in `mp_convert_member_lookup`
+are now reached because the verifier recognises compatible records declared
+in different translation units. The proofs cover the
 [assembly](assembly.md) in `nlr_push`, `nlr_jump` and the reset handler,
 as well as GCC's individual `.isra` and `.constprop` clones.
 
 With the default work limit, cverif also proves `mp_execute_bytecode`,
-`mp_setup_code_state`, `mp_lexer_to_next`, `mp_call_method_n_kw_var` and
-`mp_obj_str_format_helper`. Two functions remain `BOUNDED`. The compiler
-(`mp_compile`) reaches the path limit after proving 154 paths. The parser
-(`mp_parse`) exhausts its work budget after proving two paths.
+`mp_setup_code_state`, `mp_lexer_to_next`, `mp_call_method_n_kw_var`,
+`mp_obj_str_format_helper`, `mp_parse` and `mp_compile`. The parser proof
+covers 257 paths, all 278 source points in `py/parse.c` and all 1,342
+non-padding bytes of `mp_parse`. It follows a helper that could change
+a field visible at the next call. The compiler proof covers 96 paths
+across the passes GCC inlined into `mp_compile`. It checks that the
+pointers and lengths retained by inner loops agree with the source, even
+when other code can reach a local through a pointer.
 
-At `-O2` and 30,000 units, the revised loop search proves 18 paths in
-`mp_setup_code_state` before reaching the work limit, down from 23 in
-`2fe681f9`. This leaves 19 fewer source points covered in `py/bc.c`,
-reducing overall source coverage from 83.3% to 83.1%. Both runs prove the
-same 580 functions.
+The default run covers 66,229 of 66,243 bytes. The one-decimal summary
+rounds this to 100.0%. Ten bytes in `Reset_Handler` copy initialised
+data, but the `.data` section is empty. The other four bytes are the
+jump-table entry for `MP_UNARY_OP_NOT` in `mp_unary_op`. The function
+handles that operation before the switch. Neither lies on a proved path.
+Of 8,924 source statements and branches, 8,877 are covered. The 47
+uncovered points include the empty copy loop, unreachable cases in the
+lexer and returns after calls that never return. The verifier keeps them
+in the denominator.
+
+At `-O2` and 30,000 units, GCC sometimes puts a conditional arm before
+the common loop body. In `compile_import_from` both addresses look equally
+good on the first path. Choosing the one every cycle passes lets the
+verifier cover the paths that skip the arm too.
 
 ### How callee proofs affect the result
 
@@ -86,30 +113,28 @@ and in the JSON (`modulo`, `unconditional`). At `-Os` and 30,000 work units,
 581 of the 636 proofs depend only on proved functions. The other 55 rely on
 at least one bounded function.
 
-At the default budget, 594 of the 641 proofs depend only on proved
-functions. These include `mp_setup_code_state` (48 paths) and all ten of
-its direct callees. Of the other 47 proofs, 44 depend on `mp_compile`
-and 27 on `mp_parse`, with some depending on both.
-
-The interpreter (`mp_execute_bytecode`) illustrates this overlap. Its proof
-covers 418 paths and all 45 direct callees are proved. The JSON still
-reports `"unconditional": false` because the import path through
-`mp_import_name` and `mp_parse_compile_execute` depends on both `mp_parse`
-and `mp_compile`. The proofs of the interpreter and `mp_setup_code_state`
-both rely on GCC's strict aliasing rule.
+At the default work limit all 643 proofs have `"unconditional": true`.
+Every callee the report lists as a dependency has a proof. For example,
+the interpreter (`mp_execute_bytecode`) has 45 direct callees, and the
+import path through `mp_import_name` and `mp_parse_compile_execute`
+also depends on `mp_parse` and `mp_compile`. Both now have proofs.
+The build and language assumptions still apply. The proofs of the
+interpreter, `mp_setup_code_state`, `mp_parse` and `mp_compile` all
+rely on GCC's strict aliasing rule.
 
 The interpreter proof covers all 566 source points in `py/vm.c` and all
 3,518 bytes after excluding six bytes of padding. These include 19
 jump-table entries that select the default arm. Even when a path fixes
 only the target, cverif checks which individual indices the path can take.
 
-A separate run at the default work limit with `--certify`,
-`--only mp_execute_bytecode` and `--only mp_setup_code_state` proved
-the same 418 and 48 paths. The
-[independent checker](usage.md#certified-answers) validated 3,833 UNSAT
-answers. Certification increased the work from 388,404 to 493,794 units
-for the interpreter and from 206,953 to 217,554 for `mp_setup_code_state`.
-The callee results above come from the full firmware run.
+The full `--certify` run with cverif `f584aa35` also proved all 643
+functions. It used the default work limit and a 900-second wall-clock
+limit per function. The [independent checker](usage.md#certified-answers)
+validated 57,540 UNSAT answers. The two reports agree on the path count
+and status of every function, the source and binary coverage ranges and
+the initialised data. Certification includes checking the value of the
+table byte used as a divisor in `mp_int_format_size` when the path fixes
+the base at 10.
 
 [Cutting proofs where paths join](how-it-works.md#cutting-a-function-where-its-paths-join)
 makes a large difference to callers. At `-Os` and 30,000 work units,
