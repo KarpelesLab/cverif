@@ -219,7 +219,8 @@ impl Default for Limits {
     }
 }
 
-/// What one arm of a merged region covered.  It counts as verified only if the path it is
+/// What one arm of a merged region or one possible jump-table read covered.
+/// It counts as verified only if the path it is
 /// part of is proved and some input of that path takes the arm (see `Ctx::feasible_arms`).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -2468,6 +2469,9 @@ impl Ctx {
             let n = self.tm.not(a.guard);
             match self.check(n) {
                 Ok(()) => {}
+                // A symbolic table read has no branch of its own. Require
+                // a witness before counting an individual entry.
+                Err(None) if a.insns.is_empty() && a.cov.is_empty() && !a.data.is_empty() => {}
                 Err(w) => {
                     // (Taken by some input, or the prover cannot say: counted, as a
                     // branch it cannot decide is followed.)

@@ -803,6 +803,54 @@ fn coverage_of_an_aligned_byte_branch_table() {
     }
 }
 
+/// A load into pc can have a unique target but several possible addresses.
+/// Three words dispatch to the same code. The fourth has the same contents
+/// but the bounds check excludes it, so it must stay uncovered.
+#[test]
+fn coverage_of_absolute_table_with_shared_targets() {
+    use cverif::verify::ByteState;
+
+    const BASE: u32 = 0x10000;
+    for mutant in [false, true] {
+        let second = if mutant { 0x001d } else { 0x0021 };
+        let words = [
+            0x2802, 0xd80b, // cmp r0, #2; bhi default
+            0xa301, 0xf853, 0xf020, // adr r3, table; ldr.w pc, [r3, r0, lsl #2]
+            0xbf00, // alignment
+            0x0021, 1, second, 1, 0x0021, 1, 0x0021, 1, // table
+            0x2000, 0x4770, // default: movs r0, #0; bx lr
+            0x2007, 0x4770, // movs r0, #7; bx lr
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = Image::from_raw(&bytes, BASE, "00010000 T f").unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+        image.data_ranges.push((BASE + 12, BASE + 28));
+        let src = "unsigned f(unsigned x) { if (x > 2) return 0; return 7; }";
+        let prog = cverif::c::parse_text("table.c", src, &cverif::c::Options::for_image(&image)).unwrap();
+        let report = verify(&prog, &image, &Options::default());
+        let status = &report.funcs[0].status;
+        if mutant {
+            assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+            continue;
+        }
+        assert_eq!(*status, Status::Proved);
+        for off in 12..28 {
+            let byte = BASE + off;
+            let at = report
+                .bin_ranges
+                .iter()
+                .find(|r| r.start <= byte && byte < r.end)
+                .unwrap();
+            let expected = if off < 24 {
+                ByteState::Proved
+            } else {
+                ByteState::Unproved
+            };
+            assert_eq!(at.state, expected, "table byte at {byte:#x}");
+        }
+    }
+}
+
 /// The LCOV, drcov and JSON outputs agree with the report they are made from.
 #[test]
 fn coverage_outputs() {

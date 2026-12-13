@@ -145,6 +145,11 @@ appears in the JSON with its section, function and offset. 100% on both sides
 therefore means: every statement that has code is on a proved path, and every
 byte of the code sections is proved code, a proved constant, or padding.
 
+An indexed load into the program counter can read several entries of an
+absolute jump table that all select the same target. For a read-only table
+marked as data in the code, cverif checks which of the first 512 words a
+proved path can select. An unreachable duplicate stays uncovered.
+
 ## Looking at the symbolic representation
 
 cverif compares *terms*: for every path, what the source computes and what the machine

@@ -3116,6 +3116,20 @@ impl Machine {
                     return Ok(Flow::Exit(Exit::Trap));
                 }
                 let v = self.rd_mem(ctx, image, a, size)?;
+                if rt == 15
+                    && size == 4
+                    && self.remap.is_none()
+                    && !self.sampling
+                    && let Addr::Base {
+                        rn,
+                        offset: Offset::Reg { shift: 2, .. },
+                        index: true,
+                        wback: false,
+                    } = addr
+                    && matches!(ctx.tm.node(v), Node::Load(_, read) if *read == a)
+                {
+                    self.cover_jump_table(ctx, image, rn, a);
+                }
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
                     self.put(r, nv);
@@ -3757,6 +3771,34 @@ impl Machine {
             v = ctx.tm.concat(hi, v);
         }
         v
+    }
+
+    /// A switch can load the same address into pc from several different
+    /// words. `image_init` records a load at a unique address. For an indexed
+    /// jump with the address still symbolic, count just those table words
+    /// selected by some input of the completed path, like arms of a merge.
+    fn cover_jump_table(&self, ctx: &mut Ctx, image: &Image, rn: Reg, addr: T) {
+        let Some(base) = ctx.tm.as_const(self.regs[rn as usize]).map(|v| v as u32) else {
+            return;
+        };
+        let Some(&(_, end)) = image.data_ranges.iter().find(|&&(lo, _)| lo == base) else {
+            return;
+        };
+        let outer = ctx.guard();
+        for at in (base..end).step_by(4).take(MAX_JUMP_TARGETS) {
+            if end - at < 4 || image.read_const(at, 4).is_none() {
+                break;
+            }
+            let word = ctx.tm.konst(32, at as u64);
+            let selected = ctx.tm.eq(addr, word);
+            let guard = ctx.tm.and(outer, selected);
+            ctx.arms.push(Arm {
+                guard,
+                cov: Vec::new(),
+                insns: Vec::new(),
+                data: vec![(at, 4)],
+            });
+        }
     }
 
     /// The entries of the table branch whose table is at `base` (bytes, or halfwords if
