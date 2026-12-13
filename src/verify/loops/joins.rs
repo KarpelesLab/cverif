@@ -464,7 +464,7 @@ fn machine_points(image: &Image, range: Code) -> (Vec<u32>, HashSet<u32>) {
 /// Whether the instructions from `a` on may read a condition flag before setting it (followed
 /// along the way the code falls through).
 fn flags_live(image: &Image, mut a: u32, range: Code) -> bool {
-    use crate::thumb::decode::{Cond, DpOp, Op, decode};
+    use crate::thumb::decode::{Cond, DpOp, Op, Operand, decode};
     const N: u8 = 1;
     const Z: u8 = 2;
     const C: u8 = 4;
@@ -490,7 +490,7 @@ fn flags_live(image: &Image, mut a: u32, range: Code) -> bool {
                 a = target;
                 continue;
             }
-            Op::B { cond, .. } => {
+            Op::B { cond, .. } | Op::It { cond, mask: 8 } => {
                 let reads = match cond {
                     Cond::Eq | Cond::Ne => Z,
                     Cond::Mi | Cond::Pl => N,
@@ -503,6 +503,32 @@ fn flags_live(image: &Image, mut a: u32, range: Code) -> bool {
                 };
                 if reads & !set != 0 {
                     return true;
+                }
+                // A single conditional move can use the flags just set
+                // and leave them for a following branch. Decode the slot in
+                // IT state: a narrow MOV there does not set flags.
+                if matches!(insn.op, Op::It { .. }) {
+                    let Some(mov) = image
+                        .read(next, 4)
+                        .or_else(|| image.read(next, 2))
+                        .and_then(|b| decode(b, next, true))
+                    else {
+                        return true;
+                    };
+                    if !matches!(
+                        mov.op,
+                        Op::Dp {
+                            op: DpOp::Mov,
+                            s: false,
+                            rd: Some(0..=14),
+                            src: Operand::Imm { .. },
+                            ..
+                        }
+                    ) {
+                        return true;
+                    }
+                    a = next.wrapping_add(u32::from(mov.len));
+                    continue;
                 }
             }
             Op::It { .. } => return true,
@@ -2547,6 +2573,26 @@ mod tests {
             (7, vec![0, 2], 1),
         ];
         assert_eq!(representative_joins(points.into_iter()), HashSet::from([3, 4, 6]));
+    }
+
+    #[test]
+    fn conditional_move_reuses_local_flags() {
+        let start = 0x10000;
+        let code: [u16; 6] = [
+            0x4008, // ands r0, r1
+            0xbf08, // it eq
+            0x226c, // moveq r2, #108
+            0xd000, // beq +0
+            0x4770, // bx lr
+            0x4770, // bx lr
+        ];
+        let bytes: Vec<u8> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, start, "00010001 0000000c T choose").unwrap();
+        let range = Code::span(start, start + bytes.len() as u32);
+        // At the AND the segment will establish Z. Starting at the IT
+        // instead would read a flag set by its predecessor.
+        assert!(!flags_live(&image, start, range));
+        assert!(flags_live(&image, start + 2, range));
     }
 
     #[test]

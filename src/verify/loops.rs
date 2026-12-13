@@ -2126,6 +2126,7 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
                 BinOp::Xor => ctx.tm.xor(x, y),
                 // (by a constant the operation is defined for, as `simple` admits them)
                 BinOp::Div if !signed && ctx.tm.as_const(y).is_some_and(|c| c != 0) => ctx.tm.udiv(x, y),
+                BinOp::Rem if !signed && ctx.tm.as_const(y).is_some_and(u64::is_power_of_two) => ctx.tm.urem(x, y),
                 BinOp::Shl if ctx.tm.as_const(y).is_some_and(|c| c < w) => ctx.tm.shl(x, y),
                 BinOp::Shr if ctx.tm.as_const(y).is_some_and(|c| c < w) => {
                     if signed {
@@ -2179,7 +2180,11 @@ fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> 
             EK::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
                 simple(p, a) && simple(p, b)
             }
-            // (an index into a table of bit fields: `block / 4`, `bits >> shift`)
+            // An index into a packed table can stay in registers as
+            // both the byte index and the position within that byte.
+            EK::Bin(BinOp::Rem, a, b) => {
+                !p.is_signed(a.ty) && simple(p, a) && const_operand(b).is_some_and(u64::is_power_of_two)
+            }
             EK::Bin(BinOp::Div | BinOp::Shl | BinOp::Shr, a, b) => simple(p, a) && const_operand(b).is_some(),
             EK::PtrAdd(a, b, _) => simple(p, a) && simple(p, b),
             // (`!flag` passed on, as a tail call that turns into a loop does with a negated
@@ -5047,6 +5052,19 @@ fn build_cut_in(
                 l.cands.push(Cand::Rel(j, view));
             }
         }
+        // A packed table index can change while its quotient still
+        // has the same value at both arrivals. Prefer the exact match
+        // to expressions pinned to that value only on the sampled path.
+        // The other slots remain available for fields stored by the loop.
+        let quotient = if steady && matches!(l.place, Place::Reg(0..=12 | 14)) && ctx.tm.as_const(mv1[i]).is_some() {
+            ev2.as_ref().and_then(|e2| {
+                (0..ev1.len()).find(|&k| {
+                    matches!(exprs[k].kind, EK::Bin(BinOp::Div, ..)) && ev1[k] == Some(mv1[i]) && e2[k] == Some(mv1[i])
+                })
+            })
+        } else {
+            None
+        };
         // A frame cell that holds a constant at every arrival seen, which a variable (or an
         // expression) of the source has on the path explored only because the path's
         // conditions pin it: a flag the compiler spilled where the path had tested it, and
@@ -5058,7 +5076,9 @@ fn build_cut_in(
         // it that pass the flag on, where every cell of the frame and every register holds a
         // constant the path pinned, so that a few asks for each of the first ones leave none
         // for the last.)  Only guesses: each is checked at every arrival like any other.
-        if steady
+        if let Some(k) = quotient {
+            l.cands.push(Cand::Val(k, View::Same));
+        } else if steady
             && matches!(l.place, Place::Mem { .. } | Place::Reg(0..=12))
             && ctx.tm.as_const(mv1[i]).is_some()
             && pinned_asks < 48
@@ -5170,10 +5190,14 @@ fn build_cut_in(
         // A scaled source variable plus another variable or the value of an expression, and
         // a constant, none of which moves: the end of an array kept as a pointer (`&a[n]`)
         // where `a` and `n` are not the same on every entry to the loop (a loop inside an
-        // outer one, or inside a loop made of tail calls).
+        // outer one, or inside a loop made of tail calls). An expression plus a constant
+        // may fit only the sampled path. Keep looking for the base and bound too, since
+        // a matching scaled index below prompts the range facts needed by earlier loops.
         if w == 32
             && steady
-            && !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)))
+            && l.cands
+                .iter()
+                .all(|c| matches!(c, Cand::Inv(_) | Cand::LinE(_, 1, None, _)))
             && let Node::Sum(ts, _) = ctx.tm.node(mv1[i]).clone()
             && ts.len() >= 2
         {
@@ -8964,9 +8988,9 @@ fn lazy_ok(job: &Job, chains: &Chains) -> bool {
     job.ct.is_none() && !chains.range.is_empty() && !super::trying()
 }
 
-/// The loops of the source in which no cut point lies, with their blocks named as cut blocks
-/// are (see `Chains`): those of the function and of the functions followed into on the call
-/// stacks of `chains`.
+/// Loops still needing a cut, with blocks named as in `Chains`. A cut
+/// inside a nested loop can leave the enclosing loop without one
+/// when the inner loop can be skipped entirely.
 fn uncut_loops(job: &Job, chains: &Chains, cuts: &[Cut]) -> Vec<CLoop> {
     let p = job.prog;
     let mut out = Vec::new();
@@ -8979,7 +9003,10 @@ fn uncut_loops(job: &Job, chains: &Chains, cuts: &[Cut]) -> Vec<CLoop> {
             l.cands.iter_mut().for_each(|b| *b = id(*b));
             l.inside.iter_mut().for_each(|b| *b = id(*b));
             l.head = id(l.head);
-            if !cuts.iter().any(|c| l.inside.contains(&c.c_block)) {
+            if !cuts
+                .iter()
+                .any(|c| l.inside.contains(&c.c_block) && chains.enclosing.get(&c.c_block) != Some(&l.cands[0]))
+            {
                 out.push(l);
             }
         }
@@ -9496,7 +9523,16 @@ impl Lazy {
             };
             build_cut(ctx, job, chains, &ex, cuts.len() + self.cuts.len() + 1, p, &[])
         });
-        let original = if enclosing.is_some() {
+        // The outer header may only be reached after leaving this
+        // inner loop. Pair the backward target with the inner body
+        // here and keep watching for the outer loop in the next round.
+        let original = if enclosing.is_some()
+            || (outer.is_some()
+                && ex.back.contains(&original.pc)
+                && first.contains(&block)
+                && !taken(block, original.pc)
+                && same_calls(&ex, block, original.pc))
+        {
             Pair { block, ..original }
         } else {
             original
@@ -12834,9 +12870,23 @@ fn arm_plan(job: &Job, chains: &Chains, ex: &Explored, arms: [usize; 4]) -> Opti
         // same test, so the second may be a fallthrough rather than a join.
         let targets = |pc| {
             if index == 3 {
+                // One side may reload spilled registers before joining
+                // the other incoming paths at the first arm.
+                let first = |mut at| {
+                    for _ in 0..=4 {
+                        if at == cuts[2].pc {
+                            return true;
+                        }
+                        let Some([next]) = graph.get(&at).map(Vec::as_slice) else {
+                            break;
+                        };
+                        at = *next;
+                    }
+                    false
+                };
                 graph
                     .values()
-                    .any(|ss| ss.len() == 2 && ss.contains(&cuts[2].pc) && ss.contains(&pc))
+                    .any(|ss| matches!(ss[..], [a, b] if (a == pc && first(b)) || (b == pc && first(a))))
             } else {
                 joins.contains(&pc)
             }

@@ -610,6 +610,9 @@ pub(super) fn arms(
     .ok()?;
     let (dec, seed, mut targets, back) = found?;
     targets.retain(|&p| chains.range.contains(p));
+    // The sampled path can fall through a join reached by a branch
+    // on another path, so it is absent from the observed leaders.
+    targets.extend(flow::join_targets(job.image, chains.range));
     let saved = std::mem::replace(&mut ctx.no_compare, true);
     let ex = replay(ctx, job, chains, pre, &watch, dec, back, &mut targets, Some(seed));
     ctx.no_compare = saved;
