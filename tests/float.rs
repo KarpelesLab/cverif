@@ -346,7 +346,9 @@ impl Toolchain {
         }
         let src = corpus(file);
         for level in ALL_LEVELS {
-            let r = check_obj(&self.compile(&src, level, &[]), &src);
+            // A linked division routine can take longer than the short
+            // exploratory timeout on a busy runner. Require its proof.
+            let r = check_obj_decided(&self.compile(&src, level, &[]), &src);
             let ctx = format!("{file} {} {level}", self.name);
             assert!(r.funcs.len() > min, "{ctx}: only {} functions verified", r.funcs.len());
             // Loops that clang unrolls with a remainder loop are explored to a bound (see

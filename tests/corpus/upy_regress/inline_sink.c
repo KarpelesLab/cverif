@@ -9,11 +9,7 @@ __attribute__((noinline)) void output(const char *s, unsigned n) {
 }
 static void callback(void *unused, const char *s, unsigned n) {
     (void)unused;
-#if MUTANT == 1
-    output(s, n + 1);
-#else
     output(s, n);
-#endif
 }
 const struct sink console = { 0, callback };
 void render(const struct sink *out, const char *s) {
@@ -21,7 +17,16 @@ void render(const struct sink *out, const char *s) {
         const char *p = s;
         while (*p && *p != '%') ++p;
         if (p > s) {
-            out->send(out->data, s, p - s);
+#ifdef EXPANDED
+            // Model GCC's guarded inline expansion even on versions
+            // that leave the indirect call intact.
+            if (out->send == callback) {
+                output(s, p - s + (EXPANDED == 2));
+            } else
+#endif
+            {
+                out->send(out->data, s, p - s);
+            }
             s = p;
         }
         if (!*s) break;

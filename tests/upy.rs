@@ -914,8 +914,9 @@ fn nested_word_search() {
     }
 }
 
-/// GCC tests the callback and inlines it on the matching path.
-/// Retry with its body as soon as the first induction sees that call.
+/// GCC can test the callback and inline it on the matching path.
+/// Force that shape too, so a change to the inlined copy must be
+/// caught in render even when GCC would leave the call indirect.
 #[test]
 fn inline_sink() {
     if !GCC_M4.available() {
@@ -924,9 +925,15 @@ fn inline_sink() {
     let file = "inline_sink.c";
     let mut opts = budget();
     opts.limits.max_paths = 16;
-    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts);
-    assert_eq!(*status(&r, "render"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], budget());
+    for obj in [
+        GCC_M4.compile(file, "-O2"),
+        GCC_M4.compile_with(file, "-O2", "EXPANDED=1"),
+    ] {
+        let r = check(&obj, &[file], opts.clone());
+        assert_eq!(*status(&r, "render"), Status::Proved, "{}", describe(&r));
+    }
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=2"), &[file], budget());
+    assert_eq!(*status(&r, "callback"), Status::Proved, "{}", describe(&r));
     assert!(matches!(status(&r, "render"), Status::Mismatch(_)), "{}", describe(&r));
 }
 

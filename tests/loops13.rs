@@ -81,7 +81,7 @@ fn src() -> PathBuf {
 }
 
 impl Config {
-    fn compile(&self, mutant: u32) -> Option<PathBuf> {
+    fn compile(&self, mutant: u32, extra: &[&str]) -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loops13");
         std::fs::create_dir_all(&dir).unwrap();
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -90,6 +90,7 @@ impl Config {
         toolchain::compile_or_skip(
             Command::new(self.cc)
                 .args(self.flags)
+                .args(extra)
                 .args(["-c"])
                 .arg(format!("-DMUTANT={mutant}"))
                 .arg(src())
@@ -101,9 +102,13 @@ impl Config {
     }
 }
 
-fn check(obj: &Path, only: Option<&str>) -> Report {
+fn check(obj: &Path, only: Option<&str>, extra: &[&str]) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src()], &cverif::c::Options::for_image(&image)).expect("parse C");
+    let mut copts = cverif::c::Options::for_image(&image);
+    if !extra.is_empty() {
+        copts.command_line = Some(extra.iter().map(|s| s.to_string()).collect());
+    }
+    let prog = cverif::c::parse_files(&[src()], &copts).expect("parse C");
     let opts = {
         let mut built = Options::default();
         // A work budget, not a time limit: the outcome must not depend on the machine.
@@ -180,8 +185,10 @@ fn bounded_only(complaint: &str, build: &str, name: &str) -> bool {
 #[test]
 fn loops_are_proved() {
     for_each(CONFIGS, |c| {
-        let Some(obj) = c.compile(0) else { return Vec::new() };
-        let r = check(&obj, None);
+        let Some(obj) = c.compile(0, &[]) else {
+            return Vec::new();
+        };
+        let r = check(&obj, None, &[]);
         let mut bad = Vec::new();
         for name in FUNCTIONS {
             if !r.funcs.iter().any(|f| f.name == *name) {
@@ -192,6 +199,13 @@ fn loops_are_proved() {
             let ok = match &f.status {
                 Status::Proved => true,
                 Status::Bounded(_) => MAY_BE_BOUNDED.contains(&(f.name.as_str(), c.name)),
+                // Clang can keep total in a register across the loads of
+                // int16_t items. Require the proof under the compiler's
+                // aliasing rule and only a bound under the ISO C reading.
+                Status::Inconclusive(reason) if c.name == "clang-m0plus-Os" && f.name == "sum_into" => {
+                    reason.starts_with("not_sure: proved where accesses through incompatible types never meet (the \
+                        compilers' aliasing rule beyond ISO C's effective types), but where only ISO C's effective-type rules hold: BOUNDED: ")
+                }
                 _ => false,
             };
             if !ok {
@@ -203,6 +217,15 @@ fn loops_are_proved() {
                     f.status.detail()
                 ));
             }
+        }
+        // Without the aliasing optimisation the same loop must prove
+        // outright, even when items and total can overlap.
+        if c.name == "clang-m0plus-Os" {
+            let flags = &["-fno-strict-aliasing"];
+            let obj = c.compile(0, flags).expect("Clang was available above");
+            let r = check(&obj, Some("sum_into"), flags);
+            let f = r.funcs.iter().find(|f| f.name == "sum_into").expect("sum_into");
+            assert_eq!(f.status, Status::Proved, "-fno-strict-aliasing: {}", f.status.detail());
         }
         bad
     });
@@ -218,8 +241,10 @@ fn mutants_are_not_proved() {
         .flat_map(|&c| MUTANTS.iter().map(move |&(n, f)| (c, n, f)))
         .collect();
     for_each(&items, |&(c, n, name)| {
-        let Some(obj) = c.compile(n) else { return Vec::new() };
-        let r = check(&obj, Some(name));
+        let Some(obj) = c.compile(n, &[]) else {
+            return Vec::new();
+        };
+        let r = check(&obj, Some(name), &[]);
         let f = r.funcs.iter().find(|f| f.name == name).expect("the mutated function");
         match &f.status {
             Status::Proved => vec![format!("mutant {n} ({name}) {}: PROVED", c.name)],
