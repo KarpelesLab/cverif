@@ -559,6 +559,24 @@ fn startup_loops_and_library_calls_are_the_same() {
     }
 }
 
+/// The first byte of .data and the word-sized declaration of the
+/// section boundary share an address but describe different things.
+#[test]
+fn linker_boundary_at_byte_object() {
+    for (tag, flag, correct) in [("byte", "-DMUTANT=0", true), ("byte-bad", "-DMUTANT=1", false)] {
+        let Some(elf) = link_with(tag, "cortex-m4", &[("start_byte.c", &[flag])], "start.ld") else {
+            return;
+        };
+        let r = check(&elf, "start_byte.c");
+        let status = &func(&r, "Reset_Handler").status;
+        if correct {
+            assert_eq!(*status, Status::Proved, "{}", describe(&r));
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{}", describe(&r));
+        }
+    }
+}
+
 /// `abs`, `labs` and `llabs` called by a freestanding unit (#88): the calls are the absolute
 /// value, resting on the routines of the image, which are verified against it and checked as
 /// constant time for a constant-time caller that gives them secrets.

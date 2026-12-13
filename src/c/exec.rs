@@ -2502,6 +2502,21 @@ impl<'a> CEnv<'a> {
                 .symbols
                 .iter()
                 .any(|s| s.addr == a && s.kind == SymKind::Object && s.size > 0 && s.size < size);
+            // A linker-script boundary declared as an extern word can share
+            // its address with a one-byte object at the start of a section.
+            // That object's size says nothing about the boundary. Require
+            // the named label itself, and keep the check for actual objects.
+            let marker = smaller
+                && !g.defined
+                && !g.is_static
+                && image
+                    .symbols
+                    .iter()
+                    .any(|s| s.addr == a && s.global && s.name == *g.name && s.kind == SymKind::Other && s.size == 0)
+                && !image
+                    .symbols
+                    .iter()
+                    .any(|s| s.addr == a && s.name == *g.name && s.kind == SymKind::Object);
             let init = g.init.as_ref().and_then(|i| i.bytes.first().copied()).unwrap_or(0);
             let byte_flag = g.is_static
                 && size == 1
@@ -2509,7 +2524,7 @@ impl<'a> CEnv<'a> {
                 && !escaping.contains(&(i as u32))
                 && ((init != 0 && image.read(a, 1) == Some(&[0][..]))
                     || flag_stores.get(&(i as u32)).is_some_and(|&c| c > 1 && c != init as u64));
-            if smaller || byte_flag {
+            if (smaller && !marker) || byte_flag {
                 global_addr[i] = None;
             }
         }
