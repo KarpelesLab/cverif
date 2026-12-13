@@ -3537,7 +3537,15 @@ fn prefix_plan(
             .filter(|&b| cycles_cut(job, chains, l, &[b]))
             .collect();
         let cands = if whole.is_empty() { &l.cands } else { &whole };
-        let Some((key, pair)) = best_pair(&ex, cands, 2, true, &|_, _| false) else {
+        // In a series of inlined loops, a prefix that went around a
+        // multi-block loop can show both the test and the start of its
+        // body twice. Prefer the test at the backward jump, including
+        // the first visit where the body might be skipped altogether.
+        let back_first = inline_loops(loops)
+            && ex.m.split_last().is_some_and(|(last, rest)| {
+                rest.last().is_some_and(|m| m.pc != last.pc) && rest.iter().any(|m| m.pc == last.pc)
+            });
+        let Some((key, pair)) = best_pair(&ex, cands, 2, !back_first, &|_, _| false) else {
             continue;
         };
         let state = (ctx.pc.clone(), ctx.ub.clone(), ctx.bound.clone());
@@ -4359,6 +4367,8 @@ fn build_cut_in(
     let mut table_asks = 0;
     let mut cat_asks = 0;
     let mut val_asks = 0;
+    let mut load_asks = 0;
+    let mut index_asks = 0;
     let mut sum_asks = 0;
     // (questions asked for `Cand::LinE` facts not found as terms, and for those found as
     // terms at the first arrival but not at the second)
@@ -4632,6 +4642,33 @@ fn build_cut_in(
                     if same_on_path(ctx, ex, v, mv1[i]) {
                         l.cands
                             .push(Cand::Rel(j, if ctx.tm.width(c) == w { View::Same } else { View::Zext }));
+                    }
+                }
+            }
+        }
+        // An inner loop can keep a pointer into the outer loop's array.
+        // The two computations of its base can differ by an alias condition
+        // already settled on this path. Try the same local when a scaled
+        // index and offset match, even if earlier registers used up the
+        // ordinary comparisons.
+        if !related
+            && steady
+            && matches!(l.place, Place::Reg(0..=12))
+            && let Node::Sum(mt, mc) = ctx.tm.node(mv1[i]).clone()
+        {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) == w
+                    && let Node::Sum(ct, cc) = ctx.tm.node(c)
+                    && *cc == mc
+                    && ct.iter().any(|x| x.1 != 1 && mt.contains(x))
+                    && cv2.as_ref().is_none_or(|v| v[j] == c)
+                    && !ctx.mentions_uninit(c)
+                    && index_asks < 8
+                {
+                    index_asks += 1;
+                    if same_on_path(ctx, ex, c, mv1[i]) {
+                        l.cands.push(Cand::Rel(j, View::Same));
+                        break;
                     }
                 }
             }
@@ -5017,6 +5054,19 @@ fn build_cut_in(
                     let same = match apply_view(ctx, v1, view, w) {
                         Some(t1) if t1 == mv1[i] => true,
                         _ if extra => continue,
+                        // A saved load can include a choice for an exposed
+                        // object ruled out by the time the source reads the
+                        // same member. Allow a few more comparisons where
+                        // this is the only difference in the outer load.
+                        Some(t1)
+                            if load_asks < 32 && !c1.mem.exposed.is_empty() && conditional_load(ctx, mv1[i], t1) =>
+                        {
+                            load_asks += 1;
+                            if !same_on_path(ctx, ex, t1, mv1[i]) {
+                                continue;
+                            }
+                            false
+                        }
                         Some(t1) if val_asks < 32 && ctx.tm.as_const(t1).is_none() => {
                             val_asks += 1;
                             if !same_on_path(ctx, ex, t1, mv1[i]) {
@@ -5663,10 +5713,12 @@ fn build_cut_in(
     // assumed not null (it dereferenced it): not null at the loop head either.  A guess like
     // the rest, which the base case proves where the dereference came before the loop.
     let zero = ctx.tm.konst(32, 0);
-    let mut nonzero = 0;
+    // Caller and inlined callee locals may hold the same pointer.
+    // Count distinct sampled values toward the candidate budget.
+    let mut nonzero = HashSet::new();
     for (i, l) in c_locs.iter().enumerate() {
         let v = cv1[i];
-        if nonzero >= 4 || l.width() != 32 || ctx.tm.width(v) != 32 || ctx.tm.as_const(v).is_some() {
+        if nonzero.len() >= 4 || l.width() != 32 || ctx.tm.width(v) != 32 || ctx.tm.as_const(v).is_some() {
             continue;
         }
         if cv2.as_ref().is_some_and(|c| c[i] != v) {
@@ -5676,7 +5728,7 @@ fn build_cut_in(
         let f = VFact::NonZero(VRef::C(i));
         if ex.known.contains(&ne) && !vfacts.contains(&f) {
             vfacts.push(f);
-            nonzero += 1;
+            nonzero.insert(v);
         }
     }
     // A register that the source's `bool` is the truth of (see `VFact::Truth`): a byte
@@ -5734,6 +5786,21 @@ fn build_cut_in(
         }
     }
     vfacts.extend(guess_tags(ctx, job, ex, &m_locs, &mv1, mv2.as_deref()));
+    // An outer loop's loaded pointer can be live at an inner cut
+    // without the inner iteration dereferencing it. Guess word alignment
+    // for a retained pointer. Every arrival must establish it.
+    for (i, l) in m_locs.iter().enumerate() {
+        if let Place::Reg(0..=12) = l.place
+            && l.cands
+                .iter()
+                .any(|c| matches!(c, Cand::Val(j, View::Same) if p.is_ptr(exprs[*j].ty)))
+        {
+            let f = VFact::Low(VRef::M(i), 3, 0);
+            if !vfacts.contains(&f) {
+                vfacts.push(f);
+            }
+        }
+    }
     for f in guess_aligned(ctx, ex, &m_locs, &mv1, mv2.as_deref()) {
         if !vfacts.contains(&f) {
             vfacts.push(f);
@@ -6365,6 +6432,21 @@ fn guess_tags(ctx: &mut Ctx, job: &Job, ex: &Explored, m_locs: &[Loc], mv1: &[T]
         eprintln!("tags: {out:?}");
     }
     out
+}
+
+/// A conditional load and a plain one of the same width and offset.
+/// Only used to choose which equalities to try on a sampled path.
+fn conditional_load(ctx: &Ctx, m: T, c: T) -> bool {
+    let (m, c) = match (ctx.tm.node(m), ctx.tm.node(c)) {
+        (Node::ZExt(x), Node::ZExt(y)) | (Node::SExt(x), Node::SExt(y)) => (*x, *y),
+        _ => (m, c),
+    };
+    if let Node::Ite(_, _, raw) = ctx.tm.node(m)
+        && let (Node::Load(_, a), Node::Load(_, b)) = (ctx.tm.node(*raw), ctx.tm.node(c))
+    {
+        return ctx.tm.width(*raw) == ctx.tm.width(c) && ctx.tm.linear(*a).1 == ctx.tm.linear(*b).1;
+    }
+    false
 }
 
 /// The low bits of registers that hold, at every arrival of the explored path, an address
@@ -8615,7 +8697,14 @@ impl Lazy {
         // state machine each jump to the loop's test with the state in a register of their
         // own choosing.)
         let takes = |c: &Cut| c.c_block == block && c.m_pc == pc && (c.m_from.is_empty() || c.m_from.contains(&via));
-        if self.cuts.iter().any(takes) {
+        // A pending cut for every entry to this address may already end
+        // the path before it needs a copy. Rerun the path with that cut
+        // in force before guessing a second source block for the same PC.
+        if self
+            .cuts
+            .iter()
+            .any(|c| takes(c) || (c.m_pc == pc && c.m_from.is_empty()))
+        {
             return true;
         }
         if self.copies.contains(&(block, pc, via))
@@ -12364,6 +12453,12 @@ fn try_plan(
     }
 }
 
+/// A wrapper around callees with many inlined loops. One path can
+/// bypass most of them, just as in a dispatch loop.
+fn inline_loops(loops: &[CLoop]) -> bool {
+    loops.len() >= 6 && loops.iter().all(|l| cut_chain(l.head) != 0)
+}
+
 /// A switch in a loop with many inner loops (a bytecode interpreter with a
 /// decoder in each arm, or a parser with several loops per arm). A whole
 /// path shows few of these in the same execution.
@@ -12523,8 +12618,8 @@ fn prove_loops(
         let mut starved: Option<(Vec<Cut>, bool)> = None;
         // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
         let mut early = false;
-        if dispatch_loop(job, chains, &loops) {
-            // A single plan has to cover every decoder. Give it up to the
+        if dispatch_loop(job, chains, &loops) || (inline_loops(&loops) && lazy_ok(job, chains)) {
+            // A single plan has to cover every loop. Give it up to the
             // function's remaining budget (induction normally gets half).
             let dispatch_limit = whole.0.saturating_add(whole.0.saturating_sub(work0));
             ctx.set_budget(dispatch_limit, whole.1, whole.2);

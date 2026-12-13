@@ -429,6 +429,26 @@ fn exposed_record_copy() {
     }
 }
 
+/// Whole-record assignments through an external pointer preserve an unrelated
+/// local, but may change a compatible member of another local.
+#[test]
+fn exposed_record_types() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "exposed_copy.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=3"), &[file], budget());
+    for name in ["save_pointer", "update_slot"] {
+        assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(status(&mutant, name), Status::Mismatch(_)),
+            "{}",
+            describe(&mutant)
+        );
+    }
+}
+
 /// GCC keeps the loop bound and pointer in registers across half-word
 /// stores. A store may still change the table's half-word member.
 #[test]
@@ -632,6 +652,30 @@ fn pinned_pointer() {
     let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
     assert!(
         matches!(status(&r, "find_value"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
+/// Copies of a pointer on entry must leave room to guess that a pointer
+/// selected on one of two paths is nonnull after dereferencing it.
+#[test]
+fn live_pointer() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "live_pointer.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 6_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "sum_live"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(
+        matches!(status(&r, "sum_live"), Status::Mismatch(_)),
         "{}",
         describe(&r)
     );
@@ -1719,13 +1763,10 @@ fn micropython_sources(port: &Path) -> Vec<PathBuf> {
 }
 
 /// MicroPython's minimal port for Cortex-M4 (`make CROSS=1`), with the build's own flags.
-/// Asserts the floor reached so far: nothing differs, and no less is proved than before.
-#[test]
-#[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
-fn micropython_minimal() {
+fn verify_minimal(work_limit: u64) -> Option<Report> {
     let Some(root) = std::env::var_os("CVERIF_MICROPYTHON").map(PathBuf::from) else {
         eprintln!("skipping: CVERIF_MICROPYTHON is not set");
-        return;
+        return None;
     };
     let port = root.join("ports/minimal");
     let elf = port.join("build/firmware.elf");
@@ -1770,6 +1811,7 @@ fn micropython_minimal() {
             assert!(skipped.is_empty(), "sources that no longer parse: {skipped:?}");
             let opts = {
                 let mut built = budget();
+                built.work_limit = work_limit;
                 built.jobs = 4;
                 built
             };
@@ -1781,7 +1823,7 @@ fn micropython_minimal() {
     let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
     let proved = count(|s| matches!(s, Status::Proved));
     eprintln!(
-        "micropython minimal: {} functions, {proved} proved, {} bounded, {} inconclusive, {} unsupported; \
+        "micropython minimal ({work_limit} work): {} functions, {proved} proved, {} bounded, {} inconclusive, {} unsupported; \
          source {:.1}%, binary {:.1}%",
         r.funcs.len(),
         count(|s| matches!(s, Status::Bounded(_))),
@@ -1799,6 +1841,34 @@ fn micropython_minimal() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     assert!(r.data_issues.is_empty(), "{:#?}", r.data_issues);
     assert!(r.funcs.len() >= 600, "{} functions", r.funcs.len());
+    Some(r)
+}
+
+/// On the pinned GCC -Os build, every function and every callee should
+/// prove at the default work limit, including the compiler and parser.
+#[test]
+#[ignore = "needs the pinned GCC -Os build in CVERIF_MICROPYTHON"]
+fn micropython_all_functions() {
+    let Some(r) = verify_minimal(Options::default().work_limit) else {
+        return;
+    };
+    let missing: Vec<_> = r
+        .funcs
+        .iter()
+        .filter(|f| !matches!(f.status, Status::Proved) || !f.unconditional)
+        .map(|f| (&f.name, f.status.detail(), &f.modulo))
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// At the smaller work limit, keep the coverage floor across compiler versions.
+#[test]
+#[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
+fn micropython_minimal() {
+    let Some(r) = verify_minimal(budget().work_limit) else {
+        return;
+    };
+    let proved = r.funcs.iter().filter(|f| matches!(f.status, Status::Proved)).count();
     assert!(proved >= MICROPYTHON_PROVED, "{proved} functions proved");
     assert!(
         r.bin_coverage() >= MICROPYTHON_BINARY,

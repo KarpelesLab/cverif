@@ -1207,12 +1207,20 @@ if it exits the loop. Otherwise the search can mistake that backward
 jump for the start of a later loop.
 
 In a bytecode interpreter, one trip around the dispatch loop visits just
-one of many operand decoders. For a switch with at least eight cases in
-a loop containing at least eight inner loops, cverif tries the outer
-loop's prefix first and adds cuts for the decoders as it reaches them.
+one of many operand decoders. A parser can have several loops in each arm
+of a much smaller switch. For a switch with at least two explicit cases
+in a loop containing at least four inner loops, cverif tries the outer
+loop's prefix first and adds cuts for the inner loops as it reaches them.
 If the prefix already went around an inner loop, its backward jump may
-belong to that decoder, so the whole-path search goes first as usual.
-The early prefix attempt can use the remaining per-function work budget.
+belong to that loop, so the whole-path search goes first as usual.
+
+When a wrapper has at least six loops, all in inlined functions, the
+search also tries prefixes first. If the prefix shows both a loop test
+and its body twice, the jump back to the test can identify the right
+place to cut even for a path that skips the body. An early prefix attempt
+can use the remaining per-function work budget. When two pairings for an
+innermost loop tie on a whole path, the search prefers an address that
+every machine cycle in that loop passes.
 
 Two facts help with variable-length operands. A register that sign-extends
 a single bit can hold the initial accumulator where the source branches
@@ -1222,12 +1230,30 @@ terms differently. The search considers the bound tested at the cut
 before other expressions when a large function exceeds the expression
 limit. Each proposed equality still has to hold at every arrival.
 
-GCC can reuse a register it just tested for zero as a loop counter.
-When the register and a zero-based source index advance by the same
-constant, the search tries equating them directly. It also skips candidate
-loads through pointers that are still uninitialised at the cut, such as
-a local first assigned after the loop. This saves the cost of considering
-every location such a pointer could refer to.
+GCC can reuse a register it just tested for zero as a loop counter or
+a null pointer. When the register and a zero-based source index advance
+by the same constant, or both sides assign the same pointer, the search
+tries equating them directly. For a signed index counting down through
+zero it tries the lower bound `-1`. For an index counting up to a field
+in a record it tries the field as an inclusive upper bound. A cursor
+into a read-only table can be the base pointer plus a scaled index.
+The search also compares fields saved on the stack with narrow loads
+from the source. Each of these guesses can be discarded during induction.
+
+The search skips candidate loads through pointers that are still
+uninitialised at the cut. When a callee can reach a local and the
+function has more candidate expressions than the search can try,
+it gives priority to the current and enclosing loop tests. It skips
+speculative reads down pointer chains elsewhere, which can require
+considering every exposed object at each link. The proof still checks
+the reads on every path that evaluates them.
+
+Every arrival at a cut checks the stack offsets of locals visible to
+callees. A step uses these offsets from the start, so a source branch
+can depend on a local's address before the next call. A record copy
+through an unknown pointer must fit inside any such local it overlaps.
+Under strict aliasing, the local's declared type can also constrain
+which members the access can reach.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).
@@ -1255,7 +1281,10 @@ the function's code, followed from its entry, calls only named functions
 directly, that callee is inline or folded away (the program's own `strcmp` on
 constant strings), and comparing its calls could only fail. Where calls compared as
 calls differ, the callee the source was calling is followed and the function verified
-again, up to six times, and then with every callee followed; that last attempt gets a
+again. If the difference is in a local field retained across an earlier
+call, the verifier can instead follow the helper that could have changed
+that field. It starts the proof over, including all induction steps.
+After up to six retries it follows every callee. That last attempt gets a
 quarter of the budget when each of the six left the binary at the same call (the stack
 protector's handler, called where the source calls the function the binary calls after
 its check): following the source's callees did not bring the two closer there. The program's own

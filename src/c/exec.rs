@@ -7700,9 +7700,11 @@ impl<'a> CExec<'a> {
                     // Both accesses are to whole records. A pointer returned
                     // by a callee can designate a member of an exposed local,
                     // but the copy cannot straddle the local's boundary.
+                    // Use the record addresses as roots so the type claims
+                    // made on dereference can exclude unrelated locals.
                     if size != 0 {
-                        self.whole_object_access(ctx, addr, size, lv.ty, None)?;
-                        self.whole_object_access(ctx, v, size, lv.ty, None)?;
+                        self.whole_object_access(ctx, addr, size, lv.ty, Some(addr))?;
+                        self.whole_object_access(ctx, v, size, lv.ty, Some(v))?;
                     }
                     self.copy(ctx, addr, v, size);
                     return Ok(addr);
