@@ -312,6 +312,32 @@ fn linked_address_operands_in_naked_assembly() {
     }
 }
 
+/// A sequence of direct calls ending in a noreturn call is checked as
+/// C. Compare both calls, even though there is no return instruction.
+#[test]
+fn naked_calls_without_a_return_sequence() {
+    if !have_gcc() {
+        return;
+    }
+    let file = corpus("naked_calls.c");
+    let c = std::fs::read_to_string(&file).unwrap();
+    for mutant in 0..=3 {
+        let image = build(&c, "c", &["-mcpu=cortex-m3", &format!("-DMUTANT={mutant}")]);
+        let r = check(&image, std::slice::from_ref(&file), &[]);
+        let s = status(&r, "handoff");
+        match mutant {
+            0 => {
+                assert_eq!(*s, Status::Proved, "{}", describe(&r));
+                for name in ["falls_off", "mixed", "partial"] {
+                    assert!(matches!(status(&r, name), Status::Unsupported(_)), "{}", describe(&r));
+                }
+            }
+            1 | 2 => assert!(matches!(s, Status::Mismatch(_)), "mutant {mutant}\n{}", describe(&r)),
+            _ => assert!(matches!(s, Status::Unsupported(_)), "{}", describe(&r)),
+        }
+    }
+}
+
 /// A literal load written `ldr rX, [pc, #n]` is the load of the word at Align(pc + 4, 4) + n,
 /// which is how the binary's instruction reads.
 #[test]

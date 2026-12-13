@@ -88,6 +88,13 @@ function's code exactly once, nothing may jump into their middle, and such a
 function is never followed into from a caller. A naked function whose C body
 runs off its end stops there, with everything it did compared.
 
+A naked `void` function declared `noreturn` can also be checked as C when
+its body is a straight line of direct calls ending in a call declared
+`noreturn`. The binary must pass the entry stack pointer unchanged at each
+call. The proof compares calls, arguments and memory under the usual calling
+convention, up to the last call. It depends on that callee never returning.
+This check applies only to the supplied binary.
+
 A body made of assembly statements in a function that is *not* naked is given the
 meaning its instructions have (see below) where every statement has one; otherwise it
 remains `UNSUPPORTED` ("assembly: ..."), its code counts as unverified, and its callers
@@ -220,4 +227,4 @@ under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
 registers other than those listed, a
 reference to a symbol, an access to a peripheral register from the text, exclusive accesses
 (`ldrex`/`strex`), operands wider than 32 bits or in floating-point registers, `asm goto`,
-and naked functions with C statements.
+and naked functions with C statements outside the two cases above.

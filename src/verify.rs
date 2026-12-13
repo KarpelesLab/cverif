@@ -7001,6 +7001,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
             }
             Exit::Call { name } => {
+                // For a naked body made of calls, only handle the case
+                // that passes the entry stack on unchanged (see
+                // `naked_noreturn_calls`). In particular, the called
+                // function receives the entry alignment.
+                if f.opaque && p.naked.contains(&f.name) && m.regs[13] != job.regs[13] {
+                    return Err(Stop::Unsupported(
+                        "naked function changes the stack pointer before a call".into(),
+                    ));
+                }
                 // Calls of pure library functions the binary leaves out (see `skip_pure`).
                 {
                     let repeat = pure_repeat_of(
@@ -10008,7 +10017,7 @@ fn verify_attempt(
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
-    if prog.naked.contains(&f.name) {
+    if prog.naked.contains(&f.name) && !naked_noreturn_calls(prog, f) {
         verify_naked(prog, image, env, fid, sym, &mut out);
         out.report.millis = start.elapsed().as_millis();
         return (out, None);
@@ -12157,7 +12166,49 @@ fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, 
     ok
 }
 
-/// A naked function is verified by identity: its body must consist of `asm` statements only,
+/// A naked function has no compiler-generated return sequence. Check
+/// a straight line of ordinary C calls with the usual ABI, provided the
+/// final call cannot return. Keep it opaque to its callers. In particular,
+/// do not use the stack-switch rule for falling off the end.
+fn naked_noreturn_calls(prog: &Program, f: &crate::c::ast::Func) -> bool {
+    use crate::c::ast::{EK, Expr, OpKind, Term};
+    fn plain(e: &Expr) -> bool {
+        !matches!(e.kind, EK::Asm(_) | EK::AsmBlock(_) | EK::Call(..)) && e.children().into_iter().all(plain)
+    }
+    if !prog.noreturn.contains(&f.name)
+        || f.ty.ret != VOID
+        || f.ty.variadic
+        || f.unsupported.is_some()
+        || f.asm.is_some()
+        || !f.asm_blocks.is_empty()
+    {
+        return false;
+    }
+    let Some(body) = &f.body else { return false };
+    let [b] = body.blocks.as_slice() else { return false };
+    if !matches!(b.term, Term::Ret(None)) || b.term_cov != crate::c::lower::NO_COV {
+        return false;
+    }
+    let mut diverges = false;
+    for op in &b.ops {
+        let OpKind::Eval(Expr {
+            kind: EK::Call(callee, args),
+            ..
+        }) = &op.kind
+        else {
+            return false;
+        };
+        let EK::Addr(target) = &callee.kind else { return false };
+        let EK::Func(id) = target.kind else { return false };
+        if diverges || !args.iter().all(plain) {
+            return false;
+        }
+        diverges = prog.noreturn.contains(&prog.funcs[id as usize].name);
+    }
+    diverges
+}
+
+/// Other naked functions are verified by identity: the body must consist of `asm` statements only,
 /// and the binary's bytes must be the assembled text (branches, literal loads and data words
 /// that refer to symbols must refer to those symbols).  Nothing is executed.
 fn verify_naked(
