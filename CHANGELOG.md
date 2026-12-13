@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17](https://github.com/KarpelesLab/cverif/compare/v0.1.16...v0.1.17) - 2026-12-13
+
+### Added
+
+- *(loops)* verify nested compiler scans and check every optimized MicroPython function
+- *(loops)* split formatter paths at call returns and resume guided sampling
+- *(loops)* prove inlined lexer arms and nested code state setup
+- *(loops)* align inlined scans with conditional back edges and recover zero spills
+- *(bench)* allow a per-function time limit in the MicroPython script
+- *(loops)* align duplicated calls and preserve argument order across failed cuts
+- *(loops)* prove peeled parser dispatch and its nested counting loops
+- *(loops)* relate stack slots to fields initialized on a later path
+- *(loops)* prove bounds on updated cursors in backward scans
+- *(loops)* prove rotated bytecode dispatch and duplicated returns-twice calls
+- *(loops)* check larger entry segments within a work budget
+- *(verify)* follow individual inlined calls and refine loop selection for certified proofs
+- *(loops)* preserve differences of caller counts across inlined loops
+- *(loops)* split format dispatch and inlined search paths at shared branches
+- *(joins)* prove nested inlined searches from shared caller paths
+
+### Documentation
+
+- *(micropython)* record full firmware proofs and allow time for optimized certification
+- record five more MicroPython O2 proofs and remaining dependencies
+- record nine new MicroPython O2 proofs and the ten remaining bounded functions
+
+### Fixed
+
+- *(loops)* match inlined guards and successive cursors on Nightly GCC 14
+- *(joins)* keep existing loop cuts when a test immediately follows a call
+- *(c)* account for expired locals when dereferencing a call result
+- *(loops)* recover packed indices, scaled bounds and nested joins on GCC 14
+- *(sym)* keep entry comparisons for join discovery in pointer scans
+- *(verify)* check delayed source conditions before rejecting a loop path
+- *(loops)* match peeled stores and retained field counters on entry to later loops
+- *(loops)* recognize guarded iterations after a duplicated entry test
+- *(loops)* pair shared exits between scans and marking loops and keep fixed-offset reads cheap
+- *(loops)* check bounds on run lengths that reset to zero
+
+### Performance
+
+- *(certify)* reuse proofs after checking their reduced assumptions
+- *(sym)* reuse the source alias when checking reads of exposed objects
+- *(verify)* prove matching store sequences before reconstructing overlapping bytes
+
+### Testing
+
+- *(micropython)* align benchmark inputs and check for unverified functions and data
+- exercise guarded callbacks, check Clang aliasing and allow linked division proofs to finish
+- *(upy)* reject a doubled count across an inlined list walk
+
 ## [0.1.16](https://github.com/KarpelesLab/cverif/compare/v0.1.15...v0.1.16) - 2026-12-13
 
 ### Added
