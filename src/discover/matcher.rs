@@ -541,6 +541,7 @@ fn image_key(image: &Image) -> String {
 }
 
 /// Result of trying one source function.
+#[derive(Default)]
 struct Try {
     fid: u32,
     /// (address, proved?, paths, objects placed for it)
@@ -1052,13 +1053,8 @@ pub(crate) fn run_with(
             // A defect of the tool leaves the one function unplaced, with the reason.
             .unwrap_or_else(|what| Try {
                 fid,
-                hit: None,
-                tried: BTreeSet::new(),
-                also: Vec::new(),
-                trials: 0,
                 last: crate::verify::internal_error(&what),
-                modulo: Vec::new(),
-                bound: Vec::new(),
+                ..Try::default()
             })
         });
         let mut next = waiting;
@@ -1148,6 +1144,49 @@ pub(crate) fn run_with(
         crate::timing::mark("discover: round");
         if !progress && !big {
             break;
+        }
+    }
+    // A wrapper may have been inlined everywhere, leaving just its callee in
+    // the image. Once the wrapper has claimed the address the callee gets no
+    // more votes for it. Try the callee independently before settle_names
+    // decides whether the proof singles out one name. Limit this extra trial
+    // to a single same-signature callee also used elsewhere, and require both
+    // proofs to succeed without assuming the identities of any calls.
+    for &fid in &todo {
+        if vopts.deadline.is_some_and(|d| Instant::now() > d) {
+            break;
+        }
+        let Some(t) = done.get(&fid) else { continue };
+        let Some((addr, true, ..)) = t.hit else { continue };
+        if !t.modulo.is_empty() || !t.also.is_empty() || direct[&fid].len() != 1 {
+            continue;
+        }
+        let g = *direct[&fid].first().unwrap();
+        if !sigs.contains_key(&g)
+            || env.func_addr[g as usize].is_some()
+            || prog.funcs[fid as usize].ty != prog.funcs[g as usize].ty
+            || !src_callers[&g].iter().any(|&other| other != fid && other != g)
+            || given_addr(fid).is_some()
+            || given_addr(g).is_some()
+        {
+            continue;
+        }
+        let mut e = env.clone();
+        e.set_func(fid, None);
+        e.set_func(g, Some(addr));
+        e.callable = callable_of(prog, &e, false);
+        let result = crate::verify::caught(|| trial(prog, &image, &e, g, &trial_opts));
+        if let Ok((Status::Proved, paths, calls, _)) = result
+            && calls.is_empty()
+        {
+            let hit = done.entry(g).or_insert_with(|| Try {
+                fid: g,
+                ..Try::default()
+            });
+            hit.hit = Some((addr, true, paths, Vec::new()));
+            hit.trials += 1;
+            hit.tried.insert(addr);
+            env.set_func(g, Some(addr));
         }
     }
     // Proofs that compared calls as calls rest on the names of the callees.  Those that
@@ -1545,16 +1584,7 @@ fn try_function(
         failed.keep(key, &r);
         r
     };
-    let mut t = Try {
-        fid,
-        hit: None,
-        tried: BTreeSet::new(),
-        also: Vec::new(),
-        trials: 0,
-        last: String::new(),
-        modulo: Vec::new(),
-        bound: Vec::new(),
-    };
+    let mut t = Try { fid, ..Try::default() };
     if f.unsupported.is_some() {
         t.last = "the source function uses something this tool does not model".into();
         return t;
@@ -2080,6 +2110,59 @@ fn by_data(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The search for the target stopped earlier, leaving only the
+    /// wrapper matched. A call with a changed result is not forwarding.
+    #[test]
+    fn forwarding_alias() {
+        let addr = 0x0800_0000;
+        let mut opts = crate::discover::Options::default();
+        let image = crate::discover::open(
+            &[5, 0x30, 0x70, 0x47], // adds r0, #5; bx lr
+            addr,
+            &[],
+            &["08000000 00000004 T fn_08000000".to_string()],
+            &mut opts,
+        )
+        .unwrap();
+        let analysis = crate::discover::discover(&image, &opts);
+        for (offset, ret, how) in [(5, "target(x)", "ambiguous"), (6, "target(x) - 1", "proved")] {
+            let text = format!(
+                "static unsigned target(unsigned x) {{ return x + {offset}; }}
+                 static unsigned wrapper(unsigned x) {{ return {ret}; }}
+                 unsigned other(unsigned x) {{ return target(x) + 1; }}"
+            );
+            let prog = crate::c::parse_text("forward.c", &text, &crate::c::Options::for_image(&image)).unwrap();
+            let target = prog.funcs.iter().position(|f| &*f.name == "target").unwrap() as u32;
+            let prior = HashMap::from([(target, BTreeSet::from([addr]))]);
+            let out = run(
+                &prog,
+                &image,
+                &analysis,
+                &VerifyOptions::default(),
+                &prior,
+                &HashMap::new(),
+            );
+            assert!(
+                out.matches
+                    .iter()
+                    .any(|m| m.source == "wrapper" && m.addr == addr && m.how == how),
+                "{:?}",
+                out.matches
+            );
+            assert_eq!(
+                out.matches
+                    .iter()
+                    .any(|m| m.source == "target" && m.addr == addr && m.how == "ambiguous"),
+                offset == 5
+            );
         }
     }
 }
