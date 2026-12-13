@@ -3086,6 +3086,16 @@ impl Terms {
             (Node::Extract(x, l1), _) if l1 >= wl && w <= 64 && self.extract(x, l1 - wl, wl) == lo => {
                 return self.extract(x, l1 - wl, w);
             }
+            // A signed argument widened into a pair of registers: ASR by
+            // the low word's width minus one fills the high word with
+            // copies of its sign bit. Join them as a sign extension.
+            (Node::SExt(bit), _)
+                if w <= 64
+                    && self.width(bit) == 1
+                    && matches!(*self.node(bit), Node::Extract(x, off) if x == lo && off == wl - 1) =>
+            {
+                return self.sext(lo, w);
+            }
             // zext(X[l1..l1+n]) :: X[l1-wl..l1]  ==  zext(X[l1-wl..l1+n]): the same bits, in
             // the same places, the zeros above them included.
             (Node::ZExt(e), _) if w <= 64 => {
@@ -4331,6 +4341,26 @@ impl Env {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed 32-bit divisor passed to a 64-bit helper as a pair of
+    /// registers must match the divisor the source widened directly.
+    #[test]
+    fn signed_divisor_from_two_registers() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let y = tm.sym("y", 32);
+        let high = tm.ashr_c(x, 31);
+        let widened = tm.sext(x, 64);
+        assert_eq!(tm.concat(high, x), widened);
+
+        let other = tm.ashr_c(y, 31);
+        assert_ne!(tm.concat(other, x), widened);
+        let shifted = tm.ashr_c(x, 30);
+        assert_ne!(tm.concat(shifted, x), widened);
+        let next_bit = tm.extract(x, 30, 1);
+        let repeated = tm.sext(next_bit, 32);
+        assert_ne!(tm.concat(repeated, x), widened);
+    }
 
     /// A mask of a sign-extended value that keeps none of the sign's copies is the same mask
     /// of the zero-extended value, by evaluation on every byte; one that keeps a copy is not
