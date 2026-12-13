@@ -348,6 +348,86 @@ fn cuts_do_not_hide_differences_clang_m0plus_ropi_o2() {
     cuts_do_not_hide_differences(&CLANG_M0PLUS_ROPI, "-O2");
 }
 
+/// Every join is reachable only through the switch table. Keep the dispatch instructions
+/// fixed across toolchains and exercise the proof with a path limit below the 33 whole paths.
+#[test]
+fn joins_beyond_jump_tables() {
+    use cverif::image::Image;
+
+    const BASE: u32 = 0x10000;
+    let source = "unsigned f(unsigned tag, unsigned flags) {
+        unsigned n;
+        switch (tag) {
+        case 0: n = 1; break;
+        case 1: n = 2; break;
+        default: return 0;
+        }
+        if (flags & 1) n += 3;
+        if (flags & 2) n += 4;
+        if (flags & 4) n += 5;
+        if (flags & 8) n += 6;
+        return n;
+    }";
+    for mutant in [false, true] {
+        // The mutant sends tag 1 to case 0. TBB and TBH count halfwords from the
+        // table start. The absolute table contains the two Thumb addresses.
+        let tbb = [0xe8df, 0xf000, if mutant { 0x0101 } else { 0x0301 }];
+        let tbh = [0xe8df, 0xf010, 2, if mutant { 2 } else { 4 }];
+        let second = if mutant { 0x0019 } else { 0x001d };
+        let absolute = [
+            0xa301, 0xf853, 0xf020, 0xbf00, // adr r3, table; ldr.w pc, [r3, r0, lsl #2]; nop
+            0x0019, 1, second, 1, // table
+        ];
+        for (name, dispatch, table) in [
+            ("tbb", tbb.as_slice(), 12),
+            ("tbh", tbh.as_slice(), 12),
+            ("absolute", absolute.as_slice(), 16),
+        ] {
+            let mut words: Vec<u16> = vec![
+                0x2801, 0xd901, // cmp r0, #1; bls dispatch
+                0x2000, 0x4770, // default: movs r0, #0; bx lr
+            ];
+            words.extend(dispatch);
+            let end = 2 * words.len() as u32;
+            words.extend([
+                0x2001, 0xe000, // case 0: movs r0, #1; b join
+                0x2002, // case 1: movs r0, #2
+                0x07ca, 0xd500, 0x3003, // join: lsls r2, r1, #31; bpl next; adds r0, #3
+                0x078a, 0xd500, 0x3004, // lsls r2, r1, #30; bpl next; adds r0, #4
+                0x074a, 0xd500, 0x3005, // lsls r2, r1, #29; bpl next; adds r0, #5
+                0x070a, 0xd500, 0x3006, // lsls r2, r1, #28; bpl next; adds r0, #6
+                0x4770, // bx lr
+            ]);
+            let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+            let mut image = Image::from_raw(&bytes, BASE, "00010000 T f").unwrap();
+            image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+            image.data_ranges.push((BASE + table, BASE + end));
+            let prog = cverif::c::parse_text("table.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+            let status = |joins, max_paths| {
+                let mut opts = Options::default();
+                opts.merge = false;
+                opts.joins = joins;
+                opts.limits.max_paths = max_paths;
+                func(&verify(&prog, &image, &opts), "f").status.clone()
+            };
+            let result = status(true, 16);
+            if mutant {
+                // A segment can refute the relation. A whole path gives the counterexample.
+                assert!(
+                    matches!(result, Status::Bounded(_) | Status::Mismatch(_)),
+                    "{name}: {result:?}"
+                );
+                let whole = status(false, 1000);
+                assert!(matches!(whole, Status::Mismatch(_)), "{name}: {whole:?}");
+            } else {
+                assert_eq!(result, Status::Proved, "{name}");
+                let whole = status(false, 16);
+                assert!(matches!(whole, Status::Bounded(_)), "{name}: {whole:?}");
+            }
+        }
+    }
+}
+
 /// A retry loop that hands the address of a local (`recid`) to external code on some of its
 /// paths only: GCC 13.3's code of Trezor One 1.14.3's `zkp_ecdsa_sign_digest`, checked in as
 /// assembly (tests/corpus/joins_expose).  With cut points at its joins, an arrival found the
