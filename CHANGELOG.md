@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16](https://github.com/KarpelesLab/cverif/compare/v0.1.15...v0.1.16) - 2026-12-13
+
+### Added
+
+- *(discover)* disambiguate callback tables and revisit bounded matches after fallback
+- *(bench)* build and verify MicroPython with Clang and GCC startup code
+- *(loops)* prove inlined compiler passes with retained pointers and checked record copies
+- *(loops)* track nullable pointers and descending signed indices across loop steps
+- *(c)* use declared member offsets and loop bounds for exposed local tables
+- *(loops)* prove parser dispatch with fixed frame locations and table cursors
+- *(loops)* track reused zero counters and skip speculative loads through uninitialized pointers
+- *(loops)* prove the MicroPython bytecode dispatcher within the default budget
+- *(loops)* start large dispatch proofs at the outer loop and track signed operands
+- *(joins)* follow Thumb and absolute jump tables when finding cut points
+- *(loops)* a byte a callee fills in a loop is related to the low byte of the binary's frame word
+- *(loops)* a local of up to 1024 bytes is tracked across a loop's cut point
+- *(loops)* a count going down by a power of two from a size keeps the size's low bits in the relation
+
+### Documentation
+
+- report GCC and Clang MicroPython proof coverage and remaining dependencies
+- *(discover)* record stripped MicroPython name accuracy and proof gains
+- explain how call order and effective types affect pointer comparisons and loop proofs
+- record MicroPython stripped firmware recovery and verification
+- record all 643 MicroPython proofs and exact coverage under certification
+- record the MicroPython code state proof and certified interpreter coverage
+- record the MicroPython interpreter proof and its remaining dependencies
+- refresh MicroPython Cortex-M4 coverage and explain the remaining bounds
+
+### Fixed
+
+- *(discover)* respect same-pass function boundaries and recognize forward tail calls
+- *(memory)* separate call order from world snapshots for escaped locals
+- *(aliasing)* account for replacement stores and reads of untyped storage
+- *(discover)* leave conflicting bounded names out unless independently placed
+- *(discover)* locate callers independently and keep the full trial’s call bindings
+- *(discover)* check for equivalent callees before giving wrappers a unique name
+- *(certify)* prove the value of a table byte before simplifying division
+- *(c)* require whole record copies at the edges of exposed objects
+- *(coverage)* recognize constant integer comparisons in feature guards
+- *(verify)* follow the helper that could have changed a retained field in a loop
+- *(c)* keep unexamined nested members as possible aliases at the depth limit
+- *(c)* keep compatible records from other translation units reachable
+- *(coverage)* handle Thumb jump tables inside a larger data range
+- *(loops)* pair successive loops at their actual tests, including rotated loops
+- *(c)* avoid wrapping the upper bound of a possible ROM read
+- *(coverage)* count reachable words of absolute Thumb jump tables
+- *(verify)* check stack reads against the objects exposed at the original return
+- *(loops)* report the work limit when dispatch prefix search runs out of budget
+- *(coverage)* exclude synthetic scope exits on goto from statement counts
+- *(c)* end local lifetimes on jumps out of their scope
+
+### Performance
+
+- *(loops)* sample more paths across disjoint loops before steering
+- *(memory)* limit speculative alias queries on paths with many access conditions
+- *(joins)* reuse loop samples and prioritize well-covered join points
+- *(loops)* retry saved inlined loops when proving segments at joins
+- *(loops)* prioritize enclosing tests over speculative pointer chains
+- *(loops)* prefer tied loop cuts that every machine cycle passes
+
+### Testing
+
+- *(memory)* cover pointers written through output arguments across read-only calls
+- *(loops)* exercise deep operand and table mutations on concrete inputs
+- *(loops)* reject skipped slot updates and incorrect pointer and alias assumptions
+- *(loops)* reject a changed dereference after the loop
+- *(joins)* prove paths after Thumb switch tables and reject misdirected entries
+
 ## [0.1.15](https://github.com/KarpelesLab/cverif/compare/v0.1.14...v0.1.15) - 2026-12-12
 
 ### Added
