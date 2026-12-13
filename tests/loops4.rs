@@ -219,8 +219,20 @@ fn dispatch_with_many_operand_loops() {
         copts.defines.push(("CASES".into(), cases.to_string()));
         let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).unwrap();
         let mut opts = Options::default();
-        opts.work_limit = 10_000;
         opts.joins = false;
+        if cases == 16 && mutant == 0 {
+            // Exhaust the budget while searching for the dispatch prefix,
+            // before there is a cut point for an induction attempt.
+            opts.work_limit = 500;
+            let r = verify(&prog, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == "dispatch").unwrap();
+            assert!(
+                matches!(&f.status, Status::Bounded(s) if s.contains("induction budget: work limit")),
+                "{:?}",
+                f.status
+            );
+        }
+        opts.work_limit = 10_000;
         let r = verify(&prog, &image, &opts);
         let f = r.funcs.iter().find(|f| f.name == "dispatch").unwrap();
         if mutant == 0 {

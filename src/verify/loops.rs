@@ -12273,6 +12273,13 @@ fn prove_loops(
             }
         }
     };
+    let before_attempt = |e| {
+        let w = match e {
+            Stop::Truncated(w) => w,
+            e => format!("{e:?}"),
+        };
+        Failure::new("budget", format!("{w} before any attempt"), 3)
+    };
     let prefix_stage = |ctx: &mut Ctx, first: bool| {
         crate::workprof::note(|| format!("P@{}", ctx.work()));
         // (With a solver of the samples' own made afresh, as the function's is (see `allow`):
@@ -12374,7 +12381,10 @@ fn prove_loops(
                 }
                 None => {}
             }
-            if ctx.check_deadline().is_err() {
+            if let Err(e) = ctx.check_deadline() {
+                // The prefix search can use up the budget before it finds
+                // any cuts, leaving no attempt to report the limit.
+                worst.get_or_insert_with(|| before_attempt(e));
                 return None;
             }
         }
@@ -12557,12 +12567,8 @@ fn prove_loops(
                 k += 1;
                 tried.push(plan.clone());
                 if let Err(e) = ctx.check_deadline() {
-                    let w = match e {
-                        Stop::Truncated(w) => w,
-                        e => format!("{e:?}"),
-                    };
                     // The attempts made so far say more than the limit that ended them.
-                    note(Failure::new("budget", format!("{w} before any attempt"), 3), &mut worst);
+                    note(before_attempt(e), &mut worst);
                     // (on to the cut points from path prefixes, which have an allowance of
                     // their own: a plan from a whole path that fails slowly must not take it)
                     spent = true;
