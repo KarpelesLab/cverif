@@ -7,6 +7,27 @@
 extern void ext_fill(char *buf);
 extern int ext_use(const char *s);
 extern int ext_take(int *p);
+extern unsigned *ext_pick(unsigned *a, unsigned *b);
+
+/* A result used after the block can still point at live, but reading
+ * through it cannot read the expired temporary. Only the alias with
+ * live distinguishes the two orders of the load and store. */
+unsigned s_after(void) {
+    unsigned live = 1;
+    unsigned *p;
+    {
+        unsigned tmp = 2;
+        p = ext_pick(&tmp, &live);
+    }
+#if MUTANT == 8
+    unsigned old = *p;
+    live = 42;
+    return old;
+#else
+    live = 42;
+    return *p;
+#endif
+}
 
 /* The buffer is dead at the last call. */
 int s_scoped(int n) {

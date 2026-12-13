@@ -5496,6 +5496,23 @@ impl<'a> CExec<'a> {
     /// the count could hold its address (a counter that a loop's step starts with as an
     /// unknown): that is assumed as a condition for defined behaviour.
     fn whole_object_access(&mut self, ctx: &mut Ctx, addr: T, size: u32, ty: TypeId, root: Option<T>) -> R<()> {
+        // The machine still sees the slots exposed at the last call. If a
+        // block ended since, dereferencing that call's result cannot read
+        // or write one of its dead locals (C11 6.2.4p2). The result predates
+        // any new object given the slot. Apply this only at the access,
+        // only to the result itself, and keep every still-live alias.
+        if let Some(ev) = self.events.last()
+            && ev.exposed.len() > self.mem.exposed.len()
+            && ev.ret.is_some_and(|(r, _)| r == addr)
+        {
+            for e in &ev.exposed {
+                if e.dyn_size.is_none() && !self.mem.exposed.iter().any(|x| x.base == e.base) {
+                    let inside = ctx.inside(addr, e);
+                    let outside = ctx.tm.not(inside);
+                    ctx.assume(outside)?;
+                }
+            }
+        }
         if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
             return Ok(());
         }
