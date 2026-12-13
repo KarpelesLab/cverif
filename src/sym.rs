@@ -925,7 +925,11 @@ impl Ctx {
 
     /// `addr` lies inside the exposed object.
     pub fn inside(&mut self, addr: T, e: &Exposed) -> T {
-        let off = self.tm.sub(addr, e.base);
+        self.inside_at(addr, e, e.base)
+    }
+
+    fn inside_at(&mut self, addr: T, e: &Exposed, base: T) -> T {
+        let off = self.tm.sub(addr, base);
         let n = match e.dyn_size {
             Some(n) => n,
             None => self.tm.konst(32, e.size as u64),
@@ -3285,7 +3289,12 @@ impl Ctx {
                 {
                     continue;
                 }
-                let inside = self.inside(addr, e);
+                // Probe the guard of the read itself, relative to the
+                // source object's address when we have it. Proving the
+                // same condition relative to a stack slot can be costly
+                // even when we already proved it on the source side.
+                let alias = e.alias.filter(|_| e.dyn_size.is_none());
+                let inside = self.inside_at(addr, e, alias.unwrap_or(e.base));
                 // Settled by the path (or by what the language guarantees about it): the
                 // access does not touch this object.
                 let outside = self.tm.not(inside);
@@ -3323,32 +3332,23 @@ impl Ctx {
                     .filter(|&i| within(i, past))
                     .map(|i| all[i].clone())
                     .collect();
-                let (inside, log) = match e.alias {
+                let log = match alias {
                     // Every entry placed at a constant offset from the object moves to the
                     // same offset from the alias, which is the same address.
-                    Some(alias) if e.dyn_size.is_none() => {
-                        let moved = Exposed {
-                            base: alias,
-                            alias: None,
-                            ..e.clone()
-                        };
-                        let inside = self.inside(addr, &moved);
-                        let log: Vec<Write> = (log.into_iter())
-                            .map(|mut w| {
-                                if let Some(d) = self.tm.const_diff(w.addr, e.base) {
-                                    w.addr = self.tm.add_const(alias, d);
-                                }
-                                if let Some((g, n)) = w.guard
-                                    && g == e.base
-                                {
-                                    w.guard = Some((alias, n));
-                                }
-                                w
-                            })
-                            .collect();
-                        (inside, log)
-                    }
-                    _ => (inside, log),
+                    Some(alias) => (log.into_iter())
+                        .map(|mut w| {
+                            if let Some(d) = self.tm.const_diff(w.addr, e.base) {
+                                w.addr = self.tm.add_const(alias, d);
+                            }
+                            if let Some((g, n)) = w.guard
+                                && g == e.base
+                            {
+                                w.guard = Some((alias, n));
+                            }
+                            w
+                        })
+                        .collect(),
+                    _ => log,
                 };
                 let inner = self.read_log(&log, log.len(), addr, size, init);
                 v = self.tm.ite(inside, inner, v);
@@ -4558,6 +4558,51 @@ mod tests {
         let g = ctx.tm.eq(c, one);
         assert!(!ctx.under_equalities(g));
         assert!(matches!(ctx.check(g), Err(Some(_))));
+    }
+
+    /// A source-side fact excludes a pointer from the exposed stack slot.
+    /// Reuse the same guard in certified mode. Without the fact, both the
+    /// value in the slot and the ordinary world read must remain possible.
+    #[test]
+    fn exposed_read_uses_alias_guard() {
+        let mut ctx = Ctx::new(Limits::default());
+        ctx.prover = crate::bv::Prover::configured(false, true);
+        let sp = ctx.private_base("SP0");
+        let base = ctx.tm.add_const(sp, 0xffff_fff0);
+        let alias = ctx.private_base("&local");
+        let mut mem = Mem::default();
+        let byte = ctx.tm.konst(8, 42);
+        ctx.mem_write(&mut mem, base, 1, byte);
+        mem.exposed.push(Exposed {
+            base,
+            size: 1,
+            dyn_size: None,
+            since: 1,
+            since_event: 1,
+            alias: Some(alias),
+            old: Vec::new(),
+        });
+        ctx.pc.push(ctx.tm.eq(base, alias));
+        let a = ctx.tm.sym("a", 32);
+        let p = ctx.tm.load(1, a, 4);
+        let mut init = |ctx: &mut Ctx, _: T, _: u8| ctx.tm.konst(8, 7);
+        let world = init(&mut ctx, p, 1);
+        let offset = ctx.tm.sub(p, alias);
+        let size = ctx.tm.konst(32, 1);
+        let inside = ctx.tm.ult(offset, size);
+        ctx.pc.push(ctx.tm.not(inside));
+        let calls = ctx.prover.counters().1;
+        assert_eq!(ctx.mem_read(&mem, p, 1, &mut init), world);
+        assert_eq!(ctx.prover.counters().1, calls);
+        ctx.pc.pop();
+        let got = ctx.mem_read(&mem, p, 1, &mut init);
+        let expected = ctx.tm.ite(inside, byte, world);
+        let same = ctx.tm.eq(got, expected);
+        assert!(ctx.implied(same));
+        for possible in [byte, world] {
+            let other = ctx.tm.ne(got, possible);
+            assert!(matches!(ctx.check(other), Err(Some(_))));
+        }
     }
 
     /// A read after stores through pointers of unknown target yields what a plain byte array
