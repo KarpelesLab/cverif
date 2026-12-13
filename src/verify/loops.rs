@@ -867,6 +867,9 @@ struct Cut {
     /// Arrivals of the source at its cut block when the machine code first reaches its own
     /// (more than one when the compiler peeled iterations off the front of the loop).
     lead: usize,
+    /// The first store preceded the backward target on the sampled path.
+    /// Also use this lead when entering from a different loop.
+    peeled: bool,
     /// Source iterations per machine iteration (more than one for an unrolled loop).
     ratio: usize,
     c_locs: Vec<Loc>,
@@ -5084,23 +5087,26 @@ fn build_cut_in(
                     if !matches!(view, View::Same | View::Zext | View::Sext) {
                         continue;
                     }
-                    // (A constant at the first arrival only where the second shows another
-                    // constant, each the expression's value there exactly: a load of constant
-                    // data, a character of a string the path read from a table, which no
-                    // fact holding the same value at every arrival can describe.  One
-                    // constant alone matches any expression of that value on the path.  Only
-                    // a guess, checked at every arrival like any other.)
+                    // Two distinct constants can show a register tracking an expression
+                    // (for example, a character loaded from a table). Where the loop writes
+                    // to memory, also try a field with the same constant at both arrivals.
+                    // Of two counters cached in registers, the sampled branch may change
+                    // only one. Require exact matches and check both on every path.
                     if ctx.tm.as_const(mv1[i]).is_some() {
-                        let moved = match (&ev2, &mv2) {
+                        let field = view == View::Same
+                            && matches!(l.place, Place::Reg(0..=12 | 14))
+                            && matches!(&exprs[k].kind, EK::Load(x) if matches!(x.kind, EK::Member(..)))
+                            && second.is_some_and(|(c2, _)| c2.mem.stores > c1.mem.stores);
+                        let matched = match (&ev2, &mv2) {
                             (Some(e2), Some(m2)) => {
                                 ctx.tm.as_const(m2[i]).is_some()
-                                    && m2[i] != mv1[i]
+                                    && (m2[i] != mv1[i] || field)
                                     && apply_view(ctx, v1, view, w) == Some(mv1[i])
                                     && e2[k].and_then(|v| apply_view(ctx, v, view, w)) == Some(m2[i])
                             }
                             _ => false,
                         };
-                        if !extra && moved && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
+                        if !extra && matched && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
                             l.cands.push(Cand::Val(k, view));
                         }
                         continue;
@@ -5977,6 +5983,7 @@ fn build_cut_in(
         m_pc,
         m_from: Vec::new(),
         lead: plan.lead,
+        peeled: plan.lead == 2 && plan.ratio == 1 && !plan.sync && peeled_store(ex, c_block, m_pc),
         ratio: plan.ratio,
         c_locs,
         m_locs,
@@ -9066,6 +9073,15 @@ impl Lazy {
         } else {
             None
         };
+        let peeled = (first.contains(&block)
+            && !taken(block, original.pc)
+            && ex.back.contains(&original.pc)
+            && peeled_store(&ex, block, original.pc))
+        .then_some(Pair {
+            block,
+            lead: 2,
+            ..original
+        });
         let id = cuts.len() + self.cuts.len();
         // What the size limit of objects says about the loop (`size_assumption`), assumed at
         // the start of the step from every cut point of it added here, as the plans' cut
@@ -9085,7 +9101,7 @@ impl Lazy {
             }
             c
         };
-        let Some((pair, cut)) = rotated.into_iter().chain([original]).find_map(|pair| {
+        let Some((pair, cut)) = peeled.into_iter().chain(rotated).chain([original]).find_map(|pair| {
             build_cut(ctx, job, chains, &ex, id, pair, &[])
                 .map(sized)
                 .map(|cut| (pair, cut))
@@ -9443,6 +9459,22 @@ const ALTERNATES: usize = 3;
 /// Decisions of a path prefix tried the other way for a pairing with an address every cycle
 /// of the binary's loop passes (see `Lazy::through_every_cycle`).
 const FLIPS: usize = 8;
+
+/// The binary has already made the first iteration's stores at the first
+/// arrival at its loop head. Try matching it to the source's second arrival
+/// at the body. Counts suggest a pairing only. Every segment, including one
+/// that exits after the first store, still checks the effects on memory.
+fn peeled_store(ex: &Explored, block: usize, pc: u32) -> bool {
+    let mut c = ex.c.iter().filter(|s| s.block == block);
+    let mut m = ex.m.iter().filter(|s| s.pc == pc);
+    matches!((c.next(), c.next(), m.next(), m.next()),
+        (Some(c0), Some(c1), Some(m0), Some(m1))
+            if c0.mem.stores < c1.mem.stores
+            && c1.mem.stores == m0.mem.stores
+            && m0.mem.stores < m1.mem.stores
+            && m1.mem.stores - m0.mem.stores == c1.mem.stores - c0.mem.stores
+            && c1.nev == m0.nev)
+}
 
 /// Does the source arrive at `block` on the path `ex`, each time with the same calls made as
 /// the binary on its arrivals at `pc`, in order?  (Only a guess at where to cut, as every
@@ -10076,16 +10108,15 @@ fn rounds(
         // The base case of cut points of several blocks paired with different numbers of the
         // source's arrivals (a loop whose binary peeled its first iteration off, the loop after
         // it not): the source stops at each block's own (see `CExec::cut_leads`), the lead of
-        // the first cut point at the block.  (In the attempt for addresses the binary's loop
-        // may go round without passing, whose cut points are found where the binary's
-        // iterations end.)
+        // the first cut point at the block. Use these counts where the binary's loop may
+        // go round without passing a cut address, or the path shows a peeled store.
         let mut leads: Vec<(usize, usize)> = Vec::new();
         for c in cuts.iter().filter(|c| !c.retired) {
             if !leads.iter().any(|l| l.0 == c.c_block) {
                 leads.push((c.c_block, c.lead));
             }
         }
-        if !chains.split_ok.get()
+        if (!chains.split_ok.get() && !cuts.iter().any(|c| c.peeled && !c.retired))
             || cuts[0].sync
             || cuts.iter().any(|c| c.ratio > 1)
             || leads.iter().all(|l| l.1 == leads[0].1)
@@ -10194,6 +10225,15 @@ fn rounds(
                 let inner = cuts[j].frames.len() - 1;
                 exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, inner)));
             }
+            // Entering a later loop from the step also runs its peeled first iteration.
+            // On the back edge of that loop the two sides advance one iteration together.
+            let incoming: Vec<_> = cuts
+                .iter()
+                .filter(|c| {
+                    c.peeled && !c.retired && start.is_some_and(|j| cuts[j].ratio == 1 && cuts[j].c_block != c.c_block)
+                })
+                .map(|c| (c.c_block, c.lead))
+                .collect();
             ctx.decisions.clear();
             let mut n = 0;
             loop {
@@ -10245,7 +10285,7 @@ fn rounds(
                     pass_on_return: dyn_mode,
                     dyn_copies: &dyn_blocks,
                     split: chains.split_ok.get(),
-                    leads: if start.is_none() { &leads } else { &[] },
+                    leads: if start.is_none() { &leads } else { &incoming },
                 };
                 let mut r = run_seg(ctx, job, &ctl);
                 // A path of the base case that failed where the source stopped at the block of
@@ -11564,7 +11604,8 @@ fn loop_pairs_scored(
                 // at corresponding points; `lead` is 2 where the machine code only
                 // gets there after the source has been there once.
                 let m_ev: Vec<u32> = ex.m.iter().filter(|s| s.pc == pc).map(|s| s.nev).collect();
-                for lead in 1..=2usize {
+                let peeled = order == 0 && is_back && nc == nm + 1 && peeled_store(ex, block, pc);
+                for lead in if peeled { [2, 1] } else { [1, 2] } {
                     if nc < lead || !c_ev[lead - 1..].iter().zip(&m_ev).all(|(a, b)| a == b) {
                         continue;
                     }

@@ -925,6 +925,26 @@ fn successive_loops() {
     );
 }
 
+/// A peeled first store runs on entry from the preceding scan, and only on entry.
+/// The mutant writes the correct first byte but changes the next iteration.
+#[test]
+fn peeled_store_after_scan() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "peeled_store.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "mark_rest"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(
+        matches!(status(&r, "mark_rest"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// The digit pointer and buffer contents stay related across the loop that fills
 /// them and the outer loop that starts the next number.
 #[test]
@@ -941,6 +961,22 @@ fn backward_digit_buffer() {
         "{}",
         describe(&r)
     );
+}
+
+/// The field that stayed zero on the sampled path must remain related to
+/// its register on iterations taking the other branch.
+#[test]
+fn conditional_field_counters() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "field_counters.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "tally"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "tally"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies

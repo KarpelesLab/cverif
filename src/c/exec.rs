@@ -4452,8 +4452,8 @@ pub struct CExec<'a> {
     pub cut_only: Option<usize>,
     /// Where not empty (and `cut_stop` is 1): the source stops at an arrival at a cut block
     /// once it has arrived at that block as many times as listed here (once for a block not
-    /// listed), not at the first arrival at any.  The base case of cut points paired with
-    /// different numbers of the source's arrivals (see `verify::loops::Cut::lead`).
+    /// listed). Used when entering loops with different leads, from the base
+    /// case or from another loop (see `verify::loops::Cut::lead`).
     pub cut_leads: Vec<(usize, usize)>,
     /// State at each arrival at a cut block.
     pub cut_snaps: Vec<CutSnap>,
