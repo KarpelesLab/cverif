@@ -206,6 +206,11 @@ fn orders_the_language_leaves_open() {
 }
 
 #[test]
+fn postfix_increment_and_limit_load() {
+    all_proved_and_mutants_rejected("postfix.c", &[(1, "advance"), (2, "ordered_advance")], &[]);
+}
+
+#[test]
 fn members_of_one_structure_type_and_builtins() {
     all_proved_and_mutants_rejected("paths.c", &[(1, "members"), (2, "parity"), (3, "sign_bits")], &[]);
 }

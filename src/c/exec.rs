@@ -7326,10 +7326,9 @@ impl<'a> CExec<'a> {
         ctx.tm.zext(b, 32)
     }
 
-    /// What has been done so far that another party can observe (calls, volatile accesses),
-    /// and how many loads were made.
-    fn activity(&self) -> (usize, u64) {
-        (self.events.len() + self.volatile.len(), self.loads)
+    /// Calls and volatile accesses, loads, and stores to world memory so far.
+    fn activity(&self) -> (usize, u64, u64) {
+        (self.events.len() + self.volatile.len(), self.loads, self.mem.stores)
     }
 
     /// What has been observably done so far (see `Observed`): the calls and volatile accesses
@@ -7400,11 +7399,23 @@ impl<'a> CExec<'a> {
     /// execution if one part did something observable and the other observed or did
     /// something too.  Remembered for the driver, which then tries the other orders before
     /// it reports a difference, and for the path (`Ctx::flip_order`).
-    fn note_order(&mut self, ctx: &mut Ctx, (kind, idx): (u8, usize), before: (usize, u64), mid: (usize, u64)) {
+    fn note_order(
+        &mut self,
+        ctx: &mut Ctx,
+        (kind, idx): (u8, usize),
+        before: (usize, u64, u64),
+        mid: (usize, u64, u64),
+    ) {
         let now = self.activity();
         let (x_obs, x_loads) = (mid.0 != before.0, mid.1 != before.1);
         let (y_obs, y_loads) = (now.0 != mid.0, now.1 != mid.1);
-        if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
+        // The ordinary store in one operand of a binary operator may affect a
+        // load in the other. For `(*size)++ >= *limit` GCC can load the limit
+        // after incrementing the count. Try both orders instead of assuming the
+        // two pointers are distinct. Separate full expressions stay sequenced.
+        let store_load =
+            kind == crate::sym::ORDER_OPERANDS && ((mid.2 != before.2 && y_loads) || (now.2 != mid.2 && x_loads));
+        if store_load || (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
             ctx.order_noted(kind, idx);
         }
     }
