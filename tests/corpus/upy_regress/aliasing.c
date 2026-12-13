@@ -225,3 +225,33 @@ void indexed_by_call(word *stack, word *top, word v) {
     stack[pick((*top)++)] = v;
 #endif
 }
+
+/* The first member can be addressed through a pointer to the innermost
+ * structure or to its word, even beyond the alias search's depth limit. */
+struct leaf {
+    word value;
+};
+#define BOX(t) struct { t item; }
+#define BOX4(t) BOX(BOX(BOX(BOX(t))))
+typedef BOX4(BOX4(BOX4(BOX4(BOX(struct leaf))))) tree;
+#define VALUE(p) ((p)->item.item.item.item.item.item.item.item.item.item.item.item.item.item.item.item.item.value)
+
+word deep_record(tree *p, struct leaf *q) {
+    VALUE(p) = 1;
+    q->value = 2;
+#if MUTANT == 10
+    return 1;
+#else
+    return VALUE(p);
+#endif
+}
+
+word deep_scalar(tree *p, word *q) {
+    VALUE(p) = 1;
+    *q = 2;
+#if MUTANT == 11
+    return 1;
+#else
+    return VALUE(p);
+#endif
+}

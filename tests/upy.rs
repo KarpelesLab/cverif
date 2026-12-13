@@ -638,7 +638,7 @@ fn guessed_targets_and_null_paths() {
 #[test]
 fn strict_aliasing_as_compilers_implement_it() {
     use cverif::c::exec::Aliasing;
-    const FUNCS: [&str; 14] = [
+    const FUNCS: [&str; 16] = [
         "trace_get",
         "bind",
         "transfer",
@@ -653,8 +653,10 @@ fn strict_aliasing_as_compilers_implement_it() {
         "through_union",
         "signed_unsigned",
         "indexed_by_call",
+        "deep_record",
+        "deep_scalar",
     ];
-    const MUTANTS: [(u32, &str); 9] = [
+    const MUTANTS: [(u32, &str); 11] = [
         (1, "two_words"),
         (2, "swap_in"),
         (3, "word_and_byte"),
@@ -664,6 +666,8 @@ fn strict_aliasing_as_compilers_implement_it() {
         (7, "indexed_by_call"),
         (8, "designator_first"),
         (9, "through_buffer"),
+        (10, "deep_record"),
+        (11, "deep_scalar"),
     ];
     let mode = |aliasing| {
         let mut built = budget();

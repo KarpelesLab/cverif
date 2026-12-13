@@ -3640,18 +3640,18 @@ fn record_of(p: &Program, t: TypeId) -> Option<u32> {
 
 /// Does record `a` contain an object of record type `b` (or is it `b`)?
 fn record_contains_record(p: &Program, a: u32, b: u32, depth: u32) -> bool {
+    // At the recursion limit an unexamined subobject can still alias.
     p.records_may_match(a, b)
-        || depth < 16
-            && p.records[a as usize]
-                .fields
-                .iter()
-                .any(|f| record_of(p, f.ty).is_some_and(|r| record_contains_record(p, r, b, depth + 1)))
+        || p.records[a as usize]
+            .fields
+            .iter()
+            .any(|f| record_of(p, f.ty).is_some_and(|r| depth >= 16 || record_contains_record(p, r, b, depth + 1)))
 }
 
 /// Does record `r` contain a scalar of class `c` (or a character, which stands for anything)?
 fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
     p.records[r as usize].fields.iter().any(|f| match record_of(p, f.ty) {
-        Some(inner) => depth < 16 && record_contains_class(p, inner, c, depth + 1),
+        Some(inner) => depth >= 16 || record_contains_class(p, inner, c, depth + 1),
         None => {
             let fc = class(p, strip_arrays(p, f.ty));
             fc == c || fc == Class::Char || fc == Class::Other
