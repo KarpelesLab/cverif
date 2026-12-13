@@ -1085,6 +1085,22 @@ fn disjoint_runs() {
     );
 }
 
+/// The machine loops in the inlined helper branch back to the first
+/// load. An empty pass never reaches that address.
+#[test]
+fn inlined_scans() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "inlined_scans.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "gather"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "gather"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// If the first pass runs once, its test is visited twice but its body
 /// only once. The next pass must get a different loop head in the binary.
 #[test]

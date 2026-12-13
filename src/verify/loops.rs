@@ -716,6 +716,8 @@ struct Chains {
     /// For a large set of joins, start with direct matches. The join
     /// finder already compares registers against the live variables.
     direct_only: bool,
+    /// Machine headers for a wrapper with many inlined loops.
+    inline_headers: BTreeSet<u32>,
     /// Large dispatch with loops in the caller and in an inlined case.
     dispatch: bool,
     /// The guarded dispatch loops of a caller with several nested
@@ -793,6 +795,7 @@ impl Chains {
             }])],
             range: Code::default(),
             direct_only: false,
+            inline_headers: BTreeSet::new(),
             dispatch: false,
             guarded_dispatch: BTreeSet::new(),
             enclosing: BTreeMap::new(),
@@ -3576,6 +3579,42 @@ fn prefix_pairs(ex: &Explored, l: &CLoop, pc: u32, taken: &[usize]) -> Vec<Pair>
     out
 }
 
+/// In a series of inlined loops, the sampled jump back may target
+/// only one of several copies of the increment. Try the source body
+/// at the last natural header reached with the same calls made. Where
+/// a call in the test separates it from the body, the test itself can
+/// be the repeated address even if the backward jump targets a block
+/// before it. The attempt still checks every arrival on every path.
+fn inline_pair(chains: &Chains, l: &CLoop, ex: &Explored, taken: &dyn Fn(usize, u32) -> bool) -> Option<Pair> {
+    if chains.inline_headers.is_empty() || l.cands.get(1) != Some(&l.head) {
+        return None;
+    }
+    let block = l.cands[0];
+    let free = |b, pc| !taken(b, pc) && same_calls(ex, b, pc);
+    let body =
+        ex.m.iter()
+            .rev()
+            .find(|m| chains.inline_headers.contains(&m.pc) && free(block, m.pc));
+    let (block, pc) = if let Some(m) = body {
+        (block, m.pc)
+    } else {
+        let first = |b| ex.c.iter().find(|s| s.block == b).map(|s| s.nev);
+        if first(l.head) == first(block) {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let m = ex.m.iter().find(|m| !seen.insert(m.pc) && free(l.head, m.pc))?;
+        (l.head, m.pc)
+    };
+    Some(Pair {
+        block,
+        pc,
+        lead: 1,
+        ratio: 1,
+        sync: false,
+    })
+}
+
 /// One cut point per loop of the source, each from its own path prefix (`explore_prefix`):
 /// a block of the loop and an address of the binary that the two sides arrive at with the
 /// same calls made (`best_pair`).  A loop no prefix reaches twice gets none and has to be
@@ -3691,7 +3730,7 @@ fn prefix_plan(
         let state = (ctx.pc.clone(), ctx.ub.clone(), ctx.bound.clone());
         // A scan inside this loop can be empty. Pair the first call
         // outside the scan when every cycle of the outer loop makes it.
-        let mut pair = pair;
+        let mut pair = inline_pair(chains, l, &ex, &|_, _| false).unwrap_or(pair);
         if !chains.call_copies.is_empty()
             && !l.innermost(loops)
             && let Some(c) =
@@ -5108,6 +5147,40 @@ fn build_cut_in(
                 pinned_asks += 1;
                 if same_on_path(ctx, ex, t, mv1[i]) {
                     l.cands.push(if loc { Cand::Rel(j, view) } else { Cand::Val(j, view) });
+                }
+            }
+        }
+        // In an inlined loop a spill can be zero only on the path
+        // sampled, e.g. the false flag reused for an optional pointer
+        // or an empty count reused for the size of a later copy. Try
+        // the local and scaled sizes that also vanish on that path.
+        if !chains.inline_headers.is_empty()
+            && steady
+            && w == 32
+            && matches!(l.place, Place::Mem { .. })
+            && ctx.tm.as_const(mv1[i]).is_none()
+            && l.cands
+                .iter()
+                .any(|q| matches!(q, Cand::Inv(v) if ctx.tm.as_const(*v) == Some(0)))
+        {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) == w
+                    && ctx.tm.as_const(c) == Some(0)
+                    && cv2.as_ref().is_none_or(|v| v[j] == c)
+                    && !l.cands.iter().any(|q| matches!(q, Cand::Rel(k, _) if *k == j))
+                {
+                    l.cands.push(Cand::Rel(j, View::Same));
+                }
+            }
+            for (k, &e) in ev1.iter().enumerate() {
+                if let Some(t) = e
+                    && ctx.tm.width(t) == w
+                    && ev2.as_ref().is_none_or(|v| v[k] == e)
+                    && matches!(exprs[k].kind, EK::Bin(BinOp::Mul, ..))
+                    && !ctx.mentions_uninit(t)
+                    && same_on_path(ctx, ex, t, mv1[i])
+                {
+                    l.cands.push(Cand::Val(k, View::Same));
                 }
             }
         }
@@ -9433,6 +9506,7 @@ impl Lazy {
             }
             return false;
         };
+        let original = inline_pair(chains, l, &ex, &taken).unwrap_or(original);
         // A case in a peeled dispatch can pass through the outer
         // header on its way to an inner loop. Prefer the next header
         // or the first repeated address with the body's event count.
@@ -12800,6 +12874,22 @@ pub(super) fn prove(
     }
     if lazy_ok(job, &chains) && !own.is_empty() && !inlined.is_empty() {
         call_entries(job, &mut chains, &inlined);
+    }
+    // A jump back on one outcome of the test can skip the initial
+    // guard. An unconditional back edge usually leads to the test
+    // itself and is already handled by the ordinary head pairing.
+    if own.is_empty()
+        && inline_loops(&inlined)
+        && let Some(graph) = flow::successors(job.image, range)
+    {
+        let headers = flow::headers_in(&graph, range.start());
+        for (&from, edges) in &graph {
+            for &to in edges {
+                if headers.contains(&to) && flow::conditional_back(job.image, from, to) {
+                    chains.inline_headers.insert(to);
+                }
+            }
+        }
     }
     chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
     if inlined.is_empty() && dispatch_loop(job, &chains, &own) {
