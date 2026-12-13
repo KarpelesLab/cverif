@@ -3298,6 +3298,13 @@ impl<'a> Parser<'a> {
         f.auto_filled = std::mem::take(&mut self.auto_filled);
         f.nested = (self.nested.drain(..).flatten()).map(|n| n.name).collect();
         f.loc = d.loc;
+        // Only discard the individual statements once we know the entire
+        // body can be verified as one piece of assembly text.
+        let body = if matches!(self.asm_text, Some(Some(_))) {
+            SK::Block(Vec::new())
+        } else {
+            body
+        };
         let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
         self.prog.funcs[id as usize].body = Some(cfg);
         // (The unit being parsed is the next one `units` will list.)
@@ -4334,18 +4341,16 @@ impl<'a> Parser<'a> {
                 Some(t) if asm.outputs.is_empty() && asm.inputs.is_empty() && asm.clobbers.is_empty() => {
                     t.push_str(&asm.template);
                     t.push('\n');
-                    return Ok(Stmt {
-                        kind: SK::Block(Vec::new()),
-                        loc,
-                    });
                 }
-                _ => self.asm_text = None,
+                _ => *all = None,
             }
         }
         // A statement that cannot be given a meaning may still be comparable as a block of
         // instructions (see [`AsmBlock`]); otherwise it makes the function unsupported (and,
         // if the body is nothing but assembly, a function written in assembly: see above).
-        if let Err(why) = crate::c::exec::asm::check_meaning(&asm) {
+        if self.asm_text.is_none()
+            && let Err(why) = crate::c::exec::asm::check_meaning(&asm)
+        {
             let op = |o: &AsmOperand| (o.name.clone(), o.constraint.clone(), Some(o.expr.clone()));
             let outs: Vec<_> = asm.outputs.iter().map(op).collect();
             let ins: Vec<_> = asm.inputs.iter().map(op).collect();

@@ -12185,7 +12185,7 @@ fn verify_naked(
             match &op.kind {
                 OpKind::Eval(e) if matches!(e.kind, EK::Asm(_)) => {
                     let EK::Asm(a) = &e.kind else { unreachable!() };
-                    match crate::c::exec::asm::naked_text(a) {
+                    match crate::c::exec::asm::linked_naked_text(a, env, image) {
                         Ok(t) => {
                             text.push_str(&t);
                             text.push('\n');

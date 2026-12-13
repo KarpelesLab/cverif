@@ -601,6 +601,49 @@ fn substitute(a: &Asm, ops: &[Operand], run: u32) -> Result<String, String> {
 
 /// The text of an asm statement of a naked function: operands may only be constants.
 pub fn naked_text(a: &Asm) -> Result<String, String> {
+    naked_text_with(a, const_operand)
+}
+
+/// In a linked image an address is also a constant. Resolve only word-sized
+/// expressions that need no loads or other C execution. In particular a
+/// missing symbol must never be replaced by a synthetic source address.
+pub(crate) fn linked_naked_text(a: &Asm, env: &CEnv, image: &Image) -> Result<String, String> {
+    fn address(e: &Expr, env: &CEnv, image: &Image) -> Option<u32> {
+        match &e.kind {
+            EK::Global(id) => {
+                let g = &env.prog.globals[*id as usize];
+                let addr = env.global_addr[*id as usize]?;
+                if g.is_static || NO_BINARY_ADDRESS.contains(&addr) {
+                    return None;
+                }
+                let mut syms = image.symbols.iter().filter(|s| s.global && s.name == *g.name);
+                let sym = syms.next()?;
+                (sym.kind != SymKind::Func && sym.addr == addr && syms.all(|s| s.addr == addr)).then_some(addr)
+            }
+            EK::Member(base, off) => address(base, env, image)?.checked_add(*off),
+            EK::Deref(ptr) => word(ptr, env, image),
+            _ => None,
+        }
+    }
+    fn word(e: &Expr, env: &CEnv, image: &Image) -> Option<u32> {
+        let ty = env.prog.ty(e.ty);
+        if !matches!(ty, Type::Ptr(_) | Type::Int { size: 4, .. }) {
+            return None;
+        }
+        match &e.kind {
+            EK::Const(v) => Some(*v as u32),
+            EK::Addr(lv) => address(lv, env, image),
+            EK::Cast(x) => word(x, env, image),
+            EK::Bin(BinOp::Add, x, y) if matches!(ty, Type::Int { signed: false, .. }) => {
+                Some(word(x, env, image)?.wrapping_add(word(y, env, image)?))
+            }
+            _ => None,
+        }
+    }
+    naked_text_with(a, |e| const_operand(e).or_else(|| word(e, env, image).map(i64::from)))
+}
+
+fn naked_text_with(a: &Asm, value: impl Fn(&Expr) -> Option<i64>) -> Result<String, String> {
     if a.basic {
         return Ok(a.template.clone());
     }
@@ -609,14 +652,8 @@ pub fn naked_text(a: &Asm) -> Result<String, String> {
     }
     let mut ops = Vec::new();
     for o in &a.inputs {
-        let cl = class(&o.constraint)?;
-        let imm = match (&o.expr.kind, cl) {
-            (EK::Const(c), Class::Imm) => *c as i64,
-            (EK::Cast(x), Class::Imm) if matches!(x.kind, EK::Const(_)) => match x.kind {
-                EK::Const(c) => c as i64,
-                _ => unreachable!(),
-            },
-            _ => return Err("operand of an asm statement in a naked function that is not a constant".into()),
+        let (Class::Imm, Some(imm)) = (class(&o.constraint)?, value(&o.expr)) else {
+            return Err("operand of an asm statement in a naked function that is not a constant".into());
         };
         ops.push(Operand {
             class: Class::Imm,

@@ -180,9 +180,13 @@ registers a supervisor call uses, an `svc` is compared like a call to an externa
 
 ## Functions written in assembly
 
-A naked function (`__attribute__((naked))`) has no C
-semantics: its body must be `asm` statements only (operands may be constants), and the
-function is proved when its bytes are the assembled text — each instruction may be any
+For a naked function (`__attribute__((naked))`) written entirely in `asm`, cverif
+compares the statements in source order. Immediate operands can include the linked
+address of a global symbol, an unsigned byte offset added to that address, or a member
+address at a fixed base. The literal must match the exact address, including its low bit.
+An unresolved address leaves the function `UNSUPPORTED`.
+
+The function is proved when its bytes are the assembled text — each instruction may be any
 encoding of it, a branch or a literal load that names a symbol must reach that symbol, labels
 and `.word`s must line up, and what follows the text must be padding (or, after a final
 unconditional jump, is never executed and stays unverified, like the return value GCC appends

@@ -609,6 +609,8 @@ fn parse_operand(s: &str) -> Result<Opnd, String> {
         return eval_const(v).map(Opnd::Imm).ok_or(format!("bad immediate `{s}`"));
     }
     if let Some(v) = s.strip_prefix('=') {
+        // GCC's default immediate operand substitution in `ldr rN, =%0`.
+        let v = v.strip_prefix('#').unwrap_or(v);
         return parse_val(v).map(Opnd::Lit).ok_or(format!("bad literal `{s}`"));
     }
     if let Some(r) = low.strip_suffix('!')

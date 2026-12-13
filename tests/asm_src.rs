@@ -284,6 +284,34 @@ fn a_function_written_in_assembly_in_a_c_file() {
     }
 }
 
+/// A naked function can use a link-time address in a literal pool. Check
+/// the exact value (including bit zero) and the preceding basic asm.
+#[test]
+fn linked_address_operands_in_naked_assembly() {
+    if !have_gcc() {
+        return;
+    }
+    let file = corpus("linked_operand.c");
+    let c = std::fs::read_to_string(&file).unwrap();
+    for mutant in 0..=3 {
+        let mut image = build(&c, "c", &["-mcpu=cortex-m3", &format!("-DMUTANT={mutant}")]);
+        let r = check(&image, std::slice::from_ref(&file), &[]);
+        let s = status(&r, "load_addresses");
+        if mutant == 0 {
+            assert_eq!(*s, Status::Proved, "{}", describe(&r));
+            image.symbols.retain(|s| s.name != "anchor");
+            let r = check(&image, std::slice::from_ref(&file), &[]);
+            assert!(
+                matches!(status(&r, "load_addresses"), Status::Unsupported(_)),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert!(matches!(s, Status::Mismatch(_)), "mutant {mutant}\n{}", describe(&r));
+        }
+    }
+}
+
 /// A literal load written `ldr rX, [pc, #n]` is the load of the word at Align(pc + 4, 4) + n,
 /// which is how the binary's instruction reads.
 #[test]
