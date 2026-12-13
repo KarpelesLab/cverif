@@ -4426,6 +4426,35 @@ fn build_cut_in(
             }
         }
     }
+    // A later loop in a caller tests a difference such as i < n - skipped.
+    // If the sample enters this inlined loop with skipped = 0, a register
+    // holding the difference looks like a copy of n. When n is zero too,
+    // even the register holding skipped can look like that copy.
+    let mut diffs = Vec::new();
+    for (fr, frame) in frames.iter().enumerate().take(frames.len() - 1) {
+        let Some(b) = &p.funcs[frame.fid as usize].body else {
+            continue;
+        };
+        let loc = |v: &Expr| {
+            let EK::Load(x) = &v.kind else { return None };
+            let EK::Local(q) = x.kind else { return None };
+            c_locs.iter().position(
+                |l| matches!(l.place, Place::Mem { base, off: 0, size: 4 } if named.get(&base) == Some(&(fr, q as usize))),
+            )
+        };
+        for block in &b.blocks {
+            let Term::Br(test, ..) = &block.term else { continue };
+            for e in test.children() {
+                if let EK::Bin(BinOp::Sub, a, z) = &e.kind
+                    && let (Some(j), Some(k)) = (loc(a), loc(z))
+                    && ctx.tm.as_const(cv1[k]) == Some(0)
+                    && !diffs.contains(&(j, k))
+                {
+                    diffs.push((j, k));
+                }
+            }
+        }
+    }
     let mut asks = 0;
     // (questions asked for the constants a path pins a location to, apart: the questions of
     // the other kinds about the locations before, a pointer walking an array, may use up
@@ -4608,6 +4637,14 @@ fn build_cut_in(
                 if also {
                     l.cands.push(Cand::Rel(j, View::Masked(crate::term::mask(cw) as u32)));
                     break;
+                }
+            }
+        }
+        if matches!(l.place, Place::Reg(0..=12 | 14)) {
+            for &(j, k) in &diffs {
+                if mv1[i] == cv1[j] {
+                    l.cands.push(Cand::Rel(k, View::Same));
+                    l.cands.push(Cand::Two(j, 1, k, true, None, 0));
                 }
             }
         }
@@ -13105,11 +13142,29 @@ fn prove_loops(
             // pairings come after the unrolled ones: a loop entered by a forward jump at its
             // test that the short path passed only once is gone round on the long one.)
             // (with the rank of each, see `loop_pairs_scored`)
+            let headers = std::cell::OnceCell::new();
             let mut scored: Vec<Vec<(usize, Pair)>> = loops
                 .iter()
                 .map(|l| {
                     let mut v = loop_pairs_scored(ctx, job, &ex, l, true, stage);
                     split_order(job, chains, l, &mut v);
+                    // An outer loop can have a duplicated increment. The sampled
+                    // back edge can go to just one copy. For a close score, try
+                    // the body at a target that dominates a back edge instead.
+                    if plain
+                        && !l.innermost(&loops)
+                        && let Some(&(best, p)) = v.first()
+                        && p.block != l.cands[0]
+                    {
+                        let headers = headers.get_or_init(|| flow::loop_headers(job.image, range));
+                        if !headers.contains(&p.pc)
+                            && let Some(i) = v.iter().position(|(score, q)| {
+                                *score <= best + 1 && q.block == l.cands[0] && headers.contains(&q.pc) && q.lead == 1
+                            })
+                        {
+                            v[..=i].rotate_right(1);
+                        }
+                    }
                     v
                 })
                 .collect();

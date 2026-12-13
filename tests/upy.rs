@@ -1033,6 +1033,25 @@ fn conditional_field_counters() {
     assert!(matches!(status(&r, "tally"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// The inlined list walk must preserve the caller's difference as well as
+/// the two counts it is computed from.
+#[test]
+fn caller_difference() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "caller_difference.c";
+    let mut opts = budget();
+    opts.joins = false;
+    if !cverif::verify::certify_by_default() {
+        opts.work_limit = 5_000;
+    }
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "process"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "process"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
 /// on inside it (an inline helper's test for null dropped); one only tested inside the loop
 /// is not, and a binary that stops testing it after some rounds is not proved.
