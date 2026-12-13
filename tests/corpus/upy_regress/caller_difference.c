@@ -18,7 +18,11 @@ unsigned process(struct node *head, struct node *item) {
     unsigned skipped = 0;
     for (unsigned i = 0; i < n; ++i) {
         if (select_item(i)) {
+#if MUTANT == 2
+            skipped += 2;
+#else
             ++skipped;
+#endif
         } else {
             put(item);
         }
@@ -26,7 +30,7 @@ unsigned process(struct node *head, struct node *item) {
     if (head) {
         link_tail(head, item);
     }
-#if MUTANT
+#if MUTANT == 1
     for (unsigned i = 0; i < n; ++i) {
 #else
     for (unsigned i = 0; i < n - skipped; ++i) {

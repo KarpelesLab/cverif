@@ -1102,8 +1102,14 @@ fn caller_difference() {
     }
     let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
     assert_eq!(*status(&r, "process"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
-    assert!(matches!(status(&r, "process"), Status::Mismatch(_)), "{}", describe(&r));
+    for change in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", change), &[file], opts.clone());
+        assert!(
+            matches!(status(&r, "process"), Status::Mismatch(_)),
+            "{change}\n{}",
+            describe(&r)
+        );
+    }
 }
 
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
