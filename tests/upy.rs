@@ -8,7 +8,7 @@
 //!
 //! `micropython_minimal` needs a checkout of MicroPython v1.29.0 with `ports/minimal` built
 //! for Cortex-M (see `scripts/micropython.sh`) and its path in `CVERIF_MICROPYTHON`.
-//! Build with `OPT=-O2` as well to run `micropython_optimized`.
+//! Build with `OPT=-O2` as well for the two optimized firmware tests.
 //!
 //! ```text
 //! CVERIF_MICROPYTHON=/path/to/micropython cargo test --release --test upy -- --ignored
@@ -2414,7 +2414,7 @@ fn predefined_macros_follow_the_compiler() {
 /// The sources of `ports/minimal` as its Makefile compiles them, from the dependency
 /// files the build leaves behind (`*.P`).
 fn micropython_sources(port: &Path, build: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut deps = Vec::new();
     let mut stack = vec![build.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for ent in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -2422,17 +2422,22 @@ fn micropython_sources(port: &Path, build: &Path) -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if p.extension().is_some_and(|e| e == "P" || e == "d") {
-                // "build/py/gc.o: ../../py/gc.c ../../py/gc.h ..." (continued lines).
-                let text = std::fs::read_to_string(&p).unwrap_or_default();
-                if let Some(src) = text.split_whitespace().skip(1).find(|w| w.ends_with(".c")) {
-                    out.push(port.join(src));
-                }
+                deps.push(p);
             }
         }
     }
-    out.sort();
-    out.dedup();
-    out
+    // Match scripts/micropython.sh. The order of translation units
+    // affects term numbering and the work spent in the solver.
+    deps.sort();
+    let mut seen = std::collections::HashSet::new();
+    deps.into_iter()
+        .filter_map(|dep| {
+            // "build/py/gc.o: ../../py/gc.c ../../py/gc.h ..." (continued lines).
+            let text = std::fs::read_to_string(dep).ok()?;
+            let src = text.split_whitespace().skip(1).find(|w| w.ends_with(".c"))?;
+            seen.insert(src.to_owned()).then(|| port.join(src))
+        })
+        .collect()
 }
 
 /// MicroPython's minimal port for Cortex-M4 (`make CROSS=1`), with the build's own flags.
@@ -2564,6 +2569,19 @@ fn check_all_functions(build_dir: &str, work_limit: u64) {
     let Some(r) = verify_minimal(build_dir, work_limit) else {
         return;
     };
+    // A function without a source match or a trusted library routine
+    // can be absent from the per-function verdicts altogether.
+    assert!(r.unmatched.is_empty(), "unmatched functions: {:?}", r.unmatched);
+    assert!(
+        r.library_trusted.is_empty(),
+        "unverified library routines: {:?}",
+        r.library_trusted
+    );
+    assert!(
+        r.data_unverified.is_empty(),
+        "partially checked data: {:?}",
+        r.data_unverified
+    );
     let missing: Vec<_> = r
         .funcs
         .iter()

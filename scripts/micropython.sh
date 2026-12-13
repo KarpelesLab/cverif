@@ -78,7 +78,7 @@ fi
 make -C "$port" CROSS=1 V=1 CROSS_COMPILE="$cross" CC="$cc" BUILD="$build" "$@" >"$work/$build.log" 2>&1
 
 # The sources the build compiled, from its dependency files ("x.o: path/x.c ...").
-find "$port/$build" -name '*.P' | sort | while read -r d; do
+find "$port/$build" -name '*.P' | LC_ALL=C sort | while read -r d; do
     if [ -n "${MIXED_CLANG:-}" ]; then
         rel=${d#"$port/"}
         echo "$PP_DIR/${rel%.P}.c"

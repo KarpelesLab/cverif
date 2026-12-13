@@ -19,13 +19,17 @@ print("not counted: %d source functions without code (%d points), %d statements 
 # The ledger: every unproved byte by what stands in the way.
 byname = {f["name"]: f for f in fs}
 trusted = {t["name"] for t in r.get("library_trusted", [])}
+unreached = {t["name"] for t in r.get("unreached_binary_functions", [])}
 led = collections.Counter(); worst = collections.Counter()
 for g in b.get("ranges", []):
     if g["state"] != "unproved": continue
     f = byname.get(g.get("symbol"))
     if g.get("symbol") is None: k = "no function symbol (data not located, vector table)"
     elif g.get("symbol") in trusted: k = "library routine relied on, no contract to verify it against (trusted)"
-    elif f is None: k = "function without source (not verified)"
+    elif f is None and g["symbol"] in unreached: k = "unreached binary function"
+    # GCC can give part of a function its own symbol, such as f.part.0.
+    # Its instructions are checked as part of the enclosing function.
+    elif f is None: k = "symbol without a separate function verdict"
     elif f["status"] == "proved": k = "inside a proved function (no path of the source reaches it)"
     elif f.get("library"): k = "library routine, " + f["status"] + " (" + f["library"] + ")"
     else: k = f["status"] + ": " + re.sub(r"[;(:].*", "", f["detail"]).strip()[:60]
