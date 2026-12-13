@@ -499,6 +499,20 @@ fn rotated_spacing_loop() {
     assert_eq!(*status(&r, "complete_words"), Status::Proved, "{}", describe(&r));
 }
 
+/// The first scan needs induction. The nested helper can be unrolled to
+/// its last byte. A binary which rejects that byte must still differ.
+#[test]
+fn unroll_short_nested_helper() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "short_helper.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Both loops branch back across a long body. The inner test reloads
 /// the volatile bound from a stack slot before comparing it.
 #[test]

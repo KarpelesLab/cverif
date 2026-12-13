@@ -775,6 +775,8 @@ struct Chains {
     /// attempt had such a cut point.
     split_ok: std::cell::Cell<bool>,
     saw_split: std::cell::Cell<bool>,
+    /// A loop to unroll on a retry of a failed step (see `attempt`).
+    unroll: std::cell::Cell<Option<usize>>,
     /// A cut point was not set up because the budget ran out while its values were read
     /// (see `build_cut_in`): the attempt that wanted it ran out of budget.
     cut_short: std::cell::Cell<bool>,
@@ -830,6 +832,7 @@ impl Chains {
             saw_copy: Default::default(),
             split_ok: Default::default(),
             saw_split: Default::default(),
+            unroll: Default::default(),
             cut_short: Default::default(),
             flow: Default::default(),
         }
@@ -9755,6 +9758,13 @@ fn uncut_loops(job: &Job, chains: &Chains, cuts: &[Cut]) -> Vec<CLoop> {
             l.cands.iter_mut().for_each(|b| *b = id(*b));
             l.inside.iter_mut().for_each(|b| *b = id(*b));
             l.head = id(l.head);
+            if chains
+                .unroll
+                .get()
+                .is_some_and(|block| l.head == block || l.cands.contains(&block))
+            {
+                continue;
+            }
             if !cuts
                 .iter()
                 .any(|c| l.inside.contains(&c.c_block) && chains.enclosing.get(&c.c_block) != Some(&l.cands[0]))
@@ -11219,6 +11229,31 @@ fn attempt(
         }
     }
     split(ctx, &mut r, &mut step, cuts);
+    // A short loop in a nested callee may finish within the depth limit
+    // even when no relation across the suspended callers was found.
+    // Retry a failed step without watching the last loop added, starting
+    // from the original cuts. No bound is assumed. Every path must reach
+    // a checked cut or exit correctly, and a truncated path fails the retry.
+    if let Err(Stop::Mismatch(..)) = &r
+        && step
+        && cuts.len() > fresh.len()
+        && let Some(last) = cuts.last()
+        && !last.retired
+        && chains.sites.get(cut_chain(last.c_block)).is_some_and(|s| s.len() > 1)
+        && ctx.check_deadline().is_ok()
+    {
+        let mut again = fresh.clone();
+        let mut retry_step = false;
+        let alts = std::mem::take(&mut *chains.alternates.borrow_mut());
+        chains.unroll.set(Some(last.c_block));
+        let result = attempt_in(ctx, job, chains, pre, &mut again, depth, &mut retry_step);
+        chains.unroll.set(None);
+        *chains.alternates.borrow_mut() = alts;
+        if result.is_ok() {
+            (r, step) = (result, retry_step);
+            *cuts = again;
+        }
+    }
     ctx.prof_exit();
     if let Err(Stop::Truncated(w)) = &r
         && (out_of_depth(w) || w.contains("too many paths"))
