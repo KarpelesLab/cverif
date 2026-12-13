@@ -1199,6 +1199,13 @@ there, and such a jump goes round nothing (the preheader of
 `while (rhs_val > 0)`, which the binary tests once before entering a loop
 tested only at its bottom). This too only chooses where to cut.
 
+When a loop enters at its test below the body, the search looks for a
+conditional branch back to the body in the first four instructions of
+the test. The test may reload a bound from the stack. Once a cut is
+placed at the test, a path returning there waits for the next round even
+if it exits the loop. Otherwise the search can mistake that backward
+jump for the start of a later loop.
+
 In a bytecode interpreter, one trip around the dispatch loop visits just
 one of many operand decoders. For a switch with at least eight cases in
 a loop containing at least eight inner loops, cverif tries the outer
@@ -1214,6 +1221,13 @@ such as `1 + positional + keywords` even when the compiler extracts its
 terms differently. The search considers the bound tested at the cut
 before other expressions when a large function exceeds the expression
 limit. Each proposed equality still has to hold at every arrival.
+
+GCC can reuse a register it just tested for zero as a loop counter.
+When the register and a zero-based source index advance by the same
+constant, the search tries equating them directly. It also skips candidate
+loads through pointers that are still uninitialised at the cut, such as
+a local first assigned after the loop. This saves the cost of considering
+every location such a pointer could refer to.
 
 A function with loops of its own is tried with those alone first, then with
 the loops of its callees too (a comparison loop inlined into a search loop).

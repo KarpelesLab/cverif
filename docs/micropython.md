@@ -25,15 +25,15 @@ CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
 
 ## GCC on Cortex-M4
 
-These runs used cverif `2fe681f9`, GCC 16.2.1 and four verification jobs.
+These runs used cverif `29fe3377`, GCC 16.2.1 and four verification jobs.
 The port builds with `-Os` by default. The work limit applies to each
 function. Times cover cverif alone and vary with system load.
 
 | Build | Work limit | Functions | Proved | Bounded | Binary coverage | Source coverage | Time | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 24 s | 1.2 GiB |
-| `-O2` | 30,000 | 602 | 580 | 22 | 84.0% | 83.3% | 135 s | 1.8 GiB |
-| `-Os` | 500,000 (default) | 643 | 640 | 3 | 97.0% | 96.3% | 352 s | 2.8 GiB |
+| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 22 s | 1.2 GiB |
+| `-O2` | 30,000 | 602 | 580 | 22 | 84.1% | 83.1% | 82 s | 1.5 GiB |
+| `-Os` | 500,000 (default) | 643 | 641 | 2 | 97.3% | 96.5% | 120 s | 2.8 GiB |
 
 All runs parsed every source file, compared 223 initialised objects without
 a difference, and reported zero `MISMATCH`, `INCONCLUSIVE` or `UNSUPPORTED`
@@ -46,13 +46,13 @@ literals.
 
 ### How the work limit affects coverage
 
-At `-Os` and 30,000 work units, 59,627 of 66,261 bytes are proved. Of the
-6,634 remaining bytes, 6,186 are in six functions that reach the work limit.
+At `-Os` and 30,000 work units, 59,643 of 66,261 bytes are proved. Of the
+6,618 remaining bytes, 6,186 are in six functions that reach the work limit.
 The bytecode interpreter (`mp_execute_bytecode`) accounts for 3,212 of those
 bytes, the parser (`mp_parse`) for 1,066 and the compiler (`mp_compile`) for
 834. The lexer (`mp_lexer_to_next`) reaches the path limit with 384 bytes
-unproved. The last 64 bytes lie inside proved functions on paths the source
-doesn't reach.
+unproved. The last 48 bytes lie inside three proved functions,
+`mp_convert_member_lookup`, `mp_unary_op` and `Reset_Handler`.
 
 The same run proves 7,866 of 8,954 source statements and branches. The
 report lists another 229 definitions (921 statements and branches) without
@@ -62,10 +62,16 @@ groups are excluded from source coverage. The proofs cover the
 as well as GCC's individual `.isra` and `.constprop` clones.
 
 With the default work limit, cverif also proves `mp_execute_bytecode`,
-`mp_lexer_to_next`, `mp_call_method_n_kw_var` and `mp_obj_str_format_helper`.
-Three functions remain `BOUNDED`. The compiler (`mp_compile`) reaches the
-path limit. The parser (`mp_parse`) and `mp_setup_code_state` exhaust their
-work budgets.
+`mp_setup_code_state`, `mp_lexer_to_next`, `mp_call_method_n_kw_var` and
+`mp_obj_str_format_helper`. Two functions remain `BOUNDED`. The compiler
+(`mp_compile`) reaches the path limit after proving 154 paths. The parser
+(`mp_parse`) exhausts its work budget after proving two paths.
+
+At `-O2` and 30,000 units, the revised loop search proves 18 paths in
+`mp_setup_code_state` before reaching the work limit, down from 23 in
+`2fe681f9`. This leaves 19 fewer source points covered in `py/bc.c`,
+reducing overall source coverage from 83.3% to 83.1%. Both runs prove the
+same 580 functions.
 
 ### How callee proofs affect the result
 
@@ -80,25 +86,30 @@ and in the JSON (`modulo`, `unconditional`). At `-Os` and 30,000 work units,
 581 of the 636 proofs depend only on proved functions. The other 55 rely on
 at least one bounded function.
 
-At the default budget, 592 of the 640 proofs depend only on proved
-functions. The other 48 include `mp_execute_bytecode`. Its proof covers
-418 paths and relies on GCC's strict aliasing rule. All 45 direct callees
-are proved. The JSON still reports `"unconditional": false` because the
-import path through `mp_import_name` and `mp_parse_compile_execute` depends
-on `mp_parse` and `mp_compile`.
+At the default budget, 594 of the 641 proofs depend only on proved
+functions. These include `mp_setup_code_state` (48 paths) and all ten of
+its direct callees. Of the other 47 proofs, 44 depend on `mp_compile`
+and 27 on `mp_parse`, with some depending on both.
 
-The proof covers all 566 source points in `py/vm.c`. After excluding six
-bytes of padding, the interpreter's binary coverage is 3,442 of 3,518 bytes.
-The remaining 76 bytes are 19 jump-table entries that all select the
-default arm. A path can establish the target without fixing a unique table
-index. In that case the report leaves the individual entries unproved.
+The interpreter (`mp_execute_bytecode`) illustrates this overlap. Its proof
+covers 418 paths and all 45 direct callees are proved. The JSON still
+reports `"unconditional": false` because the import path through
+`mp_import_name` and `mp_parse_compile_execute` depends on both `mp_parse`
+and `mp_compile`. The proofs of the interpreter and `mp_setup_code_state`
+both rely on GCC's strict aliasing rule.
 
-A separate run with `--only mp_execute_bytecode --certify --work-limit 750000`
-proved the same 418 paths. The [independent checker](usage.md#certified-answers)
-validated 3,789 UNSAT answers. Certification increased the work from 407,242
-to 575,686 units, so the certified run at the default limit was `BOUNDED`.
-The isolated run checks the interpreter alone. The callee results above
-come from the full firmware run.
+The interpreter proof covers all 566 source points in `py/vm.c` and all
+3,518 bytes after excluding six bytes of padding. These include 19
+jump-table entries that select the default arm. Even when a path fixes
+only the target, cverif checks which individual indices the path can take.
+
+A separate run at the default work limit with `--certify`,
+`--only mp_execute_bytecode` and `--only mp_setup_code_state` proved
+the same 418 and 48 paths. The
+[independent checker](usage.md#certified-answers) validated 3,833 UNSAT
+answers. Certification increased the work from 388,404 to 493,794 units
+for the interpreter and from 206,953 to 217,554 for `mp_setup_code_state`.
+The callee results above come from the full firmware run.
 
 [Cutting proofs where paths join](how-it-works.md#cutting-a-function-where-its-paths-join)
 makes a large difference to callers. At `-Os` and 30,000 work units,
