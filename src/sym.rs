@@ -1413,8 +1413,17 @@ impl Ctx {
                 return true;
             }
         }
+        // With many access conditions and the compiler's aliasing model,
+        // even one conflict can take thousands of propagations. Leave
+        // more of the budget for the actual comparison. An undecided
+        // simplification just keeps both arms of the memory read.
+        let brief = if self.model_used && self.ub.len() >= 64 {
+            BRIEF_CONFLICTS / 4
+        } else {
+            BRIEF_CONFLICTS
+        };
         let full = self.prover.budget;
-        self.prover.budget = full.min(BRIEF_CONFLICTS);
+        self.prover.budget = full.min(brief);
         let whole = std::mem::replace(&mut self.prover.whole_budget, true);
         let r = self.implied(goal);
         self.prover.budget = full;
