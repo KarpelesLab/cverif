@@ -8256,20 +8256,17 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
 /// after the call (the jump back does not restore the frame).  What the relation of the loop
 /// head says about the binary's frame is a claim about those cells, so each cell it
 /// constrains counts as read after the call: `rt_conflict` then requires that no path writes
-/// it after the call.  (Recorded once the relation is final; the cells of objects external
-/// code can reach and those of modelled locals are the same on both sides already.)
+/// it after the call. Recorded once the relation is final. Only the reader knows
+/// which objects were already reachable at the call that can return twice.
 fn rt_arrivals_read(job: &Job, cuts: &[Cut], arrivals: &[(usize, Vec<RtReader>)]) {
     let sp0 = job.regs[13];
     for (j, readers) in arrivals {
         let cut = &cuts[*j];
         let cells: Vec<(i64, u8)> = (cut.m_locs.iter())
-            .filter(|l| !l.cands.is_empty() && !matches!(l.cands[0], Cand::Obj(..)))
+            .filter(|l| !l.cands.is_empty())
             .filter_map(|l| match l.place {
                 Place::Mem { base, off, size } if base == sp0 => Some((off, size)),
                 _ => None,
-            })
-            .filter(|&(off, size)| {
-                !(cut.exposed.iter()).any(|e| off >= e.at && off + size as i64 <= e.at + e.size as i64)
             })
             .collect();
         for r in readers {
@@ -9459,7 +9456,9 @@ fn retry_inner(ctx: &mut Ctx, job: &Job, pre: &[T], chains: &Chains) -> Result<P
                 && c.ratio == 1
                 && !c.sync
         });
-        if simple {
+        // Only attempt_in accounts for reads of the final relation after
+        // a possible second return (rt_arrivals_read).
+        if simple && !job.rt_fn {
             match joins::attempt(ctx, job, pre, joined, &chains.sites) {
                 Ok(proof) => {
                     ctx.limits = saved.0;

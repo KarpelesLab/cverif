@@ -2044,26 +2044,28 @@ its first return. The second return resumes the same code with the same
 callee-saved registers and stack pointer (the contract of the routine), with
 memory that the proofs of the intervening code show to be equal on both sides,
 and with non-volatile locals that C leaves indeterminate if they were modified
-in between. What is *not* the same is the binary's stack frame, which the jump
-back does not restore. The proof therefore carries over to the second return
-only if no path of the function stores, after the call, to a frame slot that
-the code following a possibly non-zero return reads before writing it, nor
-releases that slot (raises the stack pointer above it) before a later call,
-which may then use it; cverif checks that over all paths and reports the
-function `INCONCLUSIVE` otherwise, with none of its paths counted as coverage
-(typically a `volatile` local updated before the jump and read after it).
-The same verdict is given from the source's side, whatever the binary does:
-a function that reads a `volatile` local after such a call and stores to one
-before a later call is `INCONCLUSIVE`, since after the jump back the local
-holds the value stored, not the one of the first return that the comparison
-is about (a binary that kept the first value in a register reads no frame
-slot, and is wrong).
+in between. The jump back does not restore the binary's stack frame.
+
+For each frame slot read before being written after a possibly nonzero
+return, cverif checks whether any path overwrites the slot or releases it
+to a later callee that could jump back. A conflict makes the function
+`INCONCLUSIVE` and removes its paths from coverage. A loop proof also counts
+the slots its invariant constrains as reads at the loop head. A store just
+before the loop head can matter even when the next call is inside the loop.
+
+Two cases allow a slot to change. An object already reachable by the callee
+at the original call has matching contents on both sides. Handing out the
+address of a local later cannot justify an earlier read of the same slot.
+For a local such as a `volatile` counter, cverif can also prove that a
+particular slot holds the local's current value at every call that can jump
+back. It then gives both the local and the slot the same unknown value on
+the second return. A volatile local whose last stored value is needed but
+cannot be tracked this way makes the result `INCONCLUSIVE`.
 
 When the call is in a function the compiler inlined (`nlr_push` called from a
 small wrapper), the same argument is made for the function under verification,
 whose frame it is, with one more condition from C11 7.13.2.1p2: the second
 return is only defined while the activation that made the call is alive. Once
 the source's inlined callee has returned, a jump back is undefined behaviour
-and nothing is required of the binary; until then the frame slots read after
-a non-zero return are checked as above. Such a call inside a loop proved by
-induction is `UNSUPPORTED`.
+and nothing is required of the binary. Until then the frame slots read after
+a nonzero return are checked as above.

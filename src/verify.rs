@@ -1660,6 +1660,9 @@ struct RtSite {
     /// the second return the path models (see `CExec::rt_model`): their reads are not
     /// subject to the check of `rt_conflict`.
     modelled: Vec<(i64, u8)>,
+    /// Frame ranges reachable by this call. A local handed out only later
+    /// cannot justify a read of the same slot just after this call.
+    escaped: Vec<(i64, i64)>,
 }
 
 /// Where the binary keeps the locals of the source whose value at a second return is modelled
@@ -1672,12 +1675,10 @@ type RtMap = Vec<(u32, u8, i64)>;
 /// `RT_ANY`: a call made in an earlier iteration may return a second time after them.
 /// Returns, for each such call after which the path arrives at a loop head having read
 /// nothing since (it may be the second return), the call and the frame cells written since.
-#[allow(clippy::too_many_arguments)]
 fn record_rt(
     ctx: &mut Ctx,
     job: &Job,
     m: &Machine,
-    esc: &Escapes,
     sites: &[RtSite],
     ended: &[(usize, usize)],
     k: usize,
@@ -1726,7 +1727,13 @@ fn record_rt(
             writes_unknown: false,
             freed: i64::MIN,
         };
-        let mut written: Vec<(i64, i64)> = Vec::new();
+        let mut after = RtReader {
+            site: s.site,
+            name: s.name.clone(),
+            written: Vec::new(),
+            modelled: s.modelled.clone(),
+            escaped: s.escaped.clone(),
+        };
         for a in &trace[s.at..] {
             match (a.write, a.off) {
                 // A later call (see `mark_call`): the stack pointer there.
@@ -1736,33 +1743,22 @@ fn record_rt(
                     }
                 }
                 (true, Some(o)) => {
-                    written.push((o, o + a.size as i64));
+                    after.written.push((o, o + a.size as i64));
                     if (a.ev as usize) < k {
                         p.writes.push((o, a.size));
                     }
                 }
                 (true, None) => p.writes_unknown |= (a.ev as usize) < k,
                 (false, Some(o)) => {
-                    let end = o + a.size as i64;
-                    // Contents of objects the callee can reach are unknown-but-equal in the model.
-                    let escaped = esc.map.values().any(|&(_, d, size)| o >= d && end <= d + size as i64);
-                    // So are, after the second return, the locals the path models.
-                    let modelled = s.modelled.iter().any(|&(d, n)| o >= d && end <= d + n as i64);
-                    if reader && !escaped && !modelled && !written.iter().any(|&(lo, hi)| o >= lo && end <= hi) {
-                        p.reads.push((o, a.size));
+                    if reader && let Some(cell) = after.read(o, a.size) {
+                        p.reads.push(cell);
                     }
                 }
                 (false, None) => p.reads_unknown |= reader,
             }
         }
         if reader {
-            readers.push(RtReader {
-                site: s.site,
-                name: s.name.clone(),
-                written,
-                modelled: s.modelled.clone(),
-                escaped: esc.map.values().map(|&(_, d, size)| (d, d + size as i64)).collect(),
-            });
+            readers.push(after);
         }
         job.rt.borrow_mut().push(p);
     }
@@ -1772,7 +1768,7 @@ fn record_rt(
 /// A path that arrives at a loop head after a call that may have returned a second time on
 /// it: the relation of the loop head then describes a state that was computed from the
 /// first return.  The frame cells the relation constrains are read there (see
-/// `loops::rt_arrivals`).
+/// `loops::rt_arrivals_read`).
 #[derive(Clone)]
 struct RtReader {
     site: u32,
@@ -1815,7 +1811,7 @@ impl RtReader {
 fn rt_conflict(paths: &[RtPath]) -> Option<String> {
     for p in paths {
         let same = || paths.iter().filter(|q| q.site == p.site || q.site == RT_ANY);
-        let any_write = same().any(|q| q.writes_unknown || !q.writes.is_empty());
+        let any_write = same().any(|q| q.writes_unknown || q.freed != i64::MIN || !q.writes.is_empty());
         let hit = if p.reads_unknown && any_write || !p.reads.is_empty() && same().any(|q| q.writes_unknown) {
             Some("a computed stack address".to_string())
         } else {
@@ -7681,6 +7677,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         ret: ev.ret.map(|r| r.0),
                         ev: k - 1,
                         modelled: rt_modelled.iter().map(|x| (x.0, x.1)).collect(),
+                        escaped: ev
+                            .escaped
+                            .iter()
+                            .filter_map(|o| esc.map.get(&o.base))
+                            .map(|&(_, d, size)| (d, d + size as i64))
+                            .collect(),
                     });
                 }
             }
@@ -7744,7 +7746,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctx.ub_release(k, m.vol_pos) {
                     return Err(Stop::Undefined);
                 }
-                let rt_readers = record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
+                // A call in the next segment can jump back. Include stores
+                // made after the last call of this segment (event index k).
+                let rt_readers = record_rt(ctx, job, &m, &rt_sites, &cx.rt_ended, k + 1, ctl.init.is_some());
                 job.rt_volatile.borrow_mut().extend(cx.rt_volatile.iter().copied());
                 let res = path_result(ctx, &cx, &m);
                 return Ok(SegEnd {
@@ -8008,7 +8012,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         &format!("callee-saved register s{r} at return"),
                     )?;
                 }
-                record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
+                record_rt(ctx, job, &m, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
                 job.rt_volatile.borrow_mut().extend(cx.rt_volatile.iter().copied());
                 let res = path_result(ctx, &cx, &m);
                 return Ok(SegEnd {
@@ -8034,7 +8038,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             None,
         ));
     }
-    record_rt(ctx, job, &m, &esc, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
+    record_rt(ctx, job, &m, &rt_sites, &cx.rt_ended, k, ctl.init.is_some());
     job.rt_volatile.borrow_mut().extend(cx.rt_volatile.iter().copied());
     let res = path_result(ctx, &cx, &m);
     Ok(SegEnd {

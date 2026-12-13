@@ -151,6 +151,58 @@ fn scan_back_from_the_end() {
     }
 }
 
+/// A slot handed to a later callee was private when nlr_push returned. The
+/// first return leaves 7 there, but a jump back from step finds 5. Reading
+/// it before using the same storage for y must fail the second-return check.
+#[test]
+fn a_later_escape_does_not_cover_an_earlier_read() {
+    let src = "unsigned nlr_push(void) __attribute__((returns_twice));
+        void step(void);
+        void use(unsigned *);
+        unsigned f(void) {
+            if (nlr_push()) {
+                unsigned y = 7;
+                use(&y);
+                return 7;
+            }
+            step();
+            return 9;
+        }";
+    for stale in [false, true] {
+        let read = if stale { 0x9c00 } else { 0x2407 }; // ldr r4, [sp] or movs r4, #7
+        let words = [
+            0xb510, 0xb082, // push {r4, lr}; sub sp, #8
+            0x2007, 0x9000, // movs r0, #7; str r0, [sp]
+            0xf000, 0xf87a, // bl nlr_push
+            0x2800, 0xd105, // cmp r0, #0; bne handler
+            0x2005, 0x9000, // movs r0, #5; str r0, [sp]
+            0xf000, 0xf876, // bl step
+            0x2009, 0xe006, // movs r0, #9; b done
+            read,   // handler
+            0x2007, 0x9000, 0x4668, // movs r0, #7; str r0, [sp]; mov r0, sp
+            0xf000, 0xf870, // bl use
+            0x4620, // mov r0, r4
+            0xb002, 0xbd10, // done: add sp, #8; pop {r4, pc}
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = Image::from_raw(&bytes, 0x10000, "00010000 T f").unwrap();
+        for (addr, name) in [(0x10100, "nlr_push"), (0x10104, "step"), (0x10108, "use")] {
+            image.externals.insert(addr, name.into());
+        }
+        let prog = cverif::c::parse_text("slot.c", src, &cverif::c::Options::for_image(&image)).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        if stale {
+            assert!(
+                matches!(status(&r, "f"), Status::Inconclusive(s) if s.contains("second time")),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert_eq!(*status(&r, "f"), Status::Proved, "{}", describe(&r));
+        }
+    }
+}
+
 /// Protected calls: the right binary is proved, and no binary with one change is.  `counted`
 /// keeps a volatile local across the jump back, which the comparison of the first return
 /// cannot vouch for: it is proved only where the value at the second return is modelled (the
