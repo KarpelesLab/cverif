@@ -11861,8 +11861,18 @@ fn group_plans(ex: &Explored, l: &CLoop) -> Vec<Vec<Pair>> {
     out
 }
 
-/// Prove the whole function by induction over its loops.  None if no proof was found.
-pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
+/// A loop plan awaiting its first attempt with cuts at the inner joins.
+/// Kept only within the same function, with its original term arena.
+pub(super) struct JoinRetry(Box<Chains>);
+
+/// Prove the whole function by induction over its loops.
+pub(super) fn prove(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    range: Code,
+    join_retry: &mut Option<JoinRetry>,
+) -> Result<Proof, Failure> {
     // (A jump backwards between instructions on no cycle goes round no loop: see
     // `flow::acyclic`.)
     job.acyclic
@@ -11936,8 +11946,24 @@ pub(super) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<
     }
     let r = prove_all(ctx, job, pre, range, &chains, own, inlined);
     match r {
-        Err(f) if !chains.crowded.borrow().is_empty() && ctx.check_deadline().is_ok() => {
-            retry_inner(ctx, job, pre, &chains).map_err(|g| if g.rank > f.rank { g } else { f })
+        Err(f) if !chains.crowded.borrow().is_empty() => {
+            if ctx.check_deadline().is_ok() {
+                return retry_inner(ctx, job, pre, &chains).map_err(|g| if g.rank > f.rank { g } else { f });
+            }
+            // The standalone join finder only samples the caller. Preserve
+            // the inlined loops discovered before the induction ran out of
+            // work so it can also cut the loops inside the callees.
+            // Only spend the join budget here if a saved attempt actually
+            // reached a loop in a callee. Otherwise use the caller's joins.
+            let in_callee = chains
+                .crowded
+                .borrow()
+                .iter()
+                .any(|(_, cuts)| cuts.iter().any(|c| cut_chain(c.c_block) != 0));
+            if job.joins && !job.rt_fn && lazy_ok(job, &chains) && in_callee {
+                *join_retry = Some(JoinRetry(Box::new(chains)));
+            }
+            Err(f)
         }
         r => r,
     }

@@ -10306,6 +10306,7 @@ fn verify_attempt(
         .collect();
     schedule.push(max_depth);
     let mut best_paths = 0usize;
+    let mut join_retry = None;
     let mut tried_induction = false;
     let mut by_induction = false;
     let mut induction_failure: Option<loops::Failure> = None;
@@ -10566,7 +10567,7 @@ fn verify_attempt(
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
             job.watch.set(job.modular);
-            let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env));
+            let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), &mut join_retry);
             job.watch.set(false);
             ctx.abandon = false;
             ctx.prof_exit();
@@ -10643,7 +10644,7 @@ fn verify_attempt(
         let profile = (ctx.forks, ctx.fork_whys.clone());
         marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
-        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env));
+        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), join_retry);
         ctx.prof_exit();
         if let Some(ct) = &job.ct {
             // (The segments from cut points were checked as loop steps are.)

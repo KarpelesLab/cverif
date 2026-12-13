@@ -1717,7 +1717,24 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
 }
 
 /// Try to prove the function with cut points at joins.  Err: no proof.
-pub(in crate::verify) fn prove(ctx: &mut Ctx, job: &Job, pre: &[T], range: Code) -> Result<Proof, Failure> {
+pub(in crate::verify) fn prove(
+    ctx: &mut Ctx,
+    job: &Job,
+    pre: &[T],
+    range: Code,
+    retry: Option<super::JoinRetry>,
+) -> Result<Proof, Failure> {
+    // Use the same allowance as the ordinary joins attempt. The saved
+    // cut points are guesses. Recheck all arrivals and all segments.
+    if let Some(super::JoinRetry(chains)) = retry {
+        // Keep the answers and work counters, but avoid propagating
+        // through circuits built while exploring the whole function.
+        ctx.prover.renew();
+        ctx.sample_prover = None;
+        if let Ok(proof) = super::retry_inner(ctx, job, pre, &chains) {
+            return Ok(proof);
+        }
+    }
     let saved = (ctx.limits, ctx.seg);
     let result = join_cuts(ctx, job, pre, range, None).and_then(|cuts| attempt(ctx, job, pre, cuts, &[]));
     ctx.limits = saved.0;

@@ -781,6 +781,26 @@ fn unsigned_sum_bound() {
     }
 }
 
+/// Segment proofs at joins can reuse cut points in inlined callees that
+/// the initial loop induction ran out of work before it could retry.
+#[test]
+fn joins_with_inlined_loop() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "inline_joins.c";
+    let mut opts = budget();
+    opts.work_limit = 3_000;
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts.clone());
+    assert_eq!(*status(&r, "read_stream"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts);
+    assert!(
+        matches!(status(&r, "read_stream"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// If the first pass runs once, its test is visited twice but its body
 /// only once. The next pass must get a different loop head in the binary.
 #[test]
