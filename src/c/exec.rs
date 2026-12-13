@@ -3576,10 +3576,45 @@ pub fn va_start_word(shapes: &[(u32, bool)], first_reg: u8) -> u32 {
     next
 }
 
+/// The part of a previous segment's access record relevant to a
+/// subsequent store under GCC's strict aliasing rules. It implies
+/// neither the value read nor the value now in the cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Prior {
+    addr: T,
+    base: TypeId,
+    ty: TypeId,
+    off: u32,
+}
+impl Prior {
+    pub(crate) fn member(p: &Program, e: &Expr, addr: T) -> Option<Self> {
+        let mut path = e;
+        while let EK::Member(b, _) = &path.kind {
+            let Type::Record(r) = p.ty(p.unqual(b.ty)) else {
+                return None;
+            };
+            if p.records[*r as usize].is_union || p.records[*r as usize].anon.iter().any(|a| a.union) {
+                return None;
+            }
+            path = b;
+        }
+        if !matches!(path.kind, EK::Deref(_)) {
+            return None;
+        }
+        Some(Self {
+            addr,
+            base: access_base(e),
+            ty: e.ty,
+            off: access_offset(e)?,
+        })
+    }
+}
+
 /// One access to world memory through a typed lvalue (or an untyped copy), for the aliasing
 /// rules of the language.
 #[derive(Clone, Debug)]
 struct Access {
+    event: usize,
     seq: u64,
     addr: T,
     size: u32,
@@ -3922,7 +3957,7 @@ fn inner_array_size(p: &Program, arr: &Expr, es: u32) -> Option<u32> {
 
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
 /// declared object its declared type.
-fn access_base(e: &Expr) -> TypeId {
+pub(crate) fn access_base(e: &Expr) -> TypeId {
     match &e.kind {
         EK::Member(b, _) | EK::BitField(b, ..) => access_base(b),
         EK::Deref(ptr) => {
@@ -4398,6 +4433,7 @@ pub struct CExec<'a> {
     access_root: Option<(T, T)>,
     /// Earlier accesses to world memory on this path.
     accesses: Vec<Access>,
+    pub(crate) prior: Vec<Prior>,
     /// Value-bit masks of the arguments collected for the call being made.
     pending_masks: Vec<(usize, u64)>,
     /// Hard-float signature of the call whose arguments `event_args` evaluated last.
@@ -5217,6 +5253,7 @@ impl<'a> CExec<'a> {
             subscript: false,
             access_root: None,
             accesses: Vec::new(),
+            prior: Vec::new(),
             pending_masks: Vec::new(),
             pending_fp: Default::default(),
             pending_borrow: Vec::new(),
@@ -5269,6 +5306,40 @@ impl<'a> CExec<'a> {
 
     fn prog(&self) -> &'a Program {
         self.env.prog
+    }
+
+    /// Only unconditional accesses in units known to use GCC's
+    /// strict-aliasing model. No record crosses an opaque call.
+    pub(crate) fn saw_access(&self, ctx: &mut Ctx, prior: Prior) -> bool {
+        let p = self.prog();
+        let current = self
+            .accesses
+            .iter()
+            .filter(|x| {
+                x.guard.is_none()
+                    && x.gcc
+                    && !x.guessed
+                    && x.event == self.events.len()
+                    && Some(x.size) == p.size_of(x.refty)
+            })
+            .filter_map(|x| {
+                Some(Prior {
+                    addr: x.addr,
+                    base: x.base,
+                    ty: x.refty,
+                    off: x.off?,
+                })
+            });
+        let earlier = self.prior.iter().copied().filter(|_| self.events.is_empty());
+        for a in current.chain(earlier) {
+            if (prior.base, prior.ty, prior.off) == (a.base, a.ty, a.off) {
+                let same = ctx.tm.eq(a.addr, prior.addr);
+                if ctx.implied(same) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A structure of type `ty` at `a` (implied by a member access through a pointer) does not
@@ -5812,6 +5883,7 @@ impl<'a> CExec<'a> {
         let p = self.prog();
         self.access_seq += 1;
         let x = Access {
+            event: self.events.len(),
             seq: self.access_seq,
             addr,
             size,
@@ -5824,6 +5896,33 @@ impl<'a> CExec<'a> {
             guessed: self.in_guessed_unit(),
             gcc: self.in_gcc_units(),
         };
+        if x.store
+            && self.events.is_empty()
+            && !self.prior.is_empty()
+            && x.gcc
+            && !x.guessed
+            && self.aliasing() == Aliasing::Compiler
+            && !p.may_alias
+        {
+            for Prior { addr, base, ty, off } in self.prior.clone() {
+                if x.addr == addr || ctx.tm.const_diff(x.addr, addr).is_some() {
+                    continue;
+                }
+                let Some(size) = p.size_of(ty) else { continue };
+                let y = Access {
+                    addr,
+                    base,
+                    refty: ty,
+                    size,
+                    off: Some(off),
+                    store: false,
+                    ..x.clone()
+                };
+                if !types_may_alias(p, &x, &y) {
+                    self.assume_apart(ctx, &x, &y, true)?;
+                }
+            }
+        }
         let earlier = std::mem::take(&mut self.accesses);
         let mut result = Ok(());
         'outer: for (i, y) in earlier.iter().enumerate() {
@@ -11684,6 +11783,7 @@ impl<'a> CExec<'a> {
                 }
             }
         }
+        let seq = self.access_seq;
         for &(e, want) in assume {
             let v = self.eval(ctx, e)?;
             let nz = ctx.tm.nonzero(v);
@@ -11694,6 +11794,10 @@ impl<'a> CExec<'a> {
             if !ctx.tm.is_true(c) && !ctx.pc.contains(&c) {
                 ctx.pc.push(c);
             }
+        }
+        // Induction assumptions are not executed lvalue accesses.
+        if self.access_seq != seq {
+            self.accesses.retain(|a| a.seq <= seq);
         }
         Ok(())
     }

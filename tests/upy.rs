@@ -2530,7 +2530,24 @@ fn verify_minimal(build_dir: &str, work_limit: u64) -> Option<Report> {
 #[test]
 #[ignore = "needs the pinned GCC -Os build in CVERIF_MICROPYTHON"]
 fn micropython_all_functions() {
-    let Some(r) = verify_minimal("build", Options::default().work_limit) else {
+    check_all_functions("build", Options::default().work_limit);
+}
+
+/// Check the complete optimized image as well as the shorter smoke test.
+/// Certifying the parser and compiler needs more work per function.
+#[test]
+#[ignore = "needs the pinned GCC -O2 build in CVERIF_MICROPYTHON"]
+fn micropython_all_optimized_functions() {
+    let work = if cverif::verify::certify_by_default() {
+        1_200_000
+    } else {
+        Options::default().work_limit
+    };
+    check_all_functions("build_O2", work);
+}
+
+fn check_all_functions(build_dir: &str, work_limit: u64) {
+    let Some(r) = verify_minimal(build_dir, work_limit) else {
         return;
     };
     let missing: Vec<_> = r
@@ -2747,4 +2764,111 @@ fn micropython_stripped() {
         named.len()
     );
     assert!(proved >= 290, "{proved} proved with the recovered table");
+}
+
+/// A halfword store through an array member can change the loop count
+/// in a union, including when a separate pointer names the count.
+#[test]
+fn overlay_count() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "overlay_count.c";
+    let original = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    for name in ["named", "anonymous"] {
+        assert_eq!(*status(&original, name), Status::Proved, "{}", describe(&original));
+        assert!(
+            matches!(status(&mutant, name), Status::Mismatch(_)),
+            "{}",
+            describe(&mutant)
+        );
+    }
+}
+
+/// At a cut before ++i, count = UINT_MAX and i = UINT_MAX - 1
+/// leave the loop without computing an address in the array.
+#[test]
+fn header_count() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "header_count.c";
+    let original = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert_eq!(
+        *status(&original, "header_count"),
+        Status::Proved,
+        "{}",
+        describe(&original)
+    );
+    assert!(
+        matches!(status(&mutant, "header_count"), Status::Mismatch(_)),
+        "{}",
+        describe(&mutant)
+    );
+}
+
+/// A cast from unsigned to signed can turn a large positive index into
+/// a small negative offset. No absolute size bound follows from the loop.
+#[test]
+fn signed_index() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "signed_index.c";
+    let original = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    let mutant = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], budget());
+    for name in ["local_count", "field_count"] {
+        assert_eq!(*status(&original, name), Status::Proved, "{}", describe(&original));
+        assert!(
+            matches!(status(&mutant, name), Status::Mismatch(_)),
+            "{}",
+            describe(&mutant)
+        );
+    }
+}
+
+/// GCC compares a walking pointer with an end pointer calculated
+/// from a field. The helper has to evaluate entries[i] on each path.
+#[test]
+fn field_count_in_predicate() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "field_count.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "compact"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "compact"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
+/// A pass over a linked list executes three inlined scans between
+/// two other passes. Each scan can be empty or enter its own loop.
+#[test]
+fn repeated_inline_scans() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "repeated_inline_scans.c";
+    let mut opts = budget();
+    opts.joins = false;
+    // -Os jumps back to the guard. -O2 branches from the test to the body.
+    for opt in ["-Os", "-O2"] {
+        let original = check(&GCC_M4.compile(file, opt), &[file], opts.clone());
+        let mutant = check(&GCC_M4.compile_with(file, opt, "MUTANT=1"), &[file], opts.clone());
+        assert_eq!(
+            *status(&original, "wrapper"),
+            Status::Proved,
+            "{opt}: {}",
+            describe(&original)
+        );
+        assert!(
+            matches!(status(&mutant, "wrapper"), Status::Mismatch(_)),
+            "{opt}: {}",
+            describe(&mutant)
+        );
+    }
 }

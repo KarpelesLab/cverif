@@ -6092,6 +6092,7 @@ fn run_path(ctx: &mut Ctx, job: &Job) -> R<PathResult> {
 
 /// State both sides start a proof segment from, when that is not the function entry.
 struct SegInit {
+    prior: Vec<crate::c::exec::Prior>,
     /// The binary's accesses to its frame are recorded (`Machine::trace`): the start state
     /// has cells whose reads are checked (see `loops::stale_cell_read`).
     trace: bool,
@@ -6472,6 +6473,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             let dyn_out = init.dyns.iter().filter(|d| d.exposed).map(|d| d.obj.base);
             cx.set_escaped(init.exposed.iter().map(|e| e.base).chain(dyn_out).collect());
             cx.set_start_dyns(init.dyns.iter().map(|d| d.obj.clone()).collect());
+            cx.prior.clone_from(&init.prior);
             for (name, args, r) in &init.pures {
                 cx.carry_pure(name, args.clone(), *r);
             }

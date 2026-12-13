@@ -2532,7 +2532,7 @@ fn attempt_dirty(
                 exprs.extend(cuts[j].pred_exprs.iter().map(|(e, w)| (e.clone(), *w, inner)));
             }
             exprs.extend(cuts[j].facts.iter().cloned());
-            exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, inner)));
+            exprs.extend(cuts[j].assumed.iter().map(|(e, _)| (e.clone(), true, inner)));
         }
         // A call can separate two long chains of decisions without
         // an intermediate join. Keep exploring a segment resumed there

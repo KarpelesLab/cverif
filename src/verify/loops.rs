@@ -721,6 +721,9 @@ struct Chains {
     direct_only: bool,
     /// Machine headers for a wrapper with many inlined loops.
     inline_headers: BTreeSet<u32>,
+    /// Inlined helpers with several scans called at the start of a loop.
+    /// Each caller contributes its loop body and exit blocks.
+    helpers: BTreeMap<usize, (usize, usize)>,
     /// Large dispatch with loops in the caller and in an inlined case.
     dispatch: bool,
     /// The guarded dispatch loops of a caller with several nested
@@ -805,6 +808,7 @@ impl Chains {
             range: Code::default(),
             direct_only: false,
             inline_headers: BTreeSet::new(),
+            helpers: BTreeMap::new(),
             dispatch: false,
             guarded_dispatch: BTreeSet::new(),
             enclosing: BTreeMap::new(),
@@ -963,6 +967,7 @@ struct Cut {
     retired: bool,
     /// Conditions on the source's state that hold at this point in every execution without
     /// undefined behaviour (`size_assumption`): assumed at the start of the step, not proved.
+    /// The flag identifies bounds that rely on GCC's strict aliasing rule.
     assumed: Vec<(Expr, bool)>,
     /// World memory is not modified by the loop: both sides keep the write log of the first arrival.
     world_same: bool,
@@ -972,6 +977,8 @@ struct Cut {
     m_epoch: u32,
     /// Stores of an entry-dependent value to the same world cell on both sides.
     /// Each cell is checked at every arrival when the rest of memory is abstracted.
+    history: Vec<Expr>,
+    outside: Vec<Expr>,
     stable_cells: Vec<(T, u8, T)>,
     fail_stable_cells: BTreeSet<usize>,
     /// Cells of world memory (address, size) whose bytes in the binary's memory the relation
@@ -2189,7 +2196,7 @@ fn const_operand(e: &Expr) -> Option<u64> {
 /// Expressions of the function whose value the machine code may keep in a register or a stack
 /// slot across the iterations of a loop: every side-effect-free subexpression that is more than
 /// a variable or a constant, and the address of whatever is read through a pointer.
-fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool, caller: bool) -> Vec<Expr> {
+fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool, caller: bool, scan: bool) -> Vec<Expr> {
     fn simple(p: &Program, e: &Expr) -> bool {
         match &e.kind {
             EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
@@ -2324,6 +2331,23 @@ fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool, caller: bool)
         }
         if exposed {
             for l in c_loops(body) {
+                // Only grouped scans use the initialized element pointer as a candidate.
+                // Extra expressions can displace relations on ordinary guard loops.
+                if scan
+                    && l.inside.contains(&at)
+                    && let Some(&first) = l.cands.first()
+                {
+                    for op in &body.blocks[first].ops {
+                        if let crate::c::ast::OpKind::Init { items, .. } = &op.kind {
+                            for (_, e) in items
+                                .iter()
+                                .filter(|(_, e)| matches!(&e.kind, EK::Addr(_) | EK::PtrAdd(..)))
+                            {
+                                walk(p, e, &mut found);
+                            }
+                        }
+                    }
+                }
                 if l.head != at
                     && l.inside.contains(&at)
                     && let Term::Br(e, ..) = &body.blocks[l.head].term
@@ -3370,6 +3394,7 @@ fn explore_prefix_paths(
     avoid: &[u32],
 ) -> Option<Explored> {
     let mut watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    watch.extend(chains.helpers.values().map(|p| p.1));
     let target = loops[li].cands[0];
     // Also sample straight-line blocks between scans, for a checkpoint
     // before a call shared by several of the paths to later loops.
@@ -3667,6 +3692,81 @@ fn inline_pair(chains: &Chains, l: &CLoop, ex: &Explored, taken: &dyn Fn(usize, 
     })
 }
 
+/// A copied branch may skip the equality test at the original
+/// header. Guess that its fallthrough condition still holds.
+fn cmp_gate(job: &Job, head: u32, pc: u32) -> Option<(u8, u64)> {
+    use crate::thumb::decode::{Cond, DpOp, Op, Operand, decode};
+    let cmp = decode(job.image.read(head, 4)?, head, false)?;
+    let Op::Dp {
+        op: DpOp::Sub,
+        s: true,
+        rd: None,
+        rn: Some(r),
+        src: Operand::Imm { value, .. },
+    } = cmp.op
+    else {
+        return None;
+    };
+    let next = head.checked_add(cmp.len as u32)?;
+    let b = decode(job.image.read(next, 4)?, next, false)?;
+    (matches!(b.op, Op::B { cond: Cond::Ne, .. }) && next.checked_add(b.len as u32)? == pc).then_some((r, value as u64))
+}
+
+fn parent_loop(job: &Job, chains: &Chains, k: usize) -> Option<(usize, usize)> {
+    let (site, prev) = chains.sites.get(k)?.split_last()?;
+    let idx = chains.sites.iter().position(|s| s == prev)?;
+    let block = (idx << CHAIN_SHIFT) | site.block;
+    let (_, body) = chains.body(job.prog, block)?;
+    let l = c_loops(body)
+        .into_iter()
+        .find(|l| l.cands[0] == site.block && l.head != site.block)?;
+    let exit = successors(&body.blocks[l.head].term)
+        .into_iter()
+        .find(|s| !l.inside.contains(s))?;
+    Some((block, (idx << CHAIN_SHIFT) | exit))
+}
+
+/// A conditional jump to the exit can leave the back edge as
+/// fallthrough. Accept that edge if its target dominates the branch.
+fn rotated_headers(job: &Job, chains: &Chains) -> BTreeSet<u32> {
+    let mut h = flow::loop_headers(job.image, chains.range);
+    let Some(g) = flow::successors(job.image, chains.range) else {
+        return h;
+    };
+    for (&from, edges) in &g {
+        if edges.len() != 2 {
+            continue;
+        }
+        for &to in edges {
+            if !matches!(to.wrapping_sub(from), 2 | 4) || !g.iter().any(|(&a, e)| a < from && e.contains(&to)) {
+                continue;
+            }
+            let mut seen = BTreeSet::from([to]);
+            let mut todo = vec![chains.range.start()];
+            while let Some(a) = todo.pop() {
+                if seen.insert(a) {
+                    todo.extend(g.get(&a).into_iter().flatten().copied());
+                }
+            }
+            if !seen.contains(&from) {
+                h.insert(to);
+                if let Some([next]) = g.get(&to).map(|x| x.as_slice())
+                    && let Some([a, b]) = g.get(next).map(|x| x.as_slice())
+                    && (*a < to || *b < to)
+                {
+                    h.remove(&(*a).max(*b));
+                }
+            }
+        }
+    }
+    let snap = h.clone();
+    h.retain(|a| {
+        !g.get(a)
+            .is_some_and(|e| e.len() == 1 && snap.contains(&e[0]) && e[0] == a.wrapping_add(2))
+    });
+    h
+}
+
 /// One cut point per loop of the source, each from its own path prefix (`explore_prefix`):
 /// a block of the loop and an address of the binary that the two sides arrive at with the
 /// same calls made (`best_pair`).  A loop no prefix reaches twice gets none and has to be
@@ -3718,6 +3818,7 @@ fn prefix_plan(
     // An innermost loop inside another gets its cut point when a path of the attempt goes
     // round it (see `Lazy`), and looking for a prefix that does is costly where there are
     // many (an interpreter's loops decoding the operands of its opcodes).
+
     let lazy =
         |l: &CLoop| lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l));
     for li in 0..loops.len() {
@@ -3733,6 +3834,12 @@ fn prefix_plan(
         ctx.check_deadline().ok()?;
         let l = &loops[li];
 
+        if !found.is_empty()
+            && lazy_ok(job, chains)
+            && (chains.helpers.contains_key(&cut_chain(l.head)) || chains.helpers.values().any(|c| c.0 == l.cands[0]))
+        {
+            continue;
+        }
         if lazy(l) {
             continue;
         }
@@ -3805,11 +3912,11 @@ fn prefix_plan(
             pair.block = l.cands[1];
         }
 
-        if !chains.call_copies.is_empty()
+        if (!chains.call_copies.is_empty() || !chains.helpers.is_empty())
             && !l.innermost(loops)
             && let Some(c) =
                 ex.c.windows(2)
-                    .find(|c| c[1].nev > c[0].nev && whole.contains(&c[0].block))
+                    .find(|c| c[1].nev > c[0].nev && cands.contains(&c[0].block))
             && let Some(m) = ex.m.windows(2).find(|m| m[0].nev == c[0].nev && m[1].nev > m[0].nev)
         {
             pair = Pair {
@@ -3818,6 +3925,19 @@ fn prefix_plan(
                 lead: 1,
                 ..pair
             };
+        }
+        if !chains.helpers.is_empty() {
+            if l.cands.len() == 2 && ex.m.len() == 2 && ex.m[0].pc == ex.m[1].pc {
+                pair.block = l.head;
+            } else if let Some(last) = ex.m.last()
+                && peeled_store(&ex, l.cands[0], last.pc)
+            {
+                pair.block = l.cands[0];
+                pair.pc = last.pc;
+                pair.lead = 2;
+            } else if pair.block == l.head && size_assumption(job, chains, l).is_some() {
+                pair.block = l.cands[0];
+            }
         }
         found.push((key, li, pair, ex, state));
     }
@@ -3900,8 +4020,59 @@ fn prefix_plan(
                         .map(|&p| (cuts.len(), k, p)),
                 );
             }
-            more.exs.push((*li, ex));
+            let mut cut = cut;
+            if let Some(a) = size_assumption(job, chains, &loops[*li]) {
+                cut.assumed.push(a);
+            }
             cuts.push(cut);
+            if !chains.helpers.is_empty() {
+                let mut extra = vec![];
+                let l = &loops[*li];
+                for &(_, b) in chains.helpers.values() {
+                    if !cuts.iter().any(|c| c.c_block == b)
+                        && let Some(c) = ex.c.iter().find(|c| c.block == b)
+                        && let Some(m) = ex.m.iter().rev().find(|m| m.nev == c.nev)
+                        && !cuts.iter().any(|x| x.m_pc == m.pc)
+                    {
+                        extra.push((b, m.pc))
+                    }
+                }
+                for inner in loops.iter().filter(|i| i.head != l.head && l.inside.contains(&i.head)) {
+                    if let Some(i) = ex.c.iter().position(|c| c.block == inner.head)
+                        && let Some(next) = ex.c.get(i + 1)
+                        && !inner.inside.contains(&next.block)
+                        && l.inside.contains(&next.block)
+                        && let Some(last) = ex.m.last()
+                        && let Some(m) = ex.m.iter().rev().nth(1)
+                        && last.pc < pair.pc
+                        && m.pc > pair.pc
+                        && m.nev == next.nev
+                        && extra.is_empty()
+                    {
+                        extra.push((next.block, m.pc))
+                    }
+                }
+                for inner in loops.iter().filter(|i| i.head != l.head && l.inside.contains(&i.head)) {
+                    if inner.cands.len() == 2
+                        && let Some(c) =
+                            ex.c.windows(2)
+                                .find(|c| c[0].block == inner.head && c[1].nev > c[0].nev)
+                        && let Some(m) = ex
+                            .m
+                            .iter()
+                            .find(|m| m.nev == c[0].nev && flow::loop_headers(job.image, chains.range).contains(&m.pc))
+                    {
+                        extra.push((inner.head, m.pc));
+                    }
+                }
+                for (b, pc) in extra {
+                    if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), Pair { block: b, pc, ..*pair }, &[])
+                    {
+                        cuts.push(cut);
+                    }
+                }
+            }
+            more.exs.push((*li, ex));
         }
     }
     (!cuts.is_empty()).then_some((cuts, more))
@@ -4513,14 +4684,78 @@ fn build_cut_in(
         ),
         None => (None, None),
     };
-    let mut found = value_exprs(p, body, c_block & BLOCK_MASK, !exposed.is_empty(), false);
+    let mut found = value_exprs(
+        p,
+        body,
+        c_block & BLOCK_MASK,
+        !exposed.is_empty(),
+        false,
+        !chains.helpers.is_empty(),
+    );
     found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
+    let mut history = Vec::new();
+    // An allocator may set two table pointers from one allocation.
+    // Recover the element count kept by the binary as their distance.
+    // Guess both rounded quotients so the relation captures alignment.
+    if !chains.helpers.is_empty() && !c1.mem.world.is_empty() && frames.len() > 1 && !exposed.is_empty() {
+        let terms: Vec<_> = found
+            .iter()
+            .filter(|e| p.is_ptr(e.ty) && matches!(&e.kind, EK::Load(x) if matches!(x.kind,EK::Member(..))))
+            .filter_map(|e| Some((e.clone(), value_of(ctx, job, &inner, &c1.mem, e)?)))
+            .collect();
+        'diff: for (e, t) in &terms {
+            let Node::Sum(ts, 0) = ctx.tm.node(*t).clone() else {
+                continue;
+            };
+            if ts.len() != 2 {
+                continue;
+            }
+            for &(m, k) in ts.iter() {
+                if !matches!(k, 2 | 4 | 8) || !mv1.contains(&m) {
+                    continue;
+                }
+                let Some((a, base)) = terms.iter().find(|(_, a)| ts.contains(&(*a, 1))) else {
+                    continue;
+                };
+                let at = |t| {
+                    c1.mem
+                        .world
+                        .iter()
+                        .rev()
+                        .take(12)
+                        .find(|w| w.size == 4 && w.guard.is_none() && w.havoc.is_none() && w.val == t)
+                        .map(|w| w.addr)
+                };
+                let (Some(_), Some(_)) = (at(*t), at(*base)) else {
+                    continue;
+                };
+                let (EK::Load(v), EK::Load(w)) = (&e.kind, &a.kind) else {
+                    continue;
+                };
+                history.extend([v.as_ref().clone(), w.as_ref().clone()]);
+
+                let int = |kind| {
+                    Box::new(Expr {
+                        kind,
+                        ty: crate::c::ast::UINT,
+                        loc: e.loc,
+                    })
+                };
+                let d = int(EK::Bin(BinOp::Sub, Box::new(e.clone()), Box::new(a.clone())));
+                let shift = int(EK::Const(k.trailing_zeros() as u64));
+                found.push(*int(EK::Bin(BinOp::Shr, d.clone(), shift.clone())));
+                let up = int(EK::Bin(BinOp::Add, d, int(EK::Const(k - 1))));
+                found.push(*int(EK::Bin(BinOp::Shr, up, shift)));
+                break 'diff;
+            }
+        }
+    }
     let caller_begin = found.len();
     if chains.nested_scans() && frames.len() > 2 {
         let caller = &frames[frames.len() - 2];
         let at = chains.sites[cut_chain(c_block)].last()?.block;
         let b = p.funcs[caller.fid as usize].body.as_ref()?;
-        let mut rest = value_exprs(p, b, at, true, true);
+        let mut rest = value_exprs(p, b, at, true, true, false);
         rest.retain(|e| {
             matches!(
                 e.kind,
@@ -6073,6 +6308,27 @@ fn build_cut_in(
                 }
             }
         }
+        if !chains.helpers.is_empty()
+            && w == 32
+            && matches!(l.place, Place::Reg(_))
+            && let Node::Sum(ts, 0) = ctx.tm.node(mv1[i]).clone()
+            && ts.len() == 2
+            && let Some(&(t, a)) = ts.iter().find(|&&(_, a)| matches!(a, 2 | 4 | 8))
+            && let Some(&(b, _)) = ts.iter().find(|&&(_, a)| a == 1)
+            && let Some(j) = ev1.iter().position(|&x| x == Some(t))
+            && let Some(k) = ev1
+                .iter()
+                .enumerate()
+                .position(|(k, &x)| x == Some(b) && matches!(exprs[k].kind, EK::Load(..)))
+            && !l
+                .cands
+                .iter()
+                .any(|c| matches!(c,Cand::LinE(_,s,Some((Base::Expr(_),_)),_) if *s==a))
+        {
+            let d = ctx.tm.konst(32, 0);
+
+            l.cands.push(Cand::LinE(j, a, Some((Base::Expr(k), false)), d));
+        }
         if w == 32
             && ctx.tm.as_const(mv1[i]).is_none()
             && !l.cands.iter().any(|c| matches!(c, Cand::LinE(..)))
@@ -6182,6 +6438,42 @@ fn build_cut_in(
         }
         _ => Vec::new(),
     };
+    let family = chains.helpers.contains_key(&cut_chain(c_block));
+    let root = family || chains.helpers.values().any(|x| x.0 == c_block);
+    if root {
+        for (j, l) in c_locs.iter().enumerate() {
+            let Place::Mem { base, off, size: 4 } = l.place else {
+                continue;
+            };
+            if exposed.iter().any(|x| x.base == base) {
+                let zero = ctx.tm.konst(32, 0);
+                let equal = ctx.tm.eq(cv1[j], zero);
+                if ex.known.contains(&equal) || ctx.tm.is_true(equal) {
+                    vfacts.push(VFact::AtMost(VRef::C(j), 0));
+                }
+            }
+            if family
+                && off == 0
+                && let Some(&(k, i)) = named.get(&base)
+                && k == frames.len() - 1
+                && matches!(
+                    p.ty(p.funcs[frames[k].fid as usize].locals[i].ty),
+                    Type::Int { signed: true, .. }
+                )
+            {
+                vfacts.push(VFact::AtMost(VRef::C(j), 0x7fff_ffff));
+                for (n, &m) in mv1.iter().enumerate().take(15) {
+                    if ctx.tm.width(m) == 32
+                        && ctx.tm.as_const(m).is_none()
+                        && ctx.tm.ubound(m, 0) <= 0xffff
+                        && ctx.tm.const_diff(m, cv1[j]) == Some(1)
+                    {
+                        vfacts.push(VFact::Ult(VRef::C(j), VRef::M(n)));
+                    }
+                }
+            }
+        }
+    }
     // A loop walks up to a member of an object, possibly an exposed
     // local passed to a callee. The binary can compare for equality at
     // the head. Guess i <= bound when we see the index increase by one
@@ -6567,7 +6859,77 @@ fn build_cut_in(
             }
         }
     }
-    let cut = Cut {
+    let mut outside = Vec::new();
+    let mut inherited = Vec::new();
+    if family {
+        let mut seen = BTreeSet::new();
+        for e in exprs.iter() {
+            if let EK::Load(x) = &e.kind
+                && let EK::Member(v, k) = &x.kind
+                && let EK::Deref(a) = &v.kind
+                && let EK::Load(t) = &a.kind
+                && let EK::Local(j) = t.kind
+                && (j as usize) < p.funcs[inner.fid as usize].nparams
+                && p.size_of(x.ty).is_some_and(|n| n >= 2)
+                && seen.insert((j, *k))
+            {
+                outside.push(x.as_ref().clone());
+            }
+        }
+        // Keep a checked copy of the enclosing guard while the
+        // inner loop runs. An end pointer that uses a nested member
+        // also needs evidence of the earlier reads along that path.
+        let outer = c_loops(body).into_iter().find(|l| {
+            l.inside.contains(&(c_block & BLOCK_MASK))
+                && l.cands[0] != (c_block & BLOCK_MASK)
+                && l.head != (c_block & BLOCK_MASK)
+        });
+        let child = outer.is_some();
+        if let Some(outer) = outer
+            && let Term::Br(e, yes, _) = &body.blocks[outer.head].term
+        {
+            let mut facts = Vec::new();
+            if pure_conditions(p, e, outer.inside.contains(yes), &mut facts) {
+                inherited = facts;
+            }
+        }
+        let loops = c_loops(body);
+        if child
+            || loops
+                .iter()
+                .any(|l| l.cands[0] == (c_block & BLOCK_MASK) && !l.innermost(&loops))
+        {
+            for c in m_locs.iter().flat_map(|l| &l.cands) {
+                let &Cand::LinE(j, _, Some((Base::Expr(k), false)), _) = c else {
+                    continue;
+                };
+                for n in [j, k] {
+                    if n == k && !child {
+                        continue;
+                    }
+                    let mut e = &exprs[n];
+                    while let EK::Cast(x) = &e.kind {
+                        e = x
+                    }
+                    let mut path = Vec::new();
+                    while let EK::Load(x) = &e.kind
+                        && let EK::Member(v, _) = &x.kind
+                        && let EK::Deref(a) = &v.kind
+                    {
+                        path.push(x.as_ref().clone());
+                        e = a;
+                    }
+                    if path.len() > 1 {
+                        outside.extend(path.iter().cloned());
+                        history.extend(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut cut = Cut {
+        outside,
+        history,
         id,
         c_block,
         frames: frames.clone(),
@@ -6631,6 +6993,8 @@ fn build_cut_in(
         ct_seen: crate::ct::Secrets::default(),
         ct_start: crate::ct::Secrets::default(),
     };
+    cut.facts
+        .extend(inherited.into_iter().map(|(e, w)| (e, w, frames.len() - 1)));
     if job.joins && ctx.seg == 0 && cut_chain(c_block) != 0 {
         let mut entries = chains.entry_cuts.borrow_mut();
         if let Some(old) = entries.iter_mut().find(|c| c.c_block == c_block && c.m_pc == m_pc) {
@@ -7819,6 +8183,52 @@ fn held_addr(ctx: &Ctx, job: &Job, t: T) -> bool {
     true
 }
 
+/// Candidate disjointness facts to simplify field expressions.
+/// The address uses the raw world snapshot on both sides of the
+/// induction. If dereferencing through an exposed object yields a
+/// different address, the fact only applies to this raw term. Loads
+/// through the actual pointer still consider every exposed object.
+fn holds_outside(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Option<Vec<(usize, T, T)>> {
+    let mut out = Vec::new();
+    if cut.outside.is_empty() {
+        return Some(out);
+    }
+    let mut raw = mem.clone();
+    raw.exposed.clear();
+    for (i, e) in cut.outside.iter().enumerate() {
+        let a = Expr {
+            kind: EK::Addr(Box::new(e.clone())),
+            ty: crate::c::ast::UINT,
+            loc: e.loc,
+        };
+        let addr = value_of(ctx, job, cut.frames.last()?, &raw, &a)?;
+        for e in &cut.exposed {
+            let off = ctx.tm.sub(addr, e.base);
+            let size = ctx.tm.konst(32, e.size as u64);
+            let inside = ctx.tm.ult(off, size);
+            out.push((i, addr, ctx.tm.not(inside)));
+        }
+    }
+    Some(out)
+}
+
+/// Accesses made earlier on the path. A guess made from a field
+/// expression still needs the matching access at every arrival.
+fn prior_accesses(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Option<Vec<crate::c::exec::Prior>> {
+    use crate::c::exec::Prior;
+    let mut prior = Vec::new();
+    for e in &cut.history {
+        let a = Expr {
+            kind: EK::Addr(Box::new(e.clone())),
+            ty: crate::c::ast::UINT,
+            loc: e.loc,
+        };
+        let addr = value_of(ctx, job, cut.frames.last()?, mem, &a)?;
+        prior.push(Prior::member(job.prog, e, addr)?);
+    }
+    Some(prior)
+}
+
 /// Both sides arrived at the cut point: check every fact of the relation in the state reached.
 fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     let dyns = arrive_dyns(ctx, job, cut, end)?;
@@ -7915,6 +8325,22 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         .iter()
         .map(|l| c_read(ctx, job, &end.cx.mem, l.place))
         .collect();
+    if !cut.outside.is_empty() {
+        for (i, _, out) in holds_outside(ctx, job, cut, &end.cx.mem).ok_or_else(|| fail("prior field"))? {
+            let one = ctx.tm.konst(1, 1);
+            if !ctx.implied(out) && !holds(ctx, out, one) {
+                cut.outside.remove(i);
+                cut.grew = true;
+                return Ok(());
+            }
+            ctx.pc.push(out);
+        }
+    }
+    for prior in prior_accesses(ctx, job, cut, &end.cx.mem).ok_or_else(|| fail("prior field address"))? {
+        if !end.cx.saw_access(ctx, prior) {
+            return Err(fail("no matching prior access at the loop head"));
+        }
+    }
     note_pointed(ctx, job, cut, end, &cvals);
     let evals = expr_values(ctx, job, cut, &end.cx.mem);
     // Locations thought constant that moved by a constant instead: (location, old value, change).
@@ -8886,6 +9312,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             ctx.pc.push(f);
         }
     }
+    ctx.model_used |= cut.assumed.iter().any(|(_, gcc)| *gcc);
     let fresh_epoch = fresh_epoch(cut);
     let mut c_mem = Mem::default();
     let mut m_mem = Mem::default();
@@ -9041,7 +9468,20 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             old: old.clone(),
         });
     }
+    // Only simplify the expression reads with these checked facts.
+    // Keep them among the assumptions of the step as well.
+    let pc0 = ctx.pc.len();
+    if !cut.outside.is_empty() {
+        for (_, _, out) in holds_outside(ctx, job, cut, &c_mem)? {
+            also.push(out);
+            ctx.pc.push(out);
+        }
+    }
+    let prior = prior_accesses(ctx, job, cut, &c_mem);
     let evals = expr_values(ctx, job, cut, &c_mem);
+
+    ctx.pc.truncate(pc0);
+    let prior = prior?;
     let mut regs = [ctx.tm.konst(32, 0); 16];
     let mut fregs = [ctx.tm.konst(32, 0); 32];
     let mut mvals = Vec::with_capacity(cut.m_locs.len());
@@ -9161,6 +9601,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
         }
     }
     Some(SegInit {
+        prior,
         trace: !cut.stale_mem.is_empty(),
         c_block: cut.c_block,
         c_mem,
@@ -9454,6 +9895,10 @@ impl Lazy {
         ctx.decisions = saved[..at].to_vec();
         ctx.limits.max_depth = at;
         ctx.restart(pre);
+        let gate = init
+            .filter(|s| !chains.helpers.is_empty() && s.c_block == block && via > pc && s.m_pc < pc)
+            .and_then(|s| cmp_gate(job, s.m_pc, pc));
+        let every = every && gate.is_none();
         let incoming = [(pc, vec![via])];
         let ctl = SegCtl {
             chains: &chains.sites,
@@ -9529,6 +9974,29 @@ impl Lazy {
         // that cut point did; so does the target of a jump back, a loop head of the binary's.)
         if old.is_empty() && !every {
             cut.m_from = vec![via];
+        }
+        if let Some((reg, val)) = gate
+            && let Some(sibling) = cuts
+                .iter()
+                .find(|c| c.c_block == block && Some(c.m_pc) == init.map(|s| s.m_pc))
+            && sibling
+                .m_locs
+                .iter()
+                .map(|l| l.place)
+                .eq(cut.m_locs.iter().map(|l| l.place))
+            && sibling
+                .c_locs
+                .iter()
+                .map(|l| l.place)
+                .eq(cut.c_locs.iter().map(|l| l.place))
+            && sibling.dyns.is_empty()
+        {
+            cut.exprs = sibling.exprs.clone();
+            cut.caller_begin = sibling.caller_begin;
+            cut.m_locs.clone_from(&sibling.m_locs);
+            if let Some(i) = cut.m_locs.iter().position(|l| l.place == Place::Reg(reg)) {
+                cut.vfacts.push(VFact::Low(VRef::M(i), u32::MAX as u64, val));
+            }
         }
         // (What the binary knows of the next characters at the copy, as guesses: see
         // `deref_facts`.)
@@ -9669,6 +10137,23 @@ impl Lazy {
             .flatten()
             .copied()
             .collect();
+        let mut extra = extra;
+        // One prefix can traverse several scans. Sample all their
+        // source bodies and the binary headers in traversal order.
+        let mut family = Vec::new();
+        let mut headers = BTreeSet::new();
+        if let Some(&(parent, _)) = chains.helpers.get(&cut_chain(block))
+            && let Some((_, body)) = chains.body(job.prog, block)
+            && let nested = c_loops(body)
+            && nested.len() >= 3
+        {
+            family.push(parent);
+            family.extend(nested.iter().map(|l| (block & !BLOCK_MASK) | l.cands[0]));
+            watch.extend(family.iter().copied());
+            headers = rotated_headers(job, chains);
+
+            extra.extend(headers.iter().copied());
+        }
         watch.extend(outer);
         let mut used = block;
         for stop in stops {
@@ -9780,6 +10265,42 @@ impl Lazy {
         // the inner one. Cutting it alone hides the outer loop from
         // uncut_loops. Match both bodies to distinct machine headers,
         // in order, and prove the two steps in the same attempt.
+        let mut original = original;
+        let mut more = Vec::new();
+        if !family.is_empty() {
+            let mut pcs = Vec::new();
+            let mut bs = Vec::new();
+            for m in &ex.m {
+                if headers.contains(&m.pc) && !pcs.contains(&m.pc) {
+                    pcs.push(m.pc)
+                }
+            }
+            for c in &ex.c {
+                if family.contains(&c.block) && !bs.contains(&c.block) {
+                    bs.push(c.block)
+                }
+            }
+
+            for (b, pc) in bs.into_iter().zip(pcs) {
+                if b != block && cut_chain(b) == cut_chain(block) && innermost(job, chains, l) {
+                    continue;
+                }
+                if b == block {
+                    original.block = b;
+                    original.pc = pc;
+                } else if !cuts.iter().chain(&self.cuts).any(|c| c.c_block == b) {
+                    more.push((b, pc));
+                }
+            }
+        } else if !chains.helpers.is_empty()
+            && cut_chain(block) != 0
+            && l.cands.len() > 2
+            && ex.back.len() == 1
+            && same_calls(&ex, block, ex.back[0])
+        {
+            original.block = block;
+            original.pc = ex.back[0];
+        }
         let enclosing = outer.and_then(|parent| {
             if let Some(p) = call(parent) {
                 return build_cut(ctx, job, chains, &ex, cuts.len() + self.cuts.len() + 1, p, &[]);
@@ -9919,9 +10440,7 @@ impl Lazy {
         // pointers where the source compares `i < n`).  It holds at every point of the loop
         // in an execution without undefined behaviour, so assuming it is sound wherever the
         // cut block is in the loop, which every pairing made here has.
-        let size = chains
-            .body(job.prog, l.head)
-            .and_then(|(_, body)| size_assumption(job.prog, body, &l.local()));
+        let size = size_assumption(job, chains, l);
         let sized = |mut c: Cut| {
             if let Some(a) = &size
                 && l.inside.contains(&c.c_block)
@@ -10102,6 +10621,22 @@ impl Lazy {
                 chains.alternates.borrow_mut().insert(0, (ctx.seg, sized(c)));
             }
         }
+        let mut cut = cut;
+        for (b, pc) in more {
+            if let Some(cut) = build_cut(
+                ctx,
+                job,
+                chains,
+                &ex,
+                cuts.len() + self.cuts.len(),
+                Pair { block: b, pc, ..pair },
+                &[],
+            ) {
+                self.blocks.push(b);
+                self.cuts.push(cut);
+            }
+        }
+        cut.id = cuts.len() + self.cuts.len();
         self.blocks.push(block);
         // A loop watched at its body may be cut at its test. Defer a
         // path that returns to that test too, even if it leaves the loop
@@ -10110,8 +10645,74 @@ impl Lazy {
         if cut.c_block != block {
             self.blocks.push(cut.c_block);
         }
-        self.cuts.push(cut);
-        if let Some(c) = enclosing {
+        // A duplicated test after the inner loop can reuse that
+        // loop's base, count and end registers. Try those relations
+        // on the second copy, checking all arrivals as usual.
+        if !family.is_empty()
+            && let Some(other) = ex.m.iter().find(|s| {
+                s.pc > pc.saturating_add(6)
+                    && job.image.read(pc, 6).is_some()
+                    && job.image.read(pc, 6) == job.image.read(s.pc, 6)
+            })
+        {
+            let mut dup = cut.clone();
+            dup.id = cuts.len() + self.cuts.len() + 1;
+            dup.m_pc = other.pc;
+            if let Some(child) = self
+                .cuts
+                .iter()
+                .find(|c| l.inside.contains(&c.c_block) && c.c_block != block)
+            {
+                let delta = dup.exprs.len();
+                let found = std::rc::Rc::make_mut(&mut dup.exprs);
+                found.extend(child.exprs.iter().cloned());
+                dup.caller_begin = found.len();
+                let d = ctx.tm.konst(32, 0);
+                for (i, loc) in child.m_locs.iter().enumerate().take(15) {
+                    if !matches!(loc.place, Place::Reg(_)) || i >= dup.m_locs.len() || loc.place != dup.m_locs[i].place
+                    {
+                        continue;
+                    }
+                    for c in &loc.cands {
+                        if let &Cand::LinE(j, k, Some((Base::Expr(base), false)), off) = c
+                            && off == d
+                            && matches!(k, 2 | 4 | 8)
+                            && child.m_locs.iter().any(|l| {
+                                matches!(l.place, Place::Reg(_))
+                                    && l.cands.iter().any(|c| matches!(c,Cand::Val(x,View::Same) if *x==base))
+                            })
+                        {
+                            dup.m_locs[i].cands.push(Cand::LinE(
+                                j + delta,
+                                k,
+                                Some((Base::Expr(base + delta), false)),
+                                off,
+                            ));
+                            for (r, v) in child.m_locs.iter().enumerate().take(15) {
+                                if !matches!(v.place, Place::Reg(_))
+                                    || r >= dup.m_locs.len()
+                                    || v.place != dup.m_locs[r].place
+                                {
+                                    continue;
+                                }
+                                if v.cands.iter().any(|c| matches!(c,Cand::Val(x,View::Same) if *x==base)) {
+                                    dup.m_locs[r].cands.push(Cand::Val(base + delta, View::Same));
+                                }
+                                if v.cands.iter().any(|c| matches!(c,Cand::Val(x,View::Same) if *x==j)) {
+                                    dup.vfacts.push(VFact::NonZero(VRef::M(r)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.cuts.push(cut);
+            self.cuts.push(dup);
+        } else {
+            self.cuts.push(cut);
+        }
+        if let Some(mut c) = enclosing {
+            c.id = cuts.len() + self.cuts.len();
             self.blocks.push(c.c_block);
             self.cuts.push(c);
         }
@@ -10527,6 +11128,7 @@ fn attempt(
     chains.dyn_ok.set(true);
     let limit = ctx.work_limit;
     let mut r = attempt_in(ctx, job, chains, pre, cuts, depth, &mut step);
+
     ctx.work_limit = limit;
     chains.dyn_ok.set(false);
     // Once more where a path failed with the source stopped at the block of a cut point whose
@@ -11019,6 +11621,7 @@ fn rounds(
                 show_cut(ctx, c);
             }
         }
+
         let mut lazy = Lazy {
             revive: revive.clone(),
             ..Lazy::default()
@@ -11099,7 +11702,7 @@ fn rounds(
                 }
                 exprs.extend(cuts[j].facts.iter().cloned());
                 let inner = cuts[j].frames.len() - 1;
-                exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, inner)));
+                exprs.extend(cuts[j].assumed.iter().map(|(e, _)| (e.clone(), true, inner)));
             }
             // Entering a later loop from the step also runs its peeled first iteration.
             // On the back edge of that loop the two sides advance one iteration together.
@@ -11120,6 +11723,7 @@ fn rounds(
                 .collect();
             ctx.decisions.clear();
             let mut n = 0;
+
             let segment_work = ctx.work();
             loop {
                 ctx.restart(pre);
@@ -11894,11 +12498,136 @@ fn rounds(
     Err(Stop::Truncated("the loop relation did not stabilise".into()))
 }
 
+/// A read of an unsigned count through a pointer parameter, such as
+/// p->table.count. The pointer must not change, and the stores of the
+/// body must be disjoint from that field (checked in size_assumption).
+/// Rely on type-based disjointness only for known strict GCC builds,
+/// with neither unions along the access path nor may_alias types.
+fn count_field(job: &Job, frames: &[Frame], e: &Expr) -> Option<u32> {
+    let p = job.prog;
+    if job.env.aliasing != crate::c::exec::Aliasing::Compiler
+        || p.may_alias
+        || p.strict_aliasing_off
+        || !matches!(
+            p.ty(e.ty),
+            Type::Int {
+                signed: false,
+                size: 4,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    for frame in frames {
+        let fid = frame.fid as usize;
+        let u = p
+            .func_def_unit
+            .get(fid)
+            .copied()
+            .flatten()
+            .or_else(|| p.func_unit.get(fid).copied())? as usize;
+        if !p.unit_gcc_aliasing.get(u).copied().unwrap_or(false)
+            || p.unit_aliasing_guessed.get(u).copied().unwrap_or(false)
+        {
+            return None;
+        }
+    }
+    let EK::Load(x) = &e.kind else { return None };
+    let mut v = x.as_ref();
+    while let EK::Member(base, _) = &v.kind {
+        let Type::Record(r) = p.ty(base.ty) else { return None };
+        if p.records[*r as usize].is_union
+            || p.records[*r as usize].anon.iter().any(|a| a.union)
+            || p.is_volatile(v.ty)
+            || p.is_atomic(v.ty)
+        {
+            return None;
+        }
+        v = base;
+    }
+    let EK::Deref(addr) = &v.kind else { return None };
+    let EK::Load(ptr) = &addr.kind else { return None };
+    let EK::Local(id) = ptr.kind else { return None };
+    let f = &p.funcs[frames.last()?.fid as usize];
+    ((id as usize) < f.nparams
+        && !p.is_volatile(ptr.ty)
+        && !p.is_atomic(ptr.ty)
+        && !p.is_volatile(v.ty)
+        && !p.is_atomic(v.ty))
+    .then_some(id)
+}
+
+/// An inline predicate whose return expression always computes p[i].
+/// Only a direct, followed call and an unmodified 32-bit unsigned
+/// parameter count. Conditional operands need not evaluate their index.
+fn predicate_stride(job: &Job, callee: &Expr, args: &[Expr], index: u32) -> Option<u32> {
+    use crate::c::ast::OpKind;
+    let EK::Addr(x) = &callee.kind else { return None };
+    let EK::Func(fid) = x.kind else { return None };
+    let p = job.prog;
+    let f = &p.funcs[fid as usize];
+    if !f.is_static || f.opaque || job.opaque[fid as usize] || f.unsupported.is_some() {
+        return None;
+    }
+    let first = f.body.as_ref()?.blocks.first()?;
+    let Term::Ret(Some(ret)) = &first.term else { return None };
+    fn pure(p: &Program, e: &Expr) -> bool {
+        match &e.kind {
+            EK::Const(_) | EK::Local(_) => true,
+            EK::Load(x) => !p.is_volatile(x.ty) && !p.is_atomic(x.ty) && pure(p, x),
+            EK::Member(..)
+            | EK::Deref(_)
+            | EK::Cast(_)
+            | EK::LogNot(_)
+            | EK::Bin(..)
+            | EK::PtrAdd(..)
+            | EK::LogAnd(..)
+            | EK::LogOr(..) => e.children().into_iter().all(|x| pure(p, x)),
+            _ => false,
+        }
+    }
+    if !pure(p, ret)
+        || first
+            .ops
+            .iter()
+            .any(|op| !matches!(&op.kind, OpKind::Eval(e) if pure(p,e)))
+    {
+        return None;
+    }
+    fn size(e: &Expr, j: u32) -> Option<u32> {
+        match &e.kind {
+            EK::PtrAdd(_, i, z) if matches!(&i.kind, EK::Load(x) if matches!(x.kind, EK::Local(k) if k == j)) => {
+                Some(*z)
+            }
+            EK::LogAnd(x, _) | EK::LogOr(x, _) => size(x, j),
+            _ => e.children().into_iter().find_map(|x| size(x, j)),
+        }
+    }
+    args.iter().take(f.nparams).enumerate().find_map(|(j, a)| {
+        if matches!(&a.kind, EK::Load(x) if matches!(x.kind, EK::Local(k) if k == index))
+            && matches!(
+                p.ty(f.locals[j].ty),
+                Type::Int {
+                    signed: false,
+                    size: 4,
+                    ..
+                }
+            )
+        {
+            size(ret, j as u32)
+        } else {
+            None
+        }
+    })
+}
+
 /// What the size limit of objects says about a counted loop, as a condition on the source's
 /// state that holds at every point of the loop in an execution without undefined behaviour.
 ///
 /// The loop must be `while (i < n) { ... }` with `i` and `n` unsigned 32-bit locals, not volatile, whose
-/// address is never taken, a body without calls in which `n` is not assigned and in which
+/// address is never taken, or an invariant count field (see `count_field`). In the body,
+/// calls other than pure index predicates (see `predicate_stride`) are excluded, `n` cannot change, and
 /// every way round (the body may branch, but no block of it leaves the loop and none goes round
 /// a loop of its own) increments `i` by one exactly once and computes some `p + i` with
 /// elements of `size` bytes (the least such size of all the ways is the one used).  Then,
@@ -11921,12 +12650,16 @@ fn rounds(
 /// `i + offset` or `offset - i` through an unchanged pointer also gives a
 /// bound. The remaining iterations access distinct elements in one object,
 /// so `(n - i) * size` must fit even when `n * size` need not fit.
-fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> {
+fn size_assumption(job: &Job, chains: &Chains, l: &CLoop) -> Option<(Expr, bool)> {
     use crate::c::ast::OpKind;
+    let p = job.prog;
+    let (_, body) = chains.body(p, l.head)?;
+    let frames = chains.frames.get(cut_chain(l.head))?;
+    let l = &l.local();
     let Term::Br(cond, t, e) = &body.blocks[l.head].term else {
         return None;
     };
-    if !l.inside.contains(t) || l.inside.contains(e) {
+    if (l.head != 0 && l.inside.contains(&0)) || !l.inside.contains(t) || l.inside.contains(e) {
         return None;
     }
     let EK::Bin(BinOp::Lt, a, b) = &cond.kind else {
@@ -11934,14 +12667,25 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     };
     let local = |x: &Expr| match &x.kind {
         EK::Load(v) => match v.kind {
-            EK::Local(i) if p.bits(x.ty) == 32 && !p.is_signed(x.ty) && !p.is_volatile(x.ty) => Some(i),
+            EK::Local(i)
+                if p.is_integer(x.ty)
+                    && p.bits(x.ty) == 32
+                    && !p.is_signed(x.ty)
+                    && !p.is_volatile(v.ty)
+                    && !p.is_atomic(v.ty) =>
+            {
+                Some(i)
+            }
             _ => None,
         },
         _ => None,
     };
-    let (i, n) = (local(a)?, local(b)?);
+    let i = local(a)?;
+    let n = local(b).or_else(|| count_field(job, frames, b))?;
+    let field = local(b).is_none();
     // Everything evaluated in the loop, and what the rest of the function does with `i` and `n`.
     struct Seen {
+        field: bool,
         i: u32,
         n: u32,
         bad: bool,
@@ -11950,9 +12694,12 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         /// The element size of a `p[i]` accessed whole (read or written), not only computed.
         dsize: Option<u32>,
     }
-    fn walk(p: &Program, e: &Expr, always: bool, in_loop: bool, s: &mut Seen) {
+    fn walk(job: &Job, e: &Expr, always: bool, in_loop: bool, s: &mut Seen) {
+        let p = job.prog;
         let is = |x: &Expr, v: u32| matches!(x.kind, EK::Local(w) if w == v);
         // (`p[i]` as an lvalue: the element itself, of `size` bytes, at `p + i`)
+        // Casting to signed can turn a large positive index into
+        // a small negative displacement from an interior pointer.
         let element = |x: &Expr, s: &Seen| -> Option<u32> {
             let EK::Deref(a) = &x.kind else { return None };
             let EK::PtrAdd(_, idx, size) = &a.kind else {
@@ -11960,7 +12707,14 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
             };
             let mut y: &Expr = idx;
             while let EK::Cast(z) = &y.kind {
-                if p.bits(y.ty) != 32 {
+                if !matches!(
+                    p.ty(p.unqual(y.ty)),
+                    Type::Int {
+                        size: 4,
+                        signed: false,
+                        ..
+                    }
+                ) {
                     return None;
                 }
                 y = z;
@@ -11979,7 +12733,23 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         }
         match &e.kind {
             EK::Addr(x) if is(x, s.i) || is(x, s.n) => s.bad = true,
+            // A parameter with no assignment and no address taken
+            // keeps the pointer passed in at entry. Its target cannot
+            // be a local of this activation. The only indirect stores
+            // allowed in this loop are through integer lvalues of an
+            // incompatible, non-character type.
+            EK::Assign(x, _) | EK::AssignOp(x, _, _) if s.field && is(x, s.n) => s.bad = true,
+            EK::Asm(..) | EK::AsmBlock(..) if s.field => s.bad = true,
             _ if !in_loop => {}
+            EK::Assign(x, _) | EK::AssignOp(x, _, _) if s.field && !matches!(x.kind, EK::Local(_)) => {
+                s.bad |= crate::c::exec::access_base(x) != x.ty
+                    || !matches!(x.kind, EK::Deref(_))
+                    || !matches!(p.ty(x.ty), Type::Int { size: 2 | 8, .. });
+            }
+            EK::Call(f, args) if always && s.field => match predicate_stride(job, f, args, s.i) {
+                Some(z) => s.size = Some(s.size.map_or(z, |w| w.max(z))),
+                None => s.bad = true,
+            },
             EK::Call(..) | EK::Asm(..) | EK::VaArg(..) | EK::VaStart(..) | EK::Alloca(..) | EK::Compound { .. } => {
                 s.bad = true
             }
@@ -12007,7 +12777,14 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
                 let mut x: &Expr = idx;
                 let mut whole = true;
                 while let EK::Cast(y) = &x.kind {
-                    whole &= p.bits(x.ty) == 32;
+                    whole &= matches!(
+                        p.ty(p.unqual(x.ty)),
+                        Type::Int {
+                            size: 4,
+                            signed: false,
+                            ..
+                        }
+                    );
                     x = y;
                 }
                 if let EK::Load(v) = &x.kind
@@ -12022,18 +12799,19 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         match &e.kind {
             // Only the first operand is evaluated every time.
             EK::LogAnd(a, b) | EK::LogOr(a, b) => {
-                walk(p, a, always, in_loop, s);
-                walk(p, b, false, in_loop, s);
+                walk(job, a, always, in_loop, s);
+                walk(job, b, false, in_loop, s);
             }
             EK::Cond(a, b, c) => {
-                walk(p, a, always, in_loop, s);
-                walk(p, b, false, in_loop, s);
-                walk(p, c, false, in_loop, s);
+                walk(job, a, always, in_loop, s);
+                walk(job, b, false, in_loop, s);
+                walk(job, c, false, in_loop, s);
             }
-            _ => e.children().into_iter().for_each(|c| walk(p, c, always, in_loop, s)),
+            _ => e.children().into_iter().for_each(|c| walk(job, c, always, in_loop, s)),
         }
     }
     let mut s = Seen {
+        field,
         i,
         n,
         bad: false,
@@ -12050,15 +12828,15 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         (s.steps, s.size, s.dsize) = (0, None, None);
         for op in &b.ops {
             match &op.kind {
-                OpKind::Eval(e) => walk(p, e, true, in_loop, &mut s),
+                OpKind::Eval(e) => walk(job, e, true, in_loop, &mut s),
                 OpKind::Init { var, items, .. } => {
-                    s.bad |= in_loop && (*var == i || *var == n);
-                    items.iter().for_each(|x| walk(p, &x.1, true, in_loop, &mut s));
+                    s.bad |= (in_loop && *var == i) || ((in_loop || field) && *var == n);
+                    items.iter().for_each(|x| walk(job, &x.1, true, in_loop, &mut s));
                 }
             }
         }
         match &b.term {
-            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(p, e, true, in_loop, &mut s),
+            Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) => walk(job, e, true, in_loop, &mut s),
             _ => {}
         }
         if in_loop {
@@ -12078,6 +12856,11 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
     // (block, increments so far, element sizes seen so far): every state is explored once
     let mut seen: HashSet<(usize, usize, Option<u32>, Option<u32>)> = HashSet::new();
     let at_head = per.get(&head).copied().unwrap_or((0, None, None));
+    // At a cut before a header increment, the next test may fail
+    // without computing the indexed address even when i < n.
+    if at_head.0 != 0 {
+        return None;
+    }
     let mut work = vec![(*t, at_head.0, at_head.1, at_head.2)];
     let mut uses_relative = false;
     while let Some((k, steps, size, dsize)) = work.pop() {
@@ -12086,6 +12869,9 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
             let (z, dsize) = match size {
                 Some(z) => (z, dsize),
                 None => {
+                    if field {
+                        return None;
+                    }
                     let z = relative_access(p, body, l, i)?;
                     uses_relative = true;
                     (z, Some(z))
@@ -12165,7 +12951,7 @@ fn size_assumption(p: &Program, body: &Body, l: &CLoop) -> Option<(Expr, bool)> 
         b.clone()
     };
     let small = with(EK::Bin(BinOp::Le, count, Box::new(limit)));
-    Some((with(EK::Bin(BinOp::Or, Box::new(done), Box::new(small))), true))
+    Some((with(EK::Bin(BinOp::Or, Box::new(done), Box::new(small))), field))
 }
 
 /// The size of an element accessed on every iteration at a fixed base and an
@@ -13121,6 +13907,21 @@ pub(super) fn prove(
         // head pairing can also cover the path taking zero iterations.
         if chains.inline_headers.len() * 2 <= headers.len() {
             chains.inline_headers.clear();
+        } else {
+            // A group of scans reached through a helper needs the same
+            // evidence of rotation. With ordinary guard headers a cut at
+            // the helper call can miss the guard's zero-trip path.
+            for k in 1..chains.sites.len() {
+                if let Some(pair) = parent_loop(job, &chains, k)
+                    && let Some((_, body)) = chains.body(job.prog, k << CHAIN_SHIFT)
+                    && c_loops(body).len() >= 3
+                {
+                    chains.helpers.insert(k, pair);
+                }
+            }
+            if !chains.helpers.is_empty() {
+                chains.inline_headers.clear();
+            }
         }
     }
     chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
@@ -13947,10 +14748,7 @@ fn prove_loops(
 ) -> Result<Proof, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG").is_some();
     let sizes: Vec<LoopSize> = (0..loops.len())
-        .filter_map(|l| {
-            let (_, body) = chains.body(job.prog, loops[l].head)?;
-            Some((l, size_assumption(job.prog, body, &loops[l].local())?))
-        })
+        .filter_map(|l| Some((l, size_assumption(job, chains, &loops[l])?)))
         .collect();
     let mut worst: Option<Failure> = None;
     let note = |f: Failure, worst: &mut Option<Failure>| {
