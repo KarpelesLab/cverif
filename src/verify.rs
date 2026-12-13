@@ -6326,13 +6326,16 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     // conditions would have ruled out at the branch.  Such a path is dropped, as one
     // ruled out at its branch is: no input takes it under what holds where it stopped
     // (and that is all the source's conditions recorded before the binary's last event or
-    // volatile access).
+    // volatile access). A call mismatch without a witness can have the same cause.
+    // In particular, a source dereference after a call can rule out the path on
+    // which the two sides would make different calls next. Check only the facts
+    // released so far, before restoring any conditions held past that next call.
     let r = match r {
-        Err(Stop::Unsupported(why)) if ctx.ub_delayed => {
+        Err(e @ (Stop::Unsupported(_) | Stop::Mismatch(_, None))) if ctx.ub_delayed => {
             let never = ctx.tm.fals();
             match ctx.check(never) {
                 Ok(()) => Err(Stop::Undefined),
-                _ => Err(Stop::Unsupported(why)),
+                _ => Err(e),
             }
         }
         r => r,
