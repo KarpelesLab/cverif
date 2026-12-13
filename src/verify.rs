@@ -2051,6 +2051,61 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
 /// Most questions `Ctx::prove_eq_by_cases` asks for one comparison.
 const CASES_BUDGET: usize = 2048;
 
+/// Before comparing two divisions bit by bit, try proving the one differing
+/// read equal. The replacement must make the terms identical, the reads must
+/// be the same size in the same memory, and this path must prove their
+/// addresses equal. Otherwise leave the original comparison to the solver.
+fn same_quotient_inputs(ctx: &mut Ctx, c: T, b: T) -> bool {
+    use crate::term::Node;
+    let reads = |t| {
+        let q = match *ctx.tm.node(t) {
+            Node::Extract(q, 0) => q,
+            _ => t,
+        };
+        if !matches!(ctx.tm.node(q), Node::UDiv(..) | Node::SDiv(..)) {
+            return None;
+        }
+        let (mut seen, mut stack, mut loads) = (HashSet::new(), vec![q], BTreeSet::new());
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            // Bound the extra work on comparisons that cannot use this shortcut.
+            if seen.len() > 128 {
+                return None;
+            }
+            let n = ctx.tm.node(x);
+            if matches!(n, Node::Load(..)) {
+                loads.insert(x);
+            } else {
+                crate::bv::Prover::push_children(n, &mut stack);
+            }
+        }
+        Some(loads)
+    };
+    let (Some(l), Some(r)) = (reads(c), reads(b)) else {
+        return false;
+    };
+    let (mut left, mut right) = (l.difference(&r), r.difference(&l));
+    let (Some(&x), Some(&y)) = (left.next(), right.next()) else {
+        return false;
+    };
+    if left.next().is_some() || right.next().is_some() || ctx.tm.width(x) != ctx.tm.width(y) {
+        return false;
+    }
+    let (&Node::Load(mx, ax), &Node::Load(my, ay)) = (ctx.tm.node(x), ctx.tm.node(y)) else {
+        return false;
+    };
+    if mx != my || ctx.tm.width(ax) != ctx.tm.width(ay) {
+        return false;
+    }
+    if ctx.tm.subst(c, &HashMap::from([(x, y)]), &mut HashMap::new()) != b {
+        return false;
+    }
+    let same_address = ctx.tm.eq(ax, ay);
+    ctx.check(same_address).is_ok()
+}
+
 /// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
 /// floating-point type (`float`) they are when the bits are the same or both are NaN: which NaN
 /// an operation returns is left open.  The relaxed equality is the prover's goal, so a
@@ -2081,6 +2136,9 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     // (Values of regions merged as a whole: by cases on the tests they share first.)
     let mut budget = CASES_BUDGET;
     if ctx.merge && !float && ctx.prove_eq_by_cases(c, b, &mut budget, true) {
+        return Ok(());
+    }
+    if !float && same_quotient_inputs(ctx, c, b) {
         return Ok(());
     }
     match ctx.check(e) {
@@ -15629,6 +15687,38 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn division_depends_on_one_read() {
+        use super::{Ctx, Limits, T, same_quotient_inputs};
+
+        let mut ctx = Ctx::new(Limits::default());
+        let a = ctx.tm.sym("a", 32);
+        let b = ctx.tm.sym("b", 32);
+        let byte = ctx.tm.load(0, a, 1);
+        let other = ctx.tm.load(0, b, 1);
+        let later = ctx.tm.load(1, b, 1);
+        let word = ctx.tm.load(0, b, 2);
+        let quotient = |ctx: &mut Ctx, v: T, d| {
+            let k = ctx.tm.konst(ctx.tm.width(v), d);
+            ctx.tm.udiv(v, k)
+        };
+        let source = quotient(&mut ctx, byte, 3);
+        let binary = quotient(&mut ctx, other, 3);
+        let stale = quotient(&mut ctx, later, 3);
+        let wide = quotient(&mut ctx, word, 3);
+        let low = ctx.tm.trunc(wide, 8);
+        let changed = quotient(&mut ctx, other, 5);
+
+        // Knowing only that the formulas use the same divisor is insufficient.
+        assert!(!same_quotient_inputs(&mut ctx, source, binary));
+        let same = ctx.tm.eq(a, b);
+        ctx.assume(same).unwrap();
+        assert!(same_quotient_inputs(&mut ctx, source, binary));
+        assert!(!same_quotient_inputs(&mut ctx, source, stale));
+        assert!(!same_quotient_inputs(&mut ctx, source, low));
+        assert!(!same_quotient_inputs(&mut ctx, source, changed));
+    }
+
     /// An outcome a wall-clock deadline may have decided (here: a solver query stopped by it,
     /// which leaves no `time limit` of its own in the outcome) says `time limit`, so that the
     /// cache does not keep it; a proof and an outcome the clock did not touch are as they were.
