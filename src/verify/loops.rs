@@ -5848,7 +5848,15 @@ fn build_cut_in(
     // A counter the explored path shows going up from a constant that is not negative stays
     // below 2^31 (see `counting_up`).
     if let Some(cv2) = &cv2 {
-        for (j, (&a, &b)) in cv1.iter().zip(cv2).enumerate() {
+        // The sampled iteration can reset a run length to zero. Try
+        // those after counters we actually saw advance, so they never
+        // displace one from the candidate budget.
+        let values = cv1.iter().copied().zip(cv2.iter().copied()).enumerate();
+        for (j, (a, b)) in values
+            .clone()
+            .filter(|(_, (a, b))| a != b)
+            .chain(values.filter(|(_, (a, b))| a == b))
+        {
             if let Some(f) = counting_up(ctx, j, a, b)
                 && !vfacts.contains(&f)
                 && vfacts.iter().filter(|f| matches!(f, VFact::AtMost(..))).count() < 4
@@ -6601,7 +6609,9 @@ fn guess_sums(
 
 /// `VFact::AtMost(C(j), 2^31 - 1)` where source location `j` holds a constant that is not
 /// negative at one arrival and that constant plus a small step at the next: a counter going up
-/// from 0.  An `int i` that the source compares, signed, with a bound that is not negative
+/// from 0. Also try a pair of zeros. A run length that resets to zero on one path
+/// can advance on others, where the compiler folds tests assuming the increment
+/// cannot wrap. An `int i` that the source compares, signed, with a bound that is not negative
 /// (`i < scope->id_info_len`, a `uint16_t` promoted to `int`) is compared unsigned by the
 /// binary; without the bound the step starts from negative counters, which the source's test
 /// keeps in the loop and the binary's takes out.  Only a guess, which the base case and the
@@ -6609,7 +6619,8 @@ fn guess_sums(
 fn counting_up(ctx: &mut Ctx, j: usize, a: T, b: T) -> Option<VFact> {
     let k = ctx.tm.as_const(a)?;
     let d = ctx.tm.const_diff(b, a)?;
-    (ctx.tm.width(a) == 32 && ctx.tm.width(b) == 32 && k <= 0x7fff_ffff && (1..=16).contains(&d))
+    let advances = k <= 0x7fff_ffff && (1..=16).contains(&d);
+    (ctx.tm.width(a) == 32 && ctx.tm.width(b) == 32 && (advances || (k == 0 && d == 0)))
         .then_some(VFact::AtMost(VRef::C(j), 0x7fff_ffff))
 }
 

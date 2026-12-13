@@ -804,6 +804,27 @@ fn unsigned_sum_bound() {
     }
 }
 
+/// A run can continue across bytes even when the first sampled iteration
+/// resets it. GCC omits some tests after a partial run in the same byte.
+#[test]
+fn reset_run_length() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "free_run.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts());
+    assert_eq!(*status(&r, "reserve"), Status::Proved, "{}", describe(&r));
+    for mutant in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], opts());
+        assert!(matches!(status(&r, "reserve"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// Segment proofs at joins can reuse cut points in inlined callees that
 /// the initial loop induction ran out of work before it could retry.
 #[test]
