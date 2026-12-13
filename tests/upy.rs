@@ -860,6 +860,27 @@ fn guarded_probe() {
     }
 }
 
+/// GCC inlines both loops of the dictionary search into a decoder
+/// with separate exits for literal bytes and packed words.
+#[test]
+fn nested_word_search() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "packed_words.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "unpack_words"), Status::Proved, "{}", describe(&r));
+    for mutant in ["MUTANT=1", "MUTANT=2"] {
+        let obj = GCC_M4.compile_with(file, "-O2", mutant);
+        let r = check(&obj, &[file], budget());
+        assert!(
+            matches!(status(&r, "unpack_words"), Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
 /// Segment proofs at joins can reuse cut points in inlined callees that
 /// the initial loop induction ran out of work before it could retry.
 #[test]

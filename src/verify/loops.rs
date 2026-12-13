@@ -713,6 +713,9 @@ struct Chains {
     /// For a large set of joins, start with direct matches. The join
     /// finder already compares registers against the live variables.
     direct_only: bool,
+    /// Nested loop bodies in inlined callees. A join in the caller can
+    /// lead straight into both bodies before either loop repeats.
+    enclosing: BTreeMap<usize, usize>,
     /// A join between successive loops and the binary's loop headers.
     between: Option<(Pair, BTreeSet<u32>)>,
     /// Paths explored that went round loops (`explore`): their decisions, the seed of a
@@ -779,6 +782,7 @@ impl Chains {
             }])],
             range: Code::default(),
             direct_only: false,
+            enclosing: BTreeMap::new(),
             between: None,
             looping: Default::default(),
             join_seeds: Default::default(),
@@ -5097,15 +5101,24 @@ fn build_cut_in(
                             && matches!(l.place, Place::Reg(0..=12 | 14))
                             && matches!(&exprs[k].kind, EK::Load(x) if matches!(x.kind, EK::Member(..)))
                             && second.is_some_and(|(c2, _)| c2.mem.stores > c1.mem.stores);
-                        let matched = match (&ev2, &mv2) {
-                            (Some(e2), Some(m2)) => {
-                                ctx.tm.as_const(m2[i]).is_some()
-                                    && (m2[i] != mv1[i] || field)
-                                    && apply_view(ctx, v1, view, w) == Some(mv1[i])
-                                    && e2[k].and_then(|v| apply_view(ctx, v, view, w)) == Some(m2[i])
-                            }
-                            _ => false,
-                        };
+                        // The first byte of a constant table may be the
+                        // only sample before the inner search starts.
+                        // Recheck the load on all subsequent arrivals.
+                        let byte = !chains.enclosing.is_empty()
+                            && view == View::Zext
+                            && ctx.tm.width(v1) == 8
+                            && matches!(&exprs[k].kind, EK::Load(x) if matches!(x.kind, EK::Deref(..)))
+                            && apply_view(ctx, v1, view, w) == Some(mv1[i]);
+                        let matched = byte
+                            || match (&ev2, &mv2) {
+                                (Some(e2), Some(m2)) => {
+                                    ctx.tm.as_const(m2[i]).is_some()
+                                        && (m2[i] != mv1[i] || field)
+                                        && apply_view(ctx, v1, view, w) == Some(mv1[i])
+                                        && e2[k].and_then(|v| apply_view(ctx, v, view, w)) == Some(m2[i])
+                                }
+                                _ => false,
+                            };
                         if !extra && matched && l.cands.iter().filter(|c| matches!(c, Cand::Val(..))).count() < 3 {
                             l.cands.push(Cand::Val(k, view));
                         }
@@ -9011,10 +9024,15 @@ impl Lazy {
         } else {
             vec![block, l.head]
         };
+        let mut watch = l.cands.clone();
+        let outer = chains.enclosing.get(&block).copied().filter(|&b| {
+            cuts.len() + self.cuts.len() + 1 < LAZY_MAX && !cuts.iter().chain(&self.cuts).any(|c| c.c_block == b)
+        });
+        watch.extend(outer);
         let mut used = block;
         for stop in stops {
             ctx.decisions = saved[..at].to_vec();
-            ex = explore_from(ctx, job, chains, pre, (init, assume), &l.cands, stop, &[]);
+            ex = explore_from(ctx, job, chains, pre, (init, assume), &watch, stop, &[]);
             if ex.is_some() {
                 used = stop;
                 break;
@@ -9056,6 +9074,39 @@ impl Lazy {
                 eprintln!("  no cut point at {block:x}: no address arrived at with the same calls made");
             }
             return false;
+        };
+        // A short prefix can enter two rotated loops but only repeat
+        // the inner one. Cutting it alone hides the outer loop from
+        // uncut_loops. Match both bodies to distinct machine headers,
+        // in order, and prove the two steps in the same attempt.
+        let enclosing = outer.and_then(|parent| {
+            let c = ex.c.iter().find(|c| c.block == parent)?;
+            let headers = flow::loop_headers(job.image, chains.range);
+            let m =
+                ex.m.iter()
+                    .take_while(|m| m.pc != original.pc)
+                    .filter(|m| m.nev == c.nev && headers.contains(&m.pc))
+                    .last()?;
+            if !headers.contains(&original.pc)
+                || !same_calls(&ex, block, original.pc)
+                || !same_calls(&ex, parent, m.pc)
+                || taken(parent, m.pc)
+            {
+                return None;
+            }
+            let p = Pair {
+                block: parent,
+                pc: m.pc,
+                lead: 1,
+                ratio: 1,
+                sync: false,
+            };
+            build_cut(ctx, job, chains, &ex, cuts.len() + self.cuts.len() + 1, p, &[])
+        });
+        let original = if enclosing.is_some() {
+            Pair { block, ..original }
+        } else {
+            original
         };
         // A rotated machine loop enters by testing at the bottom. The backward
         // target has already passed that test, so try the source's body there.
@@ -9261,6 +9312,10 @@ impl Lazy {
             self.blocks.push(cut.c_block);
         }
         self.cuts.push(cut);
+        if let Some(c) = enclosing {
+            self.blocks.push(c.c_block);
+            self.cuts.push(c);
+        }
         true
     }
 }
@@ -9908,7 +9963,7 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
         let body = job.prog.funcs[job.fid as usize].body.as_ref()?;
         let blocks: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.inside.iter().copied()).collect();
         let seeds = chains.join_seeds.borrow();
-        let found = joins::join_cuts(ctx, job, pre, chains.range, Some(&blocks), &seeds);
+        let found = joins::join_cuts(ctx, job, pre, chains, Some(&blocks), &seeds);
         if std::env::var_os("CVERIF_DEBUG").is_some() {
             match &found {
                 Ok(c) => eprintln!("inner joins: {} cut points", c.len()),

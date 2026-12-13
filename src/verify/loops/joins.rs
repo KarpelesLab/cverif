@@ -1016,6 +1016,8 @@ struct Locals {
     /// Blocks at the head of loops (see `CLoop::cands`).
     heads: HashSet<usize>,
     body_entries: HashSet<usize>,
+    /// The segment checker will also cut loops inside an inlined callee.
+    nested: bool,
     /// Flag words: locals the function sets or clears bits of with a constant (`flags |=
     /// 16`), which alone may be kept in part (`MASKED`).
     flag_words: BTreeSet<u32>,
@@ -1154,6 +1156,11 @@ fn kept(ctx: &mut Ctx, job: &Job, info: &Locals, samples: &[Sample], s: usize, a
     for (ex, _) in samples {
         for (_, m) in aligned(ex, s, a).unwrap_or_default() {
             let mut here: Vec<Place> = (0..13).map(Place::Reg).collect();
+            // In an inlined loop the compiler can keep a caller's live
+            // pointer in LR across the entire loop.
+            if info.nested {
+                here.push(Place::Reg(14));
+            }
             for (base, off, size) in extents(ctx, &m.mem, &HashSet::new()).unwrap_or_default() {
                 if base == sp0 {
                     let mut o = off & !3;
@@ -1443,6 +1450,20 @@ fn pairs(
     }
     // One point per address, and the order of arrivals the same on both sides on every path.
     let mut chosen: Vec<(usize, u32, Kept)> = Vec::new();
+    // Prefer a join reached from both arms to a test at the start
+    // of one arm. At the test the binary can already have performed
+    // that arm's stores before entering the inlined code.
+    if info.nested {
+        ranked.sort_by_cached_key(|&(_, s, _)| {
+            let from: HashSet<_> = samples
+                .iter()
+                .flat_map(|(ex, _)| ex.c.iter())
+                .filter(|c| c.block == s)
+                .map(|c| c.from)
+                .collect();
+            from.len() < 2
+        });
+    }
     ranked.sort_by_key(|&(after, _, _)| after);
     for (_, s, addrs) in ranked {
         if chosen.iter().any(|c| addrs.iter().any(|a| a.0 == c.1)) {
@@ -1742,7 +1763,35 @@ pub(in crate::verify) fn prove(
         }
     }
     let saved = (ctx.limits, ctx.seg);
-    let result = join_cuts(ctx, job, pre, range, None, &seeds).and_then(|cuts| attempt(ctx, job, pre, cuts, &[]));
+    let mut chains = Chains::new(job.fid);
+    chains.range = range;
+    // The ordinary segment checker can only stop inside the caller.
+    // For small plans containing nested loops in a callee, try the loop
+    // checker first. It can add both loop bodies during a step.
+    if lazy_ok(job, &chains) && !job.rt_fn {
+        let mut inlined = Vec::new();
+        callee_loops(job, &mut chains, 0, &mut inlined);
+        for inner in &inlined {
+            if let Some(outer) = inlined
+                .iter()
+                .filter(|o| o.head != inner.head && o.inside.contains(&inner.head))
+                .min_by_key(|o| o.inside.len())
+                && inner.cands[0] != inner.head
+                && outer.cands[0] != outer.head
+            {
+                chains.enclosing.insert(inner.cands[0], outer.cands[0]);
+            }
+        }
+    }
+    let result = join_cuts(ctx, job, pre, &chains, None, &seeds).and_then(|cuts| {
+        if !chains.enclosing.is_empty() && cuts.len() <= 12 {
+            let mut nested = cuts.clone();
+            if let Ok(proof) = super::attempt(ctx, job, &chains, pre, &mut nested, 24) {
+                return Ok(proof);
+            }
+        }
+        attempt(ctx, job, pre, cuts, &[])
+    });
     ctx.limits = saved.0;
     ctx.seg = saved.1;
     ctx.decisions.clear();
@@ -1777,13 +1826,14 @@ pub(super) fn join_cuts(
     ctx: &mut Ctx,
     job: &Job,
     pre: &[T],
-    range: Code,
+    context: &Chains,
     inside: Option<&HashSet<usize>>,
     seeds: &[Seed],
 ) -> Result<Vec<Cut>, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let body = (job.prog.funcs[job.fid as usize].body.as_ref())
         .ok_or_else(|| Failure::new("no-join", "the function has no body", 0))?;
+    let range = context.range;
     let loops = c_loops(body);
     let c_pts = join_points(job.prog, body, &job.opaque);
     if c_pts.is_empty() {
@@ -1804,6 +1854,7 @@ pub(super) fn join_cuts(
     let plain = plain_locals(job.prog, f, body);
     let defs = definitions(job.prog, f, body, &plain);
     let info = Locals {
+        nested: !context.enclosing.is_empty(),
         live: live_at(body, &c_pts),
         plain,
         derived: defs.iter().map(|d| d.0).collect(),
@@ -1910,11 +1961,15 @@ pub(super) fn join_cuts(
         let mut cuts: Vec<Cut> = Vec::new();
         for (id, (s, a, places)) in chosen.iter().enumerate() {
             let (s, a) = (*s, *a);
-            // (The path with the most arrivals: two or more show how a loop's variables move.)
+            // Two arrivals show how the loop variables move. For nested
+            // loops prefer the longest run, where short inner paths can
+            // otherwise leave loads looking constant.
             let Some((ex, _)) = samples
                 .iter()
                 .filter(|(ex, _)| aligned(ex, s, a).is_some_and(|v| !v.is_empty()))
-                .max_by_key(|(ex, _)| aligned(ex, s, a).map_or(0, |v| v.len().min(2)))
+                .max_by_key(|(ex, _)| {
+                    aligned(ex, s, a).map_or(0, |v| if info.nested { v.len() } else { v.len().min(2) })
+                })
             else {
                 continue;
             };
@@ -1946,6 +2001,7 @@ pub(super) fn join_cuts(
             };
             let mut chains = Chains::new(job.fid);
             chains.direct_only = compact;
+            chains.enclosing.clone_from(&context.enclosing);
             if let Some(mut cut) = build_cut(ctx, job, &chains, ex, id, pair, &[]) {
                 cut.id = cuts.len();
                 cover_all(ctx, &samples, &mut cut);
