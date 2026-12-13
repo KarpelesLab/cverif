@@ -4317,6 +4317,8 @@ fn build_cut_in(
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut const_asks = 0;
+    let mut spill_asks = 0;
+    let mut table_asks = 0;
     let mut cat_asks = 0;
     let mut val_asks = 0;
     let mut sum_asks = 0;
@@ -4555,6 +4557,40 @@ fn build_cut_in(
                     if same_on_path(ctx, ex, c, mv1[i]) && same_on_path(ctx, ex, c2[j], m2[i]) {
                         l.cands.push(Cand::Rel(j, View::Same));
                         break;
+                    }
+                }
+            }
+        }
+        // A table pointer or a narrow field spilled to the stack can have
+        // a different term on each side: a load from a read-only table
+        // before and after a call, or a byte extracted from a wider load.
+        // Give these a few questions of their own, even when the registers
+        // before the spills used up the ordinary budget.
+        if !related
+            && w == 32
+            && steady
+            && matches!(l.place, Place::Mem { .. })
+            && ctx.tm.as_const(mv1[i]).is_none()
+            && let Some(c2) = &cv2
+        {
+            let base = ctx.tm.offset(mv1[i]);
+            let table = job.image.read_const(base as u32, 1).is_some();
+            let narrow = matches!(ctx.tm.node(mv1[i]), Node::ZExt(_));
+            for (j, &c) in cv1.iter().enumerate() {
+                if spill_asks >= 32 || (!table && !narrow) {
+                    break;
+                }
+                if ctx.tm.width(c) <= w
+                    && c == c2[j]
+                    && (table && ctx.tm.width(c) == w && ctx.tm.offset(c) == base
+                        || narrow && ctx.tm.ubound(c, 0) == ctx.tm.ubound(mv1[i], 0))
+                    && !ctx.mentions_uninit(c)
+                {
+                    spill_asks += 1;
+                    let v = ctx.tm.zext(c, w);
+                    if same_on_path(ctx, ex, v, mv1[i]) {
+                        l.cands
+                            .push(Cand::Rel(j, if ctx.tm.width(c) == w { View::Same } else { View::Zext }));
                     }
                 }
             }
@@ -5121,6 +5157,19 @@ fn build_cut_in(
                         let rest = ctx.tm.sub(b, ck);
                         if ctx.tm.as_const(rest).is_some() || entry_only(ctx, rest) {
                             more.push(Cand::Lin2(j, view, a, Base::Loc(k), rest));
+                        } else if table_asks < 32
+                            && ctx.tm.offset(b) == ctx.tm.offset(ck)
+                            && job.image.read_const(ctx.tm.offset(b) as u32, 1).is_some()
+                            && !ctx.mentions_uninit(ck)
+                            && {
+                                table_asks += 1;
+                                same_on_path(ctx, ex, b, ck)
+                            }
+                        {
+                            // For a cursor into a read-only table, subtracting
+                            // the scaled index can give the source pointer
+                            // only under the conditions on this path.
+                            more.push(Cand::Lin2(j, view, a, Base::Loc(k), zero));
                         }
                     }
                 }
@@ -12230,12 +12279,13 @@ fn try_plan(
 }
 
 /// A switch in a loop with many inner loops (a bytecode interpreter with a
-/// decoder in each arm). A whole path shows few of these in the same execution.
+/// decoder in each arm, or a parser with several loops per arm). A whole
+/// path shows few of these in the same execution.
 /// Start with one trip around the dispatch, cutting the inner loops as the
 /// proof reaches them. As with every plan, all arms must then be proved.
 fn dispatch_loop(job: &Job, chains: &Chains, loops: &[CLoop]) -> bool {
-    const MIN_ARMS: usize = 8;
-    if loops.len() <= MIN_ARMS || !lazy_ok(job, chains) || loops.iter().any(|l| cut_chain(l.head) != 0) {
+    const MIN_INNER: usize = 4;
+    if loops.len() <= MIN_INNER || !lazy_ok(job, chains) || loops.iter().any(|l| cut_chain(l.head) != 0) {
         return false;
     }
     let Some(body) = job.prog.funcs[job.fid as usize].body.as_ref() else {
@@ -12245,12 +12295,12 @@ fn dispatch_loop(job: &Job, chains: &Chains, loops: &[CLoop]) -> bool {
         outer
             .inside
             .iter()
-            .any(|&b| matches!(&body.blocks[b].term, Term::Switch(_, cases, _) if cases.len() >= MIN_ARMS))
+            .any(|&b| matches!(&body.blocks[b].term, Term::Switch(_, cases, _) if cases.len() >= 2))
             && loops
                 .iter()
                 .filter(|inner| inner.head != outer.head && outer.inside.contains(&inner.head))
                 .count()
-                >= MIN_ARMS
+                >= MIN_INNER
     })
 }
 

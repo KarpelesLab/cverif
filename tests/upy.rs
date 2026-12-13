@@ -469,6 +469,25 @@ fn later_pointer() {
     }
 }
 
+/// At a resumed loop head the location of a local visible to a callee
+/// is already known, even if the source branches on it before the next call.
+#[test]
+fn escaped_local_address_in_step() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "frame_half.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// The path fixes the initial accumulator to zero or minus one. GCC can use
 /// a signed bit-field extract, avoiding a branch before the loop.
 #[test]
@@ -487,6 +506,32 @@ fn signed_digit_accumulator() {
         assert_eq!(*status(&r, "decode"), Status::Proved, "{}", describe(&r));
         let r = check(&GCC_M4.compile_with(file, level, "MUTANT=1"), &[file], opts());
         assert!(matches!(status(&r, "decode"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// A small switch still has enough inner loops to make exploring whole
+/// paths expensive. Cut those loops as the proof reaches them.
+#[test]
+fn table_cursor_dispatch() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "table_cursor.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 6_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "decode"), Status::Proved, "{}", describe(&r));
+    for flag in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", flag), &[file], opts());
+        assert!(
+            matches!(status(&r, "decode"), Status::Mismatch(_)),
+            "{flag}: {}",
+            describe(&r)
+        );
     }
 }
 

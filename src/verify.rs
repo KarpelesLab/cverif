@@ -6398,6 +6398,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
         Some(init) => {
             ctx.pc.extend_from_slice(&init.also);
+            // Every arrival at the cut already checked these places. Bind before
+            // running the source so its branches use the same addresses.
+            for e in &init.exposed {
+                let sp0 = job.regs[13];
+                let bb = ctx.tm.add_const(sp0, e.at as u64);
+                let name = e.name.trim_start_matches('&');
+                aligned(ctx, bb, e.align, name, "loop head")?;
+                can_bind(ctx, e.base, bb, name, "loop head")?;
+                let same = ctx.tm.eq(e.base, bb);
+                ctx.pc.push(same);
+                ctx.bound.insert(e.base);
+                ctx.bound.insert(sp0);
+            }
             seg_known = ctx.pc.len();
             for &f in &init.model {
                 ctx.assume_model(f)?;
@@ -6652,14 +6665,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         for e in &init.exposed {
             let sp0 = job.regs[13];
             let bb = ctx.tm.add_const(sp0, e.at as u64);
-            let name = e.name.trim_start_matches('&');
-            aligned(ctx, bb, e.align, name, "loop head")?;
             esc.map.insert(e.base, (bb, e.at, e.size));
-            can_bind(ctx, e.base, bb, name, "loop head")?;
-            let same = ctx.tm.eq(e.base, bb);
-            ctx.pc.push(same);
-            ctx.bound.insert(e.base);
-            ctx.bound.insert(sp0);
             m.mem.exposed.push(Exposed {
                 base: bb,
                 size: e.size,
