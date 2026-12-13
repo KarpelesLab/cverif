@@ -192,6 +192,31 @@ If a source file fails to parse, the report lists it as `SKIPPED` (JSON
 `skipped_sources`) and omits its definitions from source coverage. Its
 machine code still counts as unproved in binary coverage.
 
+## Mixed Clang and GCC on Cortex-M4
+
+Set `MIXED_CLANG` to a Clang executable with the ARM target. The script
+keeps this build under `ports/minimal/build-clang` and writes its reports
+under `WORKDIR/clang`, so it can share a checkout with the GCC build.
+Set `NEWLIB_INCLUDE` if the target headers are outside the GCC sysroot's
+`include` directory.
+
+```sh
+MIXED_CLANG=clang JOBS=4 WORK_LIMIT=30000 scripts/micropython.sh /tmp/upy-os
+```
+
+Clang builds 139 units. GCC builds `main.c` because Clang rejects C
+statements in the naked `Reset_Handler`. The link uses the target's
+newlib archive for ARM EABI memory helpers. Each driver preprocesses its
+own units for cverif, preserving the compiler's header and feature choices.
+This run checks those preprocessed files and relies on that preprocessing.
+
+With cverif `456b9bcb`, Clang 22.1.8 and GCC 16.2.1, the run proved
+594 of 628 functions. Another 24 were bounded and 10 were inconclusive
+when rechecked under ISO C's effective-type rules. There were no reported
+mismatches, unsupported functions or skipped sources. Binary coverage was
+61,281 of 74,182 bytes (82.6%) and source coverage was 7,118 of 9,001
+statements and branches (79.1%).
+
 ## Earlier Cortex-M0+ measurements
 
 These older runs used `-Os`, four jobs and a work limit of 30,000. They
