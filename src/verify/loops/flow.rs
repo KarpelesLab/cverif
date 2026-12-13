@@ -17,7 +17,7 @@
 //! an IT block read loosely) costs a proof at most, never soundness.
 
 use super::*;
-use crate::thumb::decode::{Cond, Op, decode};
+use crate::thumb::decode::{Addr, Cond, Op, decode};
 
 /// Instructions of the function's code followed at most.
 const MAX_INSNS: usize = 4096;
@@ -28,7 +28,9 @@ const MAX_PART: usize = 512;
 /// Does the test block branch back into `body` on one outcome? This is only used
 /// to rank a cut point after an observed forward entry into the test.
 pub(super) fn branches_to_body(image: &Image, test: u32, body: u32) -> bool {
-    if test <= body || test - body > 32 {
+    // The body may be long. Bound the instructions inspected in the test,
+    // including a reload of the loop bound from the stack.
+    if test <= body {
         return false;
     }
     let mut at = test;
@@ -42,7 +44,14 @@ pub(super) fn branches_to_body(image: &Image, test: u32, body: u32) -> bool {
         };
         match insn.op {
             Op::B { cond, target } => return cond != Cond::Al && target == body,
-            Op::Dp { rd: None, .. } => at = at.wrapping_add(u32::from(insn.len)),
+            Op::Dp { rd: None, .. }
+            | Op::Load {
+                rt: 0..=12,
+                addr: Addr::Base {
+                    rn: 13, wback: false, ..
+                },
+                ..
+            } => at = at.wrapping_add(u32::from(insn.len)),
             _ => break,
         }
     }

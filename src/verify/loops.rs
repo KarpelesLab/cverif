@@ -8390,7 +8390,8 @@ fn uncut_loops(job: &Job, chains: &Chains, cuts: &[Cut]) -> Vec<CLoop> {
 #[derive(Default)]
 struct Lazy {
     cuts: Vec<Cut>,
-    /// The blocks the cut points added in this round are at.
+    /// The blocks watched for revisits and the actual cut blocks of
+    /// loops given a cut point in this round.
     blocks: Vec<usize>,
     /// The copies of loop heads added in this round, and those tried in vain: (block,
     /// address, the way in).
@@ -8935,6 +8936,13 @@ impl Lazy {
             }
         }
         self.blocks.push(block);
+        // A loop watched at its body may be cut at its test. Defer a
+        // path that returns to that test too, even if it leaves the loop
+        // there. Otherwise the prefix for a later loop can still end at
+        // this one's back edge and give both loops the same address.
+        if cut.c_block != block {
+            self.blocks.push(cut.c_block);
+        }
         self.cuts.push(cut);
         true
     }

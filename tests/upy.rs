@@ -400,6 +400,29 @@ fn rotated_spacing_loop() {
     assert_eq!(*status(&r, "complete_words"), Status::Proved, "{}", describe(&r));
 }
 
+/// Both loops branch back across a long body. The inner test reloads
+/// the volatile bound from a stack slot before comparing it.
+#[test]
+fn rotated_loop_with_stack_bound() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "rotated_bound.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.work_limit = 5_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "write_range"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(
+        matches!(status(&r, "write_range"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// The path fixes the initial accumulator to zero or minus one. GCC can use
 /// a signed bit-field extract, avoiding a branch before the loop.
 #[test]
@@ -445,6 +468,26 @@ fn unsigned_sum_bound() {
             describe(&r)
         );
     }
+}
+
+/// If the first pass runs once, its test is visited twice but its body
+/// only once. The next pass must get a different loop head in the binary.
+#[test]
+fn successive_loops() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "successive_loops.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan_or_fill"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts);
+    assert!(
+        matches!(status(&r, "scan_or_fill"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
 }
 
 /// The digit pointer and buffer contents stay related across the loop that fills
