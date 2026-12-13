@@ -1369,9 +1369,8 @@ fn pure_conditions(p: &Program, e: &Expr, want: bool, out: &mut Vec<(Expr, bool)
     }
 }
 
-/// Both polarities of every comparison between local variables and constants that the
-/// function branches on (also with an operand that is the sum or difference of two of them
-/// in an unsigned type).  Evaluating one reads only local variables and cannot be undefined.
+/// Both polarities of comparisons between locals, constants and their unsigned
+/// sums and differences. Evaluating one reads only locals and cannot overflow.
 fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
     fn leaf(p: &Program, e: &Expr) -> bool {
         match &e.kind {
@@ -1381,13 +1380,13 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             _ => false,
         }
     }
-    // A bound computed from two variables (`i < n - skipped`), in an unsigned type, where the
+    // A bound computed from variables (`i < 1 + n + k`), in an unsigned type, where the
     // sum or difference wraps and is defined whatever the values.
     fn operand(p: &Program, e: &Expr) -> bool {
         use crate::c::ast::BinOp::*;
         match &e.kind {
             EK::Bin(Add | Sub, x, y) => {
-                !p.is_float(e.ty) && !p.is_signed(e.ty) && p.is_scalar(e.ty) && leaf(p, x) && leaf(p, y)
+                !p.is_float(e.ty) && !p.is_signed(e.ty) && p.is_scalar(e.ty) && operand(p, x) && operand(p, y)
             }
             _ => leaf(p, e),
         }
@@ -2087,7 +2086,7 @@ fn const_operand(e: &Expr) -> Option<u64> {
 /// Expressions of the function whose value the machine code may keep in a register or a stack
 /// slot across the iterations of a loop: every side-effect-free subexpression that is more than
 /// a variable or a constant, and the address of whatever is read through a pointer.
-fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
+fn value_exprs(p: &Program, body: &Body, at: usize) -> Vec<Expr> {
     fn simple(p: &Program, e: &Expr) -> bool {
         match &e.kind {
             EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
@@ -2185,9 +2184,20 @@ fn value_exprs(p: &Program, body: &Body) -> Vec<Expr> {
             _ => {}
         }
     }
+    // A bound tested at this cut may otherwise fall beyond the expression
+    // limit in a large function. Give that branch priority when space is tight.
+    const LIMIT: usize = 96;
+    if found.len() > LIMIT
+        && let Some(b) = body.blocks.get(at)
+        && let Term::Br(e, ..) = &b.term
+    {
+        let n = found.len();
+        walk(p, e, &mut found);
+        found.rotate_left(n);
+    }
     let mut seen = HashSet::new();
     found.retain(|e| seen.insert(format!("{:?}", e.kind)));
-    found.truncate(96);
+    found.truncate(LIMIT);
     found
 }
 
@@ -4151,7 +4161,7 @@ fn build_cut_in(
         ),
         None => (None, None),
     };
-    let mut found = value_exprs(p, body);
+    let mut found = value_exprs(p, body, c_block & BLOCK_MASK);
     found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
     let exprs = std::rc::Rc::new(found);
     // (Reading them where the memory has a long history builds many terms: a cut whose
@@ -4303,6 +4313,7 @@ fn build_cut_in(
     let mut const_asks = 0;
     let mut cat_asks = 0;
     let mut val_asks = 0;
+    let mut sum_asks = 0;
     // (questions asked for `Cand::LinE` facts not found as terms, and for those found as
     // terms at the first arrival but not at the second)
     let mut line_asks = 0;
@@ -4823,6 +4834,44 @@ fn build_cut_in(
             }
             more.truncate(4);
             l.cands.extend(more);
+        }
+        // A loop-invariant sum held in a register can contain a bit field
+        // extracted in different ways by the source and binary. Give sums with
+        // the same offset their own budget when the ordinary questions ran out.
+        if w == 32
+            && steady
+            && !related
+            && (asks >= 64 || val_asks >= 32)
+            && matches!(l.place, Place::Reg(4..=11))
+            && let Node::Sum(_, offset) = *ctx.tm.node(mv1[i])
+            && offset != 0
+            && sum_asks < 16
+        {
+            let locals = cv1.iter().enumerate().filter_map(|(j, &c)| {
+                cv2.as_ref()
+                    .is_none_or(|v| v[j] == c)
+                    .then_some((c, Cand::Rel(j, View::Same)))
+            });
+            let exprs = ev1.iter().enumerate().filter_map(|(j, &e)| {
+                let c = e?;
+                ev2.as_ref()
+                    .is_none_or(|v| v[j] == e)
+                    .then_some((c, Cand::Val(j, View::Same)))
+            });
+            for (t, cand) in locals.chain(exprs) {
+                if t != mv1[i]
+                    && ctx.tm.width(t) == w
+                    && matches!(ctx.tm.node(t), Node::Sum(_, k) if *k == offset)
+                    && !ctx.mentions_uninit(t)
+                    && sum_asks < 16
+                {
+                    sum_asks += 1;
+                    if same_on_path(ctx, ex, t, mv1[i]) {
+                        l.cands.push(cand);
+                        break;
+                    }
+                }
+            }
         }
         // Equal to the value of an expression of the source at every arrival seen (at most
         // three, in the order of the expressions; and one of the same term besides, where
@@ -12310,9 +12359,10 @@ fn prove_loops(
         // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
         let mut early = false;
         if dispatch_loop(job, chains, &loops) {
-            // The induction budget and the extra allowance for prefixes
-            // together. A failed plan leaves the usual search what remains.
-            ctx.set_budget(whole.0.saturating_add(extra), whole.1, whole.2);
+            // A single plan has to cover every decoder. Give it up to the
+            // function's remaining budget (induction normally gets half).
+            let dispatch_limit = whole.0.saturating_add(whole.0.saturating_sub(work0));
+            ctx.set_budget(dispatch_limit, whole.1, whole.2);
             let r = prefix_stage(ctx, true);
             ctx.set_budget(whole.0, whole.1, whole.2);
             ctx.prover.forget_unknown();

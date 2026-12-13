@@ -407,6 +407,32 @@ fn signed_digit_accumulator() {
     }
 }
 
+/// Decode the argument counts, then keep the loop index bounded by their
+/// unsigned sum even when the binary only checks equality at the loop head.
+#[test]
+fn unsigned_sum_bound() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "sum_bound.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 8_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "skip_args"), Status::Proved, "{}", describe(&r));
+    for mutant in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", mutant), &[file], opts());
+        assert!(
+            matches!(status(&r, "skip_args"), Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
 /// The digit pointer and buffer contents stay related across the loop that fills
 /// them and the outer loop that starts the next number.
 #[test]
