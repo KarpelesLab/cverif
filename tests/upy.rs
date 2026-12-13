@@ -841,6 +841,25 @@ fn retry_before_marking_loop() {
     assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// The first sample of the hash probe sees one occupied slot, then
+/// an empty slot. GCC duplicates the empty test before the loop.
+#[test]
+fn guarded_probe() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "guarded_probe.c";
+    let mut opts = budget();
+    opts.joins = false;
+    opts.work_limit = 12_000;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "search"), Status::Proved, "{}", describe(&r));
+    for mutant in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], opts.clone());
+        assert!(matches!(status(&r, "search"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// Segment proofs at joins can reuse cut points in inlined callees that
 /// the initial loop induction ran out of work before it could retry.
 #[test]

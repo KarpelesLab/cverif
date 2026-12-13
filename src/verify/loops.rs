@@ -3443,6 +3443,35 @@ struct PrefixMore {
     later: Vec<usize>,
 }
 
+/// A short sample from another arm may go round an unconditional loop
+/// once and leave at a guard in the body on the next iteration. The
+/// compiler can duplicate that guard, so the binary's loop header is
+/// reached just once. A backward branch taken on the sample may then be
+/// to an ordinary arm. Prefer the first block inside the guard with the
+/// same arrivals as a unique loop header on the sample.
+fn guarded_iteration(job: &Job, chains: &Chains, l: &CLoop, ex: &Explored) -> Option<Pair> {
+    if l.cands.first() != Some(&l.head) || ex.c.iter().filter(|s| s.block == l.head).count() != 2 {
+        return None;
+    }
+    let headers = flow::loop_headers(job.image, chains.range);
+    let mut found = ex.m.iter().filter(|m| headers.contains(&m.pc));
+    let m = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let c = ex.c.iter().find(|c| c.block != l.head && l.cands.contains(&c.block))?;
+    if c.nev != m.nev || ex.c.iter().filter(|s| s.block == c.block).count() != 1 {
+        return None;
+    }
+    Some(Pair {
+        block: c.block,
+        pc: m.pc,
+        lead: 1,
+        ratio: 1,
+        sync: false,
+    })
+}
+
 /// The pairings of loop `l`'s blocks with the address `pc` the prefix `ex` ended at, the
 /// first block inside the loop first, then the head (a loop the binary enters at its test,
 /// where the source's first block is not reached when it runs no round), then the others.
@@ -12912,7 +12941,11 @@ fn prove_loops(
                 if let Ok(e) = r
                     && (!skipped || visits(&e))
                 {
-                    let pairs = loop_pairs_scored(ctx, job, &e, &loops[i], true, stage);
+                    let mut pairs = loop_pairs_scored(ctx, job, &e, &loops[i], true, stage);
+                    if !skipped && let Some(p) = guarded_iteration(job, chains, l, &e) {
+                        pairs.retain(|q| q.1 != p);
+                        pairs.insert(0, (0, p));
+                    }
                     if !pairs.is_empty() {
                         by_loop[i] = pairs.iter().map(|p| p.1).collect();
                         scored[i] = pairs;
