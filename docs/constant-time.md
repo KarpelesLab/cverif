@@ -253,6 +253,12 @@ routines (`memcpy`, `memset`, ...) given secret bytes are such callees: their co
 is checked as constant time with the bytes behind their pointers secret, and a call that
 reaches no code (an object file) is one of an unknown function.
 
+Marking an unrelated function leaves library proofs unchanged. A library contract can
+establish what a routine returns or writes, including any alignment requirements that
+callers must meet. It gives no timing guarantee. A direct mark on the routine or a caller
+passing it secrets still needs a separate timing proof. If that check is inconclusive,
+callers that rely only on the functional contract can still be proved.
+
 ## Functions given secrets
 
 Constant-time code calls helpers that are not marked: masks, comparisons, field arithmetic.

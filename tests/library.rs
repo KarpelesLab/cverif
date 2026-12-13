@@ -1131,6 +1131,123 @@ fn memory_routines_given_secrets_are_checked() {
     assert_eq!(ct(func(&r, "ct_copy")), "violation", "{d}");
 }
 
+fn memory_contracts_image(mutant: bool) -> Option<PathBuf> {
+    // The mutants widen the fill byte incorrectly and copy the same
+    // source byte repeatedly in the tail of an aligned copy.
+    let fill = if mutant { "-DMUTANT=1" } else { "-DMUTANT=0" };
+    let copy = if mutant { "-DMUTANT=3" } else { "-DMUTANT=0" };
+    link_plain(
+        "ctcontracts",
+        "cortex-m4",
+        &[
+            ("ct_contracts.c", &[]),
+            ("rust_thunks.S", &[fill]),
+            ("rust_memcpy.S", &[]),
+            ("words.S", &[copy]),
+        ],
+    )
+}
+
+/// A mark on a leaf must leave the contract proofs of unrelated memory
+/// routines intact, including their alignment preconditions (#148).
+#[test]
+fn unrelated_constant_time_mark_preserves_memory_contracts() {
+    let Some(elf) = memory_contracts_image(false) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    opts.only = ["leaf", "fill", "copy", "clear_words", "copy_words", "clear_odd"]
+        .map(String::from)
+        .into();
+    opts.ct.funcs.push(("leaf".into(), vec!["0".into()]));
+    let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+    let d = describe(&r);
+    assert_eq!(func(&r, "leaf").constant_time.as_ref().unwrap().claim, "proved", "{d}");
+    for (caller, routine) in [
+        ("fill", "memset"),
+        ("copy", "memcpy"),
+        ("clear_words", "__aeabi_memclr4"),
+        ("copy_words", "__aeabi_memcpy4"),
+    ] {
+        let f = func(&r, routine);
+        assert_eq!(f.status, Status::Proved, "{routine}: {d}");
+        assert!(f.constant_time.is_none(), "{routine}: {d}");
+        assert_eq!(func(&r, caller).status, Status::Proved, "{caller}: {d}");
+        assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
+        if routine.starts_with("__aeabi_") {
+            assert!(
+                f.given.as_deref().is_some_and(|s| s.contains("aligned to 4 bytes")),
+                "{d}"
+            );
+        }
+    }
+    assert!(matches!(func(&r, "clear_odd").status, Status::Inconclusive(_)), "{d}");
+}
+
+/// A memory contract proves what a routine does. A caller passing it
+/// secrets still needs a separate timing proof (#148).
+#[test]
+fn memory_contracts_do_not_prove_constant_time() {
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    opts.only = ["fill", "fill_secret", "copy_words"].map(String::from).into();
+    opts.ct.funcs.push(("fill_secret".into(), vec!["1".into()]));
+    opts.ct.funcs.push(("copy_words".into(), vec![]));
+    opts.ct.secrets.push("src".into());
+    for mutant in [false, true] {
+        let Some(elf) = memory_contracts_image(mutant) else {
+            return;
+        };
+        let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+        let d = describe(&r);
+        if mutant {
+            for name in ["memset", "__aeabi_memcpy4", "fill", "fill_secret", "copy_words"] {
+                assert_ne!(func(&r, name).status, Status::Proved, "{name}: {d}");
+            }
+            continue;
+        }
+        // The unmarked caller of the same memset keeps its proof.
+        assert_eq!(func(&r, "fill").status, Status::Proved, "{d}");
+        assert!(func(&r, "fill").unconditional, "{d}");
+        for (caller, routine, claim) in [
+            ("fill_secret", "memset", "bounded"),
+            ("copy_words", "__aeabi_memcpy4", "inconclusive"),
+        ] {
+            assert_eq!(func(&r, routine).status, Status::Proved, "{d}");
+            assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
+            assert_eq!(func(&r, caller).status.label(), claim.to_ascii_uppercase(), "{d}");
+            assert!(!func(&r, caller).unconditional, "{d}");
+            for name in [caller, routine] {
+                let ct = func(&r, name).constant_time.as_ref().expect("missing timing check");
+                assert_eq!(ct.claim, claim, "{name}: {d}");
+            }
+        }
+    }
+}
+
+/// An explicit timing request for an aligned routine cannot be discharged
+/// by proving its memory contract alone (#148).
+#[test]
+fn aligned_memory_contracts_with_a_direct_timing_request() {
+    let Some(elf) = memory_contracts_image(false) else {
+        return;
+    };
+    let name = "__aeabi_memcpy4";
+    let mut opts = Options::default();
+    opts.only = [name, "copy_words"].map(String::from).into();
+    opts.ct.funcs.push((name.into(), vec!["*1".into()]));
+    let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+    let f = func(&r, name);
+    assert!(matches!(f.status, Status::Inconclusive(_)), "{}", describe(&r));
+    assert!(f.given.as_deref().is_some_and(|s| s.contains("aligned to 4 bytes")));
+    assert_eq!(f.constant_time.as_ref().unwrap().claim, "inconclusive");
+    // The unmarked caller passes aligned blocks and relies only on the copy.
+    assert_eq!(func(&r, "copy_words").status, Status::Proved, "{}", describe(&r));
+}
+
 /// Link `units` (file, flags: each built with exactly the flags given) with `link.ld` and
 /// libgcc for `cpu`.
 fn link_plain(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
@@ -1519,6 +1636,39 @@ fn a_routine_that_never_returns_is_not_qualified() {
             assert_ne!(func(&r, "fill").status, Status::Proved, "BAD={bad}:\n{d}");
         }
     }
+}
+
+/// An unrelated constant-time mark must still let the quotient and
+/// remainder callers rely on the helper's functional proof (#148).
+#[test]
+fn unrelated_mark_keeps_64bit_division_contract() {
+    let Some(elf) = link_plain(
+        "ctdiv64",
+        "cortex-m4",
+        &[("div64_use.c", &["-DPAD"]), ("rust_div64.S", &[])],
+    ) else {
+        eprintln!("skipping: cannot build for cortex-m4");
+        return;
+    };
+    let mut opts = Options::default();
+    opts.ct.funcs.push(("pad".into(), vec!["0".into()]));
+    opts.only = ["pad", "udiv64", "umod64", "us_ms"].map(String::from).into();
+    opts.work_limit = 30_000;
+    opts.time_limit = std::time::Duration::from_secs(3600);
+    let r = check_with_options(&elf, "div64_use.c", &["PAD"], &opts);
+    let d = describe(&r);
+    assert_eq!(
+        func(&r, "pad").constant_time.as_ref().map(|c| c.claim),
+        Some("proved"),
+        "{d}"
+    );
+    for name in ["udiv64", "umod64", "us_ms"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{name}:\n{d}");
+        assert_eq!(rests_on(&r, name, "__aeabi_uldivmod"), "PROVED", "{name}:\n{d}");
+    }
+    let helper = func(&r, "__aeabi_uldivmod");
+    assert_eq!(helper.status, Status::Proved, "{d}");
+    assert!(helper.constant_time.is_none(), "{d}");
 }
 
 /// Rust's compiler_builtins' 64-bit division (#135, copied from the Trezor Safe 3 bootloader:

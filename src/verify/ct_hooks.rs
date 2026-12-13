@@ -1031,6 +1031,25 @@ fn set_fatal_note(o: &mut Outcome) {
     }
 }
 
+/// A library contract settles what the code does for all callers,
+/// including those which give it no secrets. Once they have used that
+/// proof, apply any explicit timing request to the routine's own verdict.
+/// For an implicit request only the caller needs the claim (`ct_callees`).
+pub(super) fn ct_library_requests(report: &mut Report, spec: &crate::ct::Spec) {
+    for f in &mut report.funcs {
+        if f.library.is_none() || f.status != Status::Proved || !spec.is_ct(&f.name) {
+            continue;
+        }
+        f.status = match &f.constant_time {
+            Some(c) if c.claim == "proved" => continue,
+            Some(c) if c.claim == "bounded" => Status::Bounded(c.note.clone()),
+            Some(c) if c.claim == "unsupported" => Status::Unsupported(c.note.clone()),
+            Some(c) => Status::Inconclusive(c.note.clone()),
+            None => Status::Inconclusive("the library contract does not establish constant time".into()),
+        };
+    }
+}
+
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
 /// time makes the caller a violation; one that is only bounded or not established makes the
 /// caller's claim (and its verdict, where it was PROVED) as weak; a callee that is marked but

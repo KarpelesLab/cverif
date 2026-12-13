@@ -12692,7 +12692,23 @@ fn library_routines(
     env: &CEnv,
     opts: &Options,
     relied: &BTreeSet<String>,
+    ct_relied: &BTreeSet<&str>,
 ) -> Vec<FuncOutcome> {
+    // Only calls which actually gave a routine secrets need its timing
+    // checked. Include direct marks too. Collect by address because the
+    // same routine can also be called under a different name.
+    let mut check_ct = HashSet::new();
+    if let Some(spec) = &opts.ct_spec {
+        for s in &image.symbols {
+            if s.kind == SymKind::Func && (ct_relied.contains(s.name.as_str()) || spec.is_ct(&s.name)) {
+                check_ct.insert(s.addr);
+            }
+        }
+    }
+    let plain = Options {
+        ct_spec: None,
+        ..opts.clone()
+    };
     // (The routines are independent of each other: verified side by side, the results kept
     // in the order of the symbols.)
     let mut todo: Vec<u32> = Vec::new();
@@ -12705,27 +12721,18 @@ fn library_routines(
         let Some(known) = image.func_at(sym.addr) else { continue };
         let name = known.name.as_str();
         let wanted = match crate::library::spec(name) {
-            // (A routine with no text, only a contract its code is proved against: the call
-            // into the non-secure state.)
-            // (And the 64-bit division routines, proved against their contract alone.)
-            None if opts.only.is_empty() => {
-                relied.contains(name)
-                    && opts.ct_spec.is_none()
-                    && matches!(
-                        qualify::contract(name),
-                        Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
-                    )
-            }
-            // (With `--only`, the routines asked for and those the results asked for rest on.)
+            // A call into the non-secure state and 64-bit division routines
+            // have no reference text. Only the functional contract is proved.
             None => {
                 (opts.only.iter().any(|o| o == name) || relied.contains(name))
-                    && opts.ct_spec.is_none()
                     && matches!(
                         qualify::contract(name),
                         Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
                     )
             }
-            Some(_) if opts.only.is_empty() => relied.contains(name) || prog.funcs.iter().all(|f| *f.name != *name),
+            Some(_) if opts.only.is_empty() => {
+                relied.contains(name) || check_ct.contains(&sym.addr) || prog.funcs.iter().all(|f| *f.name != *name)
+            }
             Some(_) => opts.only.iter().any(|o| o == name) || relied.contains(name),
         };
         if wanted && seen.insert(sym.addr) {
@@ -12739,6 +12746,7 @@ fn library_routines(
         qualified_store(image, opts)
     };
     run_jobs(&todo, opts.jobs, |addr| {
+        let opts = if check_ct.contains(&addr) { opts } else { &plain };
         let (mut outcome, clocked) =
             crate::timing::clocked(|| library_routine(image, env, opts, &copts, addr, kept.as_ref()));
         if clocked && let Some(o) = &mut outcome {
@@ -12798,23 +12806,12 @@ fn library_routine(
     // Where that is not proved, the comparison with the text all the same: it finds the
     // inputs a wrong routine differs on.
     //
-    // In a constant-time run as well, for a routine whose own constant-time claim no claim
-    // rests on.  Soundness: the proof is of what the routine returns, which is all a result
-    // that rests on its meaning (`unproved_library`) asks of it; it gives the report no
-    // constant-time claim.  A caller's claim rests on a routine's claim only where the
-    // caller gives it secrets, which `ct_hooks` allows of a memory routine (`ct::mem_policy`)
-    // and an absolute-value routine (`abs_routine`) alone, and those are excluded here; a
-    // division helper's arguments are required to be public at every call (`ct_hooks::
-    // ct_helper`), whatever its report says.  (And a report without a claim counts as not
-    // checked, `ct_hooks::ct_callees`: the weaker side, were one to rest on it.)
+    // This shortcut proves only the result. An explicit timing request
+    // or a caller giving the routine secrets still needs the text check.
     let contracts = qualify::contracts_at(image, known.addr, None);
     let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
-    let ct_relied = |n: &str| crate::ct::mem_policy(n).is_some() || abs_routine(n).is_some();
-    let names_ct_relied = (image.symbols.iter())
-        .filter(|s| s.kind == SymKind::Func && s.addr & !1 == known.addr & !1)
-        .any(|s| ct_relied(&s.name));
     let mut unproved = None;
-    if divides && (opts.ct_spec.is_none() || !names_ct_relied) {
+    if divides && opts.ct_spec.is_none() {
         let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, division_deadline, kept).err();
         let Some(why) = why else {
             let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
@@ -12898,10 +12895,14 @@ fn library_routine(
     };
     let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
     // Not proved against the text (a loop of another shape: words where the text has
-    // bytes): the code against the routine's contract, by proof (see `qualify`).  Not
-    // for a constant-time claim, which the contract does not cover.
+    // bytes): the code against the routine's contract, by proof (see `qualify`).
+    // This proves only the functional contract. Keep any separate timing
+    // obligation for callers that gave the routine secrets.
     if let Some(why) = unproved
-        && !matches!(r.report.status, Status::Proved | Status::Mismatch(_))
+        && !matches!(
+            r.report.status,
+            Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
+        )
     {
         r.report.status = if why.contains("time limit") {
             Status::Bounded(why)
@@ -12910,7 +12911,11 @@ fn library_routine(
         };
     }
     let mut why = None;
-    if !matches!(r.report.status, Status::Proved | Status::Mismatch(_)) && opts.ct_spec.is_none() && !divides {
+    if !matches!(
+        r.report.status,
+        Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
+    ) && !divides
+    {
         match qualified(image, known.addr, &contracts, QUALIFY_WORK, None, kept) {
             Ok(()) => {
                 r.report.status = Status::Proved;
@@ -12929,11 +12934,9 @@ fn library_routine(
     // that rests on it is PROVED only where every call of it the binary makes is proved to
     // pass blocks aligned so (`unproved_library`, from `note_call_align`).  A difference the
     // comparison found is at blocks that are not (were it at aligned ones, the proof would
-    // be wrong), so it is no difference at a call a result rests on.  Not in a constant-time
-    // run, whose claims the contract does not cover.
+    // be wrong), so it is no difference at a call a result rests on.
     let misaligned = |w: &Option<String>| w.as_ref().is_some_and(|w| w.contains(qualify::MISALIGNED));
-    if !matches!(r.report.status, Status::Proved)
-        && opts.ct_spec.is_none()
+    if !matches!(r.report.status, Status::Proved | Status::CtViolation(_))
         && !divides
         && (matches!(r.report.status, Status::Mismatch(_)) || misaligned(&why))
     {
@@ -12948,6 +12951,13 @@ fn library_routine(
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
+                    // A mismatch outside the aligned contract stopped
+                    // the timing check. Its claim stays inconclusive.
+                    if let Some(ct) = &mut r.report.constant_time
+                        && ct.claim == "inconclusive"
+                    {
+                        ct.note = "constant time not established for aligned blocks".into();
+                    }
                     r.report.given_align = align;
                     r.report.given = Some(format!(
                         "for blocks aligned to {align} bytes: a result resting on it is proved only where its calls pass such blocks"
@@ -14716,13 +14726,24 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .flat_map(|f| f.modulo.iter().map(|m| m.0.clone()))
         .filter(|n| library_code(image, &env, n))
         .collect();
-    for o in library_routines(prog, image, &env, opts, &relied) {
+    let ct_relied = (report.funcs.iter())
+        .filter_map(|f| f.constant_time.as_ref())
+        .flat_map(|ct| ct.rests_on.iter().map(|(name, _)| name.as_str()))
+        .collect();
+    for o in library_routines(prog, image, &env, opts, &relied, &ct_relied) {
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
     crate::timing::mark("library routines");
     crate::timing::mark("verify functions");
     unproved_library(image, &env, &mut report.funcs);
+    // A functional contract can hold while the timing check a caller
+    // needs is bounded. Settle those callers before recording verdicts
+    // on call edges and computing which proofs are unconditional.
+    if let Some(spec) = &opts.ct_spec {
+        ct_hooks::ct_library_requests(&mut report, spec);
+    }
+    ct_hooks::ct_callees(&mut report);
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))
@@ -14774,7 +14795,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         report.cert = Some(total);
     }
-    ct_hooks::ct_callees(&mut report);
     check_data(prog, image, &env, &mut report);
     report.asm_lints = asm_lints(prog, &env, &todo);
     crate::timing::mark("check data");
