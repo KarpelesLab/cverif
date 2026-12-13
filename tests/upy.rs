@@ -337,6 +337,26 @@ fn retained_field_in_call_argument() {
     );
 }
 
+/// GCC keeps the counter across pop. The discrepancy is in the structure
+/// handed to send, so the proof needs to follow pop and can still compare send.
+#[test]
+fn retained_field_in_loop_step() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "retained_count.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    let f = r.funcs.iter().find(|f| f.name == "drain").unwrap();
+    assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+    assert!(f.modulo.iter().any(|(name, _)| name == "send"), "{:?}", f.modulo);
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert!(
+        matches!(status(&mutant, "drain"), Status::Mismatch(_)),
+        "{}",
+        describe(&mutant)
+    );
+}
+
 /// Calls of the program's own `strcmp` on constant strings, which the compiler folds: the
 /// binary never calls it, so the source follows it from the start.  A binary that tests
 /// differently, or passes another text, is still a difference.

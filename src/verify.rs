@@ -609,10 +609,10 @@ struct Job<'a> {
     /// Where the binary may have a copy of the loop head the source stopped at (see
     /// `loops::Lazy::add_copy`).
     copy_miss: std::cell::Cell<Option<CopyMiss>>,
-    /// The proof by induction of a modular attempt is under way (`watch`), and a path of it
-    /// from the function's entry met a call of the binary where the source calls another
-    /// function, on an input that takes the path (`found`, with the callee to follow and the
-    /// difference): see `run_seg`.
+    /// Watch for a reason to retry a modular proof by induction. A mismatch
+    /// between calls from the entry (`run_seg`) or a local kept across a
+    /// helper in a step (`match_memory`) suggests which callee to follow.
+    /// A step need not be reachable, so this only chooses a new attempt.
     watch: std::cell::Cell<bool>,
     found: std::cell::Cell<Option<(u32, String)>>,
 }
@@ -3770,9 +3770,9 @@ fn called_private(job: &Job, ev: &Event) -> Option<u32> {
 }
 
 /// Prefer following the call that could have changed a local if the source reloads it for
-/// a later argument and the binary uses the value from before that call. GCC can keep the
+/// a later call and the binary uses the value from before that call. GCC can keep the
 /// value across a helper that updates other fields. This only chooses a retry. Following
-/// the helper still requires both sides to agree on its effects and on the later argument.
+/// the helper still requires both sides to agree on its effects and on the later call.
 fn argument_culprit(ctx: &Ctx, job: &Job, earlier: &[Event], expect: T, got: T) -> Option<u32> {
     earlier.iter().rev().find_map(|call| {
         let &fid = job.opaque_names.get(&call.name)?;
@@ -3953,7 +3953,21 @@ fn match_memory(
             let bv = ctx.mem_read(&m.mem, a, size, &mut init);
             let v = indet_as_binary(ctx, job, esc, m, v);
             let what = format!("local {name} (offset {off}) at {}", call_desc(ev, k));
-            match_value(ctx, job, cx, esc, ev, (v, bv), &what)?;
+            let checked = match_value(ctx, job, cx, esc, ev, (v, bv), &what);
+            if let Err(Stop::Mismatch(why, _)) = &checked
+                && job.modular
+                && let Some(fid) = argument_culprit(ctx, job, &cx.events[..k], v, bv)
+            {
+                // The earlier helper may have left the field alone. In a
+                // loop this may first show up in a step. Retry from the
+                // entry with that helper's actual effects on both sides.
+                job.stray.set(Some(fid));
+                if job.watch.get() {
+                    job.found.set(Some((fid, why.clone())));
+                    ctx.abandon = true;
+                }
+            }
+            checked?;
         }
     }
     Ok(())
@@ -10584,12 +10598,10 @@ fn verify_attempt(
                 }
                 Err(f) => induction_failure = Some(f),
             }
-            // The path from the entry on which the two sides call different functions names
-            // the callee to follow, as it would have where the exploration path by path met
-            // it: the attempt is retried following it now, instead of after an exploration
-            // that may run out of budget before it gets to that path.  (Which callees are
-            // followed decides what can be proved, never whether a proof holds: following
-            // one is the source's own meaning of the call.)
+            // Retry with the callee suggested by the induction before a
+            // path-by-path exploration can exhaust the budget. Nothing is
+            // concluded from the failed attempt, including where the hint
+            // came from a step whose starting state was only a guess.
             if let Some((c, why)) = found {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
                     eprintln!("  attempt failed in the induction: mismatch: {why}");
