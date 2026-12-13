@@ -809,7 +809,7 @@ pub(crate) fn run_with(
         .flat_map(|f| f.code.iter().chain(&f.pools).copied())
         .collect();
     code.sort();
-    let anchors = super::anchor::anchor(prog, given, &starts, &code);
+    let anchors = super::anchor::anchor(prog, given, &starts, &code, &funcs);
     let mut hyp: HashMap<u32, (u32, String)> = HashMap::new();
     // Functions no proof can name, placed by the calls of the functions around them.
     let mut by_calls: BTreeMap<u32, (u32, String)> = BTreeMap::new();
@@ -856,7 +856,8 @@ pub(crate) fn run_with(
     // What a function was last tried with: it is tried again only when that changed.
     let mut tried_with: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
     let mut attempts: HashMap<u32, usize> = HashMap::new();
-    // Functions given their one attempt past the limit, with every direct callee placed.
+    // Functions given their final attempt once the callees are placed or the
+    // graph has stopped growing.
     let mut last_chance: HashSet<u32> = HashSet::new();
     let mut fallback = false;
     // (Set when `--timeout` stopped the rounds: what was not found then may be found by a run
@@ -993,6 +994,17 @@ pub(crate) fn run_with(
             // Nothing the data or the call graph points at is left: by resemblance alone.
             fallback = true;
             batch = pending.iter().copied().filter(|f| !plan.contains_key(f)).collect();
+        }
+        if batch.is_empty() && big {
+            // The graph has stopped growing even after fallback. Inlined callees
+            // may never receive an address. Use the reserved final attempt if the
+            // candidates or known callees changed since the last trial.
+            batch = pending
+                .iter()
+                .copied()
+                .filter(|f| plan.contains_key(f) && !last_chance.contains(f))
+                .filter(|f| tried_with.get(f) != Some(&key(&env, *f)))
+                .collect();
         }
         if batch.is_empty() {
             break;
@@ -1210,7 +1222,35 @@ pub(crate) fn run_with(
         }
     }
 
+    // A bounded trial may stop before the first call that distinguishes two
+    // functions. Be cautious when a direct machine call has a proved target
+    // absent even from the source's transitive signature and no caller agrees.
+    let proved: BTreeSet<_> = done
+        .values()
+        .filter_map(|t| match t.hit {
+            Some((a, true, ..)) => Some(a),
+            _ => None,
+        })
+        .collect();
+    let unsupported_call = |fid: u32, at: u32| {
+        let supported = src_callers.get(&fid).into_iter().flatten().any(|caller| {
+            *caller != fid
+                && bin_callers
+                    .get(&at)
+                    .is_some_and(|cs| cs.iter().any(|a| claimed.get(a).is_some_and(|fs| fs.contains(caller))))
+        });
+        if supported {
+            return None;
+        }
+        funcs.get(&at)?.calls.iter().copied().find(|a| {
+            proved.contains(a)
+                && claimed
+                    .get(a)
+                    .is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| !sigs[&fid].callees.contains(f)))
+        })
+    };
     // Results.
+    let mut tentative = BTreeMap::new();
     for &fid in &todo {
         let f = &prog.funcs[fid as usize];
         let ga = given_addr(fid);
@@ -1221,11 +1261,21 @@ pub(crate) fn run_with(
         if let Some((at, false, ..)) = t.hit
             && ga != Some(at)
             && hyp.get(&fid).is_none_or(|h| h.0 != at)
-            && claimed.get(&at).is_some_and(|fs| fs.iter().any(|&other| other != fid))
         {
-            t.hit = None;
-            t.last = format!("another function also matches the bounded search at {at:#x}");
-            env.set_func(fid, None);
+            let unsupported = if claimed.get(&at).is_some_and(|fs| fs.iter().any(|&other| other != fid)) {
+                Some(format!("another function also matches the bounded search at {at:#x}"))
+            } else {
+                unsupported_call(fid, at).map(|c| {
+                    format!("no caller confirms the bounded match at {at:#x}, which calls {c:#x} outside the source signature")
+                })
+            };
+            if let Some(reason) = unsupported {
+                t.hit = None;
+                t.last = reason;
+                env.set_func(fid, None);
+            } else {
+                tentative.insert(at, name_of(fid));
+            }
         }
         if t.last.is_empty()
             && let Some(l) = prior_last.get(&fid)
@@ -1443,7 +1493,7 @@ pub(crate) fn run_with(
             out.objects.push((g.name.to_string(), at, obj_size(i)));
         }
     }
-    settle_names(prog, &mut out);
+    settle_names(prog, &mut out, &tentative);
     out
 }
 
@@ -1458,7 +1508,7 @@ fn vacuous(prog: &Program, fid: u32) -> bool {
 /// Names that the proofs do not single out are not given as proved: a match of a function
 /// without observable behaviour is `weak` (it places nothing), and of several source
 /// functions matched to one address the unproved ones give way to the proved one.
-fn settle_names(prog: &Program, out: &mut Outcome) {
+fn settle_names(prog: &Program, out: &mut Outcome, tentative: &BTreeMap<u32, String>) {
     let fid_of = |name: &str| prog.funcs.iter().position(|f| &*f.name == name && f.body.is_some());
     let strength = |how: &str| match how {
         "given" => 5,
@@ -1494,10 +1544,24 @@ fn settle_names(prog: &Program, out: &mut Outcome) {
         let e = best.entry(m.addr).or_insert(0);
         *e = (*e).max(strength(m.how));
     }
+    // The data pass can place another callback after the first check for
+    // competing bounded matches. A name with independent evidence stays.
+    let from_data: BTreeSet<_> = out
+        .matches
+        .iter()
+        .filter(|m| m.how == "by-data")
+        .map(|m| m.addr)
+        .collect();
     let mut kept = Vec::new();
     for m in std::mem::take(&mut out.matches) {
         let top = best.get(&m.addr).copied().unwrap_or(0);
-        if m.how != "weak" && m.how != "recognised" && strength(m.how) < top && top >= 3 {
+        if m.how == "bounded" && from_data.contains(&m.addr) && tentative.get(&m.addr) == Some(&m.source) {
+            out.not_found.push((
+                m.source.clone(),
+                format!("the data places another function at the bounded match at {:#x}", m.addr),
+            ));
+            unplace.push((m.source.clone(), m.addr));
+        } else if m.how != "weak" && m.how != "recognised" && strength(m.how) < top && top >= 3 {
             out.not_found.push((
                 m.source.clone(),
                 format!(
@@ -2235,6 +2299,82 @@ mod tests {
         assert!(matches!(t.hit, Some((_, true, 2, _))), "{:?} {}", t.hit, t.last);
         assert_eq!(t.bound, [("later".into(), at + 8)]);
         assert!(t.modulo.iter().any(|name| name == "later"));
+    }
+
+    #[test]
+    fn late_table_evidence_competes_with_bounded_names() {
+        let prog = crate::c::parse_text(
+            "late.c",
+            "unsigned f(unsigned x) { return x; }
+             unsigned g(unsigned x) { return x + 1; }",
+            &crate::c::Options::default(),
+        )
+        .unwrap();
+        let addr = 0x0800_0000;
+        for independent in [false, true] {
+            let mut out = Outcome::default();
+            for (name, how) in [("f", "bounded"), ("g", "by-data")] {
+                let fid = prog.funcs.iter().position(|f| &*f.name == name).unwrap() as u32;
+                out.preset.funcs.push((fid, addr));
+                out.matches.push(Match {
+                    source: name.into(),
+                    addr,
+                    how,
+                    also: Vec::new(),
+                    detail: String::new(),
+                });
+            }
+            let mut tentative = BTreeMap::new();
+            if !independent {
+                tentative.insert(addr, "f".into());
+            }
+            settle_names(&prog, &mut out, &tentative);
+            assert!(out.matches.iter().any(|m| m.source == "g"));
+            assert_eq!(out.matches.iter().any(|m| m.source == "f"), independent);
+            assert_eq!(out.preset.funcs.len(), 1 + independent as usize);
+        }
+    }
+
+    #[test]
+    fn bounded_trial_misses_a_named_call() {
+        let mut opts = crate::discover::Options::default();
+        let image = crate::discover::open(
+            // Two early returns, then a tail call to helper on the third path.
+            &[
+                1, 0x28, 0, 0xd9, 0x70, 0x47, // cmp r0, #1; bls small; bx lr
+                0, 0x28, 1, 0xd0, 2, 0x30, 0x70, 0x47, // small: cmp r0, #0; beq zero; adds r0, #2; bx lr
+                0xff, 0xe7, 1, 0x30, 0x70, 0x47, // zero: b helper; helper: adds r0, #1; bx lr
+            ],
+            0x0800_0000,
+            &[],
+            &["08000000 00000010 T fn_08000000\n08000010 00000004 T helper".into()],
+            &mut opts,
+        )
+        .unwrap();
+        for (tail, supported) in [("2", false), ("helper(x)", true)] {
+            let text = format!(
+                "unsigned helper(unsigned x) {{ return x + 1; }}
+                 unsigned f(unsigned x) {{ if (x > 1) return x; if (x) return x + 2; return {tail}; }}"
+            );
+            let prog = crate::c::parse_text("bounded.c", &text, &crate::c::Options::for_image(&image)).unwrap();
+            let mut verify = VerifyOptions::default();
+            verify.limits.max_paths = 2;
+            let (a, _) = crate::discover::discover_with_source(&image, &prog, &opts, &verify);
+            let named = a
+                .discovery
+                .matches
+                .iter()
+                .any(|m| m.source == "f" && m.how == "bounded");
+            assert_eq!(named, supported, "{:?}", a.discovery.matches);
+            if !supported {
+                assert!(
+                    a.discovery
+                        .not_found_why
+                        .iter()
+                        .any(|why| why.contains("outside the source signature"))
+                );
+            }
+        }
     }
 
     /// Both candidates return x on the first path. Neither has yet

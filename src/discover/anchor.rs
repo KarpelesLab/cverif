@@ -168,7 +168,13 @@ impl Finder<'_> {
 
 /// Locate the constant objects of `prog` in `image`.  `starts`: the function entries found
 /// in the image; `code`: the ranges that are code or literal pools (no object lies there).
-pub fn anchor(prog: &Program, image: &Image, starts: &BTreeSet<u32>, code: &[(u32, u32)]) -> Anchors {
+pub fn anchor(
+    prog: &Program,
+    image: &Image,
+    starts: &BTreeSet<u32>,
+    code: &[(u32, u32)],
+    funcs: &BTreeMap<u32, &super::Func>,
+) -> Anchors {
     let mut f = Finder {
         prog,
         image,
@@ -322,8 +328,92 @@ pub fn anchor(prog: &Program, image: &Image, starts: &BTreeSet<u32>, code: &[(u3
             }
         }
         if !progress {
-            break;
+            // Otherwise indistinguishable objects can have distinct users. Require
+            // one location consistent with both the object and the constants of
+            // already located functions that name it directly.
+            let mut uses: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+            for (&fid, (addr, _)) in &f.out.funcs {
+                let Some(func) = funcs.get(addr) else { continue };
+                for gid in super::matcher::refs(prog, fid).globals {
+                    if let Some(c) = cands.get(&gid) {
+                        uses.entry(gid)
+                            .or_default()
+                            .extend(func.consts.iter().filter(|at| c.contains(at)));
+                    }
+                }
+            }
+            for (&gid, places) in &uses {
+                if let Some(&at) = places.first()
+                    && places.len() == 1
+                    && !uses.iter().any(|(other, hits)| *other != gid && hits.contains(&at))
+                {
+                    // The next pass checks the whole object graph again before
+                    // placing anything, including pointers to other objects.
+                    cands.insert(gid, vec![at]);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
         }
     }
     f.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn located_user_distinguishes_callback_tables() {
+        const BASE: u32 = 0x0800_0000;
+        for uses_left in [false, true] {
+            let bin: Vec<u8> = [
+                0x4770_4800, // maker: ldr r0, [pc, #0] ; bx lr
+                if uses_left { BASE + 16 } else { 0 },
+                0x4770_2001, // first: movs r0, #1 ; bx lr
+                0x4770_2002, // second: movs r0, #2 ; bx lr
+                0x1122_3344,
+                BASE + 9, // left
+                0x1122_3344,
+                BASE + 13, // right
+                0x5566_7788,
+                BASE + 1, // root
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            let mut opts = crate::discover::Options {
+                no_vectors: true,
+                ..Default::default()
+            };
+            let symbols = "08000000 00000008 T a\n08000008 00000004 T b\n0800000c 00000004 T c";
+            let image = crate::discover::open(&bin, BASE, &[], &[symbols.to_string()], &mut opts).unwrap();
+            let prog = crate::c::parse_text(
+                "tables.c",
+                "typedef unsigned (*cb)(void);
+                 struct table { unsigned tag; cb fun; };
+                 unsigned first(void) { return 1; }
+                 unsigned second(void) { return 2; }
+                 const struct table left = { 0x11223344, first };
+                 const struct table right = { 0x11223344, second };
+                 unsigned maker(void) { return (unsigned)&left; }
+                 const struct table root = { 0x55667788, maker };",
+                &crate::c::Options::for_image(&image),
+            )
+            .unwrap();
+            let d = crate::discover::discover(&image, &opts).discovery;
+            let funcs = d.funcs.iter().map(|f| (f.addr, f)).collect();
+            let starts = BTreeSet::from([BASE, BASE + 8, BASE + 12]);
+            let anchors = anchor(&prog, &image, &starts, &[(BASE, BASE + 16)], &funcs);
+            let addr = |name: &str| {
+                let fid = prog.funcs.iter().position(|f| &*f.name == name).unwrap() as u32;
+                anchors.funcs.get(&fid).map(|p| p.0)
+            };
+            assert_eq!(addr("maker"), Some(BASE));
+            assert_eq!(addr("first"), uses_left.then_some(BASE + 8));
+            assert_eq!(addr("second"), uses_left.then_some(BASE + 12));
+        }
+    }
 }
