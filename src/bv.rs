@@ -2307,7 +2307,7 @@ impl Prover {
     /// condition on the snapshot.  So the new query holds exactly where the old one does.
     /// Only its proof is used (a model of it leaves the replaced loads out).
     fn fixed_by_facts(&mut self, tm: &mut Terms, key: &[T], goal: T) -> Option<(Vec<T>, T)> {
-        if self.fixing || self.pinning || self.checker.is_some() || self.rom.is_empty() {
+        if self.fixing || self.pinning || self.rom.is_empty() {
             return None;
         }
         let mut map: FxHashMap<T, T> = FxHashMap::default();
@@ -2321,6 +2321,9 @@ impl Prover {
         }
         if map.is_empty() {
             return None;
+        }
+        if self.checker.is_some() {
+            return self.checked_divisor(tm, key, goal, &map);
         }
         // (Only where the goal mentions one of them: otherwise the facts the question is
         // about are what it was, and the answer the solver's.)
@@ -2399,6 +2402,56 @@ impl Prover {
             }
         }
         // (Values alone put in: unit propagation does as much in the solver.)
+        None
+    }
+
+    /// When certifying, avoid substituting image bytes on the strength of
+    /// the address calculation alone. For a divisor read from a table,
+    /// prove the original symbolic load equal to the proposed value under
+    /// just the input equalities. This small query uses the usual ROM
+    /// refinement and proof checker. Only then normalise the arithmetic
+    /// with that equality, keeping all the original path conditions.
+    fn checked_divisor(&mut self, tm: &mut Terms, key: &[T], goal: T, map: &FxHashMap<T, T>) -> Option<(Vec<T>, T)> {
+        self.marks.start(tm.len());
+        let mut stack = vec![goal];
+        while let Some(t) = stack.pop() {
+            if !self.marks.insert(t) {
+                continue;
+            }
+            Self::push_children(tm.node(t), &mut stack);
+            let (Node::UDiv(_, d) | Node::SDiv(_, d)) = *tm.node(t) else {
+                continue;
+            };
+            let load = match *tm.node(d) {
+                Node::ZExt(x) | Node::SExt(x) => x,
+                _ => d,
+            };
+            let Node::Load(m, a) = *tm.node(load) else {
+                continue;
+            };
+            if m >= crate::sym::UNINIT_EPOCH || tm.width(load) != 8 {
+                continue;
+            }
+            let at = tm.subst_deep_with(a, map, &mut FxHashMap::default());
+            let byte = self.rom_byte(tm.as_const(at)?)?;
+            let value = tm.konst(8, byte as u64);
+            let same = tm.eq(load, value);
+            let facts: Vec<T> = key
+                .iter()
+                .copied()
+                .filter(|&k| matches!(*tm.node(k), Node::Eq(x, v) if map.get(&x) == Some(&v)))
+                .collect();
+            self.fixing = true;
+            let v = self.prove_capped(tm, &facts, same, FIX_CONFLICTS);
+            self.fixing = false;
+            if matches!(v, Verdict::Proved) {
+                let mut fixed = FxHashMap::default();
+                fixed.insert(load, value);
+                let g = tm.subst_with(goal, &fixed, &mut FxHashMap::default());
+                return Some((key.to_vec(), g));
+            }
+            break;
+        }
         None
     }
 
@@ -3341,12 +3394,8 @@ mod tests {
         p.prove(tm, &[], g)
     }
 
-    /// A model moved along a symbol to where two values meet (see `rebind_targets`) is a
-    /// counterexample only where it satisfies every assumption: an object that can sit at the
-    /// place is shown to, and one whose alignment or distance from another pointer rules the
-    /// place out is still proved apart.
     /// A proof is reused for a question with the assumptions it used among others, and only
-    /// then (`Prover::proved`).
+    /// then (`Prover::proved`). Certification requires a fresh checked answer.
     #[test]
     fn proofs_reused_from_their_cores() {
         let mut tm = Terms::new();
@@ -3365,13 +3414,23 @@ mod tests {
         let c = tm.ult(z, nine);
         assert!(matches!(p.prove(&mut tm, &[a, b], goal), Verdict::Proved));
         let hits = p.core_hits;
+        let checks = p.cert.checked;
         assert!(matches!(p.prove(&mut tm, &[c, a], goal), Verdict::Proved));
-        assert_eq!(p.core_hits, hits + 1);
+        if p.checker.is_some() {
+            assert_eq!(p.core_hits, hits);
+            assert!(p.cert.checked > checks && p.cert.failure.is_none());
+        } else {
+            assert_eq!(p.core_hits, hits + 1);
+        }
         assert!(matches!(p.prove(&mut tm, &[b, c], goal), Verdict::Refuted(_)));
         let odd = tm.not(a);
         assert!(matches!(p.prove(&mut tm, &[odd, b], goal), Verdict::Refuted(_)));
     }
 
+    /// A model moved along a symbol to where two values meet (see `rebind_targets`) is a
+    /// counterexample only where it satisfies every assumption: an object that can sit at the
+    /// place is shown to, and one whose alignment or distance from another pointer rules the
+    /// place out is still proved apart.
     #[test]
     fn rebound_candidates() {
         let mut tm = Terms::new();
@@ -3670,6 +3729,30 @@ mod tests {
         assert!(p.cert.checked > 0 && p.cert.failure.is_none(), "{:?}", p.cert);
         assert!(matches!(adder_identity(&mut tm, &mut p, 24), Verdict::Proved));
         assert!(p.cert.checked > 1 && p.cert.failure.is_none(), "{:?}", p.cert);
+    }
+
+    #[test]
+    fn certify_division_by_a_table_entry() {
+        let mut tm = Terms::new();
+        let mut p = Prover::configured(false, true);
+        p.rom = vec![(0x100, vec![2, 3, 4])];
+        let n = tm.sym("n", 32);
+        let index = tm.sym("index", 32);
+        let at = tm.add_const(index, 0x100);
+        let byte = tm.load(0, at, 1);
+        let d = tm.zext(byte, 32);
+        let three = tm.konst(32, 3);
+        let left = tm.udiv(n, d);
+        let right = tm.udiv(n, three);
+        let goal = tm.eq(left, right);
+        let one = tm.konst(32, 1);
+        let fixed = tm.eq(index, one);
+        assert!(matches!(p.prove_capped(&mut tm, &[fixed], goal, 200), Verdict::Proved));
+        assert!(p.cert.checked > 0 && p.cert.failure.is_none());
+        let two = tm.konst(32, 2);
+        let other = tm.eq(index, two);
+        assert!(matches!(p.prove(&mut tm, &[other], goal), Verdict::Refuted(_)));
+        assert!(matches!(p.prove(&mut tm, &[], goal), Verdict::Refuted(_)));
     }
 
     #[test]

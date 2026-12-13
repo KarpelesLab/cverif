@@ -173,6 +173,15 @@ and accepts the answer only if the named clause was checked and consists of
 negated assumptions. `tests/certify_fuzz.rs` feeds it real and corrupted proofs
 and checks everything it accepts against brute-force enumeration.
 
+For a division by a byte read from a constant table, a path condition can
+fix the index even when the original load has a symbolic address. In
+certification mode cverif asks the solver to prove the load equal to the
+proposed byte under the input equalities alone. Once the checker accepts
+that answer, the normaliser can substitute the byte in the arithmetic
+goal. All the original path conditions still apply. For example,
+`mp_int_format_size` in MicroPython divides by a table entry that is 3
+when the base is 10.
+
 What certification does not cover: the bit-blasting of terms into clauses
 (`src/bv.rs`: the circuits must mean what the terms mean), the normaliser's
 rewrites (`src/term.rs`: most obligations are settled there without reaching the
