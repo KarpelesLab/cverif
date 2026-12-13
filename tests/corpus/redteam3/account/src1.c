@@ -9,6 +9,15 @@ int a2(int x) {
     if (FEATURE) {
         x = x * 3;
     }
+    if (FEATURE >= 2 && x) {
+        return 5;
+    }
+    if (sizeof(int) != sizeof(unsigned)) {
+        return 6;
+    }
+    if (x >= 2) {
+        return 7;
+    }
     return x + 1;
 }
 int a3(unsigned i) {

@@ -126,10 +126,11 @@ listed instead:
   JSON (`"source_functions_not_in_binary"`, `"source_points_not_in_binary"`)
   the names;
 - statements that **a constant condition rules out** inside functions that do
-  have code (`if (FEATURE) ...` with the feature configured to 0, the other
-  arm of `if (1)`): no code exists for them. The summary counts them, `-v`
-  and `"source_no_code"` list them. A statement that is unreachable for any
-  other reason stays in the total as unproved.
+  have code. These include a feature configured to zero in `if (FEATURE)`
+  and comparisons such as `if (LEVEL >= 2)` when both operands are integer
+  constants of the same type after conversion. The summary counts them, and
+  `-v` and `"source_no_code"` list them. A statement that is unreachable
+  for any other reason stays in the total as unproved.
 
 *Binary coverage* is the share of the bytes of the executable sections that
 are accounted for: instructions on a proved path, literal pools and tables a

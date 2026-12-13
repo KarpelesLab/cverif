@@ -602,8 +602,11 @@ fn coverage_counts_each_definition_once_and_only_what_has_code() {
     }
     assert_eq!(r.absent_points, 2);
     assert!(!r.absent.iter().any(|a| a == "twice"));
-    assert_eq!(r.src_no_code.len(), 1, "{:?}", r.src_no_code);
-    assert_eq!(r.src_no_code[0].2, "a2");
+    // The feature and sizeof comparisons are constant. A comparison
+    // with the argument still needs both outcomes covered.
+    assert_eq!(r.src_no_code.len(), 3, "{:?}", r.src_no_code);
+    assert!(r.src_no_code.iter().all(|(_, _, name)| name == "a2"));
+    assert_eq!(r.src_points.iter().filter(|p| p.func == "a2").count(), 6);
     assert_eq!(r.bin.0, r.bin.1, "binary coverage is not complete\n{d}");
     assert!(
         r.bin_constants >= 4,

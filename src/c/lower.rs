@@ -140,6 +140,28 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
 pub(crate) fn const_truth(e: &Expr) -> Option<bool> {
     match &e.kind {
         EK::Const(v) => Some(*v != 0),
+        // A feature level check (LEVEL >= MIN) or a comparison of two
+        // sizeof results. Only direct constants of the same integer type,
+        // after the usual arithmetic conversions.
+        EK::Bin(op, a, b)
+            if a.ty == b.ty
+                && let (EK::Const(x), EK::Const(y)) = (&a.kind, &b.kind) =>
+        {
+            let order = match a.ty {
+                INT | LONG => (*x as i32).cmp(&(*y as i32)),
+                UINT | ULONG => (*x as u32).cmp(&(*y as u32)),
+                LLONG => (*x as i64).cmp(&(*y as i64)),
+                ULLONG => x.cmp(y),
+                _ => return None,
+            };
+            Some(match op {
+                BinOp::Eq => order.is_eq(),
+                BinOp::Ne => order.is_ne(),
+                BinOp::Lt => order.is_lt(),
+                BinOp::Le => order.is_le(),
+                _ => return None,
+            })
+        }
         EK::LogNot(a) => const_truth(a).map(|v| !v),
         EK::LogAnd(a, b) => match (const_truth(a), const_truth(b)) {
             (Some(false), _) => Some(false),
