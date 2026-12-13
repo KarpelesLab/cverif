@@ -438,12 +438,15 @@ fn later_pointer() {
     };
     let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
     assert_eq!(*status(&r, "sum_then_pair"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
-    assert!(
-        matches!(status(&r, "sum_then_pair"), Status::Mismatch(_)),
-        "{}",
-        describe(&r)
-    );
+    // A change to the sum or to the actual dereference after the loop must fail.
+    for flag in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", flag), &[file], opts());
+        assert!(
+            matches!(status(&r, "sum_then_pair"), Status::Mismatch(_)),
+            "{flag}: {}",
+            describe(&r)
+        );
+    }
 }
 
 /// The path fixes the initial accumulator to zero or minus one. GCC can use
