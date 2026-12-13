@@ -822,6 +822,31 @@ fn joins_with_inlined_loop() {
     );
 }
 
+/// The loops on each side of the branch need different starting states.
+/// A path through the second copy also sees the first copy's writes.
+#[test]
+fn disjoint_runs() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "disjoint_runs.c";
+    let mut opts = budget();
+    // Certificate checking changes the cost of finding the sample paths.
+    opts.work_limit = if cverif::verify::certify_by_default() {
+        40_000
+    } else {
+        15_000
+    };
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "copy_runs"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(
+        matches!(status(&r, "copy_runs"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// If the first pass runs once, its test is visited twice but its body
 /// only once. The next pass must get a different loop head in the binary.
 #[test]

@@ -2744,8 +2744,8 @@ struct BlindAt {
     over: bool,
 }
 
-/// The part of what is left of the budget the blind search of `explore` has before the
-/// steered paths are tried: one in this many.
+/// The usual fraction of the remaining budget for the blind search before
+/// trying steered paths, expressed as a divisor.
 const BLIND_SHARE: u64 = 8;
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -2978,7 +2978,7 @@ fn explore_paths(
         out
     };
     let budget = |why: String| Failure::new("budget", format!("{why} while looking for a path through the loop"), 1);
-    // The blind search first, with an eighth of what is left: where the path wanted is near
+    // The blind search first, usually with an eighth of what is left: where the path wanted is near
     // the entry it finds it in a few hundred units of work.  Then paths steered round the
     // loops (`search::steered`): a handful of paths where the blind search may run hundreds.
     // Then, if neither found a path round a loop, the blind search goes on with all that is
@@ -2987,7 +2987,18 @@ fn explore_paths(
     // function's own goes round on the other branch, took a quarter of the budget of the
     // whole induction before the steered paths found in a thousand what it was looking for.)
     let left = |ctx: &Ctx| whole.saturating_sub(ctx.work());
-    let share = left(ctx) / BLIND_SHARE;
+    // With several disjoint loops in this function, the path steered to
+    // a later loop can skip all the earlier ones. Give the initial search
+    // longer to find paths through several loops. The prefix proof can
+    // then use the state left by the preceding iterations.
+    let mut seen = HashSet::new();
+    let disjoint = !long
+        && avoid.is_empty()
+        && loops.len() >= 4
+        && loops
+            .iter()
+            .all(|l| cut_chain(l.head) == 0 && l.inside.iter().all(|&b| seen.insert(b)));
+    let share = left(ctx) / if disjoint { 3 } else { BLIND_SHARE };
     let w0 = ctx.work();
     ctx.prof_enter(|| "blind".into());
     let done = blind(ctx, &mut consider, share, &mut at).map_err(budget);
