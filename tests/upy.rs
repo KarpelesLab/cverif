@@ -953,6 +953,38 @@ fn format_dispatch() {
     }
 }
 
+/// GCC keeps the old values of two fields and delays both writes until
+/// it knows how many iterations ran. Either field can have a wrong step.
+#[test]
+fn held_fields() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "held_fields.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "trim"), Status::Proved, "{}", describe(&r));
+    for mutant in ["CHANGE=1", "CHANGE=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
+        assert!(matches!(status(&r, "trim"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// The guard in an inlined record reader is split across its back edges.
+/// Exercise both arms, with a wrong argument to each writer in turn.
+#[test]
+fn record_arms() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "record_arms.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    for mutant in ["CHANGE=1", "CHANGE=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
+        assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// Searching for loop relations between many live pairs of widened
 /// bytes should not construct every possible difference.
 #[test]
@@ -1099,6 +1131,41 @@ fn inlined_scans() {
     assert_eq!(*status(&r, "gather"), Status::Proved, "{}", describe(&r));
     let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
     assert!(matches!(status(&r, "gather"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
+/// A masked flag stays clear across a loop filling the output buffer.
+#[test]
+fn fill_if_clear() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "fill_if_clear.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "fill_if_clear"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(
+        matches!(status(&r, "fill_if_clear"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
+/// The binary reuses the original destination after walking it
+/// forward and counting the remaining elements down.
+#[test]
+fn copy_at() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "copy_at.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "copy_at"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "copy_at"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
 /// If the first pass runs once, its test is visited twice but its body
@@ -2480,6 +2547,7 @@ fn micropython_optimized() {
         "compile_decorated",
         "compile_for_stmt",
         "mp_repl_autocomplete",
+        "mp_lexer_to_next",
     ]
     .into_iter()
     .filter_map(|name| {

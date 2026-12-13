@@ -506,6 +506,9 @@ enum View {
 
 #[derive(Clone, Debug)]
 enum Cand {
+    /// A loop counting down keeps the original start of the array:
+    /// cursor + stride * (remaining - length).
+    Stride(usize, usize, usize, u64),
     /// The location holds this value on every arrival.
     Inv(T),
     /// A machine location holds the value of source location `.0`.
@@ -786,6 +789,12 @@ const LOOPING: usize = 24;
 const BLOCK_MASK: usize = (1 << CHAIN_SHIFT) - 1;
 
 impl Chains {
+    // A wrapper with several loops and a nested call. Stepping from an
+    // inlined inner loop also has to carry values of the suspended caller.
+    fn nested_scans(&self) -> bool {
+        !self.inline_headers.is_empty() && self.sites.iter().any(|site| site.len() > 1)
+    }
+
     fn new(fid: u32) -> Chains {
         Chains {
             sites: vec![Vec::new()],
@@ -921,6 +930,8 @@ struct Cut {
     pred_exprs: Vec<(Expr, bool)>,
     /// Expressions of the source whose value a machine location may hold (`Cand::Val`).
     exprs: std::rc::Rc<Vec<Expr>>,
+    /// Expressions from this index on are evaluated one frame out.
+    caller_begin: usize,
     /// Comparisons between variables of the source believed to hold on every arrival, with
     /// the activation (index into `frames`) whose locals they are of.
     facts: Vec<(Expr, bool, usize)>,
@@ -1040,6 +1051,12 @@ fn dyn_havoc_id(id: usize, k: usize) -> u32 {
 }
 
 impl Cut {
+    /// Evaluate each expression in its own activation, both when sampling
+    /// a possible relation and when checking it on every arrival.
+    fn expression_frame(&self, k: usize) -> &Frame {
+        &self.frames[self.frames.len() - 1 - usize::from(k >= self.caller_begin)]
+    }
+
     fn refuted(&self) -> bool {
         !self.fail_c.is_empty()
             || !self.fail_m.is_empty()
@@ -1439,8 +1456,8 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             EK::Cast(x) if !leaf(p, e) => atoms(p, x, out),
             EK::Bin(Eq | Ne | Lt | Le, a, b) if operand(p, a) && operand(p, b) => out.push(e),
             // A bit of a flag word tested (`flags & 16`, `(flags & 16) != 0`).
-            EK::Bin(And, a, k) if leaf(p, a) && matches!(k.kind, EK::Const(_)) && !p.is_float(e.ty) => out.push(e),
-            EK::Bin(Eq | Ne, a, z) if matches!(z.kind, EK::Const(0)) && matches!(a.kind, EK::Bin(And, ..)) => {
+            EK::Bin(And, a, k) if leaf(p, a) && const_operand(k).is_some() && !p.is_float(e.ty) => out.push(e),
+            EK::Bin(Eq | Ne, a, z) if const_operand(z) == Some(0) && matches!(a.kind, EK::Bin(And, ..)) => {
                 atoms(p, a, out)
             }
             _ if leaf(p, e) && !matches!(e.kind, EK::Const(_)) => out.push(e),
@@ -2172,7 +2189,7 @@ fn const_operand(e: &Expr) -> Option<u64> {
 /// Expressions of the function whose value the machine code may keep in a register or a stack
 /// slot across the iterations of a loop: every side-effect-free subexpression that is more than
 /// a variable or a constant, and the address of whatever is read through a pointer.
-fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> {
+fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool, caller: bool) -> Vec<Expr> {
     fn simple(p: &Program, e: &Expr) -> bool {
         match &e.kind {
             EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
@@ -2316,6 +2333,20 @@ fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> 
             }
             // A bound of the following loop can be computed before this
             // one. Give nearby tests the same chance as enclosing tests.
+            if caller {
+                for b in body.blocks.iter().skip(at.saturating_sub(6)).take(12) {
+                    for op in &b.ops {
+                        match &op.kind {
+                            crate::c::ast::OpKind::Eval(e) => walk(p, e, &mut found),
+                            crate::c::ast::OpKind::Init { items, .. } => {
+                                for (_, e) in items {
+                                    walk(p, e, &mut found);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for b in body.blocks.iter().skip(at + 1).take(10) {
                 if let Term::Br(e, ..) = &b.term {
                     walk(p, e, &mut found);
@@ -3333,8 +3364,19 @@ fn explore_prefix_paths(
     range: Code,
     avoid: &[u32],
 ) -> Option<Explored> {
-    let watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
+    let mut watch: Vec<usize> = loops.iter().flat_map(|l| l.cands.iter().copied()).collect();
     let target = loops[li].cands[0];
+    // Also sample straight-line blocks between scans, for a checkpoint
+    // before a call shared by several of the paths to later loops.
+    if chains.nested_scans()
+        && li > 1
+        && let Some((_, body)) = chains.body(job.prog, target)
+    {
+        let x = cut_chain(target) << CHAIN_SHIFT;
+        watch.extend((0..body.blocks.len()).map(|i| x | i));
+        watch.sort_unstable();
+        watch.dedup();
+    }
     let within = |a: &u32| range.contains(*a);
     // (branch decisions, targets of backward jumps, block boundaries passed, the seed of a
     // steered path's input: see `search::sampled`)
@@ -3385,6 +3427,11 @@ fn explore_prefix_paths(
             true
         })
     };
+    // Avoid blind unrolling of all the earlier scans to sample a later
+    // one. The attempt can add its cut on the path that reaches it.
+    if chains.nested_scans() && li > 1 && found.is_none() {
+        return None;
+    }
     'search: for depth in [4usize, 8, 14, 24] {
         if steered == Some(true) {
             break;
@@ -3586,7 +3633,7 @@ fn prefix_pairs(ex: &Explored, l: &CLoop, pc: u32, taken: &[usize]) -> Vec<Pair>
 /// be the repeated address even if the backward jump targets a block
 /// before it. The attempt still checks every arrival on every path.
 fn inline_pair(chains: &Chains, l: &CLoop, ex: &Explored, taken: &dyn Fn(usize, u32) -> bool) -> Option<Pair> {
-    if chains.inline_headers.is_empty() || l.cands.get(1) != Some(&l.head) {
+    if l.cands.len() < 3 || chains.inline_headers.is_empty() || l.cands.get(1) != Some(&l.head) {
         return None;
     }
     let block = l.cands[0];
@@ -3669,8 +3716,18 @@ fn prefix_plan(
     let lazy =
         |l: &CLoop| lazy_ok(job, chains) && loops.iter().any(|o| nested(l, o)) && !loops.iter().any(|o| nested(o, l));
     for li in 0..loops.len() {
+        // Once past the first call, let Lazy add cuts from the steps.
+        if chains.nested_scans()
+            && found.len() >= 2
+            && found
+                .iter()
+                .any(|(_, _, _, ex, _)| ex.c.last().is_some_and(|c| c.nev > 0))
+        {
+            break;
+        }
         ctx.check_deadline().ok()?;
         let l = &loops[li];
+
         if lazy(l) {
             continue;
         }
@@ -3731,6 +3788,18 @@ fn prefix_plan(
         // A scan inside this loop can be empty. Pair the first call
         // outside the scan when every cycle of the outer loop makes it.
         let mut pair = inline_pair(chains, l, &ex, &|_, _| false).unwrap_or(pair);
+        // A do-while whose test the compiler peeled can enter the
+        // repeated code at the increment, just before the next test.
+        if chains.nested_scans()
+            && l.cands.len() == 3
+            && l.cands[0] == l.head
+            && pair.block == l.head
+            && chains.inline_headers.contains(&pair.pc)
+            && same_calls(&ex, l.cands[1], pair.pc)
+        {
+            pair.block = l.cands[1];
+        }
+
         if !chains.call_copies.is_empty()
             && !l.innermost(loops)
             && let Some(c) =
@@ -3787,6 +3856,28 @@ fn prefix_plan(
                 "path prefix: loop {li} cut at block {:x}, {:#x}, lead {}",
                 pair.block, pair.pc, pair.lead
             );
+        }
+        // Two scans can take different paths to a shared call. A
+        // checkpoint there keeps each later scan from replaying them.
+        if chains.nested_scans()
+            && cuts.len() >= 2
+            && let Some(c) = ex.c.windows(2).find(|s| s[0].nev < s[1].nev)
+            && let Some(m) = ex.m.windows(2).find(|s| s[0].nev < s[1].nev)
+            && c[0].nev == m[0].nev
+            && !taken.contains(&c[0].block)
+            && !cuts.iter().any(|cut: &Cut| cut.m_pc == m[0].pc)
+        {
+            let join = Pair {
+                block: c[0].block,
+                pc: m[0].pc,
+                lead: 1,
+                ratio: 1,
+                sync: false,
+            };
+            if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), join, &[]) {
+                taken.push(join.block);
+                cuts.push(cut);
+            }
         }
         if let Some(cut) = build_cut(ctx, job, chains, &ex, cuts.len(), *pair, &[]) {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -4417,8 +4508,22 @@ fn build_cut_in(
         ),
         None => (None, None),
     };
-    let mut found = value_exprs(p, body, c_block & BLOCK_MASK, !exposed.is_empty());
+    let mut found = value_exprs(p, body, c_block & BLOCK_MASK, !exposed.is_empty(), false);
     found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
+    let caller_begin = found.len();
+    if chains.nested_scans() && frames.len() > 2 {
+        let caller = &frames[frames.len() - 2];
+        let at = chains.sites[cut_chain(c_block)].last()?.block;
+        let b = p.funcs[caller.fid as usize].body.as_ref()?;
+        let mut rest = value_exprs(p, b, at, true, true);
+        rest.retain(|e| {
+            matches!(
+                e.kind,
+                EK::Bin(BinOp::Add | BinOp::Sub | BinOp::And, ..) | EK::PtrAdd(..) | EK::Addr(..) | EK::Load(..)
+            )
+        });
+        found.extend(rest);
+    }
     let exprs = std::rc::Rc::new(found);
     // (Reading them where the memory has a long history builds many terms: a cut whose
     // values ran out of budget is not set up, as one whose attempt would stop at once.)
@@ -4429,7 +4534,12 @@ fn build_cut_in(
                 chains.cut_short.set(true);
                 return None;
             }
-            out.push(value_of(ctx, job, &inner, mem, e));
+            let fr = if out.len() < caller_begin {
+                &inner
+            } else {
+                &frames[frames.len() - 2]
+            };
+            out.push(value_of(ctx, job, fr, mem, e));
         }
         Some(out)
     };
@@ -5184,6 +5294,65 @@ fn build_cut_in(
                 }
             }
         }
+        // A saved bit test can look constant on the sampled path.
+        if chains.nested_scans()
+            && steady
+            && w == 32
+            && ctx.tm.as_const(mv1[i]).is_some()
+            && matches!(l.place, Place::Reg(4..=11) | Place::Mem { .. })
+        {
+            for (k, &e) in ev1.iter().enumerate() {
+                if let Some(t) = e
+                    && ctx.tm.width(t) == w
+                    && ev2.as_ref().is_none_or(|v| v[k] == e)
+                    && matches!(exprs[k].kind, EK::Bin(BinOp::And, ..))
+                    && (t == mv1[i] || !ctx.mentions_uninit(t) && same_on_path(ctx, ex, t, mv1[i]))
+                {
+                    l.cands.push(Cand::Val(k, View::Same));
+                }
+            }
+        }
+        if chains.nested_scans()
+            && steady
+            && w == 32
+            && matches!(l.place, Place::Mem { .. } | Place::Reg(0..=12))
+            && ctx.tm.as_const(mv1[i]).is_none()
+        {
+            // A bound kept in the frame for a later loop can be a
+            // difference of locals of an outer function.
+            if let Node::Sum(ts, d) = ctx.tm.node(mv1[i])
+                && let [(x, a), (y, b)] = &ts[..]
+            {
+                for (t, scale, u, sign) in [(*x, *a, *y, *b), (*y, *b, *x, *a)] {
+                    if sign != 1 && sign != 0xffffffff {
+                        continue;
+                    }
+                    for &j in fixed.iter().filter(|&&j| cv1[j] == t) {
+                        for &k in fixed.iter().filter(|&&k| cv1[k] == u) {
+                            l.cands.push(Cand::Two(j, scale, k, sign != 1, None, *d));
+                        }
+                    }
+                }
+            }
+            // If the cursor advanced while a counter went down, the
+            // binary may keep a fixed base to resume from at the end.
+            for (j, &c) in cv1.iter().enumerate() {
+                if c != mv1[i] || ctx.mentions_uninit(c) {
+                    continue;
+                }
+                let Some(step @ (1 | 2 | 4 | 8)) = dc[j] else { continue };
+                for (k, &v) in cv1.iter().enumerate() {
+                    if dc[k] != Some(-1) {
+                        continue;
+                    }
+                    for &x in &fixed {
+                        if cv1[x] == v {
+                            l.cands.push(Cand::Stride(j, k, x, step as u64));
+                        }
+                    }
+                }
+            }
+        }
         // A later loop bound, less a constant. The register can also
         // match a plain local when one term of the bound starts at zero.
         if w == 32 && steady && matches!(l.place, Place::Reg(0..=12)) && ctx.tm.as_const(mv1[i]).is_none() {
@@ -5604,10 +5773,11 @@ fn build_cut_in(
         // Guessed from one arrival only (a copy of a loop head, see `Lazy::add_copy`): a
         // source variable plus a small constant, as a pointer the binary has not moved yet
         // where the source has (`s += 2; s++` done by one add at the next copy's top).
-        if cv2.is_none() && w == 32 {
+        if (cv2.is_none() || chains.nested_scans() && steady) && w == 32 {
             let machine_constant = ctx.tm.as_const(mv1[i]).is_some();
             for (j, &c) in cv1.iter().enumerate() {
                 if ctx.tm.width(c) != 32
+                    || cv2.as_ref().is_some_and(|c2| c2[j] != c)
                     || (machine_constant || ctx.tm.as_const(c).is_some()) && rom_cursors[j].is_none()
                 {
                     continue;
@@ -5842,6 +6012,35 @@ fn build_cut_in(
             Node::Load(..) => Some((vec![(mv1[i], 1)].into_boxed_slice(), false)),
             _ => None,
         };
+        // The source updates two fields by the same amount. The compiler
+        // can keep both original loads and count iterations with just one
+        // field, then reconstruct the other on exit. Guess the difference
+        // of the current fields plus the original value of the second one.
+        if w == 32
+            && steady
+            && matches!(l.place, Place::Reg(0..=12))
+            && matches!(ctx.tm.node(mv1[i]), Node::Load(..))
+            && let (Some(e2), Some(m2)) = (&ev2, &mv2)
+            && let Some(k) = ev1.iter().position(|v| *v == Some(mv1[i]))
+            && let Some(step) = e2[k].and_then(|next| ctx.tm.const_diff(next, mv1[i]))
+            && step != 0
+        {
+            for (j, &other) in ev1.iter().enumerate() {
+                if let Some(b) = other
+                    && b != mv1[i]
+                    && ctx.tm.width(b) == 32
+                    // Only remember a load from an ordinary memory snapshot
+                    // on the way in, never a step's fresh memory.
+                    && let Node::Load(epoch, addr) = *ctx.tm.node(b)
+                    && epoch < crate::sym::HAVOC_BASE && entry_only(ctx, addr)
+                    && mv1.iter().zip(m2).any(|(&x, &y)| x == b && y == b)
+                    && e2[j].and_then(|next| ctx.tm.const_diff(next, b)) == Some(step)
+                {
+                    l.cands.push(Cand::LinE(k, 1, Some((Base::Expr(j), true)), b));
+                    break;
+                }
+            }
+        }
         // A load's fixed field offset can be part of the source address expression
         // even though the machine register only holds the rest of the address.
         if w == 32
@@ -6385,6 +6584,7 @@ fn build_cut_in(
         pred,
         pred_exprs,
         exprs,
+        caller_begin,
         facts: (frames.iter().enumerate())
             .flat_map(|(k, fr)| {
                 let body = p.funcs[fr.fid as usize].body.as_ref();
@@ -7308,7 +7508,7 @@ fn expr_values(ctx: &mut Ctx, job: &Job, cut: &Cut, mem: &Mem) -> Vec<Option<T>>
     (0..cut.exprs.len())
         .map(|k| {
             if used[k] {
-                value_of(ctx, job, &cut.frames[cut.frames.len() - 1], mem, &cut.exprs[k])
+                value_of(ctx, job, cut.expression_frame(k), mem, &cut.exprs[k])
             } else {
                 None
             }
@@ -7345,6 +7545,11 @@ fn expected(ctx: &mut Ctx, cand: &Cand, cvals: &[T], evals: &[Option<T>], dy: &[
             let v = apply_view(ctx, cvals[*j], *view, w)?;
             let s = ctx.tm.scale(v, *a);
             Some(ctx.tm.add(s, *b))
+        }
+        Cand::Stride(j, k, x, a) => {
+            let d = ctx.tm.sub(cvals[*k], cvals[*x]);
+            let q = ctx.tm.scale(d, *a);
+            Some(ctx.tm.add(cvals[*j], q))
         }
         Cand::Two(j, a, k, neg, x, d) => {
             if w != 32 || ctx.tm.width(cvals[*j]) != 32 || ctx.tm.width(cvals[*k]) > 32 {
@@ -10060,6 +10265,7 @@ fn cand_reads(c: &Cand, j: usize) -> bool {
         Cand::Cat(lo, hi) => *lo == j || *hi == j,
         Cand::Lin2(k, _, _, base, _) => *k == j || matches!(base, Base::Loc(b) if *b == j),
         Cand::LinE(_, _, base, _) => matches!(base, Some((Base::Loc(b), _)) if *b == j),
+        Cand::Stride(a, b, c, _) => *a == j || *b == j || *c == j,
         Cand::Two(a, _, b, _, c, _) => *a == j || *b == j || *c == Some(j),
         Cand::DynPtr(_, k, _) => *k == j,
         _ => false,
@@ -10561,7 +10767,7 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
             blocks.retain(|b| before.contains(b));
         }
         let seeds = chains.join_seeds.borrow();
-        let found = joins::join_cuts(ctx, job, pre, chains, Some(&blocks), &seeds);
+        let found = joins::join_cuts(ctx, job, pre, chains, Some(&blocks), &seeds, &[]);
         if std::env::var_os("CVERIF_DEBUG").is_some() {
             match &found {
                 Ok(c) => eprintln!("inner joins: {} cut points", c.len()),
@@ -11396,7 +11602,19 @@ fn rounds(
                     // or where joins are unavailable, within the same work
                     // and time limits. Otherwise try different cuts sooner.
                     let entry = start.is_none() && watch.is_empty() && !lazy.pending();
-                    if !(entry || job.rt_fn || peeled) || n > 1600 || ctx.work().saturating_sub(segment_work) > 40_000 {
+                    // A peeled dispatch can cover hundreds of paths even
+                    // after its last inner loop is found. Let a larger work
+                    // budget pay for those paths, especially when checking
+                    // certificates. Keep the same cap on the path count.
+                    let allowance = if peeled {
+                        (ctx.work_limit / 8).clamp(40_000, 120_000)
+                    } else {
+                        40_000
+                    };
+                    if !(entry || job.rt_fn || peeled)
+                        || n > 1600
+                        || ctx.work().saturating_sub(segment_work) > allowance
+                    {
                         return Err(Stop::Truncated("too many paths through a loop body".into()));
                     }
                 }
@@ -12890,6 +13108,12 @@ pub(super) fn prove(
                 }
             }
         }
+        // Prefer rotated-loop sampling only where conditional back
+        // edges predominate. With a jump back to the guard, the usual
+        // head pairing can also cover the path taking zero iterations.
+        if chains.inline_headers.len() * 2 <= headers.len() {
+            chains.inline_headers.clear();
+        }
     }
     chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
     if inlined.is_empty() && dispatch_loop(job, &chains, &own) {
@@ -13127,6 +13351,7 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
                     Cand::Rel(j, view) => format!("= {view:?}(source {j})"),
                     Cand::Cat(lo, hi) => format!("= source {hi} : source {lo}"),
                     Cand::Val(k, view) => format!("= {view:?}(expr {k})"),
+                    Cand::Stride(j, k, x, a) => format!("= source {j} + {a}*(source {k}-source {x})"),
                     Cand::Two(j, a, k, neg, x, d) => format!(
                         "= {}*source {j} {} source {k} + {x:?} + {}",
                         *a as u32 as i32,

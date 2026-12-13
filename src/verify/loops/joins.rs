@@ -607,6 +607,7 @@ pub(super) fn distances(succ: &[Vec<usize>], to: &[usize]) -> Vec<u32> {
 /// Where the sampling of a function stands: the samples, the decisions of each, and how many
 /// samples arrive at each point watched.
 struct Sampling<'w> {
+    sites: &'w [Vec<Site>],
     c_watch: &'w [usize],
     m_watch: &'w [u32],
     out: Vec<Sample>,
@@ -668,6 +669,7 @@ impl Sampling<'_> {
         ctx.sample_model = Some((Box::new(start), 0));
         let ctl = SegCtl {
             c_cuts: self.c_watch,
+            chains: self.sites,
             m_cuts: self.m_watch,
             stop,
             sample: true,
@@ -865,13 +867,26 @@ fn sample(
     pre: &[T],
     body: &Body,
     heads: &HashSet<usize>,
+    inlined: Option<&Chains>,
     c_watch: &[usize],
     m_watch: &[u32],
     seeds: &[Seed],
 ) -> Vec<Sample> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
+    // Watch block entries inside the call too, so a short prefix
+    // can sample the loop before the callee reaches its last call.
+    let mut all = c_watch.to_vec();
+    if let Some(chains) = inlined {
+        for (k, frames) in chains.frames.iter().enumerate().skip(1) {
+            let fid = frames.last().expect("an activation").fid;
+            if let Some(body) = &job.prog.funcs[fid as usize].body {
+                all.extend((0..body.blocks.len()).map(|b| b | k << CHAIN_SHIFT));
+            }
+        }
+    }
     let mut st = Sampling {
-        c_watch,
+        sites: inlined.map_or(&[], |c| &c.sites),
+        c_watch: &all,
         m_watch,
         out: Vec::new(),
         seen: HashSet::new(),
@@ -1672,7 +1687,9 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
     let mut asks = 0;
     for i in 0..cut.m_locs.len() {
         let l = &cut.m_locs[i];
-        let open = !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)));
+        // In a callee the first match may be a local of the caller
+        // that coincided with a parameter on the first sample.
+        let open = cut.frames.len() > 1 || !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)));
         let place = l.place;
         let w = l.width();
         if !open || !matches!(place, Place::Reg(0..=12) | Place::Mem { .. }) || w != 32 {
@@ -1724,7 +1741,7 @@ fn machine_side(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
                     Cand::Val(k, _) => (0..cut.exprs.len())
                         .map(|x| {
                             if x == k {
-                                value_of(ctx, job, &cut.frames[0], &c.mem, &cut.exprs[x])
+                                value_of(ctx, job, cut.expression_frame(x), &c.mem, &cut.exprs[x])
                             } else {
                                 None
                             }
@@ -1794,8 +1811,8 @@ pub(in crate::verify) fn prove(
     // The ordinary segment checker can only stop inside the caller.
     // For small plans containing nested loops in a callee, try the loop
     // checker first. It can add both loop bodies during a step.
+    let mut inlined = Vec::new();
     if lazy_ok(job, &chains) && !job.rt_fn {
-        let mut inlined = Vec::new();
         callee_loops(job, &mut chains, 0, &mut inlined);
         for inner in &inlined {
             if let Some(outer) = inlined
@@ -1809,7 +1826,7 @@ pub(in crate::verify) fn prove(
             }
         }
     }
-    let result = join_cuts(ctx, job, pre, &chains, None, &seeds).and_then(|cuts| {
+    let mut result = join_cuts(ctx, job, pre, &chains, None, &seeds, &[]).and_then(|cuts| {
         if !chains.enclosing.is_empty() && cuts.len() <= 12 {
             let mut nested = cuts.clone();
             if let Ok(proof) = super::attempt(ctx, job, &chains, pre, &mut nested, 24) {
@@ -1818,6 +1835,23 @@ pub(in crate::verify) fn prove(
         }
         attempt(ctx, job, pre, cuts, &[])
     });
+    // A call can contain a loop whose first test has been copied into
+    // several back edges. Sample inside that call on a retry, and try
+    // cutting the two arms after the test instead.
+    if result.is_err() && ctx.check_deadline().is_ok() && inlined.iter().any(|l| arms(job.prog, &chains, l).is_some()) {
+        // This sample starts at the function entry, even if the last
+        // attempt stopped while checking a step from an inner cut.
+        ctx.seg = saved.1;
+        ctx.prover.renew();
+        // Many samples revisit the same paths. Keep the answers to
+        // their questions while releasing the earlier circuits.
+        if let Some(prover) = &mut ctx.sample_prover {
+            prover.renew();
+        }
+        if let Ok(cuts) = join_cuts(ctx, job, pre, &chains, None, &[], &inlined) {
+            result = attempt(ctx, job, pre, cuts, &chains.sites);
+        }
+    }
     ctx.limits = saved.0;
     ctx.seg = saved.1;
     ctx.decisions.clear();
@@ -1844,6 +1878,159 @@ fn representative_joins(points: impl Iterator<Item = (usize, Vec<usize>, usize)>
     groups.values().flat_map(|&(_, first, last)| [first, last]).collect()
 }
 
+/// At the first branch in a loop body the compiler can have threaded
+/// several copies of the guard into different predecessors. Use the
+/// entries of both arms as cuts if both are inside the loop.
+fn arms(p: &Program, chains: &Chains, l: &CLoop) -> Option<[usize; 2]> {
+    let body = *l.cands.first()?;
+    let (_, b) = chains.body(p, body)?;
+    let blk = &b.blocks[body & BLOCK_MASK];
+    let Term::Br(_, yes, no) = blk.term else {
+        return None;
+    };
+    let ids = [yes, no].map(|i| i | (body & !BLOCK_MASK));
+    (body != l.head && blk.ops.is_empty() && ids.iter().all(|i| *i != l.head && l.inside.contains(i))).then_some(ids)
+}
+
+/// On a retry with inlined loops, prefer the body after the guard
+/// to the guard itself. Match the entire sequence of calls at the
+/// arrivals in every sample, including samples missing the point.
+fn loop_pairs<'a>(
+    ctx: &mut Ctx,
+    job: &Job,
+    chains: &Chains,
+    info: &Locals,
+    samples: &[Sample],
+    loops: impl Iterator<Item = &'a CLoop>,
+    m_pts: &[u32],
+) -> Vec<(usize, u32, Kept)> {
+    // The same addresses can all appear to match on a short sample.
+    // Prefer the earliest since the preceding event. At a loop head,
+    // first prefer addresses on a cycle over those just before it.
+    let acyclic = flow::acyclic(job.image, chains.range);
+    let mut arrivals: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    let mut progress: HashMap<u32, usize> = HashMap::new();
+    for (i, (ex, _)) in samples.iter().enumerate() {
+        let mut prev = None;
+        let mut n = 0;
+        for m in &ex.m {
+            if prev != Some(m.nev) {
+                n = 0;
+                prev = Some(m.nev);
+            }
+            arrivals.entry(m.pc).or_default().push((i, m.nev));
+            *progress.entry(m.pc).or_default() += n;
+            n += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for l in loops {
+        if ctx.check_deadline().is_err() {
+            break;
+        }
+        let find = |s: usize| {
+            let mut visits = vec![];
+            for (i, (ex, _)) in samples.iter().enumerate() {
+                visits.extend(ex.c.iter().filter(|c| c.block == s).map(|c| (i, c.nev)));
+            }
+            if visits.len() < 2 {
+                return None;
+            }
+            let pc = m_pts
+                .iter()
+                .filter(|a| arrivals.get(a) == Some(&visits))
+                .min_by_key(|a| (s == l.head && acyclic.binary_search(a).is_ok(), progress[a]))?;
+            Some((s, *pc, vec![]))
+        };
+        if (cut_chain(l.head) != 0 || find(l.head).is_none())
+            && let Some([a, b]) = arms(job.prog, chains, l)
+            && let (Some(x), Some(y)) = (find(a), find(b))
+            && x.1 != y.1
+        {
+            out.extend([x, y]);
+        } else if cut_chain(l.head) == 0
+            && let Some((_, body)) = chains.body(job.prog, l.head)
+        {
+            // For a do-while loop the guard at the bottom can be the
+            // only part shared by all copies of the loop body.
+            let latch = l.cands.iter().copied().find(|&b| {
+                !body.blocks[l.head].ops.is_empty()
+                    && matches!(body.blocks[b].term, Term::Br(..))
+                    && successors(&body.blocks[b].term).contains(&l.head)
+            });
+            if let Some(p) = latch
+                .and_then(find)
+                .or_else(|| find(l.cands[0]))
+                .or_else(|| find(l.head))
+            {
+                out.push(p);
+            }
+        }
+    }
+    for (s, a, places) in &mut out {
+        if cut_chain(*s) == 0 {
+            *places = kept(ctx, job, info, samples, *s, *a).unwrap_or_default();
+        }
+    }
+    out
+}
+
+/// A copied compare followed by the opposite branch can jump to the
+/// original fall-through. It may be invisible on every sampled path.
+fn copied_guard(job: &Job, pc: u32, points: &[u32]) -> Option<u32> {
+    use crate::thumb::decode::{Cond, Op, decode};
+    let get = |a| decode(job.image.read(a, 4)?, a, false);
+    let cmp = get(pc)?;
+    if !matches!(cmp.op, Op::Dp { rd: None, .. }) {
+        return None;
+    }
+    let b = pc.checked_add(u32::from(cmp.len))?;
+    let branch = get(b)?;
+    let Op::B { cond, .. } = branch.op else { return None };
+    if cond == Cond::Al {
+        return None;
+    }
+    let next = b.checked_add(u32::from(branch.len))?;
+    points.iter().copied().find(|&a| {
+        if a == pc || get(a) != Some(cmp) {
+            return false;
+        }
+        let Some(other) = a.checked_add(u32::from(cmp.len)).and_then(get) else {
+            return false;
+        };
+        matches!(other.op, Op::B { cond: c, target } if c == cond.invert() && target == next)
+    })
+}
+
+/// An inlined loop can choose a fixed bound on each incoming path.
+/// Try both sampled constants together before dropping either one.
+fn arm_facts(ctx: &mut Ctx, job: &Job, samples: &[Sample], cut: &mut Cut) {
+    let arrivals: Vec<_> = samples
+        .iter()
+        .flat_map(|(ex, _)| &ex.c)
+        .filter(|c| c.block == cut.c_block)
+        .collect();
+    for (k, l) in cut.c_locs.iter().enumerate() {
+        if l.width() != 32 {
+            continue;
+        }
+        let mut values = BTreeSet::new();
+        for c in &arrivals {
+            values.insert(c_read(ctx, job, &c.mem, l.place));
+            if values.len() > 2 {
+                break;
+            }
+        }
+        if values.len() == 2 && values.iter().all(|v| ctx.tm.as_const(*v).is_some()) {
+            cut.vfacts.push(VFact::Either(
+                VRef::C(k),
+                *values.first().unwrap(),
+                *values.last().unwrap(),
+            ));
+        }
+    }
+}
+
 /// The cut points at the joins of the function, with their relations guessed from paths
 /// sampled from the entry (see the module comment).  With `inside`, for an induction whose
 /// step from a loop head has too many paths (see `loops::attempt`): only the points inside
@@ -1855,6 +2042,7 @@ pub(super) fn join_cuts(
     context: &Chains,
     inside: Option<&HashSet<usize>>,
     seeds: &[Seed],
+    split: &[CLoop],
 ) -> Result<Vec<Cut>, Failure> {
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let body = (job.prog.funcs[job.fid as usize].body.as_ref())
@@ -1894,7 +2082,17 @@ pub(super) fn join_cuts(
     let saved = (ctx.limits, ctx.seg);
     let result = (|| {
         let w0 = ctx.work();
-        let samples = sample(ctx, job, pre, body, &info.heads, &c_pts, &m_pts, seeds);
+        let samples = sample(
+            ctx,
+            job,
+            pre,
+            body,
+            &info.heads,
+            (!split.is_empty()).then_some(context),
+            &c_pts,
+            &m_pts,
+            seeds,
+        );
         let w1 = ctx.work();
         if samples.is_empty() {
             return Err(Failure::new(
@@ -1903,7 +2101,11 @@ pub(super) fn join_cuts(
                 1,
             ));
         }
-        let mut chosen = pairs(ctx, job, &info, &samples, &c_pts, &m_pts, &back);
+        let mut chosen = if split.is_empty() {
+            pairs(ctx, job, &info, &samples, &c_pts, &m_pts, &back)
+        } else {
+            loop_pairs(ctx, job, context, &info, &samples, loops.iter().chain(split), &m_pts)
+        };
         if let Some(blocks) = inside {
             chosen.retain(|&(s, _, _)| blocks.contains(&point_parts(s).0));
             let targets = flow::join_targets(job.image, range);
@@ -1950,6 +2152,9 @@ pub(super) fn join_cuts(
             let shown: Vec<String> = (chosen.iter())
                 .map(|&(s, a, _)| {
                     let (b, op) = point_parts(s);
+                    if cut_chain(b) != 0 {
+                        return format!("{b:x}@{a:#x}");
+                    }
                     let blk = &body.blocks[b];
                     let line = blk.ops.get(op).map_or(blk.term_loc.line, |o| o.loc.line);
                     format!("{b}.{op}(line {line})@{a:#x}")
@@ -2026,12 +2231,18 @@ pub(super) fn join_cuts(
                 sync: false,
             };
             let mut chains = Chains::new(job.fid);
+
             chains.direct_only = compact;
             chains.enclosing.clone_from(&context.enclosing);
-            if let Some(mut cut) = build_cut(ctx, job, &chains, ex, id, pair, &[]) {
+            let plan = if cut_chain(s) == 0 { &chains } else { context };
+            if let Some(mut cut) = build_cut(ctx, job, plan, ex, id, pair, &[]) {
                 cut.id = cuts.len();
                 cover_all(ctx, &samples, &mut cut);
-                widen(ctx, job, &mut cut, &info, places, &defs);
+                if cut_chain(s) == 0 {
+                    widen(ctx, job, &mut cut, &info, places, &defs);
+                } else {
+                    arm_facts(ctx, job, &samples, &mut cut);
+                }
                 machine_side(ctx, job, &samples, &mut cut);
                 neighbours(&mut cut);
                 if debug {
@@ -2053,6 +2264,25 @@ pub(super) fn join_cuts(
                     }
                 }
                 cuts.push(cut);
+            }
+        }
+        // A copied guard gets its own relation. The path into it can
+        // pin a flag to zero even if the original guard accepts both
+        // values. The new guesses must hold at every incoming edge.
+        for i in 0..cuts.len() {
+            if cut_chain(cuts[i].c_block) != 0
+                && let Some(pc) = copied_guard(job, cuts[i].m_pc, &m_pts)
+                && !cuts.iter().any(|c| c.m_pc == pc)
+            {
+                let mut copy = cuts[i].clone();
+                copy.id = cuts.len();
+                copy.m_pc = pc;
+                for l in &mut copy.c_locs {
+                    if l.width() == 8 {
+                        l.cands.insert(0, Cand::Inv(ctx.tm.konst(8, 0)));
+                    }
+                }
+                cuts.push(copy);
             }
         }
         if cuts.is_empty() {
