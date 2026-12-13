@@ -8,10 +8,10 @@ directory.
 
 ```sh
 cargo build --release
-JOBS=4 WORK_LIMIT=30000 scripts/micropython.sh /tmp/upy-os
-JOBS=4 WORK_LIMIT=30000 OPT=-O2 scripts/micropython.sh /tmp/upy-o2
-JOBS=4 scripts/micropython.sh /tmp/upy-default
-JOBS=4 OPT=-O2 scripts/micropython.sh /tmp/upy-o2-default
+JOBS=12 WORK_LIMIT=30000 scripts/micropython.sh /tmp/upy-os
+JOBS=12 WORK_LIMIT=30000 OPT=-O2 scripts/micropython.sh /tmp/upy-o2
+JOBS=12 TIME_LIMIT=900 CVERIF_CERTIFY=1 scripts/micropython.sh /tmp/upy-default
+JOBS=12 TIME_LIMIT=900 OPT=-O2 scripts/micropython.sh /tmp/upy-o2-default
 ```
 
 The script needs `arm-none-eabi-gcc` with newlib headers. Set `CVERIF` to the
@@ -42,16 +42,17 @@ runs the certified `-Os` test and prints the number of answers checked.
 The third test starts from `firmware.bin` without a symbol table. It
 checks [recovered names](discovery.md#stripped-micropython) against the
 ELF and measures how many functions verify with that table at 30,000
-work units. The fourth test checks the nine `-O2` functions listed below
-and every callee they rely on. It uses 30,000 units in ordinary mode and
-40,000 with certification, which sends more queries to the SAT solver.
+work units. The fourth test checks ten `-O2` functions and every callee
+they rely on. It uses 30,000 units in ordinary mode and 40,000 with
+certification, which sends more queries to the SAT solver.
 The results below use the linked ELF and its own symbols.
 
 ## GCC on Cortex-M4
 
-These runs used cverif `4d5f6ecb`, GCC 16.2.1 and twelve verification jobs. The
-default-budget `-Os` run used `--certify --time-limit 900`. The other
+These runs used cverif `be91e872`, GCC 16.2.1 and twelve verification jobs.
+Both runs at 500,000 work units used `--time-limit 900`. The two shorter
 runs used the default wall-clock limit of 300 seconds per function.
+Only the 500,000-unit `-Os` run in this table used `--certify`.
 The port builds with `-Os` by default. The work limit applies to each
 function. A retry that follows a callee starts a new attempt, so the
 total work reported for a function can exceed that limit. The column
@@ -60,10 +61,10 @@ the report. These still depend on the build and language assumptions.
 
 | Build | Work limit | Functions | Proved | All callees proved | Bounded | Binary coverage | Source coverage |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `-Os` | 30,000 | 643 | 638 | 591 | 5 | 91.7% | 89.9% |
-| `-O2` | 30,000 | 602 | 590 | 554 | 12 | 86.0% | 85.8% |
+| `-Os` | 30,000 | 643 | 638 | 591 | 5 | 91.8% | 90.1% |
+| `-O2` | 30,000 | 602 | 591 | 557 | 11 | 86.7% | 86.4% |
 | `-Os` | 500,000 (default) | 643 | 643 | 643 | 0 | 99.98% | 99.5% |
-| `-O2` | 500,000 (default) | 602 | 592 | 558 | 10 | 88.8% | 88.9% |
+| `-O2` | 500,000 (default) | 602 | 597 | 562 | 5 | 94.8% | 95.1% |
 
 All runs parsed every source file, compared 223 initialised objects without
 a difference, and reported zero `MISMATCH`, `INCONCLUSIVE` or `UNSUPPORTED`
@@ -76,15 +77,15 @@ literals.
 
 ### How the work limit affects coverage
 
-At `-Os` and 30,000 work units, 60,755 of 66,255 bytes are proved.
-Five functions account for 5,486 of the 5,500 remaining bytes.
+At `-Os` and 30,000 work units, 60,853 of 66,255 bytes are proved.
+Five functions account for 5,388 of the 5,402 remaining bytes.
 
 | Bounded function | Unproved bytes |
 |---|---:|
 | `mp_execute_bytecode` | 3,212 |
 | `mp_parse` | 1,066 |
 | `mp_compile` | 556 |
-| `mp_setup_code_state` | 476 |
+| `mp_setup_code_state` | 378 |
 | `mp_call_method_n_kw_var` | 176 |
 
 The lexer (`mp_lexer_to_next`) and formatter (`mp_obj_str_format_helper`)
@@ -92,7 +93,7 @@ now prove at this budget. The lexer uses cut points inside inlined
 functions. The formatter reuses paths found during loop induction to
 choose joins where it can split the proof into smaller segments.
 
-The same run proves 8,021 of 8,924 source statements and branches. The
+The same run proves 8,037 of 8,924 source statements and branches. The
 report lists another 229 definitions (921 statements and branches) without
 code in the image and 164 statements ruled out by constant conditions. The
 latter include 30 newly recognised cases where both sides of an integer
@@ -104,7 +105,7 @@ in different translation units. The proofs cover the
 as well as GCC's individual `.isra` and `.constprop` clones.
 
 With the default work limit, cverif proves all five. The parser proof
-covers 257 paths, all 278 source points in `py/parse.c` and all 1,342
+covers 254 paths, all 278 source points in `py/parse.c` and all 1,342
 non-padding bytes of `mp_parse`. It follows a helper that could change
 a field visible at the next call. The compiler proof covers 96 paths
 across the passes GCC inlined into `mp_compile`. It checks that the
@@ -123,9 +124,10 @@ in the denominator.
 
 ### Optimised loops and inlined calls
 
-At `-O2` and 30,000 units, nine functions that were bounded on `d3fbb423`
-now prove, together with every callee they rely on. Another 346 existing
-proofs now have every callee proved, bringing the total from 199 to 554.
+Between `d3fbb423` and `4d5f6ecb`, nine functions gained proofs at `-O2`
+and 30,000 units, together with every callee they rely on. This also
+resolved the last outstanding dependencies for 346 existing proofs,
+bringing the total with all callees proved from 199 to 554.
 For example, `gc_alloc` was the only bounded dependency for 78 proofs.
 Proving all the allocator's callees also required a proof of the formatter.
 The allocator calls `gc_collect`, which can reach `gc_dump_info`. That calls
@@ -133,7 +135,7 @@ The allocator calls `gc_collect`, which can reach `gc_dump_info`. That calls
 
 | Function | Paths | What the verifier checks |
 |---|---:|---|
-| `gc_alloc` | 96 | The scan, the common exit shared by four successful tests and the marking loop. The scan can restart after collection. |
+| `gc_alloc` | 95 | The scan, the common exit shared by four successful tests and the marking loop. The scan can restart after collection. |
 | `gc_realloc` | 55 | GCC performs the first byte update before the loop header. The proof accounts for it on entry from the preceding loop. |
 | `gc_info` | 80 | The used and free counters stay equal to their respective fields even when a sampled branch changes only one. |
 | `mp_map_lookup` | 98 | GCC tests the first slot separately. The proof starts the repeating step after that test. |
@@ -148,11 +150,14 @@ The proofs of `gc_info`, `mp_map_lookup`, `compile_decorated` and
 For `str_uni_strip`, the verifier also proves that every caller passes
 a `type` between 0 and 2.
 
-The certified `micropython_optimized` test proved all nine functions and
-their callees at 40,000 units. Across the whole firmware, that run proved
-589 functions and checked 87,081 UNSAT answers in 37,868,276 proof steps.
-At 30,000 units with certification, the induction step for `gc_realloc`
-ran out of work.
+At 30,000 units, `mp_repl_autocomplete` and its callees also prove.
+This resolves the last dependency for `readline` and
+`readline_process_char`, bringing the total with all callees proved
+to 557. The `micropython_optimized` test checks all nine functions
+above and `mp_repl_autocomplete`. A separate run of the benchmark
+script with certification at 40,000 units proved all ten and their
+callees. Across the firmware it proved 590 functions and checked
+82,074 UNSAT answers in 38,185,869 proof steps.
 
 At `-O2` and 30,000 units, GCC sometimes puts a conditional arm before
 the common loop body. In `compile_import_from` both addresses look equally
@@ -165,13 +170,30 @@ the state left by one loop to propose a relation for the next. This
 proves the function at 30,000 units. At 500,000, cverif also proves
 `mp_obj_int_formatted` and `str_rsplit`.
 
-The ten bounded functions at `-O2` include `mp_repl_autocomplete`.
-Its completion search calls `strncmp` between calls that receive
-addresses of locals. Counting calls separately from changes to world
-memory keeps a pointer returned earlier from aliasing a later local.
-The search now verifies 354 paths before reaching the path limit.
-The `-O2` parser hit the wall-clock limit on this machine. The
-other nine functions stopped at work, path or step limits.
+### Five more proofs at `-O2`
+
+At the default work limit, five functions that were bounded on
+`4d5f6ecb` now prove. This raises the total from 592 to 597. The
+verifier uses the sampled paths to choose where to split a loop proof.
+It checks the proposed relations on entry and on every iteration.
+
+| Function | Paths | What the verifier checks |
+|---|---:|---|
+| `mp_execute_bytecode` | 790 | GCC duplicates a call to `nlr_push` in the bytecode dispatch loop. The proof checks both ways the call can return. |
+| `mp_parse` | 1,814 | GCC runs the first dispatch separately. In the nested loops the count and the number of items left cannot overflow when added. |
+| `compile_scope` | 1,380 | Every caller supplies a pass number from 1 to 4. The proof checks how each pass processes the scope. |
+| `mp_repl_autocomplete` | 426 | Two copies of a call enter the same scan. The two byte pointers advance together with the source index. |
+| `type_make_new` | 33 | A proposed loop boundary can stop the source before a call. Trying another boundary keeps the argument loads in the order the binary uses. |
+
+All except `mp_repl_autocomplete` rely on GCC's strict aliasing rule.
+The run covers 80,175 of 84,560 bytes and 8,489 of 8,924 source points.
+It covers every source point in `py/vm.c` and `py/parse.c`. Six
+non-padding bytes of `mp_parse` remain outside the proved paths.
+
+The five results above use ordinary verification. A separate check of
+just these functions on `324e7d44` with `--certify` and 500,000 work
+units proved four. The parser exhausted its work budget during induction.
+That check used `--only`, so it did not verify the callees.
 
 ### How callee proofs affect the result
 
@@ -194,30 +216,26 @@ routes reach it.
 
 - At `-Os` and 30,000 units, 35 proofs depend on `mp_compile`. For 20
   of them it is the only bounded dependency reached this way.
-- At `-O2` and 500,000 units, 343 proofs depended on `gc_alloc` in
-  `d3fbb423`. Of those, 310 now have all their callees proved. Another
-  40 existing proofs and the nine new proofs also have all their
-  callees proved, bringing the total from 199 to 558.
+- At `-O2` and 500,000 units, the number of proofs with all callees
+  proved rose from 558 to 562. The four additions are `type_make_new`,
+  `mp_repl_autocomplete`, `readline` and `readline_process_char`.
+  Following the dependencies of `mp_parse` now reaches
+  `mp_lexer_to_next`, the most common remaining dependency.
 
-At `-O2` and the default work limit, 34 proofs still rely on at least
+At `-O2` and the default work limit, 35 proofs still rely on at least
 one of the functions below. **Dependent proofs** can overlap across
 rows. **Only gap** counts the proofs that reach just that one bounded
 function. The last column counts unproved bytes within each symbol,
-excluding padding. The ten functions account for 9,314 of the 9,507
+excluding padding. The five functions account for 4,186 of the 4,385
 unproved bytes.
 
 | Bounded function | First limit reported | Dependent proofs | Only gap | Unproved bytes |
 |---|---|---:|---:|---:|
-| `mp_parse` | time | 17 | 2 | 1,108 |
-| `mp_compile` | work | 15 | 0 | 582 |
-| `mp_lexer_to_next` | paths | 11 | 3 | 702 |
-| `mp_execute_bytecode` | paths | 7 | 6 | 3,376 |
-| `mp_repl_autocomplete` | paths | 6 | 2 | 192 |
+| `mp_lexer_to_next` | paths | 29 | 6 | 702 |
+| `mp_compile` | work | 24 | 1 | 582 |
+| `mp_call_method_n_kw_var` | paths | 8 | 0 | 260 |
 | `mp_obj_str_format_helper` | work | 4 | 4 | 2,256 |
 | `mp_setup_code_state` | work | 2 | 1 | 386 |
-| `compile_scope` | steps | 0 | 0 | 34 |
-| `mp_call_method_n_kw_var` | paths | 0 | 0 | 260 |
-| `type_make_new` | steps | 0 | 0 | 418 |
 
 At `-Os` and the default work limit all 643 proofs have `"unconditional": true`.
 Every callee the report lists as a dependency has a proof. For example,
@@ -234,8 +252,8 @@ jump-table entries that select the default arm. Even when a path fixes
 only the target, cverif checks which individual indices the path can take.
 
 For the default-budget `-Os` run in the table, the
-[independent checker](usage.md#certified-answers) validated 49,865
-UNSAT answers in 34,730,338 proof steps. Certification
+[independent checker](usage.md#certified-answers) validated 46,380
+UNSAT answers in 26,214,412 proof steps. Certification
 includes checking the value of the table byte used as a divisor in
 `mp_int_format_size` when the path fixes the base at 10.
 
