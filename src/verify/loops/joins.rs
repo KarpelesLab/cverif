@@ -366,11 +366,45 @@ fn fingerprint(ctx: &Ctx, t: T, model: &crate::term::Env) -> u64 {
     ctx.tm.eval(t, model, &mut HashMap::new())
 }
 
-/// Addresses of the function's instructions, as far as they are reached from its entry by
-/// following branches (a table branch's targets are not followed).  Any of them may be where
-/// the binary's paths join in the sense that matters, after the same stores as the source.
+/// Targets from a read-only table of Thumb addresses. GCC can put one after
+/// `adr rn, table; ldr pc, [rn, index, lsl #2]`. Use the ELF data range to
+/// bound the scan. These addresses only suggest cut points.
+fn absolute_table(image: &Image, range: Code, pc: u32, base_reg: u8) -> Option<Vec<u32>> {
+    use crate::thumb::decode::{Op, decode};
+    let table = [2, 4].into_iter().find_map(|len| {
+        let at = pc.checked_sub(len).filter(|&a| range.contains(a))?;
+        let adr = decode(image.read(at, len)?, at, false)?;
+        if let Op::Adr { rd, target } = adr.op
+            && rd == base_reg
+            && u32::from(adr.len) == len
+            && target >= pc.checked_add(4)?
+        {
+            Some(target)
+        } else {
+            None
+        }
+    })?;
+    let &(_, end) = image.data_ranges.iter().find(|&&(start, _)| start == table)?;
+    let mut targets = Vec::new();
+    for at in (table..end).step_by(4).take(1024) {
+        if end - at < 4 {
+            break;
+        }
+        let word = u32::from_le_bytes(image.read_const(at, 4)?.try_into().ok()?);
+        let target = word & !1;
+        if word & 1 == 0 || !range.contains(target) || image.is_data_in_code(target) {
+            break;
+        }
+        targets.push(target);
+    }
+    Some(targets)
+}
+
+/// Addresses of the function's instructions reached by following branches
+/// from its entry. They can be candidates for points where the binary meets
+/// the source after the same stores.
 fn machine_points(image: &Image, range: Code) -> (Vec<u32>, HashSet<u32>) {
-    use crate::thumb::decode::{Cond, Op, decode};
+    use crate::thumb::decode::{Addr, Cond, Offset, Op, decode};
     let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut work = vec![range.start()];
@@ -396,6 +430,23 @@ fn machine_points(image: &Image, range: Code) -> (Vec<u32>, HashSet<u32>) {
         match insn.op {
             Op::B { cond: Cond::Al, target } => work.push(target),
             Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
+            Op::TableBranch { rn: 15, half, .. } => {
+                work.extend(crate::thumb::exec::table_targets(image, a, half).into_iter().flatten());
+            }
+            Op::Load {
+                rt: 15,
+                size: 4,
+                addr:
+                    Addr::Base {
+                        rn,
+                        offset: Offset::Reg { shift: 2, .. },
+                        index: true,
+                        wback: false,
+                    },
+                ..
+            } => {
+                work.extend(absolute_table(image, range, a, rn).into_iter().flatten());
+            }
             Op::Bx { .. } | Op::TableBranch { .. } | Op::Udf => {}
             Op::Load { rt: 15, .. } | Op::Dp { rd: Some(15), .. } => {}
             Op::LoadMulti { regs, .. } if regs & 0x8000 != 0 => {}
@@ -2365,4 +2416,32 @@ fn attempt_dirty(
         proof.bytes.extend(r.bytes);
     }
     Ok(proof)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_points_follow_absolute_jump_table() {
+        let start = 0x10000;
+        let code: [u16; 16] = [
+            0x2801, // cmp r0, #1
+            0xd80b, // bhi to the default at 0x1c
+            0xa301, // adr r3, table at 0x0c
+            0xf853, 0xf020, // ldr.w pc, [r3, r0, lsl #2]
+            0xbf00, // alignment padding
+            0x0015, 0x0001, 0x0019, 0x0001, // two Thumb addresses
+            0x200a, 0x4770, // case 0
+            0x2014, 0x4770, // case 1
+            0x2000, 0x4770, // default
+        ];
+        let bytes: Vec<u8> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = Image::from_raw(&bytes, start, "00010001 00000020 T sw").unwrap();
+        image.data_ranges.push((start + 0xc, start + 0x14));
+        let (points, _) = machine_points(&image, Code::span(start, start + bytes.len() as u32));
+        assert!(points.contains(&(start + 0x14)));
+        assert!(points.contains(&(start + 0x18)));
+        assert!(!points.iter().any(|&pc| image.is_data_in_code(pc)));
+    }
 }
