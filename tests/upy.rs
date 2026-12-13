@@ -730,6 +730,21 @@ fn live_pointer() {
     }
 }
 
+/// GCC tests a backwards pointer scan for equality with start - 1.
+#[test]
+fn predecrement_bound() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "predecrement.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "tail"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "tail"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// GCC tests a descending signed index for -1 in an inlined loop.
 #[test]
 fn reverse_scan() {

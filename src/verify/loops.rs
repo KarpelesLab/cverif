@@ -1517,6 +1517,38 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
             out.push((neg, false));
         }
     }
+    // A test such as --cursor >= start compares the updated local. Guess
+    // that comparison at the body without repeating the update. As for
+    // any other fact, every incoming path has to prove it.
+    for block in &body.blocks {
+        if let Term::Br(test, ..) = &block.term
+            && let EK::Bin(op @ (BinOp::Lt | BinOp::Le), a, b) = &test.kind
+            && out.len() < 56
+        {
+            let right = leaf(p, a);
+            let (update, other) = if right { (b, a) } else { (a, b) };
+            if let EK::AssignOp(local, _, false) = &update.kind
+                && matches!(local.kind, EK::Local(_))
+                && !p.is_volatile(local.ty)
+                && !p.is_float(local.ty)
+                && leaf(p, other)
+            {
+                let value = Box::new(Expr {
+                    kind: EK::Load(local.clone()),
+                    ty: update.ty,
+                    loc: update.loc,
+                });
+                let mut cmp = test.clone();
+                cmp.kind = if right {
+                    EK::Bin(*op, a.clone(), value)
+                } else {
+                    EK::Bin(*op, value, b.clone())
+                };
+                out.push((cmp.clone(), true));
+                out.push((cmp, false));
+            }
+        }
+    }
     for e in found {
         if seen.insert(format!("{:?}", e.kind)) && out.len() < 56 {
             out.push((e.clone(), true));
