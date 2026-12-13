@@ -3297,6 +3297,13 @@ fn may_contain(p: &Program, outer: TypeId, inner: TypeId) -> bool {
         }
         Type::Array(el, _) => may_contain(p, *el, inner),
         Type::Record(r) => {
+            // A header's record has a distinct type ID in each translation
+            // unit. A pointer in one can still name an object in another.
+            if let Type::Record(other) = p.ty(inner)
+                && p.records_may_match(*r, *other)
+            {
+                return true;
+            }
             let r = &p.records[*r as usize];
             r.is_union || r.fields.iter().any(|f| may_contain(p, f.ty, inner))
         }

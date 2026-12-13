@@ -1344,13 +1344,15 @@ fn results_among_values() {
 
 /// A function of another translation unit is a possible target of a call through a
 /// pointer even though that unit has a type of its own for the structure in its signature.
+/// A pointer to such a structure may also name a global or a subobject in that unit.
 #[test]
 fn compatible_types_across_units() {
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
-        for (define, mutant) in [(None, false), (Some("MUTANT"), true)] {
-            let a = match define {
-                Some(d) => tc.compile_with("compat_a.c", "-Os", d),
-                None => tc.compile("compat_a.c", "-Os"),
+        for mutant in 0..=3 {
+            let a = if mutant == 0 {
+                tc.compile("compat_a.c", "-Os")
+            } else {
+                tc.compile_with("compat_a.c", "-Os", &format!("MUTANT={mutant}"))
             };
             let objs = [a, tc.compile("compat_b.c", "-Os")];
             let linked = tmp(&format!("compat-{}-{mutant}.o", tc.name));
@@ -1367,9 +1369,13 @@ fn compatible_types_across_units() {
                     built
                 });
                 let ctx = format!("compat {} mutant={mutant} modular={modular}\n{}", tc.name, describe(&r));
-                if mutant {
+                if mutant != 0 {
+                    assert!(matches!(status(&r, "job_kind"), Status::Mismatch(_)), "{ctx}");
                     assert!(matches!(status(&r, "dispatch"), Status::Mismatch(_)), "{ctx}");
-                } else if modular {
+                    continue;
+                }
+                assert_eq!(*status(&r, "job_kind"), Status::Proved, "{ctx}");
+                if modular {
                     assert_eq!(*status(&r, "dispatch"), Status::Proved, "{ctx}");
                 } else {
                     // `dispatch` has the type too: following every target recurses.
