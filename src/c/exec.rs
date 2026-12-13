@@ -12234,8 +12234,10 @@ impl<'a> CExec<'a> {
                     return Ok(end);
                 }
                 *self.at.last_mut().expect("an activation") = (b, i);
-                self.cov.push(op.cov);
-                crate::explain::report::at_src(ctx.pc.len(), op.cov);
+                if op.cov != super::lower::NO_COV {
+                    self.cov.push(op.cov);
+                    crate::explain::report::at_src(ctx.pc.len(), op.cov);
+                }
                 match &op.kind {
                     OpKind::Eval(e) => {
                         self.eval(ctx, e)?;

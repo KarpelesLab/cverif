@@ -694,7 +694,7 @@ pub struct Block {
 #[non_exhaustive]
 pub struct Op {
     pub kind: OpKind,
-    /// Coverage point id, unique within the program.
+    /// Coverage point id, unique within the program, or `NO_COV` for a synthetic operation.
     pub cov: u32,
     pub loc: Loc,
 }

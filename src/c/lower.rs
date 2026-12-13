@@ -68,8 +68,8 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
                 ty: VOID,
                 loc,
             });
-            let cov = l.cov(loc);
-            l.blocks[b].ops.push(Op { kind, loc, cov });
+            // Like the jump itself, its lifetime bookkeeping has no coverage point.
+            l.blocks[b].ops.push(Op { kind, loc, cov: NO_COV });
         }
     }
     let cur = l.cur;

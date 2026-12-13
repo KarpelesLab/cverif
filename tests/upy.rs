@@ -948,6 +948,16 @@ fn borrowed_and_kept_pointers() {
     }
 }
 
+#[test]
+fn leaving_scope_by_goto_adds_no_coverage_point() {
+    let src = "void use(int *); int f(int x) {
+        { int y = x; use(&y); if (x) goto out; }
+        out: return x;
+    }";
+    let points = |s| cverif::c::parse_text("jump.c", s, &Default::default()).unwrap().ncov;
+    assert_eq!(points(src), points(&src.replace("goto out", "")));
+}
+
 /// A local whose block has ended is dead: the callees it was handed to can no longer use it,
 /// so a later local may take its storage, and a new round of the block starts without its
 /// contents.  While the block lasts, the local stays reachable and its contents compared.
