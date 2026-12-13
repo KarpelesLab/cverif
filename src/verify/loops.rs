@@ -2255,6 +2255,13 @@ fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> 
                     walk(p, e, &mut found);
                 }
             }
+            // A bound of the following loop can be computed before this
+            // one. Give nearby tests the same chance as enclosing tests.
+            for b in body.blocks.iter().skip(at + 1).take(10) {
+                if let Term::Br(e, ..) = &b.term {
+                    walk(p, e, &mut found);
+                }
+            }
         }
         found.rotate_left(n);
     }
@@ -3880,6 +3887,14 @@ fn tests_by_callee_loop(chains: &Chains, l: &CLoop, inlined: &[CLoop]) -> bool {
         })
 }
 
+/// Guess a constant difference in searches over pairs of source locations.
+/// Fall back to no guess when the linear forms alone do not settle it.
+/// Building a subtraction for each pair can intern cubically many terms
+/// for a loop with many live sums of narrow values.
+fn guess_diff(ctx: &Ctx, a: T, b: T) -> Option<u64> {
+    ctx.tm.const_diff_by_forms(a, b).ok().flatten()
+}
+
 /// Candidates `t = a * c_j + s * c_k + d` for a 32-bit value `t` that changed by `dt` between
 /// the two arrivals seen, over the first `n` source locations (values at the first arrival
 /// and their change; None where the change is not a constant).
@@ -3915,7 +3930,7 @@ fn two_term(ctx: &mut Ctx, t: T, dt: i64, cv: &[T], dc: &[Option<i64>], n: usize
                     out.push(Cand::Two(j, a, k, neg, None, d));
                 } else if let Some((x, d)) = (0..n).find_map(|x| {
                     let fixed = x != j && x != k && dc[x] == Some(0) && ctx.tm.as_const(cv[x]).is_none();
-                    let d = if fixed { ctx.tm.const_diff(rest, cv[x]) } else { None };
+                    let d = if fixed { guess_diff(ctx, rest, cv[x]) } else { None };
                     d.map(|d| (x, d))
                 }) {
                     out.push(Cand::Two(j, a, k, neg, Some(x), d));
@@ -4353,7 +4368,7 @@ fn build_cut_in(
                             &[(true, negs[y])]
                         };
                         for &(neg, t) in ways {
-                            if let Some(d) = ctx.tm.const_diff(r, t) {
+                            if let Some(d) = guess_diff(ctx, r, t) {
                                 more.push(Cand::Two(j, 1, k, neg, None, d));
                             }
                         }
@@ -4941,6 +4956,22 @@ fn build_cut_in(
                 }
             }
         }
+        // A later loop bound, less a constant. The register can also
+        // match a plain local when one term of the bound starts at zero.
+        if w == 32 && steady && matches!(l.place, Place::Reg(0..=12)) && ctx.tm.as_const(mv1[i]).is_none() {
+            for (j, t) in ev1.iter().enumerate() {
+                if let Some(t) = t
+                    && ctx.tm.width(*t) == 32
+                    && ctx.tm.as_const(*t).is_none()
+                    && ev2.as_ref().is_none_or(|e| e[j] == Some(*t))
+                    && let Some(d) = ctx.tm.const_diff(mv1[i], *t)
+                    && d != 0
+                {
+                    let b = ctx.tm.konst(32, d);
+                    l.cands.push(Cand::LinE(j, 1, None, b));
+                }
+            }
+        }
         // A scaled copy of a source variable that does not move: an index kept as a byte
         // offset across a call.
         if w == 32 && steady {
@@ -5066,7 +5097,7 @@ fn build_cut_in(
                 for &k in &fixed {
                     if k > j
                         && cv1[k] != cv1[j]
-                        && let Some(d) = ctx.tm.const_diff(b, cv1[k])
+                        && let Some(d) = guess_diff(ctx, b, cv1[k])
                     {
                         let d = ctx.tm.konst(32, d);
                         more.push(Cand::Lin2(j, View::Same, 1, Base::Loc(k), d));
@@ -5074,6 +5105,39 @@ fn build_cut_in(
                 }
             }
             more.truncate(4);
+            l.cands.extend(more);
+        }
+        // A pointer held before its length was added and a pointer from which
+        // the source has already subtracted a base. The earlier pointer
+        // may only be recoverable as a sum or difference of two locals.
+        if w == 32
+            && steady
+            && !l.cands.iter().any(|c| !matches!(c, Cand::Inv(_)))
+            && matches!(ctx.tm.node(mv1[i]), Node::Sum(..) | Node::Load(..))
+        {
+            let fixed = cv1
+                .iter()
+                .enumerate()
+                .filter(|&(j, &c)| {
+                    ctx.tm.width(c) == 32 && ctx.tm.as_const(c).is_none() && cv2.as_ref().is_none_or(|c2| c2[j] == c)
+                })
+                .map(|(j, &c)| (c, j))
+                .collect::<HashMap<_, _>>();
+            let mut more = Vec::new();
+            for (k, &c) in cv1.iter().enumerate() {
+                if !matches!(ctx.tm.node(c), Node::Sum(..)) || !fixed.contains_key(&c) {
+                    continue;
+                }
+                for (a, t) in [(1, ctx.tm.sub(mv1[i], c)), (0xffff_ffff, ctx.tm.sub(c, mv1[i]))] {
+                    if let Some(&j) = fixed.get(&t)
+                        && j != k
+                        && more.len() < 4
+                    {
+                        let zero = ctx.tm.konst(32, 0);
+                        more.push(Cand::Lin2(j, View::Same, a, Base::Loc(k), zero));
+                    }
+                }
+            }
             l.cands.extend(more);
         }
         // A loop-invariant sum held in a register can contain a bit field
@@ -8804,13 +8868,14 @@ impl Lazy {
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("  copy miss {miss:x?}");
         }
+        let call = miss.call.map(|pc| (block, miss.at, pc, pc, true));
         let back = miss.back.map(|(pc, at, from)| (block, at.max(miss.at), pc, from, true));
         let test = miss.test.map(|(pc, at, via)| (block, at.max(miss.at), pc, via, false));
         // (The binary's own loop test first: a jump back after it is one of the next
         // iteration's, and one before it may be one inside the iteration, from the code of
         // one arm to the tests another shares, where the binary has yet to make the source's
         // decisions.)
-        [test, back]
+        [test, back, call]
             .into_iter()
             .flatten()
             .any(|w| self.add_copy_at(ctx, job, chains, pre, (init, assume), w, cuts))
@@ -9151,6 +9216,14 @@ impl Lazy {
         };
         // A rotated machine loop enters by testing at the bottom. The backward
         // target has already passed that test, so try the source's body there.
+        // If an indirect dispatch prevents reconstructing the graph, a
+        // sampled conditional back edge can still suggest a loop header.
+        // Prefer the graph when it already identifies the natural loops.
+        let repeated = chains.dispatch
+            && ex.m.iter().any(|s| {
+                s.pc == original.pc && s.via.is_some_and(|a| flow::conditional_back(job.image, a, original.pc))
+            })
+            && flow::loop_headers(job.image, chains.range).is_empty();
         let rotated = if original.block == l.head
             && l.cands.get(1) == Some(&l.head)
             && first.contains(&block)
@@ -9162,7 +9235,7 @@ impl Lazy {
             && (flow::branches_to_body(job.image, ex.m[i - 1].pc, original.pc)
                 || (chains.dispatch
                     && cut_chain(block) == 0
-                    && flow::loop_headers(job.image, chains.range).contains(&original.pc)))
+                    && (repeated || flow::loop_headers(job.image, chains.range).contains(&original.pc))))
         {
             Some(Pair { block, ..original })
         } else {
@@ -9194,6 +9267,39 @@ impl Lazy {
             lead: 2,
             ..original
         });
+        // A decoder with its first byte peeled off: the source reaches
+        // the increment after that byte, the binary its backward target.
+        // For an inlined loop a backward jump may instead target an arm
+        // of the body. Use the preceding repeated address if both paths
+        // through the sampled iteration pass it.
+        let after_test = if repeated
+            && original.block == l.head
+            && block == l.head
+            && l.cands.len() == 3
+            && let Some(&inc) = l.cands.get(1)
+            && ex.c.iter().any(|s| s.block == inc)
+            && !taken(inc, original.pc)
+            && same_calls(&ex, inc, original.pc)
+        {
+            Some(Pair { block: inc, ..original })
+        } else if repeated
+            && cut_chain(block) != 0
+            && original.block == l.head
+            && let Some(i) = ex.m.iter().position(|s| s.pc == original.pc)
+            && let Some(prev) = ex.m[..i].last()
+            && prev.pc > original.pc
+            && ex.m[i + 1..].iter().any(|s| s.pc == prev.pc)
+            && same_calls(&ex, block, prev.pc)
+            && !taken(block, prev.pc)
+        {
+            Some(Pair {
+                block,
+                pc: prev.pc,
+                ..original
+            })
+        } else {
+            None
+        };
         let id = cuts.len() + self.cuts.len();
         // What the size limit of objects says about the loop (`size_assumption`), assumed at
         // the start of the step from every cut point of it added here, as the plans' cut
@@ -9213,8 +9319,9 @@ impl Lazy {
             }
             c
         };
-        let Some((pair, cut)) = peeled
+        let Some((pair, cut)) = after_test
             .into_iter()
+            .chain(peeled)
             .chain(rotated)
             .chain(entering)
             .chain([original])
@@ -10529,13 +10636,16 @@ fn rounds(
                 }
                 // (Not where segments end at the source's decisions: there an arrival is never
                 // late, and the copies are found where the paths end, see `Lazy::add_dyn`.)
-                if (returned || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w)))
+                if (returned
+                    || matches!(&r, Err(Stop::Truncated(w)) if out_of_depth(w))
+                    || matches!(&r, Err(Stop::Mismatch(..))) && job.copy_miss.get().is_some_and(|m| m.call.is_some()))
                     && !eager
                     && !dyn_mode
                     && lazy_ok(job, chains)
                     && let Some(miss) = job.copy_miss.get()
                     && let Some(at) = (miss.back.map(|b| b.1).into_iter())
                         .chain(miss.test.map(|t| t.1))
+                        .chain(miss.call.map(|_| miss.at))
                         .max()
                         .map(|a| a.max(miss.at))
                     && cuts.iter().any(|c| c.c_block == miss.block)

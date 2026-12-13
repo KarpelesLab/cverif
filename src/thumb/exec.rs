@@ -1014,6 +1014,8 @@ pub struct StackAcc {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MachSnap {
+    /// Instruction by which this arrival was reached, if known.
+    pub(crate) via: Option<u32>,
     pub pc: u32,
     pub regs: [T; 16],
     pub fregs: [T; 32],
@@ -4332,6 +4334,7 @@ impl Machine {
                 {
                     if self.cuts.contains(&addr) {
                         self.cut_snaps.push(MachSnap {
+                            via: self.via,
                             pc: addr,
                             regs: self.regs,
                             fregs: self.fregs,
@@ -5468,6 +5471,7 @@ impl Machine {
             if !self.cuts.is_empty() && !resumed {
                 if !self.at_start && !in_it && self.cuts.contains(&pc) && self.counts_at(pc) {
                     self.cut_snaps.push(MachSnap {
+                        via: self.via,
                         pc,
                         regs: self.regs,
                         fregs: self.fregs,
@@ -5490,6 +5494,7 @@ impl Machine {
             }
             if self.dyn_pending && !in_it && !resumed && self.acyclic.binary_search(&pc).is_err() {
                 self.cut_snaps.push(MachSnap {
+                    via: self.via,
                     pc,
                     regs: self.regs,
                     fregs: self.fregs,

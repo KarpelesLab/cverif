@@ -625,6 +625,8 @@ struct CopyMiss {
     /// The source's cut block, and the branch decisions made when it stopped there.
     block: usize,
     at: usize,
+    /// A duplicated returns-twice call where the binary began another iteration.
+    call: Option<u32>,
     /// The target of the first backward jump the binary took after the source's last event,
     /// with the branch decisions made when it took it, and the jump.
     back: Option<(u32, usize, u32)>,
@@ -6825,6 +6827,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             job.copy_miss.set(Some(CopyMiss {
                 block,
                 at: stop_pos,
+                call: None,
                 back: m.first_back.map(|pc| (pc, m.first_back_pos, m.first_back_from)),
                 test: m.cond_hit.map(|(via, pc, at)| (pc, at, via)),
                 went_round: m.round_after_hit == (true, true),
@@ -7433,6 +7436,20 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         // The source stopped before this event. A join retry can drop
                         // that destination cut and check the joined segment again.
                         job.cut_miss.set((c_cut, None));
+                        if let Some(block) = c_cut
+                            && job.rt_fn
+                            && (crate::c::exec::RETURNS_TWICE.contains(&name.as_str())
+                                || p.returns_twice.contains(name.as_str()))
+                        {
+                            job.copy_miss.set(Some(CopyMiss {
+                                block,
+                                at: ctx.pos,
+                                call: Some(m.at),
+                                back: None,
+                                test: None,
+                                went_round: false,
+                            }));
+                        }
                     }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name}, which the source does not call at this point"),

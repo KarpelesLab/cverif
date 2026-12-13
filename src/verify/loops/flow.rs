@@ -375,3 +375,13 @@ pub(super) fn cycle_avoids(image: &Image, range: Code, pc: u32) -> bool {
     // cuts them all, see `cycle_cut`.)
     part.len() <= MAX_PART && part.len() > 1 && part.iter().all(|&a| cycle_without(&g, &part, a))
 }
+
+/// An observed conditional jump back into the loop body.
+pub(super) fn conditional_back(image: &Image, from: u32, to: u32) -> bool {
+    from >= to
+        && image
+            .read(from, 4)
+            .or_else(|| image.read(from, 2))
+            .and_then(|b| decode(b, from, false))
+            .is_some_and(|i| matches!(i.op, Op::B { cond, target } if cond != Cond::Al && target == to))
+}

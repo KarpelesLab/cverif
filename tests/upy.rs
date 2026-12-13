@@ -931,6 +931,38 @@ fn format_dispatch() {
     }
 }
 
+/// Searching for loop relations between many live pairs of widened
+/// bytes should not construct every possible difference.
+#[test]
+fn live_sums() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "live_sums.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let work = r.funcs.iter().find(|f| f.name == "scan").unwrap().work;
+    assert!(work < 6000, "pair discovery used {work} work");
+    let r = check(&GCC_M4.compile_with(file, "-O2", "CHANGE=1"), &[file], budget());
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
+/// A second copy of the checkpoint starts a new iteration after recovery.
+/// Reversing the second test must still reject the binary.
+#[test]
+fn duplicated_checkpoint() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "duplicated_checkpoint.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=1"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=2"), &[file], opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Model a compiler expanding the call whose argument is known to
 /// be odd. Following all three preceding calls would split every path.
 #[test]

@@ -2775,6 +2775,18 @@ impl Terms {
         if let Some(r) = self.magic_extract(a, lo, w) {
             return r;
         }
+        // Extracting just above a mask's low zeros leaves a field
+        // with zeros above it, even for a very deep operand.
+        if lo > 0
+            && let Node::And(x, y) = *self.node(a)
+            && let Some(c) = self.as_const(y)
+        {
+            let k = (c >> lo).trailing_ones() as u8;
+            if k > 0 && k < w && (c >> lo) == mask(k) {
+                let field = self.extract(x, lo, k);
+                return self.zext(field, w);
+            }
+        }
         // A field of a very deep bitwise term, or the low bits of a very deep sum, is kept as
         // the field: pushing it into the operands would build a copy of the whole DAG at that
         // width (once per width: the state of a hash after many rounds, at each rotation's
@@ -4342,6 +4354,34 @@ mod tests {
                     want,
                     "mask {m:#x} byte {v:#x}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn masked_field_of_a_deep_term() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let mut t = x;
+        for i in 0..=EXTRACT_PUSH_HEIGHT {
+            let b = tm.konst(32, i as u64 + 1);
+            let y = tm.xor(t, b);
+            t = tm.add_const(y, 3);
+        }
+        assert!(tm.height(t) > EXTRACT_PUSH_HEIGHT);
+        let field = tm.extract(t, 3, 4);
+        let widened = tm.zext(field, 29);
+        for m in [0x78, 0x7f, 0x58, 0xf8] {
+            let bits = tm.konst(32, m);
+            let masked = tm.and(t, bits);
+            let got = tm.extract(masked, 3, 29);
+            assert_eq!(got == widened, m >> 3 == 15);
+            for byte in 0..256 {
+                let mut env = Env::default();
+                env.syms.insert(id, byte);
+                let v = tm.eval(t, &env, &mut Default::default());
+                assert_eq!(tm.eval(got, &env, &mut Default::default()), (v & m) >> 3);
             }
         }
     }
