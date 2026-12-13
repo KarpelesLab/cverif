@@ -610,6 +610,8 @@ enum VFact {
     /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
     /// scaled, so that the scaled value is zero exactly where the count is.
     AtMost(VRef, u64),
+    /// A bounded countdown and the items counted so far, without wrap.
+    SumAtMost(VRef, VRef, u64),
     /// A cursor into a read-only object, including its final byte.
     Within(VRef, u32, u32),
     /// `a + b == c`: a total the binary keeps in two parts that it adds after the loop, where
@@ -716,6 +718,9 @@ struct Chains {
     direct_only: bool,
     /// Large dispatch with loops in the caller and in an inlined case.
     dispatch: bool,
+    /// The guarded dispatch loops of a caller with several nested
+    /// loops. Their first iteration may have been peeled off.
+    guarded_dispatch: BTreeSet<usize>,
     /// Nested loop bodies in inlined callees. A join in the caller can
     /// lead straight into both bodies before either loop repeats.
     enclosing: BTreeMap<usize, usize>,
@@ -786,6 +791,7 @@ impl Chains {
             range: Code::default(),
             direct_only: false,
             dispatch: false,
+            guarded_dispatch: BTreeSet::new(),
             enclosing: BTreeMap::new(),
             between: None,
             looping: Default::default(),
@@ -2277,6 +2283,15 @@ fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> 
             && let Term::Br(e, ..) = &b.term
         {
             walk(p, e, &mut found);
+            // A masked index used for the load at the head can
+            // still be in a register for the next test in the body.
+            for next in successors(&b.term) {
+                if let Term::Br(ref test, ..) = body.blocks[next].term
+                    && matches!(test.kind, EK::Bin(BinOp::And, ..))
+                {
+                    walk(p, test, &mut found);
+                }
+            }
         }
         if exposed {
             for l in c_loops(body) {
@@ -4511,7 +4526,10 @@ fn build_cut_in(
     let mut rel_asks = 0;
     let mut pinned_asks = 0;
     let mut const_asks = 0;
+    let guarded = !chains.guarded_dispatch.is_empty();
+    let mut mask_asks = 0;
     let mut spill_asks = 0;
+    let spill_limit = if guarded { 96 } else { 32 };
     let mut table_asks = 0;
     let mut cat_asks = 0;
     let mut val_asks = 0;
@@ -4771,27 +4789,49 @@ fn build_cut_in(
                 }
             }
         }
+        // An inner loop can keep the outer index as it was
+        // before the increment or decrement at the dispatch.
+        if guarded
+            && let Some(c2) = &cv2
+            && !related
+            && w == 32
+            && steady
+            && matches!(l.place, Place::Reg(0..=12))
+            && ctx.tm.as_const(mv1[i]).is_none()
+        {
+            for (j, &c) in cv1.iter().enumerate() {
+                if ctx.tm.width(c) == 32
+                    && c2[j] == c
+                    && let Some(d) = ctx.tm.const_diff(mv1[i], c)
+                    && (d == 1 || d == u32::MAX as u64)
+                {
+                    l.cands.push(Cand::Lin(j, View::Same, 1, ctx.tm.konst(32, d)));
+                }
+            }
+        }
         // A table pointer or a narrow field spilled to the stack can have
         // a different term on each side: a load from a read-only table
         // before and after a call, or a byte extracted from a wider load.
         // Give these a few questions of their own, even when the registers
-        // before the spills used up the ordinary budget.
+        // before the spills used up the ordinary budget. Also try
+        // registers for a nested dispatch, even on prefixes with
+        // only one arrival at the selected body.
         if !related
             && w == 32
             && steady
-            && matches!(l.place, Place::Mem { .. })
+            && (matches!(l.place, Place::Mem { .. }) && (cv2.is_some() || guarded)
+                || guarded && matches!(l.place, Place::Reg(0..=12)))
             && ctx.tm.as_const(mv1[i]).is_none()
-            && let Some(c2) = &cv2
         {
             let base = ctx.tm.offset(mv1[i]);
             let table = job.image.read_const(base as u32, 1).is_some();
             let narrow = matches!(ctx.tm.node(mv1[i]), Node::ZExt(_));
             for (j, &c) in cv1.iter().enumerate() {
-                if spill_asks >= 32 || (!table && !narrow) {
+                if spill_asks >= spill_limit || (!table && !narrow) {
                     break;
                 }
                 if ctx.tm.width(c) <= w
-                    && c == c2[j]
+                    && cv2.as_ref().is_none_or(|c2| c == c2[j])
                     && (table && ctx.tm.width(c) == w && ctx.tm.offset(c) == base
                         || narrow && ctx.tm.ubound(c, 0) == ctx.tm.ubound(mv1[i], 0))
                     && !ctx.mentions_uninit(c)
@@ -5282,6 +5322,20 @@ fn build_cut_in(
                             if load_asks < 32 && !c1.mem.exposed.is_empty() && conditional_load(ctx, mv1[i], t1) =>
                         {
                             load_asks += 1;
+                            if !same_on_path(ctx, ex, t1, mv1[i]) {
+                                continue;
+                            }
+                            false
+                        }
+                        Some(t1)
+                            if guarded
+                                && mask_asks < 16
+                                && matches!(exprs[k].kind, EK::Bin(BinOp::And, ..))
+                                && ctx.tm.ubound(t1, 0) == ctx.tm.ubound(mv1[i], 0)
+                                && ctx.tm.ubound(t1, 0) <= 255
+                                && matches!(l.place, Place::Reg(0..=12)) =>
+                        {
+                            mask_asks += 1;
                             if !same_on_path(ctx, ex, t1, mv1[i]) {
                                 continue;
                             }
@@ -6067,6 +6121,29 @@ fn build_cut_in(
             }
         }
     }
+    // A reverse scan of a short sequence counts at most one
+    // item per iteration. The sum of its remaining length and
+    // the count starts at the length and cannot increase. Test
+    // the bound as a candidate, including the absence of wrap.
+    if guarded {
+        for (x, &d) in dc.iter().enumerate() {
+            if d != Some(-1) || ctx.tm.as_const(cv1[x]).is_some() {
+                continue;
+            }
+            let max = ctx.tm.ubound(cv1[x], 0);
+            if max > u8::MAX as u64 {
+                continue;
+            }
+            for (i, &v) in cv1.iter().enumerate() {
+                if matches!(c_locs[i].place, Place::Mem { off: 0, size: 4, .. })
+                    && ctx.tm.as_const(v) == Some(0)
+                    && matches!(dc[i], Some(0 | 1))
+                {
+                    vfacts.push(VFact::SumAtMost(VRef::C(i), VRef::C(x), max));
+                }
+            }
+        }
+    }
     let c_steps: Vec<bool> = match &cv2 {
         Some(cv2) => (cv1.iter().zip(cv2))
             .map(|(&a, &b)| ctx.tm.width(a) == ctx.tm.width(b) && ctx.tm.const_diff(b, a).is_some_and(|d| d != 0))
@@ -6302,6 +6379,13 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
         VFact::AtMost(a, k) => {
             let k = ctx.tm.konst(32, k);
             ctx.tm.ule(val(a), k)
+        }
+        VFact::SumAtMost(a, b, k) => {
+            let a = ctx.tm.zext(val(a), 33);
+            let b = ctx.tm.zext(val(b), 33);
+            let total = ctx.tm.add(a, b);
+            let k = ctx.tm.konst(33, k);
+            ctx.tm.ule(total, k)
         }
         VFact::Within(a, start, len) => {
             let start = ctx.tm.konst(32, u64::from(start));
@@ -9247,6 +9331,50 @@ impl Lazy {
             }
             return false;
         };
+        // A case in a peeled dispatch can pass through the outer
+        // header on its way to an inner loop. Prefer the next header
+        // or the first repeated address with the body's event count.
+        let nested = cuts
+            .first()
+            .is_some_and(|c| c.lead == 2 && chains.guarded_dispatch.contains(&c.c_block));
+        let original = if nested && l.cands.get(1) == Some(&l.head) {
+            let mut headers = flow::loop_headers(job.image, chains.range);
+            let mut seen = BTreeSet::new();
+            for snap in &ex.m {
+                if !seen.insert(snap.pc) {
+                    headers.insert(snap.pc);
+                }
+            }
+            let first = ex.c.iter().find(|c| c.block == block);
+            ex.m.iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, m)| headers.contains(&m.pc) && first.is_some_and(|c| c.nev == m.nev) && !taken(block, m.pc))
+                .map(|(_, m)| Pair {
+                    block,
+                    pc: m.pc,
+                    ..original
+                })
+                .unwrap_or(original)
+        } else {
+            original
+        };
+        // When the initial guard of a continuous loop is duplicated,
+        // the first common instruction can follow the guard.
+        let original = if nested
+            && block == l.head
+            && original.block == block
+            && !ex.back.contains(&original.pc)
+            && ex.m.iter().filter(|m| m.pc == original.pc).count() > 1
+            && let Some(c) = ex.c.iter().find(|c| c.block != block && l.cands.contains(&c.block))
+        {
+            Pair {
+                block: c.block,
+                ..original
+            }
+        } else {
+            original
+        };
         // A short prefix can enter two rotated loops but only repeat
         // the inner one. Cutting it alone hides the outer loop from
         // uncut_loops. Match both bodies to distinct machine headers,
@@ -9382,6 +9510,24 @@ impl Lazy {
                 && l.inside.contains(&c.c_block)
             {
                 c.assumed.push(a.clone());
+            }
+            // A following loop may use the count to compute
+            // an end pointer. Try the bound on the count alone,
+            // again subject to every base and step check.
+            if nested {
+                for prev in cuts {
+                    for &fact in &prev.vfacts {
+                        if let VFact::SumAtMost(VRef::C(i), _, max) = fact
+                            && let Some(j) = c.c_locs.iter().position(|l| l.place == prev.c_locs[i].place)
+                            && c.m_locs.iter().any(|l| l.cands.iter().any(|cand| cand_reads(cand, j)))
+                        {
+                            let bound = VFact::AtMost(VRef::C(j), max);
+                            if !c.vfacts.contains(&bound) {
+                                c.vfacts.push(bound);
+                            }
+                        }
+                    }
+                }
             }
             c
         };
@@ -10542,7 +10688,15 @@ fn rounds(
             let incoming: Vec<_> = cuts
                 .iter()
                 .filter(|c| {
-                    c.peeled && !c.retired && start.is_some_and(|j| cuts[j].ratio == 1 && cuts[j].c_block != c.c_block)
+                    // Returning from an inner case resumes the
+                    // dispatch after its peeled iteration.
+                    c.peeled
+                        && !c.retired
+                        && start.is_some_and(|j| {
+                            cuts[j].ratio == 1
+                                && cuts[j].c_block != c.c_block
+                                && !chains.guarded_dispatch.contains(&c.c_block)
+                        })
                 })
                 .map(|c| (c.c_block, c.lead))
                 .collect();
@@ -10983,9 +11137,13 @@ fn rounds(
                 }
                 if n > 400 {
                     // A call that can return twice precludes a proof cut at
-                    // joins. If we found a new cut, restart with it in force.
+                    // joins. A peeled dispatch can still be discovering its
+                    // inner loops. In either case, retry with any new cut.
                     // This round cannot prove anything while a cut is pending.
-                    if job.rt_fn && lazy.pending() {
+                    let peeled = cuts
+                        .first()
+                        .is_some_and(|c| c.lead == 2 && chains.guarded_dispatch.contains(&c.c_block));
+                    if (job.rt_fn || peeled) && lazy.pending() {
                         break;
                     }
                     // Once every loop has a cut, many paths from the entry
@@ -10993,7 +11151,7 @@ fn rounds(
                     // or where joins are unavailable, within the same work
                     // and time limits. Otherwise try different cuts sooner.
                     let entry = start.is_none() && watch.is_empty() && !lazy.pending();
-                    if !(entry || job.rt_fn) || n > 1600 || ctx.work().saturating_sub(segment_work) > 40_000 {
+                    if !(entry || job.rt_fn || peeled) || n > 1600 || ctx.work().saturating_sub(segment_work) > 40_000 {
                         return Err(Stop::Truncated("too many paths through a loop body".into()));
                     }
                 }
@@ -12398,6 +12556,19 @@ pub(super) fn prove(
         return Err(no_loop());
     }
     chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
+    if inlined.is_empty() && dispatch_loop(job, &chains, &own) {
+        chains.guarded_dispatch = own
+            .iter()
+            .filter(|l| {
+                l.cands.first() != Some(&l.head)
+                    && !l.innermost(&own)
+                    && l.inside
+                        .iter()
+                        .any(|&b| matches!(body.blocks[b].term, Term::Switch(..)))
+            })
+            .filter_map(|l| l.cands.first().copied())
+            .collect();
+    }
     let multiple = own.len() > 1 && inlined.is_empty();
     let r = prove_all(ctx, job, pre, range, &chains, own, inlined);
     // Random samples often miss paths through several loops. Reuse
@@ -13005,6 +13176,24 @@ fn plans_of(
             }
         }
     }
+    // Prefer the first guarded block of a peeled dispatch. The
+    // first iteration may already know which arm it will enter.
+    if !chains.guarded_dispatch.is_empty() {
+        for (l, pairs) in loops.iter().zip(by_loop) {
+            if let Some(&p) = pairs.iter().find(|p| {
+                l.cands.first() == Some(&p.block)
+                    && p.block != l.head
+                    && p.lead == 2
+                    && p.ratio == 1
+                    && !p.sync
+                    && chains.guarded_dispatch.contains(&p.block)
+            }) {
+                plans.retain(|v| v != &[p]);
+                plans.insert(0, vec![p]);
+                break;
+            }
+        }
+    }
     plans
 }
 
@@ -13544,11 +13733,16 @@ fn prove_loops(
                 // order in which cut points are tried: every attempt is checked as any other.)
                 let lim = (ctx.work_limit, ctx.max_terms, ctx.deadline);
                 let capped = lim.0 != u64::MAX && k < plans.len() && tried.len() > 1;
-                if capped {
+                // Like the prefix plan, a peeled dispatch has to
+                // cover all of its arms and their inner loops.
+                let peeled = plan.len() == 1 && plan[0].lead == 2 && chains.guarded_dispatch.contains(&plan[0].block);
+                if peeled {
+                    ctx.set_budget(dispatch_limit, lim.1, lim.2);
+                } else if capped {
                     ctx.set_budget(lim.0.min(ctx.work().saturating_add(extra)), lim.1, lim.2);
                 }
                 let r = try_plan(ctx, job, chains, pre, (&loops, &sizes), deferred, &plan, &from);
-                if capped {
+                if capped || peeled {
                     ctx.set_budget(lim.0, lim.1, lim.2);
                     // (what was given up on under the smaller budget is asked again)
                     ctx.prover.forget_unknown();

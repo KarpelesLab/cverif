@@ -2595,6 +2595,22 @@ impl Ctx {
             return Ok(c == 1);
         }
         self.check_deadline()?;
+        // If the path already knows x < end, x + 1 cannot
+        // overflow and is at most end. Testing it for inequality
+        // makes the exact value available on loop exit.
+        let cond = if let Node::Ult(a, b) = *self.tm.node(cond)
+            && self.tm.width(a) == 32
+            && matches!(self.tm.node(a), Node::Sum(..))
+            && self.pc.iter().any(|&lit| {
+                matches!(
+                    *self.tm.node(lit),
+                    Node::Ult(x, y) if y == b && self.tm.const_diff_by_forms(a, x) == Ok(Some(1))
+                )
+            }) {
+            self.tm.ne(a, b)
+        } else {
+            cond
+        };
         let n = self.tm.not(cond);
         if self.pc.contains(&cond) {
             return Ok(true);
@@ -4456,6 +4472,31 @@ mod tests {
         ctx.pc.push(pin);
         assert!(ctx.check(f).is_ok());
         assert!(!ctx.model_consistent());
+    }
+
+    /// Exiting on a unit increment pins the index to the bound
+    /// only when the path already knows the index was below it.
+    #[test]
+    fn unit_increment_exit() {
+        for (guarded, step) in [(true, 1), (false, 1), (true, 2)] {
+            let mut ctx = Ctx::new(Limits::default());
+            let x = ctx.tm.sym("x", 32);
+            let end = ctx.tm.sym("end", 32);
+            if guarded {
+                let guard = ctx.tm.ult(x, end);
+                ctx.pc.push(guard);
+            }
+            let next = ctx.tm.add_const(x, step);
+            let cond = ctx.tm.ult(next, end);
+            ctx.decisions.push(false);
+            assert!(matches!(ctx.branch(cond), Ok(false)));
+            let equal = ctx.tm.eq(next, end);
+            if guarded && step == 1 {
+                assert!(ctx.under_equalities(equal));
+            } else {
+                assert!(matches!(ctx.check(equal), Err(Some(_))));
+            }
+        }
     }
 
     /// What the conditions say outright is put into the goal (`Ctx::under_equalities`), and

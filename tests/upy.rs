@@ -1760,6 +1760,28 @@ fn dead_locals_free_their_storage() {
     }
 }
 
+/// GCC specializes the first dispatch to a known case. Later
+/// iterations can enter any of the four inner counting loops.
+#[test]
+fn peeled_dispatch() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "peeled_dispatch.c";
+    let mut opts = budget();
+    opts.work_limit = 8_000;
+    let original = GCC_M4.compile(file, "-O2");
+    let r = check(&original, &[file], opts.clone());
+    assert_eq!(*status(&r, "scan_steps"), Status::Proved, "{}", describe(&r));
+    let changed = GCC_M4.compile_with(file, "-O2", "MUTANT=1");
+    let r = check(&changed, &[file], opts);
+    assert!(
+        matches!(status(&r, "scan_steps"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// A loop over a suffix has an object-size bound on its iteration count.
 #[test]
 fn relative_loop_array_bounds() {
