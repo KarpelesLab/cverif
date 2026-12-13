@@ -5,8 +5,10 @@ unsigned *search(unsigned short n, unsigned *a) {
         if (a[i] & 2) {
             break;
         }
-#if MUTANT
+#if MUTANT == 1
         if (!p && a[i] == 0) {
+#elif MUTANT == 2
+        if (a[i] == 1) {
 #else
         if (!p && a[i] == 1) {
 #endif

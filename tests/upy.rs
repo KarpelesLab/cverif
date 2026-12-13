@@ -459,7 +459,7 @@ fn exposed_table() {
     let file = "exposed_table.c";
     let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
     let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
-    for name in ["write_table", "changed"] {
+    for name in ["write_table", "changed", "update_last"] {
         assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
         assert!(
             matches!(status(&mutant, name), Status::Mismatch(_)),
@@ -649,12 +649,35 @@ fn pinned_pointer() {
     };
     let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
     assert_eq!(*status(&r, "find_value"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
-    assert!(
-        matches!(status(&r, "find_value"), Status::Mismatch(_)),
-        "{}",
-        describe(&r)
-    );
+    // The second mutant agrees until two different items match.
+    for flag in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", flag), &[file], opts());
+        assert!(
+            matches!(status(&r, "find_value"), Status::Mismatch(_)),
+            "{flag} {}",
+            describe(&r)
+        );
+    }
+}
+
+/// A zero-based local number in a nested loop must be advanced exactly
+/// once per matching name, including when the matches are in different rows.
+#[test]
+fn capture_slots() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "capture_slots.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "assign_slots"), Status::Proved, "{}", describe(&r));
+    for flag in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", flag), &[file], budget());
+        assert!(
+            matches!(status(&r, "assign_slots"), Status::Mismatch(_)),
+            "{flag} {}",
+            describe(&r)
+        );
+    }
 }
 
 /// Copies of a pointer on entry must leave room to guess that a pointer
@@ -672,13 +695,15 @@ fn live_pointer() {
         opts
     };
     let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
-    assert_eq!(*status(&r, "sum_live"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
-    assert!(
-        matches!(status(&r, "sum_live"), Status::Mismatch(_)),
-        "{}",
-        describe(&r)
-    );
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    for name in ["sum_live", "sum_maybe"] {
+        assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(status(&mutant, name), Status::Mismatch(_)),
+            "{}",
+            describe(&mutant)
+        );
+    }
 }
 
 /// GCC tests a descending signed index for -1 in an inlined loop.
@@ -696,8 +721,15 @@ fn reverse_scan() {
     };
     let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
     assert_eq!(*status(&r, "find"), Status::Proved, "{}", describe(&r));
-    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
-    assert!(matches!(status(&r, "find"), Status::Mismatch(_)), "{}", describe(&r));
+    // The second mutant agrees until two different items match.
+    for flag in ["MUTANT=1", "MUTANT=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-Os", flag), &[file], opts());
+        assert!(
+            matches!(status(&r, "find"), Status::Mismatch(_)),
+            "{flag} {}",
+            describe(&r)
+        );
+    }
 }
 
 /// A register the entry test pins to zero becomes the loop counter.
