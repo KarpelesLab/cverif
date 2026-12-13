@@ -50,7 +50,14 @@ passed to an external function or stored where one can find it, any pointer
 obtained afterwards may point into it, except through an access that lies
 further from that pointer than the local is long (`o->sub[i]` at offset 12, the
 local 8 bytes) or, unless strict aliasing is off, through a pointer to a
-structure the local's type cannot hold or that is larger than the local. The source gives a local's address no
+structure the local's type cannot hold or that is larger than the local.
+The verifier tracks call order separately from changes to world memory.
+For example, `strlen` produces a return value but leaves world memory
+unchanged. A pointer returned by a subsequent call can point into a local
+given to that call. It cannot point into a local created and handed out
+by a later call.
+
+The source gives a local's address no
 value of its own; it is fixed where the binary shows where it keeps the local
 (passed to a callee, stored in memory compared at a call or the return). Where
 the two sides part ways (one calls or returns where the other does not) on a
@@ -217,11 +224,13 @@ memory. GCC and clang do not track that; under `-fstrict-aliasing` (the
 default from `-O2` and `-Os`) *accesses through incompatible types, one of
 them a store, never overlap*. cverif reads the source the same way by
 default, in two tiers:
-1. what C11 6.5p6-7 states (a declared object has its declared type; memory
-   is not read with a type incompatible with the one it was last stored
-   with; character types, unions and compatible types excepted) is assumed
-   like any other "no undefined behaviour" condition;
-2. the rest of the compilers' model (store after load, store after store,
+1. The verifier uses the effective type rules in C11 6.5p6-7. Declared
+   objects have their declared types. For allocated storage it considers
+   the most recent store, with the exceptions for character accesses,
+   unions and compatible types. An intervening compatible store through
+   another pointer can replace an earlier store if the pointers coincide
+   at run time. A load alone does not fix the type for later accesses.
+2. The rest of the compilers' model (store after load, store after store,
    structures of unrelated types are distinct objects, and members of two
    structure types are told apart by the structure types even when the
    members themselves have the same type or a character type; a member
@@ -1492,6 +1501,15 @@ with the joins inside the loop body as cut points too. A segment that cannot be 
 fails from its relation, leaves the function `BOUNDED`; a difference is only
 ever reported from a whole path explored from the entry. `--no-joins` turns
 this off.
+
+When a loop proof runs out of work, the attempt at joins can reuse
+paths sampled during induction. It can also retry a plan that reached
+loops in inlined callees, which sampling the caller alone can miss.
+For a large set of joins reached equally often on each sampled path,
+the verifier prefers points reached from more predecessors and keeps
+the ends of a run of merges. These choices only guide the search.
+The proof checks the arrivals and the segments again within the usual
+work allowance for joins.
 
 ## Variable-length arrays and `alloca`
 
