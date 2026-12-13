@@ -73,6 +73,9 @@ pub struct Exposed {
     pub dyn_size: Option<T>,
     /// First world-memory snapshot in which the address may be found.
     pub since: u32,
+    /// One-based number of the first call that may return or write the
+    /// address. Calls that leave world memory untouched count here too.
+    pub(crate) since_event: u32,
     /// Another term for `base` that the path condition makes equal to it: the source's
     /// object, for the binary's copy of an object both sides share.  Reads through pointers of
     /// unknown target are then expressed relative to it, as the source's are, so that the
@@ -651,7 +654,7 @@ pub struct Ctx {
     /// `verify::match_value`); a counterexample may then mention their addresses.
     pub bound: HashSet<T>,
     /// Symbols that come into existence during execution (results of calls, contents of memory
-    /// a callee may have written): the world-memory snapshot from which they exist.
+    /// a callee may have written): their one-based event number, or zero if always new.
     births: HashMap<T, u32>,
     /// The named symbols, by name: one per width (see `named_sym`).
     named: HashMap<String, Vec<T>>,
@@ -850,7 +853,7 @@ impl Ctx {
     }
 
     /// Symbols created while a path runs are named after the event that produces them:
-    /// `ret{k}:…` and `esc{k}:…` exist from snapshot `k + 1`; register garbage after a call
+    /// `ret{k}:…` and `esc{k}:…` exist from event `k + 1`; register garbage after a call
     /// (`clob…`) and values read from volatile objects (`vol…`) are treated as always new.
     fn birth_of(name: &str) -> Option<u32> {
         for prefix in ["ret", "esc"] {
@@ -875,6 +878,13 @@ impl Ctx {
 
     /// `young`, with the values in `old` (and what they are computed from) known not to be.
     pub fn young_besides(&self, t: T, since: u32, old: &[T]) -> bool {
+        self.young_from(t, since, since, old)
+    }
+
+    /// Calls and world snapshots have separate counters. After a read-only
+    /// call, comparing a return's event number to a snapshot number can make
+    /// an earlier return appear to point into a local first exposed later.
+    fn young_from(&self, t: T, since: u32, since_event: u32, old: &[T]) -> bool {
         let mut seen = FxHashSet::default();
         let mut stack = vec![t];
         while let Some(x) = stack.pop() {
@@ -886,7 +896,7 @@ impl Ctx {
                 _ => {}
             }
             if let Some(&b) = self.births.get(&x)
-                && (b == 0 || b >= since)
+                && (b == 0 || b >= since_event)
             {
                 return true;
             }
@@ -898,7 +908,7 @@ impl Ctx {
     /// May a world address (one that is not syntactically inside a private object) point into
     /// the exposed object `e`?
     pub fn may_point_into(&self, addr: T, e: &Exposed) -> bool {
-        self.young_besides(addr, e.since, &e.old) || self.mentions_private(addr)
+        self.young_from(addr, e.since, e.since_event, &e.old) || self.mentions_private(addr)
     }
 
     /// Is `addr` a multiple of `size` (a power of two) on this path?

@@ -10605,6 +10605,7 @@ impl<'a> CExec<'a> {
                     // (After a call that leaves world memory as it was, pointers read
                     // from it may be read again: from the snapshot it is in on.)
                     since: self.mem.epoch + u32::from(self.pending_range.is_none() && !self.pending_pure),
+                    since_event: (k as u32).saturating_add(1),
                     alias: None,
                     old: Vec::new(),
                 });

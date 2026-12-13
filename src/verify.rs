@@ -6671,6 +6671,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 size: e.size,
                 dyn_size: None,
                 since: 0,
+                since_event: 0,
                 alias: Some(e.base),
                 old: init.old.clone(),
             });
@@ -6697,6 +6698,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     size: 0,
                     dyn_size: Some(size),
                     since: 0,
+                    since_event: 0,
                     alias: None,
                     old: Vec::new(),
                 });
@@ -6717,6 +6719,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         size: 0,
                         dyn_size: Some(size),
                         since: e.since,
+                        since_event: e.since_event,
                         alias: None,
                         old: Vec::new(),
                     });
@@ -6726,6 +6729,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     size,
                     dyn_size: None,
                     since: e.since,
+                    since_event: e.since_event,
                     alias: Some(e.base),
                     old: e.old.clone(),
                 })

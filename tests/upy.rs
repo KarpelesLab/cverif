@@ -521,6 +521,27 @@ fn rotated_loop_with_stack_bound() {
     );
 }
 
+/// A read-only call advances the event number without changing world memory.
+#[test]
+fn exposure_after_pure_call() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "exposure.c";
+    for level in LEVELS {
+        let r = check(&GCC_M4.compile(file, level), &[file], budget());
+        for name in ["earlier", "same_call"] {
+            assert_eq!(*status(&r, name), Status::Proved, "{level}: {}", describe(&r));
+        }
+        let r = check(&GCC_M4.compile_with(file, level, "MUTANT=1"), &[file], budget());
+        assert!(
+            matches!(status(&r, "same_call"), Status::Mismatch(_)),
+            "{level}: {}",
+            describe(&r)
+        );
+    }
+}
+
 /// Ignore candidate loads through a pointer initialized after the loop.
 #[test]
 fn later_pointer() {

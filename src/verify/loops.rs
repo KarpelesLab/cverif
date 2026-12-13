@@ -8283,6 +8283,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
                 size: 0,
                 dyn_size: Some(size),
                 since: 0,
+                since_event: 0,
                 alias: None,
                 old: Vec::new(),
             });
@@ -8315,6 +8316,7 @@ fn start_state(ctx: &mut Ctx, job: &Job, cut: &Cut) -> Option<SegInit> {
             size: e.size,
             dyn_size: None,
             since: 0,
+            since_event: 0,
             alias: None,
             old: old.clone(),
         });
