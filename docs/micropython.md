@@ -1,131 +1,152 @@
 # Trying it on real firmware: MicroPython
 
-`scripts/micropython.sh` fetches MicroPython v1.29.0 (pinned by commit), builds
-its `ports/minimal` (Cortex-M4, 140 C files, 66 KB of code) with the port's
-own Makefile and flags, and runs cverif on the ELF with every source file the
-build compiled. Nothing of MicroPython is kept in this repository, and the
-normal test suite needs neither the checkout nor the network; `tests/upy.rs`
-holds reduced, original reproducers of what the exercise turned up, and an
-ignored end-to-end test that runs when `CVERIF_MICROPYTHON` names a built
-checkout.
+[The benchmark script](../scripts/micropython.sh) fetches MicroPython v1.29.0
+at a pinned commit and builds its `ports/minimal` firmware for Cortex-M4 with
+the port's own Makefile. It gives cverif the linked ELF and all 140 C files
+the build compiled. Each run writes `report.txt` and `report.json` in its work
+directory.
 
-    scripts/micropython.sh /somewhere/outside/the/repo
-    OPT=-O2 scripts/micropython.sh /somewhere/outside/the/repo
+```sh
+cargo build --release
+JOBS=4 WORK_LIMIT=30000 scripts/micropython.sh /tmp/upy-os
+JOBS=4 WORK_LIMIT=30000 OPT=-O2 scripts/micropython.sh /tmp/upy-o2
+JOBS=4 scripts/micropython.sh /tmp/upy-default
+```
 
-Results with GCC 16.2 and clang 22 (`--work-limit 30000`, 4 jobs; the default
-budget of 500000 proves a few percent more in ten times the time):
+The script needs `arm-none-eabi-gcc` with newlib headers. Set `CVERIF` to the
+path of the release binary if Cargo uses a custom target directory. The
+regular tests in [tests/upy.rs](../tests/upy.rs) use small reproducers and
+run offline. The ignored end-to-end test can reuse the first build.
 
-| build | functions | proved | bounded | unsupported | mismatch | code bytes proved | source proved | time |
-|---|---|---|---|---|---|---|---|---|
-| GCC `-Os`, Cortex-M4 (the port's own) | 643 | 568 | 75 | 0 | 0 | 82.3% | 79.4% | 63 s at 4 jobs |
-| GCC `-O2` | 602 | 467 | 135 | 0 | 0 | 78.1% | 77.6% | 163 s at 4 jobs |
-| GCC `-Os`, Cortex-M0+, no `_FORTIFY_SOURCE` (objects joined with `ld -r`, without `main.c` and the port's libc) | 714 | 571 | 132 | 10 | 1 | 66.6% (not measured again since) | | 75 s at 4 jobs |
-| clang `-Os`, Cortex-M0+, `-fropi -fno-jump-tables` (objects joined with `ld -r`, without `main.c`) | 721 | 611 | 110 | 0 | 0 | 78.3% | 79.5% | 92 s at 4 jobs |
+```sh
+CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
+  cargo test --release --test upy micropython_minimal -- --ignored
+```
 
-The clang rows verify objects joined with `ld -r`: they have no code of the run-time
-library's routines, and a function whose binary leaves a copy, a clear or a division to an
-`__aeabi_*` routine the object only refers to is `UNSUPPORTED` there (a call of an external
-function is only compared with the source's call of it).  Linked as a firmware is (`main.c`
-built with GCC, whose start-up code clang refuses, newlib's and libgcc's archives for
-ARMv6-M, `--gc-sections`), the image has them: the memory routines (newlib's `__aeabi_mem*`
-wrappers around the port's own `memcpy`, `memmove` and `memset`) are proved against their
-contracts by their code, the division routines are not proved, and the functions that rest
-on them say so (`modulo __aeabi_uidiv: BOUNDED`).
+## GCC on Cortex-M4
 
-The two coverage columns count what
-[the coverage section](output.md#what-the-two-coverage-figures-count) says. In the
-linked GCC images about 12 KB of the proved bytes are constants in the text
-section (the parser's tables, the qstr pool, module dictionaries, string
-literals) that equal the source's; an object file keeps those in sections of
-their own, which is why the clang row has none. Counted the way earlier
-versions did (every copy of a header's inline functions, functions without
-code, and data in the text section as unproved code) the first row read 16.5%
-of the source and 62.6% of the bytes for the same proofs.
+These runs used cverif `6c520c9d`, GCC 16.2.1 and four verification jobs. The port builds
+with `-Os` by default. The work limit applies to each function. Times cover
+cverif alone and vary with system load.
 
-Merging conditionals (see [Conditionals that join again](how-it-works.md#conditionals-that-join-again)) is on in these runs,
-except in the Cortex-M0+ GCC row, which was measured before it. It is tried on
-the few functions the exploration path by path leaves open and that are mostly
-small conditionals, and proves two more functions in the first row and one in
-the last, for 3 to 8% more time (`--no-merge`: 564, 465 and 603 proved in 61,
-158 and 85 s): what stays `BOUNDED` in MicroPython is conditionals a side of
-which returns or calls, loops and one very large `switch`, none of which it
-reaches.
+| Build | Work limit | Functions | Proved | Bounded | Binary coverage | Source coverage | Time | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 21 s | 1.3 GiB |
+| `-O2` | 30,000 | 602 | 580 | 22 | 84.0% | 83.4% | 91 s | 1.7 GiB |
+| `-Os` | 500,000 (default) | 643 | 639 | 4 | 92.8% | 91.3% | 308 s | 3.1 GiB |
 
-No run reports a difference that is one. Every `MISMATCH` met on the way was
-looked into and was a false alarm, now fixed with a reduced test, with one
-left under GCC for Cortex-M0+ (`closure_call`: a value kept across a `memcpy`
-into a local, see [the limits](limits.md)). Two things clang does shaped how the source is
-read: [strict aliasing](how-it-works.md#strict-aliasing) and
-[internal functions fitted to their callers](how-it-works.md#internal-functions-fitted-to-their-callers).
+All runs parsed every source file, compared 223 initialised objects without
+a difference, and reported zero `MISMATCH`, `INCONCLUSIVE` or `UNSUPPORTED`
+functions. [Binary coverage](output.md#what-the-two-coverage-figures-count)
+includes about 12 KB of constants in the text section that match the source,
+including the parser's tables, the qstr pool, module dictionaries and string
+literals.
 
 ## What the numbers say
 
-- **Calls are compared as calls.** A callee that the source defines and the
-  binary holds under exactly its name is not followed into: the caller is
-  proved to call it with the arguments, memory and order the source gives,
-  and the callee is proved on its own. Without this (`--no-modular`) each
-  function drags its whole call tree along and about a fifth of the
-  functions are proved instead of four fifths. The price is that a caller's `PROVED` rests on its
-  callees: the report says so on the line (`(modulo g: UNSUPPORTED)`), in the
-  JSON (`"modulo"`, `"unconditional"`) and in the summary. On this firmware
-  about a third of the proved functions rest only on proved functions.
-  Recursion is the usual induction: the function is right if its recursive
-  calls are, which says nothing about termination.
-- **What is not proved**, for the port's own build (12.5 KB of 66 KB, and
-  1884 of 8617 statements): 12.0 KB in the 87 functions that run out of
-  budget (the bytecode interpreter alone 3.5 KB, then the lexer's entry
-  point, string formatting, the parser, the compiler's entry point); 0.3 KB
-  in a function that stops at the path limit; and under 200 bytes of code
-  without source, unread jump-table entries and code inside proved functions
-  that no path of the source reaches. No function is `UNSUPPORTED` or
-  `INCONCLUSIVE`: `nlr_push`, `nlr_jump` and the reset handler are compared
-  with their assembly (see [assembly.md](assembly.md)), and the clones GCC made (`.isra`,
-  `.constprop`) are verified on their own. On the source side
-  the rest is statements of functions inlined into the unproved ones. 237
-  definitions (948 statements) have no code in this image and 13 statements
-  sit under a constant-false condition; both are listed, not counted.
-- **Initialised data**: all 223 objects the source defines are compared with
-  the image, and none differs. Constant tables, string literals and the
-  compressed error texts are read from the image and proved against the
-  source initialisers.
-- **Cost**: one to two minutes on four cores and 0.7 to 1.7 GB for the whole
-  firmware at this budget, of which about 9 seconds are spent before the first function
-  (parsing 140 translation units with their headers).
-- The compiler's own headers are used as they are (`-I` to the toolchain's
-  include directories); the macros a compiler predefines (`__GNUC__`,
-  `__INT32_TYPE__`, `__OPTIMIZE__`, the architecture) are derived from the
-  binary. clang records no options in its debug information: its row is run with
-  `--options "-Os -std=c99"` (the port's), which decides how the source is read
-  (without it, every unit that tests `__OPTIMIZE__`, `__STDC_VERSION__` or
-  `__STRICT_ANSI__`, as newlib's headers do, is read both ways, and most functions
-  depend on more answers than cverif reads them under). The command line given is
-  a fact about the build, as records are: it also says that signed overflow is
-  undefined (no `-fwrapv`), and that the units were built in a strict ISO mode, where
-  the reading of newlib's `<sys/cdefs.h>` that makes `_Static_assert` a call of
-  `static_assert` is refuted by the image (see
-  [readings the image refutes](usage.md)), as in the GCC builds whose units record
-  `-std=c99`. It does not settle strict aliasing for clang (that
-  `-Os` turns it on is a compiler's default, taken for GCC only): a function whose
-  proof relied on it is verified again with `-fno-strict-aliasing`, and some twenty
-  functions the clang build compiles relying on strict aliasing are not_sure. A distribution's GCC that turns on `_FORTIFY_SOURCE` by itself
-  has to be told to cverif with `-D_FORTIFY_SOURCE=2` (the script asks the
-  compiler); a fortified copy or fill (`__memcpy_chk`) where the source makes
-  the plain call runs the routine's code on the caller's path (its check of
-  the size, then the call that does the work, matched with the source's), not
-  what its name promises; a length beyond what is left of the source's
-  destination object is undefined in the source, and a size that makes the
-  routine refuse a call the source defines is a difference.  Without the
-  routine's code (an object file) the caller is `UNSUPPORTED`.  The flag of
-  the fortified `printf` functions (`__snprintf_chk(s, n, flag, size, ...)`,
-  `__sprintf_chk`, `__vsnprintf_chk`, `__vsprintf_chk`) is part of the call:
-  it must be a constant the source passes to the fortified form of that
-  function, any other value is a `MISMATCH`, and a binary with fortified
-  `printf` calls whose source was read without them is `UNSUPPORTED` (pass
-  the same `-D_FORTIFY_SOURCE`).  The report
-  says what the source was read as (`source read as:`): these records of the
-  binary are not authenticated, and a binary that lies about its compiler
-  selects other `#ifdef` branches of the source.
-- A source file the front end cannot parse is skipped with a warning and
-  listed (`SKIPPED`, `"skipped_sources"`); the rest is verified.  What the
-  file defines is in no coverage figure on the source side; its code in the
-  binary counts as unproved.
+### How the work limit affects coverage
+
+At `-Os` and 30,000 work units, 59,627 of 66,261 bytes are proved. Of the
+6,634 remaining bytes, 6,186 are in six functions that reach the work limit.
+The bytecode interpreter (`mp_execute_bytecode`) accounts for 3,212 of those
+bytes, the parser (`mp_parse`) for 1,066 and the compiler (`mp_compile`) for
+834. The lexer (`mp_lexer_to_next`) reaches the path limit with 384 bytes
+unproved. The last 64 bytes lie inside proved functions on paths the source
+doesn't reach.
+
+The same run proves 7,866 of 8,954 source statements and branches. The
+report lists another 229 definitions (921 statements and branches) without
+code in the image and 134 statements ruled out by constant conditions. Both
+groups are excluded from source coverage. The proofs cover the
+[assembly](assembly.md) in `nlr_push`, `nlr_jump` and the reset handler,
+as well as GCC's individual `.isra` and `.constprop` clones.
+
+With the default work limit, cverif also proves `mp_lexer_to_next`,
+`mp_call_method_n_kw_var` and `mp_obj_str_format_helper`. The interpreter
+and `mp_compile` hit the path limit. The other two bounded functions,
+`mp_parse` and `mp_setup_code_state`, exhaust their work budgets. Of the
+4,782 bytes still unproved, 2,846 belong to the interpreter.
+
+### How callee proofs affect the result
+
+When a function has its own definition in both the source and the binary,
+cverif checks the caller's arguments, memory and order of calls and proves
+the callee separately. With `--no-modular`, the verifier follows calls on
+both sides. For recursion, the proof assumes the recursive calls are correct
+and makes no claim about termination.
+
+The report names dependencies on unproved functions on the caller's line
+and in the JSON (`modulo`, `unconditional`). At `-Os` and 30,000 work units,
+581 of the 636 proofs depend only on proved functions. The other 55 rely on
+at least one bounded function.
+
+[Cutting proofs where paths join](how-it-works.md#cutting-a-function-where-its-paths-join)
+makes a large difference to callers. With `--no-joins` the same run proves
+631 functions, of which only 235 depend exclusively on proved functions.
+The five extra proofs with joins include `gc_alloc`, which many callers rely
+on through `m_malloc`. Separately, turning off
+[conditional merging](how-it-works.md#conditionals-that-join-again) with
+`--no-merge` leaves the function counts and coverage unchanged on this build.
+
+### Reading the build options
+
+The script uses the compiler's own include directories. cverif derives
+macros such as `__GNUC__`, `__INT32_TYPE__`, `__OPTIMIZE__` and the target
+architecture from the binary. For units whose options the image omits,
+the script passes the port's flags via `--options`. Check the report's
+`source read as:` line. The build records are unauthenticated, and a
+different compiler choice can select different `#ifdef` branches.
+
+The earlier clang image recorded no compilation options, so the run used
+`--options "-Os -std=c99"`. This settles how newlib's headers test
+`__OPTIMIZE__`, `__STDC_VERSION__` and `__STRICT_ANSI__`. It also makes
+signed overflow undefined and lets cverif
+[rule out a reading](usage.md#not-sure-what-only-the-compiler-knows) where
+`<sys/cdefs.h>` turns `_Static_assert` into a call to a missing `static_assert`.
+For clang, `-Os` alone leaves [strict aliasing](how-it-works.md#strict-aliasing)
+undecided. A proof that relies on it is checked again with
+`-fno-strict-aliasing`. The clang build also exercises
+[internal functions fitted to their callers](how-it-works.md#internal-functions-fitted-to-their-callers).
+
+The GCC used here enables `_FORTIFY_SOURCE` automatically, so the script
+queries the compiler and passes `-D_FORTIFY_SOURCE=2`. When the source makes
+a plain copy or fill and the binary calls a fortified routine such as
+`__memcpy_chk`, cverif follows the routine's code, including its size check.
+Exceeding the destination's capacity is undefined in the source. Refusing
+a call that the source defines is a difference. If the routine's code is
+absent, the caller is `UNSUPPORTED`.
+
+The flag of a fortified `printf` call such as
+`__snprintf_chk(s, n, flag, size, ...)` must match a constant the source
+passes to that fortified function. A different flag is a `MISMATCH`. If
+the binary uses fortified `printf` calls and cverif reads the source without
+them, the result is `UNSUPPORTED`. Supply the build's `_FORTIFY_SOURCE` value
+in that case.
+
+If a source file fails to parse, the report lists it as `SKIPPED` (JSON
+`skipped_sources`) and omits its definitions from source coverage. Its
+machine code still counts as unproved in binary coverage.
+
+## Earlier Cortex-M0+ measurements
+
+These older runs used `-Os`, four jobs and a work limit of 30,000. They
+checked objects joined with `ld -r` and omitted `main.c`. The GCC build also
+omitted the port's libc and disabled `_FORTIFY_SOURCE`.
+
+| Build | Functions | Proved | Bounded | Unsupported | Mismatch | Binary coverage | Source coverage | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GCC 16.2 | 714 | 571 | 132 | 10 | 1 | 66.6% | — | 75 s |
+| clang 22 `-fropi -fno-jump-tables` | 721 | 611 | 110 | 0 | 0 | 78.3% | 79.5% | 92 s |
+
+The GCC run predated conditional merging. Its `MISMATCH` was a false alarm
+in `closure_call`, involving a value kept across a `memcpy` into a local.
+These two configurations have not been remeasured.
+
+A relocatable object keeps constants in separate sections and lacks the
+code of run-time library routines. A compiler-generated copy, clear or
+division that needs an absent `__aeabi_*` routine can yield `UNSUPPORTED`.
+Linking the firmware with GCC's `main.c`, newlib and libgcc for ARMv6-M
+and `--gc-sections` supplies those routines. In the earlier linked build,
+cverif proved newlib's memory wrappers against their contracts and reported
+the division routines as dependencies where they remained bounded
+(`modulo __aeabi_uidiv: BOUNDED`).
