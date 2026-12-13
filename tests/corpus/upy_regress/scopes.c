@@ -65,3 +65,69 @@ int s_rounds(int n) {
 #endif
     return ext_take(&v);
 }
+
+/* Jumping out of a block ends a local's lifetime as falling out does. */
+int s_jump_out(unsigned n) {
+    if (n > 2) {
+        int a = 42;
+        ext_take(&a);
+        goto after;
+    }
+after:
+    {
+#if MUTANT == 5
+        int b = 23;
+#else
+        int b = 22;
+#endif
+        return ext_take(&b);
+    }
+}
+
+/* A jump inside the same block keeps v alive. The observer can use its address. */
+extern int ext_observe(void);
+int s_jump_in(unsigned n) {
+    {
+        int v = 1;
+        ext_take(&v);
+        if (n) {
+#if MUTANT == 6
+            v = 2;
+#else
+            v = 3;
+#endif
+            goto again;
+        }
+        v = 4;
+again:
+        return ext_observe();
+    }
+}
+
+/* As in mp_execute_bytecode, each arm jumps back to the dispatch label. */
+int s_dispatch(unsigned n) {
+    unsigned a = 0;
+    for (;;) {
+dispatch:
+        switch (n) {
+            case 0:
+                return a & 1;
+            case 1: {
+                int w;
+                a += ext_take(&w);
+                --n;
+                goto dispatch;
+            }
+            default: {
+#if MUTANT == 7
+                int v = 2;
+#else
+                int v = 1;
+#endif
+                a += ext_take(&v);
+                --n;
+                goto dispatch;
+            }
+        }
+    }
+}

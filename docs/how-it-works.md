@@ -327,9 +327,11 @@ longer use it, so a local declared later may share its storage in the binary
 starts with its contents indeterminate, but the local stays reachable by
 callees from one round to the next, until control falls out of the loop
 statement (the binary keeps the slot, which a callee handed it in an earlier
-round may still hold, as `nlr_push` does). Leaving the block another way
-(`break`, `continue`, `goto`) leaves it reachable until control falls out of
-that statement again or the function returns; both only compare more.
+round may still hold, as `nlr_push` does). An explicit `goto` ends the
+lifetimes of locals in the blocks it leaves. Locals of a block containing
+both the jump and its label stay live. For `break` and `continue`, cverif
+conservatively keeps the locals reachable until control falls out of the
+statement again or the function returns.
 
 ### Callees that never return zero
 

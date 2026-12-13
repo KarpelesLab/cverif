@@ -28,6 +28,11 @@ struct Lower<'a> {
     conts: Vec<usize>,
     labels: HashMap<Rc<str>, usize>,
     switches: Vec<Switch>,
+    /// In statement order, labels encountered and explicit jumps, with the locals
+    /// whose scope each jump leaves. A forward jump can create its label's block
+    /// before the declaration, so use label occurrences, not block numbers.
+    targets: Vec<usize>,
+    jumps: Vec<(usize, usize, Vec<u32>)>,
     /// The statement expressions with control flow not placed yet, by the local of their
     /// value (see [`StmtExpr`]), and those placed.
     pending: HashMap<u32, StmtExpr>,
@@ -46,11 +51,27 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
         conts: Vec::new(),
         labels: HashMap::new(),
         switches: Vec::new(),
+        targets: Vec::new(),
+        jumps: Vec::new(),
         pending,
         placed: HashSet::new(),
     };
     l.cur = l.new_block();
     l.stmt(body)?;
+    for (b, _, mut dead) in std::mem::take(&mut l.jumps) {
+        if !dead.is_empty() {
+            dead.sort_unstable();
+            dead.dedup();
+            let loc = l.blocks[b].term_loc;
+            let kind = OpKind::Eval(Expr {
+                kind: EK::ScopeEnd(dead.into()),
+                ty: VOID,
+                loc,
+            });
+            let cov = l.cov(loc);
+            l.blocks[b].ops.push(Op { kind, loc, cov });
+        }
+    }
     let cur = l.cur;
     l.finish(cur, Term::Ret(None), body.loc, false);
     // A statement expression not placed is one in an operand that is not evaluated
@@ -567,8 +588,21 @@ impl Lower<'_> {
                 )
             }
             SK::Block(v) => {
+                let (labels, jumps) = (self.targets.len(), self.jumps.len());
                 for s in v {
                     self.stmt(s)?;
+                }
+                // An explicit goto out of the scope bypasses the fallthrough marker
+                // the parser put at its end. Only jumps to labels outside this scope
+                // end its objects' lifetimes (C11 6.2.4p6).
+                if let Some(Stmt { kind: SK::Expr(e), .. }) = v.last()
+                    && let EK::ScopeEnd(dead) | EK::RoundEnd(dead) = &e.kind
+                {
+                    for (_, target, ended) in &mut self.jumps[jumps..] {
+                        if !self.targets[labels..].contains(target) {
+                            ended.extend_from_slice(dead);
+                        }
+                    }
                 }
             }
             SK::If(c, t, e) => {
@@ -713,11 +747,13 @@ impl Lower<'_> {
             }
             SK::Goto(name) => {
                 let t = self.label(name);
+                self.jumps.push((self.cur, t, Vec::new()));
                 let n = self.new_block();
                 self.goto(t, n, loc);
             }
             SK::Label(name) => {
                 let b = self.label(name);
+                self.targets.push(b);
                 self.goto(b, b, loc);
             }
         }

@@ -906,11 +906,14 @@ fn borrowed_and_kept_pointers() {
 /// contents.  While the block lasts, the local stays reachable and its contents compared.
 #[test]
 fn dead_locals_free_their_storage() {
-    const MUTANTS: [(u32, &str); 4] = [
-        (1, "s_live"),   // a local the callee may still reach shares storage with another
-        (2, "s_scoped"), // the local that takes the dead one's place holds a wrong value
-        (3, "s_rounds"), // the same after a loop whose body had the dead local
-        (4, "s_rounds"), // a wrong value stored into the loop body's local before a call
+    const MUTANTS: [(u32, &str); 7] = [
+        (1, "s_live"),     // a local the callee may still reach shares storage with another
+        (2, "s_scoped"),   // the local that takes the dead one's place holds a wrong value
+        (3, "s_rounds"),   // the same after a loop whose body had the dead local
+        (4, "s_rounds"),   // a wrong value stored into the loop body's local before a call
+        (5, "s_jump_out"), // a wrong value in a slot reused after a goto
+        (6, "s_jump_in"),  // wrong store to a local still live after a goto
+        (7, "s_dispatch"), // wrong argument contents in a dispatch loop
     ];
     for tc in PROFILES.iter().filter(|tc| tc.available()) {
         for level in LEVELS {

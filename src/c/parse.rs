@@ -3976,8 +3976,8 @@ impl<'a> Parser<'a> {
         }
         self.vla_live.truncate(live);
         // The locals declared inside the statement whose address it takes are dead once
-        // control falls out of it (however else it leaves, they stay live to cverif: that
-        // only keeps them reachable by callees for longer than they are).
+        // control falls out of it. Lowering also places a marker on each goto out of
+        // the block, which skips the marker at its end.
         let mut dead = Vec::new();
         addressed_locals_stmt(&s, first, &mut dead);
         // (And inside the statement expressions with control flow of the statement, which
