@@ -529,6 +529,7 @@ struct Job<'a> {
     /// Opaque functions whose code the binary enters past their first test (see
     /// `entered_past`).
     entered_past: std::sync::Arc<Vec<bool>>,
+    inline_at: Option<CallSite>,
     /// Calls are compared as events wherever possible, instead of following every callee.
     modular: bool,
     /// The solver's answers are certified (`Options::certify`).
@@ -6386,6 +6387,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     cx.search_split = job.ct.is_none();
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();
+    cx.inline_at = job.inline_at;
     cx.modular = job.modular;
     // (Where a followed function may end in the stack protector's check: see `protector_abort`.)
     cx.note_returns = ctx.stack_guard.is_some();
@@ -7487,6 +7489,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
                     PARTED_AT.with(|p| p.set(Some(m.resume_pc())));
+                    let site = ev.origin.filter(|&(f, loc)| {
+                        cx.events[..k]
+                            .iter()
+                            .any(|e| e.origin.is_some_and(|(g, l)| f == g && loc != l))
+                    });
+                    PARTED_SITE.with(|p| p.set(site));
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
@@ -9357,7 +9365,7 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
             env,
             fid,
             opts,
-            (std::sync::Arc::new(opaque.clone()), modular),
+            (std::sync::Arc::new(opaque.clone()), modular, None),
             true,
         );
         if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -9479,12 +9487,20 @@ fn verify_following_once(
             .map(|(i, &l)| l && !follow.contains(&(i as u32)))
             .collect();
         if lib.iter().any(|&l| l) {
-            let (o, culprit) = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(lib), true), false);
+            let (o, culprit) = verify_attempt(
+                prog,
+                image,
+                env,
+                fid,
+                opts,
+                (std::sync::Arc::new(lib), true, None),
+                false,
+            );
             if culprit.is_none() {
                 return o;
             }
         }
-        return verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
+        return verify_attempt(prog, image, env, fid, opts, (none, false, None), false).0;
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
@@ -9561,7 +9577,16 @@ fn verify_following_once(
                 spent.1 + o.report.conflicts,
                 spent.2 + o.report.work,
             );
-            verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0
+            verify_attempt(
+                prog,
+                image,
+                env,
+                fid,
+                opts,
+                (std::sync::Arc::new(opaque), false, None),
+                false,
+            )
+            .0
         }
         _ => o,
     };
@@ -9570,17 +9595,19 @@ fn verify_following_once(
     // Where the binary was at each attempt's failure, while every one failed at a call the
     // binary made where the source was doing something else: `Some(None)` once one did not.
     let mut parted: Option<Option<u32>> = None;
+    let mut tried_site = false;
     for _ in 0..MODULAR_RETRIES {
         GAVE_UP.with(|g| g.set(false));
         CULPRIT_WHY.with(|w| w.borrow_mut().take());
         PARTED_AT.with(|p| p.set(None));
+        PARTED_SITE.with(|p| p.set(None));
         let (o, culprit) = verify_attempt(
             prog,
             image,
             env,
             fid,
             opts,
-            (std::sync::Arc::new(opaque.clone()), true),
+            (std::sync::Arc::new(opaque.clone()), true, None),
             false,
         );
         let Some(c) = culprit else {
@@ -9621,9 +9648,50 @@ fn verify_following_once(
         if pinned(c as usize) {
             // The callee to follow is one that cannot be followed: the attempt stands, and
             // is run to its end (an attempt that names a callee stops early).
-            let o = verify_attempt(prog, image, env, fid, opts, (std::sync::Arc::new(opaque), false), false).0;
+            let o = verify_attempt(
+                prog,
+                image,
+                env,
+                fid,
+                opts,
+                (std::sync::Arc::new(opaque), false, None),
+                false,
+            )
+            .0;
             let o = settle(o, unsettled, &mut spent);
             return finish(with_culprit(prog, fid, o, &first_why), spent);
+        }
+        // GCC can expand the call whose argument is known on this
+        // branch while keeping the earlier one. Following both calls
+        // would explore all the callee's branches at that earlier site.
+        // Try following this one alone before following the function
+        // everywhere. The binary's direct calls still need to match.
+        if !tried_site
+            && let Some((f, loc)) = PARTED_SITE.with(|p| p.take())
+            && f == c
+            && f != fid
+            // Return-twice analysis still sees this callee as opaque.
+            && !rt_locals_of(prog, f, &opaque).0
+        {
+            if std::env::var_os("CVERIF_DEBUG").is_some() {
+                eprintln!("  following only the call at {loc:?}");
+            }
+            tried_site = true;
+            let (trial, culprit) = verify_attempt(
+                prog,
+                image,
+                env,
+                fid,
+                opts,
+                (std::sync::Arc::new(opaque.clone()), true, Some((f, loc))),
+                false,
+            );
+            if culprit.is_none() && trial.report.status == Status::Proved {
+                return finish(trial, spent);
+            }
+            spent.0 += trial.report.sat_calls;
+            spent.1 += trial.report.conflicts;
+            spent.2 += trial.report.work;
         }
         opaque[c as usize] = false;
     }
@@ -9648,7 +9716,7 @@ fn verify_following_once(
     } else {
         opts
     };
-    let o = verify_attempt(prog, image, env, fid, opts, (none, false), false).0;
+    let o = verify_attempt(prog, image, env, fid, opts, (none, false, None), false).0;
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "following every callee {}{}: {} work {} first {:?}",
@@ -9763,6 +9831,9 @@ thread_local! {
     /// Where the binary was (the address of its call) when it last called a function where
     /// the source was doing something else (see `verify_following_once`).
     static PARTED_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Source call the binary may have expanded after an earlier call
+    /// of the same function at a different location.
+    static PARTED_SITE: std::cell::Cell<Option<CallSite>> = const {std::cell::Cell::new(None)};
     /// The binary passed the address of a local at a place in the frame that depends on the
     /// stack pointer's value, since this was last cleared (see `verify_aligned`).
     static UNPLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -9847,6 +9918,8 @@ fn unused_result(env: &CEnv, image: &Image, f: u32) -> bool {
             .is_some_and(|s| !s.global)
 }
 
+type CallSite = (u32, crate::c::lex::Loc);
+
 /// One attempt with the given set of opaque callees.  Also returns the callee to follow
 /// instead when the attempt failed in a way that treating it as an event could explain.
 fn verify_attempt(
@@ -9855,7 +9928,7 @@ fn verify_attempt(
     env: &CEnv,
     fid: u32,
     opts: &Options,
-    (opaque, modular): (std::sync::Arc<Vec<bool>>, bool),
+    (opaque, modular, inline_at): (std::sync::Arc<Vec<bool>>, bool, Option<CallSite>),
     self_model: bool,
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
@@ -10305,6 +10378,7 @@ fn verify_attempt(
             .filter(|o| *o.1)
             .map(|(i, _)| (prog.funcs[i].name.to_string(), i as u32))
             .collect(),
+        inline_at,
         entered_past: std::sync::Arc::new(entered_past(prog, image, env, fid, sym.addr, &opaque)),
         opaque,
         modular,

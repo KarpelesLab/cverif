@@ -4317,6 +4317,8 @@ pub fn arg_words(args: &[(u32, bool)], first_reg: u8) -> Vec<Vec<WordLoc>> {
 #[non_exhaustive]
 pub struct Event {
     pub name: String,
+    /// Source function and location for retrying an inlined call.
+    pub(crate) origin: Option<(u32, crate::c::lex::Loc)>,
     /// Argument values and whether each is signed (for extension to register width).
     pub args: Vec<(T, bool)>,
     /// Arguments of which only some bits carry a value (words of a structure with padding):

@@ -187,7 +187,8 @@
 //! attempt at the function's own loops, whose bodies branch on more than their tests (the
 //! arms of a scanner), has a copy entered by given ways, its segments end by a rule of their
 //! own
-//! (`SegCtl::dyn_copies`): the source runs to its cut point as always, noting the literals
+//! (`SegCtl::dyn_copies`). Where the cut points do not share a loop, only the blocks with
+//! copies use this rule. The source runs to its cut point as always, noting the literals
 //! of the conditions it decided on the way that the path had not decided before
 //! (`CExec::iter_lits`: its branches, the left operands of `&&` and `||`, `?:`, and of a
 //! `switch` the case taken, or for the default that the value is none of the cases');
@@ -10201,7 +10202,16 @@ fn rounds(
             && cuts.iter().filter(|c| copied.contains(&c.c_block)).all(scanner);
         if copy && (own || own_copied) && chains.dyn_ok.get() && !dyn_mode {
             dyn_mode = true;
-            dyn_all = own;
+            // In separate loops a copied header in one loop tells us
+            // nothing about the others. Keep their fixed addresses so
+            // a segment does not run past the next iteration looking
+            // for the source's decisions in an unrelated loop.
+            dyn_all = own
+                && chains.body(job.prog, cuts[0].c_block).is_some_and(|(_, body)| {
+                    c_loops(body)
+                        .iter()
+                        .any(|l| cuts.iter().all(|c| l.inside.contains(&c.c_block)))
+                });
             chains.saw_copy.set(true);
             // (Leaving a third of what is left of the budget to the attempt without, see
             // `attempt`: a cap on the work, which only ever proves less.  Not in the attempt
@@ -11696,6 +11706,9 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
     pairs.into_iter().map(|p| p.1).collect()
 }
 
+/// Score advantage of a candidate reached by a backward jump.
+const BACK_EDGE_BONUS: usize = 3;
+
 /// `loop_pairs` with the rank of each pairing (lower first): how well the counts of
 /// arrivals and the events at them agree, whether the address is a loop head of the binary,
 /// and the like, read off the path alone.  Pairings of different paths compare by it.
@@ -11761,7 +11774,7 @@ fn loop_pairs_scored(
                         + 8 * dyn_store_gap(ctx, ex, block, pc, lead)
                         + 6 * usize::from(out_of_step(ctx, &mut prover, ex, (block, pc, lead)))
                         + order
-                        + 3 * usize::from(!is_back)
+                        + BACK_EDGE_BONUS * usize::from(!is_back)
                         + 8 * usize::from(nc < 2 || nm < 2);
                     // On the long path (no short one went round the loop: the binary is
                     // unrolled), a block boundary that is not a loop head comes after the
@@ -11793,7 +11806,7 @@ fn loop_pairs_scored(
                     let score = nc.abs_diff(nm) * 4
                         + 6 * usize::from(out_of_step(ctx, &mut prover, ex, (block, pc, 1)))
                         + order
-                        + 3 * usize::from(!is_back)
+                        + BACK_EDGE_BONUS * usize::from(!is_back)
                         + 12;
                     pairs.push((score, pair));
                 }
@@ -11934,18 +11947,18 @@ fn split_order(job: &Job, chains: &Chains, l: &CLoop, pairs: &mut [(usize, Pair)
     if changed {
         pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
     }
-    // A path that always took the same arm can give that arm and the loop
-    // body the same score. Prefer a tied address that every machine cycle
-    // passes if the first pairing misses one of them.
+    // A path that always took the same arm can give that arm and the
+    // loop body the same score. Prefer a tied address on every cycle.
+    // The arm can even win by the backward jump bonus when the sampled
+    // path jumps forward to the common header. Allow for this only when
+    // keeping the same source block and iteration alignment.
     if let [(best, p), (next, _), ..] = &*pairs
-        && best == next
+        && *next <= best + BACK_EDGE_BONUS
     {
         let heads = flow::cycle_cut(job.image, chains.range, p.pc);
-        if let Some(i) = pairs
-            .iter()
-            .take_while(|(s, _)| s == best)
-            .position(|(_, q)| heads.contains(&q.pc))
-        {
+        if let Some(i) = pairs.iter().position(|(s, q)| {
+            (s == best || (*s == best + BACK_EDGE_BONUS && *q == Pair { pc: q.pc, ..*p })) && heads.contains(&q.pc)
+        }) {
             pairs[..=i].rotate_right(1);
         }
     }

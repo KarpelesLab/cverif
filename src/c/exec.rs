@@ -4357,6 +4357,9 @@ pub struct CExec<'a> {
     /// they make first (a piece of the function after the test, see `thumb::exec::entry_test`):
     /// where that test returns at once, their calls are followed (see `call`).
     pub entered_past: std::sync::Arc<Vec<bool>>,
+    /// A call the compiler may have expanded even though other calls of
+    /// the same function remain. This only chooses where to follow it.
+    pub(crate) inline_at: Option<(u32, crate::c::lex::Loc)>,
     /// A call through a pointer that is not pinned to one function is an event (with the
     /// pointer as its target) instead of a case split over every function of the program.
     pub modular: bool,
@@ -5198,6 +5201,7 @@ impl<'a> CExec<'a> {
             escaped: Vec::new(),
             indirect: Vec::new(),
             opaque: Default::default(),
+            inline_at: None,
             entered_past: Default::default(),
             modular: false,
             volatile: Vec::new(),
@@ -7954,6 +7958,7 @@ impl<'a> CExec<'a> {
                     let k = self.events.len();
                     let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
                     self.events.push(Event {
+                        origin: None,
                         name,
                         args,
                         arg_masks: Vec::new(),
@@ -8012,6 +8017,7 @@ impl<'a> CExec<'a> {
             let k = self.events.len();
             let ret = ret.map(|(w, signed)| (ctx.event_sym(&format!("ret{k}:{name}"), w), signed));
             self.events.push(Event {
+                origin: None,
                 name,
                 args,
                 arg_masks: Vec::new(),
@@ -8611,6 +8617,11 @@ impl<'a> CExec<'a> {
             return Ok(ctx.tm.trunc(r0, p.bits(ret_ty)));
         }
         let mut opaque = f.body.is_some() && (f.opaque || self.opaque.get(fid as usize).copied().unwrap_or(false));
+        // Calls on the same line can share this choice. Each one still
+        // executes the function body or has to match a binary call.
+        if !f.opaque && self.inline_at == Some((fid, e.loc)) {
+            opaque = false;
+        }
         // A callee compared as a call whose own code the binary enters past its first test
         // (see `entered_past`): where that test returns at once, the call is followed
         // instead, which is what the binary has inline; elsewhere it is compared as a call.
@@ -9408,6 +9419,9 @@ impl<'a> CExec<'a> {
                     || self.pending_pure && pure.is_some()
                     || (returns_dest.is_some() && !opaque && here);
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
+                if opaque {
+                    self.events.last_mut().expect("the call event").origin = Some((fid, e.loc));
+                }
                 if pure.is_some() || own_pure {
                     let counts = (self.mem.stores, self.mem.private_stores.clone());
                     self.pure_calls.push((self.events.len() - 1, counts.0, counts.1));
@@ -10312,6 +10326,7 @@ impl<'a> CExec<'a> {
             std::mem::take(&mut self.mem.world)
         };
         self.events.push(Event {
+            origin: None,
             name: name.to_string(),
             args,
             arg_masks: std::mem::take(&mut self.pending_masks),

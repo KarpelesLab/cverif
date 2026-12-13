@@ -7,7 +7,8 @@
 //! cross compilers are not installed.
 //!
 //! `micropython_minimal` needs a checkout of MicroPython v1.29.0 with `ports/minimal` built
-//! for Cortex-M (see `scripts/micropython.sh`) and its path in `CVERIF_MICROPYTHON`:
+//! for Cortex-M (see `scripts/micropython.sh`) and its path in `CVERIF_MICROPYTHON`.
+//! Build with `OPT=-O2` as well to run `micropython_optimized`.
 //!
 //! ```text
 //! CVERIF_MICROPYTHON=/path/to/micropython cargo test --release --test upy -- --ignored
@@ -825,6 +826,23 @@ fn reset_run_length() {
     }
 }
 
+/// A switch arm can be a backward branch while the join every
+/// iteration passes is reached by jumping forward.
+#[test]
+fn common_header_after_switch() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "packed_status.c";
+    let mut opts = budget();
+    opts.joins = false;
+    opts.certify = true;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// The scan has a one-shot retry, and four exits leading to a
 /// shared marking loop. Check induction on the two loop bodies.
 #[test]
@@ -881,6 +899,22 @@ fn nested_word_search() {
     }
 }
 
+/// GCC tests the callback and inlines it on the matching path.
+/// Retry with its body as soon as the first induction sees that call.
+#[test]
+fn inline_sink() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "inline_sink.c";
+    let mut opts = budget();
+    opts.limits.max_paths = 16;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts);
+    assert_eq!(*status(&r, "render"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], budget());
+    assert!(matches!(status(&r, "render"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// GCC moves the tests of the flag and digit loops to the bottom,
 /// and enters the inlined conversion loop before its first test.
 #[test]
@@ -895,6 +929,26 @@ fn format_dispatch() {
         let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
         assert!(matches!(status(&r, "render"), Status::Mismatch(_)), "{}", describe(&r));
     }
+}
+
+/// Model a compiler expanding the call whose argument is known to
+/// be odd. Following all three preceding calls would split every path.
+#[test]
+fn one_expanded_call() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "mixed_inline.c";
+    let mut opts = budget();
+    opts.work_limit = 500;
+    opts.joins = false;
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=1"), &[file], opts.clone());
+    let scan = r.funcs.iter().find(|f| f.name == "scan").unwrap();
+    assert_eq!(scan.status, Status::Proved, "{}", describe(&r));
+    // The three ordinary calls still depend on the separately checked item.
+    assert!(scan.modulo.iter().any(|(name, _)| name == "item"), "{:?}", scan.modulo);
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=2"), &[file], opts);
+    assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
 /// The search and its comparison are both inlined. Keep the comparison
@@ -2032,9 +2086,9 @@ fn predefined_macros_follow_the_compiler() {
 
 /// The sources of `ports/minimal` as its Makefile compiles them, from the dependency
 /// files the build leaves behind (`*.P`).
-fn micropython_sources(port: &Path) -> Vec<PathBuf> {
+fn micropython_sources(port: &Path, build: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![port.join("build")];
+    let mut stack = vec![build.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for ent in std::fs::read_dir(&dir).unwrap().flatten() {
             let p = ent.path();
@@ -2055,15 +2109,30 @@ fn micropython_sources(port: &Path) -> Vec<PathBuf> {
 }
 
 /// MicroPython's minimal port for Cortex-M4 (`make CROSS=1`), with the build's own flags.
-fn verify_minimal(work_limit: u64) -> Option<Report> {
+fn verify_minimal(build_dir: &str, work_limit: u64) -> Option<Report> {
     let Some(root) = std::env::var_os("CVERIF_MICROPYTHON").map(PathBuf::from) else {
         eprintln!("skipping: CVERIF_MICROPYTHON is not set");
         return None;
     };
     let port = root.join("ports/minimal");
-    let elf = port.join("build/firmware.elf");
-    let image = Image::from_elf(&std::fs::read(&elf).expect("build/firmware.elf")).expect("load ELF");
-    let files = micropython_sources(&port);
+    let build = port.join(build_dir);
+    if build_dir == "build_O2" && !build.is_dir() {
+        eprintln!(
+            "skipping: run scripts/micropython.sh with OPT=-O2 to create {}",
+            build.display()
+        );
+        return None;
+    }
+    let elf = build.join("firmware.elf");
+    // As in scripts/micropython.sh, supply the port's flags for units
+    // whose command lines the linked image does not record.
+    let mut flags = vec!["-std=c99".into(), "-Os".into()];
+    if build_dir == "build_O2" {
+        flags.push("-O2".into());
+    }
+    let bytes = std::fs::read(&elf).unwrap_or_else(|e| panic!("{}: {e}", elf.display()));
+    let image = Image::from_elf(&bytes).expect("load ELF");
+    let files = micropython_sources(&port, &build);
     assert!(
         files.len() > 100,
         "only {} sources found under {}",
@@ -2071,7 +2140,7 @@ fn verify_minimal(work_limit: u64) -> Option<Report> {
         port.display()
     );
     // The compiler's own header directories, as the build used them.
-    let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
+    let mut include_dirs = vec![port.clone(), root.clone(), build];
     let fortify = cc_fortify_level();
     if let Ok(o) = Command::new(GCC).args(["-E", "-Wp,-v", "-xc", "/dev/null"]).output() {
         let err = String::from_utf8_lossy(&o.stderr);
@@ -2095,6 +2164,7 @@ fn verify_minimal(work_limit: u64) -> Option<Report> {
         .spawn(move || {
             let copts = {
                 let mut built = cverif::c::Options::for_image(&image);
+                built.command_line = Some(flags);
                 built.include_dirs = include_dirs;
                 built.defines = defines;
                 built
@@ -2115,7 +2185,7 @@ fn verify_minimal(work_limit: u64) -> Option<Report> {
     let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
     let proved = count(|s| matches!(s, Status::Proved));
     eprintln!(
-        "micropython minimal ({work_limit} work): {} functions, {proved} proved, {} bounded, {} inconclusive, {} unsupported; \
+        "micropython minimal ({build_dir}, {work_limit} work): {} functions, {proved} proved, {} bounded, {} inconclusive, {} unsupported; \
          source {:.1}%, binary {:.1}%",
         r.funcs.len(),
         count(|s| matches!(s, Status::Bounded(_))),
@@ -2133,6 +2203,12 @@ fn verify_minimal(work_limit: u64) -> Option<Report> {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     assert!(r.data_issues.is_empty(), "{:#?}", r.data_issues);
     assert!(r.funcs.len() >= 600, "{} functions", r.funcs.len());
+    if cverif::verify::certify_by_default() {
+        let cert = r.cert.as_ref().expect("missing MicroPython certificate statistics");
+        assert!(cert.failure.is_none(), "{:?}", cert.failure);
+        assert!(cert.checked > 0, "no MicroPython UNSAT answers were checked");
+        eprintln!("{}", cert.summary());
+    }
     Some(r)
 }
 
@@ -2141,15 +2217,9 @@ fn verify_minimal(work_limit: u64) -> Option<Report> {
 #[test]
 #[ignore = "needs the pinned GCC -Os build in CVERIF_MICROPYTHON"]
 fn micropython_all_functions() {
-    let Some(r) = verify_minimal(Options::default().work_limit) else {
+    let Some(r) = verify_minimal("build", Options::default().work_limit) else {
         return;
     };
-    if cverif::verify::certify_by_default() {
-        let cert = r.cert.as_ref().expect("missing MicroPython certificate statistics");
-        assert!(cert.failure.is_none(), "{:?}", cert.failure);
-        assert!(cert.checked > 0, "no MicroPython UNSAT answers were checked");
-        eprintln!("{}", cert.summary());
-    }
     let missing: Vec<_> = r
         .funcs
         .iter()
@@ -2163,7 +2233,7 @@ fn micropython_all_functions() {
 #[test]
 #[ignore = "needs a built MicroPython checkout in CVERIF_MICROPYTHON"]
 fn micropython_minimal() {
-    let Some(r) = verify_minimal(budget().work_limit) else {
+    let Some(r) = verify_minimal("build", budget().work_limit) else {
         return;
     };
     let proved = r.funcs.iter().filter(|f| matches!(f.status, Status::Proved)).count();
@@ -2187,6 +2257,45 @@ fn micropython_minimal() {
 const MICROPYTHON_PROVED: usize = 630;
 const MICROPYTHON_BINARY: f64 = 0.78;
 const MICROPYTHON_SOURCE: f64 = 0.75;
+
+/// These optimized loops are on the dependency paths of hundreds of
+/// callers. Check them in the linked firmware, including every callee.
+#[test]
+#[ignore = "needs the pinned GCC -O2 build in CVERIF_MICROPYTHON"]
+fn micropython_optimized() {
+    // Certification also sends range queries to the SAT solver.
+    let work = if cverif::verify::certify_by_default() {
+        40_000
+    } else {
+        budget().work_limit
+    };
+    let Some(r) = verify_minimal("build_O2", work) else {
+        return;
+    };
+    let missing: Vec<_> = [
+        "gc_alloc",
+        "gc_realloc",
+        "gc_info",
+        "mp_map_lookup",
+        "mp_decompress_rom_string",
+        "mp_vprintf",
+        "str_uni_strip",
+        "compile_decorated",
+        "compile_for_stmt",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let f = r
+            .funcs
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        (!matches!(f.status, Status::Proved) || !f.unconditional)
+            .then(|| format!("{name}: {:?} {:?}", f.status, f.modulo))
+    })
+    .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
 
 /// `_FORTIFY_SOURCE` as this compiler defines it on its own when optimising (some
 /// distributions build their compilers that way), which is then part of how the firmware
@@ -2215,7 +2324,7 @@ fn micropython_stripped() {
     let port = root.join("ports/minimal");
     let truth = Image::from_elf(&std::fs::read(port.join("build/firmware.elf")).expect("firmware.elf")).expect("ELF");
     let bin = std::fs::read(port.join("build/firmware.bin")).expect("build/firmware.bin");
-    let files = micropython_sources(&port);
+    let files = micropython_sources(&port, &port.join("build"));
     let mut include_dirs = vec![port.clone(), root.clone(), port.join("build")];
     if let Ok(o) = Command::new(GCC).args(["-E", "-Wp,-v", "-xc", "/dev/null"]).output() {
         let err = String::from_utf8_lossy(&o.stderr);
