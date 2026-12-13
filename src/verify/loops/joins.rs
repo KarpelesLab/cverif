@@ -1958,9 +1958,8 @@ fn arms(p: &Program, chains: &Chains, l: &CLoop) -> Option<[usize; 2]> {
     (body != l.head && blk.ops.is_empty() && ids.iter().all(|i| *i != l.head && l.inside.contains(i))).then_some(ids)
 }
 
-/// On a retry with inlined loops, prefer the body after the guard
-/// to the guard itself. Match the entire sequence of calls at the
-/// arrivals in every sample, including samples missing the point.
+/// On a retry with inlined loops, match the entire sequence of calls
+/// at the arrivals in every sample, including samples missing the point.
 fn loop_pairs<'a>(
     ctx: &mut Ctx,
     job: &Job,
@@ -2014,9 +2013,14 @@ fn loop_pairs<'a>(
             && x.1 != y.1
         {
             out.extend([x, y]);
-        } else if cut_chain(l.head) == 0
-            && let Some((_, body)) = chains.body(job.prog, l.head)
-        {
+        } else if cut_chain(l.head) != 0 {
+            // The inlined guard may still be shared even when only
+            // one arm was sampled. Try it before the body, which
+            // can be reached through other copies of the guard.
+            if let Some(p) = find(l.head).or_else(|| l.cands.first().and_then(|&b| find(b))) {
+                out.push(p);
+            }
+        } else if let Some((_, body)) = chains.body(job.prog, l.head) {
             // For a do-while loop the guard at the bottom can be the
             // only part shared by all copies of the loop body.
             let latch = l.cands.iter().copied().find(|&b| {

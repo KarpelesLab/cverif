@@ -1182,6 +1182,20 @@ fn inlined_scans() {
     assert!(matches!(status(&r, "gather"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// The second scan starts where the countdown left its cursor.
+/// GCC recomputes that pointer from the original base and length.
+#[test]
+fn cursor_scans() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "cursor_scans.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "wrapper"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert!(matches!(status(&r, "wrapper"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// A masked flag stays clear across a loop filling the output buffer.
 #[test]
 fn fill_if_clear() {

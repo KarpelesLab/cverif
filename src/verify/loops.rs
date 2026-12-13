@@ -721,6 +721,9 @@ struct Chains {
     direct_only: bool,
     /// Machine headers for a wrapper with many inlined loops.
     inline_headers: BTreeSet<u32>,
+    /// Natural headers of nested inlined scans with a branch back to
+    /// the guard, rather than the start of the body.
+    guard_headers: BTreeSet<u32>,
     /// Inlined helpers with several scans called at the start of a loop.
     /// Each caller contributes its loop body and exit blocks.
     helpers: BTreeMap<usize, (usize, usize)>,
@@ -795,7 +798,8 @@ impl Chains {
     // A wrapper with several loops and a nested call. Stepping from an
     // inlined inner loop also has to carry values of the suspended caller.
     fn nested_scans(&self) -> bool {
-        !self.inline_headers.is_empty() && self.sites.iter().any(|site| site.len() > 1)
+        !self.guard_headers.is_empty()
+            || !self.inline_headers.is_empty() && self.sites.iter().any(|site| site.len() > 1)
     }
 
     fn new(fid: u32) -> Chains {
@@ -808,6 +812,7 @@ impl Chains {
             range: Code::default(),
             direct_only: false,
             inline_headers: BTreeSet::new(),
+            guard_headers: BTreeSet::new(),
             helpers: BTreeMap::new(),
             dispatch: false,
             guarded_dispatch: BTreeSet::new(),
@@ -3408,6 +3413,9 @@ fn explore_prefix_paths(
         watch.dedup();
     }
     let within = |a: &u32| range.contains(*a);
+    // A jump back from one arm to the common continuation can precede
+    // the scan. Sample up to an address actually revisited (Halt::Revisit).
+    let halt_graph = (!chains.guard_headers.is_empty()).then(Default::default);
     // (branch decisions, targets of backward jumps, block boundaries passed, the seed of a
     // steered path's input: see `search::sampled`)
     #[allow(clippy::type_complexity)]
@@ -3419,6 +3427,7 @@ fn explore_prefix_paths(
         stop: 2,
         prefix: Some(target),
         halt_avoid: avoid,
+        halt_graph: halt_graph.clone(),
         ..Default::default()
     };
     // (a path explored before that went round the loop: its start, run again)
@@ -3477,6 +3486,7 @@ fn explore_prefix_paths(
                 stop: 2,
                 prefix: Some(target),
                 halt_avoid: avoid,
+                halt_graph: halt_graph.clone(),
                 ..Default::default()
             };
             match run_seg(ctx, job, &ctl) {
@@ -3527,6 +3537,7 @@ fn explore_prefix_paths(
             prefix: Some(target),
             sample,
             halt_avoid: avoid,
+            halt_graph: halt_graph.clone(),
             ..Default::default()
         };
         // (a steered path is run again as it was found, as a sample from the same input)
@@ -5136,6 +5147,23 @@ fn build_cut_in(
         }
         if chains.direct_only {
             continue;
+        }
+        // A second scan can recover a cursor from the first scan's
+        // base and length. If it advances by the same step as a local,
+        // try direct equality too, even for a scratch register.
+        if !chains.guard_headers.is_empty()
+            && w == 32
+            && matches!(l.place, Place::Reg(0..=3 | 12))
+            && let Some(m2) = &mv2
+            && let Some(delta) = ctx.tm.const_diff(m2[i], mv1[i])
+            && delta != 0
+        {
+            let step = crate::term::sext64(delta, 32);
+            for (j, &d) in dc.iter().enumerate() {
+                if d == Some(step) && ctx.tm.width(cv1[j]) == 32 && cv1[j] != mv1[i] {
+                    l.cands.push(Cand::Rel(j, View::Same));
+                }
+            }
         }
         // Equal to a source variable without being the same term: the two sides computed the
         // value in different ways (a minimum as a conditional move, say), or the path
@@ -10154,6 +10182,7 @@ impl Lazy {
 
             extra.extend(headers.iter().copied());
         }
+        extra.extend(chains.guard_headers.iter().copied());
         watch.extend(outer);
         let mut used = block;
         for stop in stops {
@@ -10266,6 +10295,21 @@ impl Lazy {
         // uncut_loops. Match both bodies to distinct machine headers,
         // in order, and prove the two steps in the same attempt.
         let mut original = original;
+        // A path through adjacent scans can skip the first body and
+        // repeat the next. If that header is already paired, try the
+        // unclaimed guard reached with the same calls as the source.
+        if !chains.guard_headers.is_empty() {
+            let paired = |pc| cuts.iter().chain(&self.cuts).any(|c| c.m_pc == pc);
+            if paired(original.pc)
+                && let Some(m) = ex
+                    .m
+                    .iter()
+                    .find(|m| chains.guard_headers.contains(&m.pc) && !paired(m.pc) && same_calls(&ex, l.head, m.pc))
+            {
+                original.pc = m.pc;
+                original.block = l.head;
+            }
+        }
         let mut more = Vec::new();
         if !family.is_empty() {
             let mut pcs = Vec::new();
@@ -13907,6 +13951,9 @@ pub(super) fn prove(
         // head pairing can also cover the path taking zero iterations.
         if chains.inline_headers.len() * 2 <= headers.len() {
             chains.inline_headers.clear();
+            if headers.len() >= 2 && chains.sites.iter().any(|site| site.len() > 1) {
+                chains.guard_headers = headers;
+            }
         } else {
             // A group of scans reached through a helper needs the same
             // evidence of rotation. With ordinary guard headers a cut at
