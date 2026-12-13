@@ -2597,8 +2597,11 @@ impl Ctx {
         self.check_deadline()?;
         // If the path already knows x < end, x + 1 cannot
         // overflow and is at most end. Testing it for inequality
-        // makes the exact value available on loop exit.
-        let cond = if let Node::Ult(a, b) = *self.tm.node(cond)
+        // makes the exact value available on loop exit in the
+        // induction step. On paths from the function entry, keep
+        // the comparison for later iterations and join discovery.
+        let cond = if self.order_scope != 0
+            && let Node::Ult(a, b) = *self.tm.node(cond)
             && self.tm.width(a) == 32
             && matches!(self.tm.node(a), Node::Sum(..))
             && self.pc.iter().any(|&lit| {
@@ -4478,8 +4481,9 @@ mod tests {
     /// only when the path already knows the index was below it.
     #[test]
     fn unit_increment_exit() {
-        for (guarded, step) in [(true, 1), (false, 1), (true, 2)] {
+        for (guarded, step, scope) in [(true, 1, 1), (false, 1, 1), (true, 2, 1), (true, 1, 0)] {
             let mut ctx = Ctx::new(Limits::default());
+            ctx.order_scope = scope;
             let x = ctx.tm.sym("x", 32);
             let end = ctx.tm.sym("end", 32);
             if guarded {
@@ -4491,7 +4495,10 @@ mod tests {
             ctx.decisions.push(false);
             assert!(matches!(ctx.branch(cond), Ok(false)));
             let equal = ctx.tm.eq(next, end);
-            if guarded && step == 1 {
+            if scope == 0 {
+                let exit = ctx.tm.not(cond);
+                assert!(ctx.pc.contains(&exit));
+            } else if guarded && step == 1 {
                 assert!(ctx.under_equalities(equal));
             } else {
                 assert!(matches!(ctx.check(equal), Err(Some(_))));
