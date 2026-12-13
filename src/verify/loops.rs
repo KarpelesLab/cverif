@@ -2102,7 +2102,7 @@ fn const_operand(e: &Expr) -> Option<u64> {
 /// Expressions of the function whose value the machine code may keep in a register or a stack
 /// slot across the iterations of a loop: every side-effect-free subexpression that is more than
 /// a variable or a constant, and the address of whatever is read through a pointer.
-fn value_exprs(p: &Program, body: &Body, at: usize) -> Vec<Expr> {
+fn value_exprs(p: &Program, body: &Body, at: usize, exposed: bool) -> Vec<Expr> {
     fn simple(p: &Program, e: &Expr) -> bool {
         match &e.kind {
             EK::Const(_) | EK::Local(_) | EK::Global(_) => true,
@@ -2200,21 +2200,49 @@ fn value_exprs(p: &Program, body: &Body, at: usize) -> Vec<Expr> {
             _ => {}
         }
     }
-    // A bound tested at this cut may otherwise fall beyond the expression
-    // limit in a large function. Give that branch priority when space is tight.
+    // With exposed objects, a speculative read through a pointer loaded
+    // from memory (p->q->x) can build a choice over many possible aliases
+    // at every cut, even in unrelated arms of a switch. In a crowded list
+    // skip these guesses outside the loop tests. This limits discovery
+    // only. Every relation still has to pass the base and step checks.
+    fn indirect(e: &Expr, through: bool) -> bool {
+        if through && matches!(&e.kind, EK::Load(x) if !matches!(x.kind, EK::Local(_))) {
+            return true;
+        }
+        let through = through || matches!(e.kind, EK::Deref(_));
+        e.children().into_iter().any(|child| indirect(child, through))
+    }
+    // Give the bound tested at this cut priority when space is tight.
+    // An enclosing loop's bound can also be live at an inner cut.
     const LIMIT: usize = 96;
-    if found.len() > LIMIT
-        && let Some(b) = body.blocks.get(at)
-        && let Term::Br(e, ..) = &b.term
-    {
-        let n = found.len();
-        walk(p, e, &mut found);
+    let n = found.len();
+    if n > LIMIT {
+        if let Some(b) = body.blocks.get(at)
+            && let Term::Br(e, ..) = &b.term
+        {
+            walk(p, e, &mut found);
+        }
+        if exposed {
+            for l in c_loops(body) {
+                if l.head != at
+                    && l.inside.contains(&at)
+                    && let Term::Br(e, ..) = &body.blocks[l.head].term
+                {
+                    walk(p, e, &mut found);
+                }
+            }
+        }
         found.rotate_left(n);
     }
+    let tests = found.len() - n;
     let mut seen = HashSet::new();
-    found.retain(|e| seen.insert(format!("{:?}", e.kind)));
-    found.truncate(LIMIT);
     found
+        .into_iter()
+        .enumerate()
+        .filter(|(_, e)| seen.insert(format!("{:?}", e.kind)))
+        .take(LIMIT)
+        .filter_map(|(i, e)| (!exposed || n <= LIMIT || i < tests || !indirect(&e, false)).then_some(e))
+        .collect()
 }
 
 /// Expressions `*(uintN_t *)((char *)p + d)`, `p` a pointer local of the innermost activation
@@ -4177,7 +4205,7 @@ fn build_cut_in(
         ),
         None => (None, None),
     };
-    let mut found = value_exprs(p, body, c_block & BLOCK_MASK);
+    let mut found = value_exprs(p, body, c_block & BLOCK_MASK, !exposed.is_empty());
     found.extend(member_loads(ctx, job, &frames, &named, (&c_locs, &cv1), &mv1, &found));
     let exprs = std::rc::Rc::new(found);
     // (Reading them where the memory has a long history builds many terms: a cut whose

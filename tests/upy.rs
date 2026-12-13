@@ -391,6 +391,24 @@ fn empty_prefix_comparison_elided() {
     assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
+/// The machine reads these nested fields only after the loop. The
+/// induction must still check which leaf the final addition uses.
+#[test]
+fn chain_after_loop() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "chain_after_loop.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "tree_sum"), Status::Proved, "{}", describe(&r));
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert!(
+        matches!(status(&mutant, "tree_sum"), Status::Mismatch(_)),
+        "{}",
+        describe(&mutant)
+    );
+}
+
 /// A record copy cannot cross a local's boundary in either direction.
 /// A pointer to a whole record inside the local must still be considered.
 #[test]
