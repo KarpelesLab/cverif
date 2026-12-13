@@ -1503,6 +1503,31 @@ impl Terms {
         })
     }
 
+    /// Distribution writes a weighted sum (d-a)*x + a*y as d*x - x*a + y*a.
+    /// For 0 <= a <= d the weights are nonnegative and sum to d, so the result
+    /// lies in [0, d*max(x,y)] for unsigned x and y. The identity holds modulo
+    /// 2^w even if an intermediate wraps. Use the bound only when it fits.
+    fn weighted_sum_bound(&self, w: u8, ts: &[(T, u64)], depth: u32) -> Option<u64> {
+        if w > 64 || ts.len() != 3 {
+            return None;
+        }
+        let &(x, d) = ts.iter().find(|&&(_, c)| c > 1 && c < mask(w))?;
+        let &(xa, _) = ts.iter().find(|&&(_, c)| c == mask(w))?;
+        let &(ya, _) = ts.iter().find(|&&(_, c)| c == 1)?;
+        let other_factor = |product, factor| match *self.node(product) {
+            Node::Mul(l, r) if l == factor => Some(r),
+            Node::Mul(l, r) if r == factor => Some(l),
+            _ => None,
+        };
+        let a = other_factor(xa, x)?;
+        let y = other_factor(ya, a)?;
+        if self.ubound(a, depth + 1) > d {
+            return None;
+        }
+        let top = d.checked_mul(self.ubound(x, depth + 1).max(self.ubound(y, depth + 1)))?;
+        (top <= mask(w)).then_some(top)
+    }
+
     /// An upper bound on the unsigned value of a term.
     pub fn ubound(&self, t: T, depth: u32) -> u64 {
         let w = self.width(t);
@@ -1531,20 +1556,18 @@ impl Terms {
             // a multiple of it, `s*x - s*d * (x / d)` (an index scaled to the element size).
             // Exact: modulo 2^w the sum is `s * (x mod d)`, with `x mod d <= d - 1`; when
             // `s * (d - 1)` is below 2^w the product does not wrap, so the sum is at most that.
-            Node::Sum(ref ts, 0) if ts.len() == 2 => match self.remainder_bound(w, ts, depth) {
-                Some(top) => top,
-                None => {
-                    let mut acc = Some(0u128);
-                    for &(x, c) in ts.iter() {
-                        acc = acc.and_then(|a| {
-                            let v = a + c as u128 * self.ubound(x, depth + 1) as u128;
-                            (v <= mask(w) as u128).then_some(v)
-                        });
-                    }
-                    acc.map_or(mask(w), |v| v as u64)
-                }
-            },
             Node::Sum(ref ts, k) => {
+                if k == 0
+                    && ts.len() == 2
+                    && let Some(hi) = self.remainder_bound(w, ts, depth)
+                {
+                    return hi;
+                }
+                if k == 0
+                    && let Some(hi) = self.weighted_sum_bound(w, ts, depth)
+                {
+                    return hi;
+                }
                 let mut acc = Some(k as u128);
                 for &(x, c) in ts.iter() {
                     acc = acc.and_then(|a| {
@@ -1611,11 +1634,17 @@ impl Terms {
                 Some(((a >> lo) as i128, (b >> lo) as i128))
             }
             Node::Sum(ts, k) => {
-                // The terms can be correlated. If their remainder stays below the sign
-                // bit, its unsigned bound also bounds the signed value.
+                // If a correlated sum (remainder or weighted sum) stays below
+                // the sign bit, its unsigned bound also bounds the signed value.
                 if *k == 0
                     && ts.len() == 2
                     && let Some(hi) = self.remainder_bound(w, ts, depth)
+                    && hi <= full.1 as u64
+                {
+                    return (0, hi as i64);
+                }
+                if *k == 0
+                    && let Some(hi) = self.weighted_sum_bound(w, ts, depth)
                     && hi <= full.1 as u64
                 {
                     return (0, hi as i64);
@@ -2627,6 +2656,11 @@ impl Terms {
         let c = c.min(w as u32 - 1) as u8;
         if c == 0 {
             return a;
+        }
+        // A value whose sign bit must be zero shifts right the same way
+        // arithmetically and logically (e.g. a sum of narrow indices).
+        if w <= 64 && self.ubound(a, 0) <= mask(w - 1) {
+            return self.lshr_c(a, c as u32);
         }
         let hi = self.extract(a, c, w - c);
         self.sext(hi, w)
@@ -4341,6 +4375,57 @@ impl Env {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arithmetic_shift_of_a_bounded_index() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 16);
+        let x = tm.zext(x, 32);
+        let one = tm.konst(32, 1);
+        let index = tm.add(x, one);
+        assert_eq!(tm.ashr_c(index, 1), tm.lshr_c(index, 1));
+        let signed = tm.sub(x, one);
+        assert_ne!(tm.ashr_c(signed, 1), tm.lshr_c(signed, 1));
+    }
+
+    #[test]
+    fn weighted_sum_with_unsigned_weights() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 8);
+        let y = tm.sym("y", 8);
+        let a = tm.sym("a", 8);
+        let x = tm.zext(x, 32);
+        let y = tm.zext(y, 32);
+        let a = tm.zext(a, 32);
+        let xa = tm.mul(x, a);
+        let ya = tm.mul(a, y);
+        let dx = tm.scale(x, 255);
+        let diff = tm.sub(dx, xa);
+        let sum = tm.add(diff, ya);
+        assert_eq!(tm.ubound(sum, 0), 255 * 255);
+        assert_eq!(tm.srange(sum, 0), (0, 255 * 255));
+        let d = tm.konst(32, 255);
+        assert_eq!(tm.sdiv(sum, d), tm.udiv(sum, d));
+
+        // The sum can turn negative when the weight exceeds the scale
+        // or the subtracted product uses a different multiplicand.
+        let small = tm.scale(x, 254);
+        let diff = tm.sub(small, xa);
+        let negative = tm.add(diff, ya);
+        assert!(tm.srange(negative, 0).0 < 0);
+        let xy = tm.mul(x, y);
+        let diff = tm.sub(dx, ya);
+        let unrelated = tm.add(diff, xy);
+        assert!(tm.srange(unrelated, 0).0 < 0);
+
+        // Unsigned 16-bit values can still exceed the signed maximum.
+        let short = tm.trunc(sum, 16);
+        assert_eq!(tm.ubound(short, 0), 255 * 255);
+        assert!(tm.srange(short, 0).0 < 0);
+        // The bound itself no longer fits below 16 bits.
+        let narrow = tm.trunc(sum, 15);
+        assert_eq!(tm.ubound(narrow, 0), mask(15));
+    }
 
     /// A signed 32-bit divisor passed to a 64-bit helper as a pair of
     /// registers must match the divisor the source widened directly.
