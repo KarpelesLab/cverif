@@ -371,6 +371,20 @@ fn empty_prefix_comparison_elided() {
     assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
+/// Subtracting an arbitrary integer from a ROM address can give an address
+/// in RAM. A call between the two reads can change that byte.
+#[test]
+fn negative_offset_can_leave_rom() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "rom_offset.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    assert_eq!(*status(&r, "changed"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    assert!(matches!(status(&r, "changed"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// Pick the body of an inlined loop discovered during induction when its machine
 /// counterpart jumps to the test before its first iteration.
 #[test]

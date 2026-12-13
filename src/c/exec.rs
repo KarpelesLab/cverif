@@ -3034,7 +3034,7 @@ impl<'a> CEnv<'a> {
             }
             top += ctx.tm.ubound(t, 0) as u128 * m as u128;
         }
-        if k >= lo && top + size as u128 <= hi as u128 {
+        if k >= lo && top <= (hi - size) as u128 {
             return true;
         }
         let off = ctx.tm.add_const(addr, lo.wrapping_neg() & 0xffff_ffff);
