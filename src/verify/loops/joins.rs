@@ -165,7 +165,13 @@ fn join_points(
                 last_call = Some(point(b, i + 1));
             }
         }
-        if let Some(s) = last_call {
+        // Split off the straight-line work between a call and the
+        // next test. If the test immediately follows the call there
+        // is no such work, and sampling the branch twice can displace
+        // an existing join from the plan.
+        if let Some(s) = last_call
+            && point_parts(s).1 < ops.len()
+        {
             before_test.insert(s);
             out.push(s);
         }
