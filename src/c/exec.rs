@@ -3768,7 +3768,7 @@ fn member_of_class_at(p: &Program, r: u32, c: Class, lo: u32, hi: u32, depth: u3
 
 /// The places, in an object of type `ty`, of the members (scalars, in nested records and
 /// arrays) of class `c` and size `n`: (offset of the first, stride, how many).  None where
-/// that is not known (a bit-field, an array of unknown length, a member of another kind
+/// that is not known (a bit-field of this class, an array of unknown length, a member of another kind
 /// that could hold it, too many runs): the caller then assumes nothing of where in the
 /// object an access lies.
 fn scalar_places(p: &Program, ty: TypeId, c: Class, n: u32) -> Option<Vec<(u32, u32, u32)>> {
@@ -3787,8 +3787,14 @@ fn scalar_places(p: &Program, ty: TypeId, c: Class, n: u32) -> Option<Vec<(u32, 
         match p.ty(p.unqual(ty)) {
             Type::Record(r) => {
                 for f in &p.records[*r as usize].fields {
+                    // A differently typed bit-field cannot be the scalar
+                    // designated by the pointer. For matching storage keep
+                    // the existing conservative fallback.
                     if f.bits.is_some() {
-                        return None;
+                        if matches!(class(p, f.ty), Class::Other) || class(p, f.ty) == c {
+                            return None;
+                        }
+                        continue;
                     }
                     walk(p, f.ty, c, n, at.checked_add(f.offset)?, out, depth + 1)?;
                 }
@@ -5563,6 +5569,15 @@ impl<'a> CExec<'a> {
             if e.dyn_size.is_none() && size > e.size {
                 continue;
             }
+            // An exposed local with a fixed declared size has the same
+            // member layout guarantees as a named global.
+            if e.dyn_size.is_none()
+                && let Some(&decl) = self.obj_types.get(&e.base)
+                && self.prog().size_of(decl) == Some(e.size)
+                && self.scalar_in_aggregate(ctx, (addr, size, ty), (e.base, e.size, decl))
+            {
+                continue;
+            }
             let off = ctx.tm.sub(addr, e.base);
             let (within, osize) = match e.dyn_size {
                 Some(total) => {
@@ -5685,6 +5700,20 @@ impl<'a> CExec<'a> {
             }
             return Ok(());
         }
+        if self.scalar_in_aggregate(ctx, (a, n, lty), (base, size, gty)) {
+            return Ok(());
+        }
+        inside_or_apart(ctx, a, n, base, size, false, None)
+    }
+
+    fn scalar_in_aggregate(
+        &self,
+        ctx: &mut Ctx,
+        (a, n, lty): (T, u32, TypeId),
+        (base, size, gty): (T, u32, TypeId),
+    ) -> bool {
+        let p = self.prog();
+        let typed = self.aliasing() != Aliasing::Off && !p.may_alias;
         // A scalar access inside a declared object reaches a member of a type it may be
         // read with (C11 6.5p6-7: a declared object's effective type is its declared type,
         // and each of its members has its own): it lies at one of those members' places, or
@@ -5727,9 +5756,9 @@ impl<'a> CExec<'a> {
             if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                 ctx.ub.push(ok);
             }
-            return Ok(());
+            return true;
         }
-        inside_or_apart(ctx, a, n, base, size, false, None)
+        false
     }
 
     fn note_access(

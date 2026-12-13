@@ -5453,6 +5453,36 @@ fn build_cut_in(
         }
         _ => Vec::new(),
     };
+    // A loop walks up to a member of an object, possibly an exposed
+    // local passed to a callee. The binary can compare for equality at
+    // the head. Guess i <= bound when we see the index increase by one
+    // and can identify the member with a source location.
+    if let Some(cv2) = &cv2
+        && let Some(b) = body.blocks.get(c_block & BLOCK_MASK)
+        && let Term::Br(e, ..) = &b.term
+        && let EK::Bin(BinOp::Lt, x, y) = &e.kind
+        && let EK::Load(l) = &x.kind
+        && let EK::Local(i) = l.kind
+        && let EK::Load(r) = &y.kind
+        && matches!(r.kind, EK::Member(..))
+        && !p.is_signed(x.ty)
+        && !p.is_signed(y.ty)
+        && p.bits(x.ty) == 32
+        && p.bits(y.ty) == 32
+        && let Some(base) = local_base(ctx, p, &inner, i as usize)
+        && let Some(j) = c_locs
+            .iter()
+            .position(|l| l.place == Place::Mem { base, off: 0, size: 4 })
+        && ctx.tm.const_diff(cv2[j], cv1[j]) == Some(1)
+        && let Some(bound) = value_of(ctx, job, &inner, &c1.mem, y)
+        && ctx.tm.as_const(bound).is_none()
+        && let Some(k) = cv1.iter().position(|&v| v == bound)
+    {
+        let f = VFact::Ule(VRef::C(j), VRef::C(k));
+        if !vfacts.contains(&f) {
+            vfacts.push(f);
+        }
+    }
     for (i, bounds) in rom_cursors.iter().enumerate() {
         if let Some((start, len)) = *bounds {
             vfacts.push(VFact::Within(VRef::C(i), start, len));

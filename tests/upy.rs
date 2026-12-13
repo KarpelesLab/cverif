@@ -391,6 +391,26 @@ fn empty_prefix_comparison_elided() {
     assert_eq!(*status(&r, "match_prefix"), Status::Proved, "{}", describe(&r));
 }
 
+/// GCC keeps the loop bound and pointer in registers across half-word
+/// stores. A store may still change the table's half-word member.
+#[test]
+fn exposed_table() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "exposed_table.c";
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], budget());
+    let mutant = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], budget());
+    for name in ["write_table", "changed"] {
+        assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(status(&mutant, name), Status::Mismatch(_)),
+            "{}",
+            describe(&mutant)
+        );
+    }
+}
+
 /// Subtracting an arbitrary integer from a ROM address can give an address
 /// in RAM. A call between the two reads can change that byte.
 #[test]
