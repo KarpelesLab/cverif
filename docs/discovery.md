@@ -73,8 +73,11 @@ On a stripped image of some hundreds of functions, naming by proof alone would t
 source function at every address. `--discover` narrows the candidates first, and says for
 each name how it was obtained:
 
-- function pointers in constant tables reached from code are entry points (the MicroPython
-  build below yields 644 candidate starts, of which 640 match the 643 ELF functions);
+- function pointers in constant tables reached from code are entry points.
+  As each candidate is accepted, the scanner checks later candidates
+  against its instructions and literal pools. A forward branch after
+  restoring the link register can also identify a tail call when the
+  target immediately saves the link register in a new frame.
 - constant objects of the source are located in the image by their contents; a function
   pointer in a located object names the function it points to (`by-data`, not a proof);
 - a function already named tells where its callees are (`by-calls`, not a proof);
@@ -90,6 +93,19 @@ Only the caller's own globals need candidate addresses before the trial.
 For example, proving a call to the allocator can locate the allocator even
 before discovery finds the garbage collector's state. If a longer trial
 reaches more calls, its result includes those dependencies too.
+
+Two otherwise identical callback tables can have different users. If a
+located function references just one candidate address for a table and
+no other candidate table claims that reference, discovery can narrow the
+search to that address. The contents and pointer targets must still match.
+
+Once the call graph stops growing, discovery can use the last of its
+four attempts on a function whose candidates or known callees changed.
+It checks tentative bounded matches again when more information arrives.
+For example, a later callback table can identify a different function at
+the address. A direct call to a proved function outside the source's
+possible callees can also rule out a tentative match when no caller
+confirms it.
 
 Only `proved` is a proof, and a proof says what code does, not what it was called. Three
 kinds of match are therefore not given as names by proof: `weak`, a source function that
@@ -158,11 +174,19 @@ file. That difference is not understood yet.
 The [MicroPython benchmark](micropython.md) builds the minimal Cortex-M4
 port with GCC 16.2.1 at `-Os`. The stripped test gives discovery the raw
 image, source files and build options. It uses the linked ELF to check
-the names afterwards. With cverif `a5656ad1`, four jobs and a work limit
-of 30,000, verification took back four names and ran again. Of the 520
-remaining names, 510 agreed with the ELF (98.1%). None of the ten wrong
-names was marked `proved`. Verification with the recovered table proved
-421 functions and reported zero mismatches.
+the names afterwards. Both runs below used a work limit of 30,000.
+
+| Matcher | Names after verification | Correct names | Accuracy | Functions proved | Mismatches |
+|---|---:|---:|---:|---:|---:|
+| `a5656ad1` | 520 | 510 | 98.1% | 421 | 0 |
+| `2f1a46b4` | 534 | 531 | 99.4% | 450 | 0 |
+
+The first run used four jobs. The second used the proof engine from
+`ac7e7d76` and a copy of the stripped test with 16 jobs. Verification
+withdrew two proposed names and checked the revised table again. None
+of the three remaining wrong names was marked `proved`. Name recovery
+and verification measure different things. A correct name locates the
+code to check, even when the proof runs out of work.
 
 For example, this build disables floating-point support, so
 `arg_looks_numeric` forwards to `arg_looks_integer`. Both source functions
