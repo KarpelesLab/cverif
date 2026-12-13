@@ -1504,6 +1504,16 @@ fn simple_facts(p: &Program, fid: u32, body: &Body) -> Vec<(Expr, bool)> {
                 weak.kind = EK::Bin(other, a.clone(), b.clone());
                 out.push((weak.clone(), true));
                 out.push((weak, false));
+                // A signed loop counting down through zero can reach its test at
+                // -1 but no lower. GCC can test for -1 instead of a negative
+                // index. As for the counting-up bound, every arrival must prove it.
+                if *op == BinOp::Le && matches!(a.kind, EK::Const(0)) && p.is_signed(a.ty) && p.is_signed(b.ty) {
+                    let mut down = e.clone();
+                    let mut min = a.clone();
+                    min.kind = EK::Const(crate::term::mask(p.bits(a.ty)));
+                    down.kind = EK::Bin(BinOp::Le, min, b.clone());
+                    out.push((down, true));
+                }
             }
         }
     }
@@ -4532,6 +4542,8 @@ fn build_cut_in(
         // relating a changing accumulator at both arrivals on the explored path.
         // Also try an index that starts at zero and moves by the same constant
         // as the register. GCC can reuse a status word the path tested for zero.
+        // The word can also initialize a pointer to null, with both sides
+        // assigning it the same address on the path to the next arrival.
         // Keep the direct equality even if the offset inferred from that word
         // will be refuted on a later iteration.
         if !related
@@ -4544,7 +4556,8 @@ fn build_cut_in(
                 if ctx.tm.width(c) == w
                     && matches!(ctx.tm.as_const(c), Some(0 | 0xffff_ffff))
                     && c2[j] != c
-                    && (matches!(ctx.tm.node(mv1[i]), Node::SExt(bit) if ctx.tm.width(*bit) == 1)
+                    && (c2[j] == m2[i]
+                        || matches!(ctx.tm.node(mv1[i]), Node::SExt(bit) if ctx.tm.width(*bit) == 1)
                         || (ctx.tm.as_const(c) == Some(0)
                             && ctx
                                 .tm

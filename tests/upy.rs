@@ -595,6 +595,49 @@ fn table_cursor_dispatch() {
     }
 }
 
+/// The word the entry test pins to zero also initializes the pointer
+/// that the machine code updates when it sees a matching item.
+#[test]
+fn pinned_pointer() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "pinned_pointer.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 5_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "find_value"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(
+        matches!(status(&r, "find_value"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
+/// GCC tests a descending signed index for -1 in an inlined loop.
+#[test]
+fn reverse_scan() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "reverse_scan.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 10_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "find"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(matches!(status(&r, "find"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// A register the entry test pins to zero becomes the loop counter.
 #[test]
 fn pinned_scratch_register_index() {
