@@ -743,7 +743,27 @@ impl<'a> Scan<'a> {
                                 .get_or_insert((pc, format!("branch to {target:#x}, outside the image")));
                             break;
                         }
-                        if inside(target) && !(target != entry && self.entries.contains_key(&target)) {
+                        // The next function can be reached only by a forward tail
+                        // call. Look for a pop of lr immediately followed by an
+                        // unconditional branch to a fresh push of lr.
+                        let tail = always
+                            && target > pc
+                            && matches!(
+                                recent.last(),
+                                Some((_, Op::LoadMulti { rn: 13, regs, wback: true, before: false }))
+                                    if regs & 0x4000 != 0
+                            )
+                            && img
+                                .read_const(target, 4)
+                                .and_then(|raw| decode(raw, target, false))
+                                .is_some_and(|i| {
+                                    matches!(
+                                        i.op,
+                                        Op::StoreMulti { rn: 13, regs, wback: true, before: true }
+                                            if regs & 0x4000 != 0
+                                    )
+                                });
+                        if inside(target) && !tail && !(target != entry && self.entries.contains_key(&target)) {
                             work.push(target);
                         } else {
                             b.tails.push((pc, target));
@@ -1762,6 +1782,9 @@ pub fn discover(img: &Image, opts: &Options) -> Analysis {
                         certain: true,
                     });
                     added |= scan.add_entry(t, why, true);
+                    // Later candidates in this batch must respect the instructions and
+                    // literal pools just discovered, as candidates in the next round do.
+                    bodies.insert(t, b);
                 } else if let Some((a, what)) = b.bad {
                     d.notes
                         .push(format!("{why}: not taken as a function entry ({what} at {a:#x})"));

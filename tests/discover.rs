@@ -1089,6 +1089,42 @@ fn compressed() -> Vec<u8> {
     out
 }
 
+#[test]
+fn pointer_into_newly_discovered_body_is_not_a_second_entry() {
+    let bin: Vec<u8> = [
+        0x4770_4800, // ldr r0, [pc, #0] ; bx lr
+        FLASH + 8,   // address of the table
+        FLASH + 17,  // a function pointer
+        FLASH + 19,  // an odd word that points into that same function
+        0x4770_2001, // movs r0, #1 ; bx lr
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let o = analyse(&bin, &[format!("{FLASH:08x} 00000008 T root")], &[], true);
+    assert!(o.d.funcs.iter().any(|f| f.addr == FLASH + 16 && f.size == 4));
+    assert!(o.d.funcs.iter().all(|f| f.addr != FLASH + 18));
+}
+
+#[test]
+fn direct_tail_call_to_next_frame() {
+    for popped in [true, false] {
+        let bin: Vec<u8> = [
+            0xbf00_b510,                                    // push {r4,lr} ; nop
+            if popped { 0x4010_e8bd } else { 0xbf00_bf00 }, // pop.w {r4,lr} or two nops
+            0xbf00_e000,                                    // branch to offset 12 ; nop
+            0xbd10_b510,                                    // push {r4,lr} ; pop {r4,pc}
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let o = analyse(&bin, &[format!("{FLASH:08x} 00000000 T root")], &[], true);
+        let root = o.d.funcs.iter().find(|f| f.addr == FLASH).unwrap();
+        assert_eq!(root.calls.contains(&(FLASH + 12)), popped);
+        assert_eq!(o.d.funcs.iter().any(|f| f.addr == FLASH + 12), popped);
+    }
+}
+
 /// (iv) Pure data is not reported as certain code: alone, and behind real firmware.
 #[test]
 fn data_blobs_are_not_code() {
