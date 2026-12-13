@@ -10375,6 +10375,7 @@ fn rounds(
                 .collect();
             ctx.decisions.clear();
             let mut n = 0;
+            let segment_work = ctx.work();
             loop {
                 ctx.restart(pre);
                 if let Some(j) = start {
@@ -10805,7 +10806,20 @@ fn rounds(
                     eprintln!("    {n} paths from {start:?}, work {}", ctx.work());
                 }
                 if n > 400 {
-                    return Err(Stop::Truncated("too many paths through a loop body".into()));
+                    // A call that can return twice precludes a proof cut at
+                    // joins. If we found a new cut, restart with it in force.
+                    // This round cannot prove anything while a cut is pending.
+                    if job.rt_fn && lazy.pending() {
+                        break;
+                    }
+                    // Once every loop has a cut, many paths from the entry
+                    // can be cheap to check. Allow up to four batches there
+                    // or where joins are unavailable, within the same work
+                    // and time limits. Otherwise try different cuts sooner.
+                    let entry = start.is_none() && watch.is_empty() && !lazy.pending();
+                    if !(entry || job.rt_fn) || n > 1600 || ctx.work().saturating_sub(segment_work) > 40_000 {
+                        return Err(Stop::Truncated("too many paths through a loop body".into()));
+                    }
                 }
                 if !ctx.next_path() {
                     break;

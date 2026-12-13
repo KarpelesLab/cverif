@@ -1134,6 +1134,22 @@ fn loop_after_event() {
     }
 }
 
+/// The entry has 256 combinations of calls and two ways to enter or skip
+/// the loop. A partial traversal would miss the changed call with no flags.
+#[test]
+fn many_cheap_entry_paths() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "entry_paths.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "process"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], opts);
+    assert!(matches!(status(&r, "process"), Status::Mismatch(_)), "{}", describe(&r));
+}
+
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
 /// on inside it (an inline helper's test for null dropped); one only tested inside the loop
 /// is not, and a binary that stops testing it after some rounds is not proved.
