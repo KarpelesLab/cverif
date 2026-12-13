@@ -978,6 +978,24 @@ fn duplicated_checkpoint() {
     assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// A copied call starts a new iteration after a skipped entry. GCC
+/// also keeps two pre-incremented pointers through the comparison.
+#[test]
+fn duplicated_scan() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "duplicated_scan.c";
+    let mut opts = budget();
+    opts.joins = false;
+    let r = check(&GCC_M4.compile_with(file, "-O2", "EXPANDED=1"), &[file], opts.clone());
+    assert_eq!(*status(&r, "scan"), Status::Proved, "{}", describe(&r));
+    for mutant in ["EXPANDED=2", "EXPANDED=3"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], opts.clone());
+        assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// Model a compiler expanding the call whose argument is known to
 /// be odd. Following all three preceding calls would split every path.
 #[test]
@@ -1782,6 +1800,28 @@ fn peeled_dispatch() {
     );
 }
 
+/// The empty validation loop jumps back to the call after it. A
+/// proposed cut there can stop the source before a call to reject.
+/// Changing the evaluation order would move the load of args[1]
+/// before mark, which may modify the array.
+#[test]
+fn preserve_order_at_misplaced_cut() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "cut_order.c";
+    let original = GCC_M4.compile(file, "-O2");
+    let r = check(&original, &[file], budget());
+    assert_eq!(*status(&r, "make_record"), Status::Proved, "{}", describe(&r));
+    let changed = GCC_M4.compile_with(file, "-O2", "MUTANT=1");
+    let r = check(&changed, &[file], budget());
+    assert!(
+        matches!(status(&r, "make_record"), Status::Mismatch(why) if why.contains("mark")),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// A loop over a suffix has an object-size bound on its iteration count.
 #[test]
 fn relative_loop_array_bounds() {
@@ -2415,6 +2455,7 @@ fn micropython_optimized() {
         "str_uni_strip",
         "compile_decorated",
         "compile_for_stmt",
+        "mp_repl_autocomplete",
     ]
     .into_iter()
     .filter_map(|name| {

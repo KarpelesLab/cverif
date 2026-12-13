@@ -724,6 +724,9 @@ struct Chains {
     /// Nested loop bodies in inlined callees. A join in the caller can
     /// lead straight into both bodies before either loop repeats.
     enclosing: BTreeMap<usize, usize>,
+    /// Inlined loops with a direct call at the start of the body and
+    /// its possible copies in the binary, keyed by the source body.
+    call_copies: BTreeMap<usize, Vec<u32>>,
     /// A join between successive loops and the binary's loop headers.
     between: Option<(Pair, BTreeSet<u32>)>,
     /// Paths explored that went round loops (`explore`): their decisions, the seed of a
@@ -793,6 +796,7 @@ impl Chains {
             dispatch: false,
             guarded_dispatch: BTreeSet::new(),
             enclosing: BTreeMap::new(),
+            call_copies: Default::default(),
             between: None,
             looping: Default::default(),
             join_seeds: Default::default(),
@@ -3638,7 +3642,12 @@ fn prefix_plan(
             continue;
         }
         ctx.prof_enter(|| "prefix".into());
-        let ex = explore_prefix(ctx, job, chains, pre, loops, li, range, &[]);
+        // A prefix of the following nested loop can cover the preceding
+        // scan twice on both sides, including a peeled first iteration.
+        let longer = !chains.call_copies.is_empty()
+            && l.innermost(loops)
+            && loops.get(li + 1).is_some_and(|n| !n.innermost(loops));
+        let ex = explore_prefix(ctx, job, chains, pre, loops, li + usize::from(longer), range, &[]);
         ctx.prof_exit();
         let Some(ex) = ex else {
             if debug {
@@ -3675,6 +3684,23 @@ fn prefix_plan(
             continue;
         };
         let state = (ctx.pc.clone(), ctx.ub.clone(), ctx.bound.clone());
+        // A scan inside this loop can be empty. Pair the first call
+        // outside the scan when every cycle of the outer loop makes it.
+        let mut pair = pair;
+        if !chains.call_copies.is_empty()
+            && !l.innermost(loops)
+            && let Some(c) =
+                ex.c.windows(2)
+                    .find(|c| c[1].nev > c[0].nev && whole.contains(&c[0].block))
+            && let Some(m) = ex.m.windows(2).find(|m| m[0].nev == c[0].nev && m[1].nev > m[0].nev)
+        {
+            pair = Pair {
+                block: c[0].block,
+                pc: m[0].pc,
+                lead: 1,
+                ..pair
+            };
+        }
         found.push((key, li, pair, ex, state));
     }
     // (chosen best first, numbered in the order of the loops)
@@ -4750,6 +4776,43 @@ fn build_cut_in(
         // own: the frame cells that keep a parameter come before the one that keeps a value
         // the two sides computed in different ways.)
         let saved = [4, 5, 6, 7, 8, 9, 10, 11, 14].iter().any(|&r| job.regs[r] == mv1[i]);
+        // On the sampled path a spill may equal two different locals.
+        // Include the equality already asserted on that path as a guess.
+        if w == 32
+            && matches!(l.place, Place::Mem { .. })
+            && matches!(ctx.tm.node(mv1[i]), Node::Sym(_))
+            && cut_chain(c_block) != 0
+        {
+            for (j, &v) in cv1.iter().enumerate() {
+                if v != mv1[i]
+                    && ctx.tm.width(v) == w
+                    && matches!(ctx.tm.node(v), Node::Sym(_))
+                    && !ctx.mentions_uninit(v)
+                    && ex.known.contains(&ctx.tm.eq(v, mv1[i]))
+                {
+                    l.cands.push(Cand::Rel(j, View::Same));
+                }
+            }
+        }
+        // Two pre-indexed loads in a byte comparison. At the first
+        // arrival the index may be zero, hiding p + i - 1 as p - 1.
+        // The step checks which index (if any) the pointer follows.
+        if w == 32 && single && matches!(ctx.tm.node(mv1[i]), Node::Sum(_, 0xffffffff)) && paired_reads(job.image, m_pc)
+        {
+            for (k, &v) in cv1.iter().enumerate() {
+                if ctx.tm.width(v) == w && ctx.tm.const_diff(mv1[i], v) == Some(0xffffffff) && !ctx.mentions_uninit(v) {
+                    let d = ctx.tm.konst(32, 0xffffffff);
+                    // Start with the innermost, most recently declared locals.
+                    // Using the loop index before a caller's equal value
+                    // makes the addresses of both reads match as terms.
+                    for (j, &u) in cv1.iter().enumerate().rev() {
+                        if ctx.tm.width(u) == w && ctx.tm.as_const(u) == Some(0) {
+                            l.cands.push(Cand::Lin2(j, View::Same, 1, Base::Loc(k), d));
+                        }
+                    }
+                }
+            }
+        }
         let related = l.cands.iter().any(|x| matches!(x, Cand::Rel(..)));
         // A signed variable-length operand starts at 0 or -1 according to a bit
         // in the first byte. GCC can sign-extend that bit into a scratch register
@@ -9015,6 +9078,11 @@ impl Lazy {
         cuts: &[Cut],
     ) -> bool {
         let block = miss.block;
+        // For a copied call the back edge can still be inside the body.
+        // Wait for the call itself before adding a copy.
+        if chains.call_copies.contains_key(&block) && miss.call.is_none() {
+            return false;
+        }
         if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             eprintln!("  copy miss {miss:x?}");
         }
@@ -9284,11 +9352,18 @@ impl Lazy {
         let outer = chains.enclosing.get(&block).copied().filter(|&b| {
             cuts.len() + self.cuts.len() + 1 < LAZY_MAX && !cuts.iter().chain(&self.cuts).any(|c| c.c_block == b)
         });
+        let extra: Vec<_> = outer
+            .into_iter()
+            .chain([block])
+            .filter_map(|b| chains.call_copies.get(&b))
+            .flatten()
+            .copied()
+            .collect();
         watch.extend(outer);
         let mut used = block;
         for stop in stops {
             ctx.decisions = saved[..at].to_vec();
-            ex = explore_from(ctx, job, chains, pre, (init, assume), &watch, stop, &[]);
+            ex = explore_from(ctx, job, chains, pre, (init, assume), &watch, stop, &extra);
             if ex.is_some() {
                 used = stop;
                 break;
@@ -9375,11 +9450,29 @@ impl Lazy {
         } else {
             original
         };
+        // Match a call in a loop body with the same event count.
+        // Other copies are found on demand by add_copy.
+        let call = |b| {
+            let pcs = chains.call_copies.get(&b)?;
+            let c = ex.c.iter().find(|c| c.block == b)?;
+            let m =
+                ex.m.iter()
+                    .find(|m| m.nev == c.nev && pcs.contains(&m.pc) && !taken(b, m.pc))?;
+            Some(Pair {
+                block: b,
+                pc: m.pc,
+                ..original
+            })
+        };
+        let original = call(block).unwrap_or(original);
         // A short prefix can enter two rotated loops but only repeat
         // the inner one. Cutting it alone hides the outer loop from
         // uncut_loops. Match both bodies to distinct machine headers,
         // in order, and prove the two steps in the same attempt.
         let enclosing = outer.and_then(|parent| {
+            if let Some(p) = call(parent) {
+                return build_cut(ctx, job, chains, &ex, cuts.len() + self.cuts.len() + 1, p, &[]);
+            }
             let c = ex.c.iter().find(|c| c.block == parent)?;
             let headers = flow::loop_headers(job.image, chains.range);
             let m =
@@ -9427,6 +9520,7 @@ impl Lazy {
             && let Some(i) = ex.m.iter().position(|s| s.pc == original.pc).filter(|&i| i > 0)
             && ex.m[i - 1].nev == ex.m[i].nev
             && (flow::branches_to_body(job.image, ex.m[i - 1].pc, original.pc)
+                || (!chains.call_copies.is_empty() && ex.m[i - 1].pc > original.pc)
                 || (chains.dispatch
                     && cut_chain(block) == 0
                     && (repeated || flow::loop_headers(job.image, chains.range).contains(&original.pc))))
@@ -10716,6 +10810,7 @@ fn rounds(
                     assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
                     c_cuts: &blocks,
                     m_cuts: &pcs,
+                    call_copies: Some(&chains.call_copies),
                     m_from: &from,
                     stop: match start {
                         None if cuts[0].sync || !leads.is_empty() => 1,
@@ -10755,6 +10850,40 @@ fn rounds(
                     leads: if start.is_none() { &leads } else { &incoming },
                 };
                 let mut r = run_seg(ctx, job, &ctl);
+                // A comparison nested inside a loop with several entries
+                // can stop on the first unequal byte. A path through the
+                // body even once locates the two loads where both pointers
+                // are live. Try a cut before them, then check every path
+                // again with that cut in the next round.
+                if !eager
+                    && !dyn_mode
+                    && !chains.call_copies.is_empty()
+                    && let Ok(end) = &r
+                    && let Some(&b) = end.cx.revisit_seen.iter().find(|b| chains.enclosing.contains_key(b))
+                    && !lazy.blocks.contains(&b)
+                    && let Some(&(pc, _)) = end.m.covered.iter().find(|&&(pc, _)| paired_reads(job.image, pc))
+                {
+                    let assume: Vec<_> = exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect();
+                    let n = lazy.cuts.len();
+                    let at = ctx.decisions.len();
+                    let added = lazy.add_copy_at(
+                        ctx,
+                        job,
+                        chains,
+                        pre,
+                        (init.as_ref(), &assume),
+                        (b, at, pc, pc, true),
+                        cuts,
+                    );
+                    ctx.limits.max_depth = depth;
+                    if added && lazy.cuts.len() > n {
+                        lazy.blocks.push(b);
+                        break;
+                    }
+                    // The sampling attempt may have restarted the context.
+                    ctx.restart(pre);
+                    r = run_seg(ctx, job, &ctl);
+                }
                 // A path of the base case that failed where the source stopped at the block of
                 // a cut point whose address the binary's loop may go round without passing, and
                 // the binary went on and jumped back (`CopyMiss`): what the attempt with the
@@ -10918,7 +11047,13 @@ fn rounds(
                 // (A difference where the order of evaluation could be told apart: the
                 // path's subtree again in the other order, see `Ctx::flip_order`.)
                 // (One from the entry is kept after the attempt, see `attempt_in`.)
+                // When the source stopped at a proposed cut on entry, an
+                // extra binary call can just mean the cut is misplaced.
+                // Try other cuts before changing argument order. Otherwise
+                // moving a load across an earlier call can make the wrong
+                // callee appear to be the reason induction failed.
                 if matches!(r, Err(Stop::Mismatch(..)))
+                    && (start.is_some() || job.cut_miss.get().0.is_none())
                     && let Some(turn) = ctx.turn_order()
                 {
                     if start.is_none() {
@@ -12475,6 +12610,78 @@ enum JoinGuesses {
     Paths(Vec<joins::Seed>),
 }
 
+/// Two byte pointers advanced immediately before reading them.
+fn paired_reads(image: &Image, pc: u32) -> bool {
+    use crate::thumb::decode::{Addr, Offset, Op, decode};
+    let load = |pc| {
+        image
+            .read(pc, 4)
+            .and_then(|buf| decode(buf, pc, false))
+            .is_some_and(|i| {
+                matches!(
+                    i.op,
+                    Op::Load {
+                        size: 1,
+                        addr: Addr::Base {
+                            index: true,
+                            wback: true,
+                            offset: Offset::Imm(1),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+    };
+    load(pc) && load(pc.wrapping_add(4))
+}
+
+/// A nested loop in an inlined function may have several entries in
+/// the binary. Look for copies of a call at the start of the outer
+/// body. These addresses only guide sampling, never call matching.
+fn call_entries(job: &Job, chains: &mut Chains, loops: &[CLoop]) {
+    use crate::thumb::decode::{Op, decode};
+    let mut calls = BTreeMap::<u32, Vec<u32>>::new();
+    for l in loops.iter().filter(|l| !l.innermost(loops)) {
+        let b = l.cands[0];
+        let Some((_, body)) = chains.body(job.prog, b) else {
+            continue;
+        };
+        let blk = &body.blocks[b & BLOCK_MASK];
+        let Some(call) = crate::c::exec::site_calls(blk, 0).into_iter().next() else {
+            continue;
+        };
+        let EK::Call(f, ..) = &call.kind else { continue };
+        let EK::Addr(g) = &f.kind else { continue };
+        let EK::Func(fid) = g.kind else { continue };
+        let Some(addr) = job.env.func_addr[fid as usize] else {
+            continue;
+        };
+        if calls.is_empty() {
+            let Some(graph) = flow::successors(job.image, chains.range) else {
+                return;
+            };
+            for &pc in graph.keys() {
+                if let Some(Op::Bl { target }) = job
+                    .image
+                    .read(pc, 4)
+                    .and_then(|buf| decode(buf, pc, false))
+                    .map(|i| i.op)
+                {
+                    calls.entry(target).or_default().push(pc);
+                }
+            }
+        }
+        let Some(pcs) = calls.get(&(addr & !1)).filter(|v| v.len() > 1) else {
+            continue;
+        };
+        chains.call_copies.insert(b, pcs.clone());
+        for o in loops.iter().filter(|o| o.head != l.head && l.inside.contains(&o.head)) {
+            chains.enclosing.insert(o.cands[0], b);
+        }
+    }
+}
+
 /// Prove the whole function by induction over its loops.
 pub(super) fn prove(
     ctx: &mut Ctx,
@@ -12554,6 +12761,9 @@ pub(super) fn prove(
     }
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
+    }
+    if lazy_ok(job, &chains) && !own.is_empty() && !inlined.is_empty() {
+        call_entries(job, &mut chains, &inlined);
     }
     chains.dispatch = !inlined.is_empty() && dispatch_loop(job, &chains, &own);
     if inlined.is_empty() && dispatch_loop(job, &chains, &own) {
@@ -13486,7 +13696,10 @@ fn prove_loops(
         let mut starved: Option<(Vec<Cut>, bool)> = None;
         // The stage that cuts at path prefixes was run already (`prefix_stage`, see below).
         let mut early = false;
-        if dispatch_loop(job, chains, &loops) || (inline_loops(&loops) && lazy_ok(job, chains)) {
+        if !chains.call_copies.is_empty()
+            || dispatch_loop(job, chains, &loops)
+            || (inline_loops(&loops) && lazy_ok(job, chains))
+        {
             // A single plan has to cover every loop. Give it up to the
             // function's remaining budget (induction normally gets half).
             ctx.set_budget(dispatch_limit, whole.1, whole.2);

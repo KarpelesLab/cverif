@@ -4463,7 +4463,7 @@ pub struct CExec<'a> {
     /// Blocks of loops without a cut point, named as `cut_blocks` (see `loops::attempt`): the
     /// first of them the path arrives at a second time is recorded in `revisited`.
     pub revisit_watch: Vec<usize>,
-    revisit_seen: Vec<usize>,
+    pub(crate) revisit_seen: Vec<usize>,
     /// (block, branch decisions made before that second arrival)
     pub revisited: Option<(usize, usize)>,
     /// Blocks of loops given a cut point in the current round of `loops::attempt`, named as

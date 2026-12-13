@@ -2230,6 +2230,7 @@ fn attempt_dirty(
                 super::ct_step(ctx, job, &cuts[j]);
             }
             let ctl = SegCtl {
+                call_copies: None,
                 init: init.as_ref(),
                 assume: exprs.iter().map(|(e, w, at)| (*at, e, *w)).collect(),
                 c_cuts: &blocks,

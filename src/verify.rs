@@ -625,7 +625,7 @@ struct CopyMiss {
     /// The source's cut block, and the branch decisions made when it stopped there.
     block: usize,
     at: usize,
-    /// A duplicated returns-twice call where the binary began another iteration.
+    /// A duplicated call where the binary began another iteration.
     call: Option<u32>,
     /// The target of the first backward jump the binary took after the source's last event,
     /// with the branch decisions made when it took it, and the jump.
@@ -6154,6 +6154,8 @@ struct SegCtl<'s> {
     /// Call stacks of the cut points inside followed functions (`CExec::cut_chains`).
     chains: &'s [Vec<crate::c::exec::Site>],
     m_cuts: &'s [u32],
+    /// Candidate addresses for copies of calls at the start of loop bodies.
+    call_copies: Option<&'s std::collections::BTreeMap<usize, Vec<u32>>>,
     /// Cut addresses at which only arrivals by the instructions listed count (see
     /// `Machine::cut_from`).
     m_from: &'s [(u32, Vec<u32>)],
@@ -7437,9 +7439,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         // that destination cut and check the joined segment again.
                         job.cut_miss.set((c_cut, None));
                         if let Some(block) = c_cut
-                            && job.rt_fn
-                            && (crate::c::exec::RETURNS_TWICE.contains(&name.as_str())
-                                || p.returns_twice.contains(name.as_str()))
+                            && ((job.rt_fn
+                                && (crate::c::exec::RETURNS_TWICE.contains(&name.as_str())
+                                    || p.returns_twice.contains(name.as_str())))
+                                || ctl
+                                    .call_copies
+                                    .and_then(|c| c.get(&block))
+                                    .is_some_and(|pcs| pcs.contains(&m.at)))
                         {
                             job.copy_miss.set(Some(CopyMiss {
                                 block,
