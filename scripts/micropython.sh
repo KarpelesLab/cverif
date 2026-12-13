@@ -15,6 +15,8 @@
 #                 and links newlib. Reports go under WORKDIR/clang (plus any OPT suffix).
 #   NEWLIB_INCLUDE  optional path to newlib headers for Clang
 #   WORK_LIMIT    per-function budget (default: cverif's own)
+#   TIME_LIMIT    per-function time limit in seconds (default: cverif's own)
+#   CVERIF_CERTIFY=1 checks UNSAT answers with the independent checker
 #   JOBS          parallel jobs (default: 8)
 #   OPT           flags appended to every compiler command, e.g. OPT=-O2 (the port's own
 #                 choice is -Os); each value gets a build directory of its own
@@ -108,6 +110,7 @@ status=0
 "$cverif" "$build/firmware.elf" $(cat "$work/sources.txt") \
     "$@" --options "$options" \
     --json "$work/report.json" --list-unsupported -j "${JOBS:-8}" \
+    ${TIME_LIMIT:+--time-limit "$TIME_LIMIT"} \
     ${WORK_LIMIT:+--work-limit "$WORK_LIMIT"} >"$work/report.txt" 2>"$work/report.err" || status=$?
 if [ "$status" -ge 2 ]; then
     cat "$work/report.err" >&2
