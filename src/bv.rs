@@ -227,8 +227,9 @@ pub struct Prover {
     /// satisfiable by every assignment of the inputs; an `Unsat` answer under the core and
     /// the negated goal says that no input satisfies the core without satisfying the goal.
     /// More assumptions only take inputs away.  (Terms are hash-consed and never change, so
-    /// the same `T` is the same function of the inputs in both questions.)  Not kept when
-    /// answers are certified: a hit comes with no certificate.
+    /// the same `T` is the same function of the inputs in both questions.) When certifying,
+    /// keep a core only if the independent checker accepts the proof under those reduced
+    /// assumptions and the negated goal (see `proof_core`).
     ///
     /// The questions a path asks about the same pair of accesses come back with more path
     /// facts each time (the source's read, then the binary's), and paths that share a
@@ -2100,12 +2101,10 @@ impl Prover {
         }
         let (key, goal) = asked;
         // A goal proved before from some of these assumptions (see `proved`).
-        let reuse = self.checker.is_none();
-        if reuse
-            && self
-                .proved
-                .get(&goal)
-                .is_some_and(|l| l.iter().any(|c| sorted_subset(c, &key)))
+        if self
+            .proved
+            .get(&goal)
+            .is_some_and(|l| l.iter().any(|c| sorted_subset(c, &key)))
         {
             self.core_hits += 1;
             self.settle(key, goal, Verdict::Proved);
@@ -2113,8 +2112,7 @@ impl Prover {
         }
         self.last_core = None;
         let v = self.decide(tm, key, goal);
-        if reuse
-            && matches!(v, Verdict::Proved)
+        if matches!(v, Verdict::Proved)
             && let Some(core) = self.last_core.take()
         {
             let l = self.proved.entry(goal).or_default();
@@ -2205,21 +2203,11 @@ impl Prover {
                 None => self.sat.solve(&lits, self.budget),
             };
             match r {
-                SatResult::Unsat if self.checker.is_some() => {
-                    break if self.certify(&lits) {
-                        Verdict::Proved
-                    } else {
-                        Verdict::Unknown
-                    };
-                }
                 SatResult::Unsat => {
-                    // The assumptions of `key` the solver used (`lits[i]` stands for `key[i]`).
-                    let core = self.sat.core();
-                    let used: Vec<T> = (0..key.len())
-                        .filter(|&i| core.contains(&lits[i]))
-                        .map(|i| key[i])
-                        .collect();
-                    self.last_core = Some(used);
+                    if self.checker.is_some() && !self.certify(&lits) {
+                        break Verdict::Unknown;
+                    }
+                    self.last_core = self.proof_core(&key, &lits);
                     break Verdict::Proved;
                 }
                 SatResult::Unknown => break Verdict::Unknown,
@@ -2719,6 +2707,29 @@ impl Prover {
             Self::push_children(tm.node(t), &mut stack);
         }
         true
+    }
+
+    /// The assumptions used for this proof. Each `key[i]` stands for `lits[i]`,
+    /// and the last literal is the negated goal. The solver suggests a subset.
+    /// A certificate for the whole query need not justify that subset, so
+    /// check the same final clause again before sharing the proof.
+    fn proof_core(&self, key: &[T], lits: &[Lit]) -> Option<Vec<T>> {
+        let core = self.sat.core();
+        let mut used = Vec::new();
+        let mut reduced = Vec::new();
+        for (&term, &lit) in key.iter().zip(lits) {
+            if core.contains(&lit) {
+                used.push(term);
+                if self.checker.is_some() {
+                    reduced.push(lit);
+                }
+            }
+        }
+        if let Some(checker) = &self.checker {
+            reduced.push(lits[key.len()]);
+            checker.check_unsat(&reduced, self.sat.unsat_clause()?).ok()?;
+        }
+        Some(used)
     }
 
     /// Check the solver's proof that the clauses added so far and `assumptions` are
@@ -3395,11 +3406,16 @@ mod tests {
     }
 
     /// A proof is reused for a question with the assumptions it used among others, and only
-    /// then (`Prover::proved`). Certification requires a fresh checked answer.
+    /// then (`Prover::proved`). A certified proof must cover the smaller set too.
     #[test]
     fn proofs_reused_from_their_cores() {
+        for certify in [false, true] {
+            check_proof_reuse(Prover::configured(false, certify));
+        }
+    }
+
+    fn check_proof_reuse(mut p: Prover) {
         let mut tm = Terms::new();
-        let mut p = Prover::new();
         let (x, y, z) = (tm.sym("x", 32), tm.sym("y", 32), tm.sym("z", 32));
         let one = tm.konst(32, 1);
         let zero = tm.konst(32, 0);
@@ -3416,11 +3432,10 @@ mod tests {
         let hits = p.core_hits;
         let checks = p.cert.checked;
         assert!(matches!(p.prove(&mut tm, &[c, a], goal), Verdict::Proved));
+        assert_eq!(p.core_hits, hits + 1);
         if p.checker.is_some() {
-            assert_eq!(p.core_hits, hits);
-            assert!(p.cert.checked > checks && p.cert.failure.is_none());
-        } else {
-            assert_eq!(p.core_hits, hits + 1);
+            assert!(checks > 0 && p.cert.failure.is_none());
+            assert_eq!(p.cert.checked, checks);
         }
         assert!(matches!(p.prove(&mut tm, &[b, c], goal), Verdict::Refuted(_)));
         let odd = tm.not(a);
