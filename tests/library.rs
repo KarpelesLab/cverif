@@ -1131,6 +1131,29 @@ fn memory_routines_given_secrets_are_checked() {
     assert_eq!(ct(func(&r, "ct_copy")), "violation", "{d}");
 }
 
+/// A mark on one of two names for the same code must be checked with
+/// that name's own arguments. Here the length, normally public for a
+/// memory routine, is marked secret on the second name (#148).
+#[test]
+fn direct_timing_request_on_a_library_alias() {
+    let Some(elf) = link("ctalias", "cortex-m3", &[("app.c", &[]), ("mini.c", &[])]) else {
+        return;
+    };
+    let mut image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+    let i = image.symbols.iter().position(|s| s.name == "memcpy").unwrap();
+    let mut alias = image.symbols[i].clone();
+    alias.name = "__aeabi_memcpy".into();
+    image.symbols.insert(i, alias);
+    let prog = cverif::c::parse_files(&[corpus("app.c")], &cverif::c::Options::for_image(&image)).unwrap();
+    let mut opts = Options::default();
+    opts.only = ["memcpy", "__aeabi_memcpy"].map(String::from).into();
+    opts.ct.funcs.push(("memcpy".into(), vec!["2".into()]));
+    let r = verify(&prog, &image, &opts);
+    let d = describe(&r);
+    assert!(matches!(func(&r, "memcpy").status, Status::CtViolation(_)), "{d}");
+    assert!(func(&r, "__aeabi_memcpy").constant_time.is_none(), "{d}");
+}
+
 fn memory_contracts_image(mutant: bool) -> Option<PathBuf> {
     // The mutants widen the fill byte incorrectly and copy the same
     // source byte repeatedly in the tail of an aligned copy.

@@ -12695,16 +12695,12 @@ fn library_routines(
     ct_relied: &BTreeSet<&str>,
 ) -> Vec<FuncOutcome> {
     // Only calls which actually gave a routine secrets need its timing
-    // checked. Include direct marks too. Collect by address because the
-    // same routine can also be called under a different name.
-    let mut check_ct = HashSet::new();
-    if let Some(spec) = &opts.ct_spec {
-        for s in &image.symbols {
-            if s.kind == SymKind::Func && (ct_relied.contains(s.name.as_str()) || spec.is_ct(&s.name)) {
-                check_ct.insert(s.addr);
-            }
-        }
-    }
+    // checked. Include direct marks too.
+    let check_ct = |name: &str| {
+        opts.ct_spec
+            .as_ref()
+            .is_some_and(|s| s.is_ct(name) || ct_relied.contains(name))
+    };
     let plain = Options {
         ct_spec: None,
         ..opts.clone()
@@ -12712,31 +12708,37 @@ fn library_routines(
     // (The routines are independent of each other: verified side by side, the results kept
     // in the order of the symbols.)
     let mut todo: Vec<u32> = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    for sym in &image.symbols {
-        if sym.kind != SymKind::Func || !library_code(image, env, &sym.name) {
+    let mut seen = HashSet::new();
+    for (i, sym) in image.symbols.iter().enumerate() {
+        let name = sym.name.as_str();
+        if sym.kind != SymKind::Func || !library_code(image, env, name) {
             continue;
         }
-        // One routine may have several names: it is verified under the one calls are known by.
-        let Some(known) = image.func_at(sym.addr) else { continue };
-        let name = known.name.as_str();
+        // Normally one verdict per address under the name calls use.
+        // Check timing under each name requested, with its own reference
+        // text and parameter marks. Aliases can have different prototypes.
+        let timing = check_ct(name);
+        if !timing && image.func_at(sym.addr).is_none_or(|s| s.name != name) {
+            continue;
+        }
+        let selected = relied.contains(name)
+            || ct_relied.contains(name)
+            || opts.only.iter().any(|o| o == name)
+            || (opts.only.is_empty() && timing);
         let wanted = match crate::library::spec(name) {
             // A call into the non-secure state and 64-bit division routines
             // have no reference text. Only the functional contract is proved.
             None => {
-                (opts.only.iter().any(|o| o == name) || relied.contains(name))
+                selected
                     && matches!(
                         qualify::contract(name),
                         Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
                     )
             }
-            Some(_) if opts.only.is_empty() => {
-                relied.contains(name) || check_ct.contains(&sym.addr) || prog.funcs.iter().all(|f| *f.name != *name)
-            }
-            Some(_) => opts.only.iter().any(|o| o == name) || relied.contains(name),
+            Some(_) => selected || (opts.only.is_empty() && prog.funcs.iter().all(|f| *f.name != *name)),
         };
-        if wanted && seen.insert(sym.addr) {
-            todo.push(sym.addr);
+        if wanted && seen.insert((sym.addr, name)) {
+            todo.push(i as u32);
         }
     }
     let copts = crate::c::Options::for_image(image);
@@ -12745,10 +12747,11 @@ fn library_routines(
     } else {
         qualified_store(image, opts)
     };
-    run_jobs(&todo, opts.jobs, |addr| {
-        let opts = if check_ct.contains(&addr) { opts } else { &plain };
+    run_jobs(&todo, opts.jobs, |i| {
+        let sym = &image.symbols[i as usize];
+        let opts = if check_ct(&sym.name) { opts } else { &plain };
         let (mut outcome, clocked) =
-            crate::timing::clocked(|| library_routine(image, env, opts, &copts, addr, kept.as_ref()));
+            crate::timing::clocked(|| library_routine(image, env, opts, &copts, sym, kept.as_ref()));
         if clocked && let Some(o) = &mut outcome {
             time_limited(&mut o.report, false);
         }
@@ -12759,18 +12762,17 @@ fn library_routines(
     .collect()
 }
 
-/// The verdict of the routine at `addr` (see `library_routines`).
+/// The verdict for the library symbol `known` (see `library_routines`).
 fn library_routine(
     image: &Image,
     env: &CEnv,
     opts: &Options,
     copts: &crate::c::Options,
-    addr: u32,
+    known: &crate::image::Symbol,
     kept: Option<&crate::cache::Qualified>,
 ) -> Option<FuncOutcome> {
     let start = Instant::now();
     let division_deadline = opts.deadline_for(start);
-    let known = image.func_at(addr)?;
     let name = known.name.as_str();
     // (The run-time ABI's floating-point routines take their arguments by the base standard,
     // in the core registers, whatever the program's (RTABI 3.1.1): on a hard-float image the
