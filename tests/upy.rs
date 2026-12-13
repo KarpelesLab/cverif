@@ -792,6 +792,20 @@ fn pinned_scratch_register_index() {
         "{}",
         describe(&r)
     );
+
+    // The blind sample can exceed the step limit before it reaches
+    // the return. Guided sampling can still find a loop cut whose
+    // base and step fit the same limit.
+    let mut short = opts();
+    short.limits.max_steps = 50;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], short.clone());
+    assert_eq!(*status(&r, "copy_words"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-O2", "MUTANT=1"), &[file], short);
+    assert!(
+        matches!(status(&r, "copy_words"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
 }
 
 /// Decode the argument counts, then keep the loop index bounded by their
@@ -982,6 +996,41 @@ fn record_arms() {
     for mutant in ["CHANGE=1", "CHANGE=2"] {
         let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
         assert!(matches!(status(&r, "scan"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// GCC enters both inlined digit scans at the body but branches back to
+/// the digit test. Check the recurrence and the value sent after the scans.
+#[test]
+fn record_numbers() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "record_numbers.c";
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], budget());
+    assert_eq!(*status(&r, "records"), Status::Proved, "{}", describe(&r));
+    for mutant in ["CHANGE=1", "CHANGE=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], budget());
+        assert!(matches!(status(&r, "records"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// GCC duplicates the result test at two call returns. Each path
+/// from the earlier call to take must be checked, even after 400
+/// alternatives. Disable merging to exercise the join proof directly.
+#[test]
+fn return_joins() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "return_joins.c";
+    let mut opts = budget();
+    opts.merge = false;
+    let r = check(&GCC_M4.compile(file, "-O2"), &[file], opts.clone());
+    assert_eq!(*status(&r, "records"), Status::Proved, "{}", describe(&r));
+    for mutant in ["CHANGE=1", "CHANGE=2"] {
+        let r = check(&GCC_M4.compile_with(file, "-O2", mutant), &[file], opts.clone());
+        assert!(matches!(status(&r, "records"), Status::Mismatch(_)), "{}", describe(&r));
     }
 }
 

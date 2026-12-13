@@ -3054,7 +3054,12 @@ fn explore_paths(
                         }
                         // (only this search's allowance gone: what it found is used, and the
                         // search goes on from this path the next time)
-                        if why != "work limit" || ctx.work() > whole {
+                        // A step limit is local to this path. Stop the blind
+                        // search without replaying it, but still try directed
+                        // samples. Only the subsequent proof checks the paths.
+                        if why == "step limit" {
+                            at.over = true;
+                        } else if why != "work limit" || ctx.work() > whole {
                             out = Err(why);
                             at.over = true;
                         }
@@ -9854,7 +9859,10 @@ impl Lazy {
                 .find(|&a| a > pc && a - pc <= 16)
                 .filter(|_| ex.back.contains(&pc))
         };
-        let entering = if chains.dispatch && cut_chain(block) != 0 && original.block == l.head {
+        let entering = if cut_chain(block) != 0
+            && original.block == l.head
+            && (chains.dispatch || l.cands.first() == Some(&l.head))
+        {
             body_pc(original.pc)
                 .filter(|&pc| same_calls(&ex, l.head, pc) && !taken(l.head, pc))
                 .map(|pc| Pair { pc, ..original })

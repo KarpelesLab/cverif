@@ -96,7 +96,12 @@ fn calls_followed(p: &Program, e: &Expr, opaque: &[bool]) -> bool {
 /// source follows, and the blocks a loop's head leads into (where a loop whose test the
 /// compiler moved to its end has its head in the binary).  In the order of a depth-first
 /// traversal from the entry, which is the order paths reach them in.
-fn join_points(p: &Program, body: &Body, opaque: &[bool]) -> Vec<usize> {
+fn join_points(
+    p: &Program,
+    body: &Body,
+    opaque: &[bool],
+    inside: Option<&HashSet<usize>>,
+) -> (Vec<usize>, HashSet<usize>) {
     use crate::c::ast::OpKind;
     let n = body.blocks.len();
     let succ: Vec<Vec<usize>> = body.blocks.iter().map(|b| successors(&b.term)).collect();
@@ -128,11 +133,21 @@ fn join_points(p: &Program, body: &Body, opaque: &[bool]) -> Vec<usize> {
     }
     let heads: HashSet<usize> = c_loops(body).iter().flat_map(|l| l.cands.iter().copied()).collect();
     let mut out = Vec::new();
+    let mut before_test = HashSet::new();
     for &b in post.iter().rev() {
         if b != 0 && (preds[b] >= 2 || heads.contains(&b)) {
             out.push(point(b, 0));
         }
         let ops = &body.blocks[b].ops;
+        // When retrying a large loop, its inner tests can themselves
+        // call inlined code. Sample the return from the last call
+        // before such a test as another place to split the work.
+        let guard = inside.is_some_and(|bs| bs.contains(&b))
+            && matches!(&body.blocks[b].term, Term::Br(e, ..) if calls_followed(p, e, opaque));
+        let mut last_call = None;
+        fn has_call(e: &Expr) -> bool {
+            matches!(e.kind, EK::Call(..)) || e.children().into_iter().any(has_call)
+        }
         for (i, op) in ops.iter().enumerate() {
             let calls = match &op.kind {
                 OpKind::Eval(e) => calls_followed(p, e, opaque),
@@ -140,10 +155,22 @@ fn join_points(p: &Program, body: &Body, opaque: &[bool]) -> Vec<usize> {
             };
             if calls {
                 out.push(point(b, i + 1));
+                last_call = None;
+            } else if guard
+                && match &op.kind {
+                    OpKind::Eval(e) => has_call(e),
+                    OpKind::Init { items, .. } => items.iter().any(|x| has_call(&x.1)),
+                }
+            {
+                last_call = Some(point(b, i + 1));
             }
         }
+        if let Some(s) = last_call {
+            before_test.insert(s);
+            out.push(s);
+        }
     }
-    out
+    (out, before_test)
 }
 
 /// Locals of the function that the analyses below follow: scalars of at most a word whose
@@ -459,6 +486,18 @@ fn machine_points(image: &Image, range: Code) -> (Vec<u32>, HashSet<u32>) {
         seen.into_iter().filter(|&a| !flags_live(image, a, range)).collect(),
         back,
     )
+}
+
+/// Immediately after an ordinary Thumb call.
+fn after_call(image: &Image, pc: u32) -> bool {
+    use crate::thumb::decode::{Op, decode};
+    [2, 4].into_iter().any(|n| {
+        let a = pc.wrapping_sub(n);
+        image
+            .read(a, n)
+            .and_then(|b| decode(b, a, false))
+            .is_some_and(|ins| u32::from(ins.len) == n && matches!(ins.op, Op::Bl { .. } | Op::Blx { .. }))
+    })
 }
 
 /// Whether the instructions from `a` on may read a condition flag before setting it (followed
@@ -1048,6 +1087,8 @@ fn sample(
 
 /// What the pairing needs to know of the source's locals.
 struct Locals {
+    /// Calls preceding a test that itself calls into inlined code.
+    before_test: HashSet<usize>,
     /// Live at each candidate point (`live_at`).
     live: HashMap<usize, BTreeSet<u32>>,
     plain: Vec<bool>,
@@ -1487,6 +1528,25 @@ fn pairs(
             let rotated_entry =
                 info.body_entries.contains(&point_parts(s).0) && chosen.iter().any(|(pc, _)| back.contains(pc));
             ranked.push((!rotated_entry, s, chosen));
+        }
+    }
+    // In a large conditional arm, try splitting the work between calls.
+    // A join reached at different returns is a good landmark even when
+    // samples through the arm are scarce. Prefer those copies together
+    // over earlier joins that happen to match one of the returns.
+    if !info.before_test.is_empty() {
+        let entries = |s: usize, addrs: &Addresses| {
+            (info.before_test.contains(&s) || (addrs.len() > 1 && point_parts(s).1 == 0 && !info.heads.contains(&s)))
+                && addrs.iter().all(|(a, _)| after_call(job.image, *a))
+        };
+        if ranked
+            .iter()
+            .any(|(_, s, a)| info.before_test.contains(s) && entries(*s, a))
+            && ranked.iter().any(|(_, s, a)| a.len() > 1 && entries(*s, a))
+        {
+            ranked.retain(|(_, s, a)| entries(*s, a));
+        } else {
+            ranked.retain(|(_, s, _)| !info.before_test.contains(s));
         }
     }
     // One point per address, and the order of arrivals the same on both sides on every path.
@@ -2049,7 +2109,7 @@ pub(super) fn join_cuts(
         .ok_or_else(|| Failure::new("no-join", "the function has no body", 0))?;
     let range = context.range;
     let loops = c_loops(body);
-    let c_pts = join_points(job.prog, body, &job.opaque);
+    let (c_pts, before_test) = join_points(job.prog, body, &job.opaque, inside);
     if c_pts.is_empty() {
         return Err(Failure::new("no-join", "no point of the source where paths join", 0));
     }
@@ -2068,6 +2128,7 @@ pub(super) fn join_cuts(
     let plain = plain_locals(job.prog, f, body);
     let defs = definitions(job.prog, f, body, &plain);
     let info = Locals {
+        before_test,
         nested: !context.enclosing.is_empty(),
         live: live_at(body, &c_pts),
         plain,
@@ -2467,6 +2528,11 @@ fn attempt_dirty(
             exprs.extend(cuts[j].facts.iter().cloned());
             exprs.extend(cuts[j].assumed.iter().map(|(e, w)| (e.clone(), *w, inner)));
         }
+        // A call can separate two long chains of decisions without
+        // an intermediate join. Keep exploring a segment resumed there
+        // while the paths are cheap, under the same work and time limits.
+        let segment_work = ctx.work();
+        let resumed = start.is_some_and(|j| after_call(job.image, cuts[j].m_pc));
         let mut res = SegResult::default();
         ctx.decisions.clear();
         ctx.limits.max_depth = 40;
@@ -2603,7 +2669,9 @@ fn attempt_dirty(
                 }
                 Err(e) => return Err(e),
             }
-            if res.paths > MAX_SEGMENT_PATHS {
+            if res.paths > MAX_SEGMENT_PATHS
+                && (!resumed || res.paths > 8 * MAX_SEGMENT_PATHS || ctx.work().saturating_sub(segment_work) > 40_000)
+            {
                 if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                     eprintln!(
                         "join segment from {:?}: more than {MAX_SEGMENT_PATHS} paths",
