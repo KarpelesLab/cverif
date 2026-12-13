@@ -1396,6 +1396,13 @@ recursion](#loops-and-recursion)) with cut points that need not be loop heads:
 - each segment from a cut point starts from an arbitrary state satisfying its
   relation.
 
+To find a join after a `switch`, cverif follows the targets of PC-relative
+Thumb table branches (`TBB` and `TBH`). It also recognises an `ADR` followed
+by an indexed load into the program counter from a read-only table of Thumb
+addresses. The image's data ranges bound the search for those addresses.
+The targets only suggest where to cut. The proof still executes the table
+lookup and must show that each arm reaches the matching source statement.
+
 The relation is guessed from paths sampled through the function and checked,
 never assumed: a candidate that some arrival does not prove is dropped, and
 the segments that started from a state the dropped candidate constrained are

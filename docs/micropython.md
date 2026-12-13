@@ -25,15 +25,15 @@ CVERIF_MICROPYTHON=/tmp/upy-os/micropython \
 
 ## GCC on Cortex-M4
 
-These runs used cverif `6c520c9d`, GCC 16.2.1 and four verification jobs. The port builds
-with `-Os` by default. The work limit applies to each function. Times cover
-cverif alone and vary with system load.
+These runs used cverif `2fe681f9`, GCC 16.2.1 and four verification jobs.
+The port builds with `-Os` by default. The work limit applies to each
+function. Times cover cverif alone and vary with system load.
 
 | Build | Work limit | Functions | Proved | Bounded | Binary coverage | Source coverage | Time | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 21 s | 1.3 GiB |
-| `-O2` | 30,000 | 602 | 580 | 22 | 84.0% | 83.4% | 91 s | 1.7 GiB |
-| `-Os` | 500,000 (default) | 643 | 639 | 4 | 92.8% | 91.3% | 308 s | 3.1 GiB |
+| `-Os` | 30,000 | 643 | 636 | 7 | 90.0% | 87.8% | 24 s | 1.2 GiB |
+| `-O2` | 30,000 | 602 | 580 | 22 | 84.0% | 83.3% | 135 s | 1.8 GiB |
+| `-Os` | 500,000 (default) | 643 | 640 | 3 | 97.0% | 96.3% | 352 s | 2.8 GiB |
 
 All runs parsed every source file, compared 223 initialised objects without
 a difference, and reported zero `MISMATCH`, `INCONCLUSIVE` or `UNSUPPORTED`
@@ -61,11 +61,11 @@ groups are excluded from source coverage. The proofs cover the
 [assembly](assembly.md) in `nlr_push`, `nlr_jump` and the reset handler,
 as well as GCC's individual `.isra` and `.constprop` clones.
 
-With the default work limit, cverif also proves `mp_lexer_to_next`,
-`mp_call_method_n_kw_var` and `mp_obj_str_format_helper`. The interpreter
-and `mp_compile` hit the path limit. The other two bounded functions,
-`mp_parse` and `mp_setup_code_state`, exhaust their work budgets. Of the
-4,782 bytes still unproved, 2,846 belong to the interpreter.
+With the default work limit, cverif also proves `mp_execute_bytecode`,
+`mp_lexer_to_next`, `mp_call_method_n_kw_var` and `mp_obj_str_format_helper`.
+Three functions remain `BOUNDED`. The compiler (`mp_compile`) reaches the
+path limit. The parser (`mp_parse`) and `mp_setup_code_state` exhaust their
+work budgets.
 
 ### How callee proofs affect the result
 
@@ -80,9 +80,30 @@ and in the JSON (`modulo`, `unconditional`). At `-Os` and 30,000 work units,
 581 of the 636 proofs depend only on proved functions. The other 55 rely on
 at least one bounded function.
 
+At the default budget, 592 of the 640 proofs depend only on proved
+functions. The other 48 include `mp_execute_bytecode`. Its proof covers
+418 paths and relies on GCC's strict aliasing rule. All 45 direct callees
+are proved. The JSON still reports `"unconditional": false` because the
+import path through `mp_import_name` and `mp_parse_compile_execute` depends
+on `mp_parse` and `mp_compile`.
+
+The proof covers all 566 source points in `py/vm.c`. After excluding six
+bytes of padding, the interpreter's binary coverage is 3,442 of 3,518 bytes.
+The remaining 76 bytes are 19 jump-table entries that all select the
+default arm. A path can establish the target without fixing a unique table
+index. In that case the report leaves the individual entries unproved.
+
+A separate run with `--only mp_execute_bytecode --certify --work-limit 750000`
+proved the same 418 paths. The [independent checker](usage.md#certified-answers)
+validated 3,789 UNSAT answers. Certification increased the work from 407,242
+to 575,686 units, so the certified run at the default limit was `BOUNDED`.
+The isolated run checks the interpreter alone. The callee results above
+come from the full firmware run.
+
 [Cutting proofs where paths join](how-it-works.md#cutting-a-function-where-its-paths-join)
-makes a large difference to callers. With `--no-joins` the same run proves
-631 functions, of which only 235 depend exclusively on proved functions.
+makes a large difference to callers. At `-Os` and 30,000 work units,
+`--no-joins` leaves 631 functions proved, of which only 235 depend
+exclusively on proved functions.
 The five extra proofs with joins include `gc_alloc`, which many callers rely
 on through `m_malloc`. Separately, turning off
 [conditional merging](how-it-works.md#conditionals-that-join-again) with
