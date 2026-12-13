@@ -7737,6 +7737,40 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             }
         }
     }
+    // A field left indeterminate on the sampled path may first
+    // receive a value on another path, e.g. from a call. Try a
+    // single unused frame cell that now holds exactly that value.
+    // Restart the round to check the relation at all arrivals.
+    for &(which, before, after) in &lost {
+        let VRef::C(j) = which else { continue };
+        let Place::Mem { base, .. } = cut.c_locs[j].place else {
+            continue;
+        };
+        if !never_written(ctx, cut.c_locs[j].place, before)
+            || cut.exposed.iter().any(|e| e.base == base)
+            || ctx.tm.as_const(after).is_some()
+            || ctx.mentions_uninit(after)
+            || cut.m_locs.iter().any(|l| l.cands.iter().any(|c| cand_reads(c, j)))
+        {
+            continue;
+        }
+        if let Some(i) = mvals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                let Place::Mem { base, off, .. } = cut.m_locs[i].place else {
+                    return None;
+                };
+                (base == sp0 && v == after && (0..cut.m_locs[i].cands.len()).all(|k| cut.fail_m.contains(&(i, k))))
+                    .then_some((off, i))
+            })
+            .min()
+            .map(|(_, i)| i)
+        {
+            cut.m_locs[i].cands.push(Cand::Rel(j, View::Same));
+            cut.grew = true;
+        }
+    }
     // A source location that is 0 or 1 and is the low bit of a machine location that does
     // not hold it otherwise: guessed at the arrival that refutes the plain relation, and
     // checked from this arrival on like every location that grows the relation (the round is

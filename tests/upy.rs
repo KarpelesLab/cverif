@@ -1197,6 +1197,26 @@ fn many_cheap_entry_paths() {
     assert!(matches!(status(&r, "process"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+/// The first loop path leaves a field indeterminate. A later path
+/// initializes it in a helper, and GCC keeps it in a spill slot.
+#[test]
+fn late_spill() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "late_spill.c";
+    let original = GCC_M4.compile(file, "-O2");
+    let r = check(&original, &[file], budget());
+    assert_eq!(*status(&r, "record_last"), Status::Proved, "{}", describe(&r));
+    let changed = GCC_M4.compile_with(file, "-O2", "MUTANT=1");
+    let r = check(&changed, &[file], budget());
+    assert!(
+        matches!(status(&r, "record_last"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// A pointer dereferenced before a loop is not null at its head, which the compiler relies
 /// on inside it (an inline helper's test for null dropped); one only tested inside the loop
 /// is not, and a binary that stops testing it after some rounds is not proved.
