@@ -811,7 +811,8 @@ fn coverage_of_absolute_table_with_shared_targets() {
     use cverif::verify::ByteState;
 
     const BASE: u32 = 0x10000;
-    for mutant in [false, true] {
+    // The data marker can include the alignment halfword before the table.
+    for (start, mutant) in [(12, false), (10, false), (12, true)] {
         let second = if mutant { 0x001d } else { 0x0021 };
         let words = [
             0x2802, 0xd80b, // cmp r0, #2; bhi default
@@ -824,7 +825,7 @@ fn coverage_of_absolute_table_with_shared_targets() {
         let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
         let mut image = Image::from_raw(&bytes, BASE, "00010000 T f").unwrap();
         image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
-        image.data_ranges.push((BASE + 12, BASE + 28));
+        image.data_ranges.push((BASE + start, BASE + 28));
         let src = "unsigned f(unsigned x) { if (x > 2) return 0; return 7; }";
         let prog = cverif::c::parse_text("table.c", src, &cverif::c::Options::for_image(&image)).unwrap();
         let report = verify(&prog, &image, &Options::default());

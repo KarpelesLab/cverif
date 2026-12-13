@@ -3781,7 +3781,8 @@ impl Machine {
         let Some(base) = ctx.tm.as_const(self.regs[rn as usize]).map(|v| v as u32) else {
             return;
         };
-        let Some(&(_, end)) = image.data_ranges.iter().find(|&&(lo, _)| lo == base) else {
+        // The same data marker can also cover literals or alignment before the table.
+        let Some(&(_, end)) = image.data_ranges.iter().find(|&&(lo, hi)| lo <= base && base < hi) else {
             return;
         };
         let outer = ctx.guard();
@@ -3797,6 +3798,7 @@ impl Machine {
                 cov: Vec::new(),
                 insns: Vec::new(),
                 data: vec![(at, 4)],
+                table_entry: true,
             });
         }
     }
@@ -5267,6 +5269,7 @@ impl Machine {
                 cov: Vec::new(),
                 insns,
                 data,
+                table_entry: false,
             });
         }
         for l in a.leaders {

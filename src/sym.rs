@@ -220,8 +220,7 @@ impl Default for Limits {
 }
 
 /// What one arm of a merged region or one possible jump-table read covered.
-/// It counts as verified only if the path it is
-/// part of is proved and some input of that path takes the arm (see `Ctx::feasible_arms`).
+/// See `Ctx::feasible_arms` for how coverage is checked on the completed path.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Arm {
@@ -232,6 +231,9 @@ pub struct Arm {
     /// Instructions and literal data of the binary: (address, length).
     pub insns: Vec<(u32, u8)>,
     pub data: Vec<(u32, u8)>,
+    /// An individual table entry needs a witness even if the branch target
+    /// is known. A merged conditional load can also cover just data.
+    pub(crate) table_entry: bool,
 }
 
 /// Most places the arms of a merged region may store to.
@@ -2471,7 +2473,7 @@ impl Ctx {
                 Ok(()) => {}
                 // A symbolic table read has no branch of its own. Require
                 // a witness before counting an individual entry.
-                Err(None) if a.insns.is_empty() && a.cov.is_empty() && !a.data.is_empty() => {}
+                Err(None) if a.table_entry => {}
                 Err(w) => {
                     // (Taken by some input, or the prover cannot say: counted, as a
                     // branch it cannot decide is followed.)

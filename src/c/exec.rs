@@ -11801,6 +11801,7 @@ impl<'a> CExec<'a> {
                             cov,
                             insns: Vec::new(),
                             data: Vec::new(),
+                            table_entry: false,
                         });
                     }
                     ctx.arm_commit(cond, ua);
