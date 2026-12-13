@@ -1991,6 +1991,18 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
     if p.is_float(e.ty) {
         return None;
     }
+    let load = |ctx: &mut Ctx, a: T, size: u8| {
+        // An expression elsewhere in the function can dereference a local
+        // not initialized yet at this cut. Skip that candidate before the
+        // symbolic load explores every possible alias of the pointer.
+        if ctx.mentions_uninit(a) {
+            return None;
+        }
+        let env = job.env;
+        let epoch = mem.epoch;
+        let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        Some(ctx.mem_read(mem, a, size, &mut init))
+    };
     match &e.kind {
         EK::Const(c) => Some(ctx.tm.konst(p.bits(e.ty), *c)),
         EK::Addr(x) => addr(ctx, job, sc, mem, x),
@@ -2003,10 +2015,7 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
             }
             let a = addr(ctx, job, sc, mem, b)?;
             let a = ctx.tm.add_const(a, *off as u64);
-            let env = job.env;
-            let epoch = mem.epoch;
-            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
-            let unit = ctx.mem_read(mem, a, n as u8, &mut init);
+            let unit = load(ctx, a, n as u8)?;
             let f = ctx.tm.extract(unit, *bit, *w);
             Some(ctx.tm.resize(f, p.bits(e.ty), p.is_signed(e.ty)))
         }
@@ -2016,10 +2025,7 @@ fn value_of(ctx: &mut Ctx, job: &Job, sc: &Frame, mem: &Mem, e: &Expr) -> Option
             }
             let size = p.size_of(e.ty).filter(|s| matches!(s, 1 | 2 | 4))?;
             let a = addr(ctx, job, sc, mem, x)?;
-            let env = job.env;
-            let epoch = mem.epoch;
-            let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
-            Some(ctx.mem_read(mem, a, size as u8, &mut init))
+            load(ctx, a, size as u8)
         }
         EK::Cast(x) => {
             if p.is_float(x.ty) || !p.is_scalar(e.ty) || !p.is_scalar(x.ty) || matches!(p.ty(e.ty), Type::Bool) {
@@ -4522,17 +4528,26 @@ fn build_cut_in(
         // in the first byte. GCC can sign-extend that bit into a scratch register
         // (sbfx), while the source branches to choose the initial constant. Try
         // relating a changing accumulator at both arrivals on the explored path.
+        // Also try an index that starts at zero and moves by the same constant
+        // as the register. GCC can reuse a status word the path tested for zero.
+        // Keep the direct equality even if the offset inferred from that word
+        // will be refuted on a later iteration.
         if !related
             && !steady
             && matches!(l.place, Place::Reg(0..=12))
-            && let Node::SExt(bit) = *ctx.tm.node(mv1[i])
-            && ctx.tm.width(bit) == 1
+            && ctx.tm.as_const(mv1[i]).is_none()
             && let (Some(c2), Some(m2)) = (&cv2, &mv2)
         {
             for (j, &c) in cv1.iter().enumerate() {
                 if ctx.tm.width(c) == w
                     && matches!(ctx.tm.as_const(c), Some(0 | 0xffff_ffff))
                     && c2[j] != c
+                    && (matches!(ctx.tm.node(mv1[i]), Node::SExt(bit) if ctx.tm.width(*bit) == 1)
+                        || (ctx.tm.as_const(c) == Some(0)
+                            && ctx
+                                .tm
+                                .const_diff(c2[j], c)
+                                .is_some_and(|d| ctx.tm.const_diff(m2[i], mv1[i]) == Some(d))))
                     && !ctx.mentions_uninit(c2[j])
                     && pin_asks < 32
                 {

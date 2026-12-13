@@ -423,6 +423,29 @@ fn rotated_loop_with_stack_bound() {
     );
 }
 
+/// Ignore candidate loads through a pointer initialized after the loop.
+#[test]
+fn later_pointer() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "later_pointer.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 10_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "sum_then_pair"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(
+        matches!(status(&r, "sum_then_pair"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// The path fixes the initial accumulator to zero or minus one. GCC can use
 /// a signed bit-field extract, avoiding a branch before the loop.
 #[test]
@@ -442,6 +465,29 @@ fn signed_digit_accumulator() {
         let r = check(&GCC_M4.compile_with(file, level, "MUTANT=1"), &[file], opts());
         assert!(matches!(status(&r, "decode"), Status::Mismatch(_)), "{}", describe(&r));
     }
+}
+
+/// A register the entry test pins to zero becomes the loop counter.
+#[test]
+fn pinned_scratch_register_index() {
+    if !GCC_M4.available() {
+        return;
+    }
+    let file = "pinned_index.c";
+    let opts = || {
+        let mut opts = budget();
+        opts.joins = false;
+        opts.work_limit = 8_000;
+        opts
+    };
+    let r = check(&GCC_M4.compile(file, "-Os"), &[file], opts());
+    assert_eq!(*status(&r, "copy_words"), Status::Proved, "{}", describe(&r));
+    let r = check(&GCC_M4.compile_with(file, "-Os", "MUTANT=1"), &[file], opts());
+    assert!(
+        matches!(status(&r, "copy_words"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
 }
 
 /// Decode the argument counts, then keep the loop index bounded by their
