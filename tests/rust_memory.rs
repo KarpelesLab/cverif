@@ -1011,3 +1011,77 @@ fn zip_exact_chunks_drops_the_remainder_at_opposite_ends() {
     let altered = src.replace("rchunks_exact(2)", "chunks_exact(2).rev()");
     assert!(matches!(raw(&altered, code), Status::Mismatch(_)));
 }
+
+#[test]
+fn thumb_range_adapters() {
+    thumb_fixture("rust_range.rs", |level, src, image, r| {
+        let cases = [
+            ("reverse_indices", "(0..4).rev()", "(0..3).rev()"),
+            ("reverse_signed", "(-3i8..=2)", "(-3i8..=1)"),
+            ("reverse_chars", r"'\u{e001}'", r"'\u{e000}'"),
+            ("range_take", "a.len()).rev().take(2)", "a.len()).rev().take(1)"),
+            ("enumerate_signed", "(-2i16..3)", "(-2i16..2)"),
+            ("zip_range", "3u32..6", "2u32..5"),
+            ("zip_indices", "5u32..10", "5u32..9"),
+            ("reverse_wide", "fffcu64..=u64::MAX", "fffdu64..=u64::MAX"),
+            (
+                "short_dynamic",
+                "(low..high).rev().take(3)",
+                "(low..high).rev().take(2)",
+            ),
+        ];
+        let mut altered = src.to_owned();
+        for f in &r.funcs {
+            if f.status != Status::Proved {
+                eprintln!("{}: {:?}", f.name, f.status);
+            }
+        }
+        for (name, from, to) in cases {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{name} at {level}");
+            assert!(altered.contains(from));
+            altered = altered.replace(from, to);
+        }
+        let p = cverif::rust::parse_text("rust_range.rs", &altered).unwrap();
+        let r = verify(&p, image, &Options::default());
+        for (name, _, _) in cases {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{name} at {level}: {:?}",
+                f.status
+            );
+        }
+    });
+}
+
+#[test]
+fn range_adapter_bounds_are_evaluated_once_and_must_fit() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f()->usize {
+            let mut n = 0usize;
+            let mut x = 0usize;
+            for i in (bump(&mut n)..=bump(&mut n)).rev().take(bump(&mut n)) {
+                x = x * 10 + i;
+            }
+            x + n
+        }
+    "#;
+    let code = &[24, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace(".rev()", ""), code), Status::Mismatch(_)));
+    let shadowed = format!("use crate::other::Trait; {src}");
+    assert!(matches!(raw(&shadowed, code), Status::Unsupported(_)));
+    for range in [
+        "0u32..=u32::MAX",
+        "i32::MIN..=i32::MAX",
+        "0u64..u64::MAX",
+        "i64::MIN..=i64::MAX",
+    ] {
+        let source = format!("#[no_mangle] fn f()->u32 {{ for _ in ({range}).rev() {{ return 1; }} 24 }}");
+        assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{range}");
+    }
+    let empty = "#[no_mangle] fn f()->u32 { for _ in (1u32..=0).rev() { return 1; } 24 }";
+    assert_eq!(raw(empty, code), Status::Proved);
+}

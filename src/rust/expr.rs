@@ -181,6 +181,9 @@ impl<'a> Parser<'_, 'a> {
                     EK::Load(place)
                 }
                 EK::Prev if !wide => EK::Prev,
+                // A range adapter over small integer literals can defer
+                // the cast from its unsigned ordinal to the loop item type.
+                EK::Cast(v) if v.ty == UINT && integer(ty) => EK::Cast(v),
                 EK::Const(n) if wide => return Ok(self.wide_constant(x.loc, ty, n.into())),
                 EK::Compound { items, .. } if wide => return Ok(self.aggregate(x.loc, ty, items)),
                 EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),

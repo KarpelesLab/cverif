@@ -342,7 +342,10 @@ requirements.
   crate, use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
   A `for` loop can iterate over half-open and inclusive ranges such as
-  `0..n` and `1..=n`. Arrays and borrowed slices support direct iteration,
+  `0..n` and `1..=n`. Integer and character ranges support adapters
+  such as `(0..a.len()).rev()` when their length provably fits in a
+  32-bit `usize`. Range adapters may need an explicit type for the
+  bounds. Arrays and borrowed slices support direct iteration,
   `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
   `windows` yields overlapping slices. `chunks` and `rchunks` divide a
   slice from either end, including the final partial group. Their

@@ -1,6 +1,7 @@
 //! Array and slice iteration in for loops.
 
 mod groups;
+mod range;
 
 use super::expr::expr;
 use super::*;
@@ -69,6 +70,7 @@ pub(super) struct Collection {
 
 enum Item {
     Value,
+    Range(TypeId),
     Reference,
     Slice(groups::Kind, Expr),
 }
@@ -87,6 +89,9 @@ impl Collection {
     fn element(&self, parser: &mut Parser<'_, '_>, index: Expr, by_ref: bool) -> Result<Expr> {
         if by_ref && !matches!(self.item, Item::Reference) {
             return Err("expected a reference item in Rust loop".into());
+        }
+        if let Item::Range(ty) = self.item {
+            return Ok(range::element(self.source.clone(), index, ty));
         }
         if let Item::Slice(kind, width) = &self.item {
             return kind.view(parser, self.source.clone(), index, width.clone());
@@ -199,14 +204,7 @@ impl<'a> Parser<'_, 'a> {
         })
     }
 
-    /// Evaluate the source and every adapter argument once, in order,
-    /// before introducing either of the loop's pattern bindings.
-    pub(super) fn iterator(
-        &mut self,
-        mut src: Cursor<'a>,
-        setup: &mut Vec<Stmt>,
-        allow_pair: bool,
-    ) -> Result<Collection> {
+    fn array_source(&mut self, mut src: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<(Expr, Item, Expr, Cursor<'a>)> {
         let mut suffix = src;
         while !suffix.t.is_empty() {
             if let [dot, name, open, ..] = suffix.t
@@ -262,8 +260,8 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected an array, slice or integer range".into());
         }
         let source = self.iter_binding(setup, "<iterator>", value);
-        let (base, mut hi) = self.array_parts(source.clone())?;
-        let mut item = if let Some((kind, mut args)) = groups {
+        let (_, mut hi) = self.array_parts(source.clone())?;
+        let item = if let Some((kind, mut args)) = groups {
             let width = self.value(&mut args, Some(UINT))?;
             args.eat(",");
             args.done()?;
@@ -276,6 +274,16 @@ impl<'a> Parser<'_, 'a> {
             Item::Reference
         } else {
             Item::Value
+        };
+        Ok((source, item, hi, suffix))
+    }
+
+    /// Evaluate the source and every adapter argument once, in order,
+    /// before introducing either of the loop's pattern bindings.
+    pub(super) fn iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>, allow_pair: bool) -> Result<Collection> {
+        let (source, mut item, hi, mut suffix) = match self.range_source(src, setup)? {
+            Some((lo, ty, hi, suffix)) => (lo, Item::Range(ty), hi, suffix),
+            None => self.array_source(src, setup)?,
         };
         let lo = expr(source.loc, UINT, EK::Const(0));
         let mut span = Span {
@@ -310,6 +318,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 "copied" | "cloned" if matches!(item, Item::Reference) && pair.is_none() => {
                     if name == "cloned" {
+                        let (base, _) = self.array_parts(source.clone())?;
                         self.check_clone(self.prog.pointee(base.ty).unwrap())?;
                     }
                     item = Item::Value;
