@@ -147,6 +147,7 @@ const BASES: &[(&str, bool)] = &[
     ("ubfx", false),
     ("sbfx", false),
     ("umlal", false),
+    ("umaal", false),
     ("smull", false),
     ("smlal", false),
     ("ldrsb", false),
@@ -914,7 +915,7 @@ impl Parser {
                 rm: r(2)?,
                 ra: r(3)?,
             }),
-            "umull" | "umlal" | "smull" | "smlal" if a.len() != 4 => bad("operands"),
+            "umull" | "umlal" | "smull" | "smlal" | "umaal" if a.len() != 4 => bad("operands"),
             "ubfx" | "sbfx" | "bfi" if a.len() != 4 => bad("operands"),
             "bfc" if a.len() != 3 => bad("operands"),
             "ubfx" | "sbfx" | "bfi" | "bfc" => {
@@ -941,6 +942,12 @@ impl Parser {
                     },
                 })
             }
+            "umaal" => plain(Op::Umaal {
+                rdlo: r(0)?,
+                rdhi: r(1)?,
+                rn: r(2)?,
+                rm: r(3)?,
+            }),
             "umull" | "umlal" | "smull" | "smlal" => plain(Op::MulLong {
                 signed: base.starts_with('s'),
                 accumulate: base.ends_with("al"),

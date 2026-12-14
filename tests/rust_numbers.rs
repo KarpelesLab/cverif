@@ -2754,3 +2754,49 @@ fn nonzero_callbacks_require_a_known_owner_and_matching_argument() {
         assert!(matches!(status, Status::Unsupported(_)), "{changed}: {status:?}");
     }
 }
+
+#[test]
+fn rustc_unsigned_carry_chains() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn carry(a:u8,b:u8,c:bool)->u16 {
+            let (v,k) = a.carrying_add(b,c);
+            v as u16 | (k as u16) << 8
+        }
+        #[unsafe(no_mangle)] pub fn borrow(a:u16,b:u16,c:bool)->u32 {
+            let (v,k) = a.borrowing_sub(b,c);
+            v as u32 | (k as u32) << 16
+        }
+        #[unsafe(no_mangle)] pub fn chain(a:u32,b:u32,c:u32,d:u32)->(u32,u32) {
+            let (lo,k)=a.carrying_add(b,false);
+            let (hi,_) = c.carrying_add(d,k);
+            (lo,hi)
+        }
+        #[unsafe(no_mangle)] pub fn mac(a:u32,b:u32,c:u32,d:u32)->(u32,u32) {
+            a.carrying_mul_add(b,c,d)
+        }
+        #[unsafe(no_mangle)] pub fn narrow(a:u16,b:u16,c:u16)->(u16,u16) {
+            u16::carrying_mul(a,b,c)
+        }
+        #[unsafe(no_mangle)] pub fn wide(a:u64,b:u64,c:bool)->bool {
+            a.borrowing_sub(b,c).1
+        }
+        #[unsafe(no_mangle)] pub fn order(mut x:u32)->(u32,u32) {
+            x.carrying_mul({ x ^= 5; x },{ x ^= 3; x })
+        }
+    "#;
+    let Some(image) = compile("carrying", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let changed = src
+        .replace("b,c)", "b,!c)")
+        .replace("u16::carrying_mul(a,b,!c)", "u16::carrying_mul(a,b,c ^ 3)")
+        .replace("d,k)", "d,!k)")
+        .replace("mul_add(b,c,d)", "mul_add(b,c,d ^ 1)")
+        .replace("x ^= 3", "x ^= 4");
+    let r = checked(&image, &changed);
+    assert_eq!(r.funcs.len(), 7);
+    for f in &r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}

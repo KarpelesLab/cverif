@@ -649,6 +649,14 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             return self.encode_bytes(a, name == "to_be_bytes");
         }
+        if matches!(ty, UCHAR | USHORT | UINT | ULLONG)
+            && matches!(
+                name,
+                "carrying_add" | "borrowing_sub" | "carrying_mul" | "carrying_mul_add"
+            )
+        {
+            return self.carrying(a, name, args, depth);
+        }
         if float(ty) && name == "clamp" {
             let lo = self.parse_expr(&mut args, 1, depth + 1)?;
             let lo = self.resolve(lo, ty)?;

@@ -3035,14 +3035,9 @@ impl Machine {
                 }
                 self.set(rd, v)
             }
-            Op::MulLong {
-                signed,
-                accumulate,
-                rdlo,
-                rdhi,
-                rn,
-                rm,
-            } => {
+            Op::MulLong { rdlo, rdhi, rn, rm, .. } | Op::Umaal { rdlo, rdhi, rn, rm } => {
+                let signed = matches!(insn.op, Op::MulLong { signed: true, .. });
+                let accumulate = !matches!(insn.op, Op::MulLong { accumulate: false, .. });
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
                 if let Some(ct) = &self.ct {
                     let mut ops = vec![a, b];
@@ -3056,7 +3051,12 @@ impl Machine {
                 let mut p = ctx.tm.mul(a, b);
                 if accumulate {
                     let (lo, hi) = (self.reg(ctx, rdlo), self.reg(ctx, rdhi));
-                    let acc = ctx.tm.concat(hi, lo);
+                    let acc = if matches!(insn.op, Op::Umaal { .. }) {
+                        let (lo, hi) = (ctx.tm.zext(lo, 64), ctx.tm.zext(hi, 64));
+                        ctx.tm.add(lo, hi)
+                    } else {
+                        ctx.tm.concat(hi, lo)
+                    };
                     p = ctx.tm.add(p, acc);
                 }
                 let (lo, hi) = (ctx.tm.extract(p, 0, 32), ctx.tm.extract(p, 32, 32));

@@ -1276,7 +1276,7 @@ fn constant_accesses(image: &Image, start: u32, size: u32) -> (Vec<u32>, Vec<u32
             | Op::Rev16 { rd, .. }
             | Op::Revsh { rd, .. }
             | Op::Sat { rd, .. } => set(&mut regs, rd, None),
-            Op::MulLong { rdlo, rdhi, .. } => {
+            Op::MulLong { rdlo, rdhi, .. } | Op::Umaal { rdlo, rdhi, .. } => {
                 set(&mut regs, rdlo, None);
                 set(&mut regs, rdhi, None);
             }

@@ -492,6 +492,10 @@ requirements.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
+  Unsigned types through 64 bits also support `carrying_add` and
+  `borrowing_sub` with a boolean flag, and `carrying_mul` and
+  `carrying_mul_add` with full-width addends. Multiplication returns
+  the low word first, followed by the high word.
   Calls on integer and floating-point references such as `x.to_be()`
   and `x.to_bits()` can dereference the number when no competing trait
   could supply the method on the reference.

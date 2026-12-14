@@ -331,6 +331,19 @@ fn ours(text: &str, t: Target) -> Result<Vec<Vec<u8>>, String> {
 }
 
 #[test]
+fn umaal_matches_gnu_as() {
+    if !have_as() {
+        return;
+    }
+    let line = "umaal r2, r3, r1, r0";
+    let bytes = gas(line, "cortex-m4", "unified", "umaal").unwrap();
+    assert!(ours(line, Target::V7M).unwrap().contains(&bytes));
+    let insn = decode(&bytes, 0, false).unwrap();
+    assert_eq!(insn.to_string(), line);
+    assert_eq!(cverif::thumb::assembler::regs_of(&insn.op), Some((15, 12)));
+}
+
+#[test]
 fn single_instructions_match_gnu_as() {
     if !have_as() {
         eprintln!("skipping: {AS} not installed");

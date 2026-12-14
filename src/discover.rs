@@ -395,7 +395,7 @@ fn written(op: &Op) -> u16 {
         | Op::Parallel { rd, .. }
         | Op::Sel { rd, .. }
         | Op::Sat { rd, .. } => r(*rd),
-        Op::MulLong { rdlo, rdhi, .. } => r(*rdlo) | r(*rdhi),
+        Op::MulLong { rdlo, rdhi, .. } | Op::Umaal { rdlo, rdhi, .. } => r(*rdlo) | r(*rdhi),
         Op::Load { rt, addr, .. } => r(*rt) | base(addr),
         Op::LoadDual { rt, rt2, addr } => r(*rt) | r(*rt2) | base(addr),
         Op::LoadExcl { rt, .. } => r(*rt),

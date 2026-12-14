@@ -312,6 +312,7 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
             | Op::Mla { .. }
             | Op::Mls { .. }
             | Op::MulLong { .. }
+            | Op::Umaal { .. }
             | Op::Bfc { .. }
             | Op::Bfi { .. }
             | Op::Bfx { .. }

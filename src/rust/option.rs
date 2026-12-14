@@ -152,6 +152,31 @@ impl<'a> Parser<'_, 'a> {
         )
     }
 
+    /// A carry input is a boolean for addition and subtraction, a
+    /// full word for multiplication. Evaluate the entire call once,
+    /// even when only one component of the pair is read.
+    pub(super) fn carrying(&mut self, x: Expr, method: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (loc, ty) = (x.loc, x.ty);
+        let carry = if method.starts_with("carrying_mul") { ty } else { BOOL };
+        let rhs = self.value_at(&mut args, Some(ty), depth + 1)?;
+        args.expect(",")?;
+        let input = self.value_at(&mut args, Some(carry), depth + 1)?;
+        let mut values = vec![x, rhs, input];
+        if method == "carrying_mul_add" {
+            args.expect(",")?;
+            values.push(self.value_at(&mut args, Some(ty), depth + 1)?);
+        }
+        args.eat(",");
+        args.done()?;
+        let (saves, reads): (Vec<_>, Vec<_>) = values.into_iter().map(|x| self.save("<carry operand>", x)).unzip();
+        let mut low = self.builtin(format!("__builtin_rust.low.{method}"), ty, reads.clone());
+        let high = self.builtin(format!("__builtin_rust.high.{method}"), carry, reads);
+        for save in saves.into_iter().rev() {
+            low = then(save, low);
+        }
+        self.tuple(loc, vec![low, high])
+    }
+
     pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
         let (kind, op) = method.split_once('_').ok_or("expected an integer method")?;

@@ -153,8 +153,8 @@ const PLAIN: &[&str] = &[
     "mla", "mls", "movt", "movw", "mrs", "msr", "nop", "pop", "push", "rbit", "rev", "rev16", "revsh", "sbfx", "sdiv",
     "sev", "smlal", "smull", "ssat", "stm", "stmia", "stmea", "stmdb", "stmfd", "str", "strb", "strd", "strh", "subw",
     "svc", "swi", "sxtab", "sxtah", "sxtb", "sxth", "tbb", "tbh", "teq", "tst", "ubfx", "udf", "udiv", "umlal",
-    "umull", "usat", "uxtab", "uxtah", "uxtb", "uxth", "wfe", "wfi", "yield", "ldrex", "strex", "ldrexb", "ldrexh",
-    "strexb", "strexh", "clrex",
+    "umaal", "umull", "usat", "uxtab", "uxtah", "uxtb", "uxth", "wfe", "wfi", "yield", "ldrex", "strex", "ldrexb",
+    "ldrexh", "strexb", "strexh", "clrex",
 ];
 
 fn cond_of(s: &str) -> Option<Cond> {
@@ -1393,7 +1393,7 @@ fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
                 (ra << 12) | (rd << 8) | (((m == "mls") as u32) << 4) | rm,
             ));
         }
-        "smull" | "umull" | "smlal" | "umlal" => {
+        "smull" | "umull" | "smlal" | "umlal" | "umaal" => {
             let (lo_, hi, rn, rm) = (c.reg(0)?, c.reg(1)?, c.reg(2)?, c.reg(3)?);
             let base = match m {
                 "smull" => 0xfb80,
@@ -1401,7 +1401,8 @@ fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
                 "smlal" => 0xfbc0,
                 _ => 0xfbe0,
             };
-            v.push(w(base | rn, (lo_ << 12) | (hi << 8) | rm));
+            let op2 = if m == "umaal" { 0x60 } else { 0 };
+            v.push(w(base | rn, (lo_ << 12) | (hi << 8) | op2 | rm));
         }
         "sdiv" | "udiv" => {
             let rd = c.reg(0)?;
@@ -2652,6 +2653,7 @@ pub fn regs_of(op: &Op) -> Option<(u16, u16)> {
         Op::Mul { rd, rn, rm, .. } => (b(rn) | b(rm), b(rd)),
         Op::Mla { rd, rn, rm, ra } | Op::Mls { rd, rn, rm, ra } => (b(rn) | b(rm) | b(ra), b(rd)),
         Op::MulHalves { rd, rn, rm, ra, .. } => (b(rn) | b(rm) | ra.map_or(0, b), b(rd)),
+        Op::Umaal { rdlo, rdhi, rn, rm } => (b(rn) | b(rm) | b(rdlo) | b(rdhi), b(rdlo) | b(rdhi)),
         Op::MulLong {
             accumulate,
             rdlo,

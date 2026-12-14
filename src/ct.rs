@@ -191,7 +191,9 @@ impl Timing {
             Op::Mul { rd, .. } => rd != 15 && matches!(self, Timing::M3 | Timing::M4),
             // Every multiply takes one cycle on the M4 (tables 3-1 and 3-2).
             Op::Mla { rd, .. } | Op::Mls { rd, .. } | Op::MulHalves { rd, .. } => rd != 15 && self == Timing::M4,
-            Op::MulLong { rdlo, rdhi, .. } => rdlo != 15 && rdhi != 15 && self == Timing::M4,
+            Op::MulLong { rdlo, rdhi, .. } | Op::Umaal { rdlo, rdhi, .. } => {
+                rdlo != 15 && rdhi != 15 && self == Timing::M4
+            }
             _ => false,
         }
     }
@@ -3308,7 +3310,7 @@ impl Checker {
     pub fn variable_latency(&mut self, ctx: &mut Ctx, op: &Op, operands: &[T], at: u32, text: &dyn Fn() -> String) {
         let why = match op {
             Op::Div { .. } => self.spec.timing.div_latency(),
-            Op::MulLong { .. } => self.spec.timing.mul_long_latency(),
+            Op::MulLong { .. } | Op::Umaal { .. } => self.spec.timing.mul_long_latency(),
             _ => None,
         };
         let Some(why) = why else { return };

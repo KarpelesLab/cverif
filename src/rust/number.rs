@@ -284,6 +284,46 @@ fn classify(tm: &mut Terms, name: &str, x: T) -> Option<T> {
     Some(tm.zext(c, 8))
 }
 
+fn carrying(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
+    let &[(x, false), (y, false), (carry, _), ref rest @ ..] = args else {
+        return None;
+    };
+    let w = tm.width(x);
+    match op {
+        "carrying_add" | "borrowing_sub" => {
+            let sub = op == "borrowing_sub";
+            let carry = tm.zext(carry, w);
+            let a = sum(tm, x, y, false, sub);
+            let b = sum(tm, a.value, carry, false, sub);
+            let flag = tm.or(a.overflow, b.overflow);
+            Some((b.value, tm.zext(flag, 8)))
+        }
+        "carrying_mul" | "carrying_mul_add" => {
+            if w <= 32 {
+                let (a, b) = (tm.zext(x, 2 * w), tm.zext(y, 2 * w));
+                let mut result = tm.mul(a, b);
+                for &(word, _) in &args[2..] {
+                    let addend = tm.zext(word, 2 * w);
+                    result = tm.add(result, addend);
+                }
+                return Some((tm.trunc(result, w), tm.extract(result, w, w)));
+            }
+            let mut lo = crate::sym::mul64(tm, x, y);
+            let mut hi = mul_hi(tm, x, y);
+            // Both full-width addends can carry into the high half.
+            // The maximum complete result is (2^w - 1)^2 + 2(2^w - 1).
+            for word in std::iter::once(carry).chain(rest.iter().map(|&(v, _)| v)) {
+                let a = sum(tm, lo, word, false, false);
+                lo = a.value;
+                let one = tm.zext(a.overflow, w);
+                hi = tm.add(hi, one);
+            }
+            Some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> {
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
@@ -295,6 +335,10 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
         return super::character::eval(tm, method, args);
     }
     if let Some((field, op)) = name.split_once('.') {
+        if matches!(field, "low" | "high") {
+            let (lo, hi) = carrying(tm, op, args)?;
+            return Some(if field == "low" { lo } else { hi });
+        }
         let (value, valid) = checked(tm, op, args)?;
         return Some(match field {
             "value" | "wrapped" => value,
@@ -364,6 +408,41 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carry_bits_match_full_width_arithmetic() {
+        let mut tm = Terms::new();
+        for w in [8, 16, 32, 64] {
+            let max = mask(w);
+            let cases = [0, 1, 3, max / 2, max / 2 + 1, max - 1, max];
+            for x in cases {
+                for y in cases {
+                    let word = |v| (tm.konst(w, v), false);
+                    let [a, b, add] = [x, y, max].map(word);
+                    for z in cases {
+                        let c = (tm.konst(w, z), false);
+                        let (lo, hi) = carrying(&mut tm, "carrying_mul_add", &[a, b, c, add]).unwrap();
+                        let n = x as u128 * y as u128 + z as u128 + max as u128;
+                        assert_eq!(tm.as_const(lo), Some(n as u64 & max));
+                        assert_eq!(tm.as_const(hi), Some((n >> w) as u64));
+                    }
+                    for z in [0, 1] {
+                        let c = (tm.konst(8, z), false);
+                        let sum = x as u128 + y as u128 + z as u128;
+                        let diff = x as i128 - y as i128 - z as i128;
+                        for (name, result, flag) in [
+                            ("carrying_add", sum as u64, sum > max as u128),
+                            ("borrowing_sub", diff as u64, diff < 0),
+                        ] {
+                            let (lo, hi) = carrying(&mut tm, name, &[a, b, c]).unwrap();
+                            assert_eq!(tm.as_const(lo), Some(result & max));
+                            assert_eq!(tm.as_const(hi), Some(flag.into()));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn saturation_matches_integer_methods_at_boundaries() {

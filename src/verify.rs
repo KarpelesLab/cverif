@@ -12787,7 +12787,7 @@ fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, 
             | Op::Revsh { rd, .. }
             | Op::Sat { rd, .. }
                 if !pc(rd) => {}
-            Op::MulLong { rdlo, rdhi, .. } if !pc(rdlo) && !pc(rdhi) => {}
+            Op::MulLong { rdlo, rdhi, .. } | Op::Umaal { rdlo, rdhi, .. } if !pc(rdlo) && !pc(rdhi) => {}
             Op::Load { rt, .. } | Op::LoadExcl { rt, .. } | Op::LoadAcq { rt, .. } if !pc(rt) => {}
             Op::LoadDual { rt, rt2, .. } if !pc(rt) && !pc(rt2) => {}
             Op::LoadMulti { regs, .. } if regs & 0x8000 == 0 => {}

@@ -365,6 +365,13 @@ pub enum Op {
         rm: Reg,
         ra: Reg,
     },
+    /// Unsigned product plus two separately zero-extended words.
+    Umaal {
+        rdlo: Reg,
+        rdhi: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// 64-bit multiplies. accumulate=true for UMLAL/SMLAL.
     MulLong {
         signed: bool,
@@ -1735,6 +1742,12 @@ fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
         (2, 0) => long(false, false),
         (4, 0) => long(true, true),
         (6, 0) => long(false, true),
+        (6, 6) if ra != rd && [ra, rd, rn, rm].iter().all(|&r| !matches!(r, 13 | 15)) => Some(Op::Umaal {
+            rdlo: ra,
+            rdhi: rd,
+            rn,
+            rm,
+        }),
         (1, 15) if ra == 15 => Some(Op::Div {
             signed: true,
             rd,
@@ -1747,7 +1760,7 @@ fn decode32_mul(hw1: u32, hw2: u32) -> Option<Op> {
             rn,
             rm,
         }),
-        _ => None, // UMAAL, SMLALxy, ...
+        _ => None, // SMLALxy, ...
     }
 }
 
@@ -1931,6 +1944,7 @@ impl fmt::Display for Op {
                     ),
                 }
             }
+            Op::Umaal { rdlo, rdhi, rn, rm } => write!(f, "umaal {}, {}, {}, {}", R(rdlo), R(rdhi), R(rn), R(rm)),
             Op::MulLong {
                 signed,
                 accumulate,
@@ -2469,6 +2483,10 @@ mod tests {
         );
         assert_eq!(text(&[0xfb01, 0x3012], 0), "mls r0, r1, r2, r3");
         assert_eq!(text(&[0xfbe2, 0x0103], 0), "umlal r0, r1, r2, r3");
+        assert_eq!(text(&[0xfbe2, 0x0163], 0), "umaal r0, r1, r2, r3");
+        for h in [0x0063, 0x0f63, 0x016d] {
+            assert!(decode32_mul(0xfbe2, h).is_none());
+        }
         assert_eq!(text(&[0xfb91, 0xf0f2], 0), "sdiv r0, r1, r2");
         assert_eq!(text(&[0xfb13, 0xf301], 0), "smulbb r3, r3, r1");
         assert_eq!(text(&[0xfb12, 0xf031], 0), "smultt r0, r2, r1");
