@@ -2,6 +2,7 @@
 //! the same typed expressions, control-flow graphs and coverage points as the C
 //! front end. In particular no compiler output stands in for the source.
 
+mod block_expr;
 mod cfg;
 pub(crate) mod character;
 mod closure;
@@ -757,6 +758,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
 }
 
 struct Parser<'p, 'a> {
+    value_depth: usize,
     closures: HashMap<u32, closure::Closure<'a>>,
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
@@ -842,6 +844,7 @@ pub(crate) fn parse_unit(
             Err(why.clone())
         } else {
             let mut parser = Parser {
+                value_depth: 0,
                 closures: HashMap::new(),
                 module: &module,
                 names,

@@ -57,6 +57,17 @@ impl Parser<'_, '_> {
     /// Finish comparison operands that shared an unresolved local type.
     /// Walk only forms built by the Rust parser.
     fn comparisons(&mut self, e: &mut Expr) -> Result<()> {
+        // Block expressions hold their local initializers as assignments.
+        // Their tail or a later assignment may have fixed the local type.
+        if untyped(e.ty)
+            && let EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) = &mut e.kind
+            && let EK::Local(id) = lv.kind
+        {
+            let ty = fallback(self.locals[id as usize].ty);
+            self.constrain(lv, ty)?;
+            **rhs = self.resolve((**rhs).clone(), ty)?;
+            e.ty = ty;
+        }
         if self.prog.types.get(e.ty as usize).is_none() {
             return Err("unresolved Rust expression type".into());
         }
@@ -82,10 +93,13 @@ impl Parser<'_, '_> {
             | EK::LogAnd(x, y)
             | EK::LogOr(x, y)
             | EK::Assign(x, y)
-            | EK::AssignOp(x, y, _)
-            | EK::Comma(x, y) => {
+            | EK::AssignOp(x, y, _) => {
                 self.comparisons(x)?;
                 self.comparisons(y)?;
+            }
+            EK::Comma(x, y) => {
+                self.comparisons(y)?;
+                self.comparisons(x)?;
             }
             EK::Cond(c, x, y) => {
                 self.comparisons(c)?;

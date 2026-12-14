@@ -2,6 +2,7 @@
 //! and evaluates the caller's operands exactly once, before the body.
 //! No closure object or environment layout is assumed in the binary.
 
+use super::block_expr::sequence;
 use super::expr::expr;
 use super::*;
 
@@ -11,10 +12,6 @@ pub(super) struct Closure<'a> {
     params: Vec<(&'a str, Option<TypeId>)>,
     ret: Option<TypeId>,
     body: Cursor<'a>,
-}
-
-fn sequence(a: Expr, b: Expr) -> Expr {
-    expr(a.loc, b.ty, EK::Comma(Box::new(a), Box::new(b)))
 }
 
 pub(super) fn starts(c: Cursor<'_>) -> bool {
@@ -71,6 +68,19 @@ impl<'a> Parser<'_, 'a> {
         source.t = &source.t[..source.t.len() - c.t.len()];
         c.expect(";")?;
         let mut closure = self.closure(source)?;
+        let captures = self.capture(&mut closure, moved, loc)?;
+        // The scope entry identifies code only. It is never read as a value.
+        let id = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: name.into(),
+            ty: UCHAR,
+        });
+        self.scope.push(id);
+        self.closures.insert(id, closure);
+        Ok(SK::Block(captures))
+    }
+
+    fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
         let mut captures = vec![];
         if moved {
             // Move closures snapshot captured scalar values at definition,
@@ -102,15 +112,7 @@ impl<'a> Parser<'_, 'a> {
                 });
             }
         }
-        // The scope entry identifies code only. It is never read as a value.
-        let id = self.locals.len() as u32;
-        self.locals.push(Local {
-            name: name.into(),
-            ty: UCHAR,
-        });
-        self.scope.push(id);
-        self.closures.insert(id, closure);
-        Ok(SK::Block(captures))
+        Ok(captures)
     }
 
     fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
@@ -160,8 +162,9 @@ impl<'a> Parser<'_, 'a> {
         }
         // The immediate closure is created after evaluating the receiver.
         // Its body executes only in the selected branch.
-        args.eat("move");
-        let call = self.closure(args)?;
+        let moved = args.eat("move");
+        let mut call = self.closure(args)?;
+        let captures = self.capture(&mut call, moved, loc)?;
         let condition = |a: Expr, b: Expr| expr(loc, a.ty, EK::Cond(Box::new(flag.clone()), Box::new(a), Box::new(b)));
         let result = match name {
             "unwrap_or_else" => {
@@ -189,6 +192,6 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => return Err(format!("unsupported Rust closure method '{name}'")),
         };
-        Ok(sequence(save, result))
+        Ok(sequence(save, Self::capture_prefix(captures, result)?))
     }
 }

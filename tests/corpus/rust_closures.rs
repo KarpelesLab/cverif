@@ -39,3 +39,64 @@ pub fn chain(x:u32, y:u32) -> u32 {
 pub extern "C" fn predicate(x:u32) -> bool {
     x.checked_mul(3).is_some_and(|v| v > 7)
 }
+
+#[unsafe(no_mangle)]
+pub fn update_capture(mut x: u32, y: u32) -> u32 {
+    let mut step = |v| {
+        let old = x;
+        x = x.rotate_left(1) ^ v;
+        old
+    };
+    let a = step(y);
+    let b = step(a);
+    x.wrapping_sub(b)
+}
+
+#[unsafe(no_mangle)]
+pub fn private_capture(mut x: u32, y: u32) -> u32 {
+    let mut step = move |v| {
+        x ^= v;
+        x
+    };
+    let first = step(y);
+    x = x.rotate_right(8);
+    step(first.wrapping_add(1)) ^ x
+}
+
+#[unsafe(no_mangle)]
+pub fn discard_result(mut x: u32) -> u32 {
+    let mut change = || { x = x.rotate_left(5); };
+    change();
+    change();
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn callback_mutation(mut x: u32, y: u32) -> u32 {
+    let v = x.checked_sub(y).map(|n| {
+        x ^= n;
+        x.wrapping_add(7)
+    });
+    x ^ v.unwrap_or(3)
+}
+
+#[unsafe(no_mangle)]
+pub fn scoped(x: u32, y: u32) -> u32 {
+    let z = if x < y {
+        let x = x.rotate_left(4);
+        x ^ y
+    } else if x == y {
+        let n = 5;
+        n
+    } else {
+        let y = x.wrapping_sub(y);
+        y ^ 7
+    };
+    z ^ x
+}
+
+#[unsafe(no_mangle)]
+pub fn argument_blocks(mut x: u32) -> u32 {
+    let pair = |a:u32, b:u32| a.rotate_right(8) ^ b;
+    pair({x ^= 1; x}, {x ^= 2; x})
+}

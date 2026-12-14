@@ -586,14 +586,14 @@ impl<'a> Parser<'_, 'a> {
             "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
             "[" => self.array_literal(c, None, depth),
-            "(" | "{" | "unsafe" => {
-                if c.eat("unsafe") && c.peek() != "{" {
-                    return Err("expected an unsafe block".into());
-                }
-                let paren = c.peek() == "(";
-                let mut inner = c.group(c.peek())?;
+            "{" | "unsafe" => {
+                c.eat("unsafe");
+                self.value_block(c.group("{")?, depth)
+            }
+            "(" => {
+                let mut inner = c.group("(")?;
                 let x = self.parse_expr(&mut inner, 1, depth + 1)?;
-                if paren && inner.eat(",") {
+                if inner.eat(",") {
                     let mut items = vec![x];
                     while !inner.t.is_empty() {
                         items.push(self.parse_expr(&mut inner, 1, depth + 1)?);
@@ -609,16 +609,18 @@ impl<'a> Parser<'_, 'a> {
             "if" => {
                 c.next()?;
                 let (cond, binding) = self.condition(c, depth + 1)?;
-                let mut left = c.group("{")?;
+                let left = c.group("{")?;
                 let start = self.scope.len();
                 self.scope.extend(binding);
-                let a = self.parse_expr(&mut left, 1, depth + 1)?;
+                let a = self.value_block(left, depth + 1)?;
                 self.scope.truncate(start);
-                left.done()?;
                 c.expect("else")?;
-                let mut right = c.group("{")?;
-                let b = self.parse_expr(&mut right, 1, depth + 1)?;
-                right.done()?;
+                let b = if c.peek() == "if" {
+                    check_depth(depth + 1)?;
+                    self.atom(c, depth + 1)?
+                } else {
+                    self.value_block(c.group("{")?, depth + 1)?
+                };
                 let (a, b) = self.unify(a, b, INFER)?;
                 Ok(expr(loc, a.ty, EK::Cond(Box::new(cond), Box::new(a), Box::new(b))))
             }

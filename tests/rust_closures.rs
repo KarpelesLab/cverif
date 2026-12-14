@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 7);
+    rust_source::check_fixture("rust_closures", 13);
 }
 
 fn check(body: &str) -> Status {
@@ -32,4 +32,29 @@ fn unused_closure_is_not_invoked() {
         check("Some(x).map(|y| 9 / y).unwrap_or(0)"),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn mutable_capture_and_move_have_different_storage() {
+    assert_eq!(check("let mut f = || { x ^= 2; x }; f(); f()"), Status::Proved);
+    assert!(matches!(
+        check("let mut f = || { x ^= 2; x }; f(); x"),
+        Status::Mismatch(_)
+    ));
+    assert_eq!(check("let mut f = move || { x ^= 2; x }; f(); x"), Status::Proved);
+    assert_eq!(check("Some(x).map(move |v| { x ^= v; x }); x"), Status::Proved);
+    assert!(matches!(
+        check("Some(x).map(|v| { x ^= v; x }); x"),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn expression_block_effects_are_conditional() {
+    assert_eq!(check("let _ = false && { x = 0; true }; x"), Status::Proved);
+    assert!(matches!(
+        check("let _ = true && { x = 0; true }; x"),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(check("let _ = { return 0; x }; x"), Status::Unsupported(_)));
 }
