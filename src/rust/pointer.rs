@@ -23,7 +23,7 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn pointer_method(&mut self, ptr: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {
-        let (loc, ty) = (ptr.loc, ptr.ty);
+        let loc = ptr.loc;
         match (name, arg) {
             ("add" | "sub" | "offset" | "byte_add" | "byte_sub" | "byte_offset", Some(i)) => {
                 let size = if name.starts_with("byte_") {
@@ -37,7 +37,7 @@ impl Parser<'_, '_> {
                 } else {
                     i
                 };
-                Ok(expr(loc, ty, EK::PtrAdd(Box::new(ptr), Box::new(i), size)))
+                Ok(self.offset(loc, ptr, i, size))
             }
             ("cast_mut" | "cast_const", None) => Ok(ptr),
             ("addr" | "expose_provenance", None) => Ok(cast(ptr, UINT)),

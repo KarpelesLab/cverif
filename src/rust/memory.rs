@@ -365,7 +365,7 @@ impl<'a> Parser<'_, 'a> {
         let index = expr(loc, UINT, EK::Comma(Box::new(lo), Box::new(index)));
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
-        let data = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(index), stride));
+        let data = self.offset(loc, base, index, stride);
         let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(end), Box::new(start)));
         Ok((self.slice_value(data, count), true))
     }
@@ -385,7 +385,7 @@ impl<'a> Parser<'_, 'a> {
             _ => checked(index, len, false),
         };
         self.prog.strict_aliasing_off = true;
-        let offset = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(index), stride));
+        let offset = self.offset(loc, base, index, stride);
         let place = expr(loc, ty, EK::Deref(Box::new(offset)));
         Ok(expr(loc, ty, EK::Load(Box::new(place))))
     }
@@ -400,7 +400,7 @@ impl<'a> Parser<'_, 'a> {
         let left = self.slice_value(data, left_len);
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;
-        let addr = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(mid.clone()), stride));
+        let addr = self.offset(loc, base, mid.clone(), stride);
         let right_len = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
         let right = self.slice_value(addr, right_len);
         self.tuple(loc, vec![left, right])

@@ -1,0 +1,119 @@
+//! Rust side effects must be observed in source order, even when the
+//! equivalent C operation leaves the order of its operands unspecified.
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+use std::{fs, path::Path, process::Command};
+
+fn check(src: &str, code: &[u8]) -> Status {
+    let p = cverif::rust::parse_text("order.rs", src).unwrap();
+    let i = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &i, &Default::default()).funcs.remove(0).status
+}
+
+const HELPERS: &str = r#"
+    fn bump(p:&mut u32)->u32 { *p=(*p).wrapping_add(1); *p }
+    fn pair(x:u32,y:u32)->u32 { x*10+y }
+    fn index(p:&mut u32)->usize { *p=42; 0 }
+"#;
+
+#[test]
+fn arguments_comparisons_and_assignment_places() {
+    for (body, expected, wrong) in [
+        ("pair(bump(&mut x),bump(&mut x))", 89, 98),
+        ("pair(x,bump(&mut x))", 78, 88),
+        ("pair(bump(&mut x),x)", 88, 87),
+        ("x.saturating_add(bump(&mut x))", 15, 16),
+        ("bump(&mut x).wrapping_sub(x)", 0, 1),
+        ("(bump(&mut x)>bump(&mut x)) as u32", 0, 1),
+        ("(bump(&mut x)>=bump(&mut x)) as u32", 0, 1),
+        ("(bump(&mut x)<bump(&mut x)) as u32", 1, 0),
+        ("if bump(&mut x)>0 || bump(&mut x)>0 {x} else {0}", 8, 9),
+        ("if bump(&mut x)==0 && bump(&mut x)>0 {0} else {x}", 8, 9),
+        ("x += bump(&mut x); x", 16, 15),
+        ("let mut a=[2u32;1]; a[index(&mut x)]=x; a[0]", 7, 42),
+        ("let mut a=[2u32;1]; a[index(&mut x)]+=x; a[0]", 9, 44),
+    ] {
+        let src = format!(r#"{HELPERS} #[no_mangle] pub extern "C" fn f()->u32 {{let mut x=7u32; {body}}}"#);
+        let status = |n| check(&src, &[n, 0x20, 0x70, 0x47]);
+        assert_eq!(status(expected), Status::Proved, "{body}");
+        assert!(matches!(status(wrong), Status::Mismatch(_)), "{body}");
+    }
+}
+
+#[test]
+fn volatile_read_order_is_part_of_the_result() {
+    let src = "#[no_mangle] unsafe fn f(p:*const u32)->u32 { p.read_volatile() ^ p.add(1).read_volatile() }";
+    // Both binaries xor the same words. Only the first reads p[0] first.
+    let forward = [1, 0x68, 0x40, 0x68, 0x48, 0x40, 0x70, 0x47];
+    let backward = [0x41, 0x68, 0, 0x68, 0x48, 0x40, 0x70, 0x47];
+    assert_eq!(check(src, &forward), Status::Proved);
+    assert!(matches!(check(src, &backward), Status::Mismatch(_)));
+}
+
+#[test]
+fn rustc_ordered_calls() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping rustc call order: install the {target} target");
+        return;
+    }
+    let src = format!(
+        "#![no_std]\n{HELPERS}\n{}",
+        r#"
+        #[unsafe(no_mangle)] pub fn args(mut x:u32)->u32 { pair(bump(&mut x),bump(&mut x)) }
+        #[unsafe(no_mangle)] pub fn compare(mut x:u32)->u32 { (bump(&mut x)>bump(&mut x)) as u32 }
+        #[unsafe(no_mangle)] pub fn place(mut x:u32)->u32 {
+            let mut a=[2u32;1];
+            a[index(&mut x)]+=x;
+            a[0]
+        }
+        #[unsafe(no_mangle)] pub fn receiver(mut x:u32)->u32 { x.wrapping_add(bump(&mut x)) }
+        #[repr(C)] #[derive(Clone,Copy)] struct Word { value:u32 }
+        #[unsafe(no_mangle)] pub fn record(x:u32)->u32 {
+            let mut w=Word {value:x};
+            let pair=(w,bump(&mut w.value));
+            pair.0.value
+        }
+    "#
+    );
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-order");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("order.rs");
+    fs::write(&path, &src).unwrap();
+    let obj = dir.join("order.o");
+    let out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            target,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&path)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&fs::read(&obj).unwrap()).unwrap();
+    let run = |src: &str| {
+        let p = cverif::rust::parse_text("order.rs", src).unwrap();
+        verify(&p, &image, &Default::default()).funcs
+    };
+    let good = run(&src);
+    for name in ["args", "compare", "place", "receiver", "record"] {
+        let result = good.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(result.status, Status::Proved, "{name}");
+    }
+    let bad = run(&src.replace("x.wrapping_add(bump(&mut x))", "bump(&mut x).wrapping_add(x)"));
+    assert!(
+        bad.iter()
+            .any(|f| f.name == "receiver" && matches!(f.status, Status::Mismatch(_)))
+    );
+}

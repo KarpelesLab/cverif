@@ -69,9 +69,9 @@ fn nested_instances_propagate_the_type_and_const_arguments() {
     let src = r#"
         fn sum<T:core::ops::Add<Output=T>>(x:T,y:T)->T{x+y}
         fn twice<T:Copy+core::ops::Add<Output=T>>(x:T)->T{sum::<T>(x,x)}
-        fn triple<T:Copy+core::ops::Add<Output=T>>(x:T)->T{let y=twice(x); sum(x,y)}
+        fn triple<T:Copy+core::ops::Add<Output=T>>(x:T)->T{sum(x,twice(x))}
         fn add<const K:u32>(x:usize)->usize{x + K as usize}
-        fn outer<const N:u32>(x:usize)->usize{let y=triple(x); add::<N>(y)}
+        fn outer<const N:u32>(x:usize)->usize{add::<N>(triple(x))}
         #[no_mangle] pub extern "C" fn f(x:usize)->usize{outer::<4>(x)}
     "#;
     let p = cverif::rust::parse_text("app.rs", src).unwrap();

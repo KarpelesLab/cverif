@@ -30,20 +30,16 @@ fn aliasing_through_borrowed_locals() {
     let src = "#[no_mangle] fn f(mut x:u32)->u32 { let p=&mut x; *p=(*p).wrapping_add(1); x }";
     assert_eq!(raw(src, code), Status::Proved);
     assert!(matches!(raw(src, &[0x70, 0x47]), Status::Mismatch(_)));
-    let p = cverif::rust::parse_text(
-        "test.rs",
-        r#"
+    let src = r#"
         fn set(p: &mut u32) -> u32 { *p = 4; 5 }
-        fn test(mut x: u32) -> u32 { set(&mut x) + x }
-    "#,
-    )
-    .unwrap();
-    assert!(
-        p.funcs[1]
-            .unsupported
-            .as_deref()
-            .is_some_and(|s| s.contains("dependent effects"))
-    );
+        #[no_mangle] fn f(mut x: u32) -> u32 { set(&mut x) + x }
+    "#;
+    // set writes 4 before the right operand reads x.
+    let nine = &[9, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, nine), Status::Proved);
+    let reversed = src.replace("set(&mut x) + x", "x + set(&mut x)");
+    assert!(matches!(raw(&reversed, nine), Status::Mismatch(_)));
+    assert_eq!(raw(&reversed, &[5, 0x30, 0x70, 0x47]), Status::Proved);
 }
 
 fn thumb_fixture(file: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
@@ -390,7 +386,9 @@ fn volatile_accesses_are_observable() {
         assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
     }
     let order = read.replace("p.read_volatile()", "p.read_volatile() ^ p.read_volatile()");
-    assert!(matches!(raw(&order, load), Status::Unsupported(_)));
+    assert!(matches!(raw(&order, load), Status::Mismatch(_)));
+    let twice = &[1, 0x68, 0, 0x68, 0x48, 0x40, 0x70, 0x47];
+    assert_eq!(raw(&order, twice), Status::Proved);
     let local = "#[no_mangle] unsafe fn f(x:u32)->u32 { let p = &x as *const u32; p.read_volatile() }";
     assert!(matches!(raw(local, &[0x70, 0x47]), Status::Unsupported(_)));
     let zero = "#[no_mangle] unsafe fn f(x:u32) { let p = 0usize as *mut u32; p.write_volatile(x); }";

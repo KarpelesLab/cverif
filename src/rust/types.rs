@@ -316,7 +316,8 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(loc, ty, items))
     }
 
-    pub(super) fn aggregate(&mut self, loc: Loc, ty: TypeId, items: Vec<(u32, Expr)>) -> Expr {
+    pub(super) fn aggregate(&mut self, loc: Loc, ty: TypeId, mut items: Vec<(u32, Expr)>) -> Expr {
+        self.snapshot_fields(&mut items);
         // Preserve Rust's evaluation order even with fields out of layout order.
         let var = self.locals.len() as u32;
         self.locals.push(Local {

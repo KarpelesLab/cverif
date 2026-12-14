@@ -17,6 +17,7 @@ mod methods;
 mod modules;
 pub(crate) mod number;
 mod option;
+mod order;
 mod pattern;
 mod pointer;
 pub mod project;
