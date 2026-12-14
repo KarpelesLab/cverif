@@ -170,3 +170,20 @@ fn trait_paths_infer_a_receiver_without_implicit_borrowing() {
         assert!(matches!(check(&bad), Status::Unsupported(_)), "{bad}");
     }
 }
+
+#[test]
+fn lifetime_only_impl_resolves_the_original_record_and_field() {
+    let src = "#[repr(C)] struct Pair<'a, 'b>(&'a u32, &'b u32);
+        impl<'x, 'y> Pair<'x, 'y> {
+            #[no_mangle] pub fn second(&self) -> u32 { *self.1 }
+        }";
+    // ldr r0,[r0,#4] ; ldr r0,[r0] ; bx lr
+    let code = Image::from_raw(&[0x40, 0x68, 0, 0x68, 0x70, 0x47], 0x1000, "00001000 T second\n").unwrap();
+    let run = |s: &str| {
+        let p = cverif::rust::parse_text("pair.rs", s).unwrap();
+        verify(&p, &code, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(run(src), Status::Proved);
+    assert!(matches!(run(&src.replace("*self.1", "*self.0")), Status::Mismatch(_)));
+    assert!(matches!(run(&src.replace("#[repr(C)]", "")), Status::Unsupported(_)));
+}

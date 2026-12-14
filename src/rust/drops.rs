@@ -38,7 +38,7 @@ pub(super) fn owners<'a>(
     head.expect("for")?;
     let mut target = head;
     let base = methods::qualified(&mut target, names, &d.module)?;
-    let owners = if target.peek() == "<" {
+    let owners = if target.peek() == "<" && !names.types.named.contains_key(&base) {
         // Only a directly declared generic type may have zero instances.
         // An unresolved alias could refer to a type we already model.
         let declared = krate.decls.iter().any(|item| {
@@ -48,7 +48,7 @@ pub(super) fn owners<'a>(
                 && decl.peek() == "<"
                 && item.export.unsupported.is_none()
         });
-        if !declared || names.types.named.contains_key(&base) {
+        if !declared {
             return Err("unresolved generic Rust Drop owner".into());
         }
         let Some(instances) = names.types.instances.get(&base) else {
@@ -62,7 +62,7 @@ pub(super) fn owners<'a>(
     } else {
         let owner = head.scalar_type(names, &d.module)?;
         head.done()?;
-        if params.is_some() {
+        if params.is_some_and(|args| !args.is_empty()) {
             return Err("unexpected parameters on Rust Drop implementation".into());
         }
         vec![(owner, vec![])]
@@ -71,7 +71,9 @@ pub(super) fn owners<'a>(
         if d.export.unsupported.is_some() || !names.types.is_struct(owner) {
             return Err("unsupported Rust Drop implementation".into());
         }
-        names.types.require_layout(owner)?;
+        // Register the destructor even when its layout is unknown. Both
+        // the receiver signature and the borrow in drop_call require a
+        // known layout before any verification can use the body.
         if prog.records.iter().any(|r| r.fields.iter().any(|f| f.ty == owner)) {
             return Err("nested Rust destructor".into());
         }

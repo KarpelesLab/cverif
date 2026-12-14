@@ -249,6 +249,11 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         if !claimed.insert(path.clone()) || names.is_imported(&path) {
             return Err(format!("ambiguous Rust type '{path}'"));
         }
+        // A record generic over lifetimes alone has a single nominal
+        // type and symbol. Its field layout still needs the usual repr.
+        if kind == "struct" {
+            generic::erase_lifetimes(&mut head);
+        }
         if kind == "enum" && head.t.is_empty() && d.body.is_some_and(|body| body.t.is_empty()) {
             // Reserve a unique identity for impl lookup only. Layout queries
             // (including an implicit self parameter) must always fail.

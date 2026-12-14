@@ -915,7 +915,11 @@ requirements.
 - A directly constructed local guard of a known-layout struct can have
   a `Drop` implementation. For generic guards, every concrete layout in
   the crate must have a matching destructor. This includes guards with
-  primitive type parameters or `usize` const parameters.
+  primitive type parameters or `usize` const parameters. Lifetime-only
+  records such as `#[repr(C)] struct Guard<'a> { out: &'a mut u32, len: usize }`
+  keep one type identity for `Guard<'_>` and `Guard<'a>`. A guard with
+  unspecified field order leaves both the destructor and a caller that
+  constructs the guard unsupported.
   When rustc emits a separate destructor, the v0 symbol must identify
   the guard and the complete `core::ops::drop::Drop::drop` path.
   The verifier runs destructors in reverse binding

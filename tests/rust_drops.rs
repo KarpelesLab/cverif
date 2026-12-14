@@ -70,8 +70,7 @@ fn generic_destructors_are_never_lost() {
     assert!(cverif::rust::parse_text("alias.rs", &alias).is_err());
 }
 
-#[test]
-fn rustc_out_of_line_drop_symbols_and_calls() {
+fn thumb_objects(name: &str, src: &str, check: impl Fn(&Image, &str)) {
     use std::{path::Path, process::Command};
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -81,6 +80,37 @@ fn rustc_out_of_line_drop_symbols_and_calls() {
     if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
         return;
     }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.rs"));
+    let obj = path.with_extension("o");
+    std::fs::write(&path, src).unwrap();
+    for level in ["opt-level=2", "opt-level=s"] {
+        let result = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "--target",
+                target,
+                "-C",
+                level,
+                "-C",
+                "symbol-mangling-version=v0",
+                "-C",
+                "link-dead-code=yes",
+            ])
+            .arg(&path)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        check(&image, level);
+    }
+}
+
+#[test]
+fn rustc_out_of_line_drop_symbols_and_calls() {
     let src = r#"#![no_std]
         #[repr(C)]
         pub struct Added { p: *mut u32, count: u32 }
@@ -100,32 +130,10 @@ fn rustc_out_of_line_drop_symbols_and_calls() {
         #[unsafe(no_mangle)]
         pub fn store(p:&mut u32, value:u32) { let _g = Guard::<u32> { p:p as *mut u32, value }; }
     "#;
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("out_of_line.rs");
-    let obj = path.with_extension("o");
-    std::fs::write(&path, src).unwrap();
-    for level in ["opt-level=2", "opt-level=s"] {
-        let result = Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "--crate-type=lib",
-                "--emit=obj",
-                "--target",
-                target,
-                "-C",
-                level,
-                "-C",
-                "symbol-mangling-version=v0",
-            ])
-            .arg(&path)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+    thumb_objects("out_of_line", src, |image, level| {
         let check = |s: &str| {
             let prog = cverif::rust::parse_text("out_of_line.rs", s).unwrap();
-            verify(&prog, &image, &Default::default())
+            verify(&prog, image, &Default::default())
         };
         let r = check(src);
         assert_eq!(r.funcs.len(), 4, "{:?}", r.absent);
@@ -142,7 +150,7 @@ fn rustc_out_of_line_drop_symbols_and_calls() {
             .find(|f| f.name == "out_of_line::<Added as core::ops::drop::Drop>::drop")
             .unwrap();
         assert!(matches!(drop.status, Status::Mismatch(_)), "{drop:?}");
-    }
+    });
 }
 
 #[test]
@@ -169,4 +177,53 @@ fn drop_symbols_require_the_complete_external_core_trait_path() {
     ] {
         assert!(check(&wrong).is_empty(), "{wrong}");
     }
+}
+
+#[test]
+fn lifetime_only_guards_require_known_layout_and_check_writeback() {
+    // The guard shape used by arrayvec. Verify the inlined write in its
+    // caller as well as the separate body rustc retains for the impl.
+    let src = r#"#![no_std]
+        type LenUint = u32;
+        #[repr(C)]
+        struct WritebackGuard<'a> { target: &'a mut LenUint, len: usize }
+        impl Drop for WritebackGuard<'_> {
+            #[inline(always)]
+            fn drop(&mut self) { *self.target = self.len as LenUint; }
+        }
+        #[unsafe(no_mangle)]
+        pub fn write(target: &mut LenUint, len: usize) {
+            let _g: WritebackGuard<'_> = WritebackGuard { target, len };
+        }
+    "#;
+    let named = src.replace(
+        "impl Drop for WritebackGuard<'_>",
+        "impl<'g> Drop for WritebackGuard<'g>",
+    );
+    let unknown = src.replace("#[repr(C)]", "");
+    let wrong = src.replace("self.len as LenUint", "(self.len ^ 1) as LenUint");
+    let check = |text: &str, image: &Image| {
+        let p = cverif::rust::parse_text("writeback.rs", text).unwrap();
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 2, "{:?}", r.absent);
+        r.funcs
+    };
+    thumb_objects("writeback", src, |image, level| {
+        for text in [src, &named] {
+            for f in check(text, image) {
+                assert_eq!(f.status, Status::Proved, "{level} {f:?}");
+            }
+        }
+        for f in check(&unknown, image) {
+            assert!(
+                matches!(&f.status, Status::Unsupported(s) if s.contains("explicit representation")),
+                "{level} {f:?}"
+            );
+        }
+    });
+    thumb_objects("writeback", &wrong, |image, level| {
+        for f in check(src, image) {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+        }
+    });
 }

@@ -74,6 +74,21 @@ pub(super) fn path(base: &str, args: &[Argument]) -> String {
 }
 
 pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &str, base: &str) -> Result<String> {
+    // A lifetime-only struct is registered under its bare name. Consume
+    // only a complete list of lifetime arguments in that case.
+    if names.types.named.get(base).is_some_and(|&ty| names.types.is_struct(ty)) {
+        src.expect("<")?;
+        loop {
+            if !src.next()?.starts_with('\'') {
+                return Err("expected a Rust lifetime argument".into());
+            }
+            if !src.eat(",") || src.peek() == ">" {
+                break;
+            }
+        }
+        src.expect(">")?;
+        return Ok(base.to_owned());
+    }
     let args = arguments(src, false)?;
     let Some((example, _)) = names.types.instances.get(base).and_then(|v| v.first()) else {
         return Err(format!("unknown generic Rust record '{base}'"));
@@ -189,7 +204,7 @@ pub(super) fn owners<'a>(
     module: &str,
     params: Option<&[Param<'a>]>,
 ) -> Result<Vec<(TypeId, Bindings<'a>)>> {
-    let Some(params) = params else {
+    let Some(params) = params.filter(|params| !params.is_empty()) else {
         let owner = head.owner_type(names, module)?;
         head.done()?;
         return Ok(if names.types.paths.contains_key(&owner) {

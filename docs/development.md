@@ -211,6 +211,12 @@ in a temporary copy, recompiles and requires a mismatch against the
 original source. Other functions can be unsupported, bounded or
 unmatched. The totals depend on rustc and the code it emits.
 
+For arrayvec, the script also builds a separate temporary variant marked
+`-repr-C`. It gives `WritebackGuard` an explicit field order with
+`#[repr(C)]` and checks that flipping the low bit of the length written
+on drop produces a mismatch. The published guard has no layout attribute,
+so the verifier cannot use these offsets for the original build.
+
 Add `--panic-abort` to check the same objects with the
 [`--rust-panic-abort` assumptions](rust.md). The script explicitly
 compiles with `panic=abort` in both runs. In this mode it also adds a

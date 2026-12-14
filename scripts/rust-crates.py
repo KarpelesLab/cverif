@@ -63,8 +63,34 @@ def check_crate(binary, root, work, cfg, panic_abort):
             "<BigEndian as ByteOrder>::read_u32", "lib.rs", read,
             f"assert!(buf.len() > 4); {read}",
         ))
-    original = root / "src"
-    changed = work / key / "src"
+
+    def run(label, original, edits):
+        check_sources(binary, work / label, package, original, edits, cfg, panic_abort)
+
+    run(key, root / "src", mutations)
+    if name == "arrayvec":
+        # The published guard uses repr(Rust). Verify a separate build
+        # with a specified field order, never guess from the object.
+        fixed = work / "guard-layout" / "src"
+        shutil.copytree(root / "src", fixed)
+        file = fixed / "arrayvec.rs"
+        source = file.read_text()
+        guard = "struct WritebackGuard<'a> {"
+        if source.count(guard) != 1:
+            raise SystemExit(f"{key} expected one WritebackGuard declaration")
+        file.write_text(source.replace(guard, "#[repr(C)]\n" + guard))
+        run(f"{key}-repr-C", fixed, [(
+            "<arrayvec::WritebackGuard as core::ops::drop::Drop>::drop",
+            "arrayvec.rs",
+            "*self.target = self.len as LenUint;",
+            "*self.target = (self.len ^ 1) as LenUint;",
+        )])
+
+
+def check_sources(binary, work, package, original, mutations, cfg, panic_abort):
+    key = work.name
+    name = package["name"].replace("-", "_")
+    changed = work / "src"
     shutil.copytree(original, changed)
     selected = []
     for function, file, before, after in mutations:
@@ -75,7 +101,7 @@ def check_crate(binary, root, work, cfg, panic_abort):
         (changed / file).write_text(source.replace(before, after))
 
     for src, expected in [(original, "proved"), (changed, "mismatch")]:
-        obj = work / key / f"{expected}.o"
+        obj = work / f"{expected}.o"
         subprocess.run(
             [
                 "rustc", f"--edition={package['edition']}", "--crate-name", name,
