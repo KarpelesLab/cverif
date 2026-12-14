@@ -232,7 +232,14 @@ impl Template<'_> {
         let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
         let mut names = bind(root, &self.module, bindings)?;
         names.current_impl = None;
-        let has_calls = self.body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "(");
+        // Primitive scalars have no inherent len or is_empty to select
+        // instead of a trait method. Slice and array receivers still pass
+        // the ordinary checks for competing traits in array_method.
+        let has_calls = self
+            .body
+            .t
+            .windows(3)
+            .any(|t| t[0].text == "." && t[2].text == "(" && !matches!(t[1].text, "len" | "is_empty"));
         for (param, arg) in self.params.iter().zip(args) {
             if param.constant.is_some() {
                 continue;
@@ -340,7 +347,7 @@ pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
 }
 
 impl Template<'_> {
-    /// Unify direct scalar, borrowed record and array arguments. The typed
+    /// Unify direct scalar, borrowed record, slice and array arguments. The typed
     /// signature is checked again after substitution. In particular, an
     /// untyped literal never determines a type on its own.
     fn infer(
@@ -357,29 +364,40 @@ impl Template<'_> {
             params.ident()?;
             params.expect(":")?;
             let mut ty = value.ty;
+            let mut slice = None;
             if params.eat("&") {
                 if params.peek().starts_with('\'') {
                     params.next()?;
                 }
                 params.eat("mut");
-                if !memory::is_ref(prog, ty) {
+                if params.peek() == "[" && !memory::is_str(prog, ty) {
+                    slice = memory::slice_elem(prog, ty);
+                }
+                if memory::is_ref(prog, ty) {
+                    ty = prog.pointee(ty).ok_or("expected borrowed generic argument")?;
+                } else if slice.is_none() {
                     return Err("expected borrowed generic argument".into());
                 }
-                ty = prog.pointee(ty).ok_or("expected borrowed generic argument")?;
             }
             let name = if params.peek() == "[" {
                 let mut arr = params.group("[")?;
-                let (elem, n) = memory::fixed(prog, ty).ok_or("cannot infer generic array length")?;
-                ty = elem;
                 let name = arr.ident()?;
-                if arr.eat(";") {
-                    let len = arr.next()?;
-                    if let Some(i) = self
-                        .params
-                        .iter()
-                        .position(|p| p.name == len && p.constant == Some("usize"))
-                    {
-                        args[i].get_or_insert(constant_arg("usize", u64::from(n))?);
+                if let Some(elem) = slice {
+                    // A fat pointer supplies the element type only. Its
+                    // length is a runtime value, never a const argument.
+                    ty = elem;
+                } else {
+                    let (elem, n) = memory::fixed(prog, ty).ok_or("cannot infer generic array length")?;
+                    ty = elem;
+                    if arr.eat(";") {
+                        let len = arr.next()?;
+                        if let Some(i) = self
+                            .params
+                            .iter()
+                            .position(|p| p.name == len && p.constant == Some("usize"))
+                        {
+                            args[i].get_or_insert(constant_arg("usize", u64::from(n))?);
+                        }
                     }
                 }
                 arr.done()?;

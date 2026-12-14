@@ -368,7 +368,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   argument and result restrictions apply to dynamic methods after `self`.
 - Generic free functions are specialized at source call sites. The front
   end handles primitive types and scalar const arguments, with limited
-  inference from typed arguments. For example, use `fold::<u32, 4>(a)`
+  inference from typed arguments. Shared and mutable slice arguments
+  can supply the element type in `&[T]` and `&mut [T]`. Generic bodies
+  can use `len()` and `is_empty()` on these slices. Only fixed arrays
+  supply a compile-time length. For example, use `fold::<u32, 4>(a)`
   when inference cannot determine both arguments. Type aliases preserve
   the distinction between `usize` and `u32` for symbol lookup. Lifetime
   parameters do not affect the machine calling convention.

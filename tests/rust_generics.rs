@@ -152,6 +152,32 @@ fn unresolved_types_and_trait_calls_are_not_guessed() {
 }
 
 #[test]
+fn runtime_slice_lengths_do_not_infer_consts_or_change_rust_types() {
+    for (definition, ty) in [
+        ("fn count<T, const N: usize>(x:&[T;N])->usize { N }", "&[u8]"),
+        ("fn count<T>(x:&[T])->usize { x.len() }", "&str"),
+        ("fn count<T>(x:&T)->usize { 4 }", "&[u16]"),
+    ] {
+        let src = format!("#[no_mangle] pub fn f(x:{ty})->usize {{ count(x) }} {definition}");
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{src}"
+        );
+        assert!(!p.funcs.iter().any(|f| f.name.contains("count::<")), "{src}");
+    }
+    let src = r#"
+        trait Length { fn len(&self) -> usize; }
+        impl<T> Length for &[T] { fn len(&self) -> usize { 99 } }
+        fn count<T>(x:&[T]) -> usize { x.len() }
+        #[no_mangle] pub fn f(x:&[u8])->usize { count(x) }
+    "#;
+    // A competing trait can change method lookup. Returning the second
+    // incoming word must not prove this generic body.
+    assert!(!matches!(check(src, &[8, 0x46, 0x70, 0x47]), Status::Proved));
+}
+
+#[test]
 fn rustc_v0_instantiations_and_changed_source() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -209,6 +235,11 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn combine<T: core::ops::Add<Output=T>>(x:T,y:T)->T { x+y }
             #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
             #[inline(never)] pub fn first<T: Copy, const N: usize>(x:&[T;N])->T { x[0] }
+            #[inline(never)] pub fn head_or<T:Copy>(x:&[T], d:T)->T { if x.is_empty() { d } else { x[0] } }
+            #[inline(never)] pub fn replace<T>(x:&mut [T], k:T)->usize {
+                if x.len() > 1 { x[1] = k; }
+                x.len()
+            }
             #[inline(never)] pub fn read<'a>(x:&'a u32)->u32 { (*x).rotate_left(3) }
             #[inline(never)] pub fn signed<const K:i32>(x:i32)->i32 { x.wrapping_add(K) }
             #[repr(C)] pub struct Pair<T> { pub n:T, pub spare:T }
@@ -223,6 +254,8 @@ fn rustc_v0_instantiations_and_changed_source() {
         #[unsafe(no_mangle)] pub extern "C" fn add(x:u32,y:u32)->u32{ lib::combine(x,y) }
         #[unsafe(no_mangle)] pub extern "C" fn incr(x:u32)->u32{ lib::increment::<5>(x) }
         #[unsafe(no_mangle)] pub extern "C" fn array(x:&[u32;4])->u32{ lib::first(x) }
+        #[unsafe(no_mangle)] pub fn head_or(x:&[usize], d:usize)->usize { lib::head_or(x,d) }
+        #[unsafe(no_mangle)] pub fn set(x:&mut [u32], k:u32)->usize { lib::replace(x,k) }
         #[unsafe(no_mangle)] pub extern "C" fn read_ptr(x:&u32)->u32{ lib::read(x) }
         #[unsafe(no_mangle)] pub extern "C" fn neg(x:i32)->i32{ lib::signed::<-4>(x) }
         use crate::lib::Pair as Words;
@@ -323,6 +356,10 @@ fn rustc_v0_instantiations_and_changed_source() {
         "basic::lib::combine::<u32>",
         "basic::lib::increment::<5u32>",
         "basic::lib::first::<u32,4usize>",
+        "basic::lib::head_or::<usize>",
+        "basic::lib::replace::<u32>",
+        "head_or",
+        "set",
     ] {
         assert!(
             stdout
@@ -337,6 +374,8 @@ fn rustc_v0_instantiations_and_changed_source() {
             .replace("K:u32=5", "K:u32=6")
             .replace("wrapping_add(K)", "wrapping_sub(K)")
             .replace("{ self.n }", "{ self.spare }")
+            .replace("if x.is_empty()", "if x.len() <= 1")
+            .replace("x[1] = k", "x[0] = k")
             .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
     )
     .unwrap();
@@ -351,6 +390,8 @@ fn rustc_v0_instantiations_and_changed_source() {
         "Pair<u32>::read",
         "Buffer<4usize>::last",
         "Buffer<8usize>::last",
+        "basic::lib::head_or::<usize>",
+        "basic::lib::replace::<u32>",
     ] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(owner)),
