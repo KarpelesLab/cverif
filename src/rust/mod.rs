@@ -276,6 +276,16 @@ impl<'s> Tokens<'_, 's> {
 }
 
 impl<'a> Cursor<'a> {
+    fn local_name(&self) -> &'a str {
+        self.t.first().map_or("", Token::local_name)
+    }
+
+    fn binding_name(&mut self) -> Result<&'a str> {
+        let local = self.local_name();
+        self.ident()?;
+        Ok(local)
+    }
+
     fn new(t: &'a [Token<'a>], file: u16) -> Self {
         Self {
             t,
@@ -389,8 +399,8 @@ fn signature(
             args.next()?;
         }
         args.eat("mut");
-        let name = args.ident()?;
-        let ty = if name == "self" && params.is_empty() && args.peek() != ":" {
+        let name = args.binding_name()?;
+        let ty = if macros::spelling(name) == "self" && params.is_empty() && args.peek() != ":" {
             let owner = names.current_impl.ok_or("self outside an impl")?;
             if borrow {
                 names.types.require_layout(owner)?;
@@ -1038,6 +1048,13 @@ pub(crate) fn parse_unit(
             })
         };
         let f = &mut prog.funcs[id as usize];
+        // Expressions refer to local slots after lowering. Restore the
+        // source spelling for diagnostics and argument-name options.
+        for local in &mut f.locals {
+            if local.name.contains('$') {
+                local.name = macros::spelling(&local.name).into();
+            }
+        }
         match parsed {
             Ok(cfg) => f.body = Some(cfg),
             Err(why) => {

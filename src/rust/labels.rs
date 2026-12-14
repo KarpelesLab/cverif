@@ -31,7 +31,8 @@ fn step(body: &mut Stmt, label: &Label) {
 
 impl<'a> Parser<'_, 'a> {
     fn open_label(&mut self, c: &mut Cursor<'a>) -> Result<usize> {
-        let name = c.next()?.to_string();
+        let name = c.local_name().to_string();
+        c.next()?;
         c.expect(":")?;
         let slot = self.control.named.len();
         if slot >= 32 {
@@ -64,7 +65,8 @@ impl<'a> Parser<'_, 'a> {
         if !label_token(*c) {
             return Ok(SK::Continue);
         }
-        let slot = self.label_slot(c.next()?)?;
+        let slot = self.label_slot(c.local_name())?;
+        c.next()?;
         let label = self.control.named[slot]
             .advance
             .clone()
@@ -75,7 +77,9 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn named_break(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<SK>> {
         let loc = c.loc();
         let slot = if label_token(*c) {
-            self.label_slot(c.next()?)?
+            let slot = self.label_slot(c.local_name())?;
+            c.next()?;
+            slot
         } else if let Some(Target::Named(slot)) = self.control.target {
             slot
         } else {

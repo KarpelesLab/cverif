@@ -9,6 +9,13 @@
 mod builtin;
 mod rules;
 
+/// Macro expansion distinguishes local variables and labels from
+/// different invocations. Item, field and type names use their ordinary
+/// spelling, as do function parameter names in user-facing output.
+pub(super) fn spelling(name: &str) -> &str {
+    name.split_once('$').map_or(name, |(source, _)| source)
+}
+
 pub(super) fn is_standard(path: &str) -> bool {
     builtin::standard(path.rsplit("::").next().unwrap())
 }
@@ -224,7 +231,7 @@ impl<'s> Expander<'_, 's> {
             return Ok(cfg::expression(args, self.opts)?.map(|b| {
                 vec![Token {
                     fragment: 0,
-                    context: 0,
+                    local: None,
                     text: if b { "true" } else { "false" },
                     line,
                 }]
@@ -254,14 +261,14 @@ impl<'s> Expander<'_, 's> {
                     // Parentheses preserve that boundary in a larger expression.
                     out.push(Token {
                         fragment: 0,
-                        context: 0,
+                        local: None,
                         text: "(",
                         line,
                     });
                     self.expressions(cursor(&generated), out, depth + 1)?;
                     out.push(Token {
                         fragment: 0,
-                        context: 0,
+                        local: None,
                         text: ")",
                         line,
                     });

@@ -58,7 +58,7 @@ pub(super) fn initializer<'a>(
 
 impl<'a> Parser<'_, 'a> {
     fn memory_order(&mut self, args: &mut Cursor<'a>) -> Result<u64> {
-        let name = args.peek();
+        let name = args.local_name();
         let order = path(args, self.names, self.module)?;
         if self.scope.iter().any(|&id| &*self.locals[id as usize].name == name) {
             return Err("shadowed Rust atomic ordering".into());

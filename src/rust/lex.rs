@@ -10,7 +10,13 @@ pub(super) struct Token<'a> {
     pub fragment: usize,
     /// Identifiers introduced by separate macro invocations must never
     /// accidentally capture a local with the same spelling.
-    pub context: u32,
+    pub local: Option<std::sync::Arc<str>>,
+}
+
+impl Token<'_> {
+    pub(super) fn local_name(&self) -> &str {
+        self.local.as_deref().unwrap_or(self.text)
+    }
 }
 
 type Length = Result<usize, &'static str>;
@@ -174,7 +180,7 @@ pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
         if keep {
             out.push(Token {
                 fragment: 0,
-                context: 0,
+                local: None,
                 text,
                 line: line.try_into().map_err(|_| "too many lines")?,
             });

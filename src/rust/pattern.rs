@@ -78,6 +78,7 @@ impl<'a> Parser<'_, 'a> {
             }
             let start = self.scope.len();
             arms.eat("|");
+            let local = arms.local_name();
             let name = arms.peek();
             let bind = !matches!(name, "true" | "false" | "_")
                 && arms.t.get(1).is_some_and(|t| matches!(t.text, "if" | "=>" | "@"))
@@ -110,7 +111,7 @@ impl<'a> Parser<'_, 'a> {
                 cond
             };
             if bind {
-                self.locals[slot as usize].name = name.into();
+                self.locals[slot as usize].name = local.into();
                 self.scope.push(slot);
             }
             let guarded = arms.eat("if");

@@ -72,7 +72,8 @@ fn cfg_macro_keeps_unknown_conditions_unsupported() {
 fn unhandled_macros_are_not_guessed() {
     for prefix in [
         "macro_rules! m { ($x:pat) => { 7 }; ($x:tt) => { 42 }; }",
-        "macro_rules! m { ($x:expr) => { { let x = 0u32; $x } }; }",
+        "macro_rules! m { ($x:expr) => { x }; }",
+        "macro_rules! m { ($x:ident) => { {let $x=7u32; x} }; }",
         "macro_rules! m { ($x:expr) => { $missing }; }",
     ] {
         let src = format!("{prefix} #[no_mangle] pub extern \"C\" fn f(x:u32) -> u32 {{m!(x)}}");
@@ -113,23 +114,13 @@ fn nested_repetitions_preserve_order_lengths_and_precedence() {
 }
 
 #[test]
-fn invalid_repetitions_and_hygiene_collisions_are_rejected() {
+fn invalid_repetitions_are_rejected() {
     for (def, arg) in [
         ("($($x:ident),+; $($y:ident),+) => { 0 $( + $x + $y )+ }", "x,x;x"),
         ("($($x:ident),*) => { $x }", "x"),
         ("($($x:ident),*) => { 1 $( + $x )+ }", ""),
         ("($($x:ident),+) => { 1 $( + $x )? }", "x,x"),
         ("($($x:ident),+) => { 1 $( + 1 )+ }", "x,x"),
-        ("($arg:expr) => { { let (y, x) = (0u32, 42u32); $arg } }", "x"),
-        ("($arg:expr) => { { let (x, y) = (42u32, 0u32); $arg } }", "x"),
-        ("($arg:expr) => { match 42u32 { x if x != 0 => $arg, _ => 0 } }", "x"),
-        ("($arg:expr) => { match 42u32 { x if $arg != 0 => 1, _ => 0 } }", "x"),
-        ("($arg:expr) => { matches!(42u32, x if $arg != 0) as u32 }", "x"),
-        (
-            "($arg:expr) => { if let Some(x) = Some(42u32) { $arg } else { 0 } }",
-            "x",
-        ),
-        ("($arg:expr) => { inner!(x, $arg) }", "x"),
     ] {
         let src = format!(
             r#"
@@ -146,6 +137,85 @@ fn invalid_repetitions_and_hygiene_collisions_are_rejected() {
 }
 
 #[test]
+fn captured_expressions_keep_their_scope_across_patterns_and_forwarding() {
+    let identity = &[0x70, 0x47][..];
+    let boolean = &[0, 0x28, 0, 0xd0, 1, 0x20, 0x70, 0x47][..];
+    for (body, code) in [
+        ("{ let x=42u32; $arg }", identity),
+        ("{ let (y, x) = (0u32, 42u32); $arg }", identity),
+        ("{ let (x, y) = (42u32, 0u32); $arg }", identity),
+        ("match 42u32 { x if x != 0 => $arg, _ => 0 }", identity),
+        ("match 42u32 { x if $arg != 0 => 1, _ => 0 }", boolean),
+        ("matches!(42u32, x if $arg != 0) as u32", boolean),
+        ("if let Some(x) = Some(42u32) { $arg } else { 0 }", identity),
+        ("inner!(x, $arg)", identity),
+        (
+            "{ let callback = move |x:u32| x + $arg; callback(6) }",
+            &[6, 0x30, 0x70, 0x47],
+        ),
+        (
+            "{ let callback = |x:u32| x + $arg; callback(7) }",
+            &[7, 0x30, 0x70, 0x47],
+        ),
+        ("{ let x=5u32; let f=move || x + $arg; f() }", &[5, 0x30, 0x70, 0x47]),
+    ] {
+        let src = format!(
+            r#"
+            macro_rules! inner {{ ($var:ident, $value:expr) => {{ {{let $var = 42u32; $value}} }} }}
+            macro_rules! m {{ ($arg:expr) => {{ {body} }} }}
+            #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{ m!(x) }}
+        "#
+        );
+        assert_eq!(status(&src, code), Status::Proved, "{body}");
+        assert!(
+            matches!(status(&src, &[42, 0x20, 0x70, 0x47]), Status::Mismatch(_)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn generated_functions_and_fields_preserve_public_names() {
+    let src = r#"
+        #[repr(C)] struct Word { x:u32 }
+        macro_rules! make {
+            ($function:ident) => {
+                #[no_mangle] pub extern "C" fn $function(x:u32)->u32 {
+                    let word = Word { x };
+                    helper!(word.x)
+                }
+            }
+        }
+        macro_rules! helper { ($y:expr) => {{ let x=3u32; x+$y }} }
+        make!(f);
+    "#;
+    let p = cverif::rust::parse_text("demo.rs", src).unwrap();
+    assert_eq!(&*p.funcs[0].locals[0].name, "x");
+    assert_eq!(status(src, &[3, 0x30, 0x70, 0x47]), Status::Proved);
+    let captured = src
+        .replace("($function:ident)", "($function:ident,$value:ident)")
+        .replace("make!(f)", "make!(f,x)")
+        .replace("fn $function(x:", "fn $function($value:")
+        .replace("Word { x };", "Word { x:$value };");
+    assert_eq!(status(&captured, &[3, 0x30, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn a_macro_cannot_capture_a_same_named_outer_closure() {
+    let src = r#"
+        fn helper()->u32 {3}
+        macro_rules! read { () => { helper() } }
+        #[no_mangle] pub extern "C" fn f()->u32 { let helper = || 9u32; read!() }
+    "#;
+    assert_eq!(status(src, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(status(src, &[9, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+    let captured = src
+        .replace("() => { helper() }", "($item:ident) => { $item() }")
+        .replace("read!()", "read!(helper)");
+    assert_eq!(status(&captured, &[9, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
 fn rustc_item_and_expression_macros() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -157,6 +227,20 @@ fn rustc_item_and_expression_macros() {
         return;
     }
     let src = r#"#![no_std]
+        fn helper()->u32 {3}
+        macro_rules! read { () => { helper() } }
+        macro_rules! add { ($expr:expr) => {{ let x=7u32; $expr + x }} }
+        macro_rules! guarded { ($n:expr) => { match 11u32 { x if $n < x => $n+1, _ => $n } } }
+        #[unsafe(no_mangle)] pub extern "C" fn item()->u32 { let helper = || 9u32; read!() }
+        #[unsafe(no_mangle)] pub extern "C" fn collision(x:u32)->u32 { add!(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn guard(x:u32)->u32 { guarded!(x) }
+        macro_rules! escape { ($expr:expr) => { 'label: { let _ = $expr; break 'label 8u32; } } }
+        #[unsafe(no_mangle)] pub extern "C" fn escape_out(x:u32)->u32 {
+            'label: {
+                let _ = escape!(if x == 0 { break 'label 3u32; } else { 1u32 });
+                4u32
+            }
+        }
         macro_rules! emit {
             ($name:ident, $t:ty, $k:literal) => {
                 #[unsafe(no_mangle)] pub extern "C" fn $name(x:$t)->$t { x.wrapping_add($k) }
@@ -265,6 +349,10 @@ fn rustc_item_and_expression_macros() {
     let (status, stdout) = run();
     assert_eq!(status, Some(0), "{stdout}");
     for name in [
+        "item",
+        "escape_out",
+        "collision",
+        "guard",
         "next",
         "first",
         "second",
@@ -289,7 +377,11 @@ fn rustc_item_and_expression_macros() {
     }
     fs::write(
         &path,
-        src.replace("rotate_right(1)", "rotate_right(2)")
+        src.replace("fn helper()->u32 {3}", "fn helper()->u32 {4}")
+            .replace("break 'label 3u32", "break 'label 5u32")
+            .replace("let x=7u32", "let x=9u32")
+            .replace("match 11u32", "match 12u32")
+            .replace("rotate_right(1)", "rotate_right(2)")
             .replace("fifth => 12", "fifth => 13")
             .replace("2..=5 | 9", "2..=5 | 10")
             .replace("wrapping_add(14)", "wrapping_add(99)"),
@@ -303,7 +395,16 @@ fn rustc_item_and_expression_macros() {
             "{stdout}"
         );
     }
-    for name in ["first", "fifth", "from_before", "checked"] {
+    for name in [
+        "first",
+        "fifth",
+        "from_before",
+        "checked",
+        "item",
+        "collision",
+        "guard",
+        "escape_out",
+    ] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
             "{stdout}"

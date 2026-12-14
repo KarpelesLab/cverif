@@ -102,7 +102,7 @@ impl<'a> Parser<'_, 'a> {
         let first = if c.eat("(") {
             let by_ref = c.eat("&");
             c.eat("mut");
-            let name = c.ident()?;
+            let name = c.binding_name()?;
             c.expect(",")?;
             Some((name, by_ref))
         } else {
@@ -110,7 +110,7 @@ impl<'a> Parser<'_, 'a> {
         };
         let by_ref = c.eat("&");
         c.eat("mut");
-        let name = c.ident()?;
+        let name = c.binding_name()?;
         if first.is_some() {
             c.eat(",");
             c.expect(")")?;
@@ -207,7 +207,7 @@ impl<'a> Parser<'_, 'a> {
         let mut bindings = Vec::new();
         while !names.t.is_empty() {
             names.eat("mut");
-            bindings.push(names.ident()?);
+            bindings.push(names.binding_name()?);
             if !names.eat(",") {
                 names.done()?;
             }
@@ -304,7 +304,7 @@ impl<'a> Parser<'_, 'a> {
                 return self.tuple_binding(c);
             }
             c.eat("mut");
-            let name = c.ident()?;
+            let name = c.binding_name()?;
             let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
             if let Some(ty @ (UINT | INT)) = ty
                 && c.eat(";")

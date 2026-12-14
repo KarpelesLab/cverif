@@ -363,7 +363,7 @@ impl<'a> Parser<'_, 'a> {
             && self.names.current_impl == Some(owner)
             && let EK::Load(lv) = &receiver.kind
             && matches!(lv.kind, EK::Local(0))
-            && self.locals.first().is_some_and(|l| &*l.name == "self")
+            && self.locals.first().is_some_and(|l| macros::spelling(&l.name) == "self")
         {
             return Ok(self.names.item_path(Some(owner), Some(path), self.module, name));
         }
@@ -467,7 +467,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let mut values = Vec::new();
         if let Some(x) = receiver {
-            if f.locals.first().is_none_or(|l| &*l.name != "self") {
+            if f.locals.first().is_none_or(|l| macros::spelling(&l.name) != "self") {
                 return Err(format!("'{path}' is not a Rust method"));
             }
             let ty = ft.params[0];

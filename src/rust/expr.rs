@@ -946,6 +946,7 @@ impl<'a> Parser<'_, 'a> {
                 }
             }
             _ => {
+                let local = c.local_name();
                 let name = c.ident()?;
                 if let Some(ty) = primitive(name).or_else(|| self.names.types.wide_type(name))
                     && c.eat("::")
@@ -982,7 +983,7 @@ impl<'a> Parser<'_, 'a> {
                         .scope
                         .iter()
                         .rev()
-                        .find(|&&i| &*self.locals[i as usize].name == name)
+                        .find(|&&i| &*self.locals[i as usize].name == local)
                 {
                     if self.closures.contains_key(&id) {
                         return self.call_closure(id, c.group("(")?, depth);

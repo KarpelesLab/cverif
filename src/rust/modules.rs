@@ -320,7 +320,7 @@ impl Names {
     // A binding in a refutable pattern may instead designate a constant.
     // Keep names even when we could not evaluate the definition.
     pub(super) fn may_be_pattern(&self, module: &str, name: &str) -> bool {
-        let path = join(module, name);
+        let path = join(module, super::macros::spelling(name));
         self.is_imported(&path) || self.const_names.contains(&path)
     }
 

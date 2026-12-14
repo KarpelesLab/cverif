@@ -156,9 +156,11 @@ impl<'a> Parser<'_, 'a> {
                 return Err("duplicate Rust variant pattern field".into());
             }
             fields.eat("mut");
-            let name = fields.ident()?;
+            let name = fields.binding_name()?;
             if name != "_" {
-                if self.names.may_be_pattern(self.module, name) || matches!(name, "true" | "false" | "None") {
+                if self.names.may_be_pattern(self.module, name)
+                    || matches!(macros::spelling(name), "true" | "false" | "None")
+                {
                     return Err("expected a simple Rust variant binding".into());
                 }
                 bindings.push((name, field.clone()));

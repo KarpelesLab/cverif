@@ -42,7 +42,7 @@ impl<'s> Expander<'_, 's> {
             text,
             line,
             fragment: 0,
-            context: 0,
+            local: None,
         };
         let marker = if name.starts_with("debug_") {
             match self.opts.check("debug_assertions") {

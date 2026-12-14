@@ -163,9 +163,12 @@ crates or enums prevent reading the crate.
 
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. It handles item and expression
-invocations, common captures and nested repetitions. Fragment matching and
-hygiene remain partial. Unsupported expansions can leave an expression
-unreadable or prevent reading the module. The `cfg!` macro uses the same
+invocations, common captures and nested repetitions. Local variables
+and labels introduced in an expansion have their own scope. Captured
+tokens keep the caller's scope, including when forwarded to another
+macro. Fragment matching and hygiene remain partial. Unsupported
+expansions can leave an expression unreadable or prevent reading the
+module. The `cfg!` macro uses the same
 build predicates as `#[cfg]`. Procedural macros are outside this model.
 
 `matches!` uses the same patterns and guards as `match` and evaluates its

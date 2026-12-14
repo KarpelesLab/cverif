@@ -64,7 +64,7 @@ impl<'a> Parser<'_, 'a> {
                     0
                 };
                 c.eat("mut");
-                let name = c.ident()?;
+                let name = c.binding_name()?;
                 let ty = if c.eat(":") {
                     Some(self.local_type(&mut c)?)
                 } else {
@@ -132,7 +132,7 @@ impl<'a> Parser<'_, 'a> {
                 let captured = &*local.name;
                 if !seen.insert(local.name.clone())
                     || closure.params.iter().any(|p| p.name == captured)
-                    || !closure.body.t.iter().any(|t| t.text == captured)
+                    || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
                     continue;
                 }
@@ -266,7 +266,7 @@ impl<'a> Parser<'_, 'a> {
             let moved = args.eat("move");
             (self.closure(args)?, moved)
         } else {
-            let name = args.ident()?;
+            let name = args.binding_name()?;
             args.done()?;
             let call = self
                 .scope

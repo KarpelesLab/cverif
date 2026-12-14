@@ -142,7 +142,6 @@ pub(super) fn expand<'s>(
         if matches(pattern, &mut input, &mut vars, unique, 0, remaining)? && input.t.is_empty() {
             let mut out = Vec::new();
             transcribe(body, &vars, &mut out, line, context, remaining, &mut Vec::new())?;
-            check_bindings(&out)?;
             return Ok(out);
         }
     }
@@ -171,52 +170,6 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
         }
     }
     Ok(false)
-}
-
-/// Macro-local bindings and captured arguments can have distinct syntax
-/// contexts. Check *after* substitution, including patterns introduced by a
-/// forwarded argument. For match arms, guards and closures we treat any
-/// bare name in the expansion as a potential binding.
-fn check_bindings(tokens: &[Token<'_>]) -> Result<()> {
-    let complex_pattern = tokens.iter().enumerate().any(|(i, t)| {
-        t.text == "match"
-            || t.text == "matches" && tokens.get(i + 1).is_some_and(|n| n.text == "!")
-            || t.text == "|" && (i == 0 || matches!(tokens[i - 1].text, "=" | "(" | "," | "{" | "move" | "=>"))
-    });
-    let mut pattern = false;
-    let mut names = HashMap::new();
-    for (i, token) in tokens.iter().enumerate() {
-        let name = token.text;
-        match name {
-            "let" | "for" => {
-                pattern = true;
-                continue;
-            }
-            "in" | "=" | ":" | ";" => {
-                pattern = false;
-                continue;
-            }
-            "_" | "if" | "else" | "match" | "true" | "false" | "mut" | "as" | "ref" | "fn" | "pub" | "extern"
-            | "unsafe" | "return" | "crate" | "self" | "super" => continue,
-            _ => {}
-        }
-        if !name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic()) {
-            continue;
-        }
-        let next = tokens.get(i + 1).map(|t| t.text);
-        if i > 0 && matches!(tokens[i - 1].text, "." | "::") || matches!(next, Some("!" | "::")) {
-            continue;
-        }
-        // A name before ':' could also be a generated function parameter.
-        let binding = pattern || complex_pattern || next == Some(":");
-        let (context, bound, mixed) = names.entry(name).or_insert((token.context, false, false));
-        *bound |= binding;
-        *mixed |= *context != token.context;
-        if *bound && *mixed {
-            return Err(format!("ambiguous Rust macro binding of '{name}'"));
-        }
-    }
-    Ok(())
 }
 
 fn matches<'s>(
@@ -342,14 +295,14 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             0,
             Token {
                 fragment: 0,
-                context: 0,
+                local: None,
                 text: "(",
                 line: before[0].line,
             },
         );
         captured.push(Token {
             fragment: 0,
-            context: 0,
+            local: None,
             text: ")",
             line: before[0].line,
         });
@@ -384,7 +337,7 @@ fn transcribe<'s>(
                     {
                         out.push(Token {
                             fragment: 0,
-                            context,
+                            local: None,
                             text,
                             line,
                         });
@@ -400,7 +353,7 @@ fn transcribe<'s>(
                 *remaining = remaining.checked_sub(1).ok_or("Rust macro expansion limit")?;
                 out.push(Token {
                     fragment: 0,
-                    context,
+                    local: None,
                     text: "crate",
                     line,
                 });
@@ -414,9 +367,18 @@ fn transcribe<'s>(
         } else {
             let text = src.next()?;
             *remaining = remaining.checked_sub(1).ok_or("Rust macro expansion limit")?;
+            // Rust macro_rules has mixed-site hygiene. Only literal
+            // local names in a transcriber get this expansion's scope.
+            // Captured tokens above retain their original local names,
+            // even after forwarding through a second invocation.
+            let local = (text != "_"
+                && !text.contains('"')
+                && (text.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                    || text.starts_with('\'') && !text.ends_with('\'')))
+            .then(|| format!("{text}${context}").into());
             out.push(Token {
                 fragment: 0,
-                context,
+                local,
                 text,
                 line,
             });
@@ -446,8 +408,13 @@ mod tests {
         ] {
             let text = format!("($arg:ident) => {{ {body} }}");
             let def = lex(&text).unwrap();
-            let err = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap_err();
-            assert!(err.contains("ambiguous Rust macro binding of 'x'"), "{text}: {err}");
+            let tokens = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            let locals = tokens
+                .iter()
+                .filter(|t| t.text == "x")
+                .map(|t| t.local_name())
+                .collect::<Vec<_>>();
+            assert!(locals.contains(&"x") && locals.contains(&"x$1"), "{text}: {locals:?}");
         }
         for body in [
             "{ let (y, z) = (1, 2); $arg + y }",

@@ -83,7 +83,10 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn option_prelude(&self, name: &str) -> bool {
         !self.names.option_shadows.contains(&modules::join(self.module, name))
             && !self.names.may_be_pattern(self.module, name)
-            && !self.scope.iter().any(|&id| &*self.locals[id as usize].name == name)
+            && !self
+                .scope
+                .iter()
+                .any(|&id| macros::spelling(&self.locals[id as usize].name) == name)
     }
 
     pub(super) fn option_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
@@ -301,10 +304,12 @@ impl<'a> Parser<'_, 'a> {
                 let mut inner = c.group("(")?;
                 let copy = inner.eat("&");
                 inner.eat("mut");
-                let binding = if inner.eat("..") { "_" } else { inner.ident()? };
+                let binding = if inner.eat("..") { "_" } else { inner.binding_name()? };
                 inner.eat(",");
                 inner.done()?;
-                if self.names.may_be_pattern(self.module, binding) || matches!(binding, "true" | "false") {
+                if self.names.may_be_pattern(self.module, binding)
+                    || matches!(macros::spelling(binding), "true" | "false")
+                {
                     return Err(format!("unsupported constant pattern '{binding}'"));
                 }
                 match name {
