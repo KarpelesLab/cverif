@@ -371,11 +371,8 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
-        if let Some(base) = self.names.types.paths.get(&owner) {
-            if self.names.trait_methods.contains(name) {
-                return Err(format!("potentially competing Rust trait method '{name}'"));
-            }
-            let path = modules::join(base, name);
+        if self.names.types.paths.contains_key(&owner) {
+            let path = self.method_path(owner, name)?;
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         if self.is_array(ty) {
@@ -542,6 +539,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
+            "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
             "[" => self.array_literal(c, None, depth),
             "(" | "{" | "unsafe" => {

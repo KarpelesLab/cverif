@@ -139,8 +139,10 @@ impl<'s> V0<'s> {
         if !self.eat("Nv") {
             return None;
         }
-        let method = self.eat("M");
-        if method {
+        let implementation = self.eat("X");
+        let default = !implementation && self.eat("Y");
+        let method = implementation || default || self.eat("M");
+        if method && !default {
             if self.eat("s") {
                 self.number()?;
             }
@@ -151,8 +153,18 @@ impl<'s> V0<'s> {
         if method && !name.contains("::") {
             return None;
         }
+        if implementation || default {
+            let interface = self.namespace()?;
+            let root = self.root.as_deref()?;
+            let owner = name.strip_prefix(root)?.strip_prefix("::")?;
+            let interface = interface.strip_prefix(root)?.strip_prefix("::")?;
+            name = format!("{root}::<{owner} as {interface}>");
+        }
         name.push_str("::");
         name.push_str(self.ident()?);
+        if default && !generic && !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
+            return None;
+        }
         if generic {
             let mut args = vec![self.argument()?];
             while !self.eat("E") {
@@ -242,6 +254,14 @@ mod tests {
     fn owner_paths_and_backreferences() {
         for (sym, name) in [
             (
+                "_RNvXCs9NbXVWb2pvv_10trait_caseNtB2_7CounterNtB2_4Bump5delta",
+                "trait_case::<Counter as Bump>::delta",
+            ),
+            (
+                "_RNvYNtCs9NbXVWb2pvv_10trait_case7CounterNtB4_4Bump5totalB4_",
+                "trait_case::<Counter as Bump>::total",
+            ),
+            (
                 "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB2_6Header4read",
                 "methods::sample::Header::read",
             ),
@@ -260,7 +280,7 @@ mod tests {
         for sym in [
             "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB3_6Header4read",
             "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB2_6Header4read.llvm",
-            "_RNvXs1_CsdVvHiGTuO1W_6ownersNtB5_4RootNtB5_1A12trait_method",
+            "_RNvXs1_CsdVvHiGTuO1W_6ownersNtB5_4RootNtB5_1A12trait_method.more",
         ] {
             assert_eq!(decode(sym), None);
         }

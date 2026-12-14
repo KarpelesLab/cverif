@@ -271,6 +271,7 @@ fn primitive(name: &str) -> Option<TypeId> {
 
 struct Item<'a> {
     owner: Option<TypeId>,
+    interface: Option<String>,
     module: String,
     name: &'a str,
     id: u32,
@@ -516,6 +517,7 @@ fn imports<'a>(
         let id = externs.function(prog, f)?;
         out.push(Item {
             owner: None,
+            interface: None,
             module: module.to_owned(),
             name,
             id,
@@ -528,6 +530,7 @@ fn imports<'a>(
 
 struct Decl<'a> {
     owner: Option<TypeId>,
+    interface: Option<String>,
     module: String,
     head: Cursor<'a>,
     body: Option<Cursor<'a>>,
@@ -608,6 +611,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         krate.decls.push(Decl {
             owner: None,
+            interface: None,
             module: module.into(),
             head,
             body,
@@ -621,6 +625,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
 fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
     for Decl {
         owner,
+        interface,
         module,
         mut head,
         body,
@@ -658,7 +663,12 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         let sym: Arc<str> = match export.symbol {
             Some("") => name.into(),
             Some(s) => s.into(),
-            None => format!("{}::{}", krate.name, krate.names.item_path(owner, module, name)).into(),
+            None => format!(
+                "{}::{}",
+                krate.name,
+                krate.names.item_path(owner, interface.as_deref(), module, name)
+            )
+            .into(),
         };
         let mut f = declaration(sym, loc);
         if let Err(e) = signature(prog, &mut f, &mut head, c_abi, &krate.names, module).and_then(|()| head.done()) {
@@ -699,6 +709,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
         krate.items.push(Item {
             owner,
+            interface,
             module: module.to_owned(),
             name,
             id,
@@ -755,7 +766,9 @@ pub(crate) fn parse_unit(
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {
-        let path = krate.names.item_path(i.owner, &i.module, i.name);
+        let path = krate
+            .names
+            .item_path(i.owner, i.interface.as_deref(), &i.module, i.name);
         if krate.names.is_imported(&path) || functions.insert(path, (i.id, i.ty.clone())).is_some() {
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }

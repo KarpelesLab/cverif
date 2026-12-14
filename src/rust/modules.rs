@@ -17,6 +17,7 @@ pub(super) struct Names {
     pub constants: HashMap<String, (super::TypeId, u64)>,
     pub const_names: HashSet<String>,
     pub current_impl: Option<super::TypeId>,
+    pub interfaces: HashMap<super::TypeId, Vec<String>>,
     pub trait_methods: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
@@ -74,6 +75,19 @@ impl Names {
     pub(super) fn may_be_pattern(&self, module: &str, name: &str) -> bool {
         let path = join(module, name);
         self.is_imported(&path) || self.const_names.contains(&path)
+    }
+
+    // Implicit method lookup can only select a trait in scope. An alias
+    // in a different module does not bring the trait into this scope.
+    pub(super) fn visible_trait(&self, module: &str, definition: &str) -> bool {
+        fn parent(s: &str) -> &str {
+            s.rsplit_once("::").map_or("", |(m, _)| m)
+        }
+        parent(definition) == module
+            || self
+                .aliases
+                .keys()
+                .any(|alias| parent(alias) == module && self.resolve("", alias).as_deref() == Ok(definition))
     }
 
     pub(super) fn is_imported(&self, path: &str) -> bool {

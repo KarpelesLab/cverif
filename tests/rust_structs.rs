@@ -52,7 +52,7 @@ fn rustc_record_layout_and_values() {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let i = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         let r = verify(&p, &i, &Default::default());
-        assert_eq!(r.funcs.len(), 19, "{:?}", r.absent);
+        assert_eq!(r.funcs.len(), 23, "{:?}", r.absent);
         let bad: Vec<_> = r
             .funcs
             .iter()
@@ -104,4 +104,26 @@ fn trait_competition_and_drop_are_not_ignored() {
     ));
     let drop = format!("{src} impl Drop for S {{ fn drop(&mut self) {{self.x = 0;}} }}");
     assert!(cverif::rust::parse_text("s.rs", &drop).is_err());
+}
+
+#[test]
+fn static_dispatch_checks_the_chosen_body() {
+    let src = "#[repr(C)] struct S { x:u32 }
+        trait Value {fn get(&self)->u32;}
+        impl Value for S {fn get(&self)->u32 {self.x}}
+        #[no_mangle] pub fn f(x:&S) -> u32 {x.get()}";
+    let code = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |s: &str| {
+        let p = cverif::rust::parse_text("traits.rs", s).unwrap();
+        verify(&p, &code, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(run(src), Status::Proved);
+    assert!(matches!(run(&src.replace("self.x", "self.x ^ 1")), Status::Mismatch(_)));
+    let ambiguous =
+        format!("{src} trait Other {{fn get(&self)->u32;}} impl Other for S {{fn get(&self)->u32 {{ 4 }} }}");
+    assert!(matches!(run(&ambiguous), Status::Unsupported(_)));
+    assert_eq!(
+        run(&ambiguous.replace("x.get()", "<S as Value>::get(x)")),
+        Status::Proved
+    );
 }

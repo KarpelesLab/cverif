@@ -158,3 +158,31 @@ pub fn local_method(value: Word) -> Word {
     h.set(value);
     H::get(&h)
 }
+
+mod traits {
+    pub trait Read {
+        fn delta(&self) -> u32;
+        #[inline(never)]
+        fn total(&self, extra: u32) -> u32 {
+            self.delta().wrapping_add(extra)
+        }
+    }
+}
+
+use crate::traits::Read as Value;
+impl Value for H {
+    #[inline(never)]
+    fn delta(&self) -> u32 {
+        self.total ^ 9
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn read_trait(h: &H, x: Word) -> Word {
+    h.total(x)
+}
+
+#[unsafe(no_mangle)]
+pub fn qualified_trait(h: &H) -> Word {
+    <H as Value>::delta(h).rotate_left(2)
+}

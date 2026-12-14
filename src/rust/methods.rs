@@ -1,69 +1,179 @@
-//! Inherent methods keep their enclosing module for name resolution and
+//! Inherent and statically dispatched trait methods keep their enclosing module for name resolution and
 //! use the defining type's full path as their associated-item namespace.
 use super::*;
 
+use std::collections::HashSet;
+
+fn qualified(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<String> {
+    let mut path = c.ident()?.to_owned();
+    while c.eat("::") {
+        path = modules::join(&path, c.ident()?);
+    }
+    names.resolve(module, &path)
+}
+
+fn members<'a>(
+    d: &Decl<'a>,
+    owner: TypeId,
+    interface: Option<&str>,
+    krate: &mut String,
+) -> Result<Vec<(&'a str, Decl<'a>)>> {
+    let mut body = d.body.ok_or("expected Rust impl or trait body")?;
+    let mut result = Vec::new();
+    while !body.t.is_empty() {
+        let export = body.attributes(&d.module, krate)?;
+        let loc = body.loc();
+        if body.eat("pub") && body.peek() == "(" {
+            body.group("(")?;
+        }
+        let (head, block) = body.item()?;
+        let mut prefix = head;
+        prefix.eat("const");
+        prefix.eat("async");
+        prefix.eat("unsafe");
+        if prefix.eat("extern") && prefix.peek().starts_with('"') {
+            prefix.next()?;
+        }
+        if prefix.eat("fn") {
+            let name = prefix.ident()?;
+            result.push((
+                name,
+                Decl {
+                    owner: Some(owner),
+                    interface: interface.map(str::to_owned),
+                    module: d.module.clone(),
+                    head,
+                    body: block,
+                    loc,
+                    export,
+                },
+            ));
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn collect(krate: &mut Crate<'_>) -> Result<()> {
     let mut methods = Vec::new();
+    let mut traits = HashMap::new();
     for d in &krate.decls {
         let mut head = d.head;
-        let Some(mut body) = d.body else { continue };
-        let is_trait = head.peek() == "trait";
+        let Some(body) = d.body else { continue };
         head.eat("unsafe");
-        if !is_trait && !head.eat("impl") {
+        let is_trait = head.eat("trait");
+        if !is_trait && !(head.eat("impl") && head.t.iter().any(|t| t.text == "for")) {
             continue;
         }
-        if is_trait || head.t.iter().any(|t| t.text == "for") {
-            for pair in body.t.windows(2) {
-                if pair[0].text == "fn" {
-                    let name = pair[1].text;
-                    if name == "drop" && !is_trait {
-                        return Err("Rust destructor requires drop elaboration".into());
-                    }
-                    krate.names.trait_methods.insert(name.into());
+        for pair in body.t.windows(2) {
+            if pair[0].text == "fn" {
+                let name = pair[1].text;
+                if name == "drop" && !is_trait {
+                    return Err("Rust destructor requires drop elaboration".into());
                 }
+                krate.names.trait_methods.insert(name.into());
             }
+        }
+        if is_trait && d.export.unsupported.is_none() {
+            let name = head.ident()?;
+            if head.t.is_empty() {
+                traits.insert(modules::join(&d.module, name), d);
+            }
+        }
+    }
+    for d in &krate.decls {
+        let mut head = d.head;
+        head.eat("unsafe");
+        if !head.eat("impl") || d.export.unsupported.is_some() || head.peek() == "<" {
             continue;
         }
-        if d.export.unsupported.is_some() {
-            continue;
-        }
+        let interface = if head.t.iter().any(|t| t.text == "for") {
+            let Ok(path) = qualified(&mut head, &krate.names, &d.module) else {
+                continue;
+            };
+            if !head.eat("for") || !traits.contains_key(&path) {
+                continue;
+            }
+            Some(path)
+        } else {
+            None
+        };
         let Ok(owner) = head.scalar_type(&krate.names, &d.module) else {
             continue;
         };
         if !head.t.is_empty() || !krate.names.types.paths.contains_key(&owner) {
             continue;
         }
-        while !body.t.is_empty() {
-            let export = body.attributes(&d.module, &mut krate.name)?;
-            let loc = body.loc();
-            if body.eat("pub") && body.peek() == "(" {
-                body.group("(")?;
-            }
-            let (head, block) = body.item()?;
-            if head.t.iter().any(|t| t.text == "fn") {
-                methods.push(Decl {
-                    owner: Some(owner),
-                    module: d.module.clone(),
-                    head,
-                    body: block,
-                    loc,
-                    export,
-                });
+        let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
+        if let Some(path) = &interface {
+            krate.names.interfaces.entry(owner).or_default().push(path.clone());
+            // Specialize default methods in their declaring module. An
+            // unreadable override still shadows the trait's default body.
+            let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
+            for (name, item) in members(traits[path], owner, Some(path), &mut krate.name)? {
+                if !overrides.contains(name) && item.body.is_some() {
+                    methods.push(item);
+                }
             }
         }
+        methods.extend(concrete.into_iter().map(|(_, item)| item));
     }
     krate.decls.extend(methods);
     Ok(())
 }
 
 impl Names {
-    pub fn item_path(&self, owner: Option<TypeId>, module: &str, name: &str) -> String {
+    pub fn item_path(&self, owner: Option<TypeId>, interface: Option<&str>, module: &str, name: &str) -> String {
         let base = owner.map_or(module, |ty| &self.types.paths[&ty]);
-        modules::join(base, name)
+        match interface {
+            Some(path) => format!("<{base} as {path}>::{name}"),
+            None => modules::join(base, name),
+        }
     }
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn trait_call(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = c.loc();
+        c.expect("<")?;
+        let owner = c.scalar_type(self.names, self.module)?;
+        if !self.names.types.paths.contains_key(&owner) {
+            return Err("unsupported trait receiver".into());
+        }
+        c.expect("as")?;
+        let interface = qualified(c, self.names, self.module)?;
+        c.expect(">")?;
+        c.expect("::")?;
+        let path = self
+            .names
+            .item_path(Some(owner), Some(&interface), self.module, c.ident()?);
+        self.direct_call(loc, &path, None, c.group("(")?, depth)
+    }
+
+    pub(super) fn method_path(&self, owner: TypeId, name: &str) -> Result<String> {
+        let inherent = self.names.item_path(Some(owner), None, self.module, name);
+        if !self.names.trait_methods.contains(name) {
+            return Ok(inherent);
+        }
+        // Avoid picking a different method at an earlier auto-borrow
+        // step. Only use a uniquely resolved concrete implementation.
+        let mut candidates = self
+            .names
+            .interfaces
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .filter(|path| self.names.visible_trait(self.module, path))
+            .map(|path| self.names.item_path(Some(owner), Some(path), self.module, name))
+            .filter(|p| self.functions.contains_key(p));
+        if !self.functions.contains_key(&inherent)
+            && let Some(path) = candidates.next()
+            && candidates.next().is_none()
+        {
+            return Ok(path);
+        }
+        Err(format!("potentially competing Rust trait method '{name}'"))
+    }
+
     pub(super) fn direct_call(
         &mut self,
         loc: Loc,
