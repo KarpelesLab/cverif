@@ -250,6 +250,14 @@ impl<'s> Expander<'_, 's> {
                         text: ")",
                         line,
                     });
+                } else if !qualified && self.defs.iter().rev().any(|d| d.name == name) {
+                    // A textual definition has precedence over every
+                    // imported and prelude macro. Never let a failed
+                    // expansion be recognized later as a builtin.
+                    out.push(Token {
+                        text: "<unexpanded>",
+                        ..start[0].clone()
+                    });
                 } else {
                     out.extend_from_slice(&start[..start.len() - src.t.len()]);
                 }
