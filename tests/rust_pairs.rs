@@ -26,7 +26,15 @@ fn both_words_matter() {
             Status::Mismatch(_)
         ));
     }
-    for outside in [src.replace("u32", "u16"), src.replace("pub fn", "pub extern \"C\" fn")] {
+    for ty in ["u8", "i8", "u16", "i16"] {
+        let src = src.replace("u32", ty);
+        assert_eq!(check(&src).funcs[0].status, Status::Proved);
+        assert!(matches!(
+            check(&src.replace("(x.0,x.1)", "(x.1,x.0)")).funcs[0].status,
+            Status::Mismatch(_)
+        ));
+    }
+    for outside in [src.replace("u32", "u64"), src.replace("pub fn", "pub extern \"C\" fn")] {
         assert!(matches!(check(&outside).funcs[0].status, Status::Unsupported(_)));
     }
 }

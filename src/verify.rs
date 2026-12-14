@@ -8270,13 +8270,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     return Err(Stop::Undefined);
                 }
                 if let Some(v) = ret
-                    && crate::rust::tagged::word_tuple(p, f.ty.ret)
+                    && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, f.ty.ret)
                 {
-                    let first = cx.read_bytes(ctx, v, 4);
-                    let addr = ctx.tm.add_const(v, 4);
-                    let second = cx.read_bytes(ctx, addr, 4);
-                    prove_eq(ctx, first, m.regs[0], "Rust tuple field 0")?;
-                    prove_eq(ctx, second, m.regs[1], "Rust tuple field 1")?;
+                    for (i, field) in fields.iter().enumerate() {
+                        let addr = ctx.tm.add_const(v, u64::from(field.offset));
+                        let bits = p.bits(field.ty);
+                        let value = cx.read_bytes(ctx, addr, bits / 8);
+                        let got = ctx.tm.trunc(m.regs[i], bits);
+                        prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
+                    }
                 } else if let Some(v) = ret
                     && crate::rust::tagged::pair(p, f.ty.ret)
                 {
@@ -10406,6 +10408,8 @@ fn verify_attempt(
     let shape = |t| {
         if indirect_array(t) {
             (4, false)
+        } else if crate::rust::tagged::native_word_pair(prog, fid, t).is_some() {
+            (8, false)
         } else {
             (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8)
         }
@@ -10519,7 +10523,7 @@ fn verify_attempt(
     // modelled as a private object.
     let ret_slot = if record(f.ty.ret)
         && !crate::rust::tagged::pair(prog, f.ty.ret)
-        && !crate::rust::tagged::word_tuple(prog, f.ty.ret)
+        && crate::rust::tagged::native_word_pair(prog, fid, f.ty.ret).is_none()
         && prog.size_of(f.ty.ret).unwrap_or(0) > 4
         && ret_fp.is_none()
     {
@@ -10616,6 +10620,17 @@ fn verify_attempt(
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
             let mut words = words;
+            if let Some(fields) = crate::rust::tagged::native_word_pair(prog, fid, ty)
+                && fields[1].offset < 4
+            {
+                // Two small fields can share a word in the source object.
+                // Only their low bits carry values, padding is unspecified.
+                let split = (fields[1].offset * 8) as u8;
+                let lo = ctx.tm.trunc(words[0], split);
+                let hi = ctx.tm.trunc(words[1], 32 - split);
+                words[0] = ctx.tm.concat(hi, lo);
+                words.pop();
+            }
             if crate::rust::tagged::pair(prog, ty) {
                 // Discriminant first in the ABI, payload first in the IR.
                 let one = ctx.tm.konst(32, 1);
@@ -11503,10 +11518,10 @@ fn verify_attempt(
     if ctx.rust.object_abi {
         out.report.assumes.push("Rust trait references use data and vtable words, with methods in declaration order after three header words".into());
     }
-    if ctx.rust.tuple_abi {
+    if ctx.rust.integer_pair_abi {
         out.report
             .assumes
-            .push("Rust two-word integer tuples use two argument or result words in field order".into());
+            .push("Rust native integer pairs use the low bits of two consecutive words in field order".into());
     }
     if ctx.rust.narrow_abi {
         out.report

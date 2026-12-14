@@ -284,10 +284,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   zero or one. For the C ABI, integer arguments and results smaller than
   a word are sign- or zero-extended as AAPCS requires.
 - Native `i64` and `u64` use AAPCS doubleword alignment, with the low
-  word first. For a native tuple of two 32-bit integers, the verifier
-  assumes two consecutive argument or result words in field order.
-  For example, `(u32, i32)` returns the first field in `r0` and the second
-  in `r1`. The report lists the relevant assumptions.
+  word first. Native tuples and `#[repr(C)]` structs with two integer
+  fields up to 32 bits use two consecutive words in field order. Only the
+  low bits of each word carry the field value. For example, `(u8, i16)`
+  returns the first field in the low byte of `r0` and the second in the
+  low halfword of `r1`. The report lists the relevant assumptions.
 - Native `f32` and `f64` follow the floating-point calling convention
   recorded in the image. Base AAPCS uses core registers and the stack,
   with doubleword alignment for `f64`. AAPCS-VFP allocates floating-point
@@ -318,8 +319,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
-  Passing a struct by value requires `repr(C)` and a C ABI. Local field
-  operations can also use the default layout when the offsets stay private.
+  Passing a struct by value requires `repr(C)` and either the C ABI or
+  the native integer pair convention above. Local field operations can
+  also use the default layout when the offsets stay private.
 
 ## Semantics and limits
 

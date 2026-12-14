@@ -8955,7 +8955,7 @@ impl<'a> CExec<'a> {
         let ret_ty = f.ty.ret;
         if p.rust
             .get(&fid)
-            .is_some_and(|a| a.narrow_abi || a.tuple_abi || a.pair_abi)
+            .is_some_and(|a| a.narrow_abi || a.integer_pair_abi || a.pair_abi || a.native_array_abi)
             && self
                 .frames
                 .last()
@@ -9109,7 +9109,7 @@ impl<'a> CExec<'a> {
         {
             return self.unsupported("out-of-line native Rust indirect or floating array call", e);
         }
-        if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.tuple_abi) {
+        if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.integer_pair_abi) {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
             return self.unsupported("out-of-line Rust word pair call", e);
@@ -12001,7 +12001,7 @@ impl<'a> CExec<'a> {
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pair_abi |= a.pair_abi;
-            ctx.rust.tuple_abi |= a.tuple_abi;
+            ctx.rust.integer_pair_abi |= a.integer_pair_abi;
             ctx.rust.object_abi |= a.object_abi;
             ctx.rust.atomic_access |= a.atomic_access;
             ctx.rust.wide_abi |= a.wide_abi;

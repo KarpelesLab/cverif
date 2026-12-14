@@ -1572,3 +1572,68 @@ fn native_array_argument_alignment_and_extent() {
     assert!(matches!(align("u16", 3, 2), Status::Mismatch(_)));
     assert_eq!(align("u64", 1, 4), Status::Proved);
 }
+
+#[test]
+fn rustc_native_integer_pairs() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct A(pub u8,pub u8);
+        #[repr(C)] pub struct B(pub u16,pub i32);
+        #[repr(C)] pub struct C{pub x:u32,pub y:i32}
+        #[repr(C)] pub struct D(pub i16,pub i16);
+        #[unsafe(no_mangle)] pub fn a_in(v:A)->u32{(v.0 as u32) ^ ((v.1 as u32)<<16)}
+        #[unsafe(no_mangle)] pub fn b_in(x:u32,v:B)->u32{x^(v.0 as u32)^(v.1 as u32)}
+        #[unsafe(no_mangle)] pub fn c_in(v:C)->u32{v.x.wrapping_add(v.y as u32)}
+        #[unsafe(no_mangle)] pub fn d_in(v:D)->u32{(v.0 as u32)^(v.1 as u32)}
+        #[unsafe(no_mangle)] pub fn a_ret(x:u8,y:u8)->A{A(y,x)}
+        #[unsafe(no_mangle)] pub fn b_ret(x:i32,y:u16)->B{B(y,x)}
+        #[unsafe(no_mangle)] pub fn c_ret(x:u32,y:i32)->C{C{x:y as u32,y:x as i32}}
+        #[unsafe(no_mangle)] pub fn d_ret(x:i16,y:i16)->D{D(y,x)}
+        #[unsafe(no_mangle)] pub fn u8_tup(v:(u8,u8))->(u8,u8){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn u16_tup(v:(u16,u8))->(u16,u8){(v.0 ^ 6,v.1 ^ 15)}
+        #[unsafe(no_mangle)] pub fn i32_tup(v:(i32,u16))->(i32,u16){(v.0^67,v.1^9)}
+        #[repr(C)] pub struct E {pub a:u8,pub b:u16}
+        #[repr(C)] pub struct F {pub a:u32,pub b:i8}
+        #[unsafe(no_mangle)] pub fn e_in(v:E)->u32{(v.a as u32)|((v.b as u32)<<8)}
+        #[unsafe(no_mangle)] pub fn f_in(v:F)->u32{v.a^(v.b as u32)}
+        #[unsafe(no_mangle)] pub fn mixed(x:u32,y:u32,z:u32,v:(u8,u16),w:u32)->u32{x^y^z^(v.0 as u32)^(v.1 as u32)^w}
+        #[unsafe(no_mangle)] pub fn stacked(x:u32,y:u32,z:u32,q:u32,v:E,w:u32)->u32{x^y^z^q^(v.a as u32)^(v.b as u32)^w}
+        #[unsafe(no_mangle)] pub fn combine(x:A,y:E)->(u16,u8){(y.b^(x.1 as u16),x.0^y.a)}
+        #[unsafe(no_mangle)] pub fn signed(a:(i8,i16))->(i16,i32){(a.0 as i16,a.1 as i32)}
+        #[unsafe(no_mangle)] pub fn adjust(mut a:E,d:u16)->E{a.b=a.b.wrapping_add(d);a}
+        #[unsafe(no_mangle)] pub fn alias(v:C,p:&mut C)->C{let x=p.x;p.y=v.y;C{x:v.x^x,y:v.y}}
+        #[unsafe(no_mangle)] pub fn borrow(v:&E)->E{E{a:v.a^0x9e,b:v.b^0xbeef}}
+        #[unsafe(no_mangle)] pub extern "C" fn packed_c(v:A)->A{A(v.1,v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn packed_c32(v:C)->C{C{x:v.y as u32,y:v.x as i32}}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("integer-pair", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let pairs = f.assumes.iter().any(|a| a.contains("integer pairs"));
+            assert_eq!(pairs, !f.name.starts_with("packed_c"), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("a_in", "(v.1 as u32)<<16", "(v.0 as u32)<<16"),
+            ("a_ret", "A(y,x)", "A(x,y)"),
+            ("b_ret", "B(y,x)", "B(y,x^1)"),
+            ("d_ret", "D(y,x)", "D(y^1,x)"),
+            ("i32_tup", "v.1^9", "v.1^8"),
+            ("mixed", "(v.1 as u32)^w", "(v.0 as u32)^w"),
+            ("stacked", "(v.b as u32)^w", "(v.a as u32)^w"),
+            ("combine", "x.0^y.a", "x.1^y.a"),
+            ("signed", "a.0 as i16", "a.0 as u8 as i16"),
+            ("alias", "p.y=v.y", "p.y=v.y^1"),
+            ("packed_c", "A(v.1,v.0)", "A(v.0,v.1)"),
+        ] {
+            let p = cverif::rust::parse_text("pairs.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}

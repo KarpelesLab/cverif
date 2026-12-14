@@ -60,7 +60,7 @@ pub(crate) struct Assumptions {
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
-    pub tuple_abi: bool,
+    pub integer_pair_abi: bool,
     pub object_abi: bool,
     pub atomic_access: bool,
     pub wide_abi: bool,
@@ -449,7 +449,7 @@ fn signature(
             return Err("Rust Drop type passed by value".into());
         }
         names.types.require_abi(ty)?;
-        if !c_abi && names.types.is_struct(ty) {
+        if !c_abi && names.types.is_struct(ty) && tagged::word_fields(prog, ty).is_none() {
             return Err("native Rust aggregate calling convention".into());
         }
     }
@@ -871,7 +871,12 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
             atomic_access: false,
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
-            tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
+            integer_pair_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .any(|&t| tagged::word_fields(prog, t).is_some()),
             wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
             float_minmax: false,
             float_signum: false,
