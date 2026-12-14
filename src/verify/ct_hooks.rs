@@ -934,6 +934,44 @@ fn ct_source(job: &Job, v: &Violation) -> Option<(String, u32)> {
     })
 }
 
+/// Possible secret stores discovered before trying an inductive proof.
+/// A step starts in a hypothetical state. If the proof fails, stores in
+/// this state can be unreachable, e.g. the first index can put a store
+/// one word before an array in a loop with a pre-increment (#74).
+///
+/// Only a successful proof can replace exploration. An unsuccessful
+/// attempt contributes no paths to the result. Keep the stores of the
+/// explored paths and collect more on any subsequent exploration. A
+/// bounded result still bounds every caller relying on this summary.
+/// This never rolls back a violation or a callee obligation.
+pub(super) struct StoreCheckpoint {
+    dirty: bool,
+    fixed: BTreeSet<u32>,
+    params: BTreeSet<usize>,
+    extents: BTreeMap<usize, Option<u64>>,
+    masks: BTreeMap<usize, Option<crate::ct::StoreMask>>,
+}
+
+impl StoreCheckpoint {
+    pub(super) fn save(c: &Checker) -> Self {
+        Self {
+            dirty: c.dirty,
+            fixed: c.fixed_stores.clone(),
+            params: c.dirty_params.clone(),
+            extents: c.dirty_extents.clone(),
+            masks: c.store_masks.clone(),
+        }
+    }
+
+    pub(super) fn restore(self, c: &mut Checker) {
+        c.dirty = self.dirty;
+        c.fixed_stores = self.fixed;
+        c.dirty_params = self.params;
+        c.dirty_extents = self.extents;
+        c.store_masks = self.masks;
+    }
+}
+
 /// Fold what the checker found into the result of the function.
 pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
     let Some(ct) = &job.ct else { return };
@@ -2042,5 +2080,45 @@ pub(super) fn ct_auto(
         } else {
             format!("{}, checked for caller {list}", ct.note)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StoreCheckpoint;
+    use crate::ct::{Options, Spec};
+    use crate::image::Image;
+    use crate::sym::{Ctx, Limits};
+    use std::sync::Arc;
+
+    #[test]
+    fn failed_loop_drops_only_the_trial_stores() {
+        let src = "void helper(unsigned *p, unsigned key) { p[10] = key; }";
+        let prog = crate::c::parse_text("loop.c", src, &Default::default()).unwrap();
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let mut opts = Options::default();
+        opts.funcs.push(("helper".into(), vec!["1".into()]));
+        let spec = Arc::new(Spec::new(&prog, &image, &[], &opts).unwrap());
+        let fid = prog.funcs.iter().position(|f| &*f.name == "helper").unwrap() as u32;
+        let mut ctx = Ctx::new(Limits::default());
+        let p = ctx.tm.sym("p", 32);
+        let key = ctx.tm.sym("key", 32);
+        let mut c = spec
+            .checker(&mut ctx, &prog, fid, &[p, key], &[vec![p], vec![key]], &[])
+            .unwrap();
+        let data = ctx.tm.add_const(p, 40);
+        let count = ctx.tm.add_const(p, 36);
+        c.stored(&mut ctx, data, key);
+        let before = StoreCheckpoint::save(&c);
+        c.begin_step_from(&mut ctx, &[], None, &Default::default());
+        c.stored(&mut ctx, count, key);
+        assert_eq!(c.store_masks[&0], Some(0x600));
+        c.end_steps(&mut ctx);
+        before.restore(&mut c);
+        assert_eq!(c.store_masks[&0], Some(0x400));
+        assert_eq!(c.dirty_extents[&0], Some(0x400));
+        // A write to the same counter from an actual path must survive.
+        c.stored(&mut ctx, count, key);
+        assert_eq!(c.store_masks[&0], Some(0x600));
     }
 }

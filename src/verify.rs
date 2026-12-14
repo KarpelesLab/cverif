@@ -11381,6 +11381,7 @@ fn verify_attempt(
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
             job.watch.set(job.calls == CallMode::Retry);
+            let stores = job.ct.as_ref().map(|ct| ct_hooks::StoreCheckpoint::save(&ct.borrow()));
             let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), &mut join_retry);
             job.watch.set(false);
             ctx.abandon = false;
@@ -11417,7 +11418,12 @@ fn verify_attempt(
                     by_induction = true;
                     break;
                 }
-                Err(f) => induction_failure = Some(f),
+                Err(f) => {
+                    if let Some((stores, ct)) = stores.zip(job.ct.as_ref()) {
+                        stores.restore(&mut ct.borrow_mut());
+                    }
+                    induction_failure = Some(f);
+                }
             }
             // Retry with the callee suggested by the induction before a
             // path-by-path exploration can exhaust the budget. Nothing is
@@ -11458,6 +11464,7 @@ fn verify_attempt(
         let profile = (ctx.forks, ctx.fork_whys.clone());
         marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
+        let stores = job.ct.as_ref().map(|ct| ct_hooks::StoreCheckpoint::save(&ct.borrow()));
         let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), join_retry);
         ctx.prof_exit();
         if let Some(ct) = &job.ct {
@@ -11490,6 +11497,9 @@ fn verify_attempt(
             Err(f) => {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
                     eprintln!("join cuts: {f:?}");
+                }
+                if let Some((stores, ct)) = stores.zip(job.ct.as_ref()) {
+                    stores.restore(&mut ct.borrow_mut());
                 }
                 join_failure = Some(f);
             }
