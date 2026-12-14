@@ -6,6 +6,8 @@ use std::collections::HashSet;
 #[derive(Clone, Default)]
 pub(super) struct Types {
     pub paths: HashMap<TypeId, String>,
+    pub variants: HashMap<String, variant::Variant>,
+    pub variant_count: HashMap<TypeId, usize>,
     pub named: HashMap<String, TypeId>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
@@ -230,10 +232,14 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 if !head.t.is_empty() {
                     return true;
                 }
-                let Ok(ty) = enumeration(prog, names, d, path) else {
+                if let Ok(ty) = enumeration(prog, names, d, path) {
+                    ty
+                } else if let Ok(ty) = variant::collect(prog, names, d, path) {
+                    names.types.local_only.insert(ty);
+                    ty
+                } else {
                     return true;
-                };
-                ty
+                }
             } else if *kind == "type" {
                 let result = head.expect("=").and_then(|_| head.ty(prog, names, &d.module));
                 let Ok(ty) = result else { return true };

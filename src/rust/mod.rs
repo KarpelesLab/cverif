@@ -30,6 +30,7 @@ mod string;
 pub(crate) mod symbols;
 pub(crate) mod tagged;
 mod types;
+mod variant;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;

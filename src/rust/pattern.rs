@@ -52,6 +52,9 @@ impl<'a> Parser<'_, 'a> {
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
         let mut arms = src.group("{")?;
+        if let Some(&count) = self.names.types.variant_count.get(&ty) {
+            return self.variant_match(test, arms, depth, count);
+        }
         if option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty) {
             return self.option_match(test, arms, depth);
         }

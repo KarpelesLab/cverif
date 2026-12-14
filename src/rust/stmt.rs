@@ -297,10 +297,9 @@ impl<'a> Parser<'_, 'a> {
         if c.eat(";") {
             return Ok(SK::Empty);
         }
-        if c.peek() == "let"
-            && c.t
-                .get(1)
-                .is_some_and(|t| matches!(t.text, "Some" | "None" | "Ok" | "Err"))
+        let mut scan = *c;
+        if scan.eat("let")
+            && (matches!(scan.peek(), "Some" | "None" | "Ok" | "Err") || self.variant_path(&mut scan).is_some())
         {
             let (test, binding) = self.condition(c, 0)?;
             c.expect("else")?;

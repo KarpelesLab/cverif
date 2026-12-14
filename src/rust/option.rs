@@ -318,10 +318,15 @@ impl<'a> Parser<'_, 'a> {
 
     /// Read the condition after `if` or `while`. A let pattern can
     /// introduce a binding for the successful branch.
-    pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Option<u32>)> {
+    pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Vec<u32>)> {
         if !c.eat("let") {
             let cond = self.parse_expr(c, 1, depth)?;
-            return Ok((self.resolve(cond, BOOL)?, None));
+            return Ok((self.resolve(cond, BOOL)?, vec![]));
+        }
+        let mut scan = *c;
+        if let Some(variant) = self.variant_path(&mut scan).cloned() {
+            *c = scan;
+            return self.variant_condition(c, &variant, depth);
         }
         let pat = self.option_pattern(c)?;
         c.expect("=")?;
@@ -329,7 +334,7 @@ impl<'a> Parser<'_, 'a> {
         let ty = x.ty;
         let (save, value, flag) = self.unpack(x)?;
         let (save, binding) = self.bind_option(ty, &pat, save, value, &flag)?;
-        Ok((then(save, pat.test(flag)), binding))
+        Ok((then(save, pat.test(flag)), binding.into_iter().collect()))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {

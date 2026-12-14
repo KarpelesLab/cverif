@@ -772,6 +772,9 @@ impl<'a> Parser<'_, 'a> {
                 if let Some((ty, v)) = self.names.constant(&path)? {
                     return Ok(expr(loc, ty, EK::Const(v)));
                 }
+                if let Some(variant) = self.names.types.variants.get(&path) {
+                    return self.variant_value(variant, loc, c, depth);
+                }
                 if let Some(&ty) = self.names.types.named.get(&path)
                     && self.names.types.is_struct(ty)
                 {
