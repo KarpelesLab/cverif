@@ -30,16 +30,22 @@ pub(super) struct Definition<'s> {
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
+pub(super) type Sources<'s> = HashMap<&'s str, &'s str>;
 
 /// A child file inherits precisely the definitions visible at its mod
 /// declaration. Siblings may see different definitions of the same name.
 pub(super) struct Expansion<'s> {
     pub tokens: Vec<Token<'s>>,
     pub children: HashMap<String, Scope<'s>>,
+    /// Expansion pauses at an external #[macro_use] whose text is still
+    /// needed. No subsequent items can be expanded in the old scope.
+    pub missing: Option<String>,
 }
 
 struct Expander<'o, 's> {
     opts: &'o Options,
+    sources: &'o Sources<'s>,
+    missing: Option<String>,
     defs: Scope<'s>,
     children: HashMap<String, Scope<'s>>,
     remaining: usize,
@@ -62,6 +68,7 @@ pub(super) fn expand<'s>(
     opts: &Options,
     module: &str,
     defs: Scope<'s>,
+    sources: &Sources<'s>,
 ) -> Result<Expansion<'s>> {
     if defs.is_empty()
         && !tokens.windows(2).any(|t| {
@@ -72,10 +79,13 @@ pub(super) fn expand<'s>(
         return Ok(Expansion {
             tokens,
             children: HashMap::new(),
+            missing: None,
         });
     }
     let mut expander = Expander {
         opts,
+        sources,
+        missing: None,
         defs,
         children: HashMap::new(),
         remaining: 200_000,
@@ -86,18 +96,18 @@ pub(super) fn expand<'s>(
     Ok(Expansion {
         tokens: out,
         children: expander.children,
+        missing: expander.missing,
     })
 }
 
 impl<'s> Expander<'_, 's> {
-    /// Process a module or item expansion. The caller of an inline module
-    /// restores the old scope. In contrast, definitions produced by an
-    /// invocation in this module remain visible to its following items.
+    /// Definitions produced by an invocation or a #[macro_use] module
+    /// remain visible to subsequent items in this module.
     fn items(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, module: &str, depth: usize) -> Result<()> {
         if depth > 40 {
             return Err("Rust item macro expansion limit".into());
         }
-        while !src.t.is_empty() {
+        while !src.t.is_empty() && self.missing.is_none() {
             // Inner attributes belong to the surrounding file/module.
             while src.peek() == "#" && src.t.get(1).is_some_and(|t| t.text == "!") {
                 let start = src.t;
@@ -108,8 +118,16 @@ impl<'s> Expander<'_, 's> {
             }
             let start = src.t;
             let mut unknown = false;
+            let mut macro_use = None;
             while src.eat("#") {
+                let offset = start.len() - src.t.len() - 1;
                 let attr = src.group("[")?;
+                if attr.peek() == "macro_use" {
+                    if attr.t.len() != 1 || macro_use.is_some() {
+                        return Err("unsupported Rust #[macro_use] attribute".into());
+                    }
+                    macro_use = Some(offset..start.len() - src.t.len());
+                }
                 if !matches!(
                     attr.peek(),
                     "macro_export" | "allow" | "deny" | "warn" | "forbid" | "doc"
@@ -178,7 +196,6 @@ impl<'s> Expander<'_, 's> {
                 self.items(cursor(&generated), out, module, depth + 1)?;
                 continue;
             }
-            out.extend_from_slice(attrs);
             let before = src.t;
             let (mut head, body) = src.item()?;
             let whole = &before[..before.len() - src.t.len()];
@@ -188,8 +205,21 @@ impl<'s> Expander<'_, 's> {
             if head.peek() == "use" && whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
                 return Err("a Rust import may shadow cfg!".into());
             }
-            if attrs.iter().any(|t| t.text == "macro_use") {
-                return Err("unsupported Rust #[macro_use] import".into());
+            let import = macro_use.is_some();
+            if let Some(range) = macro_use {
+                if head.peek() != "mod" {
+                    return Err("unsupported Rust #[macro_use] import".into());
+                }
+                let start = out.len();
+                out.extend_from_slice(&attrs[..range.start]);
+                out.extend_from_slice(&attrs[range.end..]);
+                // In particular, an unresolved cfg must not expose definitions.
+                let export = cursor(&out[start..]).attributes(module, &mut String::new())?;
+                if export.unsupported.is_some() || export.symbol.is_some() {
+                    return Err("unresolved attribute on Rust #[macro_use] module".into());
+                }
+            } else {
+                out.extend_from_slice(attrs);
             }
             if head.eat("mod") {
                 let child = modules::join(module, head.ident()?);
@@ -197,7 +227,9 @@ impl<'s> Expander<'_, 's> {
                     out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
                     let mark = self.defs.len();
                     self.items(body, out, &child, depth + 1)?;
-                    self.defs.truncate(mark);
+                    if !import {
+                        self.defs.truncate(mark);
+                    }
                     out.push(whole.last().unwrap().clone());
                 } else {
                     out.extend_from_slice(whole);
@@ -205,7 +237,19 @@ impl<'s> Expander<'_, 's> {
                         .remaining
                         .checked_sub(self.defs.len())
                         .ok_or("Rust macro scope limit")?;
-                    self.children.insert(child, self.defs.clone());
+                    self.children.insert(child.clone(), self.defs.clone());
+                    if import {
+                        let Some(text) = self.sources.get(child.as_str()) else {
+                            self.missing = Some(child);
+                            break;
+                        };
+                        // Only the definitions escape. The loader keeps the
+                        // child's own items and descendants in its source file.
+                        let tokens = cfg::select(super::lex::lex(text)?, self.opts)?;
+                        let children = std::mem::take(&mut self.children);
+                        self.items(cursor(&tokens), &mut Vec::new(), &child, depth + 1)?;
+                        self.children = children;
+                    }
                 }
             } else if let Some(body) = body {
                 out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);

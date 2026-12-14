@@ -83,11 +83,42 @@ fn unhandled_macros_are_not_guessed() {
         "macro_rules! m { () => { m!(); } } m!();",
         "macro_rules! cfg { ($x:tt) => { true } }",
         "mod m { #[macro_export] macro_rules! assert { ($x:tt) => { 1 } } }",
-        "#[macro_use] mod m { macro_rules! foo { () => { 0 } } }",
+        "#[macro_use] extern crate unknown;",
+        "#[macro_use(foo)] mod m { macro_rules! foo { () => { 0 } } }",
+        "#[macro_use] #[cfg(maybe)] mod m { macro_rules! foo { () => { 0 } } }",
+        "#[macro_use] mod missing;",
         "use external::flag as cfg; fn f() -> u32 { cfg!(test) as u32 }",
     ] {
         assert!(cverif::rust::parse_text("app.rs", src).is_err(), "{src}");
     }
+}
+
+#[test]
+fn macro_use_obeys_declaration_order_and_lexical_scope() {
+    let source = r#"
+        macro_rules! value { () => { 2u32 } }
+        #[macro_use] mod helpers {
+            #[macro_use] mod nested { macro_rules! value { () => { 5u32 } } }
+            mod hidden { macro_rules! value { () => { 9u32 } } }
+        }
+        #[no_mangle] pub fn f()->u32 { value!() }
+    "#;
+    let five = &[5, 0x20, 0x70, 0x47];
+    assert_eq!(status(source, five), Status::Proved);
+    for changed in [
+        source.replacen("#[macro_use]", "", 1),
+        source.replace("#[macro_use] mod nested", "mod nested"),
+        source.replace("mod hidden", "#[macro_use] mod hidden"),
+        source.replace("#[no_mangle]", "macro_rules! value { () => { 3u32 } } #[no_mangle]"),
+    ] {
+        assert!(matches!(status(&changed, five), Status::Mismatch(_)), "{changed}");
+    }
+    let early = r#"
+        macro_rules! value { () => { 2u32 } }
+        #[no_mangle] pub fn f()->u32 { value!() }
+        #[macro_use] mod later { macro_rules! value { () => { 5u32 } } }
+    "#;
+    assert_eq!(status(early, &[2, 0x20, 0x70, 0x47]), Status::Proved);
 }
 
 #[test]
@@ -284,6 +315,14 @@ fn rustc_item_and_expression_macros() {
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(15) } }
         mod inner_files { mod after; }
 
+        #[macro_use]
+        #[path = "support/helpers.rs"]
+        mod tools;
+        imported!(from_tools);
+        #[macro_use] mod overrides;
+        imported!(from_override);
+        mod later;
+
         macro_rules! step {
             (r, [$x:expr]) => { $x.rotate_left(1) };
             (s, [$x:expr]) => { $x.rotate_right(1) };
@@ -314,6 +353,28 @@ fn rustc_item_and_expression_macros() {
     .unwrap();
     fs::write(dir.join("before/leaf.rs"), "child!(from_leaf);").unwrap();
     fs::write(dir.join("inner_files/after.rs"), "child!(from_after);").unwrap();
+    fs::create_dir_all(dir.join("support")).unwrap();
+    fs::write(
+        dir.join("support/helpers.rs"),
+        r#"
+        #[macro_use] mod nested;
+        macro_rules! imported {
+            ($name:ident) => {
+                #[unsafe(no_mangle)] pub fn $name(x:u32)->u32 { adjust!(x) }
+            }
+        }
+        child!(inside_tools);
+        "#,
+    )
+    .unwrap();
+    let nested = dir.join("support/nested.rs");
+    fs::write(&nested, "macro_rules! adjust { ($x:expr) => { $x.wrapping_add(17) } }").unwrap();
+    fs::write(
+        dir.join("overrides.rs"),
+        "macro_rules! adjust { ($x:expr) => { $x.wrapping_add(18) } }",
+    )
+    .unwrap();
+    fs::write(dir.join("later.rs"), "child!(from_later);").unwrap();
     let obj = dir.join("app.o");
     let output = Command::new("rustc")
         .args([
@@ -367,6 +428,10 @@ fn rustc_item_and_expression_macros() {
         "from_before",
         "from_after",
         "from_leaf",
+        "inside_tools",
+        "from_tools",
+        "from_override",
+        "from_later",
     ] {
         assert!(
             stdout
@@ -375,6 +440,7 @@ fn rustc_item_and_expression_macros() {
             "{name}: {stdout}"
         );
     }
+    fs::write(&nested, "macro_rules! adjust { ($x:expr) => { $x.wrapping_add(21) } }").unwrap();
     fs::write(
         &path,
         src.replace("fn helper()->u32 {3}", "fn helper()->u32 {4}")
@@ -389,7 +455,7 @@ fn rustc_item_and_expression_macros() {
     .unwrap();
     let (status, stdout) = run();
     assert_eq!(status, Some(1), "{stdout}");
-    for name in ["from_leaf", "from_after"] {
+    for name in ["from_leaf", "from_after", "from_override", "from_later"] {
         assert!(
             stdout.lines().any(|l| l.starts_with("PROVED") && l.contains(name)),
             "{stdout}"
@@ -399,6 +465,8 @@ fn rustc_item_and_expression_macros() {
         "first",
         "fifth",
         "from_before",
+        "inside_tools",
+        "from_tools",
         "checked",
         "item",
         "collision",

@@ -21,20 +21,33 @@ impl Source {
         }
     }
 
-    fn expand<'s>(&'s self, options: &Options, scope: macros::Scope<'s>) -> Result<macros::Expansion<'s>> {
+    fn expand<'s>(
+        &'s self,
+        options: &Options,
+        scope: macros::Scope<'s>,
+        files: &macros::Sources<'s>,
+    ) -> Result<macros::Expansion<'s>> {
         let tokens = cfg::select(lex::lex(&self.text)?, options)?;
-        macros::expand(tokens, options, &self.module, scope)
+        macros::expand(tokens, options, &self.module, scope, files)
     }
+}
+
+fn texts(sources: &[Source]) -> macros::Sources<'_> {
+    sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect()
 }
 
 /// The loader orders parents before children. Keep inherited definitions
 /// as tokens borrowing the original file, without synthesizing Rust text.
 pub(super) fn tokens<'s>(sources: &'s [Source], opts: &Options) -> Result<Vec<Vec<Token<'s>>>> {
+    let files = texts(sources);
     let mut scopes = HashMap::new();
     let mut tokens = Vec::with_capacity(sources.len());
     for source in sources {
         let inherited = scopes.remove(&source.module).unwrap_or_default();
-        let expansion = source.expand(opts, inherited)?;
+        let expansion = source.expand(opts, inherited, &files)?;
+        if let Some(module) = expansion.missing {
+            return Err(format!("external macro module '{module}' needs a source file"));
+        }
         tokens.push(expansion.tokens);
         scopes.extend(expansion.children);
     }
@@ -52,17 +65,17 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
     for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
         let mut loader = Loader {
             opts: opts.rust_options(path),
-            sources: Vec::new(),
+            loaded: 0,
             active: HashSet::new(),
         };
         let root = path.parent().unwrap_or(Path::new(""));
-        let result = loader.read(path, "", root, 0, Vec::new()).map(|()| {
-            for source in loader.sources.iter().skip(1) {
+        let result = loader.read(path, "", root, 0, Vec::new()).map(|sources| {
+            for source in sources.iter().skip(1) {
                 if let Ok(file) = source.path.canonicalize() {
                     nested.insert(file);
                 }
             }
-            Arc::new(loader.sources)
+            Arc::new(sources)
         });
         inputs.insert(path.clone(), result);
     }
@@ -98,17 +111,25 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
 
 struct Loader<'a> {
     opts: &'a Options,
-    sources: Vec<Source>,
+    loaded: usize,
     active: HashSet<PathBuf>,
 }
 
 impl Loader<'_> {
-    fn read(&mut self, path: &Path, module: &str, dir: &Path, depth: usize, scope: macros::Scope<'_>) -> Result<()> {
+    fn read(
+        &mut self,
+        path: &Path,
+        module: &str,
+        dir: &Path,
+        depth: usize,
+        scope: macros::Scope<'_>,
+    ) -> Result<Vec<Source>> {
         let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
         if !self.active.insert(canonical.clone()) {
             return Err(format!("cyclic Rust module at {}", path.display()));
         }
-        if self.sources.len() + self.active.len() > u16::MAX as usize {
+        self.loaded += 1;
+        if self.loaded > u16::MAX as usize {
             return Err("too many Rust module files".into());
         }
         let source = Source {
@@ -117,28 +138,45 @@ impl Loader<'_> {
             text: std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
         };
         let attrs = path.parent().unwrap_or(Path::new(""));
-        let mut expansion = source
-            .expand(self.opts, scope)
+        // A #[macro_use] file can define the next item, including another
+        // external module. Freeze the prefix through that file, then expand
+        // with its macros in scope. Each file is read only once.
+        let mut prefix = Vec::new();
+        let mut loaded = 0;
+        loop {
+            let mut expansion = source
+                .expand(self.opts, scope.clone(), &texts(&prefix))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut children = Vec::new();
+            scan(
+                Cursor::new(&expansion.tokens, 0),
+                module,
+                dir,
+                attrs,
+                depth,
+                &mut children,
+            )
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut children = Vec::new();
-        scan(
-            Cursor::new(&expansion.tokens, 0),
-            module,
-            dir,
-            attrs,
-            depth,
-            &mut children,
-        )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-        // Keep this source alive while descendants borrow its macro bodies.
-        let index = self.sources.len();
-        for child in children {
-            let inherited = expansion.children.remove(&child.module).unwrap_or_default();
-            self.read(&child.path, &child.module, &child.dir, child.depth, inherited)?;
+            if let Some(needed) = &expansion.missing
+                && (children.len() <= loaded || children.last().is_none_or(|child| &child.module != needed))
+            {
+                return Err(format!("unresolved Rust macro module '{needed}'"));
+            }
+            let mut next = Vec::new();
+            for child in children.into_iter().skip(loaded) {
+                let inherited = expansion.children.remove(&child.module).unwrap_or_default();
+                next.extend(self.read(&child.path, &child.module, &child.dir, child.depth, inherited)?);
+                loaded += 1;
+            }
+            let complete = expansion.missing.is_none();
+            prefix.extend(next);
+            if complete {
+                break;
+            }
         }
-        self.sources.insert(index, source);
         self.active.remove(&canonical);
-        Ok(())
+        prefix.insert(0, source);
+        Ok(prefix)
     }
 }
 
