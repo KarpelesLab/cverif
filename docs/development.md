@@ -151,6 +151,13 @@ search's path were added (how many), `a[48d2]events@8900` per plan attempted (th
 addresses, low 16 bits; the failure code or `ok`; the work when it ended) and
 `P@15507 Pevents@22899` for the stage that cuts at path prefixes.
 
+## Rust source tests
+
+`cargo test --release --test rust` exercises raw Thumb fixtures, mixed C and
+Rust files, and compiler-generated objects. Install the cross target with
+`rustup target add thumbv7em-none-eabi` for the object tests. CI installs it.
+The remaining Rust tests run without it.
+
 ## The cache format
 
 `src/cache.rs` holds a `FORMAT` number that is part of every cache key and of every stored

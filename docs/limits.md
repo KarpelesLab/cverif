@@ -5,6 +5,11 @@ cverif is at an early stage. Known gaps are reported as `UNSUPPORTED`,
 The limits of each mode and feature are gathered here; the pages that describe them
 link back.
 
+## Rust
+
+See [Rust semantics and limits](rust.md#semantics-and-limits) for the supported
+types, calling conventions, overflow assumptions and source constructs.
+
 ## General
 
 - **Loops.** What is proved by induction, and which loop shapes are explored to a

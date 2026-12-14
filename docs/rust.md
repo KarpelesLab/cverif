@@ -1,0 +1,103 @@
+# Checking Rust on ARM Thumb
+
+cverif reads a subset of Rust directly from `.rs` files. It parses the source
+into typed expressions and control flow, then uses the same symbolic execution,
+machine-code checks and coverage reporting as for C. It does not run Cargo,
+rustc or a build script. The crate still has no dependencies.
+
+## First run
+
+Save this as `mix.rs`.
+
+```rust
+#![no_std]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mix(x: u32, y: u32) -> u32 {
+    let v = x.rotate_left(7) ^ y;
+    v.wrapping_add(0x1234_5678)
+}
+```
+
+Build the object and check it against the file.
+
+```sh
+rustup target add thumbv7em-none-eabi
+rustc --edition=2024 --crate-type=lib --target thumbv7em-none-eabi \
+      -O -C overflow-checks=off --emit=obj mix.rs -o mix.o
+cverif mix.o mix.rs --constant-time mix:x
+```
+
+The result for `mix` should be `PROVED` with `[constant time]`. Changing the
+rotation in the source to 8 and checking the original object gives a
+`MISMATCH` with an input demonstrating the difference. The
+[constant-time check](constant-time.md) is optional.
+
+For a linked firmware, list Rust and C files together. A C prototype and the
+Rust definition of the exported symbol refer to one function, in either file
+order. Directories are searched recursively for both extensions.
+
+```sh
+cverif firmware.elf app.c mix.rs -I include --json report.json
+cverif firmware.elf --compile-commands build/compile_commands.json mix.rs
+```
+
+C preprocessor flags and compilation database entries apply to C. Supply the
+Rust files as source arguments. Use the same files as the build, with the
+relevant configuration already selected.
+
+## Function names and calling conventions
+
+- `#[no_mangle]` and `#[unsafe(no_mangle)]` use the function name. For
+  `#[export_name = "mix"]` or `#[unsafe(export_name = "mix")]`, use the
+  exported symbol `mix` in `--only`, `--constant-time` and the other options.
+  Direct calls in Rust still use the source identifier.
+- Ordinary non-generic functions at the crate root use `crate_name::function`
+  in the report and on the command line, for example
+  `--only mix::fold --constant-time mix::fold:x`. The crate name comes from
+  `#![crate_name = "..."]` or the file stem with hyphens replaced by underscores.
+  Only complete root paths in Rust v0 or legacy mangling match. A nested item
+  with the same final name does not count. Ambiguous paths are left unbound.
+  Pass a crate root under its build name when the build sets a custom name.
+- `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
+  native ABI is unstable. For native functions cverif accepts only 32-bit
+  arguments and 32-bit or unit results, and the verdict states the assumption
+  that they use AAPCS. In particular, `no_mangle` alone does not specify a C ABI.
+
+## Semantics and limits
+
+The input is assumed to be valid Rust. cverif checks the compiled result and
+does not type-check a crate or prove that its unsafe code meets Rust's safety
+requirements.
+
+- Supported scalars include `bool`, signed and unsigned 8-, 16-, 32- and
+  64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
+  their Rust widths. Integer casts truncate or extend according to the source
+  type. Comparisons produce booleans.
+- **Ordinary arithmetic is read with `-C overflow-checks=off`.** A result
+  relying on that reading names it. Sums, differences, products and negations
+  wrap, and shifts mask the count to the operand width. Explicit
+  `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg`,
+  `wrapping_shl` and `wrapping_shr` need no such assumption. Rust division
+  and remainder can panic even with checks off, so the divisor must be a
+  known positive integer constant. Panic paths and unwinding are unsupported.
+- Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
+  `to_le`, `to_be` and `count_ones`. The target is little-endian.
+- Bindings, shadowing, assignments, early returns, tail expressions,
+  `if`/`else`, `while`, `break`, `continue` and calls to functions in the
+  same file are supported. Literal types come from the surrounding expression
+  or type annotation. Give a literal-only binding a suffix or annotation,
+  such as `let mut n = 0u32;`. Separate calls and pointer accesses into
+  statements when their evaluation order matters.
+- Raw pointers to integers support dereference, stores and in-bounds
+  `.add(index)`. As in C the accesses must be valid and aligned. A raw
+  dereference disables C type-based alias assumptions for the program,
+  including mixed-language calls. Rust references, slices, aggregates,
+  volatile operations and atomics are outside this subset.
+- There is no module loading, macro expansion, trait resolution, generic
+  instantiation or Cargo feature selection. Unsupported bodies with known
+  symbols get `UNSUPPORTED`. When an item may change the interpretation of
+  other items, for example by shadowing a primitive type, the whole file can
+  be rejected. The CLI reports skipped files. Unmatched code remains outside
+  proved binary coverage. Check `-v` and both coverage figures, especially for
+  a source tree with generated code or nested modules.

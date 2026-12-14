@@ -19,6 +19,10 @@ for software floating point or for the floating-point units of the Cortex-M4F, M
 (`-mfpu=fpv4-sp-d16`, `fpv5-d16`, `fpv5-sp-d16`) with either calling convention
 (`-mfloat-abi=hard` or `softfp`).
 
+Rust support targets integer functions compiled for Thumb by rustc. See
+[Checking Rust on ARM Thumb](rust.md) for the supported subset, including the
+`-C overflow-checks=off` assumption for ordinary arithmetic.
+
 ## Inputs
 
 `<BINARY>` is an ELF file with symbols — a relocatable object or a linked
@@ -71,7 +75,9 @@ String literals are compared by content: a pointer to a literal is correct if
 it points to read-only bytes equal to the literal, wherever the linker put
 or merged them.
 
-`<SOURCE>` is any number of C files or directories. `-I`, `-D`, `-U` and
+`<SOURCE>` accepts C and [Rust](rust.md) files in any combination, directories
+searched recursively for `*.c` and `*.rs`, and explicitly named [assembly](assembly.md)
+files. For C, `-I`, `-D`, `-U` and
 `-include` work as they do for a compiler. `-v` lists the source lines and binary functions that no
 proof covers. For linked or raw code built with `-frwpi`, give the data base address the
 firmware loads into r9 with `--static-base <hex>` (relocatable objects need

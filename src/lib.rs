@@ -1,4 +1,4 @@
-//! cverif — verifies that compiled machine code faithfully matches its C source.
+//! cverif — verifies that compiled machine code faithfully matches its C or Rust source.
 
 pub mod bindiff;
 pub mod bv;

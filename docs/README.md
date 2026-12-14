@@ -5,6 +5,7 @@ Start with the [README](../README.md) for what cverif is and a first run.
 | Page | What it covers |
 |---|---|
 | [usage.md](usage.md) | Supported targets; inputs (ELF, raw, Intel HEX, S-records, `--symbols`, link maps); `--compile-commands`; the C standard and predefined macros; `__FILE__` and prefix maps; raw images and `--data`; the core (`--cpu`, `--fpu`); speed and limits; `--certify`; `--cache`; an index of every option |
+| [rust.md](rust.md) | Rust example, export names, calling conventions, arithmetic and limits |
 | [output.md](output.md) | A full example; what each status and summary line means; exit status; coverage files (`--lcov`, `--drcov`, `--json`) and what the two coverage figures count; `--explain`, `--dump`, `--dump-binary` and the JSON explanation; the assumptions a result may name |
 | [compare.md](compare.md) | `--compare`: two binaries against each other, the assumptions, three-way comparison with the source, reviewing a patch, a source tree per image |
 | [discovery.md](discovery.md) | `--discover`: finding and naming functions in an image without a usable symbol table, auditing a given table, discovery at the scale of a firmware |

@@ -5,8 +5,9 @@
 [![docs.rs](https://img.shields.io/docsrs/cverif)](https://docs.rs/cverif)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-cverif checks the work of a C compiler. Given a C source tree and a compiled
-binary, it **proves** that the machine code computes exactly what the source
+cverif checks the work of a compiler. Given C source, a
+[supported subset of Rust](docs/rust.md), or both, and a compiled binary,
+it **proves** that the machine code computes exactly what the source
 says — for every input, not for a sample of inputs — and reports how much of
 the source and of the binary the proofs cover.
 
@@ -23,8 +24,10 @@ A wrong `PROVED` is the one thing cverif must never say: what it cannot decide i
 reported as `BOUNDED`, `INCONCLUSIVE` or `UNSUPPORTED`, never guessed, and a verdict that
 rests on an assumption (a callee's own proof, the compilers' aliasing rules, ...) names
 it on its line. cverif does not contain or invoke a compiler and does not trust one.
-It targets ARM Thumb (Cortex-M0 to M33/M35P) built by GCC or clang, including
-`-fropi`/`-frwpi` and hardware or software floating point ([details](docs/usage.md#supported-targets)).
+It targets ARM Thumb (Cortex-M0 to M33/M35P). C builds with GCC and clang
+include `-fropi`/`-frwpi` and hardware or software floating point
+([details](docs/usage.md#supported-targets)). For Rust, start with
+[`no_std` integer functions](docs/rust.md) built by rustc.
 
 ## Install
 
@@ -68,6 +71,11 @@ with the build's own compilation database, `cverif firmware.elf --compile-comman
 build/compile_commands.json`. The exit status is 0 when no difference was found, 1 when
 the binary provably differs, 2 on usage or input errors.
 
+To verify a Rust object, use `cverif mix.o mix.rs`. C and Rust files can be
+checked together, for example `cverif firmware.elf app.c mix.rs`. Ordinary Rust
+arithmetic assumes `-C overflow-checks=off`. The [Rust guide](docs/rust.md)
+includes a runnable example and lists supported syntax and ABI limits.
+
 ## Verdicts
 
 | Status | Meaning |
@@ -103,6 +111,7 @@ Every option: [docs/usage.md](docs/usage.md#option-index) and `cverif --help`.
 ## Documentation
 
 - [Usage](docs/usage.md): inputs, per-file flags, the core, limits, `--certify`, `--cache`
+- [Rust](docs/rust.md) for ARM Thumb and mixed C/Rust builds
 - [Reading the results](docs/output.md): statuses, coverage, `--explain`, `--dump`, JSON
 - [Comparing two binaries](docs/compare.md): `--compare`, with or without the source
 - [Images without a usable symbol table](docs/discovery.md): `--discover`
