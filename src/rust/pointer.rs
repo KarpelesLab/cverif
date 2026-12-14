@@ -270,11 +270,8 @@ impl<'a> Parser<'_, 'a> {
         if matches!(path, "mem::transmute" | "mem::transmute_copy") {
             return self.transmute_call(c, path == "mem::transmute_copy", depth);
         }
-        let expected = if c.eat("<") {
-            let ty = c.ty(self.prog, &self.names, self.module)?;
-            c.eat(",");
-            c.expect(">")?;
-            Some(ty)
+        let expected = if c.peek() == "<" {
+            Some(c.type_argument(self.prog, &self.names, self.module)?)
         } else {
             None
         };

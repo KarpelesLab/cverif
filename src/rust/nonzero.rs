@@ -26,6 +26,81 @@ pub(super) fn niche(p: &Program, ty: TypeId) -> bool {
     option::payload(p, ty).and_then(base).is_some()
 }
 
+/// Close a known number of nested type arguments. The lexer joins two
+/// adjacent closers, as in Option<NonZero<u32>>. Keep shift operators in
+/// expressions untouched.
+fn finish(c: &mut Tokens<'_, '_>, mut levels: usize) -> Result<()> {
+    while levels != 0 {
+        c.eat(",");
+        if levels >= 2 && c.eat(">>") {
+            levels -= 2;
+        } else {
+            c.expect(">")?;
+            levels -= 1;
+        }
+    }
+    Ok(())
+}
+
+/// The primitive's spelling matters. usize and isize share their Thumb
+/// widths with u32 and i32, but are different Rust type arguments.
+pub(super) fn generic(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: usize) -> Result<TypeId> {
+    c.expect("<")?;
+    let mut name = c.ident()?.to_owned();
+    while c.eat("::") {
+        name = modules::join(&name, c.ident()?);
+    }
+    finish(c, outer + 1)?;
+    match names.primitive_name(module, &name) {
+        Some("u32") => Ok(RUST_NONZERO_U32),
+        Some("i32") => Ok(RUST_NONZERO_I32),
+        _ => Err("unsupported Rust NonZero type argument".into()),
+    }
+}
+
+pub(super) fn word(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: usize) -> Option<TypeId> {
+    let mut scan = *c;
+    let path = methods::qualified(&mut scan, names, module).ok()?;
+    let ty = if names.core_path(&path) == Some("num::NonZero") {
+        generic(&mut scan, names, module, outer).ok()?
+    } else {
+        let ty = names.scalar_type(&path).ok()??;
+        base(ty)?;
+        finish(&mut scan, outer).ok()?;
+        ty
+    };
+    *c = scan;
+    Some(ty)
+}
+
+/// Only expose Option<T> in aliases, layout queries and referenced
+/// storage when its physical representation is the NonZero word.
+pub(super) fn optional(
+    c: &mut Tokens<'_, '_>,
+    prog: &mut Program,
+    names: &Names,
+    module: &str,
+    outer: usize,
+) -> Option<TypeId> {
+    if !c.t.get(1).is_some_and(|t| matches!(t.text, "<" | "::")) {
+        return None;
+    }
+    let mut scan = *c;
+    let prelude = c.peek() == "Option"
+        && c.t[1].text == "<"
+        && !names.may_be_pattern(module, "Option")
+        && !names.option_shadows.contains(&modules::join(module, "Option"));
+    let path = methods::qualified(&mut scan, names, module).ok()?;
+    if !prelude && names.core_path(&path) != Some("option::Option") {
+        return None;
+    }
+    scan.expect("<").ok()?;
+    let inner = word(&mut scan, names, module, outer + 1)?;
+    let ty = option::option_type(prog, inner).ok()?;
+    *c = scan;
+    Some(ty)
+}
+
 impl<'a> Parser<'_, 'a> {
     /// Both conversions preserve all bits. In particular, new accepts zero
     /// and produces None. Resolve the owner before recognizing a callback.

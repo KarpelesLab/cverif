@@ -324,6 +324,8 @@ impl Names {
                     Some(
                         "ptr"
                             | "num"
+                            | "num::NonZero"
+                            | "option::Option"
                             | "num::NonZeroU32"
                             | "num::NonZeroI32"
                             | "str"

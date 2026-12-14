@@ -89,6 +89,9 @@ impl<'a> Parser<'_, 'a> {
         if !self.option_prelude("Option") {
             return Err("ambiguous Rust Option type".into());
         }
+        if let Some(ty) = nonzero::optional(c, self.prog, &self.names, self.module, 0) {
+            return Ok(ty);
+        }
         c.expect("Option")?;
         c.expect("<")?;
         let inner = if c.peek() == "(" {

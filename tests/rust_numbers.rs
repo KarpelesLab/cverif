@@ -3254,3 +3254,102 @@ fn scalar_ord_rejects_unknown_traits_and_reversed_bounds() {
     let own = "mod cmp {pub fn min(a:u32,b:u32)->u32{b}} #[no_mangle] fn f(x:u32)->u32{cmp::min(x,u32::MAX)}";
     assert!(matches!(check(&i, own).funcs[0].status, Status::Mismatch(_)));
 }
+
+#[test]
+fn rustc_generic_nonzero_layouts() {
+    let src = r#"#![no_std]
+        use core::num::{NonZero, NonZeroU32, NonZeroI32};
+        use core::mem::{size_of, align_of, size_of_val, align_of_val};
+        type A = u32;
+        type B = i32;
+        type NZ = NonZero<A>;
+        type I = NonZero<i32>;
+        type Optional = Option<NZ>;
+        type OptionalI = Option<NonZero<B>>;
+        type Optional2 = core::option::Option<NonZeroU32>;
+        #[unsafe(no_mangle)] pub fn direct(x:NonZero<u32>)->u32{x.get()}
+        #[unsafe(no_mangle)] pub fn signed(x:core::num::NonZero<i32>)->i32{x.get()}
+        #[unsafe(no_mangle)] pub fn id(x:NonZero<U>)->NZ{x}
+        type U=u32;
+        #[unsafe(no_mangle)] pub fn new_u(x:u32)->Option<NonZero<u32>>{NonZeroU32::new(x)}
+        #[unsafe(no_mangle)] pub fn new_i(x:i32)->Option<NonZero<i32>>{NonZeroI32::new(x)}
+        #[unsafe(no_mangle)] pub fn map_u(x:Option<NonZero<u32>>)->u32{x.map_or(7,NZ::get)}
+        #[unsafe(no_mangle)] pub fn map_i(x:OptionalI)->i32{x.map_or(-4,I::get)}
+        #[unsafe(no_mangle)] pub fn map_o(x:Optional)->Optional2{x}
+        #[unsafe(no_mangle)] pub fn map_c(x:core::option::Option<NonZero<u32>>)->Optional{x}
+        #[unsafe(no_mangle)] pub fn read(x:&Option<NonZero<i32>>)->OptionalI{*x}
+        #[unsafe(no_mangle)] pub fn store(x:&mut Optional,y:Optional)->Optional{let old=*x;*x=y;old}
+        #[unsafe(no_mangle)] pub fn valid(x:&NonZero<u32>)->bool{x.get()!=0}
+        #[unsafe(no_mangle)] pub fn alias(x:u32)->Optional{NZ::new(x)}
+        #[unsafe(no_mangle)] pub fn anno(x:u32)->u32{let y: Option<NonZero<u32>> = NZ::new(x); y.map_or(2,NZ::get)}
+        #[unsafe(no_mangle)] pub fn anno2(x:i32)->i32{let y: OptionalI = I::new(x); y.map_or(-9,I::get)}
+        #[unsafe(no_mangle)] pub fn bits()->usize{size_of::<NonZero<u32>>()}
+        #[unsafe(no_mangle)] pub fn bits_i()->usize{align_of::<NonZero<i32>>()}
+        #[unsafe(no_mangle)] pub fn bits_u()->usize{size_of::<Option<NonZero<u32>>>()}
+        #[unsafe(no_mangle)] pub fn bits_s()->usize{align_of::<Option<NonZeroI32>>()}
+        #[unsafe(no_mangle)] pub fn bits_o()->usize{size_of::<Optional>()}
+        #[unsafe(no_mangle)] pub fn len(x:&Optional)->usize{size_of_val(x)}
+        #[unsafe(no_mangle)] pub fn align(x:&NZ)->usize{align_of_val(x)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_n(x:Option<NonZero<i32>>)->OptionalI{x}
+        #[unsafe(no_mangle)] pub fn left(x:&[NonZero<u32>;2])->u32{x[0].get()}
+        #[unsafe(no_mangle)] pub fn spaced(x:Option<NonZero<i32> >)->i32{x.map_or(1,I::get)}
+        #[unsafe(no_mangle)] pub fn trailing()->usize{size_of::<Option<NonZero<i32,>,>,>()}
+        #[unsafe(no_mangle)] pub fn shift(x:NonZero<u32>)->u32{x.get()>>3}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("generic-nonzero", src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, src), src);
+        for (name, old, replacement) in [
+            ("direct", "x.get()", "x.get()^3"),
+            ("new_i", "new(x)", "new(x^1)"),
+            ("map_u", "map_or(7", "map_or(8"),
+            ("map_i", "map_or(-4", "map_or(-7"),
+            ("store", "*x=y;", ""),
+            ("read", "{*x}", "{None}"),
+            ("bits", "NonZero<u32>", "u16"),
+            ("bits_u", "Option<NonZero<u32>>", "u8"),
+            ("bits_s", "Option<NonZeroI32>", "u64"),
+            ("bits_o", "Optional", "u8"),
+            ("c_n", "{x}", "{None}"),
+            ("left", "x[0]", "x[1]"),
+            ("shift", ">>3", ">>2"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn generic_nonzero_requires_the_exact_core_type_and_known_layout() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |pre: &str, ty: &str| {
+        let src = format!("{pre} type T = {ty}; #[no_mangle] fn f(x:T)->T{{x}}");
+        check(&image, &src).funcs.remove(0).status
+    };
+    let pre = "use core::num::NonZero as N;";
+    assert_eq!(run(pre, "Option<N<i32>>"), Status::Proved);
+    assert_eq!(run(pre, "N<u32>"), Status::Proved);
+    for ty in [
+        "Option<u32>",
+        "Option<Option<N<i32>>>",
+        "N<u16>",
+        "N<usize>",
+        "N<i64>",
+        "vendor::num::NonZero<u32>",
+        "vendor::option::Option<N<i32>>",
+    ] {
+        assert!(matches!(run(pre, ty), Status::Unsupported(_)), "{ty}");
+    }
+    for other in [
+        "use core::num::NonZero as N; struct Option<T>(T);",
+        "use vendor::num::NonZero as N;",
+        "mod core {pub mod num {pub struct NonZero<T>(T);}} use core::num::NonZero as N;",
+    ] {
+        assert!(
+            matches!(run(other, "Option<N<u32>>"), Status::Unsupported(_)),
+            "{other}"
+        );
+    }
+}

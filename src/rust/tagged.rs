@@ -192,6 +192,9 @@ pub(super) fn signature_type(
         return Ok(ty);
     }
     if matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
+        if let Some(ty) = nonzero::optional(c, prog, names, module, 0) {
+            return Ok(ty);
+        }
         let name = c.ident()?;
         if names.may_be_pattern(module, name) || names.option_shadows.contains(&modules::join(module, name)) {
             return Err(format!("expected an unshadowed native Rust {name}"));

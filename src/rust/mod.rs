@@ -279,6 +279,8 @@ impl<'s> Tokens<'_, 's> {
             let len = memory::length(&mut array, names, module)?;
             array.done()?;
             memory::array_type(prog, elem, len)?
+        } else if let Some(ty) = nonzero::optional(self, prog, names, module, 0) {
+            ty
         } else {
             self.scalar_type(names, module)?
         };
@@ -302,6 +304,20 @@ impl<'s> Tokens<'_, 's> {
         }
     }
 
+    /// A single explicit type argument, including nested NonZero words.
+    fn type_argument(&mut self, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
+        self.expect("<")?;
+        if let Some(ty) =
+            nonzero::optional(self, prog, names, module, 1).or_else(|| nonzero::word(self, names, module, 1))
+        {
+            return Ok(ty);
+        }
+        let ty = self.ty(prog, names, module)?;
+        self.eat(",");
+        self.expect(">")?;
+        Ok(ty)
+    }
+
     fn scalar_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
         if self.peek() == "<" {
             let path = self.qualified_item(names, module, associated::Kind::Type)?;
@@ -319,6 +335,9 @@ impl<'s> Tokens<'_, 's> {
         }
         let mut path = names.resolve(module, &name)?;
         if self.peek() == "<" {
+            if names.core_path(&path) == Some("num::NonZero") {
+                return nonzero::generic(self, names, module, 0);
+            }
             path = impls::concrete_path(self, names, module, &path)?;
         }
         let path = names.associated_path(module, &name, path, associated::Kind::Type)?;
