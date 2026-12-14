@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 21);
+    rust_source::check_fixture("rust_closures", 24);
 }
 
 fn check(body: &str) -> Status {

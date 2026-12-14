@@ -72,7 +72,10 @@ impl Target {
         }
         let var = match *self {
             Self::Pending => {
-                if !infer::untyped(value.ty) && p.prog.types.get(value.ty as usize).is_none() {
+                if !infer::untyped(value.ty)
+                    && !infer::tagged(value.ty)
+                    && p.prog.types.get(value.ty as usize).is_none()
+                {
                     return Err("unresolved Rust exit value".into());
                 }
                 let id = p.locals.len() as u32;
@@ -85,7 +88,7 @@ impl Target {
             }
             Self::Value(id) => {
                 let ty = p.locals[id as usize].ty;
-                if infer::untyped(ty) {
+                if infer::untyped(ty) || infer::tagged(ty) {
                     let mut local = expr(value.loc, ty, EK::Local(id));
                     p.constrain(&mut local, value.ty)?;
                 } else {

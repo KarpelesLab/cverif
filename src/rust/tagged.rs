@@ -92,21 +92,29 @@ impl Parser<'_, '_> {
         if self.generics.is_none() {
             return Err("unsupported Rust ? return destination".into());
         }
-        let ret = self.return_type().ok_or("Rust ? needs a closure result type")?;
+        let ret = self.return_type();
         let loc = value.loc;
         let ty = value.ty;
         let (save, payload, flag) = self.unpack(value)?;
+        // An unannotated closure may only reveal its output type in
+        // the tail or at the call site. Keep an inferred Err or None
+        // until then, just like a literal constructor. In particular
+        // the successful payload type can change across a question mark.
         let (failure, missing) = if let Some(&(_, err)) = self.prog.rust_results.get(&ty) {
-            if !self.prog.rust_results.get(&ret).is_some_and(|&(_, to)| to == err) {
-                return Err("Rust ? requires a supported error conversion".into());
-            }
-            (self.make_result(ret, cast(payload.clone(), err), true)?, flag)
+            let error = cast(payload.clone(), err);
+            let failure = match ret {
+                Some(ret) => self.make_result(ret, error, true)?,
+                None => expr(loc, expr::INFER_RESULT, EK::BitNot(Box::new(error))),
+            };
+            (failure, flag)
         } else {
-            let inner = option::payload(self.prog, ret).ok_or("expected an Option return type for ?")?;
-            (
-                self.make_option(loc, inner, None)?,
-                Self::boolean(loc, EK::LogNot(Box::new(flag))),
-            )
+            let failure = if let Some(ret) = ret {
+                let inner = option::payload(self.prog, ret).ok_or("expected an Option return type for ?")?;
+                self.make_option(loc, inner, None)?
+            } else {
+                expr(loc, expr::INFER_OPTION, EK::Const(0))
+            };
+            (failure, Self::boolean(loc, EK::LogNot(Box::new(flag))))
         };
         let exit = Stmt {
             loc,

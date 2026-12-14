@@ -10,6 +10,10 @@ pub(super) fn untyped(ty: TypeId) -> bool {
     matches!(ty, INFER | INFER_FLOAT)
 }
 
+pub(super) fn tagged(ty: TypeId) -> bool {
+    matches!(ty, expr::INFER_OPTION | expr::INFER_RESULT)
+}
+
 pub(super) fn reads_local(e: &Expr) -> bool {
     matches!(e.kind, EK::Local(_)) || e.children().into_iter().any(reads_local)
 }
@@ -30,6 +34,8 @@ impl Parser<'_, '_> {
         let current = &mut self.locals[id as usize].ty;
         if !((*current == INFER && (integer(ty) || self.names.types.is_wide(ty)))
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
+            || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())
+            || (*current == expr::INFER_RESULT && self.prog.rust_results.contains_key(&ty))
             || *current == ty)
         {
             return Err("conflicting types for a Rust local".into());
@@ -164,7 +170,7 @@ impl Parser<'_, '_> {
                     *step = stmt::range_step(id, self.locals[id as usize].ty, step.loc, inclusive);
                 }
             }
-            SK::Init { var, items, .. } if items.first().is_some_and(|(_, x)| untyped(x.ty)) => {
+            SK::Init { var, items, .. } if items.first().is_some_and(|(_, x)| untyped(x.ty) || tagged(x.ty)) => {
                 let ty = fallback(self.locals[*var as usize].ty);
                 self.locals[*var as usize].ty = ty;
                 let value = &mut items[0].1;

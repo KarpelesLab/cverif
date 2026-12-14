@@ -9,7 +9,7 @@ pub(super) const INFER: TypeId = TypeId::MAX;
 pub(super) const INFER_FLOAT: TypeId = TypeId::MAX - 1;
 pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 
-const INFER_RESULT: TypeId = TypeId::MAX - 3;
+pub(super) const INFER_RESULT: TypeId = TypeId::MAX - 3;
 pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
 pub(super) const NEVER: TypeId = TypeId::MAX - 5;
 
@@ -171,6 +171,12 @@ impl<'a> Parser<'_, 'a> {
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
                 _ => return Err("unsupported inferred Rust tuple".into()),
             };
+        }
+        if infer::tagged(x.ty)
+            && let EK::Load(place) = &mut x.kind
+        {
+            self.constrain(place, ty)?;
+            x.ty = ty;
         }
         if x.ty == INFER_RESULT && self.prog.rust_results.contains_key(&ty) {
             x.ty = ty;

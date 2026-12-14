@@ -66,7 +66,11 @@ fn try_preserves_errors_and_branch_selection() {
         Status::Mismatch(_)
     ));
     let src = "#[no_mangle] pub fn f(x:Option<u32>)->Option<u32>{let inner=|| Some(x?); inner()}";
-    assert!(matches!(status(src, code), Status::Unsupported(_)));
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("Some(x?)", "Some(x? ^ 1)"), code),
+        Status::Mismatch(_)
+    ));
 }
 
 #[test]

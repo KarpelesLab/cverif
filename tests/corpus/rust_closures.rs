@@ -170,3 +170,26 @@ pub fn unit_exit(mut x:u32) -> u32 {
     f();
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn infer_short(x:Option<u32>) -> u8 {
+    let f = || Some(x? as u8);
+    f().unwrap_or(42)
+}
+
+#[unsafe(no_mangle)]
+pub fn infer_failure(x:Result<u32,i32>) -> Result<u32,i32> {
+    let f = || Ok(x? ^ 3);
+    f()
+}
+
+#[unsafe(no_mangle)]
+pub fn infer_chain(x:u32, y:u32) -> u32 {
+    let f = |v:u32| {
+        if v == 0 { return None; }
+        let z = v.checked_mul(3)?;
+        let n = z.checked_add(y)?;
+        Some(n.rotate_right(2))
+    };
+    f(x).unwrap_or(1)
+}
