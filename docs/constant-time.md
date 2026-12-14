@@ -360,7 +360,12 @@ public memory leave memory as it was (and what `memcpy` or `memset` returns is t
 destination, a public pointer); secret bytes stored into secret memory or a local object leave
 the rest public, and into the memory of a pointer parameter, or of a static object, as many as
 the length can be on the path, make only those bytes secret (in the memory of a pointer
-parameter, as the function's own store there).  A helper's check also records the words behind
+parameter, as the function's own store there). For a freestanding call with no
+source-side range, a checked library copy or fill still bounds the bytes that
+may become secret by the length passed to the machine routine. This bound
+alone cannot show that a byte was initialized.
+
+A helper's check also records the words behind
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
 returns without writing for a null pointer, only for an argument the path condition shows is

@@ -1676,6 +1676,42 @@ fn extent_clang() {
     extent(CLANG);
 }
 
+/// The source leaves freestanding calls opaque. A checked copy contract
+/// nevertheless bounds the change to the bytes covered by the call (#74).
+#[test]
+fn freestanding_copy_beside_a_public_count() {
+    let src = root().join("tests/corpus/ct_freestanding_copy.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        let mut image = Image::from_elf(&minilib::read(&obj)).unwrap();
+        image.profile = image.profile.declared(Some("cortex-m4"), None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.hosted = Some(false);
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).unwrap();
+        let mut opts = options();
+        for name in ["entry", "bad"] {
+            opts.ct.funcs.push((name.into(), vec!["*1".into()]));
+        }
+        let r = verify(&prog, &image, &opts);
+        for name in ["entry", "append", "finish", "memcpy"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for name in ["bad", "inspect"] {
+            let status = &func(&r, name).status;
+            assert!(
+                matches!(status, Status::CtViolation(_)),
+                "{} {name}: {status:?}",
+                cc.name
+            );
+        }
+    }
+}
+
 // ----- the words a helper writes (`ct_written.c`) ---------------------------------------------
 
 /// A local object the source leaves indeterminate, given to a helper that is given secrets

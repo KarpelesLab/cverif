@@ -314,7 +314,7 @@ pub(super) fn ct_event(
     // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
     let mut pointees: Vec<bool> = Vec::new();
     // A memory routine that stores secrets only into secret memory: its destination.
-    let mut secret_dest = None;
+    let mut secret_copy = None;
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
         // (With secrets in memory, all of memory is secret for it but the words behind its
@@ -458,7 +458,24 @@ pub(super) fn ct_event(
             if let Some(&d) = vals.get(dest) {
                 ct.copy_into_declared_public(ctx, d, m.at, name);
             }
-            secret_dest = vals.get(dest).copied();
+            // A freestanding call has no source-side range. The actual
+            // library entry still receives a length in its ABI register.
+            // Use it only under the corresponding contract, whose proof
+            // the caller depends on. This bounds possible secret writes.
+            // It does not establish that a word was initialized (#74).
+            let len = ev.range.map(|r| r.1).or_else(|| {
+                if !meant {
+                    return None;
+                }
+                let i = match routine {
+                    "memcpy" | "memmove" | "memset" | "explicit_memset" | "__aeabi_memcpy" | "__aeabi_memcpy4"
+                    | "__aeabi_memcpy8" | "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8" => 2,
+                    "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => 1,
+                    _ => return None,
+                };
+                Some(m.regs[i])
+            });
+            secret_copy = vals.get(dest).map(|&d| (d, len));
         } else if !passed && !memory {
             return;
         }
@@ -509,10 +526,8 @@ pub(super) fn ct_event(
         contents.push(here);
         havoc.extend(obj.dynamic.as_ref().and_then(|d| d.havoc));
     }
-    if let Some(dest) = secret_dest {
+    if let Some((dest, len)) = secret_copy {
         results.extend(contents.iter().flatten().map(|p| p.2));
-        // (The range the routine writes, as the source has it: see `sym::Event::range`.)
-        let len = ev.range.map(|r| r.1);
         // (Secrets in memory before the call stay where they were: memory after it is a new
         // snapshot, see `ct::Checker::keep_secret_stores`.)
         let memory = secret_in_memory(ctx, ct, m, ev);
