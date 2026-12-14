@@ -1,7 +1,9 @@
 //! Crate-local paths in the source. An exported function keeps its Rust
 //! identity for calls even if its linker symbol is different.
 
+mod globs;
 use super::{Cursor, Result, primitive, primitive_name};
+pub(super) use globs::visibility;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +57,7 @@ pub(super) struct Names {
     // Resolve aliases after all local declarations are known. An import
     // can itself name an alias, or refer to a dependency's extern name.
     aliases: HashMap<String, Alias>,
+    globs: globs::Globs,
     dependencies: HashMap<String, Option<Arc<Library>>>,
     local_names: HashSet<String>,
 }
@@ -104,7 +107,14 @@ impl Names {
         Ok(())
     }
 
-    pub(super) fn note_item(&mut self, module: &str, mut head: Cursor<'_>) -> Result<()> {
+    pub(super) fn note_item(
+        &mut self,
+        module: &str,
+        visible: &str,
+        mut head: Cursor<'_>,
+        body: Option<Cursor<'_>>,
+    ) -> Result<()> {
+        self.globs.note(module, visible, head, body);
         if self.dependencies.is_empty() {
             return Ok(());
         }
@@ -377,12 +387,12 @@ impl Names {
 
     /// Parse a use tree including nested groups, self and renaming.
     /// Never ignore a glob that might introduce a shadowing type.
-    pub(super) fn import(&mut self, module: &str, c: &mut Cursor<'_>) -> Result<()> {
-        self.use_tree(module, c, "", 0)?;
+    pub(super) fn import(&mut self, module: &str, visible: &str, c: &mut Cursor<'_>) -> Result<()> {
+        self.use_tree(module, visible, c, "", 0)?;
         c.expect(";")
     }
 
-    fn use_tree(&mut self, module: &str, c: &mut Cursor<'_>, start: &str, depth: usize) -> Result<()> {
+    fn use_tree(&mut self, module: &str, visible: &str, c: &mut Cursor<'_>, start: &str, depth: usize) -> Result<()> {
         if depth > 48 {
             return Err("Rust use nesting limit".into());
         }
@@ -391,7 +401,7 @@ impl Names {
             if c.peek() == "{" {
                 let mut group = c.group("{")?;
                 while !group.t.is_empty() {
-                    self.use_tree(module, &mut group, &path, depth + 1)?;
+                    self.use_tree(module, visible, &mut group, &path, depth + 1)?;
                     if !group.eat(",") {
                         group.done()?;
                     }
@@ -399,7 +409,11 @@ impl Names {
                 return Ok(());
             }
             if c.eat("*") {
-                return Err("a glob import may shadow a primitive type".into());
+                if path.is_empty() {
+                    return Err("missing Rust glob import path".into());
+                }
+                self.globs.pending.push((module.into(), path, visible.into()));
+                return Ok(());
             }
             let next = c.ident()?;
             if next == "self" && !path.is_empty() {
@@ -420,6 +434,7 @@ impl Names {
         }
         self.core_shadowed |= local == "core";
         let key = join(module, local);
+        self.globs.declare(module, local, visible);
         // Check invalid super paths even if the import is never used.
         absolute(module, &path)?;
         let alias = Alias {

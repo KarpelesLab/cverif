@@ -670,14 +670,12 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             break;
         }
         let loc = src.loc();
-        if src.eat("pub") && src.peek() == "(" {
-            src.group("(")?;
-        }
+        let visible = modules::visibility(&mut src, module)?;
         if src.eat("use") {
             if export.unsupported.is_some() || export.symbol.is_some() {
                 return Err(format!("unsupported attribute on use statement on line {}", loc.line));
             }
-            krate.names.import(module, &mut src)?;
+            krate.names.import(module, &visible, &mut src)?;
             continue;
         }
         let (mut head, body) = src.item()?;
@@ -688,7 +686,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         {
             return Err(format!("unsupported attribute on extern crate on line {}", loc.line));
         }
-        krate.names.note_item(module, head)?;
+        krate.names.note_item(module, &visible, head, body)?;
         krate.names.core_shadowed |= head.t.windows(2).any(|pair| {
             matches!(
                 pair[0].text,
@@ -938,6 +936,7 @@ pub(crate) fn parse_unit(
         }
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    krate.names.finish_imports()?;
     // Array methods like `len` are reached via unsizing and autoref.
     // A trait in scope can provide a closer match, including from a named import.
     let array_traits = tokens.iter().flatten().any(|t| t.text == "trait") || krate.names.may_import_trait();

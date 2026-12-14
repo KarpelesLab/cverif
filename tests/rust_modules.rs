@@ -87,7 +87,7 @@ fn unsupported_names_never_fall_back_to_a_similar_function() {
     for src in [
         "mod m {} mod m {}",
         "mod m { use other::f as u32; }",
-        "mod m { use super::*; }",
+        "mod m { use self::*; }",
         "mod m { use a::f; use b::f; }",
     ] {
         assert!(cverif::rust::parse_text("demo.rs", src).is_err(), "{src}");
@@ -306,4 +306,212 @@ fn file_selection_uses_the_same_configuration_as_the_crate() {
     opts.rust.add_cfg("feature=\"fast\"").unwrap();
     let p = cverif::c::parse_files(&[root], &opts).unwrap();
     assert_eq!(&*p.funcs[0].name, "configured::active::f");
+}
+
+#[test]
+fn local_globs_follow_visibility_and_explicit_precedence() {
+    let source = r#"
+        mod a { pub fn step(x:u32)->u32 { x+1 } }
+        mod b { pub fn step(x:u32)->u32 { x+2 } }
+        mod c {
+            use crate::a as first;
+            use first::*;
+            use crate::b::step;
+            #[no_mangle] pub extern "C" fn f(x:u32)->u32 { step(x) }
+        }
+    "#;
+    let image = Image::from_raw(&[2, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |src: &str| {
+        let p = cverif::rust::parse_text("app.rs", src).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(source), Status::Proved);
+    let reordered = source
+        .replace("use first::*;", "")
+        .replace("use crate::b::step;", "use crate::b::step; use first::*;");
+    assert_eq!(check(&reordered), Status::Proved);
+    let local = source.replace("use crate::b::step;", "fn step(x:u32)->u32 { x+2 }");
+    assert_eq!(check(&local), Status::Proved);
+    let hidden = source.replace("use crate::b::step;", "mod nested { use crate::b::*; }");
+    assert!(matches!(check(&hidden), Status::Mismatch(_)));
+    let sibling = hidden.replace("use first::*;", "");
+    assert!(matches!(check(&sibling), Status::Unsupported(_)));
+    let private = source
+        .replace("pub fn step", "fn step")
+        .replace("use crate::b::step;", "");
+    assert!(matches!(check(&private), Status::Unsupported(_)));
+    let duplicate = source.replace("use first::*;", "use first::*; use crate::a::*;");
+    assert_eq!(check(&duplicate), Status::Proved);
+}
+
+#[test]
+fn local_globs_resolve_types_traits_and_identical_reexports() {
+    let src = r#"
+        mod storage {
+            #[repr(C)] pub struct Value(pub u32);
+            pub trait Read { fn get(&self)->u32; }
+            impl Read for Value { fn get(&self)->u32 {self.0} }
+            pub const N:u32=3;
+        }
+        mod facade { pub(crate) use crate::storage::*; }
+        use crate::{storage::*,facade::*};
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { x.get() + N }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(&[0, 0x68, 3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert_eq!(verify(&p, &image, &Default::default()).funcs[0].status, Status::Proved);
+}
+
+#[test]
+fn unresolved_or_competing_globs_cannot_fall_back_to_a_known_name() {
+    for other in [
+        "mod b { pub fn step(x:u32)->u32 { x+2 } } use b::*;",
+        "mod b { #[cfg(maybe)] pub fn step(x:u32)->u32 { x+2 } } use b::*;",
+        "mod b { pub type u32=i32; } use b::*;",
+        "use unknown::*;",
+        "mod parent { mod private { pub fn choose() {} } } use crate::parent::private::*;",
+        "use core::mem::*;",
+        "mod b { pub use crate::c::*; } mod c { pub use crate::b::*; } use b::*;",
+    ] {
+        let src = format!(
+            r#"
+            mod a {{ pub fn step(x:u32)->u32 {{ x+1 }} }}
+            use a::*;
+            {other}
+            #[no_mangle] pub extern "C" fn f(x:u32)->u32 {{ step(x) }}
+        "#
+        );
+        assert!(cverif::rust::parse_text("app.rs", &src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn rustc_globs_across_files_observe_local_visibility_and_explicit_imports() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping rustc globs: install the {target} target");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-globs");
+    let root_src = r#"#![no_std]
+        pub mod a;
+        pub mod b;
+        mod caller;
+        mod prelude {pub(crate) use crate::a::*;}
+    "#;
+    let root = write(&dir, "lib.rs", root_src);
+    let caller_src = r#"
+        use crate::{prelude::*,b::{*,choose}};
+        #[unsafe(no_mangle)] pub extern "C" fn via_import(x:Word)->Word {
+            choose(secret(widen(x))) + STEP + BONUS
+        }
+        mod child {
+            use super::*;
+            #[unsafe(no_mangle)] pub extern "C" fn inherited(x:Word)->Word { choose(x) ^ STEP }
+        }
+    "#;
+    write(&dir, "caller.rs", caller_src);
+    let a_src = r#"
+        pub type Word=u32;
+        pub(super) const STEP:Word=3;
+        #[inline(always)] pub fn choose(x:Word)->Word {x.wrapping_add(1)}
+        #[inline(always)] pub fn widen(x:Word)->Word {x ^ STEP}
+        fn secret(x:Word)->Word {x.wrapping_add(2)}
+    "#;
+    write(&dir, "a.rs", a_src);
+    let b_src = r#"
+        pub const BONUS:u32=7;
+        #[inline(always)] pub fn choose(x:u32)->u32 {x.wrapping_add(5)}
+        #[inline(always)] pub fn secret(x:u32)->u32 {x.rotate_left(1)}
+    "#;
+    let b = write(&dir, "b.rs", b_src);
+
+    let obj = dir.join("lib.o");
+    let output = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            target,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&root)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    for (changed, status) in [(false, "PROVED"), (true, "MISMATCH")] {
+        if changed {
+            fs::write(&b, b_src.replace("wrapping_add(5)", "wrapping_add(1)")).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(changed)),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in ["via_import", "inherited"] {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with(status) && l.split_whitespace().nth(1) == Some(name)),
+                "{name}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_globs_apply_restricted_visibility_to_each_member() {
+    let src = r#"
+        mod outer {
+            pub mod details {
+                pub(in crate::outer) fn step(x:u32)->u32 {x+3}
+                pub(self) const HIDDEN:u32=7;
+            }
+            mod child {
+                use super::details::*;
+                #[no_mangle] pub extern "C" fn f(x:u32)->u32 { step(x) }
+            }
+        }
+        use crate::outer::details::*;
+        #[no_mangle] pub extern "C" fn g(x:u32)->u32 { step(x) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(
+        &[3, 0x30, 0x70, 0x47, 3, 0x30, 0x70, 0x47],
+        0x1000,
+        "00001000 T f\n00001004 T g\n",
+    )
+    .unwrap();
+    let report = verify(&p, &image, &Default::default());
+    assert_eq!(
+        report.funcs.iter().find(|f| f.name == "f").unwrap().status,
+        Status::Proved
+    );
+    assert!(matches!(
+        report.funcs.iter().find(|f| f.name == "g").unwrap().status,
+        Status::Unsupported(_)
+    ));
+    let hidden = cverif::rust::parse_text("app.rs", &src.replace("step(x)", "x+HIDDEN")).unwrap();
+    assert!(
+        hidden
+            .funcs
+            .iter()
+            .filter(|f| matches!(&*f.name, "f" | "g"))
+            .all(|f| f.unsupported.is_some())
+    );
 }
