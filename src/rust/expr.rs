@@ -133,6 +133,11 @@ impl<'a> Parser<'_, 'a> {
         if (x.ty == INFER && integer(ty)) || (x.ty == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE)) {
             x.ty = ty;
             x.kind = match x.kind {
+                EK::Load(mut place) => {
+                    self.constrain(&mut place, ty)?;
+                    EK::Load(place)
+                }
+                EK::Prev => EK::Prev,
                 EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),
                 EK::Const(n) => EK::Const(n),
                 EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => {

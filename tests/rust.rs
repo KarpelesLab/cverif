@@ -74,7 +74,6 @@ fn unsupported_constructs_are_local_and_never_proved() {
         "match x { 1 => x }",
         "for _ in 0u32..=3 { } x",
         "x.checked_add(y).unwrap()",
-        "let z = 0; x + z",
     ] {
         let src = format!("#[no_mangle] pub extern \"C\" fn f(x:u32,y:u32)->u32 {{ {body} }}");
         let r = raw(&src, code);

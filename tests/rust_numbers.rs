@@ -455,3 +455,50 @@ fn option_prelude_names_may_be_shadowed() {
     let r = check(&identity, src);
     assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
 }
+
+#[test]
+fn rustc_infers_local_number_types() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn neutral(x:u32) -> u32 { let z = 0; x + z }
+        #[unsafe(no_mangle)] pub extern "C" fn untyped() -> u64 { let n = 1; n << 47 }
+        #[unsafe(no_mangle)] pub extern "C" fn signed() -> i8 { let n = -128; n }
+        #[unsafe(no_mangle)] pub extern "C" fn chain(x:u16) -> u16 { let one = 1; let two = one + one; x ^ two }
+        #[unsafe(no_mangle)] pub extern "C" fn typed(x:u8) -> i32 { let n = 13; let y:i32 = n; y * (x as i32) }
+        #[unsafe(no_mangle)] pub extern "C" fn shifts() -> u64 { let mut n = 3; n <<= 35; n }
+        #[unsafe(no_mangle)] pub extern "C" fn late() -> u8 { let mut n = 3; n += 4; n }
+        #[unsafe(no_mangle)] pub extern "C" fn update(x:u16) -> u16 { let mut n = 0; n += x; n }
+        #[unsafe(no_mangle)] pub extern "C" fn branch(x:u32, y:bool) -> u32 { let mut n = 0; if y { n = x; } n }
+        #[unsafe(no_mangle)] pub extern "C" fn mutate(x:u32) -> u32 { let mut n = 0; for i in 0u32..3 { n ^= i; } n ^ x }
+        #[unsafe(no_mangle)] pub extern "C" fn decimal(x:f32) -> f32 { let a = 1.5; let b = 2.25; x * a + b }
+        #[unsafe(no_mangle)] pub extern "C" fn mixed(x:u16) -> u32 { let mut n = 1; n += 1; n + (x as u32) }
+        #[unsafe(no_mangle)] pub extern "C" fn masked(x:u8) -> u8 { let mask = 255; x & mask }
+    "#;
+    let Some(image) = compile("local_types", src, "thumbv7em-none-eabihf", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+}
+
+#[test]
+fn inferred_locals_use_their_final_width() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = r#"#[no_mangle] pub extern "C" fn f() -> u8 { let mut n = 255; n += 1; n }"#;
+    assert_eq!(check(&zero, src).funcs[0].status, Status::Proved);
+    assert!(matches!(&checked(&zero,src).funcs[0].status, Status::Unsupported(why) if why.contains("overflow")));
+    let wide = src.replace("u8", "u32");
+    assert!(matches!(&checked(&zero, &wide).funcs[0].status, Status::Mismatch(_)));
+
+    for body in [
+        "let z = 1; let a:u16 = z; z + x",
+        "let z = 1.25; z + x",
+        "let z = 1; let _ = &z; x",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{ {body} }}"#);
+        let r = check(&zero, &src);
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{body}: {:?}",
+            r.funcs[0]
+        );
+    }
+}

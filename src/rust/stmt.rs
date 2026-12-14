@@ -103,11 +103,19 @@ impl<'a> Parser<'_, 'a> {
             stmts.push(Stmt { kind, loc });
         }
         self.scope.truncate(start);
-        let tree = Stmt {
+        let mut tree = Stmt {
             kind: SK::Block(stmts),
             loc,
         };
         if depth == 0 {
+            self.finish_numbers(&mut tree)?;
+            if self
+                .locals
+                .iter()
+                .any(|local| self.prog.types.get(local.ty as usize).is_none())
+            {
+                return Err("unresolved local type".into());
+            }
             if self.ret != VOID && !returns(&tree) {
                 return Err("expected a Rust return value on every path".into());
             }
@@ -360,7 +368,17 @@ impl<'a> Parser<'_, 'a> {
                 None
             };
             c.expect("=")?;
-            let value = self.value(c, ty)?;
+            let value = if ty.is_some() {
+                self.value(c, ty)?
+            } else {
+                let value = self.parse_expr(c, 1, 0)?;
+                let ty = value.ty;
+                if infer::untyped(ty) || ty == VOID {
+                    value
+                } else {
+                    self.resolve(value, ty)?
+                }
+            };
             c.expect(";")?;
             if name == "_" {
                 return Ok(SK::Expr(value));
@@ -445,15 +463,20 @@ impl<'a> Parser<'_, 'a> {
             c.peek(),
             "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "|=" | "&=" | "<<=" | ">>="
         ) {
-            let EK::Load(lv) = left.kind else {
+            let EK::Load(mut lv) = left.kind else {
                 return Err("unsupported assignment target".into());
             };
             let op = c.next()?;
-            let rhs = if op == "<<=" || op == ">>=" {
+            let shift = matches!(op, "<<=" | ">>=");
+            let rhs = if shift || infer::untyped(lv.ty) {
                 self.parse_expr(c, 1, 0)?
             } else {
                 self.value(c, Some(lv.ty))?
             };
+            if !shift && infer::untyped(lv.ty) && !infer::untyped(rhs.ty) {
+                self.constrain(&mut lv, rhs.ty)?;
+            }
+            let ty = lv.ty;
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
@@ -481,7 +504,7 @@ impl<'a> Parser<'_, 'a> {
                 EK::AssignOp(lv, Box::new(value), false)
             };
             let loc = saved.loc();
-            let store = SK::Expr(Expr { kind, loc, ty: left.ty });
+            let store = SK::Expr(Expr { kind, loc, ty });
             return Ok(if let Some(save) = before {
                 SK::Block(vec![
                     Stmt {

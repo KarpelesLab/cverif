@@ -7,6 +7,7 @@ mod constant;
 pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
+mod infer;
 mod lex;
 mod macros;
 mod memory;

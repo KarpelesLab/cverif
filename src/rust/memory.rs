@@ -224,6 +224,9 @@ impl<'a> Parser<'_, 'a> {
         let EK::Load(place) = x.kind else {
             return Err("expected a place to borrow".into());
         };
+        if self.prog.types.get(x.ty as usize).is_none() {
+            return Err("borrowing a local needs a known type".into());
+        }
         if self.prog.is_ptr(x.ty)
             || slice_elem(self.prog, x.ty).is_some()
             || types::is_tuple(self.prog, x.ty)
