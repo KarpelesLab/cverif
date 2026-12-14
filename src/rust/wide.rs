@@ -1,0 +1,141 @@
+//! Local u128 and i128 expressions. Each value is a private pair of unsigned
+//! limbs. The high limb is reinterpreted as signed for signed comparisons.
+//! No ABI, external storage layout or >64-bit solver term is needed.
+
+use super::block_expr::sequence;
+use super::expr::{cast, expr, integer};
+use super::*;
+
+pub(super) fn install(prog: &mut Program) -> Result<[TypeId; 2]> {
+    let mut record = |name: &str| {
+        if let Some(id) = prog.records.iter().position(|r| r.name.as_deref() == Some(name)) {
+            return Ok(prog.intern(Type::Record(id as u32)));
+        }
+        types::layout(prog, name.into(), vec![("lo".into(), ULLONG), ("hi".into(), ULLONG)])
+    };
+    Ok([record("<Rust u128>")?, record("<Rust i128>")?])
+}
+
+fn limbs(loc: Loc, n: u128) -> Vec<(u32, Expr)> {
+    vec![
+        (0, expr(loc, ULLONG, EK::Const(n as u64))),
+        (8, expr(loc, ULLONG, EK::Const((n >> 64) as u64))),
+    ]
+}
+
+// Like untyped tuple literals, a large literal is only a parser marker
+// until its two limbs acquire a concrete type and private storage.
+pub(super) fn literal(loc: Loc, ty: TypeId, n: u128) -> Expr {
+    expr(
+        loc,
+        ty,
+        EK::Compound {
+            var: u32::MAX,
+            zero: false,
+            items: limbs(loc, n),
+        },
+    )
+}
+
+impl Parser<'_, '_> {
+    pub(super) fn wide_constant(&mut self, loc: Loc, ty: TypeId, n: u128) -> Expr {
+        self.aggregate(loc, ty, limbs(loc, n))
+    }
+
+    pub(super) fn wide_item(&mut self, loc: Loc, ty: TypeId, name: &str) -> Result<Expr> {
+        let signed = ty == self.names.types.wide[1];
+        let n = match name {
+            "BITS" => return Ok(expr(loc, UINT, EK::Const(128))),
+            "MAX" if signed => i128::MAX as u128,
+            "MIN" if signed => i128::MIN as u128,
+            "MAX" => u128::MAX,
+            "MIN" => 0,
+            _ => return Err("unsupported Rust 128-bit associated item".into()),
+        };
+        Ok(self.wide_constant(loc, ty, n))
+    }
+
+    /// Copy the complete value before evaluating the next operand.
+    fn split_wide(&mut self, x: Expr) -> (Expr, Expr, Expr) {
+        let loc = x.loc;
+        let (init, v) = self.save("<128-bit operand>", x);
+        let EK::Load(place) = v.kind else { unreachable!() };
+        let limb = |offset| {
+            let lv = expr(loc, ULLONG, EK::Member(place.clone(), offset));
+            expr(loc, ULLONG, EK::Load(Box::new(lv)))
+        };
+        (init, limb(0), limb(8))
+    }
+
+    pub(super) fn wide_cast(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
+        let loc = x.loc;
+        if self.names.types.is_wide(x.ty) {
+            let (init, lo, hi) = self.split_wide(x);
+            let result = if self.names.types.is_wide(to) {
+                self.aggregate(loc, to, vec![(0, lo), (8, hi)])
+            } else if integer(to) {
+                cast(lo, to)
+            } else {
+                return Err("unsupported cast from Rust 128-bit integer".into());
+            };
+            return Ok(sequence(init, result));
+        }
+        if !integer(x.ty) && !matches!(x.ty, BOOL | RUST_CHAR) && !self.prog.rust_enums.contains_key(&x.ty) {
+            return Err("unsupported cast to Rust 128-bit integer".into());
+        }
+        let signed = self.prog.is_signed(x.ty);
+        let (init, lo) = self.save("<low limb>", cast(x, ULLONG));
+        let hi = if signed {
+            let count = expr(loc, UINT, EK::Const(63));
+            let sign = EK::Bin(BinOp::Shr, Box::new(cast(lo.clone(), LLONG)), Box::new(count));
+            cast(expr(loc, LLONG, sign), ULLONG)
+        } else {
+            expr(loc, ULLONG, EK::Const(0))
+        };
+        Ok(sequence(init, self.aggregate(loc, to, vec![(0, lo), (8, hi)])))
+    }
+
+    pub(super) fn wide_not(&mut self, x: Expr) -> Expr {
+        let (loc, ty) = (x.loc, x.ty);
+        let (init, lo, hi) = self.split_wide(x);
+        let not = |v| expr(loc, ULLONG, EK::BitNot(Box::new(v)));
+        sequence(init, self.aggregate(loc, ty, vec![(0, not(lo)), (8, not(hi))]))
+    }
+
+    pub(super) fn wide_binary(&mut self, op: BinOp, a: Expr, b: Expr) -> Result<Expr> {
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
+            return Err("unsupported Rust 128-bit operator".into());
+        }
+        let (loc, ty) = (a.loc, a.ty);
+        let (first, x, high_x) = self.split_wide(a);
+        let (second, y, high_y) = self.split_wide(b);
+        let combine = |x, y| expr(loc, ULLONG, EK::Bin(op, Box::new(x), Box::new(y)));
+        let result = self.aggregate(loc, ty, vec![(0, combine(x, y)), (8, combine(high_x, high_y))]);
+        Ok(sequence(first, sequence(second, result)))
+    }
+
+    pub(super) fn wide_compare(&mut self, op: &str, a: Expr, b: Expr) -> Result<Expr> {
+        let signed = a.ty == self.names.types.wide[1];
+        let (first, x, mut high_x) = self.split_wide(a);
+        let (second, y, mut high_y) = self.split_wide(b);
+        if signed {
+            high_x = cast(high_x, LLONG);
+            high_y = cast(high_y, LLONG);
+        }
+        let low = self.binary(op, x, y)?;
+        let equal = self.binary("==", high_x.clone(), high_y.clone())?;
+        let result = match op {
+            "==" => self.binary("&", equal, low)?,
+            "!=" => {
+                let different = Self::boolean(equal.loc, EK::LogNot(Box::new(equal)));
+                self.binary("|", different, low)?
+            }
+            _ => {
+                let high = self.binary(&op[..1], high_x, high_y)?;
+                let tie = self.binary("&", equal, low)?;
+                self.binary("|", high, tie)?
+            }
+        };
+        Ok(sequence(first, sequence(second, result)))
+    }
+}

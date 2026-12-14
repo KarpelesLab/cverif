@@ -59,7 +59,7 @@ pub(super) fn integer(ty: TypeId) -> bool {
     matches!(ty, UCHAR | SCHAR | SHORT | USHORT | UINT | INT | ULLONG | LLONG)
 }
 
-pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
+pub(super) fn literal(loc: Loc, spelling: &str, types: &types::Types) -> Result<Expr> {
     // In pattern position, e.g. `_1` binds a variable and matches every
     // value. It must never be read as the integer 1 with a separator.
     if !spelling.starts_with(|c: char| c.is_ascii_digit()) {
@@ -83,10 +83,15 @@ pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
     } else {
         primitive(suffix)
             .filter(|&t| integer(t))
+            .or_else(|| types.wide_type(suffix))
             .ok_or_else(|| format!("unsupported Rust literal '{spelling}'"))?
     };
-    let n = u64::from_str_radix(&digits.replace('_', ""), base).map_err(|_| format!("invalid integer '{spelling}'"))?;
-    Ok(expr(loc, ty, EK::Const(n)))
+    let n =
+        u128::from_str_radix(&digits.replace('_', ""), base).map_err(|_| format!("invalid integer '{spelling}'"))?;
+    if types.is_wide(ty) || ty == INFER && n > u128::from(u64::MAX) {
+        return Ok(wide::literal(loc, ty, n));
+    }
+    Ok(expr(loc, ty, EK::Const(n.try_into().map_err(|_| "integer too large")?)))
 }
 
 pub(super) fn precedence(s: &str) -> u8 {
@@ -167,20 +172,27 @@ impl<'a> Parser<'_, 'a> {
                 _ => return Err("unsupported inferred Option expression".into()),
             }
         }
-        if (x.ty == INFER && integer(ty)) || (x.ty == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE)) {
+        let wide = self.names.types.is_wide(ty);
+        if (x.ty == INFER && (integer(ty) || wide)) || (x.ty == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE)) {
             x.ty = ty;
             x.kind = match x.kind {
                 EK::Load(mut place) => {
                     self.constrain(&mut place, ty)?;
                     EK::Load(place)
                 }
-                EK::Prev => EK::Prev,
+                EK::Prev if !wide => EK::Prev,
+                EK::Const(n) if wide => return Ok(self.wide_constant(x.loc, ty, n.into())),
+                EK::Compound { items, .. } if wide => return Ok(self.aggregate(x.loc, ty, items)),
                 EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),
                 EK::Const(n) => EK::Const(n),
                 EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => {
                     let literal = matches!(v.kind, EK::Const(_));
                     let v = self.resolve(*v, ty)?;
                     return self.negate(x.loc, v, literal);
+                }
+                EK::BitNot(v) if wide => {
+                    let v = self.resolve(*v, ty)?;
+                    return Ok(self.wide_not(v));
                 }
                 EK::BitNot(v) => EK::BitNot(Box::new(self.resolve(*v, ty)?)),
                 EK::Bin(op, a, b) => {
@@ -262,6 +274,9 @@ impl<'a> Parser<'_, 'a> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let (a, mut b) = if shift { (a, b) } else { self.unify(a, b, INFER)? };
         let ty = a.ty;
+        if self.names.types.is_wide(ty) {
+            return self.wide_binary(op, a, b);
+        }
         if float(ty) {
             if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
                 return Err("unsupported floating-point operator".into());
@@ -337,6 +352,9 @@ impl<'a> Parser<'_, 'a> {
                 && !self.effects(&a)
                 && !self.effects(&b);
             let (a, b) = self.unify(a, b, if deferred { INFER } else { INT })?;
+            if self.names.types.is_wide(a.ty) {
+                return self.wide_compare(s, a, b);
+            }
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());
             }
@@ -700,6 +718,7 @@ impl<'a> Parser<'_, 'a> {
                         let lv = expr(loc, ty, EK::Deref(Box::new(x)));
                         Ok(expr(loc, ty, EK::Load(Box::new(lv))))
                     }
+                    "!" if self.names.types.is_wide(x.ty) => Ok(self.wide_not(x)),
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
                     "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
                     "-" if float(x.ty) || x.ty == INFER || integer(x.ty) && self.prog.is_signed(x.ty) => {
@@ -711,9 +730,24 @@ impl<'a> Parser<'_, 'a> {
             s if string::is_literal(s) => self.string_literal(loc, c.next()?),
             s if s.starts_with("b'") => constant::byte(loc, c.next()?),
             s if s.starts_with('\'') => character::literal(loc, c.next()?),
-            s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),
+            s if s.starts_with(|c: char| c.is_ascii_digit()) => {
+                let x = literal(loc, c.next()?, &self.names.types)?;
+                if self.names.types.is_wide(x.ty) {
+                    let EK::Compound { items, .. } = x.kind else {
+                        unreachable!()
+                    };
+                    Ok(self.aggregate(loc, x.ty, items))
+                } else {
+                    Ok(x)
+                }
+            }
             _ => {
                 let name = c.ident()?;
+                if let Some(ty) = self.names.types.wide_type(name)
+                    && c.eat("::")
+                {
+                    return self.wide_item(loc, ty, c.next()?);
+                }
                 if primitive(name).is_some() && c.eat("::") {
                     if name == "char" {
                         return self.char_item(loc, c, depth);
@@ -872,6 +906,10 @@ impl<'a> Parser<'_, 'a> {
                     }
                     if x.ty == INFER_FLOAT {
                         x = self.resolve(x, DOUBLE)?;
+                    }
+                    if self.names.types.is_wide(to) || self.names.types.is_wide(x.ty) {
+                        x = self.wide_cast(x, to)?;
+                        continue;
                     }
                     let numeric = (integer(to) || float(to))
                         && (integer(x.ty)

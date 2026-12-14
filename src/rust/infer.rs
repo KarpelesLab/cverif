@@ -28,7 +28,7 @@ impl Parser<'_, '_> {
             return Err("expected an untyped local".into());
         };
         let current = &mut self.locals[id as usize].ty;
-        if !((*current == INFER && integer(ty))
+        if !((*current == INFER && (integer(ty) || self.names.types.is_wide(ty)))
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
             || *current == ty)
         {
@@ -75,6 +75,9 @@ impl Parser<'_, '_> {
             && untyped(a.ty)
         {
             let ty = self.hint(a).or_else(|| self.hint(b)).unwrap_or_else(|| fallback(a.ty));
+            if self.names.types.is_wide(ty) {
+                return Err("deferred comparison of Rust 128-bit integers needs an explicit type".into());
+            }
             **a = self.resolve((**a).clone(), ty)?;
             **b = self.resolve((**b).clone(), ty)?;
         }

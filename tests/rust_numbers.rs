@@ -829,3 +829,65 @@ fn invalid_radix_panics_are_not_excluded() {
         );
     }
 }
+
+#[test]
+fn rustc_local_wide_integers() {
+    let src = r#"#![no_std]
+        type Pair = u128;
+        #[unsafe(no_mangle)] pub extern "C" fn mask(x:u64) -> u64 {
+            let y: Pair = 0x1111_2222_3333_4444_aaaa_bbbb_cccc_dddd;
+            ((x as u128) & y) as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn less(x:i64, y:u64) -> bool { (x as i128) < y as i128 }
+        #[unsafe(no_mangle)] pub extern "C" fn unsigned(x:i32,y:u64) -> bool { (x as u128) <= y as u128 }
+        #[unsafe(no_mangle)] pub extern "C" fn masked(x:i32) -> bool {
+            (x as i128 as u128 | 0xffff_ffffu128) == u128::MAX
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn sign(x:i32) -> bool {
+            (x as u128 & 0x8000_0000_0000_0000_0000_0000_0000_0000u128) != 0
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn test(x:u64,y:u64) -> u32 {
+            let v = !((x as i128) ^ y as i128); v as u32
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn range(x:i32) -> bool {
+            let a = x as i128; a > i128::MIN && a <= i128::MAX
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn order(x:i32) -> u32 {
+            let mut n = x as u128; let a = n ^ {n=11; n}; a as u32
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn compound(x:i32) -> u32 {
+            let mut n = x as u128; n ^= 11; n as u32
+        }
+    "#;
+    let Some(image) = compile("wide", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    for (name, old, replacement) in [
+        ("sign", "0x8000_0000", "0x0000_0000"),
+        ("mask", "cccc_dddd", "cccc_dddc"),
+        ("less", "(x as i128) <", "(x as i128) <="),
+    ] {
+        let r = checked(&image, &src.replace(old, replacement));
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn wide_layouts_and_conversions_fail_closed() {
+    for decl in [
+        "fn f(x:u128)->u64{x as u64}",
+        "fn f(x:u64)->i128{x as i128}",
+        "fn f(x:&u128)->u64{*x as u64}",
+        "fn f(x:*const i128)->i64{unsafe{*x as i64}}",
+        "fn f(x:u32)->usize{core::mem::size_of::<u128>()}",
+        "fn f(x:f32)->u64{x as i128 as u64}",
+        "fn f(x:i32)->f32{x as i128 as f32}",
+        "fn f(x:u64)->u64{let v = x as u128; let p = &v; *p as u64}",
+    ] {
+        let src = format!("#[no_mangle] pub extern \"C\" {decl}");
+        let p = cverif::rust::parse_text("wide.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{decl}");
+    }
+}

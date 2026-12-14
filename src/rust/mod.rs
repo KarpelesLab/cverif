@@ -36,6 +36,7 @@ pub(crate) mod symbols;
 pub(crate) mod tagged;
 mod types;
 mod variant;
+mod wide;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;
@@ -225,7 +226,7 @@ impl<'s> Tokens<'_, 's> {
             name.push_str("::");
             name.push_str(self.ident()?);
         }
-        if let Some(ty) = primitive(&name) {
+        if let Some(ty) = primitive(&name).or_else(|| names.types.wide_type(&name)) {
             return Ok(ty);
         }
         let mut path = names.resolve(module, &name)?;
@@ -290,7 +291,7 @@ impl Tokens<'_, '_> {
 }
 
 fn primitive_name(name: &str) -> bool {
-    name == "str" || primitive(name).is_some()
+    matches!(name, "str" | "i128" | "u128") || primitive(name).is_some()
 }
 
 fn primitive(name: &str) -> Option<TypeId> {

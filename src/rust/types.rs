@@ -16,6 +16,7 @@ pub(super) struct Types {
     local_only: HashSet<TypeId>,
     structs: HashSet<TypeId>,
     transparent: HashSet<TypeId>,
+    pub wide: [TypeId; 2],
 }
 
 impl Types {
@@ -43,7 +44,22 @@ impl Types {
         Ok(())
     }
 
+    pub fn wide_type(&self, name: &str) -> Option<TypeId> {
+        match name {
+            "u128" => Some(self.wide[0]),
+            "i128" => Some(self.wide[1]),
+            _ => None,
+        }
+    }
+
+    pub fn is_wide(&self, ty: TypeId) -> bool {
+        self.wide.contains(&ty)
+    }
+
     pub fn require_layout(&self, ty: TypeId) -> Result<()> {
+        if self.is_wide(ty) {
+            return Err("only local Rust 128-bit integers are supported".into());
+        }
         if self.local_only.contains(&ty) {
             Err("externally visible Rust struct needs an explicit representation".into())
         } else {
@@ -195,6 +211,7 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
 
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let names = &mut krate.names;
+    names.types.wide = wide::install(prog)?;
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();
     for d in &krate.decls {

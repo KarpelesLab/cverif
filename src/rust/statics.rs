@@ -7,7 +7,7 @@ use super::*;
 fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, src: &mut Cursor<'a>) -> Result<u64> {
     if matches!(ty, FLOAT | DOUBLE) {
         let negative = src.eat("-");
-        let value = expr::literal(src.loc(), src.next()?)?;
+        let value = expr::literal(src.loc(), src.next()?, &names.types)?;
         let EK::Const(bits) = value.kind else {
             return Err("expected floating literal".into());
         };

@@ -450,6 +450,15 @@ impl<'a> Parser<'_, 'a> {
             };
             let kind = if op == "=" {
                 EK::Assign(lv, Box::new(rhs))
+            } else if self.names.types.is_wide(ty) {
+                // A scalar compound assignment asks the executor to load
+                // EK::Prev as a single term. Wide locals are private records.
+                if !matches!(lv.kind, EK::Local(_)) {
+                    return Err("expected a local 128-bit assignment target".into());
+                }
+                let prev = expr::expr(lv.loc, ty, EK::Load(lv.clone()));
+                let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
+                EK::Assign(lv, Box::new(value))
             } else {
                 let prev = Expr {
                     kind: EK::Prev,

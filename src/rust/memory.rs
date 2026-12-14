@@ -102,7 +102,7 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
         };
         return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
     }
-    let n = super::expr::literal(c.loc(), c.next()?)?;
+    let n = super::expr::literal(c.loc(), c.next()?, &names.types)?;
     let EK::Const(v) = n.kind else {
         return Err("expected array length".into());
     };
