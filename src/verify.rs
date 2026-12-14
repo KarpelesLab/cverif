@@ -13075,27 +13075,29 @@ fn verify_naked(
     // may define local symbols of the same name at different addresses.
     let unresolved = std::cell::Cell::new(false);
     let sym_is = |name: &str, add: i64, v: u32| {
-        let mut cands: Vec<u32> = image
-            .symbols
-            .iter()
-            .filter(|s| s.name == name)
-            .flat_map(|s| [s.addr, s.addr | 1])
-            .collect();
-        cands.extend(
-            image
-                .externals
-                .iter()
-                .filter(|(_, n)| *n == name)
-                .flat_map(|(&a, _)| [a & !1, a | 1]),
-        );
-        if prog.rust.contains_key(&fid)
-            && cands
-                .first()
-                .is_none_or(|&first| cands.iter().any(|&a| a & !1 != first & !1))
-        {
+        let defs = image.symbols.iter().filter(|s| s.name == name);
+        let imports = image.externals.iter().filter(|(_, n)| *n == name);
+        if prog.rust.contains_key(&fid) {
+            // A literal stores the exact address, including the Thumb
+            // bit for function pointers. For a direct branch the matcher
+            // itself checks the target with that bit set as well.
+            let mut values = defs
+                .map(|s| match s.kind {
+                    SymKind::Func => Some(s.addr | 1),
+                    SymKind::Object => Some(s.addr),
+                    SymKind::Other => None,
+                })
+                .chain(imports.map(|(&a, _)| Some(a | 1)));
+            if let Some(Some(word)) = values.next()
+                && values.all(|v| v == Some(word))
+            {
+                return word.wrapping_add(add as u32) == v;
+            }
             unresolved.set(true);
             return false;
         }
+        let mut cands: Vec<u32> = defs.flat_map(|s| [s.addr, s.addr | 1]).collect();
+        cands.extend(imports.flat_map(|(&a, _)| [a & !1, a | 1]));
         cands.iter().any(|&c| c.wrapping_add(add as u32) == v)
     };
     let first = env.asm_target;

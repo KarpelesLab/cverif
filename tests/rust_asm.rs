@@ -216,3 +216,30 @@ fn naked_symbol_branch_uses_exported_name() {
         assert!(matches!(check(&altered), Status::Unsupported(_)), "{altered}");
     }
 }
+
+#[test]
+fn naked_literal_preserves_symbol_kind_and_address() {
+    let source = r#"
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn f() -> u32 {
+            core::arch::naked_asm!("ldr r0, =target", "bx lr")
+        }
+    "#;
+    let p = cverif::rust::parse_text("asm.rs", source).unwrap();
+    for (kind, address, expected) in [("D", 0x1008, 0x1008u32), ("D", 0x1009, 0x1009), ("T", 0x1008, 0x1009)] {
+        let symbols = format!("00001000 T f\n{address:08x} {kind} target\n");
+        for word in [expected, expected ^ 1] {
+            let mut code = [0, 0x48, 0x70, 0x47, 0, 0, 0, 0, 0x70, 0x47, 0, 0];
+            code[4..8].copy_from_slice(&word.to_le_bytes());
+            let image = Image::from_raw(&code, 0x1000, &symbols).unwrap();
+            let r = verify(&p, &image, &Default::default());
+            let status = &r.funcs[0].status;
+            if word == expected {
+                assert_eq!(status, &Status::Proved, "{symbols}");
+            } else {
+                assert!(matches!(status, Status::Mismatch(_)), "{symbols} {word:#x} {status:?}");
+            }
+        }
+    }
+}
