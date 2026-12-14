@@ -261,21 +261,34 @@ impl Names {
         self.standard_path(path, "core::")
     }
 
-    // Debug and Hash define only fmt, hash, and hash_slice, none of
-    // which are built-ins here. TryFrom and TryInto name the standard
-    // conversions themselves. Other traits may supply competing methods.
-    pub(super) fn standard_trait(&self, path: &str) -> bool {
-        let item = self.core_path(path).or_else(|| {
+    fn standard_item<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.core_path(path).or_else(|| {
             if self.std_shadowed {
                 None
             } else {
                 self.standard_path(path, "std::")
             }
-        });
+        })
+    }
+
+    // Debug and Hash define only fmt, hash, and hash_slice, none of
+    // which are built-ins here. TryFrom and TryInto name the standard
+    // conversions themselves. Other traits may supply competing methods.
+    pub(super) fn standard_trait(&self, path: &str) -> bool {
+        let item = self.standard_item(path);
         matches!(
             item,
             Some("fmt::Debug" | "hash::Hash" | "convert::TryInto" | "convert::TryFrom")
         )
+    }
+
+    pub(super) fn cmp_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let item = self.standard_item(path)?;
+        matches!(
+            item,
+            "cmp::min" | "cmp::max" | "cmp::Ord::min" | "cmp::Ord::max" | "cmp::Ord::clamp"
+        )
+        .then_some(item)
     }
 
     pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
@@ -298,7 +311,12 @@ impl Names {
                     return false;
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
-                if self.standard_trait(&path) {
+                if self.standard_trait(&path)
+                    || matches!(
+                        self.standard_item(&path),
+                        Some("cmp" | "cmp::min" | "cmp::max" | "cmp::Ord" | "cmp::Ordering")
+                    )
+                {
                     return false;
                 }
                 !matches!(

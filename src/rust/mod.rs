@@ -12,6 +12,7 @@ mod callback;
 mod cfg;
 pub(crate) mod character;
 mod closure;
+mod cmp;
 mod combinator;
 mod constant;
 mod conversion;

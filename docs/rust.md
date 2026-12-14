@@ -557,6 +557,10 @@ requirements.
   and shifts likewise require proof when enabled. The optional
   [panic check](#checking-panic-paths) can compare failures in aborting builds.
   Unwinding remains unsupported.
+- Integers, booleans and characters support `min`, `max` and `clamp`.
+  This includes `core::cmp::min`, `core::cmp::max` and explicit
+  `core::cmp::Ord` calls. Both bounds are evaluated in order. Reversed
+  bounds in `clamp` are a panic, even when the result is unused.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.

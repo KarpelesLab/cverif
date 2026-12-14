@@ -3195,3 +3195,62 @@ fn boolean_pair_results_use_one_bit_in_a_register_and_one_byte_in_memory() {
         assert!(matches!(store(2), Status::Mismatch(_)));
     }
 }
+
+#[test]
+fn rustc_scalar_ord_methods() {
+    let src = r#"#![no_std]
+        use core::cmp::{self,min as smaller};
+        #[unsafe(no_mangle)] pub fn signed(a:i8,b:i8)->i8{a.min(b)}
+        #[unsafe(no_mangle)] pub fn pair(a:u64,b:u64)->u64{u64::max(a,b)}
+        #[unsafe(no_mangle)] pub fn wide(a:i128,b:i128)->i128{cmp::max(a,b)}
+        #[unsafe(no_mangle)] pub fn bools(a:bool,b:bool)->bool{a.min(b)}
+        #[unsafe(no_mangle)] pub fn letter(a:char,b:char)->char{a.max(b)}
+        #[unsafe(no_mangle)] pub fn ceiling(a:usize)->usize{smaller(42,a)}
+        #[unsafe(no_mangle)] pub fn explicit(a:u32)->u32{cmp::min::<u32>(9,a)}
+        #[unsafe(no_mangle)] pub fn trim(a:i16)->i16{a.clamp(-120,800)}
+        #[unsafe(no_mangle)] pub fn bounded(a:u32,b:u32,c:u32)->u32{
+            if b>c {0} else {core::cmp::Ord::clamp(a,b,c)}
+        }
+        #[unsafe(no_mangle)] pub fn order(mut x:u32)->u32{
+            let n=x.clamp({x ^= 1; x & 7},{x ^= 2; x|15});
+            n ^ x
+        }
+    "#;
+    let Some(image) = compile("ord", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let changed = src
+        .replace("a.max(b)", "a")
+        .replace(".min(b)", ".max(b)")
+        .replace("::max(a,b)", "::min(a,b)")
+        .replace("(42,a)", "(41,a)")
+        .replace("(9,a)", "(8,a)")
+        .replace("-120", "-121")
+        .replace("clamp(a,b,c)", "clamp(a,b,b)")
+        .replace("x ^= 2", "x ^= 4");
+    let r = checked(&image, &changed);
+    assert_eq!(r.funcs.len(), 10);
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn scalar_ord_rejects_unknown_traits_and_reversed_bounds() {
+    let i = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for src in [
+        "#[no_mangle] fn f(x:u32,y:u32)->u32{x.clamp(y,2)}",
+        "use somewhere::Ext; #[no_mangle] fn f(x:u32)->u32{x.max(0)}",
+        "trait Ext {fn min(self,y:u32)->u32;} #[no_mangle] fn f(x:u32)->u32{x.min(u32::MAX)}",
+    ] {
+        let r = check(&i, src);
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{src} {:?}",
+            r.funcs
+        );
+    }
+    let own = "mod cmp {pub fn min(a:u32,b:u32)->u32{b}} #[no_mangle] fn f(x:u32)->u32{cmp::min(x,u32::MAX)}";
+    assert!(matches!(check(&i, own).funcs[0].status, Status::Mismatch(_)));
+}

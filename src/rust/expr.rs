@@ -600,6 +600,10 @@ impl<'a> Parser<'_, 'a> {
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
         }
+        if self.ordered_scalar(ty) && matches!(name, "min" | "max" | "clamp") {
+            self.check_memory_method(name)?;
+            return self.ord_call(name, a, args, depth);
+        }
         if owner == RUST_CHAR || owner == UCHAR && name.contains("ascii") {
             return self.char_method(a, owner, name, args, depth);
         }
@@ -1174,6 +1178,11 @@ impl<'a> Parser<'_, 'a> {
                         }
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                             if !self.functions.contains_key(&path)
+                                && let Some(item) = self.names.cmp_path(&path)
+                            {
+                                return self.cmp_item(item, c, depth);
+                            }
+                            if !self.functions.contains_key(&path)
                                 && let Some(item) = self.names.core_memory_path(&path)
                             {
                                 return self.core_memory_call(item, c, depth);
@@ -1238,6 +1247,12 @@ impl<'a> Parser<'_, 'a> {
                     && self.names.types.is_struct(ty)
                 {
                     return self.construct(loc, ty, c, depth);
+                }
+                if c.peek() == "("
+                    && !self.functions.contains_key(&path)
+                    && let Some(item) = self.names.cmp_path(&path)
+                {
+                    return self.cmp_item(item, c, depth);
                 }
                 if !self.functions.contains_key(&path)
                     && let Some(item) = self.names.core_memory_path(&path)
