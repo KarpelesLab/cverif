@@ -173,3 +173,25 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 (`<type>(<scope>): <what is now true>`); release-plz builds the changelog from them, and
 `!` after the type marks a breaking change to the public API or the command line. History is
 kept linear (rebase, no merge commits).
+
+### Rust crate checks
+
+`scripts/rust-crates.py` compares published `no_std` crate sources with
+optimized Thumb objects. It needs Python 3.11 or later, a built cverif,
+the `thumbv7em-none-eabi` Rust target and local source directories.
+Pass one or more of the versions below. The script does not fetch
+packages or run Cargo or build scripts.
+
+```sh
+python3 scripts/rust-crates.py --cverif target/release/cverif \
+    "$sources/arrayvec-0.7.9" "$sources/byteorder-1.5.0" \
+    "$sources/byteorder-lite-0.1.0"
+```
+
+The script enables `-C link-dead-code=yes` to retain unused inline
+functions and uses v0 symbol names. For each crate it reports the
+number of functions matched, each verdict count and proved code bytes.
+It requires a proof for a selected function, changes its implementation
+in a temporary copy, recompiles and requires a mismatch against the
+original source. Other functions can be unsupported, bounded or
+unmatched. The totals depend on rustc and the code it emits.
