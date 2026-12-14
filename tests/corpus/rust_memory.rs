@@ -38,3 +38,36 @@ pub fn update(a: &mut [u32; 3], x: u32) -> u32 {
     *r ^= x;
     a[2]
 }
+
+#[unsafe(no_mangle)]
+pub fn nbytes(a: &[u8]) -> usize {
+    a.len()
+}
+
+#[unsafe(no_mangle)]
+pub fn first(a: &[u32]) -> u32 {
+    if a.is_empty() { 0 } else { a[0] }
+}
+
+#[unsafe(no_mangle)]
+pub fn lookup(a: &[u32], i: usize) -> u32 {
+    if i >= a.len() { return 3; }
+    a[i]
+}
+
+#[unsafe(no_mangle)]
+pub fn change(a: &mut [u16], i: usize) {
+    if i < a.len() {
+        a[i] ^= 0xab;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn paired(a: &[u32], b: &[u32]) -> u32 {
+    if a.len() > 1 && b.len() > 1 { a[1] ^ b[1] } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub fn pass(a: &[u32; 3]) -> u32 {
+    first(a)
+}

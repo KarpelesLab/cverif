@@ -79,7 +79,21 @@ fn thumb_references_and_arrays() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
-        let names = ["increment", "local", "weighted", "select", "guarded", "set", "update"];
+        let names = [
+            "increment",
+            "local",
+            "weighted",
+            "select",
+            "guarded",
+            "set",
+            "update",
+            "nbytes",
+            "first",
+            "lookup",
+            "change",
+            "paired",
+            "pass",
+        ];
         for name in names {
             let f = r
                 .funcs
@@ -87,6 +101,36 @@ fn thumb_references_and_arrays() {
                 .find(|f| f.name == name)
                 .unwrap_or_else(|| panic!("{name}: {:?}", r.absent));
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
+            if matches!(name, "first" | "lookup" | "paired" | "nbytes" | "change") {
+                assert!(f.assumes.iter().any(|s| s.contains("slice arguments")), "{name}");
+            }
         }
     }
+}
+
+#[test]
+fn slices_keep_the_length_as_a_second_input() {
+    // mov r0, r1; bx lr
+    let length = "#[no_mangle] fn f(a:&[u8])->usize { a.len() }";
+    assert_eq!(raw(length, &[0x08, 0x46, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(length, &[0x70, 0x47]), Status::Mismatch(_)));
+    // ldr r0, [r0]; bx lr. For an empty slice the source would panic.
+    let source = "#[no_mangle] fn f(a:&[u32])->u32 { a[0] }";
+    let status = raw(source, &[0, 0x68, 0x70, 0x47]);
+    assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+    let test = "#[no_mangle] fn f(a:&[u32],b:&[u32])->u32 { if !a.is_empty() { b[0] } else { 0 } }";
+    let status = raw(test, &[0, 0x68, 0x70, 0x47]);
+    assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+}
+
+#[test]
+fn user_traits_can_shadow_array_methods() {
+    let f = "#[no_mangle] fn f(a:&[u16; 4])->usize { a.len() }";
+    let code = &[4, 0x20, 0x70, 0x47]; // movs r0, #4; bx lr
+    assert_eq!(raw(f, code), Status::Proved);
+    let source =
+        format!("trait T {{ fn len(self) -> usize; }} impl T for &[u16; 4] {{ fn len(self) -> usize {{ 19 }} }} {f}");
+    assert!(matches!(raw(&source, code), Status::Unsupported(_)));
+    let source = format!("use crate::traits::T; {f}");
+    assert!(matches!(raw(&source, code), Status::Unsupported(_)));
 }

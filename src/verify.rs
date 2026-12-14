@@ -11288,6 +11288,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.slice_abi {
+        out.report
+            .assumes
+            .push("Rust slice arguments use a data pointer followed by a 32-bit length".into());
+    }
     if ctx.rust.native_abi {
         out.report
             .assumes

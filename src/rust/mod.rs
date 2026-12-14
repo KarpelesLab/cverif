@@ -24,6 +24,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub native_abi: bool,
+    pub slice_abi: bool,
     pub mangled: bool,
 }
 
@@ -143,6 +144,9 @@ impl<'s> Tokens<'_, 's> {
         let ty = if self.peek() == "[" {
             let mut array = self.group("[")?;
             let elem = array.scalar_type()?;
+            if borrow && array.t.is_empty() {
+                return Ok(memory::slice_type(prog, elem));
+            }
             array.expect(";")?;
             let len = memory::length(&mut array)?;
             array.done()?;
@@ -233,6 +237,9 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
         .any(|&t| matches!(prog.ty(t), Type::Array(..)))
     {
         return Err("Rust array passed by value".into());
+    }
+    if memory::slice_elem(prog, ret).is_some() {
+        return Err("returning a Rust slice".into());
     }
     // rustc's native ABI need not extend narrow arguments or results to a
     // register, unlike AAPCS. Limit it to single register scalars.
@@ -346,6 +353,10 @@ fn imports<'a>(
         let mut f = declaration(link.unwrap_or(name).into(), loc);
         if signature(prog, &mut f, &mut block, true).is_err() || !block.eat(";") {
             break;
+        }
+        if f.ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()) {
+            // There is no portable C declaration of a Rust fat pointer.
+            continue;
         }
         let ty = f.ty.clone();
         let id = externs.function(prog, f)?;
@@ -518,6 +529,11 @@ fn items<'a>(
             Assumptions {
                 unchecked: false,
                 native_abi: !c_abi,
+                slice_abi: prog.funcs[id as usize]
+                    .ty
+                    .params
+                    .iter()
+                    .any(|&t| memory::slice_elem(prog, t).is_some()),
                 mangled: export.symbol.is_none(),
             },
         );
@@ -543,6 +559,7 @@ struct Parser<'p, 'a> {
     scope: Vec<u32>,
     ret: TypeId,
     unchecked: bool,
+    array_traits: bool,
 }
 
 pub(crate) fn parse_unit(
@@ -565,6 +582,9 @@ pub(crate) fn parse_unit(
         items: Vec::new(),
     };
     items(prog, externs, &mut krate, "", cursor, 0)?;
+    // Array methods like `len` are reached via unsizing and autoref.
+    // A trait in scope can provide a closer match, including from a named import.
+    let array_traits = tokens.iter().any(|t| matches!(t.text, "trait" | "use"));
     let mut functions = HashMap::new();
     for i in &krate.items {
         let path = modules::join(&i.module, i.name);
@@ -586,6 +606,7 @@ pub(crate) fn parse_unit(
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
                 unchecked: false,
+                array_traits,
                 prog,
             };
             parser.block(body, true, 0).and_then(|tree| {

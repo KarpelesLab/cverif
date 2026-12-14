@@ -93,6 +93,12 @@ impl<'a> Parser<'_, 'a> {
                 _ => return Err("invalid inferred integer expression".into()),
             };
         }
+        if super::memory::slice_elem(self.prog, ty).is_some()
+            && super::memory::is_ref(self.prog, x.ty)
+            && self.is_array(x.ty)
+        {
+            x = self.as_slice_value(x)?;
+        }
         if matches!(self.prog.types.get(x.ty as usize), Some(Type::Array(..))) {
             return Err("Rust array used as a value".into());
         }
@@ -174,8 +180,8 @@ impl<'a> Parser<'_, 'a> {
         }
         if precedence(s) == 3 {
             let (mut a, mut b) = self.unify(a, b, INT)?;
-            if self.prog.is_ptr(a.ty) {
-                return Err("Rust pointer comparisons".into());
+            if self.prog.is_ptr(a.ty) || !self.prog.is_scalar(a.ty) {
+                return Err("Rust pointer or aggregate comparisons".into());
             }
             if s.starts_with('>') {
                 std::mem::swap(&mut a, &mut b);

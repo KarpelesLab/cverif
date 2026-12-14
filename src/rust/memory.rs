@@ -18,6 +18,54 @@ pub(super) fn is_ref(prog: &Program, ty: TypeId) -> bool {
     matches!(prog.types.get(ty as usize), Some(Type::Ptr(elem)) if prog.rust_refs.get(elem) == Some(&ty))
 }
 
+// The layout of a slice reference differs from the layout of a thin
+// pointer. A private record keeps the pointer and length together across
+// copies, assignments, and parameter passing. Neither word is an input
+// inferred from the binary. The layout assumption is named on the verdict.
+const SLICE: &str = "<Rust slice>";
+
+pub(super) fn slice_type(prog: &mut Program, elem: TypeId) -> TypeId {
+    let slice = prog.intern(Type::Array(elem, None));
+    if let Some(&ty) = prog.rust_refs.get(&slice) {
+        return ty;
+    }
+    let ptr = prog.ptr_to(elem);
+    let field = |name: &str, ty, offset| Field {
+        name: name.into(),
+        ty,
+        offset,
+        bits: None,
+        public: false,
+        pointee_public: false,
+    };
+    let id = prog.records.len() as u32;
+    prog.records.push(Record {
+        name: Some(SLICE.into()),
+        is_union: false,
+        fields: vec![field("data", ptr, 0), field("len", UINT, 4)],
+        size: 8,
+        align: 4,
+        complete: true,
+        zero_width: vec![],
+        bit_runs: vec![],
+        anon: vec![],
+    });
+    let ty = prog.intern(Type::Record(id));
+    prog.rust_refs.insert(slice, ty);
+    ty
+}
+
+pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
+    let Type::Record(id) = *prog.types.get(ty as usize)? else {
+        return None;
+    };
+    let record = &prog.records[id as usize];
+    if record.name.as_deref() != Some(SLICE) {
+        return None;
+    }
+    prog.pointee(record.fields[0].ty)
+}
+
 pub(super) fn length(c: &mut Tokens<'_, '_>) -> Result<u32> {
     let n = super::expr::literal(c.loc(), c.next()?)?;
     let EK::Const(v) = n.kind else {
@@ -43,7 +91,7 @@ impl Parser<'_, '_> {
         let EK::Load(place) = x.kind else {
             return Err("expected a place to borrow".into());
         };
-        if self.prog.is_ptr(x.ty) {
+        if self.prog.is_ptr(x.ty) || slice_elem(self.prog, x.ty).is_some() {
             return Err("nested Rust references".into());
         }
         let ty = reference(self.prog, x.ty);
@@ -56,13 +104,50 @@ impl Parser<'_, '_> {
             Some(Type::Ptr(elem)) if is_ref(self.prog, ty) => *elem,
             _ => ty,
         };
-        matches!(self.prog.types.get(ty as usize), Some(Type::Array(..)))
+        matches!(self.prog.types.get(ty as usize), Some(Type::Array(..))) || slice_elem(self.prog, ty).is_some()
+    }
+
+    pub(super) fn as_slice_value(&mut self, array: Expr) -> Result<Expr> {
+        let loc = array.loc;
+        let (data, len) = self.array_parts(array)?;
+        let elem = self.prog.pointee(data.ty).unwrap();
+        let ty = slice_type(self.prog, elem);
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<slice>".into(),
+            ty,
+        });
+        let place = expr(
+            loc,
+            ty,
+            EK::Compound {
+                var,
+                zero: false,
+                items: vec![(0, data), (4, len)],
+            },
+        );
+        Ok(expr(loc, ty, EK::Load(Box::new(place))))
     }
 
     /// Get the pointer to element 0 and the length. Array expressions
     /// still name places here. Loading them as scalars would lose bytes.
     fn array_parts(&mut self, x: Expr) -> Result<(Expr, Expr)> {
         let loc = x.loc;
+        if let Some(elem) = slice_elem(self.prog, x.ty) {
+            let EK::Load(place) = x.kind else {
+                return Err("expected a slice place".into());
+            };
+            // Taking the two fields separately cannot evaluate the receiver
+            // twice if it is a local. Reject other expressions for now.
+            if !matches!(place.kind, EK::Local(_)) {
+                return Err("expected a slice local or parameter".into());
+            }
+            let field = |ty, offset| {
+                let lv = expr(loc, ty, EK::Member(place.clone(), offset));
+                expr(loc, ty, EK::Load(Box::new(lv)))
+            };
+            return Ok((field(self.prog.ptr_to(elem), 0), field(UINT, 4)));
+        }
         let (array, base) = if is_ref(self.prog, x.ty) {
             (self.prog.pointee(x.ty).unwrap(), x)
         } else if let EK::Load(place) = x.kind {
@@ -105,7 +190,13 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn array_method(&mut self, x: Expr, name: &str) -> Result<Expr> {
+        if self.array_traits {
+            return Err(format!("possible trait method '{name}'"));
+        }
         let loc = x.loc;
+        if matches!(name, "as_slice" | "as_mut_slice") && slice_elem(self.prog, x.ty).is_none() {
+            return self.as_slice_value(x);
+        }
         let (base, len) = self.array_parts(x)?;
         match name {
             "as_ptr" | "as_mut_ptr" => Ok(base),
