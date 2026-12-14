@@ -423,8 +423,13 @@ requirements.
   its result type from the tail or the caller. When inference is
   insufficient, use an annotation such as `|| -> Option<u32> { Some(input?) }`.
   The verifier models lazy callbacks for `Option::map`,
-  `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`. Escaping
-  closures and the layout of a closure environment remain unsupported.
+  `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`.
+  For `Result`, it handles `map`, `map_err`, `and_then`, `or_else`,
+  `unwrap_or_else`, `is_ok_and` and `is_err_and`. Both types support
+  `map_or` and `map_or_else`. The former evaluates its default before
+  calling the mapping closure, even on success. The latter only invokes
+  the default callback on failure. Escaping closures and the layout of
+  a closure environment remain unsupported.
 - Literal types can come from later uses of a local or range variable.
   An annotation, parameter, return type or slice copy can also supply
   the element type of an array literal, including a borrowed literal

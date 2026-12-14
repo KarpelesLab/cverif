@@ -11,6 +11,7 @@ mod callback;
 mod cfg;
 pub(crate) mod character;
 mod closure;
+mod combinator;
 mod constant;
 mod drops;
 mod dynamic;

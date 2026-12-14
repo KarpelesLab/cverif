@@ -526,6 +526,19 @@ impl<'a> Parser<'_, 'a> {
         if super::memory::is_ref(self.prog, ty) {
             return Err(format!("unsupported reference method '{name}'"));
         }
+        if matches!(name, "map_or" | "map_or_else")
+            && (option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty))
+        {
+            return self.map_default(a, name == "map_or_else", args, depth);
+        }
+        if self.prog.rust_results.contains_key(&ty)
+            && matches!(
+                name,
+                "map" | "map_err" | "and_then" | "or_else" | "unwrap_or_else" | "is_ok_and" | "is_err_and"
+            )
+        {
+            return self.result_closure(a, name, args, depth);
+        }
         if option::payload(self.prog, ty).is_some()
             && matches!(
                 name,
