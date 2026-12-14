@@ -196,6 +196,29 @@ fn attribute<'a>(
     Ok(true)
 }
 
+// Filter a complete variant, including its discriminant and trailing comma.
+// Unknown predicates remain as attributes and keep the enum unsupported.
+fn variants<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>) -> Result<()> {
+    while !c.t.is_empty() {
+        let start = out.len();
+        let mut enabled = true;
+        while c.peek() == "#" {
+            let outer = c.t;
+            c.next()?;
+            let attr = c.group("[")?;
+            enabled &= attribute(attr, &outer[..2], opts, out, 0)?;
+        }
+        let tokens = c.t;
+        c.variant_item()?;
+        if enabled {
+            out.extend_from_slice(&tokens[..tokens.len() - c.t.len()]);
+        } else {
+            out.truncate(start);
+        }
+    }
+    Ok(())
+}
+
 fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, depth: u32) -> Result<()> {
     if depth > 64 {
         return Err("Rust module nesting limit".into());
@@ -251,9 +274,21 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
             continue;
         }
         let tokens = &tokens[..tokens.len() - c.t.len()];
-        if module && let Some(b) = block {
+        if (module || head.peek() == "enum")
+            && let Some(b) = block
+        {
             out.extend_from_slice(&tokens[..tokens.len() - b.t.len() - 1]);
-            items(b, opts, out, depth + 1)?;
+            if module {
+                items(b, opts, out, depth + 1)?;
+            } else {
+                // A variant list we cannot split must stay intact. Its parser
+                // can reject the enum without losing unrelated definitions.
+                let before = out.len();
+                if variants(b, opts, out).is_err() {
+                    out.truncate(before);
+                    out.extend_from_slice(b.t);
+                }
+            }
             out.push(tokens.last().unwrap().clone());
         } else {
             out.extend_from_slice(tokens);

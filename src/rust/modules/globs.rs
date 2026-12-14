@@ -65,25 +65,7 @@ impl Globs {
     // visibility, and a variant attribute can change which names exist.
     fn variants(&mut self, path: &str, visible: &str, mut body: Cursor<'_>) -> Result<()> {
         while !body.t.is_empty() {
-            self.declare(path, body.ident()?, visible);
-            if matches!(body.peek(), "(" | "{") {
-                body.group(body.peek())?;
-            }
-            if body.eat("=") {
-                while !body.t.is_empty() && body.peek() != "," {
-                    match body.peek() {
-                        group @ ("(" | "[" | "{") => {
-                            body.group(group)?;
-                        }
-                        _ => {
-                            body.next()?;
-                        }
-                    }
-                }
-            }
-            if !body.eat(",") {
-                body.done()?;
-            }
+            self.declare(path, body.variant_item()?, visible);
         }
         Ok(())
     }

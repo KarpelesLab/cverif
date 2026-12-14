@@ -74,3 +74,32 @@ fn enum_globs_reject_private_ambiguous_and_unknown_variants() {
         assert!(cverif::rust::parse_text("variants.rs", src).is_err(), "{src}");
     }
 }
+
+#[test]
+fn cfg_variants_change_following_discriminants() {
+    let src = r#"
+        #[repr(u8)]
+        enum Kind {
+            Initial = 2,
+            #[cfg_attr(all(), cfg(feature = "fast"))]
+            Optional = (1 << 2),
+            #[doc = "Selected after cfg"]
+            Next,
+        }
+        use Kind::*;
+        #[no_mangle] pub fn f(x:u32)->u32 { x + Next as u32 }
+    "#;
+    let image = Image::from_raw(&[5, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |s: &str, opts: &cverif::c::Options| {
+        let p = cverif::c::parse_text("variants.rs", s, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let mut opts = cverif::c::Options::default();
+    assert!(cverif::c::parse_text("variants.rs", src, &opts).is_err());
+    let qualified = src.replace("use Kind::*;", "").replace("+ Next", "+ Kind::Next");
+    assert!(matches!(check(&qualified, &opts), Status::Unsupported(_)));
+    opts.rust.complete = true;
+    assert!(matches!(check(src, &opts), Status::Mismatch(_)));
+    opts.rust.add_cfg("feature=\"fast\"").unwrap();
+    assert_eq!(check(src, &opts), Status::Proved);
+}

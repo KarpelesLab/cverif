@@ -190,7 +190,7 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     let mut values = Vec::new();
     let mut next = 0u64;
     while !variants.t.is_empty() {
-        let variant = modules::join(path, variants.ident()?);
+        let variant = modules::join(path, variants.variant_name()?);
         let value = if variants.eat("=") {
             constant::evaluate(prog, names, &d.module, repr, &mut variants)?
         } else {

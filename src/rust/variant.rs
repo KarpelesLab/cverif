@@ -5,6 +5,45 @@
 use super::{block_expr::sequence, expr::expr, *};
 use std::collections::HashSet;
 
+impl<'s> Tokens<'_, 's> {
+    pub(super) fn variant_name(&mut self) -> Result<&'s str> {
+        while self.eat("#") {
+            let mut attr = self.group("[")?;
+            if !matches!(attr.next()?, "allow" | "deny" | "warn" | "forbid" | "doc") || attr.peek() == "::" {
+                return Err("unsupported Rust variant attribute".into());
+            }
+        }
+        self.ident()
+    }
+
+    // The same boundary is used for cfg selection and collecting glob names.
+    // Grouped commas belong to a field list or a discriminant expression.
+    pub(super) fn variant_item(&mut self) -> Result<&'s str> {
+        let name = self.variant_name()?;
+        if matches!(self.peek(), "(" | "{") {
+            self.group(self.peek())?;
+        }
+        if self.eat("=") {
+            while !self.t.is_empty() && self.peek() != "," {
+                match self.peek() {
+                    group @ ("(" | "[" | "{") => {
+                        self.group(group)?;
+                    }
+                    // A comma can also separate generic arguments.
+                    "<" => return Err("unsupported Rust variant discriminant".into()),
+                    _ => {
+                        self.next()?;
+                    }
+                }
+            }
+        }
+        if !self.eat(",") {
+            self.done()?;
+        }
+        Ok(name)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Variant {
     ty: TypeId,
@@ -18,7 +57,7 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     let mut members = vec![("<variant>".into(), UINT)];
     let mut variants = vec![];
     while !src.t.is_empty() {
-        let name = modules::join(path, src.ident()?);
+        let name = modules::join(path, src.variant_name()?);
         let start = members.len();
         let style = match src.peek() {
             "(" => "(",

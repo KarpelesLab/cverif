@@ -74,7 +74,11 @@ pub fn local_unit_variants(x: i32) -> i32 {
 
 mod choices {
     pub enum Choice {
+        #[cfg(target_pointer_width = "32")]
         Some { key: u32, value: u32 },
+        #[cfg(not(target_pointer_width = "32"))]
+        Some(u64, u64),
+        #[cfg_attr(target_arch = "arm", allow(dead_code))]
         Failed(u32),
         None,
     }
@@ -82,6 +86,8 @@ mod choices {
     #[repr(u8)]
     pub enum Status {
         Good = 1 << 2,
+        #[cfg_attr(target_arch = "arm", cfg(any()))]
+        Desktop = 12,
         Retry,
         Broken = 13,
     }
@@ -108,8 +114,8 @@ mod consumer {
         let code = if x == 0 { Broken } else if x == 1 { Retry } else { Good };
         match code {
             Broken => 15,
-            Retry => 1,
-            Good => 0,
+            Retry => Retry as u32,
+            Good => Good as u32,
         }
     }
 }
