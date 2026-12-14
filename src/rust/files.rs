@@ -1,0 +1,176 @@
+//! Freeze each crate's module sources before lowering bodies. C units may
+//! need several readings, each of which must see the same Rust files.
+
+use super::{Cursor, Options, Result, Token, cfg, lex, modules};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub(crate) struct Source {
+    pub path: PathBuf,
+    pub module: String,
+    pub text: String,
+}
+
+impl Source {
+    pub(crate) fn root(path: &Path, text: &str) -> Self {
+        Self {
+            path: path.into(),
+            module: String::new(),
+            text: text.into(),
+        }
+    }
+
+    pub(super) fn tokens(&self, options: &Options) -> Result<Vec<Token<'_>>> {
+        cfg::select(lex::lex(&self.text)?, options)
+    }
+}
+
+pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<Vec<Source>>>>;
+
+/// A directory supplies both crate roots and modules. Descendants of
+/// another supplied crate are read through that crate only. In particular
+/// `math.rs` is not also read as an unrelated crate named `math`.
+pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathBuf>, Inputs) {
+    let mut inputs = Inputs::new();
+    let mut nested = HashSet::new();
+    for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
+        let mut loader = Loader {
+            opts: opts.rust_options(path),
+            sources: Vec::new(),
+            active: HashSet::new(),
+        };
+        let root = path.parent().unwrap_or(Path::new(""));
+        let result = loader.read(path, "", root, 0).map(|()| {
+            for source in loader.sources.iter().skip(1) {
+                if let Ok(file) = source.path.canonicalize() {
+                    nested.insert(file);
+                }
+            }
+            Arc::new(loader.sources)
+        });
+        inputs.insert(path.clone(), result);
+    }
+    let mut paths = paths.to_vec();
+    if !nested.is_empty() {
+        paths
+            .retain(|path| !inputs.contains_key(path) || !path.canonicalize().is_ok_and(|file| nested.contains(&file)));
+    }
+    (paths, inputs)
+}
+
+struct Loader<'a> {
+    opts: &'a Options,
+    sources: Vec<Source>,
+    active: HashSet<PathBuf>,
+}
+
+impl Loader<'_> {
+    fn read(&mut self, path: &Path, module: &str, dir: &Path, depth: usize) -> Result<()> {
+        let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+        if !self.active.insert(canonical.clone()) {
+            return Err(format!("cyclic Rust module at {}", path.display()));
+        }
+        if self.sources.len() >= u16::MAX as usize {
+            return Err("too many Rust module files".into());
+        }
+        let source = Source {
+            path: path.into(),
+            module: module.to_owned(),
+            text: std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        };
+        let attrs = path.parent().unwrap_or(Path::new(""));
+        let tokens = source
+            .tokens(self.opts)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut children = Vec::new();
+        scan(Cursor::new(&tokens, 0), module, dir, attrs, depth, &mut children)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.sources.push(source);
+        for child in children {
+            self.read(&child.path, &child.module, &child.dir, child.depth)?;
+        }
+        self.active.remove(&canonical);
+        Ok(())
+    }
+}
+
+struct Child {
+    module: String,
+    path: PathBuf,
+    dir: PathBuf,
+    depth: usize,
+}
+
+/// A file `m.rs` looks for `mod n;` under `m/`, but resolves a literal
+/// `#[path]` relative to the containing file. Inside an inline module
+/// both use that module's directory. A file loaded with a path attribute
+/// has the same lookup rule as `mod.rs` for its own children.
+fn scan(
+    mut src: Cursor<'_>,
+    module: &str,
+    dir: &Path,
+    attrs: &Path,
+    depth: usize,
+    children: &mut Vec<Child>,
+) -> Result<()> {
+    if depth > 48 {
+        return Err("Rust module nesting limit".into());
+    }
+    while !src.t.is_empty() {
+        let export = src.attributes(module, &mut String::new())?;
+        if src.t.is_empty() {
+            break;
+        }
+        if src.eat("pub") && src.peek() == "(" {
+            src.group("(")?;
+        }
+        let (mut head, body) = src.item()?;
+        if !head.eat("mod") || export.unsupported.is_some() || export.symbol.is_some() {
+            continue;
+        }
+        let name = head.ident()?;
+        head.done()?;
+        let module = modules::join(module, name);
+        let custom = export.path.map(|p| attrs.join(p));
+        let default = dir.join(name);
+        if let Some(body) = body {
+            let dir = custom.unwrap_or(default);
+            scan(body, &module, &dir, &dir, depth + 1, children)?;
+            continue;
+        }
+        let (path, dir) = if let Some(path) = custom {
+            let dir = path.parent().ok_or("invalid Rust module path")?.to_owned();
+            (path, dir)
+        } else {
+            let file = default.with_extension("rs");
+            let index = default.join("mod.rs");
+            let path = match (file.is_file(), index.is_file()) {
+                (true, false) => file,
+                (false, true) => index,
+                (true, true) => {
+                    return Err(format!(
+                        "ambiguous Rust module '{module}', both {} and {} exist",
+                        file.display(),
+                        index.display()
+                    ));
+                }
+                (false, false) => {
+                    return Err(format!(
+                        "missing Rust module '{module}', tried {} and {}",
+                        file.display(),
+                        index.display()
+                    ));
+                }
+            };
+            (path, default)
+        };
+        children.push(Child {
+            module,
+            path,
+            dir,
+            depth: depth + 1,
+        });
+    }
+    Ok(())
+}

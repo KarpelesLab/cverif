@@ -223,6 +223,14 @@ pub struct UnitOptions {
 }
 
 impl Options {
+    /// The same Cargo settings select files and interpret their contents.
+    pub(crate) fn rust_options(&self, path: &Path) -> &crate::rust::Options {
+        self.rust_targets
+            .iter()
+            .find(|t| t.path == path)
+            .map_or(&self.rust, |t| &t.options)
+    }
+
     /// Options matching the ABI variant the binary records in its build attributes, with the
     /// macros the compiler predefines for that target (see [`target::Target`]).
     pub fn for_image(image: &crate::image::Image) -> Options {
@@ -294,7 +302,8 @@ impl Options {
 
 /// Parse C translation units and Rust source files (.rs) into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
-    parse_units(paths, opts).map_err(|(_, e)| e)
+    let (paths, rust) = crate::rust::files::prepare(paths, opts);
+    parse_units_collect(&paths, opts, false, &rust).map_err(|mut v| v.swap_remove(0).1)
 }
 
 /// Like [`parse_files`], but a translation unit the front end cannot parse is left out
@@ -305,10 +314,10 @@ pub fn parse_files_lenient(
     paths: &[PathBuf],
     opts: &Options,
 ) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
-    let mut paths = paths.to_vec();
+    let (mut paths, rust) = crate::rust::files::prepare(paths, opts);
     let mut skipped = Vec::new();
     loop {
-        match parse_units_collect(&paths, opts, true) {
+        match parse_units_collect(&paths, opts, true, &rust) {
             Ok(prog) => return Ok((prog, skipped)),
             Err(fails) => {
                 // (Every unit that failed on its own, at once: each is preprocessed alone.)
@@ -787,17 +796,13 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         .map_err(|mut e| e.swap_remove(0).1)
 }
 
-/// On failure, the index of the file at fault (none when the options themselves are wrong).
-fn parse_units(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, (Option<usize>, String)> {
-    parse_units_collect(paths, opts, false).map_err(|mut v| v.swap_remove(0))
-}
-
-/// [`parse_units`], failing with the first error, or (`all`) with every unit's failure to
+/// Parse the units, failing with the first error, or (`all`) with every unit's failure to
 /// preprocess at once.
 fn parse_units_collect(
     paths: &[PathBuf],
     opts: &Options,
     all: bool,
+    rust: &crate::rust::files::Inputs,
 ) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
     let global_defs: Vec<(String, Option<String>)> = opts
         .defines
@@ -810,13 +815,12 @@ fn parse_units_collect(
     // then goes file by file in the order given, as the units share one program.
     let preprocess = |index: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let path = &paths[index];
-        if path.extension().is_some_and(|e| e == "rs") {
-            let src = std::fs::read_to_string(path).map_err(|e| Fail {
+        if let Some(sources) = rust.get(path) {
+            return sources.clone().map(Pre::rust).map_err(|msg| Fail {
                 at: Some(index),
-                msg: format!("{}: {e}", path.display()),
+                msg,
                 infeasible: None,
-            })?;
-            return Ok(Pre::rust(path, src));
+            });
         }
         let unit = (opts.per_file.iter())
             .find(|(p, _)| p == path)
@@ -1298,7 +1302,7 @@ struct Fail {
 struct Pre {
     // Rust units have no C tokens or alternative preprocessor readings.
     // Keep the source for reassembly when a C unit has another reading.
-    rust: Option<String>,
+    rust: Option<std::sync::Arc<Vec<crate::rust::files::Source>>>,
     toks: Vec<lex::Token>,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
@@ -1325,11 +1329,11 @@ struct Pre {
 }
 
 impl Pre {
-    fn rust(path: &Path, src: String) -> Self {
+    fn rust(src: std::sync::Arc<Vec<crate::rust::files::Source>>) -> Self {
         Self {
+            files: src.iter().map(|f| f.path.clone()).collect(),
             rust: Some(src),
             toks: Vec::new(),
-            files: vec![path.into()],
             auto_fill: None,
             contract: Some(FpContract::Off),
             sem: Semantics {
@@ -1355,7 +1359,8 @@ impl Pre {
 /// Assemble a single Rust unit using the same file and unit numbering as for mixed programs.
 pub(crate) fn rust_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let path = Path::new(name);
-    assemble(&[path.into()], opts, &[&Pre::rust(path, src.into())])
+    let source = crate::rust::files::Source::root(path, src);
+    assemble(&[path.into()], opts, &[&Pre::rust(std::sync::Arc::new(vec![source]))])
         .map(|(prog, _)| prog)
         .map_err(|mut errors| errors.swap_remove(0).1)
 }
@@ -1400,12 +1405,7 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = &pre.rust {
-            let rust = opts
-                .rust_targets
-                .iter()
-                .find(|t| t.path == *path)
-                .map_or(&opts.rust, |t| &t.options);
-            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src, rust)
+            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, opts.rust_options(path))
                 .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
             parse::UnitDecls::default()
         } else {

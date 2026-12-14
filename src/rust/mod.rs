@@ -5,6 +5,7 @@
 mod cfg;
 pub use cfg::Options;
 mod expr;
+pub(crate) mod files;
 mod lex;
 mod memory;
 mod modules;
@@ -171,6 +172,55 @@ impl<'s> Tokens<'_, 's> {
     }
 }
 
+impl<'a> Cursor<'a> {
+    fn new(t: &'a [Token<'a>], file: u16) -> Self {
+        Self {
+            t,
+            file,
+            end: t.last().map_or(1, |t| t.line),
+        }
+    }
+
+    fn attributes(&mut self, module: &str, name: &mut String) -> Result<Export<'a>> {
+        let mut export = Export::default();
+        while self.eat("#") {
+            let inner = self.eat("!");
+            let attr = self.group("[")?;
+            if inner && !module.is_empty() && attr.peek() == "crate_name" {
+                return Err("crate name inside a module".into());
+            }
+            export.attribute(attr, inner, name)?;
+        }
+        Ok(export)
+    }
+
+    fn item(&mut self) -> Result<(Self, Option<Self>)> {
+        let before = *self;
+        // Skip an entire balanced item, including unsupported impls, macro
+        // definitions and modules. Never look for exports inside their tokens.
+        let body = loop {
+            match self.peek() {
+                ";" => {
+                    self.next()?;
+                    break None;
+                }
+                "{" => break Some(self.group("{")?),
+                g @ ("(" | "[") => {
+                    self.group(g)?;
+                }
+                "}" | ")" | "]" | "" => return Err(format!("incomplete Rust item on line {}", self.loc().line)),
+                _ => {
+                    self.next()?;
+                }
+            }
+        };
+        let mut head = before;
+        let len = before.t.len() - self.t.len() - body.map_or(1, |b| b.t.len() + 2);
+        head.t = &before.t[..len];
+        Ok((head, body))
+    }
+}
+
 fn primitive(name: &str) -> Option<TypeId> {
     Some(match name {
         "bool" => BOOL,
@@ -263,6 +313,7 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
 struct Export<'a> {
     symbol: Option<&'a str>,
     unsupported: Option<String>,
+    path: Option<&'a str>,
 }
 
 fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
@@ -295,6 +346,19 @@ impl<'a> Export<'a> {
                 } else {
                     symbol_name(&mut attr)?
                 });
+                attr.done()?;
+            }
+            "path" if !inner => {
+                attr.expect("=")?;
+                let literal = attr.next()?;
+                let path = literal
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty() && !s.contains('\\'))
+                    .ok_or("expected a literal Rust module path")?;
+                if self.path.replace(path).is_some() {
+                    return Err("duplicate Rust path attribute".into());
+                }
                 attr.done()?;
             }
             "crate_name" if inner => {
@@ -375,6 +439,7 @@ struct Crate<'a> {
     name: String,
     names: Names,
     items: Vec<Item<'a>>,
+    external: HashMap<&'a str, Cursor<'a>>,
 }
 
 fn items<'a>(
@@ -389,15 +454,7 @@ fn items<'a>(
         return Err("Rust module nesting limit".into());
     }
     while !src.t.is_empty() {
-        let mut export = Export::default();
-        while src.eat("#") {
-            let inner = src.eat("!");
-            let attr = src.group("[")?;
-            if inner && !module.is_empty() && attr.peek() == "crate_name" {
-                return Err("crate name inside a module".into());
-            }
-            export.attribute(attr, inner, &mut krate.name)?;
-        }
+        let export = src.attributes(module, &mut krate.name)?;
         if src.t.is_empty() {
             break;
         }
@@ -412,28 +469,7 @@ fn items<'a>(
             krate.names.import(module, &mut src)?;
             continue;
         }
-        let before = src;
-        // Skip an entire balanced item, including unsupported impls, macro
-        // definitions and modules. Never look for exports inside their tokens.
-        let body = loop {
-            match src.peek() {
-                ";" => {
-                    src.next()?;
-                    break None;
-                }
-                "{" => break Some(src.group("{")?),
-                g @ ("(" | "[") => {
-                    src.group(g)?;
-                }
-                "}" | ")" | "]" | "" => return Err(format!("incomplete Rust item on line {}", loc.line)),
-                _ => {
-                    src.next()?;
-                }
-            }
-        };
-        let mut head = before;
-        let len = before.t.len() - src.t.len() - body.map_or(1, |b| b.t.len() + 2);
-        head.t = &before.t[..len];
+        let (mut head, body) = src.item()?;
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
@@ -468,11 +504,10 @@ fn items<'a>(
             if export.unsupported.is_none() && export.symbol.is_none() {
                 let path = modules::join(module, name);
                 krate.names.add_module(&path)?;
-                if let Some(body) = body {
-                    items(prog, externs, krate, &path, body, depth + 1)?;
-                } else {
-                    return Err(format!("external module '{path}' needs a source file"));
-                }
+                let body = body
+                    .or_else(|| krate.external.remove(path.as_str()))
+                    .ok_or_else(|| format!("external module '{path}' needs a source file"))?;
+                items(prog, externs, krate, &path, body, depth + 1)?;
             }
             continue;
         }
@@ -565,26 +600,30 @@ struct Parser<'p, 'a> {
 pub(crate) fn parse_unit(
     prog: &mut Program,
     externs: &mut Externs,
-    file: u16,
-    src: &str,
+    ids: &[u16],
+    sources: &[files::Source],
     opts: &Options,
 ) -> Result<()> {
-    let tokens = cfg::select(lex::lex(src)?, opts)?;
-    let cursor = Cursor {
-        t: &tokens,
-        file,
-        end: tokens.last().map_or(1, |t| t.line),
-    };
-    let name = opts.crate_id(&prog.files[file as usize])?;
+    let tokens = sources.iter().map(|s| s.tokens(opts)).collect::<Result<Vec<_>>>()?;
+    let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let mut krate = Crate {
         name,
         names: Names::default(),
         items: Vec::new(),
+        external: HashMap::new(),
     };
-    items(prog, externs, &mut krate, "", cursor, 0)?;
     // Array methods like `len` are reached via unsizing and autoref.
     // A trait in scope can provide a closer match, including from a named import.
-    let array_traits = tokens.iter().any(|t| matches!(t.text, "trait" | "use"));
+    let array_traits = tokens.iter().flatten().any(|t| matches!(t.text, "trait" | "use"));
+    for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
+        if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
+            return Err(format!("ambiguous Rust module '{}'", source.module));
+        }
+    }
+    items(prog, externs, &mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
+        return Err("configured crate name differs from #![crate_name]".into());
+    }
     let mut functions = HashMap::new();
     for i in &krate.items {
         let path = modules::join(&i.module, i.name);

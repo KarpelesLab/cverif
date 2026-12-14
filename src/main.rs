@@ -868,7 +868,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     for (file, why) in &skipped {
         eprintln!("cverif: warning: skipping {}: {why}", file.display());
     }
-    if skipped.len() == files.len() && a.opts.asm_sources.is_empty() {
+    if prog.units.is_empty() && a.opts.asm_sources.is_empty() {
         return Err("none of the C or Rust source files could be parsed".into());
     }
     let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
