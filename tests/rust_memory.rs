@@ -2947,6 +2947,14 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
                 assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
             }
         }
+        let mut opts = Options::default();
+        opts.only.push("decode".into());
+        let shadowed = src.replace("<$ty>::from_le_bytes", "u32::from_le_bytes")
+            + "\nmod u32 { pub fn from_le_bytes(_: [u8;4])->u32 { 7 } }";
+        let prog = cverif::rust::parse_text("zip.rs", &shadowed).unwrap();
+        let r = verify(&prog, &image, &opts);
+        let f = r.funcs.iter().find(|f| f.name == "decode").unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
         for (before, after) in [
             ("chunks_exact(4)", "chunks_exact(2)"),
             ("chunks_exact(4)", "chunks_exact(4).skip(1)"),
@@ -2954,12 +2962,52 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
             ("chunks_exact(4)", "chunks_exact(4).step_by(2)"),
             ("chunks_exact(4)", "chunks_exact(4).take(1)"),
         ] {
-            let mut opts = Options::default();
-            opts.only.push("decode".into());
             let prog = cverif::rust::parse_text("zip.rs", &src.replace(before, after)).unwrap();
             let r = verify(&prog, &image, &opts);
             let f = r.funcs.iter().find(|f| f.name == "decode").unwrap();
             assert_ne!(f.status, Status::Proved, "{level}: {after} {f:?}");
         }
     });
+}
+
+#[test]
+fn zip_copy_checks_names_and_hygiene() {
+    fn annotated(src: &str) -> bool {
+        let p = cverif::rust::parse_text("zip-names.rs", src).unwrap();
+        let f = p.funcs.iter().find(|f| f.name.as_ref() == "words").unwrap();
+        assert!(f.unsupported.is_none(), "{f:?}");
+        p.funcs.iter().any(|f| f.name.as_ref() == "__builtin_rust.zip_copy")
+    }
+    let src = r#"
+        macro_rules! transfer {
+            ($source:expr, $target:expr, $other:ident) => {{
+                for (a, b) in $source.iter().zip($target.iter_mut()) {
+                    *b = *a;
+                }
+            }};
+        }
+        #[no_mangle] fn words(src:&[u32],dst:&mut [u32],a:&u32,b:&mut u32) {
+            transfer!(src, dst, a);
+        }
+    "#;
+    assert!(annotated(src));
+    assert!(!annotated(&src.replace("*b = *a;", "*b = *$other;")));
+    let captured = src
+        .replace(", dst, a);", ", dst, b);")
+        .replace("*b = *a;", "*$other = *a;");
+    assert!(!annotated(&captured));
+    let decode = r#"
+        #[no_mangle] fn words(src:&[u8],dst:&mut [u32]) {
+            for (a, b) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                *b = u32::from_le_bytes(a.try_into().unwrap());
+            }
+        }
+    "#;
+    assert!(annotated(decode));
+    let shadowed = format!("mod u32 {{ pub fn from_le_bytes(a:[u8;4])->u32 {{ 7 }} }} {decode}");
+    assert!(!annotated(&shadowed));
+    assert!(annotated(&shadowed.replace("u32::", "<u32>::")));
+    let alias = format!("type Word = u32; {}", decode.replace("u32::", "Word::"));
+    let p = cverif::rust::parse_text("zip-alias.rs", &alias).unwrap();
+    assert!(p.funcs.iter().all(|f| f.name.as_ref() != "__builtin_rust.zip_copy"));
 }

@@ -63,7 +63,10 @@ impl Collection<'_> {
                 if *d == right && a == UCHAR && word(b) && *kind == group =>
             {
                 let (name, rest) = match rest {
-                    ["<", name, ">", "::", rest @ ..] | [name, "::", rest @ ..] => (*name, rest),
+                    ["<", name, ">", "::", rest @ ..] => (*name, rest),
+                    // A module can have a primitive's name. Its function
+                    // can have different semantics despite the same type.
+                    [name, "::", rest @ ..] if !parser.names.is_module(parser.module, name) => (*name, rest),
                     _ => return None,
                 };
                 let ty = primitive(name).or_else(|| parser.names.types.wide_type(name))?;
