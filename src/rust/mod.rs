@@ -926,6 +926,17 @@ pub(crate) fn parse_unit(
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
+    let anonymous = bounds::anonymous_names(&krate.decls);
+    let signatures = krate
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| bounds::desugar(d, &anonymous).map(|sig| (i, sig)))
+        .collect::<Vec<_>>();
+    for (i, sig) in &signatures {
+        let item = &mut krate.decls[*i];
+        item.head = Cursor::new(sig, item.head.file);
+    }
     types::collect(prog, &mut krate)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;

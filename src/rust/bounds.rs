@@ -4,6 +4,30 @@
 
 use super::*;
 
+// Stop at a top-level parameter boundary, preserving commas in
+// associated type equalities on another parameter.
+fn skip_bound(c: &mut Cursor<'_>) -> Result<()> {
+    let mut depth = 0usize;
+    while !c.t.is_empty() {
+        match c.peek() {
+            "," | ">" if depth == 0 => break,
+            "<" => depth += 1,
+            ">" => depth -= 1,
+            ">>" => depth = depth.checked_sub(2).ok_or("unbalanced Rust trait bound")?,
+            "(" | "[" | "{" => {
+                c.group(c.peek())?;
+                continue;
+            }
+            _ => {}
+        }
+        c.next()?;
+    }
+    if depth != 0 {
+        return Err("incomplete Rust trait bound".into());
+    }
+    Ok(())
+}
+
 pub(super) fn interfaces(
     signature: Cursor<'_>,
     names: &Names,
@@ -71,34 +95,126 @@ pub(super) fn interfaces(
     while !head.eat(">") {
         if head.eat(parameter) {
             bound(&mut head)?;
-            if !matches!(head.peek(), "," | ">") {
-                return Err("unsupported Rust trait bound".into());
-            }
         } else {
-            while !matches!(head.peek(), "," | ">") {
-                if head.next()? == "<" {
-                    return Err("nested Rust trait bound".into());
-                }
-            }
+            skip_bound(&mut head)?;
         }
-        head.eat(",");
+        if !head.eat(",") {
+            head.expect(">")?;
+            break;
+        }
     }
     if let Some(i) = head.t.iter().position(|t| t.text == "where") {
         head.t = &head.t[i + 1..];
         while !head.t.is_empty() {
             if head.eat(parameter) {
                 bound(&mut head)?;
-                if !head.eat(",") {
-                    head.done()?;
-                }
             } else {
-                while !head.t.is_empty() && !head.eat(",") {
-                    if matches!(head.next()?, "<" | ">") {
-                        return Err("nested Rust trait bound".into());
-                    }
-                }
+                skip_bound(&mut head)?;
+            }
+            if !head.eat(",") {
+                head.done()?;
             }
         }
     }
     Ok(traits)
+}
+
+/// Each argument-position `impl Trait` introduces a fresh, anonymous
+/// type parameter. The embedded '$' cannot occur in a Rust identifier,
+/// so the synthetic names cannot shadow source types or imports.
+pub(super) fn anonymous_names(decls: &[Decl<'_>]) -> Vec<String> {
+    let count = decls
+        .iter()
+        .filter(|d| d.head.t.iter().any(|t| t.text == "fn"))
+        .map(|d| d.head.t.iter().filter(|t| t.text == "impl").count())
+        .max()
+        .unwrap_or(0);
+    (0..count).map(|i| format!("__impl${i}")).collect()
+}
+
+/// Turn `f(x: &impl Read)` into an ordinary generic signature. Only
+/// free functions with explicit borrows are handled. Keep original lines,
+/// body tokens and result types, including any return-position impl.
+pub(super) fn desugar<'a>(d: &Decl<'a>, names: &'a [String]) -> Option<Vec<Token<'a>>> {
+    if names.is_empty() || d.export.symbol.is_some() || !d.head.t.iter().any(|t| t.text == "impl") {
+        return None;
+    }
+    let mut head = d.head;
+    head.eat("const");
+    head.eat("unsafe");
+    if head.eat("extern") {
+        head.eat("\"C\"");
+    }
+    head.expect("fn").ok()?;
+    head.ident().ok()?;
+    let prefix = d.head.t.len() - head.t.len();
+    // Named parameters precede anonymous ones in the v0 symbol,
+    // regardless of the argument order in the signature.
+    let mut parameters = Vec::new();
+    if head.peek() == "<" {
+        let original = head;
+        generic::parameters(&mut head).ok()?;
+        let end = original.t.len() - head.t.len() - 1;
+        parameters.extend_from_slice(&original.t[..end]);
+        if original.t[end].text == ">>" {
+            parameters.push(Token {
+                text: ">",
+                ..original.t[end].clone()
+            });
+        }
+    }
+    let mut args = head.group("(").ok()?;
+    let mut names = names.iter();
+    let count = names.len();
+    let mut signature = Vec::new();
+    while !args.t.is_empty() {
+        let start = args;
+        args.eat("mut");
+        args.ident().ok()?;
+        args.expect(":").ok()?;
+        let borrow = args.eat("&");
+        if borrow {
+            if args.peek().starts_with('\'') {
+                args.next().ok()?;
+            }
+            args.eat("mut");
+        }
+        if borrow && args.peek() == "impl" {
+            let token = args.t.first()?;
+            let at = |text: &'a str| Token { text, ..token.clone() };
+            let name = at(names.next()?.as_str());
+            signature.extend_from_slice(&start.t[..start.t.len() - args.t.len()]);
+            signature.push(name.clone());
+            match parameters.last().map(|t| t.text) {
+                None => parameters.push(at("<")),
+                Some("," | "<") => {}
+                _ => parameters.push(at(",")),
+            }
+            parameters.push(name);
+            parameters.push(at(":"));
+            args.next().ok()?;
+            let bound = args;
+            skip_bound(&mut args).ok()?;
+            parameters.extend_from_slice(&bound.t[..bound.t.len() - args.t.len()]);
+        } else {
+            skip_bound(&mut args).ok()?;
+            signature.extend_from_slice(&start.t[..start.t.len() - args.t.len()]);
+        }
+        if let Some(comma) = args.t.first() {
+            args.expect(",").ok()?;
+            signature.push(comma.clone());
+        }
+    }
+    if count == names.len() {
+        return None;
+    }
+    let token = parameters.first()?;
+    let at = |text| Token { text, ..token.clone() };
+    let mut out = d.head.t[..prefix].to_vec();
+    out.extend_from_slice(&parameters);
+    out.extend([at(">"), at("(")]);
+    out.extend(signature);
+    out.push(at(")"));
+    out.extend_from_slice(head.t);
+    Some(out)
 }

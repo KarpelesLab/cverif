@@ -244,8 +244,10 @@ access, `sym` and `clobber_abi` remain unsupported.
   Direct parameter calls, associated items and qualified calls use the
   bound even if the concrete record has an inherent item of the same name.
   Bounds can use a `where` clause and equalities like `Input<Word = u32>`.
-  Unsupported cases include calls through local aliases of the receiver
-  and bounds that need a general trait solver.
+  A free function can also use borrowed `&impl Input` or `&mut impl Input`
+  arguments. Each such argument has its own inferred record type.
+  Unsupported cases include return-position `impl Trait`, calls through
+  local aliases of the receiver and bounds that need a general trait solver.
 - Generic structs can use primitive types and `usize` lengths, for example
   `Counter<u32>` and `Buffer<u8, 16>`. The front end specializes inherent
   methods and local trait implementations for the owners named in the

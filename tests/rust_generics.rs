@@ -191,6 +191,9 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn extra<T>(x:&T)->u32 where T: Access<Value=u32> {
                 T::fetch(x).wrapping_add(T::K)
             }
+            #[inline(never)] pub fn blend(x:&impl Access<Value=u32>,y:&impl Access<Value=u32>)->u32 {
+                x.fetch().wrapping_add(y.fetch())
+            }
             #[inline(never)] pub fn bit<T:Access<Value=u32>>(x:&T)->u32 {
                 <T as Access>::fetch(x) ^ T::K
             }
@@ -199,6 +202,7 @@ fn rustc_v0_instantiations_and_changed_source() {
         #[unsafe(no_mangle)] pub extern "C" fn get(x:&Word)->u32 { ops::read(x) }
         #[unsafe(no_mangle)] pub extern "C" fn more(x:&Word)->u32 { ops::extra::<Word>(x) }
         #[unsafe(no_mangle)] pub extern "C" fn cell(x:&Cell<u32>)->u32 { ops::bit(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn blend(x:&Word,y:&Cell<u32>)->u32 { ops::blend(x,y) }
         pub mod lib {
             #[inline(never)] pub fn combine<T: core::ops::Add<Output=T>>(x:T,y:T)->T { x+y }
             #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
@@ -286,9 +290,11 @@ fn rustc_v0_instantiations_and_changed_source() {
         "get",
         "more",
         "cell",
+        "blend",
         "basic::ops::read::<data::Word>",
         "basic::ops::extra::<data::Word>",
         "basic::ops::bit::<data::Cell<u32>>",
+        "basic::ops::blend::<data::Word,data::Cell<u32>>",
         "add",
         "incr",
         "array",
@@ -335,6 +341,7 @@ fn rustc_v0_instantiations_and_changed_source() {
         "basic::ops::read::<data::Word>",
         "basic::ops::extra::<data::Word>",
         "basic::ops::bit::<data::Cell<u32>>",
+        "basic::ops::blend::<data::Word,data::Cell<u32>>",
         "Pair<usize>::read",
         "Pair<u32>::read",
         "Buffer<4usize>::last",
@@ -523,4 +530,49 @@ fn record_specializations_check_associated_constraints_and_propagate_bounds() {
     assert_eq!(check(src, code), Status::Proved);
     let changed = src.replace("Reader<Word=usize>", "Reader<Word=u32>");
     assert!(matches!(check(&changed, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn borrowed_impl_trait_parameters_remain_distinct() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait A { fn read(&self)->u32; }
+        trait B { fn read(&self)->u32; }
+        impl A for Value { fn read(&self)->u32 { self.0 + 1 } }
+        impl B for Value { fn read(&self)->u32 { self.0 + 2 } }
+        fn sum<'a>(x:&'a impl A,y:&'a impl B) -> u32 { x.read() + y.read() }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { sum(x,x) }
+    "#;
+    let code = &[0, 0x68, 0x40, 0, 3, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert!(matches!(
+        check(&src.replace("impl A,y", "impl B,y"), code),
+        Status::Mismatch(_)
+    ));
+    let mixed = src
+        .replace("sum<'a>", "sum<'a,T:B>")
+        .replace("y:&'a impl B", "y:&'a T")
+        .replace("sum(x,x)", "sum::<Value>(x,x)");
+    assert_eq!(check(&mixed, code), Status::Proved);
+    let missing = src.replace("impl B) ->", "impl Unknown) ->");
+    assert!(matches!(check(&missing, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn mutable_impl_trait_parameter_uses_the_declared_receiver() {
+    let src = r#"
+        #[repr(C)] struct Word(u32);
+        trait Update { fn step(&mut self); }
+        impl Update for Word { fn step(&mut self) { self.0 = self.0.wrapping_add(1); } }
+        impl Word { fn step(&mut self) { self.0 = self.0.wrapping_add(2); } }
+        fn update(x:&mut impl Update) { x.step(); }
+        #[no_mangle] pub extern "C" fn f(x:&mut Word) { update(x); }
+    "#;
+    // ldr r1,[r0]; adds r1,#1; str r1,[r0]; bx lr
+    let code = &[1, 0x68, 1, 0x31, 1, 0x60, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert!(matches!(
+        check(&src.replace("wrapping_add(1)", "wrapping_add(3)"), code),
+        Status::Mismatch(_)
+    ));
 }
