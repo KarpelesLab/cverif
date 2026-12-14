@@ -445,7 +445,11 @@ the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
-nets on top. With `--timeout` and no `--only`, workers start linked library
+nets on top. With `--timeout` and no `--only`, the preliminary checks for
+compiler-generated clones share the remaining time with the main queue. Each
+check gets one share, with one share reserved per batch of functions that can
+run in parallel. A clone whose preliminary check runs out of time gets another
+attempt in the main queue. Workers start linked library
 routines with reference implementations first, shortest code first, so callers can
 use those proofs even if the deadline cuts the run short. A caller that passes
 secrets can still require a separate timing check.

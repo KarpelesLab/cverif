@@ -13686,6 +13686,15 @@ fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
     }
 }
 
+/// Share a whole-image deadline between the serial interface trials and
+/// the parallel queue that follows. Charge each trial one turn and reserve
+/// one turn per batch of source functions. Unused time goes to later work.
+fn clone_trial_deadline(now: Instant, end: Instant, trials: usize, functions: usize, jobs: usize) -> Instant {
+    let turns = trials + functions.div_ceil(jobs.max(1));
+    let remaining = end.saturating_duration_since(now);
+    end.min(now + remaining / u32::try_from(turns.max(1)).unwrap_or(u32::MAX))
+}
+
 /// Verify a function against its clone (`bind_clones`): the first interface under which
 /// the code is the function.
 fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
@@ -14658,7 +14667,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // code its callers follow, with no verdict of its own.
     // (The library contracts may not be settled yet: what a trial rests on of them is the
     // result's to state, not the trial's to judge.)
-    let trial = Options {
+    let mut trial = Options {
         only: Vec::new(),
         work_limit: opts.work_limit.min(TRIAL_WORK),
         defer_library: true,
@@ -14666,18 +14675,35 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     };
     let mut bound: Vec<u32> = env.clones.keys().copied().collect();
     bound.sort_unstable();
-    for fid in bound {
+    let jobs = match opts.jobs {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    };
+    let functions = env.func_addr.iter().flatten().count();
+    let shared_deadline = opts.deadline.filter(|_| opts.only.is_empty());
+    for (i, &fid) in bound.iter().enumerate() {
+        if let Some(end) = shared_deadline {
+            trial.deadline = Some(clone_trial_deadline(
+                Instant::now(),
+                end,
+                bound.len() - i,
+                functions,
+                jobs,
+            ));
+        }
         let listed = opts.only.is_empty() || opts.only.iter().any(|n| **n == *prog.funcs[fid as usize].name);
-        if !listed
-            || matches!(
-                verify_clone(prog, image, &env, fid, &trial).report.status,
-                Status::Unsupported(_)
-            )
-        {
+        // Running out of this preliminary share does not rule the clone
+        // out. Give it a normal attempt in the main queue (#149).
+        let rejected = || {
+            let (o, clocked) = crate::timing::clocked(|| verify_clone(prog, image, &env, fid, &trial));
+            (shared_deadline.is_none() || !clocked) && matches!(o.report.status, Status::Unsupported(_))
+        };
+        if !listed || rejected() {
             env.func_addr[fid as usize] = None;
             env.clones.remove(&fid);
         }
     }
+    crate::timing::mark("clone trials");
     // Functions given secrets by constant-time functions are checked as constant time for
     // them where their code is here (see `ct_hooks::ct_auto`).
     let with_bodies;
@@ -14756,11 +14782,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // tried before the deadline instead of the first ones taking all of it; what a function
     // leaves unused goes to those started after it.
     let started = std::sync::atomic::AtomicUsize::new(0);
-    let threads = match opts.jobs {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-        n => n,
-    }
-    .min(todo.len().max(1));
+    let threads = jobs.min(todo.len().max(1));
     let fair_share = || -> Option<Options> {
         let deadline = opts.deadline?;
         let before = started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15858,6 +15880,19 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clone_trials_leave_time_for_the_runtime_queue() {
+        use super::{Duration, Instant, clone_trial_deadline};
+        let now = Instant::now();
+        let end = now + Duration::from_secs(10);
+        // Two serial trials and eight batches of source functions.
+        let first = clone_trial_deadline(now, end, 2, 31, 4);
+        assert_eq!(first - now, Duration::from_secs(1));
+        let next = clone_trial_deadline(first, end, 1, 31, 4);
+        assert_eq!(end - next, Duration::from_secs(8));
+        assert_eq!(clone_trial_deadline(end, end, 1, 1, 1), end);
+    }
+
     #[test]
     fn runtime_proofs_start_before_application_work() {
         use super::{LibraryJob, run_scheduled};
