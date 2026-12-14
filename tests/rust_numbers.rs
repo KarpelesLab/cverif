@@ -954,3 +954,41 @@ fn wide_arithmetic_keeps_panic_inputs() {
         proved(check(&identity, &src), &src);
     }
 }
+
+#[test]
+fn rustc_wide_integer_methods_and_options() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn checked(x:u32)->u32{u128::MAX.checked_add(x as u128).unwrap_or(7) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn try_neg(x:u64)->u64{
+            let a:Option<u128> = (x as u128).checked_neg(); match a {Some(v)=>v as u64, None=>19}
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn overflow(x:i64)->bool{let (_, f)=i128::MIN.overflowing_sub(x as i128);f}
+        #[unsafe(no_mangle)] pub extern "C" fn power(x:u32)->u32{(1u128.checked_shl(x).unwrap_or_default()>>64) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn limit(x:u32)->u64{(u128::MAX-5).saturating_add(x as u128) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn sat(x:i32)->i64{(i128::MAX.saturating_mul(x as i128)>>64) as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn absolute(x:i64)->u64{(x as i128).unsigned_abs() as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn abs(x:i64)->i64{((x as i128)<<64).saturating_abs() as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn shifted(x:i64)->bool{((x as i128)<<64).checked_abs().is_some()}
+        #[unsafe(no_mangle)] pub extern "C" fn if_negative(x:i32)->bool{(x as i128).is_negative()}
+        #[unsafe(no_mangle)] pub extern "C" fn checked_neg(x:i64)->u64{
+            let a=((x as i128)<<64).checked_neg(); if a.is_some() {(a.unwrap()>>64) as u64} else {4}
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn path(x:u32)->u64{let n:Option<u128> = if x==0 {None} else {Some((x as u128)<<64)}; (n.unwrap_or_default()>>64) as u64}
+    "#;
+    let Some(image) = compile("wide-methods", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    for (name, old, replacement) in [
+        ("limit", "saturating_add", "wrapping_add"),
+        ("checked", "unwrap_or(7)", "unwrap_or(6)"),
+        ("overflow", "overflowing_sub", "overflowing_add"),
+    ] {
+        let p = cverif::rust::parse_text("wide.rs", &src.replace(old, replacement)).unwrap();
+        let mut opts = Options::default();
+        opts.only.push(name.into());
+        let r = verify(&p, &image, &opts);
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}

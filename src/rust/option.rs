@@ -57,6 +57,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
         && !memory::is_str(prog, inner)
+        && !wide::is_wide(prog, inner)
     {
         return Err("unsupported Rust Option payload".into());
     }
@@ -102,6 +103,7 @@ impl<'a> Parser<'_, 'a> {
         let value = match value {
             Some(value) => value,
             None if memory::is_str(self.prog, inner) => self.string_data(loc, vec![], false)?,
+            None if self.names.types.is_wide(inner) => self.wide_constant(loc, inner, 0),
             None => expr(loc, inner, EK::Const(0)),
         };
         let width = self.prog.size_of(inner).unwrap();
@@ -230,7 +232,7 @@ impl<'a> Parser<'_, 'a> {
             }
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
-            ("unwrap", None) if memory::is_str(self.prog, ty) => {
+            ("unwrap", None) if memory::is_str(self.prog, ty) || self.names.types.is_wide(ty) => {
                 let checked = self.builtin("__builtin_rust.unwrap".into(), BOOL, vec![flag.clone(), flag]);
                 then(checked, value)
             }
@@ -243,9 +245,10 @@ impl<'a> Parser<'_, 'a> {
                 let fallback = match arg {
                     Some(v) => self.resolve(v, ty)?,
                     None if memory::is_str(self.prog, ty) => self.string_data(loc, vec![], false)?,
+                    None if self.names.types.is_wide(ty) => self.wide_constant(loc, ty, 0),
                     None => expr(loc, ty, EK::Const(0)),
                 };
-                if memory::is_str(self.prog, ty) {
+                if memory::is_str(self.prog, ty) || self.names.types.is_wide(ty) {
                     let (init, fallback) = self.save("<fallback>", fallback);
                     let choice = expr(loc, ty, EK::Cond(Box::new(flag), Box::new(value), Box::new(fallback)));
                     then(init, choice)

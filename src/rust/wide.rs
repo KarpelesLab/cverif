@@ -8,6 +8,16 @@ use super::block_expr::sequence;
 use super::expr::{cast, expr, integer};
 use super::*;
 
+const UNSIGNED: &str = "<Rust u128>";
+const SIGNED: &str = "<Rust i128>";
+
+pub(super) fn is_wide(prog: &Program, ty: TypeId) -> bool {
+    let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
+        return false;
+    };
+    matches!(prog.records[*id as usize].name.as_deref(), Some(UNSIGNED | SIGNED))
+}
+
 pub(super) fn install(prog: &mut Program) -> Result<[TypeId; 2]> {
     let mut record = |name: &str| {
         if let Some(id) = prog.records.iter().position(|r| r.name.as_deref() == Some(name)) {
@@ -15,7 +25,7 @@ pub(super) fn install(prog: &mut Program) -> Result<[TypeId; 2]> {
         }
         types::layout(prog, name.into(), vec![("lo".into(), ULLONG), ("hi".into(), ULLONG)])
     };
-    Ok([record("<Rust u128>")?, record("<Rust i128>")?])
+    Ok([record(UNSIGNED)?, record(SIGNED)?])
 }
 
 fn limbs(loc: Loc, n: u128) -> Vec<(u32, Expr)> {
@@ -141,15 +151,29 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn wide_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
-        let (mode, op) = name.split_once('_').ok_or("unsupported Rust 128-bit method")?;
-        if mode != "wrapping" {
-            return Err("unsupported Rust 128-bit method".into());
+        let signed = a.ty == self.names.types.wide[1];
+        if signed && b.is_none() && matches!(name, "is_negative" | "is_positive") {
+            let zero = self.wide_constant(a.loc, a.ty, 0);
+            return self.wide_compare(if name == "is_negative" { "<" } else { ">" }, a, zero);
         }
+        let (mode, op) = match name {
+            "abs" if signed => ("ordinary", "abs"),
+            "unsigned_abs" if signed => ("unsigned", "abs"),
+            _ => name
+                .split_once('_')
+                .filter(|(m, _)| matches!(*m, "wrapping" | "checked" | "overflowing" | "saturating"))
+                .ok_or("unsupported Rust 128-bit method")?,
+        };
         match (op, b) {
-            ("neg", None) => {
+            ("abs", None) if signed => {
+                let zero = self.wide_constant(a.loc, a.ty, 0);
+                self.wide_arithmetic(mode, "abs", a, zero)
+            }
+            ("neg", None) if signed || mode != "saturating" => {
                 let zero = self.wide_constant(a.loc, a.ty, 0);
                 self.wide_arithmetic(mode, "sub", zero, a)
             }
+            ("shl" | "shr", Some(_)) if mode == "saturating" => Err("unsupported Rust 128-bit method".into()),
             ("shl" | "shr" | "add" | "sub" | "mul", Some(b)) => {
                 let ty = if matches!(op, "shl" | "shr") { UINT } else { a.ty };
                 let b = self.resolve(b, ty)?;
@@ -185,9 +209,34 @@ impl Parser<'_, '_> {
         } else {
             "value"
         };
-        let lo = self.builtin(format!("__builtin_rust.{field}.wide.lo.{op}"), ULLONG, args.clone());
-        let hi = self.builtin(format!("__builtin_rust.value.wide.hi.{op}"), ULLONG, args);
-        let result = self.aggregate(loc, ty, vec![(0, lo), (8, hi)]);
+        let prefix = if mode == "saturating" { "sat." } else { "" };
+        let lo = self.builtin(
+            format!("__builtin_rust.{field}.wide.{prefix}lo.{op}"),
+            ULLONG,
+            args.clone(),
+        );
+        let hi = self.builtin(
+            format!("__builtin_rust.value.wide.{prefix}hi.{op}"),
+            ULLONG,
+            args.clone(),
+        );
+        let result_ty = if mode == "unsigned" {
+            self.names.types.wide[0]
+        } else {
+            ty
+        };
+        let value = self.aggregate(loc, result_ty, vec![(0, lo), (8, hi)]);
+        let result = match mode {
+            "checked" => {
+                let ok = self.builtin(format!("__builtin_rust.present.wide.lo.{op}"), BOOL, args);
+                self.wrap_option(value, ok)?
+            }
+            "overflowing" => {
+                let overflow = self.builtin(format!("__builtin_rust.overflow.wide.lo.{op}"), BOOL, args);
+                self.tuple(loc, vec![value, overflow])?
+            }
+            _ => value,
+        };
         Ok(sequence(first, sequence(second, result)))
     }
 

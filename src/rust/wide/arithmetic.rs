@@ -167,12 +167,41 @@ pub(in crate::rust) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> 
     };
     let a = Words { lo, hi };
     let b = Words { lo: y, hi: z };
-    let (part, op) = op.split_once('.')?;
+    let saturating = op.strip_prefix("sat.");
+    let (part, op) = saturating.unwrap_or(op).split_once('.')?;
     let (v, ok) = match op {
         "add" | "sub" => a.add(tm, b, op == "sub", signed),
         "mul" => a.multiply(tm, b, signed),
+        "abs" if signed => {
+            let zero = Words::constant(tm, 0);
+            let (neg, ok) = zero.add(tm, a, true, true);
+            let sign = a.sign(tm);
+            (Words::select(tm, sign, neg, a), ok)
+        }
         "shl" | "shr" => a.shift(tm, b, op == "shl", signed),
         _ => return None,
+    };
+    let v = if saturating.is_some() {
+        let limit = if signed {
+            let (min, max) = (
+                Words::constant(tm, i128::MIN as u128),
+                Words::constant(tm, i128::MAX as u128),
+            );
+            let negative = match op {
+                "mul" => {
+                    let (x, y) = (a.sign(tm), b.sign(tm));
+                    tm.xor(x, y)
+                }
+                "abs" => tm.fals(),
+                _ => a.sign(tm),
+            };
+            Words::select(tm, negative, min, max)
+        } else {
+            Words::constant(tm, if op == "sub" { 0 } else { u128::MAX })
+        };
+        Words::select(tm, ok, v, limit)
+    } else {
+        v
     };
     Some((
         match part {
