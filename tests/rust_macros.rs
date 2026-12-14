@@ -1,0 +1,174 @@
+//! Rust declarative macros are expanded from source token trees.
+use cverif::c;
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+use std::{fs, path::Path, process::Command};
+
+fn status(src: &str, code: &[u8]) -> Status {
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let i = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &i, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn expression_capture_and_invocation_are_each_one_operand() {
+    let src = r#"
+        macro_rules! mix { ($x:expr) => { $x * 2 + 1 } }
+        #[no_mangle] pub extern "C" fn f(x:u32) -> u32 { mix!(x + 1) * 2 }
+    "#;
+    // (2 * (x + 1) + 1) * 2 = 4*x + 6.
+    assert_eq!(status(src, &[0x80, 0, 6, 0x30, 0x70, 0x47]), Status::Proved);
+    for wrong in [&[0x80, 0, 4, 0x30, 0x70, 0x47], &[0x40, 0, 6, 0x30, 0x70, 0x47]] {
+        assert!(matches!(status(src, wrong), Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn fragment_forwarding_and_rule_order() {
+    let src = r#"
+        macro_rules! inner { (1) => { 12 }; ($x:expr) => { 4 }; }
+        macro_rules! outer { ($x:expr) => { inner!($x) } }
+        #[no_mangle] pub extern "C" fn f() -> u32 { outer!(1) }
+    "#;
+    assert_eq!(status(src, &[4, 0x20, 0x70, 0x47]), Status::Proved);
+    let tt = src.replace("($x:expr) => { inner!", "($x:tt) => { inner!");
+    assert_eq!(status(&tt, &[12, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn ident_literal_and_token_tree_are_distinct() {
+    for (arg, n) in [("_", 3), ("r#type", 1), ("'a", 3), ("'a'", 2), ("true", 1)] {
+        let src = r#"
+            macro_rules! choose { ($x:ident) => { 1 }; ($x:literal) => { 2 }; ($x:tt) => { 3 } }
+            #[no_mangle] pub extern "C" fn f() -> u32 { choose!(ARG) }
+        "#
+        .replace("ARG", arg);
+        assert_eq!(status(&src, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{arg}");
+    }
+}
+
+#[test]
+fn cfg_macro_keeps_unknown_conditions_unsupported() {
+    let src = r#"
+        #[no_mangle] pub extern "C" fn f() -> u32 {
+            if cfg!(all(target_arch="arm", feature = "fast")) { 1 } else { 2 }
+        }
+    "#;
+    assert!(matches!(status(src, &[1, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
+    let image = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |opts: &c::Options| {
+        let p = c::parse_text("app.rs", src, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let mut opts = c::Options::default();
+    opts.rust.add_cfg("feature=\"fast\"").unwrap();
+    assert_eq!(check(&opts), Status::Proved);
+    opts.rust.cfg.clear();
+    opts.rust.complete = true;
+    assert!(matches!(check(&opts), Status::Mismatch(_)));
+}
+
+#[test]
+fn unhandled_macros_are_not_guessed() {
+    for prefix in [
+        "macro_rules! m { ($x:pat) => { 7 }; ($x:tt) => { 42 }; }",
+        "macro_rules! m { ($x:expr) => { { let x = 0u32; $x } }; }",
+        "macro_rules! m { ($x:expr) => { $missing }; }",
+    ] {
+        let src = format!("{prefix} #[no_mangle] pub extern \"C\" fn f(x:u32) -> u32 {{m!(x)}}");
+        assert!(matches!(status(&src, &[0x70, 0x47]), Status::Unsupported(_)), "{src}");
+    }
+    for src in [
+        "macro_rules! m { () => { m!(); } } m!();",
+        "macro_rules! cfg { ($x:tt) => { true } }",
+        "use external::flag as cfg; fn f() -> u32 { cfg!(test) as u32 }",
+    ] {
+        assert!(cverif::rust::parse_text("app.rs", src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn rustc_item_and_expression_macros() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping rustc macros: install the {target} target");
+        return;
+    }
+    let src = r#"#![no_std]
+        macro_rules! emit {
+            ($name:ident, $t:ty, $k:literal) => {
+                #[unsafe(no_mangle)] pub extern "C" fn $name(x:$t)->$t { x.wrapping_add($k) }
+            }
+        }
+        emit!(next, u32, 1);
+        macro_rules! step {
+            (r, [$x:expr]) => { $x.rotate_left(1) };
+            (s, [$x:expr]) => { $x.rotate_right(1) };
+        }
+        mod inner {
+            #[unsafe(no_mangle)] pub extern "C" fn first(x:u32)->u32 { step!(s, [x ^ 4]) }
+            macro_rules! step { ($x:expr) => { $x.swap_bytes() } }
+            #[unsafe(no_mangle)] pub extern "C" fn second(x:u32)->u32 { step!(x) }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn third(x:u32)->u32 {
+            if cfg!(target_endian = "little") { step!(r, [x]) } else { 0 }
+        }
+    "#;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-macros");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.rs");
+    fs::write(&path, src).unwrap();
+    let obj = dir.join("app.o");
+    let output = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            target,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&path)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(2),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), stdout)
+    };
+    let (status, stdout) = run();
+    assert_eq!(status, Some(0), "{stdout}");
+    for name in ["next", "first", "second", "third"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.starts_with("PROVED") && l.split_whitespace().nth(1) == Some(name)),
+            "{name}: {stdout}"
+        );
+    }
+    fs::write(&path, src.replace("rotate_right(1)", "rotate_right(2)")).unwrap();
+    let (status, stdout) = run();
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains("first")),
+        "{stdout}"
+    );
+}

@@ -7,6 +7,7 @@ pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
 mod lex;
+mod macros;
 mod memory;
 mod modules;
 pub(crate) mod number;
@@ -214,7 +215,9 @@ impl<'a> Cursor<'a> {
         }
         Ok(export)
     }
+}
 
+impl Tokens<'_, '_> {
     fn item(&mut self) -> Result<(Self, Option<Self>)> {
         let before = *self;
         // Skip an entire balanced item, including unsupported impls, macro

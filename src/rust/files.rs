@@ -22,7 +22,8 @@ impl Source {
     }
 
     pub(super) fn tokens(&self, options: &Options) -> Result<Vec<Token<'_>>> {
-        cfg::select(lex::lex(&self.text)?, options)
+        let tokens = cfg::select(lex::lex(&self.text)?, options)?;
+        super::macros::expand(tokens, options)
     }
 }
 

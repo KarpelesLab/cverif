@@ -5,6 +5,9 @@
 pub(super) struct Token<'a> {
     pub text: &'a str,
     pub line: u32,
+    /// Length in tokens of an opaque macro fragment starting here. Other
+    /// macro arms may consume the whole fragment, never its first literal.
+    pub fragment: usize,
 }
 
 type Length = Result<usize, &'static str>;
@@ -167,6 +170,7 @@ pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
         let (text, rest) = src.split_at(len.map_err(|why| format!("line {line}: {why}"))?);
         if keep {
             out.push(Token {
+                fragment: 0,
                 text,
                 line: line.try_into().map_err(|_| "too many lines")?,
             });

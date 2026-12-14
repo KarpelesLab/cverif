@@ -68,7 +68,7 @@ impl Options {
     }
 }
 
-fn cursor<'a, 's>(tokens: &'a [Token<'s>]) -> Tokens<'a, 's> {
+pub(super) fn cursor<'a, 's>(tokens: &'a [Token<'s>]) -> Tokens<'a, 's> {
     Tokens {
         t: tokens,
         file: 0,
@@ -125,6 +125,14 @@ fn predicate(c: &mut Tokens<'_, '_>, opts: &Options, depth: u32) -> Result<Optio
     Ok(ans)
 }
 
+/// The cfg! expression uses exactly the same predicates as attributes.
+pub(super) fn expression(mut args: Tokens<'_, '_>, opts: &Options) -> Result<Option<bool>> {
+    let result = predicate(&mut args, opts, 0)?;
+    args.eat(",");
+    args.done()?;
+    Ok(result)
+}
+
 fn attribute<'a>(
     attr: Tokens<'_, 'a>,
     outer: &[Token<'a>],
@@ -179,6 +187,7 @@ fn attribute<'a>(
     out.extend_from_slice(outer);
     out.extend_from_slice(attr.t);
     out.push(Token {
+        fragment: 0,
         text: "]",
         line: attr.end,
     });
