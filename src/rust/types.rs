@@ -240,6 +240,10 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 if !head.t.is_empty() {
                     return true;
                 }
+                let target = initial.t[1..].iter().map(|t| t.text).collect::<String>();
+                if let Some(name) = names.primitive_name(&d.module, &target) {
+                    names.primitive_names.insert(path.clone(), name.to_owned());
+                }
                 ty
             } else {
                 let Ok(ty) = record(prog, names, d, path, head) else {

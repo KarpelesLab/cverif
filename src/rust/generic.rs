@@ -10,7 +10,7 @@ pub(super) struct Templates<'a> {
     by_path: HashMap<String, Template<'a>>,
     // Rust usize/u32 and isize/i32 have equal layouts on this target.
     // Keep a direct parameter's declared spelling for symbol matching.
-    spellings: HashMap<u32, Vec<&'a str>>,
+    spellings: HashMap<u32, Vec<String>>,
 }
 
 struct Template<'a> {
@@ -182,7 +182,7 @@ impl<'a> Templates<'a> {
         while !args.t.is_empty() {
             // Only a type after the colon carries this information. A
             // parameter name is allowed to coincide with a primitive.
-            let mut ty = "";
+            let mut ty = String::new();
             while !matches!(args.peek(), "," | "" | ":") {
                 if args.next().is_err() {
                     return;
@@ -196,7 +196,14 @@ impl<'a> Templates<'a> {
                     args.eat("mut");
                 }
                 args.eat("[");
-                ty = args.peek();
+                if let Ok(first) = args.ident() {
+                    ty.push_str(first);
+                    while args.eat("::") {
+                        let Ok(segment) = args.ident() else { return };
+                        ty.push_str("::");
+                        ty.push_str(segment);
+                    }
+                }
                 while !matches!(args.peek(), "," | "") {
                     if args.next().is_err() {
                         return;
@@ -238,8 +245,8 @@ impl Template<'_> {
                 names.const_names.insert(path.clone());
                 names.constants.insert(path, (arg.ty, n));
             } else {
+                names.primitive_names.insert(path.clone(), arg.text.clone());
                 names.types.named.insert(path, arg.ty);
-                names.generic_types.insert(param.name.to_owned(), arg.text.clone());
             }
         }
         Ok(names)
@@ -399,9 +406,13 @@ impl<'a> Parser<'_, 'a> {
                         value.done()?;
                         constant_arg(ty, n)?
                     } else {
-                        let name = c.peek();
+                        let before = c.t;
                         let ty = c.scalar_type(self.names, self.module)?;
-                        let spelling = self.names.generic_types.get(name).map(String::as_str).unwrap_or(name);
+                        let name = before[..before.len() - c.t.len()]
+                            .iter()
+                            .map(|t| t.text)
+                            .collect::<String>();
+                        let spelling = self.names.primitive_name(self.module, &name).unwrap_or("");
                         inferred_type(ty, spelling)?
                     });
                 }
@@ -420,16 +431,13 @@ impl<'a> Parser<'_, 'a> {
             let spelling = if let EK::Load(lv) = &value.kind
                 && let EK::Local(id) = lv.kind
             {
-                decl.and_then(|names| names.get(id as usize)).copied().unwrap_or("")
+                decl.and_then(|names| names.get(id as usize))
+                    .map(String::as_str)
+                    .unwrap_or("")
             } else {
                 ""
             };
-            let spelling = self
-                .names
-                .generic_types
-                .get(spelling)
-                .map(String::as_str)
-                .unwrap_or(spelling);
+            let spelling = self.names.primitive_name(self.module, spelling).unwrap_or("");
             values.push((value, spelling));
             if !src.eat(",") {
                 src.done()?;

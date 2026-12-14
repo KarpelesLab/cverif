@@ -65,6 +65,29 @@ fn typed_instances_are_distinct_and_reused() {
 }
 
 #[test]
+fn word_aliases_keep_their_rust_identity() {
+    let src = r#"
+        mod words {
+            pub type Offset=Index;
+            pub type Index=usize;
+            pub type Word=u32;
+        }
+        use crate::words::Offset as Count;
+        fn id<T>(x:T)->T{x}
+        #[no_mangle] pub fn f(x: Count)->Count{id(x)}
+        #[no_mangle] pub fn g(x:crate::words::Word)->u32{id(x)}
+        #[no_mangle] pub fn h(x:usize)->usize{id::<crate::words::Index>(x)}
+        #[no_mangle] pub fn i(x:u32)->u32{id::<words::Word>(x)}
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in ["app::id::<usize>", "app::id::<u32>"] {
+        assert_eq!(p.funcs.iter().filter(|f| &*f.name == name).count(), 1, "{name}");
+    }
+    assert_eq!(p.funcs.len(), 6);
+    assert!(p.funcs.iter().all(|f| f.unsupported.is_none()));
+}
+
+#[test]
 fn nested_instances_propagate_the_type_and_const_arguments() {
     let src = r#"
         fn sum<T:core::ops::Add<Output=T>>(x:T,y:T)->T{x+y}

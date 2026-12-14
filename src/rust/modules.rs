@@ -18,7 +18,9 @@ pub(super) struct Names {
     pub const_names: HashSet<String>,
     pub current_impl: Option<super::TypeId>,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
-    pub generic_types: HashMap<String, String>,
+    // Keep Rust spellings of primitive aliases and generic substitutions.
+    // Some distinct Rust types share a TypeId on Thumb.
+    pub primitive_names: HashMap<String, String>,
     pub trait_methods: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
@@ -82,6 +84,15 @@ impl Names {
             item
         };
         (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::")).then_some(item)
+    }
+
+    pub(super) fn primitive_name<'a>(&'a self, module: &str, name: &'a str) -> Option<&'a str> {
+        if primitive(name).is_some() {
+            return Some(name);
+        }
+        self.primitive_names
+            .get(&self.resolve(module, name).ok()?)
+            .map(String::as_str)
     }
 
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {
