@@ -4,8 +4,7 @@ use super::*;
 
 fn returns(s: &Stmt) -> bool {
     match &s.kind {
-        // The only switches we construct are exhaustive tail matches.
-        SK::Return(_) | SK::Switch(..) => true,
+        SK::Return(_) => true,
         SK::Block(b) => b.last().is_some_and(returns),
         SK::If(_, a, Some(b)) => returns(a) && returns(b),
         _ => false,
@@ -289,68 +288,6 @@ impl<'a> Parser<'_, 'a> {
         Ok(SK::Block(setup))
     }
 
-    /// An exhaustive tail match on integer literals, with a final wildcard.
-    /// Each arm returns so there is no C switch fallthrough, and we never
-    /// put a Rust loop break under a switch.
-    fn tail_match(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
-        let loc = c.loc();
-        let test = self.value(c, None)?;
-        if !self.prog.is_integer(test.ty) || test.ty == BOOL {
-            return Err("expected an integer match".into());
-        }
-        let mut arms = c.group("{")?;
-        c.done()?;
-        let mut body = Vec::new();
-        let mut values = std::collections::HashSet::new();
-        loop {
-            let at = arms.loc();
-            let default = arms.eat("_");
-            if default {
-                body.push(Stmt {
-                    kind: SK::Default,
-                    loc: at,
-                });
-            } else {
-                loop {
-                    let n = super::expr::literal(arms.loc(), arms.next()?)?;
-                    let n = self.resolve(n, test.ty)?;
-                    let EK::Const(v) = n.kind else {
-                        return Err("expected an integer pattern".into());
-                    };
-                    if v > u64::MAX >> (64 - self.prog.bits(test.ty)) || !values.insert(v) {
-                        return Err("duplicate or out-of-range match pattern".into());
-                    }
-                    body.push(Stmt {
-                        kind: SK::Case(v, v),
-                        loc: n.loc,
-                    });
-                    if !arms.eat("|") {
-                        break;
-                    }
-                }
-            }
-            arms.expect("=>")?;
-            let value = self.value(&mut arms, Some(self.ret))?;
-            body.push(Stmt {
-                loc: value.loc,
-                kind: SK::Return(Some(value)),
-            });
-            if default {
-                arms.eat(",");
-                arms.done()?;
-                break;
-            }
-            arms.expect(",")?;
-        }
-        Ok(SK::Switch(
-            test,
-            Box::new(Stmt {
-                kind: SK::Block(body),
-                loc,
-            }),
-        ))
-    }
-
     fn tuple_binding(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
         let loc = c.loc();
         let mut names = c.group("(")?;
@@ -431,9 +368,6 @@ impl<'a> Parser<'_, 'a> {
         }
         if c.eat("for") {
             return self.for_loop(c, depth);
-        }
-        if tail && self.ret != VOID && c.eat("match") {
-            return self.tail_match(c);
         }
         if c.eat("return") {
             let x = if c.t.is_empty() || c.peek() == ";" {

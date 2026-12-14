@@ -1,0 +1,130 @@
+//! Scalar matches. Save the scrutinee once, then select the first arm
+//! whose pattern and guard both succeed. Short circuiting matters for
+//! guards that would panic outside their pattern.
+use super::expr::{INFER, expr};
+use super::*;
+use std::collections::HashSet;
+
+impl<'a> Parser<'_, 'a> {
+    fn pattern_bound(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<Expr> {
+        let loc = src.loc();
+        let value = self.atom(src, depth + 1)?;
+        let value = self.resolve(value, ty)?;
+        let bits = constant::fold(self.prog, &value).ok_or("expected constant Rust pattern")?;
+        Ok(expr(loc, ty, EK::Const(bits)))
+    }
+
+    fn test_pattern(&mut self, src: &mut Cursor<'a>, value: &Expr, exact: &mut Vec<u64>, depth: usize) -> Result<Expr> {
+        let ty = value.ty;
+        let low = if matches!(src.peek(), ".." | "..=") {
+            None
+        } else {
+            Some(self.pattern_bound(src, ty, depth)?)
+        };
+        if matches!(src.peek(), ".." | "..=") {
+            let inclusive = src.next()? == "..=";
+            let high = if !inclusive && matches!(src.peek(), "if" | "=>" | "|") {
+                None
+            } else {
+                let bound = self.pattern_bound(src, ty, depth)?;
+                Some(self.binary(if inclusive { "<=" } else { "<" }, value.clone(), bound)?)
+            };
+            let low = low.map(|l| self.binary(">=", value.clone(), l)).transpose()?;
+            return match (low, high) {
+                (Some(a), Some(b)) => self.binary("&&", a, b),
+                (Some(a), None) | (None, Some(a)) => Ok(a),
+                _ => Err("empty range pattern".into()),
+            };
+        }
+        let bound = low.ok_or("expected a pattern")?;
+        let EK::Const(n) = bound.kind else { unreachable!() };
+        exact.push(n);
+        Ok(Self::boolean(
+            bound.loc,
+            EK::Bin(BinOp::Eq, Box::new(value.clone()), Box::new(bound)),
+        ))
+    }
+
+    pub(super) fn match_expr(&mut self, src: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = src.loc();
+        src.expect("match")?;
+        let test = self.parse_expr(src, 1, depth + 1)?;
+        let ty = test.ty;
+        let test = self.resolve(test, ty)?;
+        let mut arms = src.group("{")?;
+        if !self.prog.is_integer(ty) {
+            return Err("expected an integer or boolean match".into());
+        }
+        let slot = self.locals.len() as u32;
+        let (save, value) = self.save("<match>", test);
+        let mut covered = HashSet::new();
+        let mut branches = vec![];
+        let mut result = loop {
+            if branches.len() + depth > 64 || arms.t.is_empty() {
+                return Err("expected an exhaustive Rust match within nesting limit".into());
+            }
+            let start = self.scope.len();
+            arms.eat("|");
+            let name = arms.peek();
+            let bind = !matches!(name, "true" | "false" | "_")
+                && arms.t.get(1).is_some_and(|t| matches!(t.text, "if" | "=>" | "@"))
+                && !self.names.may_be_pattern(self.module, name)
+                && {
+                    let mut check = arms;
+                    check.ident().is_ok()
+                };
+            let mut exact = Vec::new();
+            let binding_only = if bind {
+                arms.ident()?;
+                !arms.eat("@")
+            } else {
+                false
+            };
+            let catch_all = binding_only || arms.eat("_");
+            let mut cond = if catch_all {
+                expr(arms.loc(), BOOL, EK::Const(1))
+            } else {
+                let mut cond = self.test_pattern(&mut arms, &value, &mut exact, depth)?;
+                let mut count = 1;
+                while arms.eat("|") {
+                    count += 1;
+                    if bind || count + depth > 64 {
+                        return Err("complex Rust or-pattern".into());
+                    }
+                    let alt = self.test_pattern(&mut arms, &value, &mut exact, depth)?;
+                    cond = self.binary("||", cond, alt)?;
+                }
+                cond
+            };
+            if bind {
+                self.locals[slot as usize].name = name.into();
+                self.scope.push(slot);
+            }
+            let guarded = arms.eat("if");
+            if guarded {
+                let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
+                cond = self.binary("&&", cond, guard)?;
+            } else {
+                covered.extend(exact);
+            }
+            arms.expect("=>")?;
+            let block = arms.peek() == "{";
+            let body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            self.scope.truncate(start);
+            self.locals[slot as usize].name = "<match>".into();
+            if !arms.eat(",") && !block {
+                arms.done()?;
+            }
+            if !guarded && (catch_all || ty == BOOL && covered.contains(&0) && covered.contains(&1)) {
+                arms.done()?;
+                break body;
+            }
+            branches.push((cond, body));
+        };
+        for (test, yes) in branches.into_iter().rev() {
+            let (yes, no) = self.unify(yes, result, INFER)?;
+            result = expr(loc, yes.ty, EK::Cond(Box::new(test), Box::new(yes), Box::new(no)));
+        }
+        Ok(expr(loc, result.ty, EK::Comma(Box::new(save), Box::new(result))))
+    }
+}

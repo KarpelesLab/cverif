@@ -69,7 +69,7 @@ fn unsupported_constructs_are_local_and_never_proved() {
         "x % y",
         "x / 0",
         "some_macro!(x)",
-        "match x { i if i < y => i, _ => x }",
+        "match x { i if i < y => i }",
         "match x { _1 => 1, _ => x }",
         "match x { 1 => x }",
         "for _ in 0u32..=3 { } x",
@@ -389,4 +389,17 @@ fn cached_proofs_retain_their_rust_assumptions() {
             assert_eq!(f.assumes, expected, "{src}");
         }
     }
+}
+
+#[test]
+fn match_binding_and_guard() {
+    let code = &[0x70, 0x47];
+    let src = "#[no_mangle] pub fn f(x:u32,y:u32)->u32 {match x { i if i < y => i, _ => x }}";
+    assert_eq!(raw(src, code).funcs[0].status, Status::Proved);
+    assert!(matches!(
+        raw(&src.replace("=> i", "=> y"), code).funcs[0].status,
+        Status::Mismatch(_)
+    ));
+    let missing = "const UNREAD:u32=unknown(); #[no_mangle] pub fn f(x:u32)->u32 { match x { UNREAD if x>0=>x,_=>x } }";
+    assert!(matches!(raw(missing, code).funcs[0].status, Status::Unsupported(_)));
 }

@@ -5,7 +5,7 @@
 use super::*;
 
 // Only literal subtrees can have these types, and only during parsing.
-const INFER: TypeId = TypeId::MAX;
+pub(super) const INFER: TypeId = TypeId::MAX;
 const INFER_FLOAT: TypeId = TypeId::MAX - 1;
 
 fn inferred(ty: TypeId) -> bool {
@@ -129,6 +129,7 @@ impl<'a> Parser<'_, 'a> {
                     let a = self.resolve(*a, ty)?;
                     return self.arithmetic(op, a, *b);
                 }
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
                 _ => return Err("invalid inferred numeric expression".into()),
             };
@@ -148,7 +149,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(x)
     }
 
-    fn unify(&mut self, a: Expr, b: Expr, default: TypeId) -> Result<(Expr, Expr)> {
+    pub(super) fn unify(&mut self, a: Expr, b: Expr, default: TypeId) -> Result<(Expr, Expr)> {
         if inferred(a.ty) && inferred(b.ty) && a.ty != b.ty {
             return Err("mixed integer and floating literals".into());
         }
@@ -502,9 +503,10 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Const(n)))
     }
 
-    fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
+            "match" => self.match_expr(c, depth),
             "[" => self.array_literal(c, None, depth),
             "(" | "{" | "unsafe" => {
                 if c.eat("unsafe") && c.peek() != "{" {

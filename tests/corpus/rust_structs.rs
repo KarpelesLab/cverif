@@ -81,3 +81,30 @@ pub fn constant_bits(x: u32) -> u32 {
 pub fn fixed_length(pair: &[u32; COUNT]) -> u32 {
     pair[COUNT - 1]
 }
+
+const SPECIAL: u8 = 10;
+#[unsafe(no_mangle)]
+pub extern "C" fn digit(c: u8) -> u32 {
+    let n: u32 = match c {
+        b'0'..=b'9' => (c - b'0') as u32,
+        SPECIAL | b'\r' => 10,
+        n if n == b'+' => 11,
+        _ => 12,
+    };
+    n ^ 5
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn signed_range(x: i32) -> i32 {
+    match x {
+        ..-1 => 2,
+        n @ -1..=1 => n,
+        _ => 3,
+    }
+}
+#[unsafe(no_mangle)]
+pub fn flag(x: u32) -> u32 {
+    match x > 100 {
+        true => 100,
+        false => x,
+    }
+}

@@ -36,7 +36,7 @@ fn then(first: Expr, second: Expr) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
-    fn save(&mut self, name: &str, value: Expr) -> (Expr, Expr) {
+    pub(super) fn save(&mut self, name: &str, value: Expr) -> (Expr, Expr) {
         let id = self.locals.len() as u32;
         let (ty, loc) = (value.ty, value.loc);
         self.locals.push(Local { name: name.into(), ty });
