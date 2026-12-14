@@ -302,7 +302,7 @@ impl<'a> Parser<'_, 'a> {
         self.arithmetic(op, a, b)
     }
 
-    fn call(&mut self, loc: Loc, id: u32, ft: Arc<FuncType>, args: Vec<Expr>) -> Expr {
+    pub(super) fn call(&mut self, loc: Loc, id: u32, ft: Arc<FuncType>, args: Vec<Expr>) -> Expr {
         let ret = ft.ret;
         let ty = self.prog.intern(Type::Func(ft));
         let f = expr(loc, ty, EK::Func(id));
@@ -344,6 +344,18 @@ impl<'a> Parser<'_, 'a> {
         let (ty, loc) = (a.ty, a.loc);
         if inferred(ty) {
             return Err("method on a number of unknown type".into());
+        }
+        let owner = if memory::is_ref(self.prog, ty) {
+            self.prog.pointee(ty).unwrap()
+        } else {
+            ty
+        };
+        if let Some(base) = self.names.types.paths.get(&owner) {
+            if self.names.trait_methods.contains(name) {
+                return Err(format!("potentially competing Rust trait method '{name}'"));
+            }
+            let path = modules::join(base, name);
+            return self.direct_call(loc, &path, Some(a), args, depth);
         }
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
@@ -622,27 +634,7 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.construct(loc, ty, c, depth);
                 }
-                let &(id, ref ft) = self
-                    .functions
-                    .get(&path)
-                    .ok_or_else(|| format!("unknown Rust name '{name}'"))?;
-                let f = &self.prog.funcs[id as usize];
-                if f.unsupported.is_some() || f.name.starts_with("__builtin_") {
-                    return Err(format!("unsupported Rust callee '{name}'"));
-                }
-                let ft = ft.clone();
-                let mut args = c.group("(")?;
-                let mut vs = Vec::new();
-                for &ty in &ft.params {
-                    if !vs.is_empty() {
-                        args.expect(",")?;
-                    }
-                    let arg = self.parse_expr(&mut args, 1, depth + 1)?;
-                    vs.push(self.resolve(arg, ty)?);
-                }
-                args.eat(",");
-                args.done()?;
-                Ok(self.call(loc, id, ft, vs))
+                self.direct_call(loc, &path, None, c.group("(")?, depth)
             }
         }
     }

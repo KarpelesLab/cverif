@@ -52,7 +52,7 @@ fn rustc_record_layout_and_values() {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let i = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         let r = verify(&p, &i, &Default::default());
-        assert_eq!(r.funcs.len(), 15, "{:?}", r.absent);
+        assert_eq!(r.funcs.len(), 18, "{:?}", r.absent);
         let bad: Vec<_> = r
             .funcs
             .iter()
@@ -85,4 +85,23 @@ fn only_declared_discriminants_are_valid() {
         run(&src.replace("#[repr(u8)]", "")).status,
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn trait_competition_and_drop_are_not_ignored() {
+    let src = "#[repr(C)] struct S {x:u32}
+        impl S { fn get(&mut self) -> u32 {self.x} }
+        #[no_mangle] pub fn f(x:&mut S) -> u32 {x.get()}";
+    let p = cverif::rust::parse_text("s.rs", src).unwrap();
+    let code = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert_eq!(verify(&p, &code, &Default::default()).funcs[0].status, Status::Proved);
+    let ambiguous =
+        format!("{src} trait Read {{ fn get(&self) -> u32; }} impl Read for S {{ fn get(&self)->u32 {{ 7 }} }}");
+    let p = cverif::rust::parse_text("s.rs", &ambiguous).unwrap();
+    assert!(matches!(
+        verify(&p, &code, &Default::default()).funcs[0].status,
+        Status::Unsupported(_)
+    ));
+    let drop = format!("{src} impl Drop for S {{ fn drop(&mut self) {{self.x = 0;}} }}");
+    assert!(cverif::rust::parse_text("s.rs", &drop).is_err());
 }

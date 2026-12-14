@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct Types {
+    pub paths: HashMap<TypeId, String>,
     pub named: HashMap<String, TypeId>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
@@ -253,6 +254,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 names.types.structs.insert(ty);
                 ty
             };
+            if *kind != "type" {
+                names.types.paths.insert(ty, path.clone());
+            }
             names.types.named.insert(path.clone(), ty);
             false
         });

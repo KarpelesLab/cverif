@@ -129,3 +129,32 @@ pub enum Flag { Error = -2, Unset, Valid = 1 }
 pub extern "C" fn flag_number(x: Flag) -> i32 {
     x as i32
 }
+
+impl H {
+    #[inline(always)]
+    pub fn get(&self) -> Word { self.total ^ self.offset as Word }
+    #[inline(always)]
+    pub fn set(&mut self, value: Word) {
+        self.total = Self::trim(value);
+    }
+    #[inline(always)]
+    pub fn trim(x: Word) -> Word { x & 0x7fff }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn new_header(total: Word) -> Self {
+        Self { total, kind: 1, offset: 5 }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn use_method(h: &mut H, value: Word) -> Word {
+    h.set(value);
+    h.get()
+}
+
+#[unsafe(no_mangle)]
+pub fn local_method(value: Word) -> Word {
+    let mut h = H { total: 1, kind: 2, offset: 16 };
+    h.set(value);
+    H::get(&h)
+}

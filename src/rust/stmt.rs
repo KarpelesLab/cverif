@@ -453,6 +453,18 @@ impl<'a> Parser<'_, 'a> {
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
+            // Ordinary assignment and built-in compound assignment evaluate
+            // the right operand before forming or reading the destination.
+            // Sequence a call explicitly so its writes are visible there.
+            fn calls(e: &Expr) -> bool {
+                matches!(e.kind, EK::Call(..)) || e.children().into_iter().any(calls)
+            }
+            let (before, rhs) = if calls(&rhs) {
+                let (save, read) = self.save("<rhs>", rhs);
+                (Some(save), read)
+            } else {
+                (None, rhs)
+            };
             let kind = if op == "=" {
                 EK::Assign(lv, Box::new(rhs))
             } else {
@@ -464,11 +476,19 @@ impl<'a> Parser<'_, 'a> {
                 let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
                 EK::AssignOp(lv, Box::new(value), false)
             };
-            return Ok(SK::Expr(Expr {
-                kind,
-                loc: saved.loc(),
-                ty: left.ty,
-            }));
+            let loc = saved.loc();
+            let store = SK::Expr(Expr { kind, loc, ty: left.ty });
+            return Ok(if let Some(save) = before {
+                SK::Block(vec![
+                    Stmt {
+                        loc,
+                        kind: SK::Expr(save),
+                    },
+                    Stmt { loc, kind: store },
+                ])
+            } else {
+                store
+            });
         }
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));

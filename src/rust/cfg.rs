@@ -226,7 +226,7 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
         if head.eat("pub") && head.peek() == "(" {
             head.group("(")?;
         }
-        let module = head.peek() == "mod";
+        let module = matches!(head.peek(), "mod" | "impl" | "trait");
         let until_semi = matches!(head.peek(), "static" | "type" | "use")
             || (head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":"));
         let block = loop {

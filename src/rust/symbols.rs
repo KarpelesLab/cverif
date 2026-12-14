@@ -1,10 +1,9 @@
-//! Recognize module paths of non-generic free functions. Consume the whole
-//! path, including every module, so a method, closure, instantiation or
-//! function in another module cannot stand in for the source.
+//! Match complete Rust paths. All module names, the category of a v0
+//! function, and each generic argument belong to the symbol's identity.
 
 use crate::c::ast::Program;
 use crate::image::{Image, SymKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn ident(s: &str, v0: bool) -> Option<(&str, &str)> {
     let i = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -22,34 +21,163 @@ fn ident(s: &str, v0: bool) -> Option<(&str, &str)> {
     Some((name, suffix))
 }
 
-fn path(s: &str) -> Option<String> {
-    if let Some(mut s) = s.strip_prefix("_RNv") {
-        // v0 encodes a value inside zero or more type namespaces.
-        // Count them before reading the crate and length-prefixed names.
-        let mut depth = 0;
-        while let Some(rest) = s.strip_prefix("Nt") {
-            depth += 1;
-            s = rest;
+/// Decode Rust v0 paths for free functions and inherent methods. A
+/// backreference is an offset into the encoding without the _R prefix.
+/// Only accept previously completed namespace paths, never a partial name.
+struct V0<'s> {
+    rest: &'s str,
+    size: usize,
+    paths: HashMap<usize, String>,
+    root: Option<String>,
+}
+
+impl<'s> V0<'s> {
+    fn eat(&mut self, prefix: &str) -> bool {
+        if let Some(tail) = self.rest.strip_prefix(prefix) {
+            self.rest = tail;
+            true
+        } else {
+            false
         }
-        let s = s.strip_prefix('C')?;
-        let s = if let Some(s) = s.strip_prefix('s') {
-            let (id, rest) = s.split_once('_')?;
-            if !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let (digits, tail) = self.rest.split_once('_')?;
+        self.rest = tail;
+        if digits.is_empty() {
+            return Some(0);
+        }
+        let mut value = 0usize;
+        for b in digits.bytes() {
+            let n = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'z' => b - b'a' + 10,
+                b'A'..=b'Z' => b - b'A' + 36,
+                _ => return None,
+            };
+            value = value.checked_mul(62)?.checked_add(n as usize)?;
+        }
+        value.checked_add(1)
+    }
+
+    fn ident(&mut self) -> Option<&'s str> {
+        let (name, tail) = ident(self.rest, true)?;
+        self.rest = tail;
+        Some(name)
+    }
+
+    fn namespace(&mut self) -> Option<String> {
+        let mut offsets = Vec::new();
+        while self.eat("Nt") {
+            if offsets.len() >= 128 {
                 return None;
             }
-            rest
-        } else {
-            s
-        };
-        let (krate, mut s) = ident(s, true)?;
-        let mut name = krate.to_owned();
-        for _ in 0..=depth {
-            let (segment, tail) = ident(s, true)?;
-            name.push_str("::");
-            name.push_str(segment);
-            s = tail;
+            offsets.push(self.size - self.rest.len() - 2);
         }
-        return s.is_empty().then_some(name);
+        let start = self.size - self.rest.len();
+        let mut path = if self.eat("C") && self.root.is_none() {
+            if self.eat("s") {
+                self.number()?;
+            }
+            let name = self.ident()?.to_owned();
+            self.root = Some(name.clone());
+            self.paths.insert(start, name.clone());
+            name
+        } else if self.eat("B") {
+            let offset = self.number()?;
+            self.paths.get(&offset)?.clone()
+        } else {
+            return None;
+        };
+        for offset in offsets.into_iter().rev() {
+            path.push_str("::");
+            path.push_str(self.ident()?);
+            self.paths.insert(offset, path.clone());
+        }
+        Some(path)
+    }
+
+    fn argument(&mut self) -> Option<String> {
+        let constant = self.eat("K");
+        let (ty, tail) = self.rest.split_at_checked(1)?;
+        self.rest = tail;
+        let ty = match ty {
+            "a" => "i8",
+            "b" => "bool",
+            "d" if !constant => "f64",
+            "f" if !constant => "f32",
+            "h" => "u8",
+            "i" => "isize",
+            "j" => "usize",
+            "l" => "i32",
+            "m" => "u32",
+            "s" => "i16",
+            "t" => "u16",
+            "x" => "i64",
+            "y" => "u64",
+            _ => return None,
+        };
+        if !constant {
+            return Some(ty.into());
+        }
+        let (digits, tail) = self.rest.split_once('_')?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let n = u64::from_str_radix(digits, 16).ok()?;
+        self.rest = tail;
+        Some(match (ty, n) {
+            ("bool", 0) => "false".into(),
+            ("bool", 1) => "true".into(),
+            ("bool", _) => return None,
+            _ => format!("{n}{ty}"),
+        })
+    }
+
+    fn function(mut self) -> Option<(String, Option<bool>)> {
+        let generic = self.eat("I");
+        if !self.eat("Nv") {
+            return None;
+        }
+        let method = self.eat("M");
+        if method {
+            if self.eat("s") {
+                self.number()?;
+            }
+            // The impl's lexical module can differ from the type's module.
+            self.namespace()?;
+        }
+        let mut name = self.namespace()?;
+        if method && !name.contains("::") {
+            return None;
+        }
+        name.push_str("::");
+        name.push_str(self.ident()?);
+        if generic {
+            let mut args = vec![self.argument()?];
+            while !self.eat("E") {
+                args.push(self.argument()?);
+            }
+            if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
+                return None;
+            }
+            name.push_str("::<");
+            name.push_str(&args.join(","));
+            name.push('>');
+        }
+        self.rest.is_empty().then_some((name, Some(method)))
+    }
+}
+
+fn decode(s: &str) -> Option<(String, Option<bool>)> {
+    if let Some(rest) = s.strip_prefix("_R") {
+        return V0 {
+            rest,
+            size: rest.len(),
+            paths: HashMap::new(),
+            root: None,
+        }
+        .function();
     }
     // Legacy: _ZN <crate> [<module> ...] <function> 17h <16 hex digits> E.
     let (krate, mut s) = ident(s.strip_prefix("_ZN")?, false)?;
@@ -62,7 +190,7 @@ fn path(s: &str) -> Option<String> {
             && hash.len() == 16
             && hash.bytes().all(|c| c.is_ascii_hexdigit())
         {
-            return Some(name);
+            return Some((name, None));
         }
         s = tail;
     }
@@ -72,10 +200,10 @@ fn path(s: &str) -> Option<String> {
 /// ambiguous. Leave it unbound instead of choosing by order or by behaviour.
 pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
     let mut map = HashMap::new();
-    let mut names = HashSet::new();
+    let mut names = HashMap::new();
     for (&id, a) in &prog.rust {
         let name = &*prog.funcs[id as usize].name;
-        if a.mangled && !names.insert(name) {
+        if a.mangled && names.insert(name, a.method).is_some() {
             // Two source files claim the same module path.
             map.insert(name.to_string(), None);
         }
@@ -85,9 +213,12 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32
     }
     for s in &image.symbols {
         if s.kind == SymKind::Func
-            && let Some(name) = path(&s.name)
+            && let Some((name, method)) = decode(&s.name)
         {
-            if !names.contains(name.as_str()) {
+            let Some(&expected_method) = names.get(name.as_str()) else {
+                continue;
+            };
+            if method.is_some_and(|m| m != expected_method) {
                 continue;
             }
             let slot = map.entry(name).or_insert(Some(s.addr));
@@ -102,6 +233,59 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path(s: &str) -> Option<String> {
+        decode(s).map(|(path, _)| path)
+    }
+
+    #[test]
+    fn owner_paths_and_backreferences() {
+        for (sym, name) in [
+            (
+                "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB2_6Header4read",
+                "methods::sample::Header::read",
+            ),
+            (
+                "_RNvMs0_CsdVvHiGTuO1W_6ownersNtNtB5_5outer6Record4sub2",
+                "owners::outer::Record::sub2",
+            ),
+            (
+                "_RNvMNtNtCsdVvHiGTuO1W_6owners5outer6nestedNtB4_6Record3sub",
+                "owners::outer::Record::sub",
+            ),
+            ("_RNvMs_CsdVvHiGTuO1W_6ownersNtB4_4Root4more", "owners::Root::more"),
+        ] {
+            assert_eq!(decode(sym), Some((name.into(), Some(true))));
+        }
+        for sym in [
+            "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB3_6Header4read",
+            "_RNvMNtCsjH2grwhjPbt_7methods6sampleNtB2_6Header4read.llvm",
+            "_RNvXs1_CsdVvHiGTuO1W_6ownersNtB5_4RootNtB5_1A12trait_method",
+        ] {
+            assert_eq!(decode(sym), None);
+        }
+    }
+
+    #[test]
+    fn generic_paths_include_every_argument() {
+        assert_eq!(
+            path("_RINvNtCslaHmacVbKlo_5basic3lib5firstmKj4_EB4_").as_deref(),
+            Some("basic::lib::first::<u32,4usize>")
+        );
+        assert_eq!(
+            path("_RINvCslaHmacVbKlo_5basic9incrementKm1a_EB2_").as_deref(),
+            Some("basic::increment::<26u32>")
+        );
+        for sym in [
+            "_RINvC3app3foomEB1_",
+            "_RINvC3app3foomEB2_x",
+            "_RINvC3app3fooEB2_",
+            "_RINvC3app3fooKm_EB2_",
+            "_RINvC3app3foomEC4else",
+        ] {
+            assert_eq!(decode(sym), None);
+        }
+    }
 
     #[test]
     fn only_complete_function_paths_match() {

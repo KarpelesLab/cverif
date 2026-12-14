@@ -16,6 +16,8 @@ pub(super) fn join(module: &str, name: &str) -> String {
 pub(super) struct Names {
     pub constants: HashMap<String, (super::TypeId, u64)>,
     pub const_names: HashSet<String>,
+    pub current_impl: Option<super::TypeId>,
+    pub trait_methods: HashSet<String>,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name
@@ -78,7 +80,13 @@ impl Names {
     /// Substitute aliases one segment at a time. Re-exports work across
     /// modules without granting a name visibility in every module.
     pub(super) fn resolve(&self, module: &str, path: &str) -> Result<String> {
-        let mut full = absolute(module, path)?;
+        let mut full = if let Some(ty) = self.current_impl
+            && (path == "Self" || path.starts_with("Self::"))
+        {
+            format!("{}{}", self.types.paths[&ty], &path[4..])
+        } else {
+            absolute(module, path)?
+        };
         let mut followed = HashSet::new();
         loop {
             let mut prefix = String::new();
@@ -101,7 +109,15 @@ impl Names {
             }
             match next {
                 Some(name) => full = name,
-                None => return Ok(full),
+                None => {
+                    if let Some((base, name)) = full.rsplit_once("::")
+                        && let Some(ty) = self.types.named.get(base)
+                        && let Some(original) = self.types.paths.get(ty)
+                    {
+                        return Ok(join(original, name));
+                    }
+                    return Ok(full);
+                }
             }
         }
     }

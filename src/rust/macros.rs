@@ -187,7 +187,11 @@ impl<'s> Expander<'_, 's> {
                 }
             } else if let Some(body) = body {
                 out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
-                if head.t.iter().any(|t| t.text == "fn") {
+                if matches!(head.peek(), "impl" | "trait") {
+                    let mark = self.defs.len();
+                    self.items(body, out, module, depth + 1)?;
+                    self.defs.truncate(mark);
+                } else if head.t.iter().any(|t| t.text == "fn") {
                     self.expressions(body, out, depth + 1)?;
                 } else {
                     out.extend_from_slice(body.t);

@@ -10,6 +10,7 @@ pub(crate) mod files;
 mod lex;
 mod macros;
 mod memory;
+mod methods;
 mod modules;
 pub(crate) mod number;
 mod option;
@@ -34,6 +35,7 @@ pub(crate) struct Assumptions {
     pub slice_abi: bool,
     pub array_abi: bool,
     pub mangled: bool,
+    pub method: bool,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -267,6 +269,7 @@ fn primitive(name: &str) -> Option<TypeId> {
 }
 
 struct Item<'a> {
+    owner: Option<TypeId>,
     module: String,
     name: &'a str,
     id: u32,
@@ -298,10 +301,27 @@ fn signature(
     let mut args = head.group("(")?;
     let mut params = Vec::new();
     while !args.t.is_empty() {
+        let borrow = args.eat("&");
+        if borrow && args.peek().starts_with('\'') {
+            args.next()?;
+        }
         args.eat("mut");
         let name = args.ident()?;
-        args.expect(":")?;
-        let ty = args.ty(prog, names, module)?;
+        let ty = if name == "self" && params.is_empty() && args.peek() != ":" {
+            let owner = names.current_impl.ok_or("self outside an impl")?;
+            if borrow {
+                names.types.require_layout(owner)?;
+                memory::reference(prog, owner)
+            } else {
+                owner
+            }
+        } else {
+            if borrow {
+                return Err("unsupported Rust parameter pattern".into());
+            }
+            args.expect(":")?;
+            args.ty(prog, names, module)?
+        };
         params.push(ty);
         f.locals.push(Local { name: name.into(), ty });
         if !args.eat(",") {
@@ -494,6 +514,7 @@ fn imports<'a>(
         let ty = f.ty.clone();
         let id = externs.function(prog, f)?;
         out.push(Item {
+            owner: None,
             module: module.to_owned(),
             name,
             id,
@@ -505,6 +526,7 @@ fn imports<'a>(
 }
 
 struct Decl<'a> {
+    owner: Option<TypeId>,
     module: String,
     head: Cursor<'a>,
     body: Option<Cursor<'a>>,
@@ -583,6 +605,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             continue;
         }
         krate.decls.push(Decl {
+            owner: None,
             module: module.into(),
             head,
             body,
@@ -595,6 +618,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
 
 fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
     for Decl {
+        owner,
         module,
         mut head,
         body,
@@ -602,6 +626,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         export,
     } in std::mem::take(&mut krate.decls)
     {
+        krate.names.current_impl = owner;
         let module = module.as_str();
         head.eat("const");
         head.eat("unsafe");
@@ -631,7 +656,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         let sym: Arc<str> = match export.symbol {
             Some("") => name.into(),
             Some(s) => s.into(),
-            None => format!("{}::{}", krate.name, modules::join(module, name)).into(),
+            None => format!("{}::{}", krate.name, krate.names.item_path(owner, module, name)).into(),
         };
         let mut f = declaration(sym, loc);
         if let Err(e) = signature(prog, &mut f, &mut head, c_abi, &krate.names, module).and_then(|()| head.done()) {
@@ -665,11 +690,13 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                     .chain([&ty.ret])
                     .any(|&t| memory::fixed(prog, t).is_some()),
                 mangled: export.symbol.is_none(),
+                method: owner.is_some(),
             },
         );
         prog.func_def_unit.resize(prog.funcs.len(), None);
         prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
         krate.items.push(Item {
+            owner,
             module: module.to_owned(),
             name,
             id,
@@ -722,15 +749,24 @@ pub(crate) fn parse_unit(
         return Err("configured crate name differs from #![crate_name]".into());
     }
     types::collect(prog, &mut krate)?;
+    methods::collect(&mut krate)?;
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {
-        let path = modules::join(&i.module, i.name);
+        let path = krate.names.item_path(i.owner, &i.module, i.name);
         if krate.names.is_imported(&path) || functions.insert(path, (i.id, i.ty.clone())).is_some() {
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }
     }
-    for Item { module, id, body, .. } in krate.items {
+    for Item {
+        owner,
+        module,
+        id,
+        body,
+        ..
+    } in krate.items
+    {
+        krate.names.current_impl = owner;
         let Some(body) = body else { continue };
         let f = &prog.funcs[id as usize];
         let parsed = if let Some(why) = &f.unsupported {
