@@ -376,8 +376,10 @@ requirements.
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts.
 - Borrowed integer atomics from `core::sync::atomic` support 8-, 16- and
-  32-bit loads, stores, swaps and selected fetch operations with constant
-  orderings. The model also handles `fence` and `compiler_fence`. As for
+  32-bit loads, stores, swaps, strong `compare_exchange` and selected
+  fetch operations, including `fetch_min` and `fetch_max`, with constant
+  orderings. Compare-exchange checks the previous value on both outcomes,
+  the success-only write and the barriers required by each ordering. The model also handles `fence` and `compiler_fence`. As for
   C atomic built-ins, the single-threaded check compares observable reads,
   writes and required memory barriers. A read-modify-write counts as a
   read and a write. This cannot establish indivisibility, race freedom

@@ -5,7 +5,8 @@ use super::expr::{cast, expr};
 use super::*;
 
 pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
-    matches!(option::payload(p, ty), Some(UINT | INT)) || p.rust_results.contains_key(&ty)
+    matches!(option::payload(p, ty), Some(UINT | INT))
+        || matches!(p.rust_results.get(&ty), Some((UINT | INT, UINT | INT)))
 }
 
 /// The native register-pair ABI is only used for two full integer
@@ -17,6 +18,24 @@ pub(crate) fn word_tuple(p: &Program, ty: TypeId) -> bool {
     let Type::Record(id) = *p.ty(ty) else { unreachable!() };
     let fields = &p.records[id as usize].fields;
     fields.len() == 2 && fields.iter().all(|f| matches!(f.ty, UINT | INT))
+}
+
+/// A private Result record can use narrower fields than the ABI pair.
+/// Its payload slot must preserve all bits of either variant.
+pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
+    if ok != err && !(matches!(ok, UINT | INT) && matches!(err, UINT | INT)) {
+        return Err("unsupported Rust Result payload types".into());
+    }
+    if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
+        return Ok(ty);
+    }
+    let ty = types::layout(
+        prog,
+        "<Rust Result>".into(),
+        vec![("value".into(), ok), ("error".into(), BOOL)],
+    )?;
+    prog.rust_results.insert(ty, (ok, err));
+    Ok(ty)
 }
 
 pub(super) fn signature_type(
@@ -53,16 +72,7 @@ pub(super) fn signature_type(
             if !matches!(inner, UINT | INT) || !matches!(err, UINT | INT) {
                 return Err("unsupported Rust Result representation".into());
             }
-            if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (inner, err)) {
-                return Ok(ty);
-            }
-            let ty = types::layout(
-                prog,
-                "<Rust Result>".into(),
-                vec![("value".into(), inner), ("error".into(), BOOL)],
-            )?;
-            prog.rust_results.insert(ty, (inner, err));
-            return Ok(ty);
+            return result_type(prog, inner, err);
         }
         c.eat(",");
         c.expect(">")?;
@@ -119,7 +129,8 @@ impl Parser<'_, '_> {
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));
-        Ok(self.aggregate(loc, ty, vec![(0, cast(value, ok)), (4, flag)]))
+        let width = self.prog.size_of(ok).ok_or("unsized Rust Result payload")?;
+        Ok(self.aggregate(loc, ty, vec![(0, cast(value, ok)), (width, flag)]))
     }
 
     pub(super) fn result_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
