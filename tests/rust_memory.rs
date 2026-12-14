@@ -2316,3 +2316,117 @@ fn c_callers_cannot_inherit_external_rust_slice_assumptions() {
         files.reverse();
     }
 }
+
+#[test]
+fn thumb_native_slice_variants() {
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        thumb_fixture_target("rust_slice_variants.rs", target, |level, src, image, report| {
+            let mut altered = src.to_owned();
+            for f in &report.funcs {
+                if f.status != Status::Proved {
+                    eprintln!("{}: {:?}", f.name, f.status);
+                }
+            }
+            let cases = [
+                ("prefix", "Some(&a[..n])", "Some(&a[n..])"),
+                ("suffix", "Ok(&a[n..])", "Ok(&a[..n])"),
+                ("inverse", "if flag", "if !flag"),
+                ("text", "s.get(i..)", "s.get(..i)"),
+                ("change", "a[0] ^= 17", "a[0] ^= 19"),
+                ("count", "None => 7", "None => 8"),
+                ("count_result", "Err(_) => 11", "Err(_) => 12"),
+                ("propagate", "as u32 ^ 5", "as u32 ^ 6"),
+                ("stack", "None => 13", "None => 14"),
+                ("fallback", "a.unwrap_or(other)", "a.unwrap_or(&other[..0])"),
+                ("recover", "a.unwrap_or(backup)", "a.unwrap_or(&backup[..0])"),
+                ("table_lookup", "bytes[0] & 3", "bytes[0] & 2"),
+                ("pass_optional", "    view\n", "    None\n"),
+            ];
+            for (name, old, new) in cases {
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{target} at {level} {name}");
+                assert!(
+                    f.assumes
+                        .iter()
+                        .any(|s| s.contains("null pointer") && s.contains("unspecified length")),
+                    "{f:?}"
+                );
+                assert!(altered.contains(old));
+                altered = altered.replace(old, new);
+            }
+            let p = cverif::rust::parse_text("variants.rs", &altered).unwrap();
+            let r = verify(&p, image, &Options::default());
+            for (name, _, _) in cases {
+                let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{target} at {level} {f:?}");
+            }
+            let p = cverif::rust::parse_text("variants.rs", src).unwrap();
+            for (secret, public) in [("view", false), ("*view", true)] {
+                let mut opts = Options::default();
+                opts.only.push("pass_optional".into());
+                opts.only.push("table_lookup".into());
+                opts.ct.funcs.push(("pass_optional".into(), vec![secret.into()]));
+                opts.ct.funcs.push(("table_lookup".into(), vec!["*key".into()]));
+                cverif::ct::validate(&p, &opts.ct).unwrap();
+                let r = verify(&p, image, &opts);
+                let pass = r.funcs.iter().find(|f| f.name == "pass_optional").unwrap();
+                assert_eq!(pass.status, Status::Proved, "{pass:?}");
+                assert_eq!(pass.constant_time.as_ref().unwrap().public_return, public, "{pass:?}");
+                let lookup = r.funcs.iter().find(|f| f.name == "table_lookup").unwrap();
+                assert!(matches!(lookup.status, Status::CtViolation(_)), "{lookup:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn absent_slice_variants_ignore_exactly_the_second_word() {
+    let none = "#[no_mangle] fn f()->Option<&'static [u8]> { None }";
+    for f in [
+        none.to_string(),
+        none.replace("Option<&'static [u8]> { None", "Result<&'static str,()> { Err(())"),
+        none.replace("Option<&'static [u8]> { None", "Result<(),&'static [u8]> { Ok(())"),
+    ] {
+        for code in [&[0, 0x20, 0x70, 0x47][..], &[0, 0x20, 7, 0x21, 0x70, 0x47]] {
+            assert_eq!(raw(&f, code), Status::Proved, "{f}");
+        }
+        assert!(matches!(raw(&f, &[1, 0x20, 0x70, 0x47]), Status::Mismatch(_)), "{f}");
+    }
+    let empty = "#[no_mangle] fn f(a:&[u8])->Option<&[u8]> { Some(&a[..0]) }";
+    assert_eq!(raw(empty, &[0, 0x21, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(
+        raw(empty, &[0, 0x20, 0, 0x21, 0x70, 0x47]),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(raw(empty, &[1, 0x21, 0x70, 0x47]), Status::Mismatch(_)));
+    // cmp r0, #0; bne return; adds r1, #1; bx lr
+    let pass = "#[no_mangle] fn f(a:Option<&[u8]>)->Option<&[u8]> { a }";
+    assert_eq!(raw(pass, &[0, 0x28, 0, 0xd1, 1, 0x31, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(
+        raw(pass, &[0, 0x28, 0, 0xd0, 1, 0x31, 0x70, 0x47]),
+        Status::Mismatch(_)
+    ));
+    // The high length bit may be set for None. Constraining it to
+    // isize::MAX on this path could wrongly prove this binary.
+    let zero = "#[no_mangle] fn f(a:Option<&[u8]>)->u32 { 0 }";
+    // cmp r0,#0; bne zero; lsrs r0,r1,#31; bx lr; zero: movs r0,#0; bx lr
+    let bad = &[0, 0x28, 1, 0xd1, 0xc8, 0x0f, 0x70, 0x47, 0, 0x20, 0x70, 0x47];
+    assert!(matches!(raw(zero, bad), Status::Mismatch(_)));
+}
+
+#[test]
+fn rejected_rust_slice_variant_layouts_and_null_payloads() {
+    let identity = &[0x70, 0x47];
+    for f in [
+        "#[no_mangle] extern \"C\" fn f(a:Option<&[u8]>)->Option<&[u8]>{a}",
+        "#[no_mangle] extern \"C\" fn f(a:Result<&str,()>)->Result<&str,()>{a}",
+        "#[no_mangle] fn f(a:Result<&str,u8>)->Result<&str,u8>{a}",
+        "#[no_mangle] fn f(a:Result<&[u8],u32>)->Result<&[u8],u32>{a}",
+        "#[no_mangle] fn f(a:Option<&[u16]>)->Option<&[u8]>{a}",
+        "#[no_mangle] fn f(a:Option<&[u8]>)->&[u8]{a.unwrap()}",
+        "#[no_mangle] unsafe fn f(p:*const u8)->Option<&'static [u8]>{Some(unsafe{core::slice::from_raw_parts(p,0)})}",
+    ] {
+        let status = raw(f, identity);
+        assert!(matches!(status, Status::Unsupported(_)), "{f}: {status:?}");
+    }
+}

@@ -54,7 +54,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && !tagged::unit(prog, inner)
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
-        && !memory::is_str(prog, inner)
+        && memory::slice_elem(prog, inner).is_none()
         && !wide::is_wide(prog, inner)
     {
         return Err("unsupported Rust Option payload".into());
@@ -101,6 +101,20 @@ impl<'a> Parser<'_, 'a> {
         option_type(self.prog, inner)
     }
 
+    /// A placeholder is never a Rust reference. Initialize both words
+    /// even though the inactive view is inaccessible to the source.
+    pub(super) fn absent_payload(&mut self, loc: Loc, inner: TypeId) -> Expr {
+        if let Some(elem) = memory::slice_elem(self.prog, inner) {
+            let data = expr(loc, self.prog.ptr_to(elem), EK::Const(0));
+            let len = expr(loc, UINT, EK::Const(0));
+            return self.aggregate(loc, inner, vec![(0, data), (4, len)]);
+        }
+        if self.names.types.is_wide(inner) {
+            return self.wide_constant(loc, inner, 0);
+        }
+        expr(loc, inner, EK::Const(0))
+    }
+
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
         if nonzero::base(inner).is_some() {
             let ty = option_type(self.prog, inner)?;
@@ -112,9 +126,7 @@ impl<'a> Parser<'_, 'a> {
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
         let value = match value {
             Some(value) => value,
-            None if memory::is_str(self.prog, inner) => self.string_data(loc, vec![], false)?,
-            None if self.names.types.is_wide(inner) => self.wide_constant(loc, inner, 0),
-            None => expr(loc, inner, EK::Const(0)),
+            None => self.absent_payload(loc, inner),
         };
         self.wrap_option(value, flag)
     }
@@ -325,10 +337,13 @@ impl<'a> Parser<'_, 'a> {
                 let fallback = match arg {
                     Some(v) => self.resolve(v, ty)?,
                     None if memory::is_str(self.prog, ty) => self.string_data(loc, vec![], false)?,
+                    None if memory::slice_elem(self.prog, ty).is_some() => {
+                        return Err("unsupported default slice address".into());
+                    }
                     None if self.names.types.is_wide(ty) => self.wide_constant(loc, ty, 0),
                     None => expr(loc, ty, EK::Const(0)),
                 };
-                if memory::is_str(self.prog, ty) || self.names.types.is_wide(ty) {
+                if memory::slice_elem(self.prog, ty).is_some() || self.names.types.is_wide(ty) {
                     let (init, fallback) = self.save("<fallback>", fallback);
                     let choice = expr(loc, ty, EK::Cond(Box::new(flag), Box::new(value), Box::new(fallback)));
                     then(init, choice)

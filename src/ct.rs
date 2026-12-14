@@ -520,7 +520,12 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             let Some((i, deref)) = param_ref(&names, p) else {
                 return Err(format!("--constant-time {name}: no parameter {p}"));
             };
-            if deref && !prog.is_ptr(f.ty.params[i]) && crate::rust::slice_max_len(prog, f.ty.params[i]).is_none() {
+            let ty = f.ty.params[i];
+            if deref
+                && !prog.is_ptr(ty)
+                && crate::rust::slice_max_len(prog, ty).is_none()
+                && crate::rust::tagged::slice_variant(prog, ty).is_none()
+            {
                 return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
             }
         }
@@ -1454,7 +1459,8 @@ impl Spec {
             // The symbols of the value as the source sees it, and of the words that carry it
             // (named by their position when there are several).
             let ty = f.ty.params.get(i).copied().unwrap_or(0);
-            let slice = crate::rust::slice_max_len(prog, ty).is_some();
+            let slice = crate::rust::slice_max_len(prog, ty).is_some()
+                || crate::rust::tagged::slice_variant(prog, ty).is_some();
             let mut leaves: Vec<T> = Vec::new();
             let w = words.get(i).map_or(&[][..], |w| &w[..]);
             if slice && (mark.pointee || mark.value) && w.len() != 2 {

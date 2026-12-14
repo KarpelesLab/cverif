@@ -54,10 +54,35 @@ pub(super) fn project(p: &Program, slot: Expr, ty: TypeId) -> Expr {
     }
 }
 
-fn payload_type(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeId> {
+fn slice_result(p: &Program, ok: TypeId, err: TypeId) -> Option<(TypeId, bool)> {
+    if unit(p, err) && memory::slice_elem(p, ok).is_some() {
+        Some((ok, false))
+    } else if unit(p, ok) && memory::slice_elem(p, err).is_some() {
+        Some((err, true))
+    } else {
+        None
+    }
+}
+
+/// The logical record holds a view and its tag. In the native ABI only
+/// the two words of the view travel across the call. The boolean says
+/// which logical tag carries a view (Some or Err is set, Ok is clear).
+pub(crate) fn slice_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
+    if let Some(inner) = option::payload(p, ty) {
+        return memory::slice_elem(p, inner).map(|_| (inner, true));
+    }
+    let &(ok, err) = p.rust_results.get(&ty)?;
+    slice_result(p, ok, err)
+}
+
+fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
     if c.peek() == "(" {
         c.group("(")?.done()?;
         Ok(VOID)
+    } else if c.peek() == "&" {
+        let ty = c.ty(prog, names, module)?;
+        memory::slice_elem(prog, ty).ok_or("unsupported Rust borrowed variant payload")?;
+        Ok(ty)
     } else {
         c.scalar_type(names, module)
     }
@@ -125,7 +150,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
-    if ok != err && !(word_or_unit(prog, ok) && word_or_unit(prog, err)) {
+    if ok != err && !(word_or_unit(prog, ok) && word_or_unit(prog, err)) && slice_result(prog, ok, err).is_none() {
         return Err("unsupported Rust Result payload types".into());
     }
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
@@ -168,16 +193,16 @@ pub(super) fn signature_type(
             return Err(format!("expected an unshadowed native Rust {name}"));
         }
         c.expect("<")?;
-        let inner = payload_type(c, names, module)?;
+        let inner = payload_type(c, prog, names, module)?;
         if c_abi && (name != "Option" || nonzero::base(inner).is_none()) {
             return Err("unsupported Rust variant in C calling convention".into());
         }
         if name == "Result" {
             c.expect(",")?;
-            let err = payload_type(c, names, module)?;
+            let err = payload_type(c, prog, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if !word_or_unit(prog, inner) || !word_or_unit(prog, err) {
+            if (!word_or_unit(prog, inner) || !word_or_unit(prog, err)) && slice_result(prog, inner, err).is_none() {
                 return Err("unsupported Rust Result representation".into());
             }
             return result_type(prog, inner, err);
@@ -185,7 +210,7 @@ pub(super) fn signature_type(
         c.eat(",");
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
-        if !pair(prog, ty) && !tag_only(prog, ty) && !nonzero::niche(prog, ty) {
+        if !pair(prog, ty) && !tag_only(prog, ty) && !nonzero::niche(prog, ty) && slice_variant(prog, ty).is_none() {
             return Err("unsupported Rust Option calling convention".into());
         }
         return Ok(ty);
@@ -253,7 +278,7 @@ impl Parser<'_, '_> {
         }
         let width = self.prog.size_of(slot).ok_or("unsized Rust Result payload")?;
         let stored = if unit(self.prog, value.ty) {
-            block_expr::sequence(value, expr(loc, slot, EK::Const(0)))
+            block_expr::sequence(value, self.absent_payload(loc, slot))
         } else {
             cast(value, slot)
         };
@@ -279,6 +304,11 @@ impl Parser<'_, '_> {
             ("unwrap_or_default", None) if self.prog.is_arith(ok) => {
                 let fallback = expr(loc, ok, EK::Const(0));
                 self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, fallback])
+            }
+            ("unwrap_or", Some(fallback)) if memory::slice_elem(self.prog, ok).is_some() => {
+                let v = self.resolve(fallback, ok)?;
+                let (init, fallback) = self.save("<fallback>", v);
+                block_expr::sequence(init, self.branch(loc, passed, payload, fallback)?)
             }
             ("unwrap_or", Some(fallback)) => {
                 let v = self.resolve(fallback, ok)?;

@@ -82,6 +82,7 @@ pub(crate) struct Assumptions {
     pub native_abi: bool,
     pub slice_abi: bool,
     pub slice_return_abi: bool,
+    pub slice_variant_abi: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -996,8 +997,18 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .chain([&ty.ret])
                     .map(scalar)
                     .any(|t| t != BOOL && prog.bits(t) < 32),
-            slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
-            slice_return_abi: !c_abi && memory::slice_elem(prog, ty.ret).is_some(),
+            slice_abi: ty
+                .params
+                .iter()
+                .any(|&t| memory::slice_elem(prog, t).is_some() || tagged::slice_variant(prog, t).is_some()),
+            slice_return_abi: !c_abi
+                && (memory::slice_elem(prog, ty.ret).is_some() || tagged::slice_variant(prog, ty.ret).is_some()),
+            slice_variant_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .any(|&t| tagged::slice_variant(prog, t).is_some()),
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,
             native_record_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| tagged::copy_record(prog, t)),

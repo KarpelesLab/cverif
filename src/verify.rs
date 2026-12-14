@@ -8287,10 +8287,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     // Check both words, including the observable pointer
                     // of an empty subslice. There is no hidden result slot.
-                    let ptr = cx.read_bytes(ctx, v, 4);
-                    let addr = ctx.tm.add_const(v, 4);
-                    let len = cx.read_bytes(ctx, addr, 4);
-                    prove_eq(ctx, len, m.regs[1], "Rust slice return length")?;
+                    let (ptr, len, active) = cx.slice_result_words(ctx, v, ret_ty);
+                    let expected = active.map_or(len, |has_view| ctx.tm.ite(has_view, len, m.regs[1]));
+                    prove_eq(ctx, expected, m.regs[1], "Rust slice return length")?;
                     // An unlocated literal has a private source address.
                     // Compare the actual bytes at the binary's address for
                     // a whole, nonempty literal. Subslice pointers remain
@@ -10490,7 +10489,11 @@ fn verify_attempt(
             .filter(|(i, _)| Some(*i) != dropped)
             .flat_map(|(_, &t)| match crate::rust::tagged::native_numeric_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
-                None => [Some(crate::rust::unwrap_transparent(prog, t)), None],
+                None => {
+                    let physical = crate::rust::tagged::slice_variant(prog, t)
+                        .map_or_else(|| crate::rust::unwrap_transparent(prog, t), |(view, _)| view);
+                    [Some(physical), None]
+                }
             })
             .flatten();
     let mut classes = Vec::new();
@@ -10748,6 +10751,13 @@ fn verify_attempt(
                 let hi = ctx.tm.trunc(words[1], 32 - split);
                 words[0] = ctx.tm.concat(hi, lo);
                 words.pop();
+            }
+            if let Some((_, set)) = crate::rust::tagged::slice_variant(prog, ty) {
+                // The third word is private to the source model. The
+                // actual caller only supplies the data pointer and length.
+                let live = ctx.tm.nonzero(words[0]);
+                let flag = if set { live } else { ctx.tm.not(live) };
+                words.push(ctx.tm.zext(flag, 32));
             }
             let pair = crate::rust::tagged::pair(prog, ty);
             if pair || crate::rust::tagged::tag_only(prog, ty) {
@@ -11707,9 +11717,12 @@ fn verify_attempt(
     }
     if ctx.rust.slice_abi {
         out.report.assumes.push(
-            "Rust slice arguments use a non-null data pointer followed by a 32-bit length, span at most isize::MAX bytes and have a non-wrapping one-past address, including with the C ABI"
+            "Present Rust slice arguments use a non-null data pointer followed by a 32-bit length, span at most isize::MAX bytes and have a non-wrapping one-past address, including with the C ABI"
                 .into(),
         );
+    }
+    if ctx.rust.slice_variant_abi {
+        out.report.assumes.push("Rust native Option and unit Result slice or str variants use a null pointer for the absent view, with an unspecified length".into());
     }
     if ctx.rust.slice_return_abi {
         out.report.assumes.push(

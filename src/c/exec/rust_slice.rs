@@ -43,35 +43,66 @@ impl CExec<'_> {
     /// External Rust references are non-null even for empty slices.
     /// The one-past address must stay representable, so a valid suffix
     /// can never acquire the null encoding of a missing reference.
-    pub(super) fn assume_slice_input(&mut self, ctx: &mut Ctx, view: T, stride: u32) -> R<()> {
+    pub(super) fn assume_slice_input(&mut self, ctx: &mut Ctx, view: T, stride: u32, optional: bool) -> R<()> {
         let data = self.read(ctx, view, 4);
         let addr = ctx.tm.add_const(view, 4);
         let len = self.read(ctx, addr, 4);
         let limit = ctx.tm.konst(32, u64::from(i32::MAX as u32 / stride) + 1);
         let fits = ctx.tm.ult(len, limit);
-        ctx.assume(fits)?;
         let nonnull = ctx.tm.nonzero(data);
-        ctx.assume(nonnull)?;
         let bytes = ctx.tm.scale(len, stride.into());
         let end = ctx.tm.add(data, bytes);
         let nowrap = ctx.tm.ule(data, end);
+        if optional {
+            // With no payload the length word is completely unspecified.
+            let absent = ctx.tm.not(nonnull);
+            let valid = ctx.tm.and(fits, nowrap);
+            let valid = ctx.tm.or(absent, valid);
+            return ctx.assume(valid);
+        }
+        ctx.assume(fits)?;
+        ctx.assume(nonnull)?;
         ctx.assume(nowrap)
+    }
+
+    /// Convert the private logical tag to the ABI's non-null data word.
+    /// A missing view has no observable length.
+    pub(crate) fn slice_result_words(&mut self, ctx: &mut Ctx, view: T, ty: TypeId) -> (T, T, Option<T>) {
+        let data = self.read(ctx, view, 4);
+        let address = ctx.tm.add_const(view, 4);
+        let len = self.read(ctx, address, 4);
+        let Some((_, set)) = crate::rust::tagged::slice_variant(self.prog(), ty) else {
+            return (data, len, None);
+        };
+        let addr = ctx.tm.add_const(view, 8);
+        let tag = self.read(ctx, addr, 1);
+        let flag = ctx.tm.nonzero(tag);
+        let active = if set { flag } else { ctx.tm.not(flag) };
+        let null = ctx.tm.konst(32, 0);
+        (ctx.tm.ite(active, data, null), len, Some(active))
     }
 
     /// A returned view may refer into a caller's array. The callee's
     /// own local array dies on return, even if it was passed by value.
-    pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, max: u32) -> R<()> {
-        let data = self.read(ctx, view, 4);
+    pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, ty: TypeId, max: u32) -> R<()> {
+        let (data, len, active) = self.slice_result_words(ctx, view, ty);
         let frame = self.frames.last().expect("an activation");
         if ctx.address_bases(data).into_iter().any(|base| {
             frame.locals.contains(&base) || self.local_shapes.contains_key(&base) && !self.objs.contains_key(&base)
         }) {
             return self.unsupported("returned Rust slice refers to expired local storage", e);
         }
-        let address = ctx.tm.add_const(view, 4);
-        let len = self.read(ctx, address, 4);
         let limit = ctx.tm.konst(32, u64::from(max));
-        let fits = ctx.tm.ule(len, limit);
+        let mut fits = ctx.tm.ule(len, limit);
+        if let Some(live) = active {
+            let nonnull = ctx.tm.nonzero(data);
+            let represented = ctx.tm.eq(nonnull, live);
+            if !ctx.implied(represented) {
+                return self.unsupported("active Rust slice variant may have a null pointer", e);
+            }
+            let absent = ctx.tm.not(live);
+            fits = ctx.tm.or(absent, fits);
+        }
         if !ctx.implied(fits) {
             return self.unsupported("returned Rust slice may exceed isize::MAX bytes", e);
         }

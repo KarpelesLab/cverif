@@ -12032,6 +12032,7 @@ impl<'a> CExec<'a> {
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.slice_abi |= a.slice_abi;
             ctx.rust.slice_return_abi |= a.slice_return_abi;
+            ctx.rust.slice_variant_abi |= a.slice_variant_abi;
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
@@ -12095,11 +12096,11 @@ impl<'a> CExec<'a> {
                 self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
                 // Only restrict external Rust inputs. Slice construction and
                 // subslicing inside the source retain their own obligations.
-                if self.frames.is_empty()
-                    && p.rust.get(&fid).is_some_and(|a| a.slice_abi)
-                    && let Some(stride) = crate::rust::slice_stride(p, ty)
-                {
-                    self.assume_slice_input(ctx, locals[i], stride)?;
+                if self.frames.is_empty() && p.rust.get(&fid).is_some_and(|a| a.slice_abi) {
+                    let variant = crate::rust::tagged::slice_variant(p, ty);
+                    if let Some(stride) = crate::rust::slice_stride(p, variant.map_or(ty, |(view, _)| view)) {
+                        self.assume_slice_input(ctx, locals[i], stride, variant.is_some())?;
+                    }
                 }
                 continue;
             }
@@ -13094,8 +13095,9 @@ impl<'a> CExec<'a> {
                     // The result outlives the locals: copy it to a temporary.
                     let v = self.eval(ctx, e)?;
                     self.resumed()?;
-                    if let Some(max) = crate::rust::slice_max_len(p, ret_ty) {
-                        self.check_slice_return(ctx, e, v, max)?;
+                    let view = crate::rust::tagged::slice_variant(p, ret_ty).map_or(ret_ty, |(t, _)| t);
+                    if let Some(max) = crate::rust::slice_max_len(p, view) {
+                        self.check_slice_return(ctx, e, v, ret_ty, max)?;
                     }
                     let t = self.temp(ctx, "ret");
                     self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));

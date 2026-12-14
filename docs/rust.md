@@ -403,6 +403,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   slice pointer and length as secret. Use `--constant-time 'f:*buf'` to
   mark the elements as secret. The check considers both result registers
   when deciding whether the returned value is public.
+- Native Rust can pass or return a borrowed slice or string in an
+  `Option` or in a `Result` whose other variant is unit. For example,
+  `Option<&mut [u32]>`, `Result<&str, ()>` and `Result<(), &[u8]>` use
+  two words. A null pointer denotes the absent view. Its length word
+  is unspecified and may contain any value. A present view must have a
+  non-null pointer even when empty, and its length is checked. An error
+  value carrying data, such as `Result<&[u8], u32>`, requires a different
+  layout and remains unsupported.
 - An array passed by value under the C ABI uses AAPCS aggregate layout.
   Under the native Rust ABI an array up to four bytes uses one integer
   word, even for `[f32; 1]` on a hard-float target. Larger array results
