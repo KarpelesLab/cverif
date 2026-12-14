@@ -13072,6 +13072,9 @@ fn verify_naked(
         Err(why) => return unsupported(out, format!("naked function: {why}")),
     };
     let read = |a: u32, n: u32| image.read(a, n).map(<[u8]>::to_vec);
+    // A Rust sym operand names one particular function. Other units
+    // may define local symbols of the same name at different addresses.
+    let unresolved = std::cell::Cell::new(false);
     let sym_is = |name: &str, add: i64, v: u32| {
         let mut cands: Vec<u32> = image
             .symbols
@@ -13086,6 +13089,14 @@ fn verify_naked(
                 .filter(|(_, n)| *n == name)
                 .flat_map(|(&a, _)| [a & !1, a | 1]),
         );
+        if prog.rust.contains_key(&fid)
+            && cands
+                .first()
+                .is_none_or(|&first| cands.iter().any(|&a| a & !1 != first & !1))
+        {
+            unresolved.set(true);
+            return false;
+        }
         cands.iter().any(|&c| c.wrapping_add(add as u32) == v)
     };
     let first = env.asm_target;
@@ -13099,7 +13110,11 @@ fn verify_naked(
     let end = sym.addr + sym.size;
     let mut why = String::new();
     for t in [first, other] {
-        match match_identity(&stmts, t, sym.addr, end, &read, &sym_is) {
+        let matched = match_identity(&stmts, t, sym.addr, end, &read, &sym_is);
+        if unresolved.get() {
+            return unsupported(out, "Rust naked assembly: missing or ambiguous symbol".into());
+        }
+        match matched {
             Ok(id) => {
                 out.report.status = Status::Proved;
                 out.report.paths = 1;

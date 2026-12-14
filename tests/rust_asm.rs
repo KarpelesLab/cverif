@@ -188,12 +188,18 @@ fn naked_symbol_branch_uses_exported_name() {
     "#;
     let code = &[0, 0xe0, 0, 0xbf, 0x70, 0x47, 0x70, 0x47];
     let image = Image::from_raw(code, 0x1000, "00001000 T f\n00001004 T first\n00001006 T other\n").unwrap();
-    let check = |source: &str| {
+    let verify_image = |source: &str, image: &Image| {
         let p = cverif::rust::parse_text("asm.rs", source).unwrap();
-        let r = verify(&p, &image, &Default::default());
+        let r = verify(&p, image, &Default::default());
         r.funcs.into_iter().find(|f| f.name == "f").unwrap().status
     };
+    let check = |src: &str| verify_image(src, &image);
     assert_eq!(check(source), Status::Proved);
+    for symbols in ["00001004 t first\n00001006 T first", "00001004 T other"] {
+        let ambiguous = Image::from_raw(code, 0x1000, &format!("00001000 T f\n{symbols}\n")).unwrap();
+        let status = verify_image(source, &ambiguous);
+        assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+    }
     let p = cverif::rust::parse_text("asm.rs", source).unwrap();
     assert!(p.file_asm.iter().any(|(_, text)| text.contains("b first")));
     assert!(matches!(
