@@ -498,7 +498,9 @@ fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
     attr.next()?
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b)))
+        // Some crates deliberately export a diagnostic sentence so the
+        // linker names the problem if two versions occur in one image.
+        .filter(|s| !s.trim().is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$:- ".contains(&b)))
         .ok_or_else(|| "unsupported Rust symbol name".into())
 }
 
@@ -510,6 +512,10 @@ impl<'a> Export<'a> {
             attr = wrapped;
         }
         let key = attr.next()?;
+        if key == "rustfmt" && attr.eat("::") {
+            attr.expect("skip")?;
+            return attr.done();
+        }
         if attr.peek() == "::" {
             return Err(format!("unsupported attribute path '{key}::...'"));
         }
@@ -550,9 +556,10 @@ impl<'a> Export<'a> {
                 attr.done()?;
             }
             "no_std" | "no_main" if inner => {}
-            "inline" | "cold" | "must_use" | "allow" | "deny" | "warn" | "forbid" | "doc" | "link_section" | "used" => {
-            }
+            "inline" | "cold" | "must_use" | "allow" | "expect" | "deny" | "warn" | "forbid" | "doc"
+            | "link_section" | "used" | "deprecated" => {}
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
+            "non_exhaustive" => attr.done()?,
             "repr" => {
                 let mut args = attr.group("(")?;
                 attr.done()?;

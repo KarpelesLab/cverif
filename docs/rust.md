@@ -223,6 +223,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   `#[export_name = "mix"]` or `#[unsafe(export_name = "mix")]`, use the
   exported symbol `mix` in `--only`, `--constant-time` and the other options.
   Direct calls in Rust still use the source identifier.
+  Literal linker names can include spaces, hyphens and colons, including
+  diagnostic names used to detect duplicate crates. Escaped names remain
+  unsupported.
 - Ordinary non-generic free functions use `crate_name::module::function`
   in the report and on the command line, for example
   `--only mix::fold --constant-time mix::fold:x`. The crate name comes from
