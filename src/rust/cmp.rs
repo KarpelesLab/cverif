@@ -5,7 +5,11 @@ use super::*;
 
 impl<'a> Parser<'_, 'a> {
     pub(super) fn ordered_scalar(&self, ty: TypeId) -> bool {
-        integer(ty) || matches!(ty, BOOL | RUST_CHAR) || self.names.types.is_wide(ty)
+        integer(ty)
+            || matches!(ty, BOOL | RUST_CHAR)
+            || self.names.types.is_wide(ty)
+            || nonzero::base(ty).is_some()
+            || nonzero::niche(self.prog, ty)
     }
 
     /// Evaluate the operands in order before comparing any of them. This
@@ -14,7 +18,7 @@ impl<'a> Parser<'_, 'a> {
         let y = self.parse_expr(&mut args, 1, depth + 1)?;
         let (x, y) = self.unify(x, y, INFER)?;
         if !self.ordered_scalar(x.ty) {
-            return Err("expected a typed Rust integer, bool or char for Ord".into());
+            return Err("expected a supported, typed Rust Ord operand".into());
         }
         let (first, x) = self.save("<Ord receiver>", x);
         let (second, y) = self.save("<Ord operand>", y);
@@ -43,14 +47,15 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn cmp_item(&mut self, item: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let method = item.strip_prefix("cmp::").ok_or("expected Rust cmp item")?;
         let method = method.strip_prefix("Ord::").unwrap_or(method);
-        let mut args_type = None;
-        if c.eat("<") {
-            if !c.eat("_") {
-                args_type = Some(c.scalar_type(&self.names, self.module)?);
-            }
+        let args_type = if c.peek() == "<" && c.t.get(1).is_some_and(|t| t.text == "_") {
+            c.expect("<")?;
+            c.expect("_")?;
             c.eat(",");
             c.expect(">")?;
-        }
+            None
+        } else {
+            c.type_argument(self.prog, &self.names, self.module, false)?
+        };
         let mut args = c.group("(")?;
         let mut receiver = self.parse_expr(&mut args, 1, depth + 1)?;
         if let Some(ty) = args_type {

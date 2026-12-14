@@ -3582,3 +3582,76 @@ fn nonzero_array_inputs_only_exclude_zero_for_bare_elements() {
         }
     }
 }
+
+#[test]
+fn rustc_nonzero_ord() {
+    let src = r#"#![no_std]
+        use core::num::{NonZeroU32 as U,NonZeroI32 as I,NonZero};
+        use core::cmp::{min,max};
+        #[unsafe(no_mangle)] pub fn minimum(a:U,b:U)->U{a.min(b)}
+        #[unsafe(no_mangle)] pub fn maximum(a:I,b:I)->I{a.max(b)}
+        #[unsafe(no_mangle)] pub fn minimum_i(a:I,b:I)->I{min(a,b)}
+        #[unsafe(no_mangle)] pub fn maximum_u(a:U,b:U)->U{max(a,b)}
+        #[unsafe(no_mangle)] pub fn explicit(a:I,b:I)->I{min::<NonZero<i32>>(a,b)}
+        #[unsafe(no_mangle)] pub fn lower(a:Option<U>,b:Option<U>)->Option<U>{a.min(b)}
+        #[unsafe(no_mangle)] pub fn higher(a:Option<U>,b:Option<U>)->Option<U>{max(a,b)}
+        #[unsafe(no_mangle)] pub fn lower_i(a:Option<I>,b:Option<I>)->Option<I>{a.min(b)}
+        #[unsafe(no_mangle)] pub fn higher_i(a:Option<I>,b:Option<I>)->Option<I>{a.max(b)}
+        #[unsafe(no_mangle)] pub fn qualified(a:Option<I>,b:Option<I>)->Option<I>{max::<Option<NonZero<i32>>>(a,b)}
+        #[unsafe(no_mangle)] pub fn qualified_alias(a:Option<I>,b:Option<I>)->Option<I>{core::cmp::Ord::min(a,b)}
+        #[unsafe(no_mangle)] pub fn clamped(x:U)->U{x.clamp(U::MIN,U::new(20).unwrap())}
+        #[unsafe(no_mangle)] pub fn range(x:I)->I{x.clamp(I::new(-7).unwrap(),I::new(13).unwrap())}
+        #[unsafe(no_mangle)] pub fn clamped_opt(x:Option<I>)->Option<I>{x.clamp(None,Some(I::new(-5).unwrap()))}
+        #[unsafe(no_mangle)] pub fn bounded(x:Option<U>,y:U)->Option<U>{x.clamp(None,Some(y))}
+        #[unsafe(no_mangle)] pub fn tied(x:Option<I>,p:&mut u32)->Option<I>{x.min({*p=7;None})}
+        #[unsafe(no_mangle)] pub fn generated(a:i32,b:i32)->Option<I>{NonZero::new(a).max(NonZero::new(b))}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-ord", src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, src), src);
+        for (name, old, replacement) in [
+            ("minimum", ".min", ".max"),
+            ("maximum", ".max", ".min"),
+            ("minimum_i", "min(a,b)", "max(a,b)"),
+            ("maximum_u", "max(a,b)", "min(a,b)"),
+            ("explicit", "min::", "max::"),
+            ("lower", ".min", ".max"),
+            ("higher", "max(a,b)", "min(a,b)"),
+            ("lower_i", ".min", ".max"),
+            ("higher_i", ".max", ".min"),
+            ("qualified", "max::", "min::"),
+            ("qualified_alias", "Ord::min", "Ord::max"),
+            ("clamped", "new(20)", "new(21)"),
+            ("range", "new(-7)", "new(-9)"),
+            ("clamped_opt", "new(-5)", "new(-8)"),
+            ("bounded", "Some(y)", "Some(U::MAX)"),
+            ("tied", "*p=7", "*p=9"),
+            ("generated", ".max", ".min"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn nonzero_ord_checks_bounds_and_trait_resolution() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |body| {
+        let src = format!("use core::num::NonZeroI32 as I; {body}");
+        check(&id, &src).funcs.remove(0).status
+    };
+    assert_eq!(
+        run("#[no_mangle] fn f(x:Option<I>)->Option<I>{x.max(None)}"),
+        Status::Proved
+    );
+    for body in [
+        "#[no_mangle] fn f(x:I)->I{x.clamp(I::MAX,I::MIN)}",
+        "#[no_mangle] fn f(x:Option<I>)->Option<I>{x.clamp(Some(I::MIN),None)}",
+        "use another::Ord; #[no_mangle] fn f(x:Option<I>)->Option<I>{x.max(None)}",
+        "trait Other {fn min(self,rhs:I)->I;} #[no_mangle] fn f(x:I)->I{x.min(I::MAX)}",
+    ] {
+        assert!(matches!(run(body), Status::Unsupported(_)), "{body}");
+    }
+}

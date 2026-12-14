@@ -572,7 +572,8 @@ requirements.
   and shifts likewise require proof when enabled. The optional
   [panic check](#checking-panic-paths) can compare failures in aborting builds.
   Unwinding remains unsupported.
-- Integers, booleans and characters support `min`, `max` and `clamp`.
+- Integers, booleans, characters, supported `NonZero` types and their
+  `Option` forms support `min`, `max` and `clamp`.
   This includes `core::cmp::min`, `core::cmp::max` and explicit
   `core::cmp::Ord` calls. Both bounds are evaluated in order. Reversed
   bounds in `clamp` are a panic, even when the result is unused.
