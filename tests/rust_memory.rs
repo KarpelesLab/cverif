@@ -2753,11 +2753,9 @@ mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
-#[test]
-fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
-    thumb_fixture("rust_slice_copy.rs", |level, src, _, report| {
-        let names = ["octets", "words", "trunc", "slide", "by_pointer", "mark"];
-        for name in names {
+fn thumb_memory_helpers(file: &str, names: &[&str], mut test: impl FnMut(&str, &str, &Image, &Report)) {
+    thumb_fixture(file, |level, src, _, report| {
+        for &name in names {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(&f.status, Status::Unsupported(why) if why.contains("mem")),
@@ -2765,23 +2763,32 @@ fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
             );
         }
         if let Some(why) = toolchain::arm_link_missing() {
-            eprintln!("skipping linked Rust copy test: {why}");
+            eprintln!("skipping linked Rust memory test: {why}");
             return;
         }
-        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_slice_copy.o");
+        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file).with_extension("o");
         let image = Image::from_elf(&minilib::read(&obj)).unwrap();
-        let check = |src: &str, image: &Image| {
-            let p = cverif::rust::parse_text("copies.rs", src).unwrap();
-            verify(&p, image, &Options::default())
-        };
-        let r = check(src, &image);
+        let r = memory_report(src, &image);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
         }
-        assert!(r.funcs.iter().any(|f| f.name.contains("memcpy")));
-        for name in names {
+        for &name in names {
             assert!(r.funcs.iter().any(|f| f.name == name));
         }
+        test(level, src, &image, &r);
+    });
+}
+
+fn memory_report(src: &str, image: &Image) -> Report {
+    let p = cverif::rust::parse_text("memory.rs", src).unwrap();
+    verify(&p, image, &Options::default())
+}
+
+#[test]
+fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
+    let names = ["octets", "words", "trunc", "slide", "by_pointer", "mark"];
+    thumb_memory_helpers("rust_slice_copy.rs", &names, |level, src, image, r| {
+        assert!(r.funcs.iter().any(|f| f.name.contains("memcpy")));
         let altered = src
             .replace(
                 "dst.copy_from_slice(&src[..dst.len()]);",
@@ -2789,7 +2796,7 @@ fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
             )
             .replace("copy_within(1.., 0)", "copy_within(2.., 0)")
             .replace("dst[0] = 0x5a", "dst[0] = 0x5b");
-        let wrong = check(&altered, &image);
+        let wrong = memory_report(&altered, image);
         for name in ["trunc", "slide", "mark"] {
             let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
@@ -2808,10 +2815,70 @@ fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
             .unwrap();
         let i = (addr - seg.addr) as usize;
         seg.data[i..i + 2].copy_from_slice(&[0x70, 0x47]);
-        let r = check(src, &broken);
+        let r = memory_report(src, &broken);
         let f = r.funcs.iter().find(|f| f.name == "octets").unwrap();
         assert_ne!(f.status, Status::Proved, "{level}: {f:?}");
     });
+}
+
+#[test]
+fn thumb_dynamic_slice_fills_need_a_verified_memory_helper() {
+    let names = ["paint", "clear", "ones", "quarters", "wide", "raw_bytes", "marker"];
+    thumb_memory_helpers("rust_slice_fill.rs", &names, |level, src, image, r| {
+        assert!(r.funcs.iter().any(|f| f.name.contains("memset")));
+        let p = cverif::rust::parse_text("fills.rs", src).unwrap();
+        let mut opts = Options::default();
+        for (name, secret) in [("paint", "x"), ("clear", "dst")] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec![secret.into()]));
+        }
+        cverif::ct::validate(&p, &opts.ct).unwrap();
+        let checked = verify(&p, image, &opts);
+        let paint = checked.funcs.iter().find(|f| f.name == "paint").unwrap();
+        assert_eq!(paint.status, Status::Proved, "{level}: {paint:?}");
+        assert_eq!(paint.constant_time.as_ref().unwrap().claim, "proved");
+        let clear = checked.funcs.iter().find(|f| f.name == "clear").unwrap();
+        assert!(matches!(clear.status, Status::CtViolation(_)), "{level}: {clear:?}");
+        let altered = src
+            .replace("dst.fill(x)", "dst.fill(x ^ 1)")
+            .replace("dst.fill(0)", "dst.fill(!0)")
+            .replace("dst.fill(0xffff)", "dst.fill(0x2121)")
+            .replace("dst.fill(0x41414141)", "dst.fill(0x40404040)")
+            .replace("write_bytes(x,", "write_bytes(x ^ 4,")
+            .replace("return dst[0]", "return 41");
+        let wrong = memory_report(&altered, image);
+        for name in names {
+            let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
+        }
+    });
+}
+
+#[test]
+fn rust_dynamic_fill_checks_all_element_bytes_and_the_byte_count() {
+    let ret = &[0x70, 0x47];
+    for (ty, value) in [
+        ("u16", "0x0123"),
+        ("u32", "0x00010000"),
+        ("u64", "0x0001000000000000"),
+        ("u128", "0x01000000000000000000000000000000"),
+        ("u128", "0x00000000010000000000000000000000"),
+    ] {
+        let src = format!("#[no_mangle] fn f(dst:&mut [{ty}]){{ dst.fill({value}); }}");
+        let status = raw(&src, ret);
+        assert!(
+            matches!(&status, Status::Unsupported(why) if why.contains("repeated byte")),
+            "{src}: {status:?}"
+        );
+    }
+    let src = "#[no_mangle] unsafe fn f(dst:*mut u32,n:usize){
+        unsafe {core::ptr::write_bytes(dst,0,n);}
+    }";
+    let status = raw(src, ret);
+    assert!(
+        matches!(&status, Status::Unsupported(why) if why.contains("wrap")),
+        "{status:?}"
+    );
 }
 
 #[test]

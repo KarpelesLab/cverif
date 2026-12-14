@@ -214,29 +214,66 @@ impl CExec<'_> {
                 return Err(Stop::Unsupported("Rust copy ranges may overlap".into()));
             }
         }
-        self.range_in_object(ctx, dst, n)?;
         self.range_in_object(ctx, src, n)?;
-        // The compiler can elide an empty copy. Keep timing checks on the
-        // original path so a branch on the length remains observable.
+        let routine = if allow_overlap { "memmove" } else { "memcpy" };
+        self.rust_mem_event(ctx, routine, dst, src, n)
+    }
+
+    fn rust_fill_event(&mut self, ctx: &mut Ctx, dst: T, count: T, stride: u32, words: &[T]) -> R<()> {
+        // The library writes a repeated byte. Prove this for the entire
+        // Rust value, including both halves of a wide integer. write_bytes
+        // already supplies a single byte regardless of its pointer type.
+        let byte = ctx.tm.trunc(words[0], 8);
+        for &word in words {
+            for i in (0..ctx.tm.width(word)).step_by(8) {
+                let part = ctx.tm.extract(word, i, 8);
+                let same = ctx.tm.eq(byte, part);
+                if !ctx.implied(same) {
+                    return Err(Stop::Unsupported(
+                        "Rust fill needs a repeated byte or a small bounded length".into(),
+                    ));
+                }
+            }
+        }
+        let limit = ctx.tm.konst(32, u64::from(i32::MAX as u32 / stride));
+        let fits = ctx.tm.ule(count, limit);
+        let n = ctx.tm.scale(count, u64::from(stride));
+        let end = ctx.tm.add(dst, n);
+        let nowrap = ctx.tm.ule(dst, end);
+        if !ctx.implied(fits) || !ctx.implied(nowrap) {
+            return Err(Stop::Unsupported("Rust fill byte range may wrap".into()));
+        }
+        let value = ctx.tm.zext(byte, 32);
+        self.rust_mem_event(ctx, "memset", dst, value, n)
+    }
+
+    fn rust_mem_event(&mut self, ctx: &mut Ctx, routine: &str, dst: T, arg: T, n: T) -> R<()> {
+        self.range_in_object(ctx, dst, n)?;
+        // The compiler can elide an empty operation. Keep timing checks on
+        // the original path so a branch on the length remains observable.
+        let zero = ctx.tm.konst(32, 0);
+        let empty = ctx.tm.eq(n, zero);
         if self.search_split && ctx.branch(empty)? {
             return Ok(());
         }
-        let routine = if allow_overlap { "memmove" } else { "memcpy" };
         self.pending_library = true;
         self.pending_fp = Default::default();
         self.pending_fp.groups = vec![(1, None); 3];
         self.pending_masks.clear();
+        if routine == "memset" {
+            self.pending_masks.push((1, 0xff));
+        }
         if ctx.region(dst).is_some() {
             self.pending_range = Some((dst, Some(n)));
         } else {
             self.pending_world = Some((dst, n));
         }
-        self.event(ctx, routine, vec![(dst, false), (src, false), (n, false)], None, false);
-        let ev = self.events.last_mut().expect("Rust copy event");
+        self.event(ctx, routine, vec![(dst, false), (arg, false), (n, false)], None, false);
+        let ev = self.events.last_mut().expect("Rust memory event");
         if ev.name != routine {
-            return Err(Stop::Unsupported("aliased Rust copy helper".into()));
+            return Err(Stop::Unsupported("aliased Rust memory helper".into()));
         }
-        ev.rust_copy = true;
+        ev.rust_memory = true;
         Ok(())
     }
 
@@ -352,7 +389,10 @@ impl CExec<'_> {
             ("fill", &[(lo, _), (mid, _), (top, _)]) if stride == 16 => {
                 // event_arg snapshots an aligned 16-byte record as one
                 // doubleword and two words before any destination write.
-                let bytes = byte_count(ctx, len, stride)?;
+                let Some(bytes) = inline_bytes(ctx, len, stride)? else {
+                    self.rust_fill_event(ctx, base, len, stride, &[lo, mid, top])?;
+                    return Ok(ctx.tm.konst(32, 0));
+                };
                 let hi = ctx.tm.concat(top, mid);
                 for i in (0..bytes).step_by(16) {
                     let a = ctx.tm.add_const(base, u64::from(i));
@@ -362,7 +402,10 @@ impl CExec<'_> {
                 }
             }
             ("fill" | "write_bytes", &[(value, _)]) if stride <= 8 || method == "write_bytes" => {
-                let bytes = byte_count(ctx, len, stride)?;
+                let Some(bytes) = inline_bytes(ctx, len, stride)? else {
+                    self.rust_fill_event(ctx, base, len, stride, &[value])?;
+                    return Ok(ctx.tm.konst(32, 0));
+                };
                 if method == "write_bytes" || stride == 1 || ctx.tm.as_const(value) == Some(0) {
                     let byte = ctx.tm.trunc(value, 8);
                     self.inline_mem.push((self.events.len(), "memset", u64::from(bytes)));

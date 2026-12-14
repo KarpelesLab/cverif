@@ -8291,7 +8291,7 @@ impl<'a> CExec<'a> {
                         range: None,
                         fill: None,
                         library: false,
-                        rust_copy: false,
+                        rust_memory: false,
                         ret_at: None,
                         ub_len: ctx.ub.len(),
                     });
@@ -8351,7 +8351,7 @@ impl<'a> CExec<'a> {
                 range: None,
                 fill: None,
                 library: false,
-                rust_copy: false,
+                rust_memory: false,
                 ret_at: None,
                 ub_len: ctx.ub.len(),
             });
@@ -10933,7 +10933,7 @@ impl<'a> CExec<'a> {
             range: range.filter(|_| !keeps_world),
             fill: fill.filter(|_| !keeps_world),
             library: std::mem::take(&mut self.pending_library),
-            rust_copy: false,
+            rust_memory: false,
             ret_at: None,
             ub_len: ctx.ub.len(),
         });

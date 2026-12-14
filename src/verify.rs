@@ -7858,8 +7858,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ));
                 }
                 // A Rust intrinsic is a memory effect. Even a matching
-                // plain memcpy/memmove call needs an actual contract.
-                if ev.rust_copy {
+                // plain memcpy, memmove or memset call needs a contract.
+                if ev.rust_memory {
                     if !library_verified(job, &entry) {
                         return Err(no_code(&entry));
                     }
@@ -8326,8 +8326,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 if let Some(ev) = cx.events.get(k) {
                     bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
-                    if ev.rust_copy {
-                        return Err(Stop::Unsupported("Rust copy needs a matching memory helper".into()));
+                    if ev.rust_memory {
+                        return Err(Stop::Unsupported(
+                            "Rust operation needs a matching memory helper".into(),
+                        ));
                     }
                     return Err(Stop::Mismatch(format!("binary returns without {}", doing(ev)), None));
                 }

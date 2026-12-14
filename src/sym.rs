@@ -4432,8 +4432,8 @@ pub struct Event {
     /// The source gave the call a meaning of the C library (its value, what it writes, that
     /// it does not return): the binary's call rests on the code it reaches doing that.
     pub library: bool,
-    /// A Rust copy operation checked through a linked memory helper.
-    pub(crate) rust_copy: bool,
+    /// A Rust copy or fill checked through a linked memory helper.
+    pub(crate) rust_memory: bool,
     /// The value returned is a pointer into the bytes an argument points to: (the argument,
     /// the offset `o`), `ret` being that argument plus `o` (see `CExec::searched_at`).  The
     /// binary's value is the argument it passed plus `o`.

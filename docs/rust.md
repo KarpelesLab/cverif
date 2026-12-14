@@ -541,7 +541,7 @@ requirements.
   in `r0`. This convention is an explicit assumption. References and
   aligned raw pointer reads and writes use the same 16-byte layout,
   including in compound assignments. Arrays and slices of these types
-  support indexing, copies and bounded swap, fill and reverse operations.
+  support indexing, copies, fills and bounded swap and reverse operations.
   Passing a 128-bit integer by value
   under the C ABI, unaligned or volatile pointer methods, and conversion
   to or from floating point remain unsupported.
@@ -823,14 +823,18 @@ requirements.
   `let header = buf.get(..4)?;` returns `None` if fewer than four elements
   are available. An inclusive upper bound of `usize::MAX` also gives
   `None`. Each endpoint is evaluated once, in source order.
-  Swaps, fills and reversals need provable bounds and small lengths.
+  Swaps and reversals need provable bounds and small lengths.
   Short copies are checked byte by byte. For longer or variable-length
   `copy_from_slice`, `clone_from_slice` and `copy_within` operations,
   the verifier can compare the source and destination addresses and byte
   count with a linked `memcpy` or `memmove` call, including the Arm runtime
   equivalents. The byte ranges must fit without wrapping and `memcpy`
-  requires proof of non-overlap. The helper's code must pass its contract
-  for the caller to be proved. An unresolved helper stays unsupported.
+  requires proof of non-overlap. Long fills and `write_bytes` can use
+  `memset`, `__aeabi_memset` or `__aeabi_memclr` and their aligned variants.
+  For `fill`, each byte of the element must be identical, including all
+  16 bytes of a `u128`. Other fills still need a short bounded length.
+  The helper's code must pass its contract for the caller to be proved.
+  An unresolved helper stays unsupported.
   Array and iterator methods tolerate unrelated local traits with known
   method names, including simple local supertraits. An attribute like
   `#[inline]` or a macro inside a method body leaves the declared method
