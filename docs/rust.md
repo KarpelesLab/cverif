@@ -659,9 +659,12 @@ requirements.
   Copies, swaps, fills and reversals need provable bounds and small lengths.
   A call to a runtime helper also needs a model or the helper's code.
   Array and iterator methods tolerate unrelated local traits with known
-  method names. A competing name anywhere in a chain or a trait whose
-  methods cannot be determined, including an unresolved import, can
-  still make the call unsupported. Imports and incomplete trait
+  method names, including simple local supertraits. An attribute like
+  `#[inline]` or a macro inside a method body leaves the declared method
+  names intact. An unexpanded macro in place of a trait item can add
+  methods and prevents this check. A competing name anywhere in a chain
+  or a trait whose methods cannot be determined, including an unresolved
+  import, can still make the call unsupported. Imports and incomplete trait
   declarations in other modules do not by themselves affect lookup.
   An unparsed trait whose scope is unknown still blocks the call.
 - A directly constructed local guard of a known-layout struct can have

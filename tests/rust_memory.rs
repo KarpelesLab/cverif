@@ -448,6 +448,11 @@ fn user_traits_can_shadow_array_methods() {
         "use external::core::ptr::read_volatile;",
         "use crate::other as core; use core::ptr::read_volatile;",
         "trait T: AnotherTrait { fn other(&self); }",
+        "mod m { pub trait A: Unknown {} } trait T: m::A {}",
+        "mod m { pub trait A: B {} pub trait B: A {} } trait T: m::A {}",
+        "trait T { #[cfg(maybe)] fn other(&self); }",
+        "trait T { unknown!(); }",
+        "trait T: Copy { #[inline] fn len(self) -> usize { 99 } }",
         "trait T { fn r#len(self) -> usize; }",
         "trait T { fn len(self) -> usize { 99 } }",
         "fn ignored() { trait T { fn len(self) -> usize; } }",
@@ -462,6 +467,9 @@ fn user_traits_can_shadow_array_methods() {
         "use core::mem as m; use m::size_of;",
         "trait T { fn other(&self) -> usize; }",
         "trait T<X> { fn other(&self) -> X; }",
+        "trait T: Copy { #[inline] fn other(&self) { assert!(true); } }",
+        "mod m { pub trait A: B {} pub trait B: Copy {} } trait T: m::A {}",
+        "use core::{hash::Hash,fmt::Debug}; trait T: Clone + Copy + Hash + Debug {}",
     ] {
         let source = format!("{prefix} {f}");
         assert_eq!(raw(&source, code), Status::Proved, "{prefix}");

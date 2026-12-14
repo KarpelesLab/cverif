@@ -34,15 +34,18 @@ impl Tokens<'_, '_> {
 
 // Only the trait's own items are collected. Supertraits with arguments,
 // lifetime bounds or where clauses require additional substitutions.
-fn simple_supertraits(mut head: Cursor<'_>) -> Result<()> {
+fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<String>> {
     head.expect(":")?;
+    let mut traits = Vec::new();
     loop {
-        head.ident()?;
+        let mut path = head.ident()?.to_owned();
         while head.eat("::") {
-            head.ident()?;
+            path = modules::join(&path, head.ident()?);
         }
+        traits.push(path);
         if !head.eat("+") || head.t.is_empty() {
-            return head.done();
+            head.done()?;
+            return Ok(traits);
         }
     }
 }
@@ -93,7 +96,7 @@ fn members<'a>(
 pub(super) struct Trait<'d, 'a> {
     declaration: &'d Decl<'a>,
     params: Vec<generic::Param<'a>>,
-    unresolved: bool,
+    supertraits: Option<Vec<String>>,
 }
 
 pub(super) type Traits<'d, 'a> = HashMap<String, Trait<'d, 'a>>;
@@ -122,7 +125,13 @@ pub(super) fn traits<'d, 'a>(decls: &'d [Decl<'a>]) -> Result<Traits<'d, 'a>> {
         // method or associated item. Keep its names and omit its definitions.
         let item = Trait {
             declaration: d,
-            unresolved: !head.t.is_empty() && (!params.is_empty() || simple_supertraits(head).is_err()),
+            supertraits: if head.t.is_empty() {
+                Some(Vec::new())
+            } else if params.is_empty() {
+                simple_supertraits(head).ok()
+            } else {
+                None
+            },
             params,
         };
         if traits.insert(path.clone(), item).is_some() {
@@ -225,7 +234,7 @@ pub(super) fn implementations<'d, 'a>(
         };
         if let Some((path, source, raw)) = &interface {
             item.declaration = Some(source.declaration);
-            item.unresolved = source.unresolved;
+            item.unresolved = source.supertraits.is_none();
             let Some(args) = trait_args(names, &d.module, raw, &item.bindings) else {
                 // An unresolved argument can hide a competing impl.
                 // Reserve its candidates without installing any bodies.
@@ -270,6 +279,86 @@ fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result
     Ok(())
 }
 
+// An item macro may introduce arbitrary methods, while a macro in a
+// default method's body cannot change the trait's declarations. Accept
+// inert attributes and keep unresolved cfgs or item macros conservative.
+fn declared_members(d: &Decl<'_>) -> Result<()> {
+    let mut body = d.body.ok_or("missing trait body")?;
+    while !body.t.is_empty() {
+        let attr = body.attributes(&d.module, &mut String::new())?;
+        let (head, _) = body.item()?;
+        if attr.unsupported.is_some() || head.t.iter().any(|t| matches!(t.text, "#" | "!")) {
+            return Err("unknown Rust trait members".into());
+        }
+    }
+    Ok(())
+}
+
+// Local declarations contribute all their method names to builtin_shadows.
+// Follow their supertraits too, since an unresolved ancestor could add a
+// competing method. Recognize prelude names only if they remain unaliased.
+fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashSet<String> {
+    let mut known = HashSet::new();
+    let mut waiting = Vec::new();
+    'item: for (path, item) in traits {
+        let Some(parents) = &item.supertraits else { continue };
+        let d = item.declaration;
+        if d.export.unsupported.is_some() || declared_members(d).is_err() {
+            continue;
+        }
+        let mut local = Vec::new();
+        for spelling in parents {
+            let Ok(parent) = names.resolve(&d.module, spelling) else {
+                continue 'item;
+            };
+            if traits.contains_key(&parent) {
+                local.push(parent);
+                continue;
+            }
+            let prelude = matches!(
+                spelling.as_str(),
+                "Clone"
+                    | "Copy"
+                    | "Default"
+                    | "Eq"
+                    | "PartialEq"
+                    | "Ord"
+                    | "PartialOrd"
+                    | "Sized"
+                    | "Send"
+                    | "Sync"
+                    | "Unpin"
+            ) && parent == modules::join(&d.module, spelling);
+            if !prelude && !names.standard_trait(&parent) {
+                continue 'item;
+            }
+        }
+        if local.is_empty() {
+            known.insert(path.clone());
+        } else {
+            waiting.push((path, local));
+        }
+    }
+    // Each round resolves one more level of local supertraits. Cycles and
+    // excessive nesting stay incomplete.
+    for _ in 0..64 {
+        let mut ready = Vec::new();
+        waiting.retain(|(path, parents)| {
+            if parents.iter().all(|t| known.contains(t)) {
+                ready.push((*path).clone());
+                false
+            } else {
+                true
+            }
+        });
+        if ready.is_empty() {
+            break;
+        }
+        known.extend(ready);
+    }
+    known
+}
+
 /// Count all trait declarations and record the modules where supertraits,
 /// attributes or unexpanded macros can introduce additional methods.
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
@@ -277,6 +366,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
     let mut incomplete = HashSet::new();
     let mut methods = Vec::new();
     let traits = traits(&krate.decls)?;
+    let complete = complete_traits(&krate.names, &traits);
     let mut shadowed_drop = false;
     for d in &krate.decls {
         let mut head = d.head;
@@ -286,11 +376,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if is_trait {
             declared += 1;
             let path = modules::join(&d.module, head.peek());
-            if traits.get(&path).is_none_or(|item| item.unresolved)
-                || d.head.t.iter().any(|t| t.text == ":")
-                || d.export.unsupported.is_some()
-                || body.t.iter().any(|t| matches!(t.text, "#" | "!"))
-            {
+            if !complete.contains(&path) {
                 incomplete.insert(d.module.clone());
             }
         }

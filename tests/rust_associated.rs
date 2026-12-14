@@ -156,18 +156,19 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         return;
     }
     let src = r#"#![no_std]
+        use core::{fmt::Debug,hash::Hash};
         mod hidden { pub trait Sealed {} }
-        pub trait Codec: Copy + hidden::Sealed {
+        pub trait Codec: Copy + Debug + Hash + hidden::Sealed {
             fn read(x:u32) -> u32;
-            #[inline(never)] fn read_next(x:u32)->u32 { Self::read(x).wrapping_add(1) }
+            #[inline(never)] fn read_next(x:&u32)->u32 { Self::read(x.to_le()).wrapping_add(1) }
         }
-        #[derive(Clone, Copy)] pub enum Big {}
+        #[derive(Clone, Copy, Debug, Hash)] pub enum Big {}
         impl hidden::Sealed for Big {}
         impl Codec for Big {
             #[inline(never)] fn read(x:u32)->u32 { x ^ 85 }
         }
         type BE = Big;
-        #[unsafe(no_mangle)] pub extern "C" fn check_big(x:u32)->u32 { BE::read_next(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn check_big(x:&u32)->u32 { BE::read_next(x) }
         #[repr(C)] pub struct Sample(pub u32);
         #[repr(C)] pub struct Pair<T>(pub T,pub T);
         pub trait Get<T> {
