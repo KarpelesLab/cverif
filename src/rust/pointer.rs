@@ -13,9 +13,8 @@ fn sequence<const N: usize>(steps: [Expr; N], mut result: Expr) -> Expr {
 
 impl Parser<'_, '_> {
     pub(super) fn memory_path<'a>(&self, spelling: &str, path: &'a str) -> Option<&'a str> {
-        if let Some(item) = self.names.core_path(path) {
-            return (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::"))
-                .then_some(item);
+        if let Some(item) = self.names.memory_item(path) {
+            return Some(item);
         }
         let item = match spelling {
             "size_of" => "mem::size_of",

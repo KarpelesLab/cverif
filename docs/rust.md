@@ -775,8 +775,10 @@ requirements.
   including mixed-language calls. Rust borrows also disable C type-based
   alias assumptions. Mutable slice parameters have the separate entry
   requirement described above.
-- Operations resolved through `core::ptr`, `core::slice` and `core::mem`
-  assume those paths refer to the standard core library. These include
+- Operations resolved through `core::ptr`, `core::slice`, `core::mem` or
+  their `std` re-exports assume those paths refer to the standard core
+  library. A local declaration, import or dependency that shadows the
+  root prevents this lookup. These operations include
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts. The verifier
   recognizes the unshadowed prelude names `size_of`, `align_of`,

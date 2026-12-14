@@ -11776,7 +11776,7 @@ fn verify_attempt(
     if ctx.rust.core_paths {
         out.report
             .assumes
-            .push("Rust core paths refer to the standard core library".into());
+            .push("Rust core paths and std re-exports refer to the standard core library".into());
     }
     if ctx.rust.native_record_abi {
         out.report.assumes.push(

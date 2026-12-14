@@ -700,6 +700,21 @@ fn core_memory_paths_and_aliases() {
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
             assert!(f.assumes.iter().any(|s| s.contains("standard core library")), "{name}");
         }
+        // The std re-exports and a no_std crate explicitly aliasing
+        // core as std must have the same semantics on this image.
+        let std = src.replace("core::", "std::");
+        for source in [
+            std.clone(),
+            std.replace("#![no_std]", "#![no_std] extern crate core as std;"),
+        ] {
+            let p = cverif::rust::parse_text("rust_core_memory.rs", &source).unwrap();
+            let reexported = verify(&p, image, &Options::default());
+            assert_eq!(reexported.funcs.len(), report.funcs.len());
+            for f in &reexported.funcs {
+                assert_eq!(f.status, Status::Proved, "{} at {level}", f.name);
+                assert!(f.assumes.iter().any(|s| s.contains("std re-exports")), "{}", f.name);
+            }
+        }
         let altered = src
             .replace("x ^ 0x12", "x ^ 0x13")
             .replace("a[i]", "a[i] ^ 1")
@@ -757,6 +772,30 @@ fn do_not_interpret_shadowed_core_paths_as_intrinsics() {
     ] {
         let status = raw(&src, code);
         assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    }
+}
+
+#[test]
+fn std_memory_reexports_require_unshadowed_paths() {
+    let pair = "#[repr(C)] struct Pair { a:u8, b:u32 }";
+    let code = &[4, 0x20, 0x70, 0x47];
+    for value in [
+        "std::mem::offset_of!(Pair,b)",
+        "std::mem::size_of::<u32>()",
+        "unsafe { std::mem::transmute::<f32,usize>(f32::from_bits(4)) }",
+        "unsafe { *std::ptr::from_ref(&x) as usize }",
+        "unsafe { std::slice::from_raw_parts(&x as *const u32,1)[0] as usize }",
+    ] {
+        let src = format!("{pair} #[no_mangle] fn f()->usize {{ let x = 4u32; {value} }}");
+        assert_eq!(raw(&src, code), Status::Proved, "{src}");
+        for wrong in [
+            format!("mod std {{}} {src}"),
+            format!("extern crate other as std; {src}"),
+            format!("use other as std; {src}"),
+            src.replace("std::", "external::std::"),
+        ] {
+            assert!(matches!(raw(&wrong, code), Status::Unsupported(_)), "{wrong}");
+        }
     }
 }
 

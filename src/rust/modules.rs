@@ -340,6 +340,13 @@ impl Names {
         )
     }
 
+    /// std re-exports these core modules. Accept either root only when
+    /// it has no competing local declaration, import or dependency.
+    pub(super) fn memory_item<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let item = self.standard_item(path)?;
+        matches!(item.split("::").next()?, "mem" | "ptr" | "slice").then_some(item)
+    }
+
     pub(super) fn cmp_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         let item = self.standard_item(path)?;
         matches!(
@@ -373,7 +380,7 @@ impl Names {
                     return false;
                 }
                 !matches!(
-                    self.core_path(&path),
+                    self.core_path(&path).or_else(|| self.memory_item(&path)),
                     Some(
                         "ptr"
                             | "num"
