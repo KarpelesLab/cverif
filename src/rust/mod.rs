@@ -789,15 +789,15 @@ pub(crate) fn parse_unit(
         items: Vec::new(),
         external: HashMap::new(),
     };
-    // Array methods like `len` are reached via unsizing and autoref.
-    // A trait in scope can provide a closer match, including from a named import.
-    let array_traits = tokens.iter().flatten().any(|t| matches!(t.text, "trait" | "use"));
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
         if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
             return Err(format!("ambiguous Rust module '{}'", source.module));
         }
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    // Array methods like `len` are reached via unsizing and autoref.
+    // A trait in scope can provide a closer match, including from a named import.
+    let array_traits = tokens.iter().flatten().any(|t| t.text == "trait") || krate.names.may_import_trait();
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
@@ -859,7 +859,7 @@ pub(crate) fn parse_unit(
                 unchecked: false,
                 core_paths: false,
                 overflow_checks: opts.overflow_checks,
-                array_traits,
+                array_traits: array_traits || body.t.iter().any(|t| t.text == "use"),
                 prog,
             };
             parser.block(body, true, 0).and_then(|tree| {

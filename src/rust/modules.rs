@@ -26,6 +26,7 @@ pub(super) struct Names {
     // A name there can still shadow a standard prelude item.
     pub option_shadows: HashSet<String>,
     pub core_shadowed: bool,
+    anonymous_import: bool,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name
@@ -70,7 +71,7 @@ impl Names {
     /// A leading core path may be relative to the current module in our
     /// resolver. Only strip such a prefix when it is a known local module.
     /// Never recognize an arbitrary external path by its suffix.
-    pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+    fn core_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.core_shadowed {
             return None;
         }
@@ -83,7 +84,64 @@ impl Names {
             }
             item
         };
+        Some(item)
+    }
+
+    pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let item = self.core_path(path)?;
         (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::")).then_some(item)
+    }
+
+    /// Keep the check for possible trait imports except for named modules
+    /// and functions known to be in the standard core library. In particular
+    /// a path under core::ptr could itself name a trait (e.g. Pointee).
+    pub(super) fn may_import_trait(&self) -> bool {
+        self.anonymous_import
+            || self.aliases.keys().any(|name| {
+                let Ok(path) = self.resolve("", name) else { return true };
+                !matches!(
+                    self.core_path(&path),
+                    Some(
+                        "ptr"
+                            | "slice"
+                            | "mem"
+                            | "mem::size_of"
+                            | "mem::size_of_val"
+                            | "mem::align_of"
+                            | "mem::align_of_val"
+                            | "mem::swap"
+                            | "mem::replace"
+                            | "slice::from_raw_parts"
+                            | "slice::from_raw_parts_mut"
+                            | "ptr::read"
+                            | "ptr::read_unaligned"
+                            | "ptr::read_volatile"
+                            | "ptr::write"
+                            | "ptr::write_unaligned"
+                            | "ptr::write_volatile"
+                            | "ptr::copy"
+                            | "ptr::copy_nonoverlapping"
+                            | "ptr::write_bytes"
+                            | "ptr::swap"
+                            | "ptr::swap_nonoverlapping"
+                            | "ptr::replace"
+                            | "ptr::from_ref"
+                            | "ptr::from_mut"
+                            | "ptr::null"
+                            | "ptr::null_mut"
+                            | "ptr::eq"
+                            | "ptr::addr_eq"
+                            | "ptr::with_exposed_provenance"
+                            | "ptr::with_exposed_provenance_mut"
+                            | "ptr::without_provenance"
+                            | "ptr::without_provenance_mut"
+                    )
+                )
+            })
+    }
+
+    pub(super) fn has_imports(&self) -> bool {
+        self.anonymous_import || !self.aliases.is_empty()
     }
 
     pub(super) fn primitive_name<'a>(&'a self, module: &str, name: &'a str) -> Option<&'a str> {
@@ -208,6 +266,7 @@ impl Names {
         };
         let local = if c.eat("as") { c.ident()? } else { leaf };
         if local == "_" {
+            self.anonymous_import = true;
             return Ok(());
         }
         if primitive(local).is_some() {

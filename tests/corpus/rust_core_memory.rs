@@ -84,3 +84,22 @@ pub fn from_ref(x: &u32) -> u32 {
     let p = core::ptr::from_ref(x);
     unsafe { p.read() }
 }
+
+#[unsafe(no_mangle)]
+pub fn imported_slice(a: &[u32], i: usize) -> u32 {
+    if i < a.len() { a[i] } else { 7 }
+}
+
+#[unsafe(no_mangle)]
+pub fn imported_array(a: &[u32; 3]) -> u32 {
+    let mut x = 1u32;
+    for item in a.iter().copied() {
+        x ^= item;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn imported_writer(p: *mut u32, value: u32) {
+    unsafe { p.write_volatile(value) }
+}

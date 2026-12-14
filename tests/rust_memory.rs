@@ -308,8 +308,18 @@ fn user_traits_can_shadow_array_methods() {
     let source =
         format!("trait T {{ fn len(self) -> usize; }} impl T for &[u16; 4] {{ fn len(self) -> usize {{ 19 }} }} {f}");
     assert!(matches!(raw(&source, code), Status::Unsupported(_)));
-    let source = format!("use crate::traits::T; {f}");
-    assert!(matches!(raw(&source, code), Status::Unsupported(_)));
+    for prefix in [
+        "use crate::traits::T;",
+        "use crate::traits::T as _;",
+        "use core::ptr::{read_volatile, Unknown};",
+        "use external::core::ptr::read_volatile;",
+        "use crate::other as core; use core::ptr::read_volatile;",
+    ] {
+        let source = format!("{prefix} {f}");
+        assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{prefix}");
+    }
+    let source = format!("use core::mem as m; use m::size_of; {f}");
+    assert_eq!(raw(&source, code), Status::Proved);
 }
 
 #[test]
@@ -443,6 +453,9 @@ fn core_memory_paths_and_aliases() {
     thumb_fixture("rust_core_memory.rs", |level, src, image, report| {
         for name in [
             "via_alias",
+            "imported_slice",
+            "imported_array",
+            "imported_writer",
             "addressed",
             "via_slice",
             "via_mut_slice",

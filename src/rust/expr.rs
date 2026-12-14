@@ -416,12 +416,11 @@ impl<'a> Parser<'_, 'a> {
         if let Some(elem) = self.prog.pointee(ty) {
             // The shared representation erases *const versus *mut. A method
             // available on only one of them may resolve to a trait on the other.
-            if self.array_traits
-                && (name.starts_with("write")
-                    || name.starts_with("copy_from")
-                    || matches!(name, "cast_mut" | "cast_const" | "swap" | "replace"))
+            if name.starts_with("write")
+                || name.starts_with("copy_from")
+                || matches!(name, "cast_mut" | "cast_const" | "swap" | "replace")
             {
-                return Err(format!("possible trait method '{name}'"));
+                self.check_memory_method(name)?;
             }
             if matches!(
                 name,

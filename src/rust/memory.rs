@@ -499,10 +499,16 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.builtin(format!("__builtin_rust.slice.{name}"), VOID, values))
     }
 
-    pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn check_memory_method(&mut self, name: &str) -> Result<()> {
         if self.array_traits {
             return Err(format!("possible trait method '{name}'"));
         }
+        self.core_paths |= self.names.has_imports();
+        Ok(())
+    }
+
+    pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        self.check_memory_method(name)?;
         if matches!(name, "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
             return self.lookup(x, name, args, depth);
         }

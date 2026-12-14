@@ -112,8 +112,8 @@ impl<'a> Parser<'_, 'a> {
         }
         let copied = take_method(&mut src, "copied");
         let iter = take_method(&mut src, "iter") || take_method(&mut src, "iter_mut");
-        if iter && self.array_traits {
-            return Err("possible trait method in Rust iterator".into());
+        if iter {
+            self.check_memory_method("iter")?;
         }
         if !iter && (copied || enumerate) {
             return Err("expected iter() or iter_mut()".into());
