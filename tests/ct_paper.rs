@@ -208,8 +208,9 @@ const CLANG: Cc = Cc {
 };
 
 impl Cc {
-    fn compile(&self, cpu: &str, level: &str) -> Result<PathBuf, String> {
-        let obj = tmp(&format!("ct_paper-{}-{cpu}{level}.o", self.name));
+    fn compile(&self, cpu: &str, level: &str, tag: &str) -> Result<PathBuf, String> {
+        // The compiled and unmarked tests can use the same flags concurrently.
+        let obj = tmp(&format!("ct_paper-{tag}-{}-{cpu}{level}.o", self.name));
         run(Command::new(self.bin)
             .args(self.target)
             .args(["-mthumb", &format!("-mcpu={cpu}"), "-mfloat-abi=soft", level, "-g"])
@@ -357,7 +358,7 @@ fn compiled(cc: Cc, cpu: &str) {
     let measured = cc.measured();
     let mut bad = Vec::new();
     for &level in cc.levels {
-        let obj = cc.compile(cpu, level).unwrap();
+        let obj = cc.compile(cpu, level, "compiled").unwrap();
         let r = verify_obj(&obj, cpu, &[]);
         let leaks = expected_leaks(cc.name, cpu, level);
         let mut found = Vec::new();
@@ -456,7 +457,7 @@ fn unmarked(cc: Cc, cpu: &str) {
     }
     let mut bad = Vec::new();
     for level in ["-O0", "-Os"] {
-        let obj = cc.compile(cpu, level).unwrap();
+        let obj = cc.compile(cpu, level, "unmarked").unwrap();
         let marked = verify_with(&obj, cpu, &[], Marks::Helpers);
         let plain = verify_with(&obj, cpu, &[], Marks::Unmarked);
         let mut checked = Vec::new();
