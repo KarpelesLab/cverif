@@ -8285,11 +8285,21 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if let Some(v) = ret
                     && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, ret_ty)
                 {
-                    for (i, field) in fields.iter().enumerate() {
+                    // Under AAPCS-VFP each register bank starts at zero.
+                    // In particular (u32, f32) and (f32, u32) both use
+                    // r0 for the integer and s0 for the float.
+                    let mut core = m.regs.iter();
+                    let mut vfp = m.fregs.iter();
+                    for field in fields {
                         let addr = ctx.tm.add_const(v, u64::from(field.offset));
                         let bits = p.bits(field.ty);
                         let value = cx.read_bytes(ctx, addr, bits / 8);
-                        let got = ctx.tm.trunc(m.regs[i], bits);
+                        let regs = if job.hard && p.is_float(field.ty) {
+                            &mut vfp
+                        } else {
+                            &mut core
+                        };
+                        let got = ctx.tm.trunc(*regs.next().unwrap(), bits);
                         prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
@@ -10439,7 +10449,7 @@ fn verify_attempt(
     // A clone can omit a parameter, leaving the others where the calling
     // convention puts them without it. The source's omitted value is free.
     let dropped = opts.dropped.map(|d| d as usize);
-    // A native integer pair passes as two independent scalar arguments.
+    // A native numeric pair passes as two independent scalar arguments.
     // Classify each separately so a doubleword can require alignment even
     // inside a pair, and the two fields can straddle registers and stack.
     let physical =
@@ -10447,7 +10457,7 @@ fn verify_attempt(
             .iter()
             .enumerate()
             .filter(|(i, _)| Some(*i) != dropped)
-            .flat_map(|(_, &t)| match crate::rust::tagged::native_integer_pair(prog, fid, t) {
+            .flat_map(|(_, &t)| match crate::rust::tagged::native_numeric_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
                 None => [Some(crate::rust::unwrap_transparent(prog, t)), None],
             })
@@ -10620,7 +10630,7 @@ fn verify_attempt(
             continue;
         }
         let Some(mut locs) = places.next() else { break };
-        let fields = crate::rust::tagged::native_integer_pair(prog, fid, ty);
+        let fields = crate::rust::tagged::native_numeric_pair(prog, fid, ty);
         if fields.is_some() {
             locs.extend(places.next().unwrap());
         }
@@ -11576,6 +11586,14 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field".into());
+    }
+    if ctx.rust.float_pair_abi {
+        let registers = if hard {
+            "separate core and VFP registers"
+        } else {
+            "r0 and r1"
+        };
+        out.report.assumes.push(format!("Rust native pairs with floats pass separate scalar arguments in field order. Results use {registers} or an 8-byte aligned private buffer via r0 when either field is 64 bits"));
     }
     if ctx.rust.narrow_abi {
         out.report

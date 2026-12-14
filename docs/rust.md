@@ -338,6 +338,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   states the assumed convention. On soft-float targets rustc may emit
   calls to runtime helpers. Verifying those calls requires linked code
   and a proof of its contract.
+- Native tuples and `#[repr(C)]` structs can also pair a float with
+  another float or an integer. The fields arrive as separate scalar
+  arguments. If either field is 64 bits, the result uses the same
+  16-byte buffer as integer pairs, even for `(f64, f64)` under AAPCS-VFP.
+  Smaller results use `r0` and `r1` in field order under base AAPCS.
+  Under AAPCS-VFP, two `f32` fields return in `s0` and `s1`. Both
+  `(f32, u32)` and `(u32, f32)` return their float in `s0` and their
+  integer in `r0`.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
@@ -379,7 +387,7 @@ access, `sym` and `clobber_abi` remain unsupported.
   nested wrappers and other transparent field types remain unsupported
   by value.
 - For `repr(C)` structs passed by value under the native ABI, the
-  integer pair convention above applies to two fields. Structs with
+  pair conventions above apply to two numeric fields. Structs with
   one or at least three integer fields use the same storage convention
   as native arrays, with the struct's own size and alignment. Returns
   compare every field and ignore padding. Native tuples of at least three

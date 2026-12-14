@@ -2150,3 +2150,123 @@ fn a_trait_on_the_reference_can_override_the_number() {
         assert!(matches!(report.funcs[0].status, Status::Unsupported(_)), "{prefix}");
     }
 }
+
+#[test]
+fn rustc_native_float_pairs() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct Pair(pub f32,pub f32);
+        #[repr(C)] pub struct Vec2(pub f64,pub f64);
+        #[unsafe(no_mangle)] pub fn ff(v:(f32,f32))->(f32,f32){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn dd(v:(f64,f64))->(f64,f64){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn fi(v:(f32,i32))->(i32,f32){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn ifi(v:(i8,f32))->(f32,i8){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn fu(v:(f32,u16))->(u16,f32){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn fd(v:(f32,f64))->(f64,f32){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn df(v:(f64,f32))->(f32,f64){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn di(v:(i64,f64))->(f64,i64){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn sd(v:Vec2)->Vec2{Vec2(v.1,-v.0)}
+        #[unsafe(no_mangle)] pub fn sf(v:Pair)->Pair{Pair(-v.1,v.0)}
+        #[repr(C)] pub struct Mix {pub value:f32,pub tag:u8}
+        #[repr(C)] pub struct Other {pub tag:i16,pub value:f64}
+        #[unsafe(no_mangle)] pub fn blank(a:f32,b:f32)->(f32,f32){(a,b)}
+        #[unsafe(no_mangle)] pub fn marked(a:Mix)->Mix{Mix{value:-a.value,tag:a.tag^3}}
+        #[unsafe(no_mangle)] pub fn other(a:Other)->Other{Other{value:-a.value,tag:a.tag^5}}
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:u32,x:(f32,u16),y:(f64,u8))->u32{a^b^c^d^x.0.to_bits()^(x.1 as u32)^(y.1 as u32)^(y.0.to_bits() as u32)}
+        #[unsafe(no_mangle)] pub fn gap(a:f32,b:(f64,f32))->(f32,f32){(b.1,a)}
+        #[unsafe(no_mangle)] pub fn stacked(_a:f64,_b:f64,_c:f64,_d:f64,_e:f64,_f:f64,_g:f64,a:f32,b:(f32,f32))->u32{a.to_bits()^b.0.to_bits()^b.1.to_bits()}
+        #[unsafe(no_mangle)] pub fn mark(a:u8,b:f32)->(u8,f32){(a,b)}
+        #[unsafe(no_mangle)] pub fn reverse(a:u32,b:f32)->(f32,u32){(b,a)}
+        #[unsafe(no_mangle)] pub fn read(v:(f32,f32))->u32{v.0.to_bits()^v.1.to_bits()}
+        #[unsafe(no_mangle)] pub fn old(p:&mut Pair,v:Pair)->Pair{let r=Pair(p.0,p.1);*p=v;r}
+        #[unsafe(no_mangle)] pub fn comb(v:(i16,i32),w:(f64,u8))->(i16,f32){(v.0^(w.1 as i16),f32::from_bits((w.0.to_bits() as u32)^(v.1 as u32)))}
+        #[unsafe(no_mangle)] pub fn leak(v:(f32,u8),p:&[u8;4])->u8{p[(v.0.to_bits()&3) as usize]}
+        #[unsafe(no_mangle)] pub fn signed(a:(f32,i16))->i32{a.1 as i32}
+        #[unsafe(no_mangle)] pub extern "C" fn c_vec(v:Vec2)->Vec2{Vec2(v.1,v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_pair(v:Pair)->Pair{Pair(v.1,v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_mix(v:Mix)->Mix{Mix{value:-v.value,tag:v.tag^3}}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("float-pairs", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        let registers = if image.hard_float {
+            "separate core and VFP registers"
+        } else {
+            "r0 and r1"
+        };
+        for f in &report.funcs {
+            let fp_pair = f
+                .assumes
+                .iter()
+                .any(|a| a.contains("pairs with floats") && a.contains(registers));
+            assert_eq!(fp_pair, !f.name.starts_with("c_"), "{f:?}");
+            let int_pair = f.assumes.iter().any(|a| a.contains("integer pairs"));
+            assert_eq!(int_pair, f.name == "comb", "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("ff", "(v.1,v.0)", "(v.1,-v.0)"),
+            ("dd", "(v.1,v.0)", "(v.0,v.1)"),
+            ("fi", "(v.1,v.0)", "(v.1^1,v.0)"),
+            ("ifi", "(v.1,v.0)", "(v.1,v.0^1)"),
+            ("fu", "(v.1,v.0)", "(v.1,-v.0)"),
+            ("df", "(v.1,v.0)", "(-v.1,v.0)"),
+            ("di", "(v.1,v.0)", "(v.1,v.0^0x100000000)"),
+            ("sd", "Vec2(v.1,-v.0)", "Vec2(v.1,v.0)"),
+            ("sf", "Pair(-v.1,v.0)", "Pair(v.1,v.0)"),
+            ("marked", "tag:a.tag^3", "tag:a.tag^2"),
+            ("other", "value:-a.value", "value:a.value"),
+            ("stack", "y.1 as u32", "x.1 as u32"),
+            ("gap", "b.1,a", "a,b.1"),
+            ("stacked", "b.1.to_bits()", "b.0.to_bits()"),
+            ("old", "*p=v;r", "r"),
+            ("comb", "v.0^(w.1 as i16)", "v.0"),
+            ("c_vec", "Vec2(v.1,v.0)", "Vec2(v.0,v.1)"),
+            ("c_pair", "Pair(v.1,v.0)", "Pair(v.0,v.1)"),
+            ("c_mix", "tag:v.tag^3", "tag:v.tag^7"),
+        ] {
+            let marker = format!(" fn {name}(");
+            let (before, rest) = src.split_once(&marker).unwrap();
+            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
+            let p = cverif::rust::parse_text("pairs.rs", &modified).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+        let p = cverif::rust::parse_text("pairs.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["read", "leak"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["v".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 2);
+        for f in report.funcs {
+            if f.name == "leak" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_float_pairs_keep_register_banks_separate() {
+    // bx lr returns the inputs unchanged. Under AAPCS-VFP swapping a
+    // float and an integer leaves each result in its original register.
+    let mut image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = "#[no_mangle] fn f(x:(f32,u32))->(u32,f32){(x.1,x.0)}";
+    assert!(matches!(check(&image, src).funcs[0].status, Status::Mismatch(_)));
+    image.hard_float = true;
+    assert_eq!(check(&image, src).funcs[0].status, Status::Proved);
+    for wrong in ["(x.1,-x.0)", "(x.1^1,x.0)"] {
+        assert!(matches!(
+            check(&image, &src.replace("(x.1,x.0)", wrong)).funcs[0].status,
+            Status::Mismatch(_)
+        ));
+    }
+}

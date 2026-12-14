@@ -63,6 +63,7 @@ pub(crate) struct Assumptions {
     pub pair_abi: bool,
     pub unit_tag_abi: bool,
     pub integer_pair_abi: bool,
+    pub float_pair_abi: bool,
     pub transparent_abi: bool,
     pub object_abi: bool,
     pub atomic_access: bool,
@@ -107,7 +108,7 @@ pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
 
 /// These native results use the type's own alignment and field layout.
 pub(crate) fn native_result_layout(prog: &Program, fid: u32, ty: TypeId) -> bool {
-    native_copy(prog, fid, ty) || tagged::native_integer_pair(prog, fid, ty).is_some()
+    native_copy(prog, fid, ty) || tagged::native_numeric_pair(prog, fid, ty).is_some()
 }
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
@@ -474,7 +475,7 @@ fn signature(
         }
         if !c_abi
             && names.types.is_struct(ty)
-            && tagged::integer_fields(prog, ty).is_none()
+            && tagged::numeric_fields(prog, ty).is_none()
             && !tagged::copy_record(prog, ty)
         {
             return Err("native Rust aggregate calling convention".into());
@@ -907,6 +908,19 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
 fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
+    let mut integer_pair_abi = false;
+    let mut float_pair_abi = false;
+    if !c_abi {
+        for &t in ty.params.iter().chain([&ty.ret]) {
+            if let Some(pair) = tagged::numeric_fields(prog, t) {
+                if pair.iter().any(|f| prog.is_float(f.ty)) {
+                    float_pair_abi = true;
+                } else {
+                    integer_pair_abi = true;
+                }
+            }
+        }
+    }
     let arrays = ty
         .params
         .iter()
@@ -921,12 +935,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             unit_tag_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::tag_only(prog, t)),
             atomic_access: false,
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
-            integer_pair_abi: !c_abi
-                && ty
-                    .params
-                    .iter()
-                    .chain([&ty.ret])
-                    .any(|&t| tagged::integer_fields(prog, t).is_some()),
+            integer_pair_abi,
+            float_pair_abi,
             transparent_abi: ty
                 .params
                 .iter()
@@ -941,7 +951,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .any(|t| matches!(t, LLONG | ULLONG)),
             float_minmax: false,
             float_signum: false,
-            float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
+            float_abi: float_pair_abi
+                || !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
             enum_values: false,
             char_values: false,
             str_boundary: false,

@@ -8956,6 +8956,7 @@ impl<'a> CExec<'a> {
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
                 || a.integer_pair_abi
+                || a.float_pair_abi
                 || a.transparent_abi
                 || a.pair_abi
                 || a.unit_tag_abi
@@ -9122,7 +9123,10 @@ impl<'a> CExec<'a> {
         if p.rust.get(&fid).is_some_and(|a| a.unit_tag_abi) {
             return self.unsupported("out-of-line Rust unit variant call", e);
         }
-        if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.integer_pair_abi) {
+        if p.rust
+            .get(&fid)
+            .is_some_and(|a| a.pair_abi || a.integer_pair_abi || a.float_pair_abi)
+        {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
             return self.unsupported("out-of-line Rust word pair call", e);
@@ -12017,6 +12021,7 @@ impl<'a> CExec<'a> {
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;
             ctx.rust.integer_pair_abi |= a.integer_pair_abi;
+            ctx.rust.float_pair_abi |= a.float_pair_abi;
             ctx.rust.transparent_abi |= a.transparent_abi;
             ctx.rust.object_abi |= a.object_abi;
             ctx.rust.atomic_access |= a.atomic_access;
