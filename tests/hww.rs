@@ -6896,3 +6896,61 @@ fn loop_with_a_large_local() {
         }
     }
 }
+
+/// A changed store on the abort path matters only if the guard can change.
+/// A scalar may alias the guard. An entire output structure cannot (#110).
+#[test]
+fn stack_protector_record_member_and_word() {
+    for cc in [&GCC_M3, &GCC_M4] {
+        if !have(cc) {
+            continue;
+        }
+        let src = corpus("protector_member.c");
+        let flags = ["-Os", "-fstack-protector-all", "-g"];
+        let image = build_edited(cc, &src, &flags, |text| {
+            let change = |f: &str| {
+                replace_nth(
+                    f,
+                    "\tbl\t__stack_chk_fail\n",
+                    "\tmovs\tr2, #7\n\tstr\tr2, [r0]\n\tbl\t__stack_chk_fail\n",
+                    0,
+                )
+            };
+            let text = in_function(text, "assign_record", change);
+            in_function(&text, "assign_word", change)
+        });
+        let r = check(&image, &src);
+        assert_eq!(func(&r, "assign_record").status, Status::Proved, "{}", describe(&r));
+        assert!(
+            matches!(func(&r, "assign_word").status, Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+
+        // A linker label of unknown extent gives no evidence of a
+        // separate word object. Nor does an alias in a larger object.
+        for overlap in [false, true] {
+            let mut other = image.clone();
+            let guard = other
+                .symbols
+                .iter_mut()
+                .find(|s| s.name == "__stack_chk_guard")
+                .unwrap();
+            if overlap {
+                let mut record = guard.clone();
+                record.name = "record".into();
+                record.size = 124;
+                record.addr -= 20;
+                other.symbols.push(record);
+            } else {
+                guard.size = 0;
+            }
+            let r = check(&other, &src);
+            assert!(
+                matches!(func(&r, "assign_record").status, Status::Mismatch(_)),
+                "{}",
+                describe(&r)
+            );
+        }
+    }
+}

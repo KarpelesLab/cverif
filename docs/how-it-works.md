@@ -760,8 +760,14 @@ copies `__stack_chk_guard` into its frame on entry and, before it returns (or be
 tail call it ends in), reads the guard again and calls `__stack_chk_fail` if it differs
 from the copy. cverif assumes nothing about the guard: its bytes are memory like any other,
 on both sides, and every store and fill of the function (a `memset` through a pointer
-argument included) reaches them where its address allows. Instead, the protector the
-unit's recorded options ask for is part of what its source means, as `-fwrapv` is:
+argument included) reaches them where its address allows. When the image identifies
+the guard as a separate four-byte object, the compiler's strict aliasing rule for
+structure accesses also applies to this implicitly read object. A larger structure
+cannot lie over it. A scalar pointer can still designate the guard, and a linker
+label alone gives no evidence of the object's extent.
+
+The protector the unit's recorded options ask for is part of what its source
+means, as `-fwrapv` is:
 
 - on a run the source defines, nothing overwrites the canary in the frame, so the check
   can only fail where the guard itself changed while the function ran, and whether it

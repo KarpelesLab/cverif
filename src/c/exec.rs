@@ -15,6 +15,9 @@ pub mod asm;
 pub struct CEnv<'a> {
     pub prog: &'a Program,
     pub global_addr: Vec<Option<u32>>,
+    /// The ABI guard when the image identifies a standalone word object.
+    /// Its implicit use has the same storage extent as a named global (#110).
+    guard_word: Option<u32>,
     /// Structures the compiler broke up into one object per member (LLVM's `name.0`,
     /// `name.1`, ...): (offset in the structure, size, address) of each part.  Such a structure
     /// has no address; only its members do.
@@ -266,6 +269,7 @@ impl CEnv<'_> {
         let CEnv {
             prog: _,
             global_addr,
+            guard_word,
             split,
             split_unsure,
             func_addr,
@@ -325,7 +329,7 @@ impl CEnv<'_> {
         unobservable.sort();
         write!(
             out,
-            "{global_addr:?};{:?};{split_unsure:?};{func_addr:?};{str_addr:?};{foreign:?};",
+            "{global_addr:?};{guard_word:?};{:?};{split_unsure:?};{func_addr:?};{str_addr:?};{foreign:?};",
             sorted(split)
         )?;
         write!(
@@ -2618,8 +2622,28 @@ impl<'a> CEnv<'a> {
             .collect();
         let unobservable: HashSet<u32> = ghosts.intersection(&write_only).copied().collect();
         let (split, split_unsure) = split_globals(prog, image, &global_addr, &func_addr);
+        // A guard supplied by a linker script or a relocatable object's
+        // synthetic extern slot need not designate a separate word. Nor
+        // does a word-sized alias inside a larger object.
+        let guard_word = image
+            .object("__stack_chk_guard")
+            .filter(|s| {
+                s.kind == SymKind::Object
+                    && s.global
+                    && s.size == 4
+                    && image.segment_at(s.addr).is_some_and(|seg| seg.writable)
+                    && image.read(s.addr, 4).is_some()
+                    && !image.symbols.iter().any(|other| {
+                        other.kind == SymKind::Object
+                            && other.size > 4
+                            && other.addr < s.addr.saturating_add(4)
+                            && s.addr < other.addr.saturating_add(other.size)
+                    })
+            })
+            .map(|s| s.addr);
         let mut env = CEnv {
             prog,
+            guard_word,
             ghosts,
             unobservable,
             sealed,
@@ -5488,6 +5512,11 @@ impl<'a> CExec<'a> {
         if gsize == 0 || size == 0 || (gsize >= size && may_contain(p, gty, p.unqual(ty))) {
             return;
         }
+        self.record_apart_from_object(ctx, a, size, base, gsize);
+    }
+
+    /// The record at `a` cannot be a subobject of this declared object.
+    fn record_apart_from_object(&self, ctx: &mut Ctx, a: T, size: u32, base: T, gsize: u32) {
         let d1 = ctx.tm.sub(a, base);
         let n1 = ctx.tm.konst(32, gsize as u64);
         let in1 = ctx.tm.ult(d1, n1);
@@ -7091,6 +7120,20 @@ impl<'a> CExec<'a> {
                                 ctx.assume_model(ok)?;
                             }
                         }
+                    }
+                    // A stack protector reads its guard implicitly, even when
+                    // the C text never mentions it. Under the same rule
+                    // as not_inside_global, a larger record cannot overlap
+                    // that word. Scalar stores, calls and byte fills are free
+                    // to change it.
+                    if size > 4
+                        && let Some(g) = self.env.guard_word
+                        && ctx.stack_guard == Some(g)
+                        && self.aliasing() != Aliasing::Off
+                        && !p.may_alias
+                    {
+                        let base = ctx.tm.konst(32, g as u64);
+                        self.record_apart_from_object(ctx, a, size, base, 4);
                     }
                     if self.claims.len() < 64 {
                         self.claims.push((a, e.ty));
