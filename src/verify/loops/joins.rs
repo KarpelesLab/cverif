@@ -300,8 +300,10 @@ fn definitions(p: &Program, f: &crate::c::ast::Func, body: &Body, plain: &[bool]
             EK::Load(x) => matches!(x.kind, EK::Local(i) if plain.get(i as usize).copied().unwrap_or(false)),
             EK::Cast(x) | EK::BitNot(x) | EK::LogNot(x) => !p.is_float(x.ty) && pure(p, x, plain),
             EK::Bin(op, a, b) => {
-                !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr)
-                    && !(p.is_signed(e.ty) && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul))
+                !matches!(
+                    op,
+                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::CheckedIndex
+                ) && !(p.is_signed(e.ty) && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul))
                     && !p.is_float(a.ty)
                     && pure(p, a, plain)
                     && pure(p, b, plain)

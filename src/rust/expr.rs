@@ -62,7 +62,7 @@ fn precedence(s: &str) -> u8 {
         "+" | "-" => 8,
         "*" | "/" | "%" => 9,
         "as" => 10,
-        "." => 12,
+        "." | "[" => 12,
         _ => 0,
     }
 }
@@ -92,6 +92,9 @@ impl<'a> Parser<'_, 'a> {
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
                 _ => return Err("invalid inferred integer expression".into()),
             };
+        }
+        if matches!(self.prog.types.get(x.ty as usize), Some(Type::Array(..))) {
+            return Err("Rust array used as a value".into());
         }
         if ty == INFER || ty == VOID || ty != x.ty {
             return Err("unknown or incompatible Rust operand type (try a suffix or type annotation)".into());
@@ -245,6 +248,13 @@ impl<'a> Parser<'_, 'a> {
         if ty == INFER {
             return Err("method on an integer of unknown type".into());
         }
+        if self.is_array(ty) {
+            args.done()?;
+            return self.array_method(a, name);
+        }
+        if super::memory::is_ref(self.prog, ty) {
+            return Err(format!("unsupported reference method '{name}'"));
+        }
         let b = if args.t.is_empty() {
             None
         } else {
@@ -337,6 +347,12 @@ impl<'a> Parser<'_, 'a> {
                 Ok(expr(loc, a.ty, EK::Cond(Box::new(cond), Box::new(a), Box::new(b))))
             }
             "true" | "false" => Ok(expr(loc, BOOL, EK::Const(u64::from(c.next()? == "true")))),
+            "&" => {
+                c.next()?;
+                c.eat("mut");
+                let x = self.parse_expr(c, 11, depth + 1)?;
+                self.borrow(x)
+            }
             "-" | "!" | "*" => {
                 let op = c.next()?;
                 let x = self.parse_expr(c, 11, depth + 1)?;
@@ -425,6 +441,13 @@ impl<'a> Parser<'_, 'a> {
         while precedence(c.peek()) >= min {
             nesting += 1;
             check_depth(nesting)?;
+            if c.peek() == "[" {
+                let mut index = c.group("[")?;
+                let i = self.parse_expr(&mut index, 1, nesting)?;
+                index.done()?;
+                x = self.index(x, i)?;
+                continue;
+            }
             let op = c.next()?;
             x = match op {
                 "as" => {

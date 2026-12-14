@@ -781,7 +781,7 @@ fn missing_call(prog: &Program, v: &View, pre: &Pre, image: &ImageNames) -> Opti
                             && (i32::MIN as i128..=i32::MAX as i128).contains(&x)
                             && (i32::MIN as i128..=i32::MAX as i128).contains(&y)
                     }
-                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => false,
+                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::CheckedIndex => false,
                     _ => true,
                 }
             }

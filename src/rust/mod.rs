@@ -6,6 +6,7 @@ mod cfg;
 pub use cfg::Options;
 mod expr;
 mod lex;
+mod memory;
 mod modules;
 pub mod project;
 mod stmt;
@@ -125,20 +126,43 @@ impl<'s> Tokens<'_, 's> {
     }
 
     fn ty(&mut self, prog: &mut Program) -> Result<TypeId> {
+        let borrow = self.eat("&");
         let ptr = self.eat("*");
-        if ptr && !self.eat("const") {
+        if borrow && ptr {
+            return Err("borrow of a raw pointer".into());
+        }
+        if borrow {
+            if self.peek().starts_with('\'') {
+                self.next()?;
+            }
+            self.eat("mut");
+        } else if ptr && !self.eat("const") {
             self.expect("mut")?;
         }
-        let name = self.next()?;
-        let ty = primitive(name).ok_or_else(|| format!("unsupported Rust type '{name}'"))?;
-        if ptr {
-            if ty == BOOL {
-                return Err("pointers to bool".into());
-            }
+        let ty = if self.peek() == "[" {
+            let mut array = self.group("[")?;
+            let elem = array.scalar_type()?;
+            array.expect(";")?;
+            let len = memory::length(&mut array)?;
+            array.done()?;
+            memory::array_type(prog, elem, len)?
+        } else {
+            self.scalar_type()?
+        };
+        if borrow {
+            Ok(memory::reference(prog, ty))
+        } else if ptr && ty != BOOL && prog.is_scalar(ty) {
             Ok(prog.ptr_to(ty))
+        } else if ptr {
+            Err("unsupported raw pointer target".into())
         } else {
             Ok(ty)
         }
+    }
+
+    fn scalar_type(&mut self) -> Result<TypeId> {
+        let name = self.next()?;
+        primitive(name).ok_or_else(|| format!("unsupported Rust type '{name}'"))
     }
 }
 
@@ -202,6 +226,13 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
     } else {
         VOID
     };
+    if params
+        .iter()
+        .chain([&ret])
+        .any(|&t| matches!(prog.ty(t), Type::Array(..)))
+    {
+        return Err("Rust array passed by value".into());
+    }
     // rustc's native ABI need not extend narrow arguments or results to a
     // register, unlike AAPCS. Limit it to single register scalars.
     if !c_abi && params.iter().chain([&ret]).any(|&t| t != VOID && prog.bits(t) != 32) {

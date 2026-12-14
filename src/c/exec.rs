@@ -8581,6 +8581,16 @@ impl<'a> CExec<'a> {
                     (_, false) => tm.urem(a, b),
                 }
             }
+            BinOp::CheckedIndex => {
+                // An out-of-range Rust index panics even in an optimized
+                // build. Prove it in bounds before forming the pointer.
+                // In particular, never treat this as C undefined behavior.
+                let ok = tm.ult(a, b);
+                if !ctx.implied(ok) {
+                    return Err(Stop::Unsupported("Rust index may be out of bounds".into()));
+                }
+                a
+            }
             BinOp::And => tm.and(a, b),
             BinOp::Or => tm.or(a, b),
             BinOp::Xor => tm.xor(a, b),

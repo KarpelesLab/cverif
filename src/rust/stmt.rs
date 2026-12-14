@@ -13,47 +13,75 @@ fn returns(s: &Stmt) -> bool {
 }
 
 // Rust fixes evaluation order. Only use the shared unordered operand model
-// when no two operands can have dependent effects. Locals never escape and
-// compiler builtins here are pure. Separate statements are always sequenced.
+// when no two operands can have dependent effects. A call may also change
+// a local variable that has been borrowed through a mutable reference.
 fn check_order(prog: &Program, tree: &Stmt) -> Result<()> {
-    fn effects(prog: &Program, e: &Expr, reads: &mut bool, calls: &mut u32) {
+    use std::collections::HashSet;
+
+    fn visit<'a>(tree: &'a Stmt, visitor: &mut impl FnMut(&'a Expr)) {
+        match &tree.kind {
+            SK::Block(stmts) => stmts.iter().for_each(|s| visit(s, visitor)),
+            SK::Switch(x, body) | SK::While(x, body) | SK::For(None, Some(x), _, body) => {
+                visitor(x);
+                visit(body, visitor);
+            }
+            SK::If(x, yes, no) => {
+                visitor(x);
+                visit(yes, visitor);
+                if let Some(no) = no {
+                    visit(no, visitor);
+                }
+            }
+            SK::Expr(x) | SK::Return(Some(x)) => visitor(x),
+            SK::Init { items, .. } => items.iter().for_each(|(_, x)| visitor(x)),
+            _ => {}
+        }
+    }
+
+    fn local(mut place: &Expr) -> Option<u32> {
+        while let EK::Member(parent, _) = &place.kind {
+            place = parent;
+        }
+        match place.kind {
+            EK::Local(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn addresses(e: &Expr, borrowed: &mut HashSet<u32>) {
+        if let EK::Addr(place) = &e.kind
+            && let Some(id) = local(place)
+        {
+            borrowed.insert(id);
+        }
+        for x in e.children() {
+            addresses(x, borrowed);
+        }
+    }
+
+    fn effects(prog: &Program, borrowed: &HashSet<u32>, e: &Expr, reads: &mut bool, calls: &mut u32) {
         match &e.kind {
             EK::Deref(_) => *reads = true,
+            EK::Load(lv) | EK::AssignOp(lv, ..) if local(lv).is_some_and(|i| borrowed.contains(&i)) => *reads = true,
             EK::Func(i) if !prog.funcs[*i as usize].name.starts_with("__builtin_") => *calls += 1,
             _ => {}
         }
         for x in e.children() {
-            effects(prog, x, reads, calls);
+            effects(prog, borrowed, x, reads, calls);
         }
     }
-    let x = match &tree.kind {
-        SK::Block(stmts) => return stmts.iter().try_for_each(|s| check_order(prog, s)),
-        SK::Switch(x, body) | SK::While(x, body) => {
-            check_order(prog, body)?;
-            x
+
+    let mut borrowed = HashSet::new();
+    visit(tree, &mut |x| addresses(x, &mut borrowed));
+    let mut result = Ok(());
+    visit(tree, &mut |x| {
+        let (mut reads, mut calls) = (false, 0);
+        effects(prog, &borrowed, x, &mut reads, &mut calls);
+        if calls > 1 || calls == 1 && reads {
+            result = Err(format!("dependent effects in one expression on line {}", x.loc.line));
         }
-        SK::For(None, Some(test), _, body) => {
-            // Range step is a local increment.
-            check_order(prog, body)?;
-            test
-        }
-        SK::If(x, yes, no) => {
-            check_order(prog, yes)?;
-            if let Some(no) = no {
-                check_order(prog, no)?;
-            }
-            x
-        }
-        SK::Expr(x) | SK::Return(Some(x)) => x,
-        SK::Init { items, .. } => &items[0].1,
-        _ => return Ok(()),
-    };
-    let (mut reads, mut calls) = (false, 0);
-    effects(prog, x, &mut reads, &mut calls);
-    if calls > 1 || calls == 1 && reads {
-        return Err(format!("dependent effects in one expression on line {}", x.loc.line));
-    }
-    Ok(())
+    });
+    result
 }
 
 impl<'a> Parser<'_, 'a> {

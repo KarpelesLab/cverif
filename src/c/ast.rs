@@ -331,6 +331,9 @@ pub enum BinOp {
     Xor,
     Shl,
     Shr,
+    /// A Rust subscript before pointer arithmetic: the index itself,
+    /// only where the current path proves that it is below the length.
+    CheckedIndex,
     Eq,
     Ne,
     Lt,
@@ -818,6 +821,9 @@ pub struct Program {
     /// None where they are not known (overflow is taken to be undefined, which a proof that
     /// relies on it then says: see `exec::CExec::no_overflow`).
     pub(crate) unit_wrapv: Vec<Option<bool>>,
+    /// Rust references use a distinct id from the raw pointer with the
+    /// same layout. The key is the target type of the reference.
+    pub(crate) rust_refs: HashMap<TypeId, TypeId>,
     /// Rust functions by id, with the assumptions their proofs need.
     pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,
