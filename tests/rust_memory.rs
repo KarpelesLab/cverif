@@ -431,12 +431,29 @@ fn user_traits_can_shadow_array_methods() {
         assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{prefix}");
     }
     for prefix in [
+        "mod sibling { use crate::traits::T; }",
+        "mod sibling { use crate::traits::T as _; }",
+        "mod sibling { trait T: Parent { fn other(&self); } }",
         "use core::mem as m; use m::size_of;",
         "trait T { fn other(&self) -> usize; }",
         "trait T<X> { fn other(&self) -> X; }",
     ] {
         let source = format!("{prefix} {f}");
         assert_eq!(raw(&source, code), Status::Proved, "{prefix}");
+    }
+}
+
+#[test]
+fn imports_affect_pointer_methods_in_their_own_module() {
+    // strb r1, [r0]; bx lr
+    let store = &[1, 0x70, 0x70, 0x47];
+    let f = "#[no_mangle] unsafe fn f(p:*mut u8, x:u8) { p.add(0).write(x); }";
+    for import in ["use unrelated::T;", "use unrelated::T as _;"] {
+        let src = format!("{import} mod nested {{ {f} }}");
+        assert_eq!(raw(&src, store), Status::Proved);
+        assert!(matches!(raw(&src, &[0x70, 0x47]), Status::Mismatch(_)));
+        let src = format!("mod nested {{ {import} {f} }}");
+        assert!(matches!(raw(&src, store), Status::Unsupported(_)));
     }
 }
 

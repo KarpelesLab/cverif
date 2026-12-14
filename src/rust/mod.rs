@@ -1018,8 +1018,15 @@ pub(crate) fn parse_unit(
     // A trait inside a block or an unreadable module may never reach
     // method collection. Only use individual names for complete declarations.
     let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
-    let known_traits = methods::collect(prog, &mut krate)?;
-    let array_traits = known_traits != trait_count || krate.names.may_import_trait();
+    let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
+    // Imports only affect method lookup in their own module. If any
+    // trait declaration was skipped, we cannot determine its scope.
+    let mut checked = std::collections::HashSet::new();
+    for decl in &krate.decls {
+        if checked.insert(&decl.module) && krate.names.may_import_trait(&decl.module) {
+            incomplete.insert(decl.module.clone());
+        }
+    }
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {
@@ -1087,7 +1094,9 @@ pub(crate) fn parse_unit(
                 unchecked: false,
                 core_paths: false,
                 overflow_checks: opts.overflow_checks,
-                array_traits: array_traits || body.t.iter().any(|t| t.text == "use"),
+                array_traits: declared != trait_count
+                    || incomplete.contains(&module)
+                    || body.t.iter().any(|t| t.text == "use"),
                 prog,
             };
             parser.block(body, true, 0).and_then(|tree| {

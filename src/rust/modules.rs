@@ -55,7 +55,7 @@ pub(super) struct Names {
     pub option_shadows: HashSet<String>,
     pub core_shadowed: bool,
     std_shadowed: bool,
-    anonymous_import: bool,
+    anonymous_imports: HashSet<String>,
     pub objects: super::dynamic::Objects,
     pub destructors: HashMap<super::TypeId, String>,
     pub types: super::types::Types,
@@ -266,9 +266,14 @@ impl Names {
     /// Keep the check for possible trait imports except for named modules
     /// and functions known to be in the standard core library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
-    pub(super) fn may_import_trait(&self) -> bool {
-        self.anonymous_import
+    pub(super) fn may_import_trait(&self, module: &str) -> bool {
+        self.anonymous_imports.contains(module)
             || self.aliases.iter().any(|(name, alias)| {
+                // For a glob, alias.module is the base for resolving its
+                // target. The alias key identifies the importing scope.
+                if name.rsplit_once("::").map_or("", |(m, _)| m) != module {
+                    return false;
+                }
                 if alias.path == "std::str" && !self.std_shadowed {
                     return false;
                 }
@@ -319,7 +324,7 @@ impl Names {
     }
 
     pub(super) fn has_imports(&self) -> bool {
-        self.anonymous_import || !self.aliases.is_empty()
+        !self.anonymous_imports.is_empty() || !self.aliases.is_empty()
     }
 
     pub(super) fn primitive_name<'a>(&'a self, module: &str, name: &'a str) -> Option<&'a str> {
@@ -469,7 +474,7 @@ impl Names {
             if *visible == Visibility::Public {
                 self.globs.opaque.insert(module.into());
             }
-            self.anonymous_import = true;
+            self.anonymous_imports.insert(module.into());
             return Ok(());
         }
         // The str module and primitive coexist. Check the root after

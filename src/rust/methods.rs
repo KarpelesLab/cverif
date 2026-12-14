@@ -221,9 +221,11 @@ fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result
     Ok(())
 }
 
-/// Return the number of local traits whose method names are known.
-/// Supertraits, attributes or unexpanded macros can add other candidates.
-pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<usize> {
+/// Count all trait declarations and record the modules where supertraits,
+/// attributes or unexpanded macros can introduce additional methods.
+pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
+    let mut declared = 0;
+    let mut incomplete = HashSet::new();
     let mut methods = Vec::new();
     let traits = traits(&krate.decls)?;
     let mut shadowed_drop = false;
@@ -232,6 +234,16 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<usize> {
         let Some(body) = d.body else { continue };
         head.eat("unsafe");
         let is_trait = head.eat("trait");
+        if is_trait {
+            declared += 1;
+            let path = modules::join(&d.module, head.peek());
+            if !traits.contains_key(&path)
+                || d.export.unsupported.is_some()
+                || body.t.iter().any(|t| matches!(t.text, "#" | "!"))
+            {
+                incomplete.insert(d.module.clone());
+            }
+        }
         shadowed_drop |= is_trait && head.peek() == "Drop";
         if !is_trait && !(head.eat("impl") && head.t.iter().any(|t| t.text == "for")) {
             continue;
@@ -330,14 +342,8 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<usize> {
             }
         }
     }
-    let known = traits
-        .values()
-        .filter(|(d, _)| {
-            d.export.unsupported.is_none() && d.body.is_some_and(|b| !b.t.iter().any(|t| matches!(t.text, "#" | "!")))
-        })
-        .count();
     krate.decls.extend(methods);
-    Ok(known)
+    Ok((declared, incomplete))
 }
 
 impl Names {

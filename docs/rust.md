@@ -623,7 +623,9 @@ requirements.
   Array and iterator methods tolerate unrelated local traits with known
   method names. A competing name anywhere in a chain or a trait whose
   methods cannot be determined, including an unresolved import, can
-  still make the call unsupported.
+  still make the call unsupported. Imports and incomplete trait
+  declarations in other modules do not by themselves affect lookup.
+  An unparsed trait whose scope is unknown still blocks the call.
 - A directly constructed local guard of a known-layout struct can have
   a `Drop` implementation. For generic guards, every concrete layout in
   the crate must have a matching destructor. This includes guards with

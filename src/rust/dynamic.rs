@@ -137,7 +137,7 @@ impl<'a> Parser<'_, 'a> {
         else {
             return Err(format!("unknown Rust vtable method '{name}'"));
         };
-        if self.names.objects.ambiguous.contains(name) || self.names.may_import_trait() {
+        if self.names.objects.ambiguous.contains(name) || self.names.may_import_trait(self.module) {
             return Err("ambiguous Rust trait object method resolution".into());
         }
         let (save, read) = self.save("<receiver>", object);
