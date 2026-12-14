@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_loop_values_and_control() {
-    rust_source::check_fixture("rust_loops", 24);
+    rust_source::check_fixture("rust_loops", 28);
 }
 
 fn check(body: &str) -> Status {
@@ -74,4 +74,19 @@ fn labelled_break_and_continue_choose_the_lexical_target() {
     assert!(matches!(check(&shadow.replace("'a y", "'a y^1")), Status::Mismatch(_)));
     let outside = "'a: loop { let f = || { break 'a x; }; f(); }";
     assert!(matches!(check(outside), Status::Unsupported(_)));
+}
+
+#[test]
+fn unit_bindings_preserve_effects_and_scope() {
+    for body in [
+        "let u = if x & 4 == 0 { x ^= 3; }; let () = u; if x & 4 == 0 { x ^ 3 } else { x }",
+        "let u = loop { x ^= 3; break (); }; let () = u; x ^ 3",
+        "let a = |u:()| -> () { return u; }; let () = a({ x ^= 3; }); x ^ 3",
+        "let u = (); let f = move || u; let () = { x ^= 3; f() }; x ^ 3",
+        "let u: () = match x { 0 => { x ^= 3; () }, _ => { x ^= 3; } }; let () = u; x ^ 3",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+        let mutant = body.replacen("x ^= 3", "x ^= 2", 1);
+        assert!(matches!(check(&mutant), Status::Mismatch(_)), "{mutant}");
+    }
 }

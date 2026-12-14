@@ -42,7 +42,19 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn return_to_caller(&mut self, loc: Loc, value: Option<Expr>) -> Result<SK> {
         let Some(mut exit) = self.control.closure.take() else {
-            return Ok(SK::Return(value));
+            return Ok(match value {
+                Some(effect) if effect.ty == VOID => SK::Block(vec![
+                    Stmt {
+                        loc,
+                        kind: SK::Expr(effect),
+                    },
+                    Stmt {
+                        loc,
+                        kind: SK::Return(None),
+                    },
+                ]),
+                other => SK::Return(other),
+            });
         };
         let value = value.unwrap_or_else(|| expr(loc, VOID, EK::Const(0)));
         let store = exit.target.write(self, value)?;
@@ -131,6 +143,7 @@ impl<'a> Parser<'_, 'a> {
                 let local = self.locals[*slot as usize].clone();
                 let captured = &*local.name;
                 if !seen.insert(local.name.clone())
+                    || local.ty == VOID
                     || closure.params.iter().any(|p| p.name == captured)
                     || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
@@ -165,6 +178,15 @@ impl<'a> Parser<'_, 'a> {
         let mut patterns = vec![];
         for (param, arg) in call.params.into_iter().zip(args) {
             let ty = param.ty.unwrap_or(arg.ty);
+            if ty == VOID && param.refs == 0 && matches!(arg.ty, VOID | expr::NEVER) {
+                nested.push(self.locals.len() as u32);
+                self.locals.push(Local {
+                    name: param.name.into(),
+                    ty,
+                });
+                before.push(if arg.ty == VOID { arg } else { self.resolve(arg, VOID)? });
+                continue;
+            }
             let arg = self.resolve(arg, ty)?;
             if param.refs > 0 {
                 // Bind the pattern once all arguments have been evaluated.

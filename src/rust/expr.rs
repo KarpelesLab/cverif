@@ -836,7 +836,7 @@ impl<'a> Parser<'_, 'a> {
             "loop" => {
                 c.next()?;
                 let (stmt, value) = self.loop_body(c.group("{")?, depth)?;
-                let value = value.ok_or("expected a Rust loop result")?;
+                let value = value.unwrap_or_else(|| expr(loc, VOID, EK::Const(0)));
                 Ok(self.control_value(vec![stmt], value))
             }
             "[" => self.array_literal(c, None, depth),
@@ -846,6 +846,9 @@ impl<'a> Parser<'_, 'a> {
             }
             "(" => {
                 let mut inner = c.group("(")?;
+                if inner.t.is_empty() {
+                    return Ok(expr(loc, VOID, EK::Const(0)));
+                }
                 if let Some(value) = self.range_terminal(inner, c, depth)? {
                     return Ok(value);
                 }
@@ -871,8 +874,9 @@ impl<'a> Parser<'_, 'a> {
                 self.scope.extend(binding);
                 let a = self.value_block(left, depth + 1)?;
                 self.scope.truncate(start);
-                c.expect("else")?;
-                let b = if c.peek() == "if" {
+                let b = if !c.eat("else") {
+                    expr(loc, VOID, EK::Const(0))
+                } else if c.peek() == "if" {
                     check_depth(depth + 1)?;
                     self.atom(c, depth + 1)?
                 } else {
@@ -989,6 +993,9 @@ impl<'a> Parser<'_, 'a> {
                         return self.call_closure(id, c.group("(")?, depth);
                     }
                     let ty = self.locals[id as usize].ty;
+                    if ty == VOID {
+                        return Ok(expr(loc, VOID, EK::Const(0)));
+                    }
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
                 }

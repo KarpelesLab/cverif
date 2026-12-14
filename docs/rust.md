@@ -404,6 +404,9 @@ requirements.
   single-precision variants remain unsupported.
 - Bindings, shadowing, assignments, early returns, block and tail expressions,
   `if`/`else`, `while`, `loop`, `break` and `continue` are supported.
+  Unit expressions `()` can be bound to a name, discarded with a unit
+  pattern, passed to a closure or returned explicitly. Initializers
+  still run even though the unit value needs no storage.
   An expression block can contain loops, early returns, `break` and
   `continue`. An `if` or `match` arm can leave the function or loop
   while another arm provides the expression's value. A `loop` can yield

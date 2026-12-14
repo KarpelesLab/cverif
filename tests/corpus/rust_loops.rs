@@ -254,3 +254,32 @@ pub fn labelled_char(x:u32) -> char {
         break 'a'
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn unit_branch(mut x:u32) -> u32 {
+    let u: () = if x & 1 == 1 { x ^= 5; };
+    let () = u;
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_closure(mut x:u32) -> u32 {
+    let f = |u: ()| -> () { if x == 1 { return u; } () };
+    let () = f(());
+    let () = loop { x ^= 3; break (); };
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_arg(mut x:u32) -> u32 {
+    let f = |u: ()| -> u32 { let () = u; 3 };
+    let y = f({ x ^= 9; });
+    x.wrapping_add(y)
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_exit(x:&mut u32) -> () {
+    if *x == 1 { return { *x = 7; () }; }
+    *x = 13;
+    ()
+}

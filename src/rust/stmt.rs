@@ -88,6 +88,11 @@ impl<'a> Parser<'_, 'a> {
             ty: value.ty,
         });
         self.scope.push(var);
+        // The name participates in shadowing. Unit has one possible
+        // value and needs no storage, but its initializer still runs.
+        if value.ty == VOID {
+            return SK::Expr(value);
+        }
         SK::Init {
             var,
             zero: false,
@@ -204,6 +209,15 @@ impl<'a> Parser<'_, 'a> {
     fn tuple_binding(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
         let loc = c.loc();
         let mut names = c.group("(")?;
+        if names.t.is_empty() {
+            if c.eat(":") {
+                c.group("(")?.done()?;
+            }
+            c.expect("=")?;
+            let effect = self.value(c, Some(VOID))?;
+            c.expect(";")?;
+            return Ok(SK::Expr(effect));
+        }
         let mut bindings = Vec::new();
         while !names.t.is_empty() {
             names.eat("mut");
@@ -334,9 +348,6 @@ impl<'a> Parser<'_, 'a> {
             c.expect(";")?;
             if name == "_" {
                 return Ok(SK::Expr(value));
-            }
-            if value.ty == VOID {
-                return Err("binding a unit value".into());
             }
             return Ok(self.binding(name, value));
         }
