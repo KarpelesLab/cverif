@@ -1113,6 +1113,18 @@ fn thumb_iterator_consumers() {
             ("visit_items", "*word ^= mask", "*word ^= !mask"),
             ("local_predicate", "(word & mask) == 1", "(word & mask) == 2"),
             ("sum_in_expr", "7u32.wrapping_add", "8u32.wrapping_add"),
+            ("mapped_words", "v.rotate_left(7)", "v.rotate_left(8)"),
+            ("filtered_words", "v < 7", "v <= 7"),
+            ("filtered_position", "v != 3", "v != 4"),
+            ("optional_words", "v.checked_add(2)", "v.checked_add(3)"),
+            ("mapped_count", "word.rotate_left(13)", "word.rotate_left(14)"),
+            ("inspect_hits", "v == 32", "v == 34"),
+            ("transformed_loop", "v.rotate_left(9)", "v.rotate_left(10)"),
+            ("transformed_range", "v.rotate_left(i)", "v.rotate_right(i)"),
+            ("borrowed_filter", "**v == 59", "**v == 60"),
+            ("destructured_filter", "v < 61", "v <= 61"),
+            ("partially_borrowed", "*v == 65", "*v == 66"),
+            ("separate_move_copy", "sum ^ f(71)", "sum ^ f(72)"),
             ("range_count", "(3u32..n)", "(4u32..n)"),
             ("range_fold", "(1u32..5).rev()", "(1u32..4).rev()"),
             ("range_sum", "(2..6)", "(2..5)"),
@@ -1221,4 +1233,32 @@ fn consuming_range_checks() {
     assert!(matches!(raw(&src.replace("..=", ".."), code), Status::Mismatch(_)));
     let src = "#[no_mangle] fn f()->u32 { (0u32..=u32::MAX).count() as u32 }";
     assert!(matches!(raw(src, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn iterator_callbacks_preserve_side_effects_and_capture_modes() {
+    let copied = r#"
+        #[no_mangle] fn f(mut x:u32)->u32 {
+            let mut adjust = move |word:u32| { x ^= word; x };
+            let _ = [1u32, 2].iter().copied().map(adjust).sum::<u32>();
+            adjust(0)
+        }
+    "#;
+    assert_eq!(raw(copied, &[0x70, 0x47]), Status::Proved);
+    let shared = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut seen = 0u32;
+            let _ = [1u32, 2, 3].iter().filter(|&&v| v != 1)
+                .map(|&v| { seen += 1; v }).any(|v| v == 2);
+            seen
+        }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(shared, code), Status::Proved);
+    let no_match = shared.replace("v == 2", "v == 9");
+    assert!(matches!(raw(&no_match, code), Status::Mismatch(_)));
+    let panic = shared.replace("seen += 1", "seen += [1u32][v as usize]");
+    assert!(matches!(raw(&panic, code), Status::Unsupported(_)));
+    let skipped = panic.replace("v != 1", "v == 0");
+    assert_eq!(raw(&skipped, &[0, 0x20, 0x70, 0x47]), Status::Proved);
 }

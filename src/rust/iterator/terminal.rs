@@ -70,7 +70,7 @@ impl<'a> Parser<'_, 'a> {
     /// memory or computes a reversed position past an empty range.
     fn iter_lookup(
         &mut self,
-        iter: Collection,
+        iter: Collection<'a>,
         name: &str,
         mut args: Cursor<'a>,
         setup: &mut Vec<Stmt>,
@@ -103,7 +103,7 @@ impl<'a> Parser<'_, 'a> {
 
     fn consume(
         &mut self,
-        mut iter: Collection,
+        mut iter: Collection<'a>,
         c: &mut Cursor<'a>,
         depth: usize,
         setup: &mut Vec<Stmt>,
@@ -122,8 +122,8 @@ impl<'a> Parser<'_, 'a> {
             None
         };
         let mut args = c.group("(")?;
-        if name == "count" {
-            // None of the supported adapters runs user code per item.
+        if name == "count" && iter.stages.is_empty() {
+            // No callback can run on this chain.
             args.done()?;
             return Ok(iter.len());
         }
@@ -131,17 +131,34 @@ impl<'a> Parser<'_, 'a> {
             iter.span.reversed = !iter.span.reversed;
         }
         if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") {
+            if !iter.stages.is_empty() {
+                return Err("iterator lookup after a callback".into());
+            }
             return self.iter_lookup(iter, name, args, setup, depth);
         }
         let id = self.locals.len() as u32;
         let i = self.iter_binding(setup, "<iterator step>", expr(loc, UINT, EK::Const(0)));
         let test = self.binary("<", i.clone(), iter.len())?;
         let step = stmt::range_step(id, UINT, loc, false);
-        let copy = matches!(name, "sum" | "product") && matches!(iter.item, Item::Reference);
-        let item = iter.element(self, iter.span.position(i.clone()), copy)?;
+        let item = iter.element(self, iter.span.position(i.clone()), false)?;
+        let filtered = iter.stages.iter().any(transform::Transform::filters);
+        let mut actions = Vec::new();
+        let stages = std::mem::take(&mut iter.stages);
+        let item = self.apply_transforms(stages, item, &mut actions, depth)?;
         let (body, result) = match name {
+            "count" => {
+                args.done()?;
+                let n = self.iter_binding(setup, "<iterator count>", expr(loc, UINT, EK::Const(0)));
+                let next = offset(n.clone(), BinOp::Add, expr(loc, UINT, EK::Const(1)));
+                (SK::Expr(assign(&n, next)), n)
+            }
             "sum" | "product" => {
                 args.done()?;
+                let item = if memory::is_ref(self.prog, item.ty) {
+                    self.copy_item(item, false)?
+                } else {
+                    item
+                };
                 let item = if let Some(ty) = requested {
                     self.resolve(item, ty)?
                 } else {
@@ -176,7 +193,16 @@ impl<'a> Parser<'_, 'a> {
                 let cond = self.resolve(cond, BOOL)?;
                 // The returned position is in the original traversal order,
                 // even when rposition starts searching at the back.
-                let ordinal = if name == "rposition" {
+                let ordinal = if filtered {
+                    if name == "rposition" {
+                        return Err("rposition requires a known item count".into());
+                    }
+                    let n = self.iter_binding(setup, "<accepted count>", expr(loc, UINT, EK::Const(0)));
+                    let ordinal = self.iter_binding(&mut actions, "<accepted position>", n.clone());
+                    let next = offset(n.clone(), BinOp::Add, expr(loc, UINT, EK::Const(1)));
+                    actions.push(stmt(SK::Expr(assign(&n, next))));
+                    ordinal
+                } else if name == "rposition" {
                     let last = offset(iter.len(), BinOp::Sub, expr(loc, UINT, EK::Const(1)));
                     offset(last, BinOp::Sub, i)
                 } else {
@@ -216,7 +242,13 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => return Err(format!("unsupported consuming iterator method '{name}'")),
         };
-        setup.push(stmt(SK::For(None, Some(test), Some(step), Box::new(stmt(body)))));
+        actions.push(stmt(body));
+        setup.push(stmt(SK::For(
+            None,
+            Some(test),
+            Some(step),
+            Box::new(stmt(SK::Block(actions))),
+        )));
         Ok(result)
     }
 }

@@ -3,6 +3,7 @@
 mod groups;
 mod range;
 mod terminal;
+mod transform;
 
 use super::expr::expr;
 use super::*;
@@ -62,11 +63,12 @@ impl Span {
     }
 }
 
-pub(super) struct Collection {
+pub(super) struct Collection<'a> {
     source: Expr,
     item: Item,
     span: Span,
-    pair: Option<Pair>,
+    pair: Option<Pair<'a>>,
+    stages: Vec<transform::Transform<'a>>,
 }
 
 enum Item {
@@ -77,12 +79,12 @@ enum Item {
 }
 
 // Both adapters fix their mapping before a subsequent skip, take or rev.
-enum Pair {
+enum Pair<'a> {
     Enumerate(Span),
-    Zip(Span, Box<Collection>),
+    Zip(Span, Box<Collection<'a>>),
 }
 
-impl Collection {
+impl<'a> Collection<'a> {
     pub(super) fn len(&self) -> Expr {
         self.span.len()
     }
@@ -107,13 +109,20 @@ impl Collection {
 
     pub(super) fn items(
         self,
-        parser: &mut Parser<'_, '_>,
+        parser: &mut Parser<'_, 'a>,
         step: Expr,
         first: Option<bool>,
         last: bool,
+        body: &mut Vec<Stmt>,
+        depth: usize,
     ) -> Result<(Option<Expr>, Expr)> {
         let pos = self.span.position(step);
         match (&self.pair, first) {
+            (None, None) if !self.stages.is_empty() => {
+                let item = self.element(parser, pos, false)?;
+                let item = parser.apply_transforms(self.stages, item, body, depth)?;
+                Ok((None, if last { parser.copy_item(item, false)? } else { item }))
+            }
             (None, None) => Ok((None, self.element(parser, pos, last)?)),
             (Some(Pair::Enumerate(before)), Some(false)) => {
                 let ordinal = before.ordinal(pos.clone());
@@ -290,7 +299,12 @@ impl<'a> Parser<'_, 'a> {
 
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
-    pub(super) fn iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>, allow_pair: bool) -> Result<Collection> {
+    pub(super) fn iterator(
+        &mut self,
+        src: Cursor<'a>,
+        setup: &mut Vec<Stmt>,
+        allow_pair: bool,
+    ) -> Result<Collection<'a>> {
         let input = match self.range_source(src, setup)? {
             Some((lo, ty, hi, suffix)) => (lo, Item::Range(ty), hi, suffix),
             None => self.array_source(src, setup)?,
@@ -305,7 +319,7 @@ impl<'a> Parser<'_, 'a> {
         input: (Expr, Item, Expr, Cursor<'a>),
         setup: &mut Vec<Stmt>,
         allow_pair: bool,
-    ) -> Result<(Collection, Cursor<'a>)> {
+    ) -> Result<(Collection<'a>, Cursor<'a>)> {
         let (source, mut item, hi, mut suffix) = input;
         let lo = expr(source.loc, UINT, EK::Const(0));
         let mut span = Span {
@@ -341,6 +355,9 @@ impl<'a> Parser<'_, 'a> {
                         args.t = rest;
                     }
                     let other = self.iterator(args, setup, false)?;
+                    if !other.stages.is_empty() {
+                        return Err("unsupported iterator callback inside zip".into());
+                    }
                     let before = span.clone();
                     self.limit_span(&mut span, other.len(), false, setup)?;
                     pair = Some(Pair::Zip(before, Box::new(other)));
@@ -367,12 +384,18 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
+        let stages = if pair.is_none() {
+            self.transforms(&mut suffix, setup, &mut span)?
+        } else {
+            Vec::new()
+        };
         Ok((
             Collection {
                 source,
                 item,
                 span,
                 pair,
+                stages,
             },
             suffix,
         ))

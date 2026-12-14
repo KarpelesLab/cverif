@@ -132,3 +132,76 @@ pub fn range_last(x: i32) -> i32 {
 pub fn range_position(x: u32) -> usize {
     (1u32..5).position(|v| v == x).unwrap_or(8)
 }
+
+#[unsafe(no_mangle)]
+pub fn mapped_words(a:&[u32; 3]) -> u32 {
+    a.iter().map(|&v| v.rotate_left(7)).sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn filtered_words(a:&[u32; 4]) -> u32 {
+    a.iter().copied().filter(|&v| v < 7).sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn filtered_position(a:&[u32; 4]) -> usize {
+    a.iter().copied().filter(|&v| v != 3).position(|w| w == 7).unwrap_or(12)
+}
+
+#[unsafe(no_mangle)]
+pub fn optional_words(a:&[u32; 3]) -> u32 {
+    a.iter().filter_map(|&v| v.checked_add(2)).sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn mapped_count(a:&[u32; 3]) -> u32 {
+    let mut check = 1u32;
+    let n = a.iter().map(|&word| {
+        check ^= word.rotate_left(13);
+        word
+    }).count();
+    check ^ (n as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn inspect_hits(a:&[u32; 3]) -> u32 {
+    let mut x = 0u32;
+    let _ = a.iter().copied().inspect(|&v| { x ^= v; }).any(|v| v == 32);
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn transformed_loop(a:&[u32; 2]) -> u32 {
+    let mut x = 1u32;
+    for word in a.iter().map(|&v| v.rotate_left(9)).filter(|&w| w < 33).rev() {
+        x = x.rotate_left(3) ^ word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn transformed_range(v:u32) -> u32 {
+    (1u32..4).map(|i| v.rotate_left(i)).fold(2u32, |x, y| x ^ y)
+}
+
+#[unsafe(no_mangle)]
+pub fn borrowed_filter(a:&[u32; 4]) -> usize {
+    a.iter().filter(|v| **v == 59).count()
+}
+
+#[unsafe(no_mangle)]
+pub fn destructured_filter(a:&[u32; 3]) -> u32 {
+    a.iter().filter(|&&v| v < 61).copied().sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn partially_borrowed(a:&[u32; 3]) -> usize {
+    a.iter().filter(|&v| *v == 65).count()
+}
+
+#[unsafe(no_mangle)]
+pub fn separate_move_copy(mut x: u32, a: &[u32; 2]) -> u32 {
+    let mut f = move |v: u32| { x ^= v; x };
+    let sum: u32 = a.iter().copied().map(f).sum();
+    sum ^ f(71)
+}
