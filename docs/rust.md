@@ -43,8 +43,27 @@ cverif firmware.elf --compile-commands build/compile_commands.json mix.rs
 ```
 
 C preprocessor flags and compilation database entries apply to C. Supply the
-Rust files as source arguments. Use the same files as the build, with the
-relevant configuration already selected.
+Rust files as source arguments. Give the build's crate name with
+`--crate-name` when it differs from the file stem.
+
+## Conditional compilation
+
+For item attributes `cfg` and `cfg_attr`, give the predicates enabled when
+the object was built. The simplest way to record them is to ask rustc with
+the same target and flags.
+
+```sh
+rustc --print cfg --target thumbv7em-none-eabi -O --cfg 'feature="fast"' > build.cfg
+cverif mix.o mix.rs --rust-cfg build.cfg
+```
+
+`--rust-cfg` treats the file as a complete list. Only use it when the file
+includes the crate's features and any flags set by build scripts. To name
+individual known predicates instead, repeat `--cfg 'feature="fast"'`.
+Unspecified predicates remain unknown in this mode, except for the fixed
+Thumb architecture, pointer width and byte order. Unknown conditions can
+leave a function unsupported or a file unreadable. The report records the
+supplied settings.
 
 Rust can call functions declared in an `extern "C"` block. For example,
 this declaration lets Rust call the C function `unsigned increment(unsigned)`
@@ -73,7 +92,7 @@ an import block stops at the first unsupported declaration.
   `#![crate_name = "..."]` or the file stem with hyphens replaced by underscores.
   Only complete root paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
-  Pass a crate root under its build name when the build sets a custom name.
+  Use `--crate-name` for a custom build name.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif accepts only 32-bit
   arguments and 32-bit or unit results, and the verdict states the assumption

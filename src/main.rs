@@ -206,6 +206,10 @@ OPTIONS:
                            name the build gave the compiler (a compilation database's file,
                            else the file's compile unit in the debug information, with the
                            prefix maps the build recorded), else the name given to cverif
+    --crate-name <NAME>    The crate name used by rustc for a Rust source
+    --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
+    --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
+                           (rustc --print cfg with the build's target and options)
     --compile-commands <FILE>
                            A compilation database (compile_commands.json): each C file listed
                            is a source, read with the -I, -isystem, -iquote, -idirafter, -D,
@@ -559,6 +563,16 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .forced_includes
                 .push(it.next().ok_or("-include needs a file")?.into()),
+            "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
+            "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
+            "--rust-cfg" => {
+                let path = it.next().ok_or("--rust-cfg needs a file")?;
+                let flags = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                for flag in flags.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    a.copts.rust.add_cfg(flag).map_err(|e| format!("{path}: {e}"))?;
+                }
+                a.copts.rust.complete = true;
+            }
             "--compile-commands" => a
                 .compile_commands
                 .push(it.next().ok_or("--compile-commands needs a file")?.into()),
@@ -896,6 +910,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .collect();
     if !rust_only {
         report.source_assumptions = a.copts.assumptions(&image);
+    }
+    if rust_units > 0 && (copts.rust.complete || !copts.rust.cfg.is_empty()) {
+        let how = if copts.rust.complete {
+            "all enabled predicates"
+        } else {
+            "known predicates"
+        };
+        let cfg = copts.rust.cfg.iter().cloned().collect::<Vec<_>>().join(", ");
+        report
+            .source_assumptions
+            .push(("Rust cfg".into(), format!("{how} [{cfg}]")));
     }
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)

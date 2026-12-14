@@ -2,6 +2,8 @@
 //! the same typed expressions, control-flow graphs and coverage points as the C
 //! front end. In particular no compiler output stands in for the source.
 
+mod cfg;
+pub use cfg::Options;
 mod expr;
 mod lex;
 mod stmt;
@@ -24,19 +26,21 @@ type Result<T> = std::result::Result<T, String>;
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
 pub fn parse_text(name: &str, src: &str) -> Result<Program> {
-    crate::c::rust_text(name, src)
+    crate::c::rust_text(name, src, &Default::default())
 }
 
 // A cursor is bounded by its item, block or argument list. Recovering from an
 // unsupported body never resumes inside the body or consumes the next item.
+type Cursor<'a> = Tokens<'a, 'a>;
+
 #[derive(Clone, Copy)]
-struct Cursor<'a> {
-    t: &'a [Token<'a>],
+struct Tokens<'a, 's> {
+    t: &'a [Token<'s>],
     file: u16,
     end: u32,
 }
 
-impl<'a> Cursor<'a> {
+impl<'s> Tokens<'_, 's> {
     fn loc(&self) -> Loc {
         Loc {
             file: self.file,
@@ -44,11 +48,11 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn peek(&self) -> &'a str {
+    fn peek(&self) -> &'s str {
         self.t.first().map_or("", |t| t.text)
     }
 
-    fn next(&mut self) -> Result<&'a str> {
+    fn next(&mut self) -> Result<&'s str> {
         let Some((t, rest)) = self.t.split_first() else {
             return Err("unexpected end of input".into());
         };
@@ -80,7 +84,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn ident(&mut self) -> Result<&'a str> {
+    fn ident(&mut self) -> Result<&'s str> {
         let name = self.next()?;
         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || name.contains(['"', '#', '\'']) {
             return Err(format!("expected a name, found '{name}'"));
@@ -318,13 +322,9 @@ fn imports<'a>(
     Ok(())
 }
 
-fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> Result<Vec<Item<'a>>> {
+fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opts: &Options) -> Result<Vec<Item<'a>>> {
     let mut out = Vec::new();
-    let mut krate = std::path::Path::new(&prog.files[src.file as usize])
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .replace('-', "_");
+    let mut krate = opts.crate_id(&prog.files[src.file as usize])?;
     while !src.t.is_empty() {
         let mut export = Export::default();
         while src.eat("#") {
@@ -470,14 +470,20 @@ struct Parser<'p, 'a> {
     unchecked: bool,
 }
 
-pub(crate) fn parse_unit(prog: &mut Program, externs: &mut Externs, file: u16, src: &str) -> Result<()> {
-    let tokens = lex::lex(src)?;
+pub(crate) fn parse_unit(
+    prog: &mut Program,
+    externs: &mut Externs,
+    file: u16,
+    src: &str,
+    opts: &Options,
+) -> Result<()> {
+    let tokens = cfg::select(lex::lex(src)?, opts)?;
     let cursor = Cursor {
         t: &tokens,
         file,
         end: tokens.last().map_or(1, |t| t.line),
     };
-    let items = items(prog, externs, cursor)?;
+    let items = items(prog, externs, cursor, opts)?;
     let mut functions = HashMap::new();
     for i in &items {
         if functions.insert(i.name, (i.id, i.ty.clone())).is_some() {

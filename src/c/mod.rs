@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default, Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
+    /// Rust crate name and conditional compilation inputs.
+    pub rust: crate::rust::Options,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, String)>,
     /// Macros undefined with `-U` (applied after `defines`).
@@ -708,7 +710,7 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     if Path::new(name).extension().is_some_and(|e| e == "rs") {
-        return crate::rust::parse_text(name, src);
+        return rust_text(name, src, opts);
     }
     let target = opts.told(&opts.target);
     // (No compile unit is known to be this text's: only what cverif was told.)
@@ -1349,9 +1351,9 @@ impl Pre {
 }
 
 /// Assemble a single Rust unit using the same file and unit numbering as for mixed programs.
-pub(crate) fn rust_text(name: &str, src: &str) -> Result<ast::Program, String> {
+pub(crate) fn rust_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let path = Path::new(name);
-    assemble(&[path.into()], &Options::default(), &[&Pre::rust(path, src.into())])
+    assemble(&[path.into()], opts, &[&Pre::rust(path, src.into())])
         .map(|(prog, _)| prog)
         .map_err(|mut errors| errors.swap_remove(0).1)
 }
@@ -1396,7 +1398,7 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = &pre.rust {
-            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src)
+            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src, &opts.rust)
                 .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
             parse::UnitDecls::default()
         } else {
