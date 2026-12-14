@@ -1780,3 +1780,34 @@ fn invalid_or_ambiguous_let_patterns_are_rejected() {
         assert!(matches!(status, Status::Unsupported(_)), "{statement}: {status:?}");
     }
 }
+
+#[test]
+fn thumb_array_rest_bindings() {
+    thumb_mutants(
+        "rust_array_rest.rs",
+        &[
+            ("read_middle", "mid[1].rotate_left(3)", "mid[0].rotate_left(3)"),
+            ("update_middle", "mid[2] += 7", "mid[1] += 7"),
+            ("update_local", "rest[0] += 11", "rest[1] += 11"),
+            ("copy_middle", "rest[0] += 17", "rest[0] += 18"),
+            ("empty_middle", "empty @ .., _", "empty @ .."),
+        ],
+    );
+}
+
+#[test]
+fn named_array_rest_requires_one_known_length() {
+    let code = &[3, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] fn f(a:&[u32; 5])->usize { let &[_, ref mid @ .., _] = a; mid.len() }";
+    assert_eq!(raw(src, code), Status::Proved);
+    for bad in [
+        src.replace("ref mid @ .., _", "ref mid @ .., .."),
+        src.replace("ref mid @ .., _", "ref mid @ .., other @ .."),
+        src.replace("&[_, ref mid @ .., _]", "[_,mid @ ..,_]")
+            .replace("u32; 5", "u32"),
+        src.replace("u32; 5", "u32; 65536").replace("ref mid", "mid"),
+        src.replace("mid.len()", "mid[3] as usize"),
+    ] {
+        assert!(matches!(raw(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}

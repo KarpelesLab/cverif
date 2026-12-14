@@ -54,6 +54,31 @@ fn rest(pat: &Cursor<'_>) -> bool {
     pat.peek() == ".." && pat.t.len() == 1
 }
 
+fn rest_binding(mut pat: Cursor<'_>) -> Option<Cursor<'_>> {
+    let [binding @ .., at, dots] = pat.t else { return None };
+    if at.text != "@" || dots.text != ".." || binding.is_empty() {
+        return None;
+    }
+    pat.t = binding;
+    Some(pat)
+}
+
+/// A named rest is a fixed array in its own right. Project a subarray
+/// place so a borrow still addresses the source and a value gets a copy.
+fn subarray(p: &mut Parser<'_, '_>, base: &Expr, elem: TypeId, first: usize, len: usize) -> Result<Expr> {
+    let EK::Load(place) = &base.kind else {
+        return Err("expected a Rust array place".into());
+    };
+    // Both indices are bounded by the parent array's known length.
+    let stride = p.prog.size_of(elem).ok_or("unknown Rust element size")?;
+    let offset = (first as u32)
+        .checked_mul(stride)
+        .ok_or("Rust subarray offset overflow")?;
+    let ty = memory::array_type(p.prog, elem, len as u32)?;
+    let field = expr(base.loc, ty, EK::Member(place.clone(), offset));
+    Ok(expr(base.loc, ty, EK::Load(Box::new(field))))
+}
+
 fn deref(p: &mut Parser<'_, '_>, x: Expr) -> Result<Expr> {
     if !memory::is_ref(p.prog, x.ty) {
         return Err("expected a reference for Rust binding pattern".into());
@@ -71,6 +96,44 @@ struct Bindings<'a> {
 }
 
 impl<'a> Bindings<'a> {
+    fn named(
+        &mut self,
+        p: &mut Parser<'_, 'a>,
+        parts: Vec<Cursor<'a>>,
+        value: Expr,
+        len: usize,
+        borrowed: bool,
+        depth: usize,
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut omitted = false;
+        for mut part in parts {
+            if omitted {
+                return Err("expected a trailing Rust record rest".into());
+            }
+            if rest(&part) {
+                omitted = true;
+                continue;
+            }
+            let mut scan = part;
+            scan.eat("ref");
+            scan.eat("mut");
+            let field = scan.ident()?;
+            if !seen.insert(field) {
+                return Err("duplicate Rust record pattern field".into());
+            }
+            if scan.eat(":") {
+                part = scan;
+            }
+            let item = p.field(value.clone(), field)?;
+            self.bind(p, part, item, borrowed, depth + 1)?;
+        }
+        if !omitted && seen.len() != len {
+            return Err("incomplete Rust record pattern".into());
+        }
+        Ok(())
+    }
+
     fn bind(
         &mut self,
         p: &mut Parser<'_, 'a>,
@@ -110,7 +173,12 @@ impl<'a> Bindings<'a> {
             {
                 return Err("expected a distinct irrefutable Rust binding".into());
             }
-            let binding = if explicit || borrowed { p.borrow(value)? } else { value };
+            let binding = if explicit || borrowed {
+                p.borrow(value)?
+            } else {
+                let ty = value.ty;
+                p.resolve(value, ty)?
+            };
             self.statements.push(Stmt {
                 loc: binding.loc,
                 kind: p.binding(name, binding),
@@ -152,44 +220,28 @@ impl<'a> Bindings<'a> {
         let record = &p.prog.records[id as usize];
         let len = array.map_or(record.fields.len(), |(_, n)| n as usize);
         if opener == "{" {
-            let mut seen = HashSet::new();
-            let mut omitted = false;
-            for mut part in parts {
-                if omitted {
-                    return Err("expected a trailing Rust record rest".into());
-                }
-                if rest(&part) {
-                    omitted = true;
-                    continue;
-                }
-                let mut scan = part;
-                scan.eat("ref");
-                scan.eat("mut");
-                let field = scan.ident()?;
-                if !seen.insert(field) {
-                    return Err("duplicate Rust record pattern field".into());
-                }
-                if scan.eat(":") {
-                    part = scan;
-                }
-                let item = p.field(value.clone(), field)?;
-                self.bind(p, part, item, borrowed, depth + 1)?;
-            }
-            if !omitted && seen.len() != len {
-                return Err("incomplete Rust record pattern".into());
-            }
-            return Ok(());
+            return self.named(p, parts, value, len, borrowed, depth);
         }
         if opener == "(" && record.fields.first().is_none_or(|f| &*f.name != "0") {
             return Err("expected a positional Rust record".into());
         }
-        let skipped = parts.iter().filter(|field| rest(field)).count();
+        let skipped = parts
+            .iter()
+            .filter(|field| rest(field) || rest_binding(**field).is_some())
+            .count();
         let used = parts.len() - skipped;
         if skipped > 1 || used > len || skipped == 0 && used != len {
             return Err("Rust binding pattern has different arity".into());
         }
         let mut i = 0;
         for part in parts {
+            if let Some(name) = rest_binding(part) {
+                let (elem, _) = array.ok_or("only array patterns can bind a rest")?;
+                let item = subarray(p, &value, elem, i, len - used)?;
+                self.bind(p, name, item, borrowed, depth + 1)?;
+                i += len - used;
+                continue;
+            }
             if rest(&part) {
                 i += len - used;
                 continue;
@@ -222,7 +274,9 @@ impl<'a> Parser<'_, 'a> {
         }
         // An explicit ref to an existing place must retain its identity.
         // Saving the address also evaluates an effectful base only once.
-        let place = pat.t.iter().any(|t| t.text == "ref") && matches!(value.kind, EK::Load(_));
+        let place = !memory::is_ref(self.prog, value.ty)
+            && pat.t.iter().any(|t| t.text == "ref")
+            && matches!(value.kind, EK::Load(_));
         let value = if place { self.borrow(value)? } else { value };
         let loc = value.loc;
         let (save, value) = self.save("<pattern>", value);

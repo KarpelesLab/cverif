@@ -528,7 +528,9 @@ requirements.
 - A `let` declaration can destructure nested tuples, fixed arrays and
   named or tuple structs, including `_`, `..`, field renames and `mut`.
   For example, `let [first, .., last] = a;` borrows both elements if
-  `a` is a reference to an array. With a known layout, `ref` and `ref mut`
+  `a` is a reference to an array. A rest binding such as `mid @ ..`
+  captures the intervening fixed array, including an empty one, by
+  value or by reference. With a known layout, `ref` and `ref mut`
   bind the original place, including an indexed place. The initializer
   runs once before any binding shadows a name. Borrowing tuple fields
   through a pattern and edition-dependent binding modes are unsupported.
