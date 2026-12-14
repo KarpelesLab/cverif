@@ -68,8 +68,9 @@ library dependencies. This excludes unrelated targets such as host build
 dependencies. Procedural macro and build-script targets are skipped.
 Supply the original files at the paths recorded by Cargo. The messages
 omit some rustc flags. Give extra conditions as described below. With
-overflow checks enabled cverif has to prove that the operation cannot
-panic on each path reaching it.
+overflow checks enabled cverif normally has to prove that the operation
+cannot panic on each path reaching it. For aborting builds, see
+[Checking panic paths](#checking-panic-paths).
 
 For calls into other crates, capture Cargo's resolved dependency graph
 with the same platform, features and lockfile as the build.
@@ -196,7 +197,7 @@ module. The `cfg!` macro uses the same
 build predicates as `#[cfg]`. Procedural macros are outside this model.
 
 `matches!` uses the same patterns and guards as `match` and evaluates its
-input once. For `assert!`, `assert_eq!` and `assert_ne!`, cverif must prove
+input once. By default, for `assert!`, `assert_eq!` and `assert_ne!`, cverif must prove
 the condition on every path reaching the assertion. A possible panic leaves
 the function unsupported. Debug variants require a known `debug_assertions`
 setting from Cargo or the supplied cfg flags. When disabled, their arguments
@@ -205,6 +206,38 @@ For `panic!`, `unreachable!`, `todo!` and `unimplemented!`, the verifier
 must prove the invocation is unreachable. This also works in expressions
 such as a final wildcard arm of a match. Formatting and unwinding on a
 panic path remain unsupported.
+
+## Checking panic paths
+
+By default cverif requires a proof that each runtime check succeeds.
+If a build uses `-C panic=abort` and only the occurrence of the panic
+matters, use `--rust-panic-abort` to check both outcomes. For example,
+a function returning `a[i]` for a byte slice should return the right
+byte when `i < a.len()` and enter a panic routine otherwise.
+
+```sh
+rustc --edition=2024 --crate-type=lib --target thumbv7em-none-eabi \
+      -O -C panic=abort -C overflow-checks=yes --emit=obj \
+      tests/corpus/rust_panic.rs -o checks.o
+cverif checks.o tests/corpus/rust_panic.rs --rust-panic-abort --rust-overflow-checks
+```
+
+The option supplies `cfg(panic = "abort")`. The verifier compares which
+inputs fail, earlier calls, volatile accesses and the contents of external
+memory at the panic. It follows local helper code and stops at a recognized
+external `core` panic import. A proof involving that boundary records the
+assumption that these imports terminate execution and that diagnostic
+arguments and handler behavior are unobserved. A different message,
+location or panic kind can therefore give the same result. Use the
+default check if the handler logs, recovers, unwinds or has other
+effects that matter.
+
+Supported checks include indexing, arithmetic, assertions, explicit panics
+and selected option, result and slice operations. A message with formatting
+operands still requires a proof that the failing branch is unreachable.
+The abort contract is unavailable for constant-time checks. An unknown
+external call, or a build with a linked panic handler and no recognized
+panic import, can prevent a proof.
 
 ## Inline Thumb assembly
 
@@ -509,8 +542,9 @@ requirements.
   `wrapping_shl` and `wrapping_shr` need no such assumption. Rust division
   and remainder require a proof that the divisor cannot be zero and signed
   `MIN / -1` and `MIN % -1` cannot occur. Checks on ordinary arithmetic
-  and shifts likewise require proof when enabled. Panic paths and unwinding
-  remain unsupported.
+  and shifts likewise require proof when enabled. The optional
+  [panic check](#checking-panic-paths) can compare failures in aborting builds.
+  Unwinding remains unsupported.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
@@ -723,8 +757,8 @@ requirements.
   read and a write. This cannot establish indivisibility, race freedom
   or correctness under concurrent interference.
 - Shared and mutable references, fixed scalar arrays and borrowed scalar
-  slices support loads and stores. Safe indexing requires a proof of the
-  bounds check on every path. Array copies have independent storage.
+  slices support loads and stores. By default safe indexing requires a
+  proof of the bounds check on every path. Array copies have independent storage.
   Subranges and `split_at` or `split_at_mut` retain the original storage.
   Copies, swaps, fills and reversals need provable bounds and small lengths.
   A call to a runtime helper also needs a model or the helper's code.

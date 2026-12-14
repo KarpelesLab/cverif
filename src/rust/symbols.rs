@@ -234,6 +234,53 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
+/// External panic entry points from core. Accept only complete paths to
+/// known free functions, never an arbitrary function with the same basename.
+pub(crate) fn panic_import(symbol: &str) -> bool {
+    // A cold function nested inside the implementation is a second
+    // value namespace in v0. Keep it distinct from a module of the
+    // same name when resolving ordinary functions.
+    if let Some(outer) = symbol
+        .strip_prefix("_RNvNv")
+        .and_then(|s| s.strip_suffix("17len_mismatch_fail"))
+    {
+        return matches!(decode(&format!("_RNv{outer}")), Some((ref name,Some(false))) if name=="core::slice::copy_from_slice_impl");
+    }
+    let Some((path, None | Some(false))) = decode(symbol) else {
+        return false;
+    };
+    match path.as_str() {
+        "core::panicking::panic"
+        | "core::panicking::assert_failed_inner"
+        | "core::panicking::panic_fmt"
+        | "core::panicking::panic_bounds_check"
+        | "core::panicking::panic_nounwind"
+        | "core::slice::copy_from_slice_impl::len_mismatch_fail"
+        | "core::slice::index::slice_index_fail"
+        | "core::slice::index::slice_end_index_len_fail"
+        | "core::slice::index::slice_start_index_len_fail"
+        | "core::slice::index::slice_index_order_fail"
+        | "core::option::unwrap_failed"
+        | "core::result::unwrap_failed" => true,
+        _ if path.starts_with("core::panicking::assert_failed::<") => true,
+        _ => matches!(
+            path.strip_prefix("core::panicking::panic_const::panic_const_"),
+            Some(
+                "add_overflow"
+                    | "sub_overflow"
+                    | "mul_overflow"
+                    | "div_overflow"
+                    | "rem_overflow"
+                    | "neg_overflow"
+                    | "shl_overflow"
+                    | "shr_overflow"
+                    | "div_by_zero"
+                    | "rem_by_zero"
+            )
+        ),
+    }
+}
+
 pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
     let functions = prog
         .rust
@@ -287,6 +334,29 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_core_panic_imports() {
+        for name in [
+            "_ZN4core9panicking5panic17h0123456789abcdefE",
+            "_RNvNtCs77lLW6x7EPN_4core9panicking18panic_bounds_check",
+            "_RINvNtCs77lLW6x7EPN_4core9panicking13assert_failedjjEB4_",
+            "_RNvNvNtCs77lLW6x7EPN_4core5slice20copy_from_slice_impl17len_mismatch_fail",
+        ] {
+            assert!(panic_import(name), "{name}");
+            assert!(!panic_import(&format!("{name}x")));
+            assert!(!panic_import(&name.replace("4core", "4user")));
+            assert!(!panic_import(&name[1..]));
+        }
+        for name in [
+            "panic",
+            "core::panicking::panic",
+            "_RNvNtC4core9panicking10panic_hook",
+            "_RNvNtC4core5other5panic",
+        ] {
+            assert!(!panic_import(name));
+        }
+    }
 
     fn path(s: &str) -> Option<String> {
         decode(s).map(|(path, _)| path)

@@ -79,7 +79,10 @@ fn check_unit(prog: &Program, value: &Expr) -> Result<()> {
             EK::Call(callee, args) => {
                 if let EK::Addr(target) = &callee.kind
                     && let EK::Func(id) = target.kind
-                    && &*prog.funcs[id as usize].name == "__builtin_rust.assert"
+                    && matches!(
+                        &*prog.funcs[id as usize].name,
+                        "__builtin_rust.assert" | "__builtin_rust.assert_fmt"
+                    )
                     && let [test] = args.as_slice()
                 {
                     return match fold(prog, test) {

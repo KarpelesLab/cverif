@@ -437,6 +437,8 @@ pub struct Ctx {
     /// This execution entered Rust source, where moving a float preserves
     /// the bits even for NaNs. Require bit-exact comparisons in that case.
     pub(crate) rust_seen: bool,
+    /// Explore failing Rust runtime checks through the panic boundary.
+    pub(crate) rust_panic_abort: bool,
     /// Address of `__stack_chk_guard` in an image built with a stack protector (see
     /// `verify::Protector`).  Its bytes are memory like any other, on both sides.
     pub stack_guard: Option<u32>,
@@ -754,6 +756,7 @@ impl Ctx {
             overflow_guessed: false,
             rust: Default::default(),
             rust_seen: false,
+            rust_panic_abort: false,
             stack_guard: None,
             exposed_accesses: 0,
             guard_kept: false,

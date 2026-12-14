@@ -161,7 +161,7 @@ impl CExec<'_> {
             ) => {
                 typed_alignment(ctx, other, align);
                 let equal = ctx.tm.eq(len, n);
-                if !ctx.implied(equal) {
+                if !self.rust_guard(ctx, equal)? {
                     return self.unsupported("Rust slice lengths may differ", e);
                 }
                 let bytes = byte_count(ctx, len, stride)?;

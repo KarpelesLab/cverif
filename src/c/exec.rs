@@ -4349,6 +4349,8 @@ pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     pub mem: Mem,
     pub events: Vec<Event>,
+    /// The final event on this path is a failed Rust runtime check.
+    pub(crate) rust_panicked: bool,
     /// Values the path declassifies (`__cverif_declassify`, the `DECLASSIFY` of `cverif.h`),
     /// each with the path condition where it does (see `ct::Checker::declassify`).
     pub declassified: Vec<(T, Vec<T>)>,
@@ -5302,6 +5304,7 @@ impl<'a> CExec<'a> {
             env,
             mem: Mem::default(),
             events: Vec::new(),
+            rust_panicked: false,
             declassified: Vec::new(),
             rt_ended: Vec::new(),
             fell_off: false,
@@ -8533,6 +8536,21 @@ impl<'a> CExec<'a> {
         Ok(self.bool_to_int(ctx, c))
     }
 
+    /// By default, every Rust runtime check must be proved to succeed.
+    /// With an abort contract, explore both outcomes. The failure is a
+    /// distinct terminal event, never a condition on the caller's input.
+    fn rust_guard(&mut self, ctx: &mut Ctx, ok: T) -> R<bool> {
+        if !ctx.rust_panic_abort || !self.rust_body() {
+            return Ok(ctx.implied(ok));
+        }
+        if ctx.branch(ok)? {
+            return Ok(true);
+        }
+        self.event(ctx, "<Rust panic>", Vec::new(), None, true);
+        self.rust_panicked = true;
+        Err(Stop::Halt)
+    }
+
     fn rust_body(&self) -> bool {
         self.frames
             .last()
@@ -8611,7 +8629,7 @@ impl<'a> CExec<'a> {
                 // overflow checks. A proof has to cover every input.
                 let rust = self.rust_body();
                 if rust {
-                    if !ctx.implied(nz) {
+                    if !self.rust_guard(ctx, nz)? {
                         return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
                     }
                 } else {
@@ -8629,7 +8647,7 @@ impl<'a> CExec<'a> {
                     let bad = tm.and(e1, e2);
                     let ok = tm.not(bad);
                     if rust {
-                        if !ctx.implied(ok) {
+                        if !self.rust_guard(ctx, ok)? {
                             return Err(Stop::Unsupported("Rust division or remainder may overflow".into()));
                         }
                     } else {
@@ -8666,7 +8684,7 @@ impl<'a> CExec<'a> {
                 // build. Prove it in bounds before forming the pointer.
                 // In particular, never treat this as C undefined behavior.
                 let ok = if allow_end { tm.ule(a, b) } else { tm.ult(a, b) };
-                if !ctx.implied(ok) {
+                if !self.rust_guard(ctx, ok)? {
                     return Err(Stop::Unsupported("Rust index may be out of bounds".into()));
                 }
                 a
@@ -8681,7 +8699,7 @@ impl<'a> CExec<'a> {
                 if self.rust_body() {
                     // Wrapping shifts arrive already masked by the front
                     // end. For checked shifts use the full original count.
-                    if !ctx.implied(ok) {
+                    if !self.rust_guard(ctx, ok)? {
                         return Err(Stop::Unsupported("Rust shift count may be out of range".into()));
                     }
                 } else {
@@ -9205,7 +9223,7 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("checked.")
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
-                    if !ctx.implied(ok) {
+                    if !self.rust_guard(ctx, ok)? {
                         if op == "float.clamp" {
                             return Err(Stop::Unsupported(
                                 "Rust float clamp may panic on NaN or reversed bounds".into(),
@@ -9223,9 +9241,25 @@ impl<'a> CExec<'a> {
                     }
                     return Ok(value);
                 }
-                if matches!(method, "assert" | "panic" | "wide.divisor") && vals.len() == 1 {
+                // Formatting expressions can have side effects of their own
+                // before the panic call. Their failure remains unsupported.
+                if matches!(method, "assert_fmt" | "panic_fmt") && vals.len() == 1 {
                     let holds = ctx.tm.nonzero(vals[0].0);
                     if !ctx.implied(holds) {
+                        return Err(Stop::Unsupported(
+                            if method == "panic_fmt" {
+                                "a Rust panic macro may evaluate message arguments"
+                            } else {
+                                "Rust assertion may panic and evaluate message arguments"
+                            }
+                            .into(),
+                        ));
+                    }
+                    return Ok(void);
+                }
+                if matches!(method, "assert" | "panic" | "wide.divisor") && vals.len() == 1 {
+                    let holds = ctx.tm.nonzero(vals[0].0);
+                    if !self.rust_guard(ctx, holds)? {
                         let why = match method {
                             "wide.divisor" => "Rust division or remainder by zero may panic",
                             "panic" => "a Rust panic macro may be reached",
@@ -9237,7 +9271,7 @@ impl<'a> CExec<'a> {
                 }
                 if method == "unwrap" && vals.len() == 1 {
                     let present = ctx.tm.nonzero(vals[0].0);
-                    if !ctx.implied(present) {
+                    if !self.rust_guard(ctx, present)? {
                         return Err(Stop::Unsupported("Rust unwrap or expect may panic".into()));
                     }
                     return Ok(void);
@@ -9247,7 +9281,7 @@ impl<'a> CExec<'a> {
                 }
                 if matches!(method, "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
                     let nz = ctx.tm.nonzero(vals[1].0);
-                    if !ctx.implied(nz) {
+                    if !self.rust_guard(ctx, nz)? {
                         return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
                     }
                 }

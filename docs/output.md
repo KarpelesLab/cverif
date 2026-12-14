@@ -294,6 +294,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(assuming caller frame of 724 bytes for f)` (`--caller-frame`, the mark `caller-frame=N`) | [usage.md](usage.md#functions-that-run-in-their-callers-frame---caller-frame) |
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
+| `Rust panic=abort with terminal core panic imports, ignoring diagnostic arguments and handler behavior` | [Rust panic paths](rust.md#checking-panic-paths) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
 | `Rust NonZeroU32 and NonZeroI32 values use one nonzero word` | [Rust NonZero integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option<NonZeroU32> and Option<NonZeroI32> use one word with zero for None` | [Rust optional NonZero integers](rust.md#function-names-and-calling-conventions) |

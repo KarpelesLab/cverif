@@ -99,6 +99,9 @@ pub struct Options {
     /// memory, results of external calls, volatile reads) are not signalling NaNs; quiet NaNs
     /// remain possible.  Off by default.
     pub no_snan: bool,
+    /// Compare Rust panic paths through an external core panic call.
+    /// Assumes panic=abort and unobservable diagnostic arguments.
+    pub rust_panic_abort: bool,
     /// Constant-time verification: what the command line marks (see `crate::ct`).
     pub ct: crate::ct::Options,
     /// What the program and the command line mark, located in the image (set by `verify_with`).
@@ -171,6 +174,7 @@ impl Default for Options {
             progress: None,
             mmio: DEFAULT_MMIO.to_vec(),
             no_snan: false,
+            rust_panic_abort: false,
             ct: Default::default(),
             ct_spec: None,
             caller_frames: Vec::new(),
@@ -7687,6 +7691,52 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.plain_terms = cx.plain_terms();
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
                 }
+                // The source stopped on a failing Rust check. Compare the
+                // complete observable prefix before the abort, as at a trap.
+                // Require the exact unresolved target of the call. Neither a
+                // local definition nor a guessed symbol is an abort contract.
+                if cx.rust_panicked && k + 1 == cx.events.len() && halted {
+                    if job.ct.is_some() || m.indirect.is_some() {
+                        return Err(Stop::Unsupported(
+                            "Rust panic call requires a direct non-CT check".into(),
+                        ));
+                    }
+                    // rustc sometimes emits a local formatting shim
+                    // before the call into core (e.g. assert_eq!).
+                    if let Some(at) = called.filter(|&a| code_at(job.image, a)) {
+                        m.follow_call(at);
+                        continue;
+                    }
+                    if called.and_then(|a| job.image.externals.get(&a)) != Some(&name)
+                        || !job.env.lib_unresolved.contains(&name)
+                        || !crate::rust::symbols::panic_import(&name)
+                    {
+                        return Err(Stop::Unsupported(format!(
+                            "unrecognized call {name} on Rust panic path"
+                        )));
+                    }
+                    let down = ctx.tm.sub(job.regs[13], m.regs[13]);
+                    let span = ctx.tm.konst(32, FRAME_SPAN.into());
+                    let in_frame = ctx.tm.ule(down, span);
+                    frame_rule(ctx, in_frame, || {
+                        "stack pointer outside the function's frame at Rust panic".into()
+                    })?;
+                    let ev = &cx.events[k];
+                    check_volatile(ctx, &cx, &m, usize::MAX)?;
+                    compare_world(
+                        ctx,
+                        job,
+                        &ev.writes,
+                        ev.epoch,
+                        &ev.exposed,
+                        &m,
+                        "memory at Rust panic",
+                        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+                    )?;
+                    ctx.rust.panic_abort = true;
+                    k += 1;
+                    break;
+                }
                 // The stack protector's call where the guard changed (see `protector_abort`).
                 if let Some(n) = protector_abort(ctx, job, &cx, &m, k, c_cut.is_some() || halted, &name)? {
                     // Both executions stop at this earlier return. A later
@@ -10430,6 +10480,9 @@ fn verify_attempt(
     ctx.no_snan = opts.no_snan;
     ctx.stack_guard = stack_guard(image);
     ctx.merge = opts.merge;
+    // Diagnostic arguments and the panic handler are outside the abort
+    // contract. They may themselves observe a secret.
+    ctx.rust_panic_abort = opts.rust_panic_abort && opts.ct_spec.is_none();
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
     ctx.order = opts.order;
     ctx.contract = opts.contract;
@@ -11597,6 +11650,12 @@ fn verify_attempt(
         out.report
             .assumes
             .push("no exception between a load-exclusive and its store-exclusive".into());
+    }
+    if ctx.rust.panic_abort {
+        out.report.assumes.push(
+            "Rust panic=abort with terminal core panic imports, ignoring diagnostic arguments and handler behavior"
+                .into(),
+        );
     }
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());

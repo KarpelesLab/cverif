@@ -60,6 +60,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Assumptions {
     pub unchecked: bool,
+    pub panic_abort: bool,
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
@@ -959,6 +960,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
     prog.rust.insert(
         id,
         Assumptions {
+            panic_abort: false,
             unchecked: false,
             core_paths: nonzero_values || nonzero_option,
             nonzero_values,

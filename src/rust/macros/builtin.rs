@@ -88,6 +88,17 @@ impl<'s> Expander<'_, 's> {
     }
 }
 
+// A plain literal requires no evaluation of formatting operands. Keep
+// other messages as proof obligations even under the abort contract.
+fn plain_message(args: Cursor<'_>) -> bool {
+    let Some((literal, rest)) = args.t.split_first() else {
+        return true;
+    };
+    literal.text.starts_with('"')
+        && !literal.text.contains(['{', '}', '\\'])
+        && (rest.is_empty() || matches!(rest,[comma] if comma.text==","))
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(in crate::rust) fn standard_macro(
         &mut self,
@@ -114,12 +125,17 @@ impl<'a> Parser<'_, 'a> {
         };
         if matches!(name, "panic" | "unreachable" | "todo" | "unimplemented") {
             // Even unreachable arguments may constrain a numeric local.
-            // The proof excludes every path reaching the invocation, so
-            // no formatting or unwinding behavior is assumed.
+            // A message with operands still needs a proof that the
+            // invocation cannot be reached.
             if !args.t.is_empty() && self.untyped_locals() {
                 return Err("Rust panic message may constrain an inferred local".into());
             }
-            let guard = self.builtin("__builtin_rust.panic".into(), VOID, vec![expr(loc, BOOL, EK::Const(0))]);
+            let method = if plain_message(args) { "panic" } else { "panic_fmt" };
+            let guard = self.builtin(
+                format!("__builtin_rust.{method}"),
+                VOID,
+                vec![expr(loc, BOOL, EK::Const(0))],
+            );
             return Ok(sequence(guard, expr(loc, NEVER, EK::Const(0))));
         }
         // Disabled debug assertions still participate in type inference.
@@ -142,8 +158,7 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => return Err(format!("unknown Rust assertion '{spelling}!'")),
         };
-        // Formatting arguments are evaluated only on a failing path. We
-        // require every path reaching the assertion to satisfy it.
+        // Formatting arguments are evaluated only on a failing path.
         if !args.eat(",") {
             args.done()?;
         } else if !args.t.is_empty() && self.untyped_locals() {
@@ -156,7 +171,8 @@ impl<'a> Parser<'_, 'a> {
             // short-circuiting all runtime effects of the operands.
             self.binary("||", expr(loc, BOOL, EK::Const(1)), condition)?
         };
-        Ok(self.builtin("__builtin_rust.assert".into(), VOID, vec![condition]))
+        let method = if plain_message(args) { "assert" } else { "assert_fmt" };
+        Ok(self.builtin(format!("__builtin_rust.{method}"), VOID, vec![condition]))
     }
 
     fn untyped_locals(&self) -> bool {

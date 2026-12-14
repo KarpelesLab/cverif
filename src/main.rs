@@ -214,6 +214,8 @@ OPTIONS:
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --rust-overflow-checks Require overflow checks for standalone Rust files
+    --rust-panic-abort     Check panic paths up to external core abort calls, ignoring
+                           diagnostics (requires a panic=abort build)
     --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
                            (rustc --print cfg with the build's target and options)
     --compile-commands <FILE>
@@ -588,6 +590,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
             "--rust-overflow-checks" => a.copts.rust.overflow_checks = true,
+            "--rust-panic-abort" => a.opts.rust_panic_abort = true,
             "--rust-cfg" => {
                 let path = it.next().ok_or("--rust-cfg needs a file")?;
                 let flags = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -646,6 +649,17 @@ fn parse_args() -> Result<Option<Args>, String> {
     a.opts.no_snan = a.assume.no_snan;
     if a.compare && !a.compile_commands.is_empty() {
         return Err("--compile-commands is not supported with --compare".into());
+    }
+    if a.opts.rust_panic_abort {
+        if a.copts
+            .rust
+            .cfg
+            .iter()
+            .any(|s| s.starts_with("panic=") && s != r#"panic="abort""#)
+        {
+            return Err("--rust-panic-abort conflicts with the Rust panic configuration".into());
+        }
+        a.copts.rust.add_cfg(r#"panic="abort""#)?;
     }
     if let Some(path) = messages {
         if pos.len() < if a.compare { 2 } else { 1 } {
@@ -958,6 +972,12 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .collect();
     if !rust_only {
         report.source_assumptions = a.copts.assumptions(&image);
+    }
+    if rust_units > 0 && a.opts.rust_panic_abort {
+        report.source_assumptions.push((
+            "Rust".into(),
+            "panic=abort with terminal core panic imports and unobserved diagnostics".into(),
+        ));
     }
     if rust_units > 0 && copts.rust.overflow_checks {
         report
