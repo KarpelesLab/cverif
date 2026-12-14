@@ -37,3 +37,50 @@ pub mod inner {
         }
     }
 }
+
+#[repr(C)]
+pub struct Pair {
+    byte: u8,
+    word: u32,
+}
+
+#[unsafe(no_mangle)]
+pub fn object_layout() -> usize {
+    core::mem::size_of::<Pair>() ^ core::mem::align_of::<Pair>()
+}
+
+#[unsafe(no_mangle)]
+pub fn bytes_in_slice(a: &[u16]) -> usize {
+    core::mem::size_of_val(a)
+}
+
+#[unsafe(no_mangle)]
+pub fn element_alignment(a: &[u32]) -> usize {
+    core::mem::align_of_val(a)
+}
+
+#[unsafe(no_mangle)]
+pub fn explicit_array_layout() -> usize {
+    core::mem::size_of::<[u16; 7]>()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn explicit_read(p: *const u32) -> u32 {
+    unsafe { read_volatile::<u32>(p) ^ 0xfe }
+}
+
+#[unsafe(no_mangle)]
+pub fn same_address(x: *const u32, y: *const u32) -> u32 {
+    core::ptr::eq(x, y) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn is_null(x: *const u32) -> u32 {
+    core::ptr::addr_eq(x, core::ptr::null::<u32>()) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn from_ref(x: &u32) -> u32 {
+    let p = core::ptr::from_ref(x);
+    unsafe { p.read() }
+}

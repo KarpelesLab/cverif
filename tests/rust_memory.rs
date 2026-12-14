@@ -417,7 +417,21 @@ fn volatile_accesses_are_observable() {
 #[test]
 fn core_memory_paths_and_aliases() {
     thumb_fixture("rust_core_memory.rs", |level, src, image, report| {
-        for name in ["via_alias", "addressed", "via_slice", "via_mut_slice", "inner_copy"] {
+        for name in [
+            "via_alias",
+            "addressed",
+            "via_slice",
+            "via_mut_slice",
+            "inner_copy",
+            "object_layout",
+            "bytes_in_slice",
+            "element_alignment",
+            "explicit_array_layout",
+            "explicit_read",
+            "same_address",
+            "is_null",
+            "from_ref",
+        ] {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
             assert!(f.assumes.iter().any(|s| s.contains("standard core library")), "{name}");
@@ -425,10 +439,20 @@ fn core_memory_paths_and_aliases() {
         let altered = src
             .replace("x ^ 0x12", "x ^ 0x13")
             .replace("a[i]", "a[i] ^ 1")
-            .replace("a[0] = v", "a[0] = !v");
+            .replace("a[0] = v", "a[0] = !v")
+            .replace("size_of::<[u16; 7]>", "size_of::<[u16; 8]>")
+            .replace("core::mem::size_of_val(a)", "core::mem::align_of_val(a)")
+            .replace("core::ptr::eq(x, y)", "core::ptr::eq(x, x)");
         let p = cverif::rust::parse_text("rust_core_memory.rs", &altered).unwrap();
         let r = verify(&p, image, &Options::default());
-        for name in ["via_alias", "via_slice", "via_mut_slice"] {
+        for name in [
+            "via_alias",
+            "via_slice",
+            "via_mut_slice",
+            "explicit_array_layout",
+            "bytes_in_slice",
+            "same_address",
+        ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(f.status, Status::Mismatch(_)),
@@ -465,4 +489,12 @@ fn copy_with_overlap_preserves_the_original_source() {
     assert!(matches!(raw(src, code), Status::Mismatch(_)));
     let disjoint = src.replace("copy_to", "copy_to_nonoverlapping");
     assert_eq!(raw(&disjoint, code), Status::Proved);
+}
+
+#[test]
+fn layout_queries_require_a_known_representation() {
+    let eight = &[8, 0x20, 0x70, 0x47];
+    let src = "struct Pair { byte:u8, word:u32 } #[no_mangle] fn f()->usize { core::mem::size_of::<Pair>() }";
+    assert!(matches!(raw(src, eight), Status::Unsupported(_)));
+    assert_eq!(raw(&format!("#[repr(C)] {src}"), eight), Status::Proved);
 }

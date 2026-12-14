@@ -704,6 +704,15 @@ impl<'a> Parser<'_, 'a> {
                     if c.peek() == "<" {
                         let path = self.names.resolve(self.module, &name)?;
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
+                            if !self.functions.contains_key(&path)
+                                && let Some(item) = self.names.core_memory_path(&path)
+                            {
+                                c.expect("<")?;
+                                let ty = c.ty(self.prog, self.names, self.module)?;
+                                c.eat(",");
+                                c.expect(">")?;
+                                return self.core_memory_call(item, Some(ty), c.group("(")?, depth);
+                            }
                             return Err(format!("unknown generic function '{name}'"));
                         }
                         return self.generic_call(loc, &path, c, depth);
@@ -726,7 +735,7 @@ impl<'a> Parser<'_, 'a> {
                 if !self.functions.contains_key(&path)
                     && let Some(item) = self.names.core_memory_path(&path)
                 {
-                    return self.core_memory_call(item, c.group("(")?, depth);
+                    return self.core_memory_call(item, None, c.group("(")?, depth);
                 }
                 self.direct_call(loc, &path, None, c.group("(")?, depth)
             }

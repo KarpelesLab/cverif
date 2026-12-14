@@ -158,10 +158,68 @@ impl<'a> Parser<'_, 'a> {
         Ok(sequence([a, b, n], call))
     }
 
+    fn layout_value(&self, loc: Loc, ty: TypeId, align: bool) -> Result<Expr> {
+        self.names.types.require_layout(ty)?;
+        if memory::slice_elem(self.prog, ty).is_some() || types::is_tuple(self.prog, ty) {
+            return Err("unspecified Rust aggregate layout".into());
+        }
+        let n = if align {
+            self.prog.align_of(ty)
+        } else {
+            self.prog.size_of(ty).ok_or("unknown Rust object size")?
+        };
+        Ok(expr(loc, UINT, EK::Const(u64::from(n))))
+    }
+
+    /// Evaluate a receiver once, even for a type of constant size. A
+    /// dynamically sized slice has a count of elements rather than bytes.
+    fn layout_of_val(&mut self, value: Expr, align: bool) -> Result<Expr> {
+        let loc = value.loc;
+        if let Some(elem) = memory::slice_elem(self.prog, value.ty) {
+            let (base, length) = self.array_parts(value)?;
+            let n = self.layout_value(loc, elem, align)?;
+            let result = if align {
+                n
+            } else {
+                expr(loc, UINT, EK::Bin(BinOp::Mul, Box::new(length), Box::new(n)))
+            };
+            return Ok(sequence([base], result));
+        }
+        if !memory::is_ref(self.prog, value.ty) {
+            return Err("expected reference for layout query".into());
+        }
+        let ty = self.prog.pointee(value.ty).unwrap();
+        Ok(sequence([value], self.layout_value(loc, ty, align)?))
+    }
+
     /// The ordinary resolver has already followed imports and checked for
     /// source definitions. Keep the standard-library assumption explicit.
-    pub(super) fn core_memory_call(&mut self, path: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn core_memory_call(
+        &mut self,
+        path: &str,
+        expected: Option<TypeId>,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.core_paths = true;
+        if matches!(path, "mem::size_of" | "mem::align_of") {
+            args.done()?;
+            let ty = expected.ok_or("expected an explicit Rust type for layout query")?;
+            return self.layout_value(args.loc(), ty, path == "mem::align_of");
+        }
+        if matches!(path, "ptr::null" | "ptr::null_mut") {
+            args.done()?;
+            let ty = expected
+                .filter(|&t| self.prog.is_arith(t))
+                .ok_or("expected a scalar pointer target")?;
+            return Ok(expr(args.loc(), self.prog.ptr_to(ty), EK::Const(0)));
+        }
         let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
+        if matches!(path, "mem::size_of_val" | "mem::align_of_val") {
+            args.eat(",");
+            args.done()?;
+            return self.layout_of_val(ptr, path == "mem::align_of_val");
+        }
         let elem = self
             .prog
             .types
@@ -170,8 +228,10 @@ impl<'a> Parser<'_, 'a> {
         let Some(elem) = elem.filter(|&ty| self.prog.is_arith(ty)) else {
             return Err("expected a pointer to a Rust scalar".into());
         };
+        if expected.is_some_and(|t| t != elem) {
+            return Err("explicit type differs from the pointer element type".into());
+        }
         let ptr = cast(ptr, self.prog.ptr_to(elem));
-        self.core_paths = true;
         if matches!(
             path,
             "ptr::copy" | "ptr::copy_nonoverlapping" | "ptr::swap_nonoverlapping" | "ptr::write_bytes"
@@ -188,6 +248,11 @@ impl<'a> Parser<'_, 'a> {
         };
         args.done()?;
         match path {
+            "ptr::eq" | "ptr::addr_eq" => {
+                let other = self.matching_pointer(arg.ok_or("expected two pointers")?, elem)?;
+                self.binary("==", cast(ptr, UINT), cast(other, UINT))
+            }
+            "ptr::from_ref" | "ptr::from_mut" if arg.is_none() => Ok(ptr),
             "ptr::swap"
             | "mem::swap"
             | "ptr::replace"
