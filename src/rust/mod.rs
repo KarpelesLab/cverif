@@ -5,6 +5,7 @@
 mod expr;
 mod lex;
 mod stmt;
+pub(crate) mod symbols;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;
@@ -16,6 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub native_abi: bool,
+    pub mangled: bool,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -204,7 +206,7 @@ struct Export<'a> {
 }
 
 impl<'a> Export<'a> {
-    fn attribute(&mut self, mut attr: Cursor<'a>, inner: bool) -> Result<()> {
+    fn attribute(&mut self, mut attr: Cursor<'a>, inner: bool, krate: &mut String) -> Result<()> {
         if attr.eat("unsafe") {
             let wrapped = attr.group("(")?;
             attr.done()?;
@@ -233,6 +235,17 @@ impl<'a> Export<'a> {
                 });
                 attr.done()?;
             }
+            "crate_name" if inner => {
+                attr.expect("=")?;
+                let name = attr
+                    .next()?
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .ok_or("unsupported Rust crate name")?;
+                *krate = name.to_string();
+                attr.done()?;
+            }
             "no_std" | "no_main" if inner => {}
             "inline" | "cold" | "must_use" | "allow" | "deny" | "warn" | "forbid" | "doc" | "link_section" => {}
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
@@ -247,11 +260,16 @@ impl<'a> Export<'a> {
 
 fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> Result<Vec<Item<'a>>> {
     let mut out = Vec::new();
+    let mut krate = std::path::Path::new(&prog.files[src.file as usize])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .replace('-', "_");
     while !src.t.is_empty() {
         let mut export = Export::default();
         while src.eat("#") {
             let inner = src.eat("!");
-            export.attribute(src.group("[")?, inner)?;
+            export.attribute(src.group("[")?, inner, &mut krate)?;
         }
         if src.t.is_empty() {
             break;
@@ -286,6 +304,17 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
         let shadows_type = |name: &str| primitive(name.strip_prefix("r#").unwrap_or(name)).is_some();
+        let macro_call = head.t.iter().enumerate().any(|(i, t)| {
+            t.text == "!"
+                && i > 0
+                && head.t[i - 1]
+                    .text
+                    .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && head
+                    .t
+                    .get(i + 1)
+                    .map_or(body.is_some(), |n| matches!(n.text, "(" | "["))
+        });
         let shadows = match head.peek() {
             "type" | "struct" | "enum" | "union" | "mod" | "trait" => {
                 head.t.get(1).is_some_and(|t| shadows_type(t.text))
@@ -296,21 +325,14 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
                 .chain(body.into_iter().flat_map(|b| b.t))
                 .any(|t| shadows_type(t.text) || t.text == "*"),
             "extern" if head.t.get(1).is_some_and(|t| t.text == "crate") => head.t.iter().any(|t| shadows_type(t.text)),
-            "macro_rules" => false,
-            _ => {
-                head.t
-                    .windows(2)
-                    .any(|w| w[0].text == "!" && matches!(w[1].text, "(" | "["))
-                    || head.t.last().is_some_and(|t| t.text == "!") && body.is_some()
-            }
+            _ => false,
         };
-        if shadows {
+        if shadows || macro_call {
             return Err(format!(
                 "a declaration on line {} may shadow a primitive type",
                 loc.line
             ));
         }
-        let Some(symbol) = export.symbol else { continue };
         head.eat("const");
         head.eat("unsafe");
         let c_abi = head.eat("extern");
@@ -318,14 +340,21 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
             head.eat("\"C\"");
         }
         if !head.eat("fn") {
-            if head.peek() == "static" {
+            if export.symbol.is_none() || head.peek() == "static" {
                 continue;
             }
             return Err(format!("unsupported Rust export on line {}", loc.line));
         }
         let name = head.ident()?;
+        if export.symbol.is_none() && (head.peek() != "(" || export.unsupported.is_some()) {
+            continue;
+        }
         let body = body.ok_or("missing Rust function body")?;
-        let sym = if symbol.is_empty() { name } else { symbol };
+        let sym: Arc<str> = match export.symbol {
+            Some("") => name.into(),
+            Some(s) => s.into(),
+            None => format!("{krate}::{name}").into(),
+        };
         let empty = FuncType {
             ret: VOID,
             params: vec![],
@@ -333,7 +362,7 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
             variadic: false,
             nonsecure: false,
         };
-        let mut f = Func::declaration(sym.into(), Arc::new(empty), false, false, loc);
+        let mut f = Func::declaration(sym, Arc::new(empty), false, false, loc);
         if let Err(e) = signature(prog, &mut f, head, c_abi) {
             f.locals.clear();
             f.unsupported = Some(e);
@@ -341,12 +370,22 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
             f.unsupported = export.unsupported;
         }
         f.body = Some(Body::default());
-        let id = externs.define(prog, f)?;
+        // No native helper acquires a C linkage name. Even private
+        // functions are checked for every input, whatever extra callers
+        // other modules or macro expansions may contain.
+        let id = if export.symbol.is_some() {
+            externs.define(prog, f)?
+        } else {
+            let id = prog.funcs.len() as u32;
+            prog.funcs.push(f);
+            id
+        };
         prog.rust.insert(
             id,
             Assumptions {
                 unchecked: false,
                 native_abi: !c_abi,
+                mangled: export.symbol.is_none(),
             },
         );
         prog.func_def_unit.resize(prog.funcs.len(), None);

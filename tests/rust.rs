@@ -172,7 +172,13 @@ fn rustc_thumb_objects_and_cli() {
         let result = Command::new(env!("CARGO_BIN_EXE_cverif"))
             .arg(&obj)
             .arg(&source)
-            .args(["--constant-time", "mix:x", "--json"])
+            .args([
+                "--constant-time",
+                "mix:x",
+                "--constant-time",
+                "thumb::fold_word:x",
+                "--json",
+            ])
             .arg(dir.join("report.json"))
             .output()
             .unwrap();
@@ -193,6 +199,8 @@ fn rustc_thumb_objects_and_cli() {
             "sign",
             "reverse",
             "abs_delta",
+            "thumb::fold_word",
+            "fold_and_add",
         ] {
             assert!(
                 stdout
@@ -201,7 +209,7 @@ fn rustc_thumb_objects_and_cli() {
                 "{name}: {stdout}"
             );
         }
-        assert!(stdout.contains("[constant time]"), "{stdout}");
+        assert!(stdout.matches("[constant time]").count() >= 2, "{stdout}");
         let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
         assert!(json.contains("Rust") && json.contains("mix"));
     }
@@ -232,8 +240,31 @@ fn no_assumption_that_a_shadowed_name_is_primitive() {
         "use types::*;",
         "macro_rules! alias { () => { type u32 = i32; } } alias!();",
         "#[make_alias] struct S;",
+        "macro_rules! union { () => { type u32 = i32; } } union!();",
+        "#[inline::make_alias] struct S;",
     ] {
         let src = format!("{prefix} #[no_mangle] pub extern \"C\" fn f(x:u32)->u32 {{x >> 1}}");
         assert!(cverif::rust::parse_text("shadow.rs", &src).is_err(), "{src}");
     }
+}
+
+#[test]
+fn native_functions_require_an_unambiguous_path() {
+    let src = r#"#![no_std]
+        #![crate_name = "app"]
+        #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+        pub fn add(x: u32) -> u32 { x.wrapping_add(1) }
+    "#;
+    let p = cverif::rust::parse_text("lib.rs", src).unwrap();
+    let check = |names: &str| {
+        let i = Image::from_raw(&[1, 0x30, 0x70, 0x47, 2, 0x30, 0x70, 0x47], 0x1000, names).unwrap();
+        cverif::c::exec::bind_symbols(&p, &i).funcs
+    };
+    assert_eq!(check("00001000 T _ZN3app3add17h0123456789abcdefE\n"), [Some(0x1000)]);
+    assert_eq!(check("00001000 T _RNvCs4_3app3add\n"), [Some(0x1000)]);
+    assert_eq!(check("00001000 T add\n00001004 T _RNvC5other3add\n"), [None]);
+    assert_eq!(
+        check("00001000 T _RNvCs4_3app3add\n00001004 T _RNvCs6_3app3add\n"),
+        [None]
+    );
 }

@@ -2659,6 +2659,18 @@ pub fn detect(image: &Image) -> FlagReport {
         attributes: build_attributes(&image.meta.attributes),
         ..Default::default()
     };
+    // The flag and optimisation heuristics below are calibrated for C
+    // compilers. Do not suggest a GCC command line for a rustc object.
+    if image
+        .comment
+        .as_deref()
+        .is_some_and(|c| c.split("; ").all(|s| s.starts_with("rustc version ")))
+    {
+        if f.insns != 0 {
+            identify_target(&f, &mut report);
+        }
+        return report;
+    }
     // The recorded command line, or failing that the longest producer string.
     let mut producers: Vec<&String> = image
         .meta

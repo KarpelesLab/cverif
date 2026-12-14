@@ -640,9 +640,14 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         globals: Vec::new(),
         ambiguous: Vec::new(),
     };
+    let rust = crate::rust::symbols::roots(prog, image);
     for (i, f) in prog.funcs.iter().enumerate() {
         if f.body.is_none() {
             out.funcs.push(None);
+            continue;
+        }
+        if prog.rust.get(&(i as u32)).is_some_and(|r| r.mangled) {
+            out.funcs.push(rust.get(&*f.name).copied().flatten());
             continue;
         }
         let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;

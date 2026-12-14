@@ -476,7 +476,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--strict-stack" => a.opts.limits.strict_stack = true,
             "--constant-time" => {
                 let v = it.next().ok_or("--constant-time needs a function name")?;
-                let (name, params) = match v.split_once(':') {
+                let (name, params) = match v.rsplit_once(':').filter(|(name, _)| !name.ends_with(':')) {
                     Some((n, p)) => (
                         n,
                         p.split(',')
@@ -896,7 +896,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     let mut read_as = if rust_units == 0 {
         copts.target_read_as().describe()
     } else {
-        let mut description = "Rust (exported functions, 32-bit Thumb)".to_string();
+        let mut description = "Rust (32-bit Thumb)".to_string();
         if rust_units < prog.units.len() {
             description.push_str(", C as ");
             description.push_str(&copts.target_read_as().describe());

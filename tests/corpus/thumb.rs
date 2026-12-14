@@ -53,3 +53,13 @@ pub extern "C" fn abs_delta(x: u32, y: u32) -> u32 {
     let d = if x > y { x - y } else { y - x };
     d
 }
+
+#[inline(never)]
+pub fn fold_word(x: u32) -> u32 {
+    x ^ x.rotate_right(13)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fold_and_add(x: u32) -> u32 {
+    fold_word(x).wrapping_add(17)
+}
