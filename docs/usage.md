@@ -229,6 +229,13 @@ is unchanged), `double` where the options are known without it. Where they are n
 (or a compiler other than GCC is named with the option), whether the build had it is
 not_sure: a function whose source has such a constant is proved only if it is proved both
 ways.
+
+For ARM GCC 12 through 16, `__GCC_ATOMIC_TEST_AND_SET_TRUEVAL` is predefined
+as 1. The unit's own producer must identify that compiler, or `--compiler`
+must supply it when no compiler was recorded for the unit. Explicit `-D`,
+`-U` and source directives still apply. Other compilers leave the value
+undecided.
+
 `__FILE_NAME__` is defined where the compiler has it (GCC 12, clang 9). Whether it is,
 `defined(__FILE_NAME__)` (and `#ifdef`), is 1 where the unit's own producer records GCC 12
 or later (or, where the image records no compiler for the unit, `--compiler` names one),

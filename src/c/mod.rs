@@ -473,8 +473,22 @@ pub(crate) struct GccFacts {
     /// preprocessed, as a string literal): `defined(__FILE_NAME__)` is 1 unless the source
     /// or `-U` undefines it, rather than not_sure.
     pub file_name: Option<FactSource>,
+    /// ARM GCC's test-and-set value, as used in its stdatomic.h (#136).
+    pub atomic_trueval: Option<FactSource>,
     /// Where cverif's command line says otherwise than the unit's records (which are taken).
     pub notes: Vec<String>,
+}
+
+impl GccFacts {
+    /// Add the unit's compiler constants to the target macros before the
+    /// compilation database and cverif's own -D and -U take effect.
+    fn predefines(&self, target: &target::Target) -> String {
+        let mut text = target.predefines();
+        if self.atomic_trueval.is_some() {
+            text.push_str("#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n");
+        }
+        text
+    }
 }
 
 /// The GCC facts of the unit `path`, whose own compile unit records `own` (None: no unit
@@ -504,6 +518,11 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
     let target::Compiler::Gcc(major, ..) = compiler else {
         return facts;
     };
+    // GCC's c-cppbuiltin.cc defines this from targetm.atomic_test_and_set_trueval.
+    // ARM uses the default value 1 from target.def in these releases.
+    if (12..=16).contains(&major) {
+        facts.atomic_trueval = Some(csrc);
+    }
     if major >= 12 {
         facts.file_name = Some(csrc);
     }
@@ -693,7 +712,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     let facts = gcc_facts(Path::new(name), None, None, opts);
     unsupported_options(&target)?;
     let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
-        let mut pp = lex::Preprocessor::new(Vec::new(), &target.predefines(), &[]).map_err(|e| Fail {
+        let mut pp = lex::Preprocessor::new(Vec::new(), &facts.predefines(&target), &[]).map_err(|e| Fail {
             at: None,
             msg: fmt_err(&[], &e),
             infeasible: None,
@@ -875,7 +894,7 @@ fn parse_units_collect(
             .chain(opts.forced_includes.iter().map(here))
             .collect();
         let mut pp =
-            lex::Preprocessor::new(dirs, &target.predefines(), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
+            lex::Preprocessor::new(dirs, &facts.predefines(&target), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
         pp.set_file_name_known(facts.file_name.is_some());
         pp.set_target_queries(&target);

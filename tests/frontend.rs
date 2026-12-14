@@ -1618,3 +1618,47 @@ fn gnu_attributes_refused() {
     let prog = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap();
     assert!(prog.funcs.iter().all(|f| f.unsupported.is_none()));
 }
+
+/// GCC's ARM target predefines the value used in stdatomic.h (#136).
+/// An image-wide compiler string cannot establish it for a particular unit.
+#[test]
+fn atomic_trueval_follows_the_recorded_gcc() {
+    const NAME: &str = "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL";
+    let src = write(
+        "atomic136/trueval.c",
+        "#if __GCC_ATOMIC_TEST_AND_SET_TRUEVAL == 1\n\
+         int trueval(void) { return __GCC_ATOMIC_TEST_AND_SET_TRUEVAL; }\n\
+         #else\nint trueval(void) { return 0; }\n#endif\n",
+    );
+    let Some(obj) = compile(GCC, &src, "g", &["-Os", "-g"]) else {
+        return;
+    };
+    let srcs = std::slice::from_ref(&src);
+    let load = || Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+    for version in ["12.2.1", "13.3.1"] {
+        let image = with_producers(load(), |_| format!("GNU C11 {version} -mthumb -Os"));
+        let r = check_image(image, srcs, Default::default());
+        assert_eq!(*status(&r, "trueval"), Status::Proved, "{}", describe(&r));
+    }
+    for producer in ["clang version 18.1.1", "GNU GIMPLE 13.3.1", ""] {
+        let mut image = load();
+        for unit in &mut image.units {
+            unit.producer = producer.to_owned();
+        }
+        let r = check_image(image, srcs, Default::default());
+        assert!(
+            matches!(status(&r, "trueval"), Status::Inconclusive(s) if s.contains(NAME)),
+            "{}",
+            describe(&r)
+        );
+    }
+    let mut undef = cverif::c::Options::default();
+    undef.undefines.push(NAME.to_owned());
+    let mut redefine = cverif::c::Options::default();
+    redefine.defines.push((NAME.to_owned(), "2".to_owned()));
+    for opts in [undef, redefine] {
+        let image = with_producers(load(), |_| "GNU C11 13.3.1 -mthumb -Os".into());
+        let r = check_image(image, srcs, opts);
+        assert!(matches!(status(&r, "trueval"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}

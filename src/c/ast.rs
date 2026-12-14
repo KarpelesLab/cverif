@@ -938,7 +938,7 @@ pub struct Program {
 impl Program {
     /// What is taken as known of GCC in the program's units, for the report's "source read
     /// as" line (None where nothing is): GCC's strict aliasing (with its rule beyond ISO C)
-    /// and `__FILE_NAME__`, each with the units it holds in and whether any of it came from
+    /// and predefined macros, each with the units it holds in and whether any of it came from
     /// cverif's command line rather than the image's records.
     pub fn gcc_facts_described(&self) -> Option<String> {
         use super::FactSource;
@@ -977,6 +977,10 @@ impl Program {
             part(
                 "__FILE_NAME__ defined (GCC 12 or later: the file's base name)",
                 &|i| self.unit_gcc_facts[i].file_name,
+            ),
+            part(
+                "__GCC_ATOMIC_TEST_AND_SET_TRUEVAL predefined as 1 (ARM GCC)",
+                &|i| self.unit_gcc_facts[i].atomic_trueval,
             ),
         ]
         .into_iter()
