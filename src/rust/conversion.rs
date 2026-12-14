@@ -100,7 +100,7 @@ impl<'a> Parser<'_, 'a> {
             target
         };
         let (elem, n) = memory::fixed(self.prog, array).ok_or("expected fixed Rust array target")?;
-        if !self.prog.is_arith(elem) || !borrowed && n > memory::MAX_ELEMENTS {
+        if !(self.prog.is_arith(elem) || wide::is_wide(self.prog, elem)) || !borrowed && n > memory::MAX_ELEMENTS {
             return Err("unsupported Rust array conversion".into());
         }
 

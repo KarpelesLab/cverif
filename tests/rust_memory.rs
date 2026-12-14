@@ -2153,3 +2153,118 @@ fn slice_returns_reject_expired_storage_and_invalid_byte_lengths() {
         "{bad:?}"
     );
 }
+
+#[test]
+fn thumb_wide_views_and_string_boundaries() {
+    thumb_mutants(
+        "rust_wide_views.rs",
+        &[
+            ("wide_owned", "pair[0] >> 64", "pair[1] >> 64"),
+            ("wide_mut", "pair[1] = value", "pair[0] = value"),
+            ("wide_fallback", "[9u128]", "[8u128]"),
+            ("wide_return", "&a[1..]", "&a[..1]"),
+            ("text_prefix", "&s[..i]", "&s[i..]"),
+            ("text_suffix", "s.get(i..)", "s.get(..i)"),
+        ],
+    );
+}
+
+#[test]
+fn returned_views_need_utf8_boundaries_and_wide_byte_extents() {
+    let f = "#[no_mangle] fn f(s:&str)->&str {if s.len() >= 2 { let _=&s[2..]; } s}";
+    let identity = &[0x70, 0x47];
+    let status = raw(f, identity);
+    assert!(
+        matches!(status,Status::Unsupported(ref why) if why.contains("UTF-8")),
+        "{status:?}"
+    );
+    assert_eq!(
+        raw(&f.replace("s.len() >= 2", "s.is_char_boundary(2)"), identity),
+        Status::Proved
+    );
+    let f = "#[no_mangle] fn f(a:&[u128])->&[u128] { if a.len() > 0x7ff_ffff { &a[1..] } else { a } }";
+    assert_eq!(raw(f, identity), Status::Proved);
+    assert!(matches!(raw(&f.replace(" > ", " >= "), identity), Status::Mismatch(_)));
+}
+
+#[test]
+fn external_rust_views_are_non_null_and_cannot_wrap() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let image = Image::from_raw(zero, 0x1000, "00001000 T f\n").unwrap();
+    for abi in ["", "extern \"C\""] {
+        for ty in ["&[u16]", "&mut [u8]", "&str"] {
+            let src = format!(
+                r#"
+                #[no_mangle] {abi} fn f(a:{ty})->bool {{
+                    let p = a.as_ptr();
+                    let end = p.wrapping_add(a.len());
+                    p.is_null() || (end as usize) < (p as usize)
+                }}
+            "#
+            );
+            let p = cverif::rust::parse_text("input.rs", &src).unwrap();
+            let report = verify(&p, &image, &Options::default());
+            let f = &report.funcs[0];
+            assert_eq!(f.status, Status::Proved, "{src}: {f:?}");
+            assert!(
+                f.assumes
+                    .iter()
+                    .any(|s| s.contains("non-null") && s.contains("non-wrapping") && s.contains("C ABI")),
+                "{f:?}"
+            );
+        }
+    }
+    let raw_parts = r#"
+        #[no_mangle] unsafe fn f(data:*const u16,len:usize)->bool {
+            let a=unsafe { core::slice::from_raw_parts(data,len) };
+            let p=a.as_ptr();
+            let end=p.wrapping_add(a.len());
+            p.is_null() || (end as usize) < (p as usize)
+        }
+    "#;
+    let status = raw(raw_parts, zero);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+}
+
+#[test]
+fn c_callers_cannot_inherit_external_rust_slice_assumptions() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-slice-caller");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = [dir.join("caller.c"), dir.join("length.rs")];
+    std::fs::write(
+        &files[0],
+        r#"
+        struct Bytes { const unsigned char *data; unsigned len; };
+        extern unsigned length(struct Bytes);
+        unsigned caller(struct Bytes x) { return length(x); }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &files[1],
+        r#"
+        #[no_mangle] pub extern "C" fn length(a:&[u8])->usize { a.len() }
+    "#,
+    )
+    .unwrap();
+    let image = Image::from_raw(
+        &[0, 0xe0, 0, 0xbf, 8, 0x46, 0x70, 0x47],
+        0x1000,
+        "00001000 T caller\n00001004 T length\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = cverif::c::parse_files(&files, &Default::default()).unwrap();
+        let length = p.funcs.iter().position(|f| &*f.name == "length").unwrap();
+        for opaque in [false, true] {
+            p.funcs[length].opaque = opaque;
+            let r = verify(&p, &image, &Options::default());
+            let caller = r.funcs.iter().find(|f| f.name == "caller").unwrap();
+            assert!(
+                matches!(caller.status, Status::Unsupported(ref why) if why.contains("C call")),
+                "{caller:?}"
+            );
+        }
+        files.reverse();
+    }
+}

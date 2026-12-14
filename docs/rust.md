@@ -382,13 +382,19 @@ access, `sym` and `clobber_abi` remain unsupported.
   user-defined conversion. Custom defaults, destructors and standalone
   arguments of these types remain unsupported.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
-  At the entry to a Rust function under verification, the byte length
-  of a slice or string must fit in `isize::MAX`. This is at most
-  536,870,911 elements for a slice of `u32` on Thumb.
+  At the entry to a Rust function under verification, including with the
+  C ABI, the data pointer of a slice or string must be non-null even for an
+  empty view. The one-past address must fit in 32 bits without wrapping.
+  The byte length must fit in `isize::MAX`. This is at most 536,870,911
+  elements for a slice of `u32` on Thumb. These input assumptions do not
+  apply to locally constructed views. C calls to Rust functions taking
+  slice references and opaque calls with these arguments remain unsupported.
 - Native Rust `&[T]`, `&mut [T]` and `&str` results use `r0` for the
   data pointer and `r1` for the element count or string byte length,
   under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
   original address. A returned view must fit in `isize::MAX` bytes.
+  A returned substring also requires valid UTF-8 boundaries. A guard
+  like `if s.is_char_boundary(i) { &s[..i] } else { s }` can prove this.
   The verifier rejects views into the returning function's local storage.
   Rust's type and lifetime checks and the validity of unsafe pointers
   remain prerequisites. An inlined helper can return a view into a caller's
@@ -519,8 +525,8 @@ requirements.
   determine the element type of a destination such as `a[2..]`.
   An earlier read of an element
   can still require an annotation such as `[0u8; 4]`.
-- A slice of scalar elements can supply an array or an array reference
-  when the expected type fixes the length. For example,
+- A slice of scalar elements, including `i128` and `u128`, can supply an
+  array or an array reference when the expected type fixes the length. For example,
   `u32::from_be_bytes(buf[..4].try_into().unwrap())` requires a proof
   that `buf` has at least four bytes. Converting `buf` directly with
   `try_into().unwrap()` requires exactly four bytes. The verifier also

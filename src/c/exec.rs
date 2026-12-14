@@ -8969,6 +8969,7 @@ impl<'a> CExec<'a> {
                 || a.transparent_abi
                 || a.pair_abi
                 || a.slice_return_abi
+                || a.slice_abi
                 || a.unit_tag_abi
                 || a.native_array_abi
                 || a.native_record_abi
@@ -9132,6 +9133,9 @@ impl<'a> CExec<'a> {
         }
         if p.rust.get(&fid).is_some_and(|a| a.transparent_abi) {
             return self.unsupported("out-of-line Rust transparent wrapper call", e);
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.slice_abi) {
+            return self.unsupported("out-of-line call with a Rust slice argument", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.unit_tag_abi) {
             return self.unsupported("out-of-line Rust unit variant call", e);
@@ -12093,13 +12097,9 @@ impl<'a> CExec<'a> {
                 // subslicing inside the source retain their own obligations.
                 if self.frames.is_empty()
                     && p.rust.get(&fid).is_some_and(|a| a.slice_abi)
-                    && let Some(max) = crate::rust::slice_max_len(p, ty)
+                    && let Some(stride) = crate::rust::slice_stride(p, ty)
                 {
-                    let addr = ctx.tm.add_const(locals[i], 4);
-                    let len = self.read(ctx, addr, 4);
-                    let limit = ctx.tm.konst(32, u64::from(max) + 1);
-                    let fits = ctx.tm.ult(len, limit);
-                    ctx.assume(fits)?;
+                    self.assume_slice_input(ctx, locals[i], stride)?;
                 }
                 continue;
             }

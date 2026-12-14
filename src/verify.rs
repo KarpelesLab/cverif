@@ -11707,7 +11707,7 @@ fn verify_attempt(
     }
     if ctx.rust.slice_abi {
         out.report.assumes.push(
-            "Rust slice arguments use a data pointer followed by a 32-bit length and span at most isize::MAX bytes"
+            "Rust slice arguments use a non-null data pointer followed by a 32-bit length, span at most isize::MAX bytes and have a non-wrapping one-past address, including with the C ABI"
                 .into(),
         );
     }

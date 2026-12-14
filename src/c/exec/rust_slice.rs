@@ -40,6 +40,24 @@ fn offset(ctx: &mut Ctx, addr: T, index: T, stride: u32) -> T {
 }
 
 impl CExec<'_> {
+    /// External Rust references are non-null even for empty slices.
+    /// The one-past address must stay representable, so a valid suffix
+    /// can never acquire the null encoding of a missing reference.
+    pub(super) fn assume_slice_input(&mut self, ctx: &mut Ctx, view: T, stride: u32) -> R<()> {
+        let data = self.read(ctx, view, 4);
+        let addr = ctx.tm.add_const(view, 4);
+        let len = self.read(ctx, addr, 4);
+        let limit = ctx.tm.konst(32, u64::from(i32::MAX as u32 / stride) + 1);
+        let fits = ctx.tm.ult(len, limit);
+        ctx.assume(fits)?;
+        let nonnull = ctx.tm.nonzero(data);
+        ctx.assume(nonnull)?;
+        let bytes = ctx.tm.scale(len, stride.into());
+        let end = ctx.tm.add(data, bytes);
+        let nowrap = ctx.tm.ule(data, end);
+        ctx.assume(nowrap)
+    }
+
     /// A returned view may refer into a caller's array. The callee's
     /// own local array dies on return, even if it was passed by value.
     pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, max: u32) -> R<()> {

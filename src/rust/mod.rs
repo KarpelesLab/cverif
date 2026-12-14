@@ -94,8 +94,11 @@ type Result<T> = std::result::Result<T, String>;
 /// Rust references to slices and str must fit in one allocation. Even a
 /// 32-bit usize length cannot describe more than isize::MAX bytes.
 pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
-    let elem = memory::slice_elem(prog, ty)?;
-    (i32::MAX as u32).checked_div(prog.size_of(elem)?)
+    (i32::MAX as u32).checked_div(slice_stride(prog, ty)?)
+}
+
+pub(crate) fn slice_stride(prog: &Program, ty: TypeId) -> Option<u32> {
+    prog.size_of(memory::slice_elem(prog, ty)?).filter(|&stride| stride > 0)
 }
 
 /// Native slice and str results pass both words in core registers.
