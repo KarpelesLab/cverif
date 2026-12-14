@@ -401,6 +401,9 @@ impl<'a> Parser<'_, 'a> {
             let path = self.method_path(owner, name)?;
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
+        if memory::is_str(self.prog, ty) {
+            return self.str_method(a, name, args, depth);
+        }
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
         }
@@ -657,6 +660,7 @@ impl<'a> Parser<'_, 'a> {
                     _ => Err(format!("unsupported unary '{op}'")),
                 }
             }
+            s if string::is_literal(s) => self.string_literal(loc, c.next()?),
             s if s.starts_with("b'") => constant::byte(loc, c.next()?),
             s if s.starts_with('\'') => character::literal(loc, c.next()?),
             s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),

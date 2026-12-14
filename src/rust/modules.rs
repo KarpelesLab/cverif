@@ -1,7 +1,7 @@
 //! Crate-local paths in the source. An exported function keeps its Rust
 //! identity for calls even if its linker symbol is different.
 
-use super::{Cursor, Result, primitive};
+use super::{Cursor, Result, primitive, primitive_name};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn join(module: &str, name: &str) -> String {
@@ -269,7 +269,7 @@ impl Names {
             self.anonymous_import = true;
             return Ok(());
         }
-        if primitive(local).is_some() {
+        if primitive_name(local) {
             return Err(format!("import may shadow the primitive type '{local}'"));
         }
         self.core_shadowed |= local == "core";

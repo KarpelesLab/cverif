@@ -24,6 +24,7 @@ mod pattern;
 mod pointer;
 pub mod project;
 mod stmt;
+mod string;
 pub(crate) mod symbols;
 pub(crate) mod tagged;
 mod types;
@@ -158,7 +159,13 @@ impl<'s> Tokens<'_, 's> {
             if self.peek().starts_with('\'') {
                 self.next()?;
             }
-            self.eat("mut");
+            let mutable = self.eat("mut");
+            if self.eat("str") {
+                if mutable {
+                    return Err("mutable str reference".into());
+                }
+                return Ok(memory::str_type(prog));
+            }
         } else if ptr && !self.eat("const") {
             self.expect("mut")?;
         }
@@ -260,6 +267,10 @@ impl Tokens<'_, '_> {
         head.t = &before.t[..len];
         Ok((head, body))
     }
+}
+
+fn primitive_name(name: &str) -> bool {
+    name == "str" || primitive(name).is_some()
 }
 
 fn primitive(name: &str) -> Option<TypeId> {
@@ -589,7 +600,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
-        let shadows_type = |name: &str| primitive(name.strip_prefix("r#").unwrap_or(name)).is_some();
+        let shadows_type = |name: &str| primitive_name(name.strip_prefix("r#").unwrap_or(name));
         let macro_call = head.t.iter().enumerate().any(|(i, t)| {
             t.text == "!"
                 && i > 0

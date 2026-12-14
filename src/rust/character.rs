@@ -4,21 +4,25 @@ use super::expr::expr;
 use super::*;
 use crate::term::{T, Terms};
 
+pub(super) fn unicode_escape(digits: &str) -> Result<char> {
+    if digits.starts_with('_') {
+        return Err("leading underscore in Unicode escape".into());
+    }
+    let digits = digits.replace('_', "");
+    if digits.len() > 6 {
+        return Err("too many digits in Unicode escape".into());
+    }
+    let n = u32::from_str_radix(&digits, 16).map_err(|_| "bad Unicode escape")?;
+    char::from_u32(n).ok_or_else(|| "invalid Unicode scalar".into())
+}
+
 pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
     let raw = spelling
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         .ok_or("invalid char literal")?;
     let ch = if let Some(digits) = raw.strip_prefix("\\u{").and_then(|s| s.strip_suffix('}')) {
-        if digits.starts_with('_') {
-            return Err("leading underscore in Unicode escape".into());
-        }
-        let digits = digits.replace('_', "");
-        if digits.len() > 6 {
-            return Err("too many digits in Unicode escape".into());
-        }
-        let n = u32::from_str_radix(&digits, 16).map_err(|_| "bad Unicode escape")?;
-        char::from_u32(n).ok_or("invalid Unicode scalar")?
+        unicode_escape(digits)?
     } else if raw.starts_with('\\') {
         // The short escapes are shared with byte literals, except that
         // \xNN in a character literal must denote an ASCII character.

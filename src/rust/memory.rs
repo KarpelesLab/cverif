@@ -23,6 +23,7 @@ pub(super) fn is_ref(prog: &Program, ty: TypeId) -> bool {
 // copies, assignments, and parameter passing. Neither word is an input
 // inferred from the binary. The layout assumption is named on the verdict.
 const SLICE: &str = "<Rust slice>";
+const STRING: &str = "<Rust str>";
 const ARRAY: &str = "<Rust array>";
 
 fn field(name: &str, ty: TypeId, offset: u32) -> Field {
@@ -64,12 +65,26 @@ pub(super) fn slice_type(prog: &mut Program, elem: TypeId) -> TypeId {
     ty
 }
 
+/// A shared str has the slice ABI. Keep its type distinct from &[u8]:
+/// Rust indexes str on UTF-8 boundaries and does not expose mutation.
+pub(super) fn str_type(prog: &mut Program) -> TypeId {
+    if let Some(id) = prog.records.iter().position(|r| r.name.as_deref() == Some(STRING)) {
+        return prog.intern(Type::Record(id as u32));
+    }
+    let ptr = prog.ptr_to(UCHAR);
+    record(prog, STRING, vec![field("data", ptr, 0), field("len", UINT, 4)], 8, 4)
+}
+
+pub(super) fn is_str(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(STRING))
+}
+
 pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
     let Type::Record(id) = *prog.types.get(ty as usize)? else {
         return None;
     };
     let record = &prog.records[id as usize];
-    if record.name.as_deref() != Some(SLICE) {
+    if !matches!(record.name.as_deref(), Some(SLICE | STRING)) {
         return None;
     }
     prog.pointee(record.fields[0].ty)
@@ -245,7 +260,7 @@ impl<'a> Parser<'_, 'a> {
             Some(Type::Ptr(elem)) if is_ref(self.prog, ty) => *elem,
             _ => ty,
         };
-        fixed(self.prog, ty).is_some() || slice_elem(self.prog, ty).is_some()
+        fixed(self.prog, ty).is_some() || slice_elem(self.prog, ty).is_some() && !is_str(self.prog, ty)
     }
 
     pub(super) fn as_slice_value(&mut self, array: Expr) -> Result<Expr> {
@@ -340,6 +355,9 @@ impl<'a> Parser<'_, 'a> {
     /// A range denotes a slice place. Its representation already includes
     /// the reference, so a surrounding & or &mut must not borrow it twice.
     pub(super) fn subscript(&mut self, x: Expr, mut sub: Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
+        if is_str(self.prog, x.ty) {
+            return Err("str slicing needs UTF-8 boundary checks".into());
+        }
         let loc = sub.loc();
         let range = |s: &str| matches!(s, ".." | "..=");
         let start = if range(sub.peek()) {

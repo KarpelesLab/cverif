@@ -123,7 +123,9 @@ pub(super) fn byte(loc: Loc, spelling: &str) -> Result<Expr> {
 
 pub(super) fn escape(raw: &str) -> Result<u8> {
     Ok(match raw.as_bytes() {
-        [b'\\', b'x', _, _] => u8::from_str_radix(&raw[2..], 16).map_err(|_| "bad character escape")?,
+        [b'\\', b'x', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
+            u8::from_str_radix(&raw[2..], 16).map_err(|_| "bad character escape")?
+        }
         [b'\\', c @ (b'\\' | b'\'' | b'"')] => *c,
         [b'\\', b'0'] => 0,
         [b'\\', b'r'] => 13,

@@ -64,7 +64,7 @@ fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
         } else {
             let constant = head.eat("const");
             let name = head.ident()?;
-            if primitive(name).is_some() || params.iter().any(|p: &Param| p.name == name) {
+            if primitive_name(name) || params.iter().any(|p: &Param| p.name == name) {
                 return Err("ambiguous generic Rust parameter".into());
             }
             let constant = if constant {
