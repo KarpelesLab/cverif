@@ -80,6 +80,9 @@ pub struct Callers {
     /// Per parameter: `nonzero`, and some call passes the address of an object or of a member
     /// of one (see `address_nonzero`), which is said in the verdict.
     pub nonzero_address: Vec<Vec<bool>>,
+    /// Alignment in bytes of a local whose address every call passes for this
+    /// parameter. One if a call might pass anything else.
+    pub alignment: Vec<Vec<u32>>,
     /// The functions with a direct call to it.
     pub callers: Vec<Vec<u32>>,
     /// Among the functions that were read, only those of `callers` can enter it, by their
@@ -143,6 +146,8 @@ enum Arg {
     Param(u32),
     /// A value of an unsigned type of this many bits, extended with zeros.
     Narrow(u32),
+    /// Address of a local with the given alignment in bytes.
+    LocalAddress(u32),
     Unknown,
 }
 
@@ -320,6 +325,29 @@ impl Scan<'_> {
 impl Scan<'_> {
     fn arg(&self, e: &Expr, to: super::ast::TypeId) -> Arg {
         let p = self.prog;
+        // A local is aligned as its declaration requires. The caller's proof
+        // checks the actual stack slot against that alignment (verify::aligned).
+        // A pointer cast keeps the address, but neither the destination type
+        // nor the type of a possibly packed member gives such a guarantee.
+        if p.is_ptr(to) {
+            let mut a = e;
+            while p.is_ptr(a.ty)
+                && let EK::Cast(x) = &a.kind
+            {
+                a = x;
+            }
+            if p.is_ptr(a.ty)
+                && let EK::Addr(lv) = &a.kind
+                && let EK::Local(i) = lv.kind
+            {
+                let local = &p.funcs[self.caller as usize].locals[i as usize];
+                let align = p.align_of(local.ty).clamp(1, 8);
+                if align.is_power_of_two() {
+                    return Arg::LocalAddress(align);
+                }
+            }
+            return Arg::Unknown;
+        }
         let int = |t| matches!(p.ty(p.unqual(t)), Type::Int { .. } | Type::Bool);
         if !int(to) || !int(e.ty) || p.bits(to) > 32 || p.bits(e.ty) > 32 {
             return Arg::Unknown;
@@ -779,8 +807,19 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             }
         }
     }
+    // Every eligible function has at least one call. Meet the local
+    // alignments there, dropping to one for even one unknown argument.
+    let mut alignment: Vec<Vec<u32>> = (0..n)
+        .map(|i| vec![if eligible[i] { 8 } else { 1 }; prog.funcs[i].ty.params.len()])
+        .collect();
     let mut callers = vec![Vec::new(); n];
-    for (caller, callee, ..) in &scan.calls {
+    for (caller, callee, args, _) in &scan.calls {
+        for (k, a) in alignment[*callee as usize].iter_mut().enumerate() {
+            *a = match args.get(k) {
+                Some(Arg::LocalAddress(n)) => (*a).min(*n),
+                _ => 1,
+            };
+        }
         if !callers[*callee as usize].contains(caller) {
             callers[*callee as usize].push(*caller);
         }
@@ -791,6 +830,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         below,
         nonzero,
         nonzero_address,
+        alignment,
         result_unused: (0..n).map(|i| eligible[i] && !scan.used[i] && !void(i)).collect(),
         unused_params: (0..n)
             .map(|i| {
@@ -818,6 +858,41 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alignment_requires_a_local_at_every_call() {
+        let src = r#"
+            struct __attribute__((packed)) pair { char pad; unsigned n; };
+            static void both(const void *p) {}
+            static void mixed(const unsigned *p) {}
+            static void member(const unsigned *p) {}
+            static void bytes(const unsigned *p) {}
+            void visible(const unsigned *p) {}
+            void caller(const unsigned *p) {
+                unsigned x;
+                unsigned long long y;
+                struct pair pair;
+                char buf[8];
+                both(&x);
+                both(&y);
+                mixed(&x);
+                mixed(p);
+                member(&pair.n);
+                bytes((const unsigned *)&buf);
+                visible(&x);
+            }
+        "#;
+        let prog = crate::c::parse_text("t.c", src, &crate::c::Options::default()).unwrap();
+        let index = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let mut exported = vec![false; prog.funcs.len()];
+        let c = super::callers_except(&prog, &exported);
+        assert_eq!(c.alignment[index("both")], [4]);
+        for name in ["mixed", "member", "bytes", "visible"] {
+            assert_eq!(c.alignment[index(name)], [1], "{name}");
+        }
+        exported[index("both")] = true;
+        assert_eq!(super::callers_except(&prog, &exported).alignment[index("both")], [1]);
+    }
+
     /// Quotients and remainders of constants are constants, with C's rounding towards zero;
     /// a division by zero is no value.
     #[test]

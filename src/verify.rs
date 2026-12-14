@@ -9470,6 +9470,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut c.private, old, new, false);
     grow(&mut c.nonzero, old, new, Vec::new());
     grow(&mut c.nonzero_address, old, new, Vec::new());
+    grow(&mut c.alignment, old, new, Vec::new());
     grow(&mut c.callers, old, new, Vec::new());
     grow(&mut c.result_unused, old, new, false);
     grow(&mut c.unused_params, old, new, Vec::new());
@@ -10453,6 +10454,17 @@ fn verify_attempt(
                 let k = ctx.tm.konst(32, bound);
                 pre.push(ctx.tm.ult(v, k));
                 said.push(format!("{} < {bound}", name()));
+            }
+            if let Some(&align) = env.callers.alignment.get(fid as usize).and_then(|a| a.get(i))
+                && align > 1
+                && let Some(&v) = args.get(i)
+                && ctx.tm.width(v) == 32
+            {
+                let bits = align.trailing_zeros() as u8;
+                let low = ctx.tm.extract(v, 0, bits);
+                let zero = ctx.tm.konst(bits, 0);
+                pre.push(ctx.tm.eq(low, zero));
+                said.push(format!("{} aligned to {align} bytes", name()));
             }
             let nonzero = (env.callers.nonzero.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
             if let (None, true, Some(&v)) = (set, nonzero, args.get(i)) {

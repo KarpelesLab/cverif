@@ -31,6 +31,10 @@ const GCC: Cc = Cc {
     name: "arm-none-eabi-gcc",
     flags: &["-mthumb", "-mcpu=cortex-m0plus"],
 };
+const GCC_M3: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+};
 /// The flags of a production build with clang.
 const CLANG: Cc = Cc {
     name: "clang",
@@ -207,16 +211,12 @@ fn orders_the_language_leaves_open() {
 
 #[test]
 fn compare_calls_in_operand_order_before_following_them() {
-    let cc = Cc {
-        name: "arm-none-eabi-gcc",
-        flags: &["-mthumb", "-mcpu=cortex-m3"],
-    };
-    if !have(&cc) {
+    if !have(&GCC_M3) {
         return;
     }
     let src = corpus("call_pair.c");
     for mutant in 0..=2 {
-        let image = build(&cc, &src, &["-Os", &format!("-DMUTANT={mutant}")]);
+        let image = build(&GCC_M3, &src, &["-Os", &format!("-DMUTANT={mutant}")]);
         let report = check(&image, &src, Aliasing::Compiler);
         for (name, changed) in [("observe", 1), ("ordered", 2)] {
             let result = status(&report, name);
@@ -225,6 +225,39 @@ fn compare_calls_in_operand_order_before_following_them() {
             } else {
                 assert_eq!(*result, Status::Proved, "{}", describe(&report));
             }
+        }
+    }
+}
+
+#[test]
+fn aligned_copy_needs_a_guarantee_from_all_callers() {
+    if !have(&GCC_M3) {
+        return;
+    }
+    let src = corpus("copy_alignment.c");
+    for mutant in 0..=2 {
+        let image = build(&GCC_M3, &src, &["-Os", &format!("-DMUTANT={mutant}")]);
+        let r = check(&image, &src, Aliasing::Compiler);
+        let send = r.funcs.iter().find(|f| f.name == "send").unwrap();
+        if mutant == 1 {
+            assert!(matches!(send.status, Status::Mismatch(_)), "{}", describe(&r));
+        } else {
+            assert_eq!(send.status, Status::Proved, "{}", describe(&r));
+            assert!(
+                send.given
+                    .as_deref()
+                    .is_some_and(|s| s.contains("b aligned to 4 bytes")),
+                "{send:?}"
+            );
+        }
+        if mutant == 2 {
+            assert!(
+                matches!(status(&r, "unknown"), Status::Mismatch(s) if s.contains("binary traps")),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert_eq!(*status(&r, "unknown"), Status::Proved, "{}", describe(&r));
         }
     }
 }

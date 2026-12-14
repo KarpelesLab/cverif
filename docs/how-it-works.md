@@ -472,6 +472,11 @@ proved). Nothing of the kind is done for a
 function with external linkage, one whose address is taken, or one in a
 unit with a function the front end could not read.
 
+When every call passes the address of a local, the verifier can also use the
+weakest alignment guaranteed by all of those locals, up to eight bytes. The
+caller must place its local at the required alignment. A pointer parameter's
+type alone gives no such guarantee for an inlined `memcpy`.
+
 ### Library functions a hosted compiler computes itself
 
 Without
