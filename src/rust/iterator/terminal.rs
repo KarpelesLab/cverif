@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn assign(target: &Expr, value: Expr) -> Expr {
+pub(super) fn assign(target: &Expr, value: Expr) -> Expr {
     let EK::Load(place) = &target.kind else { unreachable!() };
     expr(target.loc, target.ty, EK::Assign(place.clone(), Box::new(value)))
 }
@@ -195,6 +195,9 @@ impl<'a> Parser<'_, 'a> {
         if matches!(name, "rfold" | "rposition" | "rfind" | "next_back" | "nth_back")
             || name == "last" && iter.stages.is_empty()
         {
+            if iter.stages.iter().any(transform::Transform::forward_only) {
+                return Err("reverse consumption after a limited iterator callback".into());
+            }
             iter.span.reversed = !iter.span.reversed;
         }
         if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") && iter.stages.is_empty() {
@@ -205,7 +208,7 @@ impl<'a> Parser<'_, 'a> {
             iter.stages.push(if name == "find_map" {
                 transform::Transform::FilterMap(call)
             } else {
-                transform::Transform::Filter(call)
+                transform::Transform::Predicate(transform::Predicate::Filter, call)
             });
             args.t = &[];
         }

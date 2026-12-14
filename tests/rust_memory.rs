@@ -1113,6 +1113,12 @@ fn thumb_iterator_consumers() {
             ("visit_items", "*word ^= mask", "*word ^= !mask"),
             ("local_predicate", "(word & mask) == 1", "(word & mask) == 2"),
             ("sum_in_expr", "7u32.wrapping_add", "8u32.wrapping_add"),
+            ("skip_till", "v < 102", "v <= 102"),
+            ("take_till", "v != 103", "v != 104"),
+            ("map_till", "checked_sub(105)", "checked_sub(104)"),
+            ("take_after_filter", "x < 106", "x <= 106"),
+            ("skip_after_filter", "x != 107", "x != 108"),
+            ("map_skip_take", "n << 9", "n << 10"),
             ("matching_word", "word > 76", "word >= 76"),
             ("matching_back", "word < 79", "word <= 79"),
             ("first_valid", "word.checked_sub(83)", "word.checked_sub(84)"),
@@ -1319,4 +1325,30 @@ fn iterator_calls_check_receiver_and_adapter_trait_ambiguity() {
     assert!(matches!(raw(&local, code), Status::Unsupported(_)));
     // An unrelated, known free-function import remains usable.
     assert_eq!(raw(&format!("use core::mem::size_of; {search}"), code), Status::Proved);
+}
+
+#[test]
+fn limiting_callbacks_do_not_pull_extra_items() {
+    let src = r#"
+        #[no_mangle] fn f()->usize {
+            let mut calls = 0usize;
+            let n = [1u32, 2, 3].iter().filter(|&&x| { calls += 1; x > 1 }).take(1).count();
+            calls + n
+        }
+    "#;
+    assert_eq!(raw(src, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    let none = src.replace("take(1)", "take(0)");
+    assert_eq!(raw(&none, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    let skip = src
+        .replace("filter", "skip_while")
+        .replace("x > 1", "x < 2")
+        .replace(".take(1)", "");
+    assert_eq!(raw(&skip, &[4, 0x20, 0x70, 0x47]), Status::Proved);
+    let take = src
+        .replace("filter", "take_while")
+        .replace("x > 1", "x < 2")
+        .replace(".take(1)", "");
+    assert_eq!(raw(&take, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    let rev = "#[no_mangle] fn f(a:&[u32;4])->usize { a.iter().map(|&v| v).take(2).rev().count() }";
+    assert!(matches!(raw(rev, &[2, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
 }

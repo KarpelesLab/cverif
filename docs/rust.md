@@ -424,7 +424,10 @@ requirements.
   can apply `map`, `filter`, `filter_map` and `inspect` with local
   closures. A rejected item skips all following callbacks. For example,
   `a.iter().filter(|&&x| x != 0).copied().sum::<u32>()` sums the nonzero
-  words. Combining these callbacks with `zip` or `enumerate` is unsupported.
+  words. Forward traversal also supports `take_while`, `skip_while`,
+  `map_while` and applying `take` or `skip` after a callback. An exhausted
+  `take` prevents any earlier callback from running again. Combining
+  these callbacks with `zip` or `enumerate` is unsupported.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

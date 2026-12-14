@@ -248,3 +248,35 @@ pub fn mapped_back(a: &[u32; 3]) -> u32 {
     let last = a.iter().map(|&x| { probes += 1; x }).nth_back(1).unwrap_or(99);
     last ^ (probes << 3)
 }
+
+#[unsafe(no_mangle)]
+pub fn skip_till(a: &[u32; 3]) -> u32 {
+    a.iter().copied().skip_while(|&v| v < 102).sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn take_till(a: &[u32; 3]) -> u32 {
+    a.iter().take_while(|&&v| v != 103).copied().sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn map_till(a: &[u32; 3]) -> u32 {
+    a.iter().map_while(|&v| v.checked_sub(105)).sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn take_after_filter(a: &[u32; 3]) -> u32 {
+    a.iter().filter(|&&x| x < 106).take(1).copied().sum()
+}
+
+#[unsafe(no_mangle)]
+pub fn skip_after_filter(a: &[u32; 3]) -> usize {
+    a.iter().copied().filter(|&x| x != 107).skip(1).count()
+}
+
+#[unsafe(no_mangle)]
+pub fn map_skip_take(a: &[u32; 4]) -> u32 {
+    let mut n = 0u32;
+    let result = a.iter().map(|&x| { n += 1; x }).skip(1).take(2).fold(0u32, |acc, v| acc ^ v);
+    result ^ (n << 9)
+}

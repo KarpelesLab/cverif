@@ -1,19 +1,41 @@
 //! Lazy single-item transformations. A rejected item follows the loop's
 //! continue edge, so no later callback receives it.
 
-use super::*;
+use super::{terminal::assign, *};
 
 pub(super) enum Transform<'a> {
     Map(closure::Closure<'a>),
     FilterMap(closure::Closure<'a>),
-    Filter(closure::Closure<'a>),
-    Inspect(closure::Closure<'a>),
+    MapWhile(closure::Closure<'a>),
+    Predicate(Predicate, closure::Closure<'a>),
     Copy(bool),
+    Skip(Expr),
+    Take(Expr),
+}
+
+pub(super) enum Predicate {
+    Filter,
+    Inspect,
+    TakeWhile,
+    SkipWhile(Expr),
 }
 
 impl Transform<'_> {
     pub(super) fn filters(&self) -> bool {
-        matches!(self, Self::Filter(_) | Self::FilterMap(_))
+        !matches!(
+            self,
+            Self::Map(_) | Self::Copy(_) | Self::Predicate(Predicate::Inspect, _)
+        )
+    }
+
+    pub(super) fn forward_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Skip(_)
+                | Self::Take(_)
+                | Self::MapWhile(_)
+                | Self::Predicate(Predicate::TakeWhile | Predicate::SkipWhile(_), _)
+        )
     }
 }
 
@@ -29,7 +51,18 @@ impl<'a> Parser<'_, 'a> {
             if dot.text != "."
                 || !matches!(
                     name.text,
-                    "map" | "filter" | "filter_map" | "inspect" | "rev" | "copied" | "cloned"
+                    "map"
+                        | "filter"
+                        | "filter_map"
+                        | "inspect"
+                        | "rev"
+                        | "copied"
+                        | "cloned"
+                        | "map_while"
+                        | "skip_while"
+                        | "take_while"
+                        | "skip"
+                        | "take"
                 )
             {
                 break;
@@ -39,14 +72,39 @@ impl<'a> Parser<'_, 'a> {
             }
             suffix.next()?;
             let name = suffix.ident()?;
-            let args = suffix.group("(")?;
+            let mut args = suffix.group("(")?;
             let stage = match name {
                 "map" => Transform::Map(self.callback(args, setup)?),
-                "filter" => Transform::Filter(self.callback(args, setup)?),
                 "filter_map" => Transform::FilterMap(self.callback(args, setup)?),
-                "inspect" => Transform::Inspect(self.callback(args, setup)?),
+                "map_while" => Transform::MapWhile(self.callback(args, setup)?),
+                "filter" | "inspect" | "take_while" | "skip_while" => {
+                    let behavior = match name {
+                        "filter" => Predicate::Filter,
+                        "inspect" => Predicate::Inspect,
+                        "take_while" => Predicate::TakeWhile,
+                        _ => {
+                            let yes = expr(args.loc(), BOOL, EK::Const(1));
+                            Predicate::SkipWhile(self.iter_binding(setup, "<skipping>", yes))
+                        }
+                    };
+                    Transform::Predicate(behavior, self.callback(args, setup)?)
+                }
+                "skip" | "take" => {
+                    let n = self.value(&mut args, Some(UINT))?;
+                    args.eat(",");
+                    args.done()?;
+                    let n = self.iter_binding(setup, "<remaining items>", n);
+                    if name == "skip" {
+                        Transform::Skip(n)
+                    } else {
+                        Transform::Take(n)
+                    }
+                }
                 "rev" => {
                     args.done()?;
+                    if stages.iter().any(Transform::forward_only) {
+                        return Err("reversing a limited iterator after callbacks".into());
+                    }
                     span.reversed = !span.reversed;
                     continue;
                 }
@@ -86,12 +144,24 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         let loc = item.loc;
         let stmt = |kind| Stmt { loc, kind };
-        let skip = |test: Expr| {
+        let unless = |test: Expr, jump: SK| {
             let missing = Self::boolean(loc, EK::LogNot(Box::new(test)));
-            stmt(SK::If(missing, Box::new(stmt(SK::Continue)), None))
+            stmt(SK::If(missing, Box::new(stmt(jump)), None))
         };
+        let decrement = |n: &Expr| {
+            let left = offset(n.clone(), BinOp::Sub, expr(loc, UINT, EK::Const(1)));
+            stmt(SK::Expr(assign(n, left)))
+        };
+        // An exhausted take must not pull another item from any earlier
+        // adapter, including a mapper or predicate with side effects.
+        for stage in &stages {
+            if let Transform::Take(n) = stage {
+                let done = self.binary("==", n.clone(), expr(loc, UINT, EK::Const(0)))?;
+                body.push(stmt(SK::If(done, Box::new(stmt(SK::Break)), None)));
+            }
+        }
         for stage in stages {
-            let filter = matches!(stage, Transform::Filter(_));
+            let stop = matches!(stage, Transform::MapWhile(_));
             match stage {
                 Transform::Map(call) => {
                     let value = self.invoke(call, vec![item], depth)?;
@@ -102,14 +172,14 @@ impl<'a> Parser<'_, 'a> {
                     // body of the loop ignores the value.
                     item = self.iter_binding(body, "<mapped item>", value);
                 }
-                Transform::FilterMap(call) => {
+                Transform::FilterMap(call) | Transform::MapWhile(call) => {
                     let option = self.invoke(call, vec![item], depth)?;
                     let (save, value, flag) = self.unpack(option)?;
                     body.push(stmt(SK::Expr(save)));
-                    body.push(skip(flag));
+                    body.push(unless(flag, if stop { SK::Break } else { SK::Continue }));
                     item = value;
                 }
-                Transform::Filter(call) | Transform::Inspect(call) => {
+                Transform::Predicate(behavior, call) => {
                     if self.prog.types.get(item.ty as usize).is_none() || !self.prog.is_scalar(item.ty) {
                         return Err("expected a scalar item for an iterator predicate".into());
                     }
@@ -120,15 +190,25 @@ impl<'a> Parser<'_, 'a> {
                     self.prog.strict_aliasing_off = true;
                     let arg = expr(loc, memory::reference(self.prog, item.ty), EK::Addr(place.clone()));
                     let value = self.invoke(call, vec![arg], depth)?;
-                    if filter {
-                        body.push(skip(self.resolve(value, BOOL)?));
-                    } else if value.ty == VOID {
-                        body.push(stmt(SK::Expr(value)));
-                    } else {
-                        return Err("inspect closure must return unit".into());
+                    match behavior {
+                        Predicate::Filter => body.push(unless(self.resolve(value, BOOL)?, SK::Continue)),
+                        Predicate::TakeWhile => body.push(unless(self.resolve(value, BOOL)?, SK::Break)),
+                        Predicate::SkipWhile(skipping) => {
+                            let test = self.binary("&&", skipping.clone(), value)?;
+                            body.push(stmt(SK::If(test, Box::new(stmt(SK::Continue)), None)));
+                            body.push(stmt(SK::Expr(assign(&skipping, expr(loc, BOOL, EK::Const(0))))));
+                        }
+                        Predicate::Inspect if value.ty == VOID => body.push(stmt(SK::Expr(value))),
+                        Predicate::Inspect => return Err("inspect closure must return unit".into()),
                     }
                 }
                 Transform::Copy(cloned) => item = self.copy_item(item, cloned)?,
+                Transform::Take(n) => body.push(decrement(&n)),
+                Transform::Skip(n) => {
+                    let skip = self.binary("!=", n.clone(), expr(loc, UINT, EK::Const(0)))?;
+                    let next = stmt(SK::Block(vec![decrement(&n), stmt(SK::Continue)]));
+                    body.push(stmt(SK::If(skip, Box::new(next), None)));
+                }
             }
         }
         Ok(item)
