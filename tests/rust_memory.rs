@@ -1539,3 +1539,75 @@ fn pair_callbacks_keep_both_fields_and_short_circuit() {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
     }
 }
+
+#[test]
+fn thumb_iterator_reduction_and_key_selection() {
+    thumb_mutants(
+        "rust_iterator_selection.rs",
+        &[
+            ("reduce_word", "x.rotate_left(5)", "x.rotate_left(6)"),
+            ("reduce_filtered", "v < 13", "v <= 13"),
+            ("reduce_ref", "*x < *y", "*x > *y"),
+            ("smallest_key", "x & 7", "x & 3"),
+            ("greatest_key", "x >> 3", "x >> 4"),
+            ("key_order", "x ^ calls", "x + calls"),
+            ("bool_key", "v == 37", "v == 38"),
+            ("reduced_range", "(1u32..4)", "(1u32..3)"),
+        ],
+    );
+}
+
+#[test]
+fn reduction_seeds_from_the_first_accepted_item() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut calls = 0u32;
+            let x = [2u32, 4, 7, 8].iter().copied().filter(|&x| x > 3)
+                .reduce(|a, b| { calls += 1; a + b });
+            x.unwrap_or(11) + calls * 10
+        }
+    "#;
+    let code = &[39, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let singleton = src.replace("x > 3", "x > 7");
+    assert_eq!(raw(&singleton, &[8, 0x20, 0x70, 0x47]), Status::Proved);
+    let empty = src.replace("x > 3", "x > 8");
+    assert_eq!(raw(&empty, &[11, 0x20, 0x70, 0x47]), Status::Proved);
+    let panic = src.replace("a + b", "a / (b - b)");
+    assert!(matches!(raw(&panic, code), Status::Unsupported(_)));
+    for invalid in [
+        src.replace("a + b", "a == b"),
+        src.replace("|a, b|", "|a|"),
+        format!("trait T {{ fn reduce(self); }} {src}"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}
+
+#[test]
+fn key_selection_computes_once_and_retains_the_correct_tie() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut calls = 0u32;
+            let best = [5u32, 9, 13].iter().min_by_key(|&&x| { calls += 1; x & 3 });
+            best.copied().unwrap_or(7) + calls * 10
+        }
+    "#;
+    let code = &[35, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let max = src.replace("min_by_key", "max_by_key");
+    assert!(matches!(raw(&max, code), Status::Mismatch(_)));
+    assert_eq!(raw(&max, &[43, 0x20, 0x70, 0x47]), Status::Proved);
+    let reverse = max.replace(".max_by_key", ".rev().max_by_key");
+    assert_eq!(raw(&reverse, code), Status::Proved);
+    let empty = src.replace(".min_by_key", ".take(0).min_by_key");
+    assert_eq!(raw(&empty, &[7, 0x20, 0x70, 0x47]), Status::Proved);
+    for invalid in [
+        src.replace("x & 3", "x as f32"),
+        src.replace("x & 3", "(x,x)"),
+        src.replace("x & 3", "x / (x - x)"),
+        format!("trait T {{ fn min_by_key(self); }} {src}"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}

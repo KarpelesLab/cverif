@@ -463,6 +463,10 @@ requirements.
   loaded. A lookup through a callback chain still visits skipped items.
   For integers, booleans and characters, `min` chooses the first tied
   value and `max` chooses the last, including when iterating by reference.
+  The same rule applies to `min_by_key` and `max_by_key`. They evaluate
+  the closure once per item to get an integer, boolean or character key.
+  `reduce` uses the first item as its accumulator and calls the reducer
+  for each remaining item. An empty input returns `None`.
   Some optimizations leave out-of-line iterator helpers in the binary.
   A helper call without a matching implementation can prevent a proof.
 - Before entering a loop or reducing a sequence of single items, a chain

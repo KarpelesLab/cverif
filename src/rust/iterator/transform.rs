@@ -183,6 +183,14 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(place.loc, ty, EK::Load(Box::new(place))))
     }
 
+    /// Predicates and key selectors borrow the saved item. For a slice
+    /// iterator this means a reference to the reference in the item slot.
+    pub(super) fn item_reference(&mut self, item: &Expr) -> Expr {
+        let EK::Load(place) = &item.kind else { unreachable!() };
+        self.prog.strict_aliasing_off = true;
+        expr(item.loc, memory::reference(self.prog, item.ty), EK::Addr(place.clone()))
+    }
+
     pub(super) fn apply_transforms(
         &mut self,
         stages: Vec<Transform<'a>>,
@@ -240,11 +248,7 @@ impl<'a> Parser<'_, 'a> {
                         return Err("expected a scalar or destructured pair for an iterator predicate".into());
                     }
                     item = self.iter_binding(body, "<predicate item>", item);
-                    let EK::Load(place) = &item.kind else { unreachable!() };
-                    // filter and inspect borrow the item. For a slice iter
-                    // this points to the saved reference, not its pointee.
-                    self.prog.strict_aliasing_off = true;
-                    let arg = expr(loc, memory::reference(self.prog, item.ty), EK::Addr(place.clone()));
+                    let arg = self.item_reference(&item);
                     let value = self.invoke(call, vec![arg], depth)?;
                     match behavior {
                         Predicate::Filter => body.push(unless(self.resolve(value, BOOL)?, SK::Continue)),

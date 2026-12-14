@@ -120,13 +120,41 @@ impl<'a> Parser<'_, 'a> {
         let best = self.iter_binding(setup, "<selected>", expr(loc, ty, EK::Const(0)));
         let mut body = Vec::new();
         let item = self.iter_binding(&mut body, "<candidate>", item);
-        let store = vec![
+        let mut store = vec![
             stmt(SK::Expr(assign(&found, expr(loc, BOOL, EK::Const(1))))),
             stmt(SK::Expr(assign(&best, item.clone()))),
         ];
         match name {
-            "min" | "max" => {
-                let (x, y) = if memory::is_ref(self.prog, ty) {
+            "reduce" => {
+                let call = self.callback(args, setup)?;
+                args.t = &[];
+                let next = self.invoke(call, vec![best.clone(), item], depth)?;
+                let next = self.resolve(next, ty)?;
+                // The first accepted item seeds the accumulator, and the
+                // reducer runs only for subsequent items.
+                body.push(stmt(SK::If(
+                    found.clone(),
+                    Box::new(stmt(SK::Expr(assign(&best, next)))),
+                    Some(Box::new(stmt(SK::Block(store)))),
+                )));
+            }
+            "min" | "max" | "min_by_key" | "max_by_key" => {
+                let (x, y) = if matches!(name, "min_by_key" | "max_by_key") {
+                    let call = self.callback(args, setup)?;
+                    args.t = &[];
+                    let arg = self.item_reference(&item);
+                    let key = self.invoke(call, vec![arg], depth)?;
+                    if !expr::integer(key.ty) && !matches!(key.ty, BOOL | RUST_CHAR) {
+                        return Err("expected a typed integer, boolean or character ordering key".into());
+                    }
+                    // Compute each key once, even on the first item or a
+                    // tie. Keep it alongside the item until both are replaced.
+                    let empty = expr(loc, key.ty, EK::Const(0));
+                    let saved = self.iter_binding(setup, "<best key>", empty);
+                    let key = self.iter_binding(&mut body, "<current key>", key);
+                    store.push(stmt(SK::Expr(assign(&saved, key.clone()))));
+                    (key, saved)
+                } else if memory::is_ref(self.prog, ty) {
                     (self.copy_item(item, false)?, self.copy_item(best.clone(), false)?)
                 } else {
                     (item, best.clone())
@@ -136,7 +164,8 @@ impl<'a> Parser<'_, 'a> {
                 }
                 // Rust min retains the first equal item, max the last.
                 // Short circuit before reading an uninitialized selection.
-                let beats = self.binary(if name == "min" { "<" } else { ">=" }, x, y)?;
+                let min = matches!(name, "min" | "min_by_key");
+                let beats = self.binary(if min { "<" } else { ">=" }, x, y)?;
                 let empty = Self::boolean(loc, EK::LogNot(Box::new(found.clone())));
                 let better = self.binary("||", empty, beats)?;
                 body.push(stmt(SK::If(better, Box::new(stmt(SK::Block(store))), None)));
@@ -147,7 +176,6 @@ impl<'a> Parser<'_, 'a> {
                 let n = self.iter_binding(setup, "<remaining>", n);
                 let zero = expr(loc, UINT, EK::Const(0));
                 let ready = self.binary("==", n.clone(), zero)?;
-                let mut store = store;
                 store.push(stmt(SK::Break));
                 body.push(stmt(SK::If(ready, Box::new(stmt(SK::Block(store))), None)));
                 let next = offset(n.clone(), BinOp::Sub, expr(loc, UINT, EK::Const(1)));
@@ -224,9 +252,8 @@ impl<'a> Parser<'_, 'a> {
         let stages = std::mem::take(&mut iter.stages);
         let item = self.apply_transforms(stages, pos, item, &mut actions, depth)?;
         let (body, result) = match name {
-            "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max" => {
-                self.select_item(name, args, item, setup, depth)?
-            }
+            "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max"
+            | "min_by_key" | "max_by_key" | "reduce" => self.select_item(name, args, item, setup, depth)?,
             "count" => {
                 args.done()?;
                 let n = self.iter_binding(setup, "<iterator count>", expr(loc, UINT, EK::Const(0)));
