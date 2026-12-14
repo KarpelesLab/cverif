@@ -1,6 +1,6 @@
 //! Rust references and array access with source bounds obligations.
 use cverif::image::Image;
-use cverif::verify::{Options, Status, verify};
+use cverif::verify::{Options, Report, Status, verify};
 use std::{path::Path, process::Command};
 
 fn raw(src: &str, code: &[u8]) -> Status {
@@ -46,8 +46,7 @@ fn aliasing_through_borrowed_locals() {
     );
 }
 
-#[test]
-fn thumb_references_and_arrays() {
+fn thumb_fixture(file: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -57,10 +56,10 @@ fn thumb_references_and_arrays() {
         eprintln!("skipping rustc objects: install the {target} target");
         return;
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_memory.rs");
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory.o");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file).with_extension("o");
     let src = std::fs::read_to_string(&source).unwrap();
-    let p = cverif::rust::parse_text("rust_memory.rs", &src).unwrap();
+    let p = cverif::rust::parse_text(file, &src).unwrap();
     for level in ["2", "s"] {
         let output = Command::new("rustc")
             .args([
@@ -80,6 +79,13 @@ fn thumb_references_and_arrays() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
+        check(level, &src, &image, &r);
+    }
+}
+
+#[test]
+fn thumb_references_and_arrays() {
+    thumb_fixture("rust_memory.rs", |level, src, image, r| {
         let names = [
             "increment",
             "local",
@@ -213,7 +219,7 @@ fn thumb_references_and_arrays() {
             )
             .replace("p.write_volatile(v ^ 1)", "p.write_volatile(v ^ 2)");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
-        let r = verify(&p, &image, &Options::default());
+        let r = verify(&p, image, &Options::default());
         for name in [
             "by_value",
             "xor_indices",
@@ -238,7 +244,7 @@ fn thumb_references_and_arrays() {
                 f.status
             );
         }
-    }
+    });
 }
 
 #[test]
@@ -390,4 +396,46 @@ fn volatile_accesses_are_observable() {
     let zero = "#[no_mangle] unsafe fn f(x:u32) { let p = 0usize as *mut u32; p.write_volatile(x); }";
     assert_eq!(raw(zero, &[0, 0x21, 0x08, 0x60, 0x70, 0x47]), Status::Proved);
     assert!(matches!(raw(zero, &[0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn core_memory_paths_and_aliases() {
+    thumb_fixture("rust_core_memory.rs", |level, src, image, report| {
+        for name in ["via_alias", "addressed", "via_slice", "via_mut_slice", "inner_copy"] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{name} at {level}");
+            assert!(f.assumes.iter().any(|s| s.contains("standard core library")), "{name}");
+        }
+        let altered = src
+            .replace("x ^ 0x12", "x ^ 0x13")
+            .replace("a[i]", "a[i] ^ 1")
+            .replace("a[0] = v", "a[0] = !v");
+        let p = cverif::rust::parse_text("rust_core_memory.rs", &altered).unwrap();
+        let r = verify(&p, image, &Options::default());
+        for name in ["via_alias", "via_slice", "via_mut_slice"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{name} at {level}: {:?}",
+                f.status
+            );
+        }
+    });
+}
+
+#[test]
+fn do_not_interpret_shadowed_core_paths_as_intrinsics() {
+    let code = &[0, 0x68, 0x70, 0x47]; // ldr r0, [r0]; bx lr
+    let f = "#[no_mangle] unsafe fn f(p:*const u32)->u32 { core::ptr::read_volatile(p) }";
+    let local = "mod core { pub mod ptr { pub unsafe fn read_volatile(p:*const u32)->u32 { 9 } } }";
+    assert_eq!(raw(&format!("{local} {f}"), &[9, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&format!("{local} {f}"), code), Status::Mismatch(_)));
+    for src in [
+        format!("extern crate other as core; {f}"),
+        format!("use unknown::core; {f}"),
+        f.replace("core::ptr", "external::core::ptr"),
+    ] {
+        let status = raw(&src, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    }
 }

@@ -35,6 +35,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub enum_values: bool,
+    pub core_paths: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
@@ -572,6 +573,12 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         let (mut head, body) = src.item()?;
         option::note_declarations(&mut krate.names, module, head, body);
+        krate.names.core_shadowed |= head.t.windows(2).any(|pair| {
+            matches!(
+                pair[0].text,
+                "mod" | "crate" | "as" | "enum" | "trait" | "struct" | "union" | "type"
+            ) && matches!(pair[1].text, "core" | "r#core")
+        });
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
@@ -723,6 +730,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
         id,
         Assumptions {
             unchecked: false,
+            core_paths: false,
             enum_values: false,
             native_abi: !c_abi,
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
@@ -750,6 +758,7 @@ struct Parser<'p, 'a> {
     scope: Vec<u32>,
     ret: TypeId,
     unchecked: bool,
+    core_paths: bool,
     overflow_checks: bool,
     array_traits: bool,
 }
@@ -839,12 +848,16 @@ pub(crate) fn parse_unit(
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
                 unchecked: false,
+                core_paths: false,
                 overflow_checks: opts.overflow_checks,
                 array_traits,
                 prog,
             };
             parser.block(body, true, 0).and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
+                if parser.core_paths {
+                    parser.prog.rust.get_mut(&id).unwrap().core_paths = true;
+                }
                 if parser.unchecked {
                     parser.prog.rust.get_mut(&id).unwrap().unchecked = true;
                 }

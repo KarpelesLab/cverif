@@ -81,6 +81,7 @@ pub(super) fn evaluate<'a>(
         scope: vec![],
         ret: ty,
         unchecked: false,
+        core_paths: false,
         overflow_checks: false,
         array_traits: true,
         prog,

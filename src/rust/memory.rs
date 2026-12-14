@@ -253,7 +253,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.slice_value(data, len))
     }
 
-    fn slice_value(&mut self, data: Expr, len: Expr) -> Expr {
+    pub(super) fn slice_value(&mut self, data: Expr, len: Expr) -> Expr {
         self.prog.strict_aliasing_off = true;
         let loc = data.loc;
         let elem = self.prog.pointee(data.ty).unwrap();

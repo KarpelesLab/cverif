@@ -23,6 +23,7 @@ pub(super) struct Names {
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
     pub option_shadows: HashSet<String>,
+    pub core_shadowed: bool,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name
@@ -64,6 +65,25 @@ fn absolute(module: &str, path: &str) -> Result<String> {
 }
 
 impl Names {
+    /// A leading core path may be relative to the current module in our
+    /// resolver. Only strip such a prefix when it is a known local module.
+    /// Never recognize an arbitrary external path by its suffix.
+    pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.core_shadowed {
+            return None;
+        }
+        let item = if let Some(item) = path.strip_prefix("core::") {
+            item
+        } else {
+            let (prefix, item) = path.rsplit_once("::core::")?;
+            if !self.modules.contains(prefix) {
+                return None;
+            }
+            item
+        };
+        (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::")).then_some(item)
+    }
+
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {
         if self.aliases.contains_key(path) || !self.modules.insert(path.into()) {
             return Err(format!("ambiguous Rust module '{path}'"));
@@ -182,6 +202,7 @@ impl Names {
         if primitive(local).is_some() {
             return Err(format!("import may shadow the primitive type '{local}'"));
         }
+        self.core_shadowed |= local == "core";
         let key = join(module, local);
         if self.modules.contains(&key) || self.aliases.insert(key.clone(), absolute(module, &path)?).is_some() {
             return Err(format!("ambiguous Rust import '{key}'"));

@@ -396,6 +396,11 @@ impl<'a> Parser<'_, 'a> {
             Some(v)
         };
         if let Some(elem) = self.prog.pointee(ty) {
+            // The shared representation erases *const versus *mut. A method
+            // available on only one of them may resolve to a trait on the other.
+            if self.array_traits && (name.starts_with("write") || matches!(name, "cast_mut" | "cast_const")) {
+                return Err(format!("possible trait method '{name}'"));
+            }
             return self.pointer_method(a, elem, name, b);
         }
         if float(ty) {
@@ -669,6 +674,11 @@ impl<'a> Parser<'_, 'a> {
                     && self.names.types.is_struct(ty)
                 {
                     return self.construct(loc, ty, c, depth);
+                }
+                if !self.functions.contains_key(&path)
+                    && let Some(item) = self.names.core_memory_path(&path)
+                {
+                    return self.core_memory_call(item, c.group("(")?, depth);
                 }
                 self.direct_call(loc, &path, None, c.group("(")?, depth)
             }

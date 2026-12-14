@@ -24,11 +24,6 @@ impl Parser<'_, '_> {
 
     pub(super) fn pointer_method(&mut self, ptr: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let (loc, ty) = (ptr.loc, ptr.ty);
-        // The shared representation erases *const versus *mut. A method
-        // available on only one of them may resolve to a trait on the other.
-        if self.array_traits && (name.starts_with("write") || matches!(name, "cast_mut" | "cast_const")) {
-            return Err(format!("possible trait method '{name}'"));
-        }
         match (name, arg) {
             ("add" | "sub" | "offset" | "byte_add" | "byte_sub" | "byte_offset", Some(i)) => {
                 let size = if name.starts_with("byte_") {
@@ -74,6 +69,45 @@ impl Parser<'_, '_> {
                 }
             }
             _ => Err(format!("unsupported pointer method '{name}'")),
+        }
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    /// The ordinary resolver has already followed imports and checked for
+    /// source definitions. Keep the standard-library assumption explicit.
+    pub(super) fn core_memory_call(&mut self, path: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
+        let elem = self
+            .prog
+            .types
+            .get(ptr.ty as usize)
+            .and_then(|_| self.prog.pointee(ptr.ty));
+        let Some(elem) = elem.filter(|&ty| self.prog.is_arith(ty)) else {
+            return Err("expected a pointer to a Rust scalar".into());
+        };
+        let ptr = cast(ptr, self.prog.ptr_to(elem));
+        let arg = if args.eat(",") && !args.t.is_empty() {
+            let value = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            Some(value)
+        } else {
+            None
+        };
+        args.done()?;
+        self.core_paths = true;
+        match path {
+            "ptr::read"
+            | "ptr::read_volatile"
+            | "ptr::read_unaligned"
+            | "ptr::write"
+            | "ptr::write_volatile"
+            | "ptr::write_unaligned" => self.pointer_method(ptr, elem, &path[5..], arg),
+            "slice::from_raw_parts" | "slice::from_raw_parts_mut" => {
+                let len = self.resolve(arg.ok_or("expected a slice length")?, UINT)?;
+                Ok(self.slice_value(ptr, len))
+            }
+            _ => Err(format!("unsupported Rust core::{path} operation")),
         }
     }
 }

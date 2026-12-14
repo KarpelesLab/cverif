@@ -11293,6 +11293,11 @@ fn verify_attempt(
             .assumes
             .push("Rust enum values have valid discriminants".into());
     }
+    if ctx.rust.core_paths {
+        out.report
+            .assumes
+            .push("Rust core memory paths refer to the standard core library".into());
+    }
     if ctx.rust.array_abi {
         out.report
             .assumes
