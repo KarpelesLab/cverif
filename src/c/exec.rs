@@ -8953,13 +8953,17 @@ impl<'a> CExec<'a> {
         let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
-        if p.rust
-            .get(&fid)
-            .is_some_and(|a| a.narrow_abi || a.integer_pair_abi || a.pair_abi || a.unit_tag_abi || a.native_array_abi)
-            && self
-                .frames
-                .last()
-                .is_some_and(|caller| !p.rust.contains_key(&caller.func))
+        if p.rust.get(&fid).is_some_and(|a| {
+            a.narrow_abi
+                || a.integer_pair_abi
+                || a.pair_abi
+                || a.unit_tag_abi
+                || a.native_array_abi
+                || a.native_record_abi
+        }) && self
+            .frames
+            .last()
+            .is_some_and(|caller| !p.rust.contains_key(&caller.func))
         {
             return self.unsupported("C call with an incompatible native Rust ABI", e);
         }
@@ -9101,13 +9105,15 @@ impl<'a> CExec<'a> {
             // The opaque event ABI would constrain unspecified upper bits.
             return self.unsupported("out-of-line native Rust narrow integer call", e);
         }
-        if p.rust.get(&fid).is_some_and(|a| a.native_array_abi)
+        if p.rust
+            .get(&fid)
+            .is_some_and(|a| a.native_array_abi || a.native_record_abi)
             && f.ty.params.iter().chain([&f.ty.ret]).any(|&t| {
-                crate::rust::native_array(p, fid, t)
+                crate::rust::native_copy(p, fid, t)
                     && (p.size_of(t).is_some_and(|n| n > 4) || crate::hardfp::hfa(p, t).is_ok_and(|h| h.is_some()))
             })
         {
-            return self.unsupported("out-of-line native Rust indirect or floating array call", e);
+            return self.unsupported("out-of-line native Rust indirect or floating aggregate call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.unit_tag_abi) {
             return self.unsupported("out-of-line Rust unit variant call", e);
@@ -12002,6 +12008,7 @@ impl<'a> CExec<'a> {
             ctx.rust.slice_abi |= a.slice_abi;
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.native_array_abi |= a.native_array_abi;
+            ctx.rust.native_record_abi |= a.native_record_abi;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;

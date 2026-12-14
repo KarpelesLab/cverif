@@ -75,6 +75,7 @@ pub(crate) struct Assumptions {
     pub slice_abi: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
+    pub native_record_abi: bool,
     pub mangled: bool,
     pub method: bool,
 }
@@ -88,10 +89,12 @@ pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
     (i32::MAX as u32).checked_div(prog.size_of(elem)?)
 }
 
-/// Native Rust uses an integer word for small arrays, even arrays of
-/// floats under AAPCS-VFP, and a pointer to private storage for larger ones.
-pub(crate) fn native_array(prog: &Program, fid: u32, ty: TypeId) -> bool {
-    prog.rust.get(&fid).is_some_and(|a| a.native_array_abi) && memory::fixed(prog, ty).is_some()
+/// Native Rust passes these aggregates in one integer word up to four
+/// bytes (even float arrays under AAPCS-VFP) or by private pointer above.
+pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
+    prog.rust.get(&fid).is_some_and(|a| {
+        a.native_array_abi && memory::fixed(prog, ty).is_some() || a.native_record_abi && tagged::copy_record(prog, ty)
+    })
 }
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
@@ -450,7 +453,11 @@ fn signature(
             return Err("Rust Drop type passed by value".into());
         }
         names.types.require_abi(ty)?;
-        if !c_abi && names.types.is_struct(ty) && tagged::word_fields(prog, ty).is_none() {
+        if !c_abi
+            && names.types.is_struct(ty)
+            && tagged::word_fields(prog, ty).is_none()
+            && !tagged::copy_record(prog, ty)
+        {
             return Err("native Rust aggregate calling convention".into());
         }
     }
@@ -896,6 +903,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,
+            native_record_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| tagged::copy_record(prog, t)),
             mangled,
             method,
         },

@@ -68,6 +68,23 @@ pub(super) fn word_fields(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
     pair.iter().all(|f| word_integer(f.ty)).then_some(pair)
 }
 
+/// Native repr(C) structs other than scalar pairs follow the same
+/// word-or-indirect rule as arrays. Tuple field order is unspecified,
+/// so only assume declaration order for three or more uniform widths.
+pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
+    let Type::Record(id) = *p.ty(ty) else { return false };
+    let rec = &p.records[id as usize];
+    let fields = &rec.fields;
+    if matches!(fields.len(), 0 | 2) || !fields.iter().all(|f| expr::integer(f.ty)) {
+        return false;
+    }
+    if types::is_tuple(p, ty) {
+        let bits = p.bits(fields[0].ty);
+        return fields.len() >= 3 && fields.iter().all(|f| p.bits(f.ty) == bits);
+    }
+    rec.name.as_deref().is_some_and(|s| s.starts_with("Rust::"))
+}
+
 pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
     p.rust.get(&fid).filter(|a| a.integer_pair_abi)?;
     word_fields(p, ty)
@@ -96,15 +113,22 @@ pub(super) fn signature_type(
 ) -> Result<TypeId> {
     if c.peek() == "(" && !c_abi {
         let mut elements = c.group("(")?;
-        let a = elements.scalar_type(names, module)?;
-        elements.expect(",")?;
-        let b = elements.scalar_type(names, module)?;
-        elements.eat(",");
-        elements.done()?;
-        if !word_integer(a) || !word_integer(b) {
+        let mut fields = Vec::new();
+        while !elements.t.is_empty() {
+            let field = elements.scalar_type(names, module)?;
+            if !expr::integer(field) {
+                return Err("unsupported Rust tuple calling convention".into());
+            }
+            fields.push(field);
+            if !elements.eat(",") {
+                elements.done()?;
+            }
+        }
+        let ty = types::tuple_type(prog, fields)?;
+        if word_fields(prog, ty).is_none() && !copy_record(prog, ty) {
             return Err("unsupported Rust tuple calling convention".into());
         }
-        return types::tuple_type(prog, vec![a, b]);
+        return Ok(ty);
     }
     if matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
         let name = c.ident()?;

@@ -1464,11 +1464,11 @@ impl Spec {
                     leaves.push(l);
                 }
             }
-            // A native Rust array's private address is supplied by the
+            // A native Rust aggregate's private address is supplied by the
             // caller. The value consists only of the words above, including
             // when a large argument arrives indirectly through that address.
             let ty = f.ty.params.get(i).copied().unwrap_or(0);
-            if !crate::rust::native_array(prog, fid, ty) {
+            if !crate::rust::native_copy(prog, fid, ty) {
                 for l in sym_leaves(ctx, a) {
                     c.names.entry(l).or_insert_with(|| name.clone());
                     leaves.push(l);

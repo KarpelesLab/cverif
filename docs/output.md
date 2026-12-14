@@ -306,6 +306,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust Option<()> and Result<(), ()> use a zero-extended boolean tag` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust core paths refer to the standard core library` | [Rust core operations](rust.md#semantics-and-limits) |
 | `Rust atomic operations use the single-threaded access and barrier model` | [Rust atomics](rust.md#semantics-and-limits) |
+| `Rust native integer aggregates with one or at least three fields use declaration order, one core word up to four bytes and distinct private aligned buffers above four bytes (argument copies by pointer, result space in r0)` | [Native Rust structs and tuples](rust.md#function-names-and-calling-conventions) |
 | `Rust native array aggregate layout uses one core word up to four bytes and distinct private element-aligned buffers above four bytes (argument copies by pointer, result space in r0)` | [Native Rust arrays](rust.md#function-names-and-calling-conventions) |
 | `Rust arrays passed by value use AAPCS aggregate layout` | [Rust arrays](rust.md#function-names-and-calling-conventions) |
 | `Rust slice arguments use a data pointer followed by a 32-bit length` | [Rust slices](rust.md#function-names-and-calling-conventions) |

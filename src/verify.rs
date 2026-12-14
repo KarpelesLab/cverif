@@ -517,9 +517,9 @@ struct Job<'a> {
     caller_frame: u32,
     /// Structure arguments: (the C-side object, the words the caller passed).
     struct_args: Vec<(T, Vec<T>)>,
-    /// Native Rust by-value array copies shared at entry. Index in
+    /// Native Rust by-value aggregate copies shared at entry. Index in
     /// struct_args and exact byte extent (the last word can be partial).
-    array_slots: Vec<(usize, u32)>,
+    copy_slots: Vec<(usize, u32)>,
     /// Caller-provided memory for a structure result.
     ret_slot: Option<T>,
     lr0: T,
@@ -1987,8 +1987,8 @@ fn check_caller_slots(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
         let len = job.prog.size_of(f.ty.ret).unwrap_or(0);
         check_slot(ctx, m, slot, len, "result")?;
     }
-    for &(arg, len) in &job.array_slots {
-        check_slot(ctx, m, job.struct_args[arg].0, len, "array argument")?;
+    for &(arg, len) in &job.copy_slots {
+        check_slot(ctx, m, job.struct_args[arg].0, len, "by-value argument")?;
     }
     Ok(())
 }
@@ -2045,7 +2045,7 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
             (b.len() == 2 && b[0] == b'r' && b[1] <= b'3')
                 || (b.first() == Some(&b's') && n[1..].parse::<u8>().is_ok_and(|i| i < 16))
                 || n.starts_with("stk")
-                || n.starts_with("array_arg")
+                || n.starts_with("copy_arg")
                 || n.starts_with("ret")
         })
         .collect();
@@ -6841,7 +6841,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let a = ctx.tm.add_const(job.regs[13], off as u64);
                 ctx.mem_write(&mut m.mem, a, 4, v);
             }
-            for &(arg, len) in &job.array_slots {
+            for &(arg, len) in &job.copy_slots {
                 let (base, words) = &job.struct_args[arg];
                 for (i, &word) in words.iter().enumerate() {
                     let off = i as u32 * 4;
@@ -8308,9 +8308,20 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // (padding is unspecified) with r0, or with the memory the caller provided.
                     let size = p.size_of(f.ty.ret).unwrap_or(0);
                     let mask = p.value_mask(f.ty.ret);
+                    let native_copy = crate::rust::native_copy(p, job.fid, f.ty.ret);
                     let mut off = 0;
                     while off < size {
-                        let n = (size - off).min(4);
+                        let mut n = (size - off).min(4);
+                        if native_copy {
+                            // Avoid reading uninitialized padding along with
+                            // a field. An altered field must give a concrete
+                            // mismatch even when the enclosing word has a gap.
+                            if mask[off as usize] == 0 {
+                                off += 1;
+                                continue;
+                            }
+                            n = (1..n).find(|i| mask[(off + i) as usize] == 0).unwrap_or(n);
+                        }
                         let bits = (0..n).fold(0u64, |b, i| b | (mask[(off + i) as usize] as u64) << (8 * i));
                         let a = ctx.tm.add_const(v, off as u64);
                         let want = cx.read_bytes(ctx, a, n as u8);
@@ -8322,12 +8333,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             }
                             // A homogeneous floating-point aggregate comes back in s0-s3 / d0-d3.
                             None if job.hard
-                                && !crate::rust::native_array(p, job.fid, f.ty.ret)
+                                && !crate::rust::native_copy(p, job.fid, f.ty.ret)
                                 && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) =>
                             {
                                 ctx.tm.trunc(m.fregs[(off / 4) as usize], n as u8 * 8)
                             }
-                            None => ctx.tm.trunc(m.regs[0], n as u8 * 8),
+                            None => ctx.tm.extract(m.regs[0], off as u8 * 8, n as u8 * 8),
                         };
                         let k = ctx.tm.konst(n as u8 * 8, bits);
                         let (want, got) = (ctx.tm.and(want, k), ctx.tm.and(got, k));
@@ -10409,9 +10420,9 @@ fn verify_attempt(
     // The hard-float convention passes floating-point values and homogeneous aggregates of them
     // in s0-s15; variadic functions use the base convention throughout.
     let hard = image.hard_float && !f.variadic_def;
-    let indirect_array = |t| crate::rust::native_array(prog, fid, t) && prog.size_of(t).is_some_and(|n| n > 4);
+    let indirect_copy = |t| crate::rust::native_copy(prog, fid, t) && prog.size_of(t).is_some_and(|n| n > 4);
     let shape = |t| {
-        if indirect_array(t) {
+        if indirect_copy(t) {
             (4, false)
         } else if crate::rust::tagged::native_word_pair(prog, fid, t).is_some() {
             (8, false)
@@ -10422,7 +10433,7 @@ fn verify_attempt(
     let mut classes = Vec::new();
     for (_, &t) in (f.ty.params.iter().enumerate()).filter(|(i, _)| Some(*i) != opts.dropped.map(|d| d as usize)) {
         match crate::hardfp::hfa(prog, t) {
-            Ok(Some((elem, count))) if hard && !crate::rust::native_array(prog, fid, t) => {
+            Ok(Some((elem, count))) if hard && !crate::rust::native_copy(prog, fid, t) => {
                 classes.push(crate::hardfp::Class::Vfp { elem, count })
             }
             Ok(_) => {
@@ -10441,9 +10452,9 @@ fn verify_attempt(
             Err(crate::hardfp::UnionFp) => {}
         }
     }
-    let native_array_result = crate::rust::native_array(prog, fid, f.ty.ret);
+    let native_copy_result = crate::rust::native_copy(prog, fid, f.ty.ret);
     let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
-        Ok(r) => r.filter(|_| hard && !native_array_result),
+        Ok(r) => r.filter(|_| hard && !native_copy_result),
         Err(crate::hardfp::UnionFp) if hard => {
             out.report.status =
                 Status::Unsupported("union with floating-point members under the hard-float calling convention".into());
@@ -10534,13 +10545,9 @@ fn verify_attempt(
     {
         let slot = ctx.private_base("RET0");
         regs[0] = slot;
-        // Native Rust guarantees only element alignment for the result
+        // Native Rust guarantees the type's alignment for the result
         // location. In particular a byte array can begin at any address.
-        let align = if native_array_result {
-            prog.align_of(f.ty.ret)
-        } else {
-            4
-        };
+        let align = if native_copy_result { prog.align_of(f.ty.ret) } else { 4 };
         assume_slot_alignment(&mut ctx, &mut pre, slot, align);
         Some(slot)
     } else {
@@ -10556,7 +10563,7 @@ fn verify_attempt(
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
-    let mut array_slots = Vec::new();
+    let mut copy_slots = Vec::new();
     // The words that carry each parameter (for the constant-time checker).
     let mut param_words: Vec<Vec<T>> = Vec::new();
     let first_reg = ret_slot.is_some() as u8;
@@ -10600,7 +10607,7 @@ fn verify_attempt(
                 }
             })
             .collect();
-        if indirect_array(ty) {
+        if indirect_copy(ty) {
             // The caller hands over a private copy. Its contents, not its
             // address, are the value inputs (including for constant time).
             let base = ctx.private_base(&format!("&arg{i}"));
@@ -10612,10 +10619,10 @@ fn verify_attempt(
                 _ => unreachable!(),
             }
             let data: Vec<_> = (0..size.div_ceil(4))
-                .map(|j| ctx.named_sym(&format!("array_arg{i}.{j}"), 32))
+                .map(|j| ctx.named_sym(&format!("copy_arg{i}.{j}"), 32))
                 .collect();
             param_words.push(data.clone());
-            array_slots.push((struct_args.len(), size));
+            copy_slots.push((struct_args.len(), size));
             struct_args.push((base, data));
             args.push(base);
             continue;
@@ -10820,7 +10827,7 @@ fn verify_attempt(
         stack_args,
         caller_frame: caller_frame(opts, &f.name),
         struct_args,
-        array_slots,
+        copy_slots,
         ret_slot,
         lr0,
         mmio: &opts.mmio,
@@ -11571,6 +11578,13 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust core paths refer to the standard core library".into());
+    }
+    if ctx.rust.native_record_abi {
+        out.report.assumes.push(
+            "Rust native integer aggregates with one or at least three fields use declaration order, one core word up to four bytes \
+             and distinct private aligned buffers above four bytes (argument copies by pointer, result space in r0)"
+                .into(),
+        );
     }
     if ctx.rust.native_array_abi {
         out.report.assumes.push(

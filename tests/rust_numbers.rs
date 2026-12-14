@@ -1564,7 +1564,7 @@ fn native_array_argument_alignment_and_extent() {
         )
     };
     assert_eq!(store(4u8), Status::Proved);
-    assert!(matches!(store(5), Status::Mismatch(reason) if reason.contains("array argument")));
+    assert!(matches!(store(5), Status::Mismatch(reason) if reason.contains("by-value argument")));
     // Return 0 for aligned arguments and 1 if the given address bit is set.
     let align = |ty, len, bit| run(ty, len, &[bit, 0x21, 1, 0x42, 0, 0xd1, 0, 0x21, 8, 0x46, 0x70, 0x47]);
     assert!(matches!(align("u8", 5, 1), Status::Mismatch(_)));
@@ -1635,5 +1635,92 @@ fn rustc_native_integer_pairs() {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
         }
+    }
+}
+
+#[test]
+fn rustc_native_integer_aggregates() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct Byte(pub u8);
+        #[repr(C)] pub struct Count(pub i32);
+        #[repr(C)] pub struct Huge(pub u64);
+        #[repr(C)] pub struct Color {pub r:u8,pub g:u8,pub b:u8}
+        #[repr(C)] pub struct Mixed {pub a:u8,pub b:u16,pub c:i32}
+        #[repr(C)] pub struct Trio(pub i16, pub u16,pub i16);
+        #[repr(C)] pub struct Words(pub i32,pub i32,pub i32,pub i32);
+        #[repr(C)] pub struct Large {pub a:u64,pub b:i16,pub c:u32}
+        #[unsafe(no_mangle)] pub fn byte(x:Byte)->u8{x.0}
+        #[unsafe(no_mangle)] pub fn count(x:Count)->Count{Count(x.0.wrapping_add(5))}
+        #[unsafe(no_mangle)] pub fn huge(x:Huge)->Huge{Huge(x.0.swap_bytes())}
+        #[unsafe(no_mangle)] pub fn color(v:Color)->Color{Color{r:v.g,g:v.b,b:v.r}}
+        #[unsafe(no_mangle)] pub fn color_read(x:u32,v:Color,y:u32)->u32{x^(v.b as u32)^y}
+        #[unsafe(no_mangle)] pub fn change(v:Mixed)->Mixed{Mixed{b:v.b^1,c:v.c,a:v.a}}
+        #[unsafe(no_mangle)] pub fn mixed_read(v:Mixed)->u32{(v.a as u32)^(v.b as u32)^(v.c as u32)}
+        #[unsafe(no_mangle)] pub fn trio(t:Trio)->Trio{Trio(t.2,t.1,t.0)}
+        #[unsafe(no_mangle)] pub fn words(w:Words)->Words{Words(w.3,w.2,w.1,w.0)}
+        #[unsafe(no_mangle)] pub fn large(v:Large)->Large{Large{a:v.a,b:v.b,c:v.c^5}}
+        #[unsafe(no_mangle)] pub fn edge(a:u32,b:u32,c:u32,d:Large,e:u32)->u32{a^b^c^d.c^e}
+        #[unsafe(no_mangle)] pub fn alias(v:Words,t:&mut Words)->Words{t.1=v.2;v}
+        #[unsafe(no_mangle)] pub fn adjust(mut v:Mixed,z:i32)->Mixed{v.c=z;v}
+        #[unsafe(no_mangle)] pub fn rgb(t:(u8,u8,u8))->(u8,u8,u8){(t.2,t.0,t.1)}
+        #[unsafe(no_mangle)] pub fn half(t:(u16,i16,u16))->i16{(t.2 as i16)^t.1^(t.0 as i16)}
+        #[unsafe(no_mangle)] pub fn full(t:(u32,u32,i32))->(i32,u32,u32){(t.2,t.1,t.0)}
+        #[unsafe(no_mangle)] pub fn quad(t:(u32,u32,u32,u32))->u32{let (a,b,c,d)=t; a^b^c^d}
+        #[unsafe(no_mangle)] pub fn doubles(t:(u64,i64,u64))->u64{t.2^(t.1 as u64)}
+        #[unsafe(no_mangle)] pub fn pairs(v:(u8,u8),c:Color,m:Mixed)->(u32,i32){((v.0^c.r)as u32,m.c)}
+        #[unsafe(no_mangle)] pub fn nested(v:Mixed)->(u8,u8,u8){(v.a,v.b as u8,v.c as u8)}
+        #[unsafe(no_mangle)] pub extern "C" fn regular(w:Words)->i32{w.2^w.3}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("native-record", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let records = f.assumes.iter().any(|a| a.contains("native integer aggregates"));
+            assert_eq!(records, f.name != "regular", "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("huge", "x.0.swap_bytes()", "x.0"),
+            ("color", "r:v.g,g:v.b,b:v.r", "r:v.g,g:v.r,b:v.b"),
+            ("change", "b:v.b^1", "b:v.b^2"),
+            ("trio", "Trio(t.2,t.1,t.0)", "Trio(t.2,t.1,t.2)"),
+            ("large", "c:v.c^5", "c:v.c^7"),
+            ("edge", "d.c^e", "d.c^a"),
+            ("alias", "t.1=v.2", "t.2=v.2"),
+            ("rgb", "(t.2,t.0,t.1)", "(t.2,t.1,t.0)"),
+            ("half", "(t.2 as i16)^t.1", "(t.2 as i16)^1"),
+            ("quad", "a^b^c^d}", "a^b^c}"),
+            ("doubles", "t.2^(t.1 as u64)", "t.0^(t.1 as u64)"),
+            ("pairs", "v.0^c.r", "v.1^c.r"),
+        ] {
+            let p = cverif::rust::parse_text("records.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn native_record_layout_is_not_guessed() {
+    for decl in [
+        "struct R(u8,u8,u8);",
+        "#[repr(packed)] struct R(u8,u8,u8);",
+        "#[repr(C)] struct R(u8,u32,f32);",
+        "#[repr(C)] struct R(u64,u8);",
+        "#[repr(C)] struct R(bool,u16);",
+    ] {
+        let src = format!("{decl} #[no_mangle] pub fn f(v:R)->R{{v}}");
+        let p = cverif::rust::parse_text("records.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{decl}");
+    }
+    for ty in ["(u16,u8,u32)", "(u8,f32,u8)", "(bool,u16,u16)"] {
+        let src = format!("#[no_mangle] pub fn f(v:{ty})->{ty}{{v}}");
+        let p = cverif::rust::parse_text("records.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{ty}");
     }
 }
