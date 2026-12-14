@@ -85,13 +85,24 @@ fn check_order(prog: &Program, tree: &Stmt) -> Result<()> {
     result
 }
 
-/// The induction variable is strictly below the end on every step.
-pub(super) fn range_step(id: u32, ty: TypeId, loc: Loc) -> Expr {
+/// The step edge runs after a continue too. Finish an inclusive range
+/// at its last value, without having to represent MAX + 1.
+pub(super) fn range_step(id: u32, ty: TypeId, loc: Loc, inclusive: bool) -> Expr {
     use super::expr::expr;
     let local = expr(loc, ty, EK::Local(id));
     let prev = expr(loc, ty, EK::Prev);
     let one = expr(loc, ty, EK::Const(1));
-    let next = expr(loc, ty, EK::Bin(BinOp::Add, Box::new(prev), Box::new(one)));
+    let mut next = expr(loc, ty, EK::Bin(BinOp::Add, Box::new(prev.clone()), Box::new(one)));
+    if inclusive {
+        let end = expr(loc, ty, EK::Local(id + 1));
+        let end = expr(loc, ty, EK::Load(Box::new(end)));
+        let last = Parser::boolean(loc, EK::Bin(BinOp::Eq, Box::new(prev.clone()), Box::new(end)));
+        let done = expr(loc, BOOL, EK::Local(id + 2));
+        let yes = expr(loc, BOOL, EK::Const(1));
+        let finish = expr(loc, BOOL, EK::Assign(Box::new(done), Box::new(yes)));
+        let keep = expr(loc, ty, EK::Comma(Box::new(finish), Box::new(prev)));
+        next = expr(loc, ty, EK::Cond(Box::new(last), Box::new(keep), Box::new(next)));
+    }
     expr(loc, ty, EK::AssignOp(Box::new(local), Box::new(next), false))
 }
 
@@ -225,7 +236,7 @@ impl<'a> Parser<'_, 'a> {
         };
         let mut setup = Vec::new();
         let mut scan = *c;
-        while !matches!(scan.peek(), "" | "{" | "..") {
+        while !matches!(scan.peek(), "" | "{" | ".." | "..=") {
             match scan.peek() {
                 "(" | "[" => {
                     scan.group(scan.peek())?;
@@ -236,11 +247,12 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         let mut collection = None;
-        let (lo, hi) = if scan.peek() == ".." {
+        let inclusive = scan.peek() == "..=";
+        let (lo, hi) = if inclusive || scan.peek() == ".." {
             if by_ref || index_name.is_some() {
                 return Err("expected a single integer range binding".into());
             }
-            self.bounds(c)?
+            self.bounds(c, inclusive)?
         } else {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
@@ -265,8 +277,15 @@ impl<'a> Parser<'_, 'a> {
         let mut body = Vec::new();
         setup.push(stmt(self.binding("<range start>", lo)));
         setup.push(stmt(self.binding("<range end>", hi)));
-        let test = self.binary("<", read(id, ty), read(id + 1, ty))?;
-        let step = range_step(id, ty, loc);
+        let test = self.binary(if inclusive { "<=" } else { "<" }, read(id, ty), read(id + 1, ty))?;
+        let test = if inclusive {
+            setup.push(stmt(self.binding("<range done>", expr::expr(loc, BOOL, EK::Const(0)))));
+            let more = Self::boolean(loc, EK::LogNot(Box::new(read(id + 2, BOOL))));
+            self.binary("&&", more, test)?
+        } else {
+            test
+        };
+        let step = range_step(id, ty, loc, inclusive);
 
         if let Some(index_name) = index_name {
             body.push(stmt(self.binding(index_name, read(id, ty))));

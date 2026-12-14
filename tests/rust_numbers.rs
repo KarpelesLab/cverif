@@ -539,3 +539,56 @@ fn inferred_comparison_uses_the_later_constraint() {
     let r = checked(&zero, &src.replace("u8", "u16"));
     assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
 }
+
+#[test]
+fn rustc_inclusive_ranges() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn max(x:u8) -> u8 {
+            let mut y = x;
+            for i in 253u8..=u8::MAX {
+                y ^= i;
+                if i == u8::MAX { continue; }
+                y ^= 32;
+            }
+            y
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn signed(x:i32) -> i32 {
+            let mut y = x;
+            for i in (i32::MAX-1)..=i32::MAX { y ^= i; }
+            y
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn once(x:u64) -> u64 {
+            let mut y = x;
+            for i in u64::MAX..=u64::MAX { y ^= i; continue; }
+            y
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn empty(x:u32) -> u32 {
+            let mut y = x;
+            for i in 5..=2 { y ^= i; }
+            y
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn indices(a:&[u8;4]) -> u32 {
+            let mut n = 0;
+            for i in 0..=3 { n += a[i] as u32; }
+            n
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn dynamic(x:u32) -> u32 {
+            let mut v = 0;
+            for i in 1..=(x & 3) { v ^= i; }
+            v
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn endpoint(x:u32) -> u32 {
+            let mut n = 4;
+            let mut v = x;
+            for i in 2..=n { v ^= i; n = 0; }
+            v ^ n
+        }
+    "#;
+    let Some(image) = compile("inclusive", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let r = checked(&image, &src.replace("u64::MAX..=u64::MAX", "u64::MAX..u64::MAX"));
+    let once = r.funcs.iter().find(|f| f.name == "once").unwrap();
+    assert!(matches!(once.status, Status::Mismatch(_)), "{once:?}");
+}

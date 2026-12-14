@@ -266,9 +266,9 @@ impl<'a> Parser<'_, 'a> {
     }
 
     /// An integer range can also get its width from uses of the loop variable.
-    pub(super) fn bounds(&mut self, c: &mut Cursor<'a>) -> Result<(Expr, Expr)> {
+    pub(super) fn bounds(&mut self, c: &mut Cursor<'a>, inclusive: bool) -> Result<(Expr, Expr)> {
         let lo = self.parse_expr(c, 1, 0)?;
-        c.expect("..")?;
+        c.expect(if inclusive { "..=" } else { ".." })?;
         let hi = self.parse_expr(c, 1, 0)?;
         let (lo, hi) = self.unify(lo, hi, INFER)?;
         if !integer(lo.ty) && lo.ty != INFER {

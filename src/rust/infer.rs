@@ -131,13 +131,14 @@ impl Parser<'_, '_> {
                 self.finish_numbers(body)?;
                 self.comparisons(test)?;
                 if untyped(step.ty) {
-                    let EK::AssignOp(lv, _, _) = &step.kind else {
+                    let EK::AssignOp(lv, next, _) = &step.kind else {
                         return Err("unexpected range step".into());
                     };
                     let EK::Local(id) = lv.kind else {
                         return Err("expected range induction variable".into());
                     };
-                    *step = stmt::range_step(id, self.locals[id as usize].ty, step.loc);
+                    let inclusive = matches!(next.kind, EK::Cond(..));
+                    *step = stmt::range_step(id, self.locals[id as usize].ty, step.loc, inclusive);
                 }
             }
             SK::Init { var, items, .. } if items.first().is_some_and(|(_, x)| untyped(x.ty)) => {
