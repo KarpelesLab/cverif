@@ -5,12 +5,122 @@
 use super::{Result, Token, Tokens, opening};
 use std::collections::HashMap;
 
-type Bindings<'s> = HashMap<&'s str, Vec<Token<'s>>>;
+type Bindings<'s> = HashMap<&'s str, Value<'s>>;
+
+/// Each repetition axis carries its own length. In a nested matcher the
+/// number of inner arguments may be different for each outer iteration.
+enum Value<'s> {
+    One(Vec<Token<'s>>),
+    Many(Vec<Value<'s>>),
+}
+
+impl Value<'_> {
+    fn at(&self, indices: &[usize]) -> Result<&Self> {
+        let mut value = self;
+        for &index in indices {
+            // An argument bound outside the repetition is reused verbatim.
+            let Self::Many(list) = value else { break };
+            value = list.get(index).ok_or("Rust macro repetition index")?;
+        }
+        Ok(value)
+    }
+}
+
+struct Repeat<'a, 's> {
+    body: Tokens<'a, 's>,
+    sep: Option<&'s str>,
+    op: &'s str,
+}
+
+impl<'a, 's> Repeat<'a, 's> {
+    fn parse(src: &mut Tokens<'a, 's>) -> Result<Self> {
+        let body = src.group("(")?;
+        let sep = if matches!(src.peek(), "*" | "+" | "?") {
+            None
+        } else {
+            Some(src.next()?)
+        };
+        let op = src.next()?;
+        if !matches!(op, "+" | "*") && !(op == "?" && sep.is_none()) {
+            return Err("invalid Rust macro repetition".into());
+        }
+        Ok(Self { body, sep, op })
+    }
+
+    fn count(&self, vars: &Bindings<'s>, indices: &[usize]) -> Result<usize> {
+        let mut n = None;
+        for pair in self.body.t.windows(2) {
+            if pair[0].text != "$" || matches!(pair[1].text, "(" | "crate") {
+                continue;
+            }
+            let value = vars.get(pair[1].text).ok_or("unknown macro capture")?.at(indices)?;
+            if let Value::Many(values) = value
+                && n.replace(values.len()).is_some_and(|k| k != values.len())
+            {
+                return Err("inconsistent Rust macro repetition lengths".into());
+            }
+        }
+        let n = n.ok_or("no repeating Rust macro variable")?;
+        if (n == 0 && self.op == "+") || (n > 1 && self.op == "?") {
+            return Err("invalid Rust macro repetition count".into());
+        }
+        Ok(n)
+    }
+
+    fn collect(
+        &self,
+        input: &mut Tokens<'_, 's>,
+        vars: &mut Bindings<'s>,
+        last: bool,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<bool> {
+        // Bind empty sequences even if the pattern matches zero times.
+        for triple in self.body.t.windows(3) {
+            if triple[0].text == "$"
+                && triple[2].text == ":"
+                && vars.insert(triple[1].text, Value::Many(Vec::new())).is_some()
+            {
+                return Err("duplicate macro capture".into());
+            }
+        }
+        let mut first = true;
+        loop {
+            // Commit the separator only if the next whole group matches.
+            // A trailing comma can belong to a following $(,)? instead.
+            let mut next = *input;
+            if !first && self.sep.is_some_and(|sep| !next.eat(sep)) {
+                break;
+            }
+            let start = next.t.len();
+            let mut group = Bindings::new();
+            if !matches(self.body, &mut next, &mut group, last, depth + 1, remaining)? {
+                break;
+            }
+            if start == next.t.len() {
+                return Err("empty Rust macro repetition".into());
+            }
+            for (name, value) in group {
+                let Some(Value::Many(list)) = vars.get_mut(name) else {
+                    return Err("missing repeated Rust macro capture".into());
+                };
+                list.push(value);
+            }
+            *input = next;
+            first = false;
+            if self.op == "?" {
+                break;
+            }
+        }
+        Ok(!first || self.op != "+")
+    }
+}
 
 pub(super) fn expand<'s>(
     mut arms: Tokens<'_, 's>,
     args: Tokens<'_, 's>,
     line: u32,
+    context: u32,
     remaining: &mut usize,
 ) -> Result<Vec<Token<'s>>> {
     while !arms.t.is_empty() {
@@ -29,10 +139,10 @@ pub(super) fn expand<'s>(
         let mut vars = Bindings::new();
         let mut input = args;
         let unique = !alternative(arms, args)?;
-        if matches(pattern, &mut input, &mut vars, unique, 0)? && input.t.is_empty() {
-            check_bindings(body, args)?;
+        if matches(pattern, &mut input, &mut vars, unique, 0, remaining)? && input.t.is_empty() {
             let mut out = Vec::new();
-            transcribe(body, &vars, &mut out, line, remaining)?;
+            transcribe(body, &vars, &mut out, line, context, remaining, &mut Vec::new())?;
+            check_bindings(&out)?;
             return Ok(out);
         }
     }
@@ -63,20 +173,43 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
     Ok(false)
 }
 
-/// Macro-local binders have a different syntax context from captured
-/// arguments. Reject a capture that would accidentally bind on simple
-/// substitution. A parameter supplied as $name:ident is intentionally a
-/// caller identifier and keeps that spelling.
-fn check_bindings(body: Tokens<'_, '_>, args: Tokens<'_, '_>) -> Result<()> {
-    for (i, token) in body.t.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| body.t[j].text);
-        let next = body.t.get(i + 1).map(|t| t.text);
-        if prev != Some("$")
-            && (matches!(prev, Some("let" | "mut" | "for")) || next == Some(":"))
-            && token.text != "$"
-            && args.t.iter().any(|t| t.text == token.text)
-        {
-            return Err(format!("ambiguous Rust macro binding of '{}'", token.text));
+/// Macro-local bindings and captured arguments can have distinct syntax
+/// contexts. Check *after* substitution, including patterns introduced by a
+/// forwarded argument. For match arms, guards and nested patterns we treat
+/// any bare name in the expansion as a potential binding.
+fn check_bindings(tokens: &[Token<'_>]) -> Result<()> {
+    let arms = tokens.iter().any(|t| t.text == "match");
+    let mut pattern = false;
+    let mut names = HashMap::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let name = token.text;
+        match name {
+            "let" | "for" => {
+                pattern = true;
+                continue;
+            }
+            "in" | "=" | ":" | ";" => {
+                pattern = false;
+                continue;
+            }
+            "_" | "if" | "else" | "match" | "true" | "false" | "mut" | "as" | "ref" | "fn" | "pub" | "extern"
+            | "unsafe" | "return" | "crate" | "self" | "super" => continue,
+            _ => {}
+        }
+        if !name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic()) {
+            continue;
+        }
+        let next = tokens.get(i + 1).map(|t| t.text);
+        if i > 0 && matches!(tokens[i - 1].text, "." | "::") || matches!(next, Some("!" | "::")) {
+            continue;
+        }
+        // A name before ':' could also be a generated function parameter.
+        let binding = pattern || arms || next == Some(":");
+        let (context, bound, mixed) = names.entry(name).or_insert((token.context, false, false));
+        *bound |= binding;
+        *mixed |= *context != token.context;
+        if *bound && *mixed {
+            return Err(format!("ambiguous Rust macro binding of '{name}'"));
         }
     }
     Ok(())
@@ -88,20 +221,28 @@ fn matches<'s>(
     vars: &mut Bindings<'s>,
     last: bool,
     depth: usize,
+    remaining: &mut usize,
 ) -> Result<bool> {
     if depth > 40 {
         return Err("Rust macro matcher nesting limit".into());
     }
     while !pattern.t.is_empty() {
+        *remaining = remaining.checked_sub(1).ok_or("Rust macro matching limit")?;
         let token = pattern.peek();
         if pattern.eat("$") {
+            if pattern.peek() == "(" {
+                if !Repeat::parse(&mut pattern)?.collect(input, vars, last, depth, remaining)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             let name = pattern.ident()?;
             pattern.expect(":")?;
             let kind = pattern.next()?;
             let Some(value) = capture(kind, input, last)? else {
                 return Ok(false);
             };
-            if vars.insert(name, value).is_some() {
+            if vars.insert(name, Value::One(value)).is_some() {
                 return Err("duplicate macro capture".into());
             }
         } else if input.t.first().is_some_and(|t| t.fragment != 0) {
@@ -111,7 +252,7 @@ fn matches<'s>(
                 return Ok(false);
             }
             let mut inner = input.group(token)?;
-            if !matches(pattern.group(token)?, &mut inner, vars, last, depth + 1)? || !inner.t.is_empty() {
+            if !matches(pattern.group(token)?, &mut inner, vars, last, depth + 1, remaining)? || !inner.t.is_empty() {
                 return Ok(false);
             }
         } else {
@@ -197,12 +338,14 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             0,
             Token {
                 fragment: 0,
+                context: 0,
                 text: "(",
                 line: before[0].line,
             },
         );
         captured.push(Token {
             fragment: 0,
+            context: 0,
             text: ")",
             line: before[0].line,
         });
@@ -218,21 +361,50 @@ fn transcribe<'s>(
     vars: &Bindings<'s>,
     out: &mut Vec<Token<'s>>,
     line: u32,
+    context: u32,
     remaining: &mut usize,
+    indices: &mut Vec<usize>,
 ) -> Result<()> {
+    if indices.len() > 40 {
+        return Err("Rust macro transcriber nesting limit".into());
+    }
     while !src.t.is_empty() {
         if src.eat("$") {
+            if src.peek() == "(" {
+                let rep = Repeat::parse(&mut src)?;
+                let n = rep.count(vars, indices)?;
+                *remaining = remaining.checked_sub(n).ok_or("Rust macro expansion limit")?;
+                for i in 0..n {
+                    if i > 0
+                        && let Some(text) = rep.sep
+                    {
+                        out.push(Token {
+                            fragment: 0,
+                            context,
+                            text,
+                            line,
+                        });
+                    }
+                    indices.push(i);
+                    transcribe(rep.body, vars, out, line, context, remaining, indices)?;
+                    indices.pop();
+                }
+                continue;
+            }
             let name = src.ident()?;
             if name == "crate" {
                 *remaining = remaining.checked_sub(1).ok_or("Rust macro expansion limit")?;
                 out.push(Token {
                     fragment: 0,
+                    context,
                     text: "crate",
                     line,
                 });
                 continue;
             }
-            let value = vars.get(name).ok_or("unknown macro capture")?;
+            let Value::One(value) = vars.get(name).ok_or("unknown macro capture")?.at(indices)? else {
+                return Err("missing Rust macro repetition".into());
+            };
             *remaining = remaining.checked_sub(value.len()).ok_or("Rust macro expansion limit")?;
             out.extend_from_slice(value);
         } else {
@@ -240,10 +412,44 @@ fn transcribe<'s>(
             *remaining = remaining.checked_sub(1).ok_or("Rust macro expansion limit")?;
             out.push(Token {
                 fragment: 0,
+                context,
                 text,
                 line,
             });
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand;
+    use crate::rust::{cfg::cursor, lex::lex};
+
+    #[test]
+    fn macro_bindings_keep_their_context_after_substitution() {
+        let args = lex("x").unwrap();
+        for body in [
+            "{ let (x, y) = (1, 2); $arg }",
+            "{ let (y, x) = (1, 2); $arg }",
+            "match 2 { x if $arg == 1 => 2, _ => 3 }",
+            "match 2 { x if x == 1 => $arg, _ => 3 }",
+            "if let Some(x) = Some(2) { $arg } else { 3 }",
+            "fn f(x:u32) -> u32 { $arg }",
+        ] {
+            let text = format!("($arg:ident) => {{ {body} }}");
+            let def = lex(&text).unwrap();
+            let err = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap_err();
+            assert!(err.contains("ambiguous Rust macro binding of 'x'"), "{text}: {err}");
+        }
+        for body in [
+            "{ let (y, z) = (1, 2); $arg + y }",
+            "match 2 { y if $arg == 1 => y, _ => 3 }",
+            "fn f($arg:u32) -> u32 { $arg }",
+        ] {
+            let text = format!("($arg:ident) => {{ {body} }}");
+            let def = lex(&text).unwrap();
+            expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+        }
+    }
 }

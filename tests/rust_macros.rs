@@ -88,6 +88,61 @@ fn unhandled_macros_are_not_guessed() {
 }
 
 #[test]
+fn nested_repetitions_preserve_order_lengths_and_precedence() {
+    let src = r#"
+        macro_rules! calc {
+            ($base:expr; $( [$($n:literal),*] );+ $(;)?) => {
+                $base $( + (10 $( + $n )*) )+
+            }
+        }
+        #[no_mangle] pub extern "C" fn f() -> u32 {
+            calc!(2 * 3; [1,2]; []; [3];)
+        }
+    "#;
+    // 2 * 3 + (10 + 1 + 2) + 10 + (10 + 3)
+    assert_eq!(status(src, &[42, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(status(src, &[32, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+    let src = r#"
+        macro_rules! sum { ($($n:expr),*) => { 0 $( + $n )* } }
+        macro_rules! order { ($($n:expr),+) => { sum!($($n),+) } }
+        #[no_mangle] pub extern "C" fn f() -> u32 { order!(1,2 + 3,4) }
+    "#;
+    assert_eq!(status(src, &[10, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn invalid_repetitions_and_hygiene_collisions_are_rejected() {
+    for (def, arg) in [
+        ("($($x:ident),+; $($y:ident),+) => { 0 $( + $x + $y )+ }", "x,x;x"),
+        ("($($x:ident),*) => { $x }", "x"),
+        ("($($x:ident),*) => { 1 $( + $x )+ }", ""),
+        ("($($x:ident),+) => { 1 $( + $x )? }", "x,x"),
+        ("($($x:ident),+) => { 1 $( + 1 )+ }", "x,x"),
+        ("($arg:expr) => { { let (y, x) = (0u32, 42u32); $arg } }", "x"),
+        ("($arg:expr) => { { let (x, y) = (42u32, 0u32); $arg } }", "x"),
+        ("($arg:expr) => { match 42u32 { x if x != 0 => $arg, _ => 0 } }", "x"),
+        ("($arg:expr) => { match 42u32 { x if $arg != 0 => 1, _ => 0 } }", "x"),
+        (
+            "($arg:expr) => { if let Some(x) = Some(42u32) { $arg } else { 0 } }",
+            "x",
+        ),
+        ("($arg:expr) => { inner!(x, $arg) }", "x"),
+    ] {
+        let src = format!(
+            r#"
+            macro_rules! inner {{ ($var:ident, $value:expr) => {{ {{let $var = 42u32; $value}} }} }}
+            macro_rules! m {{ {def} }}
+            #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{ m!({arg}) }}
+        "#
+        );
+        assert!(
+            matches!(status(&src, &[42, 0x20, 0x70, 0x47]), Status::Unsupported(_)),
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn rustc_item_and_expression_macros() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -105,6 +160,16 @@ fn rustc_item_and_expression_macros() {
             }
         }
         emit!(next, u32, 1);
+        macro_rules! emit_many {
+            ($($name:ident => $k:literal),+ $(,)?) => {
+                $( #[unsafe(no_mangle)] pub extern "C" fn $name(x:u32)->u32 { x.wrapping_add($k) } )+
+            }
+        }
+        emit_many!(fourth => 8, fifth => 12,);
+        macro_rules! sum { ($base:expr $(, $arg:expr)* $(,)?) => { $base $( + $arg )* } }
+        #[unsafe(no_mangle)] pub extern "C" fn sixth(x:u32)->u32 { sum!(x, 10, 20, 30,) }
+        #[unsafe(no_mangle)] pub extern "C" fn seventh(x:u32)->u32 { sum!(x) }
+
         macro_rules! step {
             (r, [$x:expr]) => { $x.rotate_left(1) };
             (s, [$x:expr]) => { $x.rotate_right(1) };
@@ -156,7 +221,9 @@ fn rustc_item_and_expression_macros() {
     };
     let (status, stdout) = run();
     assert_eq!(status, Some(0), "{stdout}");
-    for name in ["next", "first", "second", "third"] {
+    for name in [
+        "next", "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+    ] {
         assert!(
             stdout
                 .lines()
@@ -164,11 +231,18 @@ fn rustc_item_and_expression_macros() {
             "{name}: {stdout}"
         );
     }
-    fs::write(&path, src.replace("rotate_right(1)", "rotate_right(2)")).unwrap();
+    fs::write(
+        &path,
+        src.replace("rotate_right(1)", "rotate_right(2)")
+            .replace("fifth => 12", "fifth => 13"),
+    )
+    .unwrap();
     let (status, stdout) = run();
     assert_eq!(status, Some(1), "{stdout}");
-    assert!(
-        stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains("first")),
-        "{stdout}"
-    );
+    for name in ["first", "fifth"] {
+        assert!(
+            stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
+            "{stdout}"
+        );
+    }
 }

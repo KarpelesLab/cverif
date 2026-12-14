@@ -19,6 +19,7 @@ struct Expander<'o, 's> {
     opts: &'o Options,
     defs: Vec<Definition<'s>>,
     remaining: usize,
+    context: u32,
 }
 
 fn opening(s: &str) -> bool {
@@ -43,6 +44,7 @@ pub(super) fn expand<'s>(tokens: Vec<Token<'s>>, opts: &Options) -> Result<Vec<T
         opts,
         defs: Vec::new(),
         remaining: 200_000,
+        context: 0,
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, 0)?;
@@ -163,6 +165,7 @@ impl<'s> Expander<'_, 's> {
             return Ok(cfg::expression(args, self.opts)?.map(|b| {
                 vec![Token {
                     fragment: 0,
+                    context: 0,
                     text: if b { "true" } else { "false" },
                     line,
                 }]
@@ -171,7 +174,8 @@ impl<'s> Expander<'_, 's> {
         let Some(def) = self.defs.iter().rev().find(|d| d.name == name) else {
             return Ok(None);
         };
-        rules::expand(cursor(&def.body), args, line, &mut self.remaining).map(Some)
+        self.context = self.context.checked_add(1).ok_or("Rust macro invocation limit")?;
+        rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining).map(Some)
     }
 
     fn expressions(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
@@ -191,12 +195,14 @@ impl<'s> Expander<'_, 's> {
                     // Parentheses preserve that boundary in a larger expression.
                     out.push(Token {
                         fragment: 0,
+                        context: 0,
                         text: "(",
                         line,
                     });
                     self.expressions(cursor(&generated), out, depth + 1)?;
                     out.push(Token {
                         fragment: 0,
+                        context: 0,
                         text: ")",
                         line,
                     });
