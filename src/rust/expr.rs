@@ -391,6 +391,23 @@ impl<'a> Parser<'_, 'a> {
         if option::payload(self.prog, ty).is_some() && closure::starts(args) {
             return self.option_closure(a, name, args, depth);
         }
+        if let Some(elem) = self.prog.pointee(ty) {
+            // The shared representation erases *const versus *mut. A method
+            // available on only one of them may resolve to a trait on the other.
+            if self.array_traits
+                && (name.starts_with("write")
+                    || name.starts_with("copy_from")
+                    || matches!(name, "cast_mut" | "cast_const" | "swap" | "replace"))
+            {
+                return Err(format!("possible trait method '{name}'"));
+            }
+            if matches!(
+                name,
+                "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" | "write_bytes"
+            ) {
+                return self.pointer_transfer(a, elem, name, args, depth);
+            }
+        }
         let b = if args.t.is_empty() {
             None
         } else {
@@ -400,11 +417,6 @@ impl<'a> Parser<'_, 'a> {
             Some(v)
         };
         if let Some(elem) = self.prog.pointee(ty) {
-            // The shared representation erases *const versus *mut. A method
-            // available on only one of them may resolve to a trait on the other.
-            if self.array_traits && (name.starts_with("write") || matches!(name, "cast_mut" | "cast_const")) {
-                return Err(format!("possible trait method '{name}'"));
-            }
             return self.pointer_method(a, elem, name, b);
         }
         if float(ty) {

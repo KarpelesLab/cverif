@@ -69,7 +69,15 @@ impl CExec<'_> {
         typed_alignment(ctx, base, align);
         let size = stride as u8;
         match (method, rest) {
-            ("copy_from_slice" | "clone_from_slice" | "swap_with_slice", &[(other, _), (n, _)]) => {
+            (
+                "copy_from_slice"
+                | "clone_from_slice"
+                | "swap_with_slice"
+                | "move"
+                | "copy_nonoverlapping"
+                | "swap_nonoverlapping",
+                &[(other, _), (n, _)],
+            ) => {
                 typed_alignment(ctx, other, align);
                 let equal = ctx.tm.eq(len, n);
                 if !ctx.implied(equal) {
@@ -79,14 +87,21 @@ impl CExec<'_> {
                 let count = ctx.tm.konst(32, u64::from(bytes));
                 self.range_in_object(ctx, base, count)?;
                 self.range_in_object(ctx, other, count)?;
-                if method == "swap_with_slice" {
+                // The explicit nonoverlapping pointer intrinsics require
+                // disjoint storage. In particular, do not apply this to
+                // ptr::copy or copy_within, where overlap is permitted.
+                if matches!(method, "copy_nonoverlapping" | "swap_nonoverlapping") {
+                    no_partial_overlap(ctx, base, other, bytes);
+                }
+                if matches!(method, "swap_with_slice" | "swap_nonoverlapping") {
                     for i in (0..bytes).step_by(stride as usize) {
                         let a = ctx.tm.add_const(base, u64::from(i));
                         let b = ctx.tm.add_const(other, u64::from(i));
                         self.swap_elements(ctx, a, b, size);
                     }
                 } else {
-                    self.inline_mem.push((self.events.len(), "memcpy", u64::from(bytes)));
+                    let routine = if method == "move" { "memmove" } else { "memcpy" };
+                    self.inline_mem.push((self.events.len(), routine, u64::from(bytes)));
                     self.copy(ctx, base, other, bytes);
                 }
             }
@@ -126,9 +141,9 @@ impl CExec<'_> {
                     self.swap_elements(ctx, a, b, size);
                 }
             }
-            ("fill", &[(value, _)]) => {
+            ("fill" | "write_bytes", &[(value, _)]) => {
                 let bytes = byte_count(ctx, len, stride)?;
-                if stride == 1 || ctx.tm.as_const(value) == Some(0) {
+                if method == "write_bytes" || stride == 1 || ctx.tm.as_const(value) == Some(0) {
                     let byte = ctx.tm.trunc(value, 8);
                     self.inline_mem.push((self.events.len(), "memset", u64::from(bytes)));
                     mem_fill(ctx, &mut self.mem, base, byte, bytes);

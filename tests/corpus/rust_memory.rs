@@ -577,3 +577,63 @@ pub unsafe fn byte_extract(p: *const u32) -> u32 {
 pub unsafe fn raw_address(p: *const u32) -> usize {
     p.addr()
 }
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_copy(dst: *mut u32, src: *const u32) {
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, 2); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_move(p: *mut u32) {
+    unsafe { core::ptr::copy(p, p.add(1), 2); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_fill(p: *mut u32, x:u32) {
+    unsafe { core::ptr::write_bytes(p, x as u8, 2); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_swap(p: *mut u32, q:*mut u32) {
+    unsafe { core::ptr::swap(p, q); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_replace(p: *mut u32, v:u32) -> u32 {
+    unsafe { core::ptr::replace(p, v) }
+}
+
+#[unsafe(no_mangle)]
+pub fn swap_references(x: &mut u16, y: &mut u16) {
+    core::mem::swap(x, y);
+}
+
+#[unsafe(no_mangle)]
+pub fn replace_reference(x: &mut u32, v:u32) -> u32 {
+    core::mem::replace(x, v ^ 1)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn copy_to(p: *const u16, q:*mut u16) {
+    unsafe { p.copy_to_nonoverlapping(q, 3); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn copy_from(p: *mut u32) {
+    unsafe { p.copy_from(p.add(1), 2); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn set_bytes(p: *mut u16) {
+    unsafe { p.write_bytes(0xa5, 2); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn replace_pointer(p: *mut u32) -> u32 {
+    unsafe { p.replace(99) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn swap_pointer(p: *mut u32) {
+    unsafe { p.swap(p.add(1)); }
+}

@@ -173,6 +173,18 @@ fn thumb_references_and_arrays() {
             "fixed_read",
             "byte_extract",
             "raw_address",
+            "raw_copy",
+            "raw_move",
+            "raw_fill",
+            "raw_swap",
+            "raw_replace",
+            "swap_references",
+            "replace_reference",
+            "copy_to",
+            "copy_from",
+            "set_bytes",
+            "replace_pointer",
+            "swap_pointer",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -213,7 +225,10 @@ fn thumb_references_and_arrays() {
                 "p.cast::<u32>().read_unaligned()",
                 "p.cast::<u16>().read_unaligned() as u32",
             )
-            .replace("p.write_volatile(v ^ 1)", "p.write_volatile(v ^ 2)");
+            .replace("p.write_volatile(v ^ 1)", "p.write_volatile(v ^ 2)")
+            .replace("p.replace(99)", "p.replace(100)")
+            .replace("p.write_bytes(0xa5, 2)", "p.write_bytes(0x5a, 2)")
+            .replace("core::ptr::copy(p, p.add(1), 2)", "core::ptr::copy(p, p.add(1), 1)");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, image, &Options::default());
         for name in [
@@ -232,6 +247,9 @@ fn thumb_references_and_arrays() {
             "backward",
             "cast_read",
             "update_register",
+            "replace_pointer",
+            "set_bytes",
+            "raw_move",
         ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
@@ -436,4 +454,15 @@ fn do_not_interpret_shadowed_core_paths_as_intrinsics() {
         let status = raw(&src, code);
         assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
     }
+}
+
+#[test]
+fn copy_with_overlap_preserves_the_original_source() {
+    // Copy word zero, then word one. If dst == src + 1, the first store
+    // overwrites the next source word before the load.
+    let code = &[2, 0x68, 10, 0x60, 0x42, 0x68, 0x4a, 0x60, 0x70, 0x47];
+    let src = "#[no_mangle] unsafe fn f(p:*const u32,q:*mut u32) { p.copy_to(q, 2); }";
+    assert!(matches!(raw(src, code), Status::Mismatch(_)));
+    let disjoint = src.replace("copy_to", "copy_to_nonoverlapping");
+    assert_eq!(raw(&disjoint, code), Status::Proved);
 }

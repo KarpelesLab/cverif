@@ -4,6 +4,13 @@
 use super::expr::{cast, expr, integer};
 use super::*;
 
+fn sequence<const N: usize>(steps: [Expr; N], mut result: Expr) -> Expr {
+    for step in steps.into_iter().rev() {
+        result = expr(step.loc, result.ty, EK::Comma(Box::new(step), Box::new(result)));
+    }
+    result
+}
+
 impl Parser<'_, '_> {
     pub(super) fn pointer_cast(&self, from: TypeId, to: TypeId) -> bool {
         let ptr = |ty| matches!(self.prog.types.get(ty as usize), Some(Type::Ptr(_)));
@@ -42,6 +49,26 @@ impl Parser<'_, '_> {
             ("cast_mut" | "cast_const", None) => Ok(ptr),
             ("addr" | "expose_provenance", None) => Ok(cast(ptr, UINT)),
             ("is_null", None) => self.binary("==", cast(ptr, UINT), expr(loc, UINT, EK::Const(0))),
+            ("swap", Some(other)) if self.prog.is_arith(elem) => {
+                let other = self.matching_pointer(other, elem)?;
+                let one = expr(loc, UINT, EK::Const(1));
+                self.prog.strict_aliasing_off = true;
+                Ok(self.builtin(
+                    "__builtin_rust.slice.swap_with_slice".into(),
+                    VOID,
+                    vec![ptr, one.clone(), other, one],
+                ))
+            }
+            ("replace", Some(value)) if self.prog.is_arith(elem) => {
+                self.prog.strict_aliasing_off = true;
+                let value = self.resolve(value, elem)?;
+                let (a, ptr) = self.save("<replace pointer>", ptr);
+                let (b, value) = self.save("<replace value>", value);
+                let place = Box::new(expr(loc, elem, EK::Deref(Box::new(ptr))));
+                let (read, old) = self.save("<old value>", expr(loc, elem, EK::Load(place.clone())));
+                let write = expr(loc, elem, EK::Assign(place, Box::new(value)));
+                Ok(sequence([a, b, read, write], old))
+            }
             ("read" | "read_volatile" | "read_unaligned", arg @ None)
             | ("write" | "write_volatile" | "write_unaligned", arg @ Some(_))
                 if self.prog.is_arith(elem) =>
@@ -74,6 +101,63 @@ impl Parser<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    fn matching_pointer(&mut self, value: Expr, elem: TypeId) -> Result<Expr> {
+        if !matches!(self.prog.types.get(value.ty as usize), Some(Type::Ptr(t)) if *t == elem) {
+            return Err("expected a pointer with the same element type".into());
+        }
+        Ok(cast(value, self.prog.ptr_to(elem)))
+    }
+
+    /// All transfer operands are evaluated once before accessing memory.
+    /// Reuse the corresponding slice effects, including a snapshot of the
+    /// entire source for possibly overlapping copies.
+    pub(super) fn pointer_transfer(
+        &mut self,
+        ptr: Expr,
+        elem: TypeId,
+        name: &str,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        if !self.prog.is_arith(elem) {
+            return Err("expected a scalar pointer operation".into());
+        }
+        let arg = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.expect(",")?;
+        let count = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        let count = self.resolve(count, UINT)?;
+        let arg = if name == "write_bytes" {
+            self.resolve(arg, UCHAR)?
+        } else {
+            self.matching_pointer(arg, elem)?
+        };
+        let (a, ptr) = self.save("<transfer pointer>", ptr);
+        let (b, arg) = self.save("<transfer operand>", arg);
+        let (n, count) = self.save("<transfer count>", count);
+        let (method, values) = match name {
+            "write_bytes" => ("write_bytes", vec![ptr, count, arg]),
+            "swap_nonoverlapping" => ("swap_nonoverlapping", vec![ptr, count.clone(), arg, count]),
+            _ => {
+                let (src, dst) = if name.starts_with("copy_from") {
+                    (arg, ptr)
+                } else {
+                    (ptr, arg)
+                };
+                let op = if name.ends_with("nonoverlapping") {
+                    "copy_nonoverlapping"
+                } else {
+                    "move"
+                };
+                (op, vec![dst, count.clone(), src, count])
+            }
+        };
+        self.prog.strict_aliasing_off = true;
+        let call = self.builtin(format!("__builtin_rust.slice.{method}"), VOID, values);
+        Ok(sequence([a, b, n], call))
+    }
+
     /// The ordinary resolver has already followed imports and checked for
     /// source definitions. Keep the standard-library assumption explicit.
     pub(super) fn core_memory_call(&mut self, path: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -87,6 +171,14 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected a pointer to a Rust scalar".into());
         };
         let ptr = cast(ptr, self.prog.ptr_to(elem));
+        self.core_paths = true;
+        if matches!(
+            path,
+            "ptr::copy" | "ptr::copy_nonoverlapping" | "ptr::swap_nonoverlapping" | "ptr::write_bytes"
+        ) {
+            args.expect(",")?;
+            return self.pointer_transfer(ptr, elem, &path[5..], args, depth);
+        }
         let arg = if args.eat(",") && !args.t.is_empty() {
             let value = self.parse_expr(&mut args, 1, depth + 1)?;
             args.eat(",");
@@ -95,9 +187,12 @@ impl<'a> Parser<'_, 'a> {
             None
         };
         args.done()?;
-        self.core_paths = true;
         match path {
-            "ptr::read"
+            "ptr::swap"
+            | "mem::swap"
+            | "ptr::replace"
+            | "mem::replace"
+            | "ptr::read"
             | "ptr::read_volatile"
             | "ptr::read_unaligned"
             | "ptr::write"
