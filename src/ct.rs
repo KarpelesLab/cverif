@@ -254,8 +254,8 @@ pub struct Need {
     pub facts: Option<Facts>,
 }
 
-/// What a call shows of the arguments it passes a function whose code is checked here, as
-/// facts about their values alone: `spans[i] = (lo, n)` says that none of the `n` addresses
+/// What a call shows of its arguments and of internal pointer objects read at the
+/// entry to its callee. `spans[i] = (lo, n)` says that none of the `n` addresses
 /// `a + lo`, `a + lo + 1`, ..., `a + lo + n - 1` is 0, computed modulo 2^32 from the value `a`
 /// of argument `i` (`n` below 2^32): the run of addresses neither is nor wraps around through
 /// address 0 (see [`Checker::call_body_facts`] for where a call shows one).  A sub-run of such
@@ -265,6 +265,9 @@ pub struct Need {
 #[non_exhaustive]
 pub struct Facts {
     pub spans: BTreeMap<usize, (i64, u64)>,
+    /// Addresses of pointer words the caller shows hold public values
+    /// at the call. This says nothing about what they point to (#74).
+    pub(crate) public_slots: BTreeSet<u32>,
 }
 
 impl Facts {
@@ -279,22 +282,23 @@ impl Facts {
                 spans.insert(i, (a, (b - a) as u64));
             }
         }
-        Facts { spans }
+        let public_slots = self.public_slots.intersection(&o.public_slots).copied().collect();
+        Facts { spans, public_slots }
     }
 
-    /// Does `o` show everything `self` does (every run of `self` within `o`'s for the same
-    /// argument)?
+    /// Does `o` show every public slot and argument range that `self` does?
     pub fn within(&self, o: &Facts) -> bool {
-        self.spans.iter().all(|(i, &(lo, n))| {
-            o.spans
-                .get(i)
-                .is_some_and(|&(lo2, n2)| lo2 <= lo && lo + n as i64 <= lo2 + n2 as i64)
-        })
+        self.public_slots.is_subset(&o.public_slots)
+            && self.spans.iter().all(|(i, &(lo, n))| {
+                o.spans
+                    .get(i)
+                    .is_some_and(|&(lo2, n2)| lo2 <= lo && lo + n as i64 <= lo2 + n2 as i64)
+            })
     }
 
     /// No fact at all.
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.is_empty() && self.public_slots.is_empty()
     }
 }
 
@@ -1492,6 +1496,11 @@ impl Spec {
             ret_secret: false,
             assumed_public_return: BTreeSet::new(),
             entry_public: HashMap::new(),
+            entry_slots: self
+                .facts
+                .get(&*f.name)
+                .map(|f| f.public_slots.clone())
+                .unwrap_or_default(),
             footprint: Vec::new(),
             entry_world: false,
             entry_places: Vec::new(),
@@ -2079,6 +2088,8 @@ pub struct Checker {
     /// by the symbol of the pointer parameter they follow (see
     /// [`Checker::public_words`]).
     entry_public: HashMap<T, StoreMask>,
+    /// Internal pointers shown public at entry by all callers.
+    entry_slots: BTreeSet<u32>,
     /// Places of memory that hold secrets in every snapshot from the first one on: (snapshot,
     /// address, size).  Secret values this function stored before a call, which the call
     /// leaves where they are (see [`Checker::keep_secret_stores`]).
@@ -3754,7 +3765,21 @@ impl Checker {
     /// entry, not at such a place, holds in every later snapshot what it held at the entry
     /// or what a call stored there, a value that depends on no secret: the same in two runs.
     fn entry_public_at(&self, ctx: &Ctx, m: u32, a: T, size: u32) -> bool {
-        if self.entry_public.is_empty() || self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+        if self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f) {
+            return false;
+        }
+        // Only a direct load of the pointer in the entry snapshot. Any
+        // later snapshot may hide an intervening write, and even here
+        // the load term still contains stores in the same snapshot.
+        if m == 0
+            && size == 4
+            && !self.entry_slots.is_empty()
+            && let Some(k) = ctx.tm.as_const(a)
+            && self.entry_slots.contains(&(k as u32))
+        {
+            return true;
+        }
+        if self.entry_public.is_empty() {
             return false;
         }
         let (terms, k) = ctx.tm.linear(a);
@@ -5169,6 +5194,28 @@ mod tests {
         assert_eq!(word_mask(512, 512), Some(0));
         assert_eq!(word_mask(511, 513), None);
         assert!(u64::try_from(both).is_err());
+    }
+
+    #[test]
+    fn static_slots_require_all_callers() {
+        let mut a = Need {
+            memory: true,
+            facts: Some(super::Facts {
+                public_slots: [0x1000, 0x2000].into(),
+                ..super::Facts::default()
+            }),
+            ..Need::default()
+        };
+        let mut b = a.clone();
+        b.facts.as_mut().unwrap().public_slots.remove(&0x2000);
+        assert!(!a.covers(&b));
+        assert!(b.covers(&a));
+        a.union(&b);
+        assert_eq!(a, b);
+        b.facts = None;
+        assert!(!a.covers(&b));
+        a.union(&b);
+        assert_eq!(a, b);
     }
 
     #[test]

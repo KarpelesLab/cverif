@@ -332,7 +332,8 @@ pub(super) fn ct_event(
             None => (memory, BTreeSet::new()),
         };
         let mut public = Vec::new();
-        if let Some(fid) = body_of(job.prog, job.env, name) {
+        let callee = body_of(job.prog, job.env, name);
+        if let Some(fid) = callee {
             let f = &job.prog.funcs[fid as usize];
             for (i, &v) in vals.iter().enumerate().take(nparams) {
                 // A pointer into secret memory can still give the
@@ -352,7 +353,7 @@ pub(super) fn ct_event(
         // (Whether a register that carries none of the callee's parameters holds a secret
         // here: the callee is then checked with all of them secret, see `ct::Need::regs`.)
         let regs = {
-            let proto = body_of(job.prog, job.env, name)
+            let proto = callee
                 .map(|fid| &job.prog.funcs[fid as usize].ty)
                 .is_some_and(|t| t.proto && !t.variadic);
             let (mut carry, mut scarry) = ([false; 16], [false; 32]);
@@ -383,13 +384,24 @@ pub(super) fn ct_event(
         };
         // (Of the pointer parameters only: a run of addresses says nothing the callee uses of
         // another value.)
-        let pointers: Vec<bool> = match body_of(job.prog, job.env, name) {
+        let pointers: Vec<bool> = match callee {
             Some(fid) => (job.prog.funcs[fid as usize].ty.params.iter())
                 .map(|&t| job.prog.is_ptr(t))
                 .collect(),
             None => Vec::new(),
         };
-        let facts = call_facts(ctx, ct, ev, &vals, &pointers);
+        let mut facts = call_facts(ctx, ct, ev, &vals, &pointers);
+        if !ct.world_secret()
+            && let Some(fid) = callee
+        {
+            for addr in returned_slots(job, fid) {
+                let a = ctx.tm.konst(32, addr as u64);
+                let v = m.peek32(ctx, job.image, a);
+                if !ct.mentions(ctx, v) {
+                    facts.public_slots.insert(addr);
+                }
+            }
+        }
         if !ct.call_body_masks(
             ctx,
             m.at,
@@ -709,6 +721,39 @@ pub(super) fn ct_event(
         results.extend(contents.iter().flatten().map(|p| p.2));
         ct.secret_results(ctx, &results, ev.epoch + 1, &havoc);
     }
+}
+
+/// Candidates for a caller to show public at a getter's entry (#74).
+/// Check only a direct return of an internal pointer whose address is
+/// never taken. This selects which words to read at the call. Even a
+/// non-escaping pointer can have had a secret stored into it by name.
+fn returned_slots(job: &Job, fid: u32) -> BTreeSet<u32> {
+    use crate::c::ast::{EK, Term};
+    let mut slots = BTreeSet::new();
+    let f = &job.prog.funcs[fid as usize];
+    if !job.prog.is_ptr(f.ty.ret) {
+        return slots;
+    }
+    let Some(body) = &f.body else { return slots };
+    for block in &body.blocks {
+        let Term::Ret(Some(ret)) = &block.term else { continue };
+        let mut e = ret;
+        while let EK::Cast(x) = &e.kind
+            && job.prog.is_ptr(x.ty)
+        {
+            e = x;
+        }
+        if let EK::Load(x) = &e.kind
+            && let EK::Global(g) = x.kind
+            && let Some(&(addr, 4)) = job.env.sealed.get(&g)
+            && job.prog.is_ptr(x.ty)
+            && !job.prog.globals[g as usize].is_volatile
+            && !job.env.holders.values().any(|globals| globals.contains(&g))
+        {
+            slots.insert(addr);
+        }
+    }
+    slots
 }
 
 /// What the call `ev` shows of the arguments it passes (`vals`, the binary's, proved equal to

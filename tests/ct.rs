@@ -2955,3 +2955,47 @@ fn public_fields_after_member_copy() {
         }
     }
 }
+
+/// Keep a getter's pointer public only where its caller shows it is.
+/// A write from a secret, directly, through a setter or through an
+/// escaped pointer still makes the address a secret (#74).
+#[test]
+fn static_pointer_getter() {
+    let src = root().join("tests/corpus/ct_static_getter.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [
+            &[][..],
+            &["DIRECT"][..],
+            &["SETTER"][..],
+            &["ALIAS"][..],
+            &["MIXED"][..],
+        ] {
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let mut opts = options();
+            opts.ct.funcs.push(("entry".into(), vec!["0".into()]));
+            let caller = if defs.contains(&"MIXED") {
+                opts.ct.funcs.push(("other".into(), vec!["0".into()]));
+                "other"
+            } else {
+                "entry"
+            };
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            for name in [caller, "consume"] {
+                let f = func(&r, name);
+                if defs.is_empty() {
+                    assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+                } else {
+                    assert!(
+                        matches!(f.status, Status::CtViolation(_)),
+                        "{} {defs:?} {name} {:?}",
+                        cc.name,
+                        f.status
+                    );
+                }
+            }
+        }
+    }
+}
