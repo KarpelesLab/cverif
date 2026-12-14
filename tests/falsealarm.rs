@@ -206,6 +206,30 @@ fn orders_the_language_leaves_open() {
 }
 
 #[test]
+fn compare_calls_in_operand_order_before_following_them() {
+    let cc = Cc {
+        name: "arm-none-eabi-gcc",
+        flags: &["-mthumb", "-mcpu=cortex-m3"],
+    };
+    if !have(&cc) {
+        return;
+    }
+    let src = corpus("call_pair.c");
+    for mutant in 0..=2 {
+        let image = build(&cc, &src, &["-Os", &format!("-DMUTANT={mutant}")]);
+        let report = check(&image, &src, Aliasing::Compiler);
+        for (name, changed) in [("observe", 1), ("ordered", 2)] {
+            let result = status(&report, name);
+            if mutant == changed {
+                assert!(matches!(result, Status::Mismatch(_)), "{}", describe(&report));
+            } else {
+                assert_eq!(*result, Status::Proved, "{}", describe(&report));
+            }
+        }
+    }
+}
+
+#[test]
 fn postfix_increment_and_limit_load() {
     all_proved_and_mutants_rejected("postfix.c", &[(1, "advance"), (2, "ordered_advance")], &[]);
 }

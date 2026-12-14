@@ -7570,19 +7570,29 @@ impl<'a> CExec<'a> {
                 let t0 = self.activity();
                 let kind = crate::sym::ORDER_OPERANDS;
                 let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
+                let first = self.events.len();
+                let split;
                 let ((va, pa), (vb, pb)) = if other {
                     let vb = self.eval_part(ctx, b, fuse_b)?;
+                    split = self.events.len();
                     let t1 = self.activity();
                     let va = self.eval_part(ctx, a, fuse_a)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 } else {
                     let va = self.eval_part(ctx, a, fuse_a)?;
+                    split = self.events.len();
                     let t1 = self.activity();
                     let vb = self.eval_part(ctx, b, fuse_b)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 };
+                if split == first + 1
+                    && self.events.len() == split + 1
+                    && let Some(p) = ctx.order_trail.get_mut(at)
+                {
+                    p.call_pair = Some(first);
+                }
                 // The product fused with the sum or difference: one rounding (C11 6.5p8).
                 // `x*y - c` is `x*y + (-c)` and `c - x*y` is `(-x)*y + c` exactly, negation
                 // being exact, as in the binary's VFNMS / VFMS.

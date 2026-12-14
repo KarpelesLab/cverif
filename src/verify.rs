@@ -540,6 +540,8 @@ struct Job<'a> {
     /// and how many events the binary has matched: says which callee to follow instead
     /// when the comparison fails.
     trace: std::cell::RefCell<(Vec<Option<u32>>, usize)>,
+    /// The binary called the next source event before the current one.
+    swapped: std::cell::Cell<Option<usize>>,
     /// An opaque function to follow after an unexpected call or a difference in an argument
     /// computed across an earlier call (see `argument_culprit`).
     stray: std::cell::Cell<Option<u32>>,
@@ -6476,6 +6478,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     // (Where a followed function may end in the stack protector's check: see `protector_abort`.)
     cx.note_returns = ctx.stack_guard.is_some();
     *job.trace.borrow_mut() = (Vec::new(), 0);
+    job.swapped.set(None);
     job.stray.set(None);
     job.cut_miss.set((None, None));
     job.targets.borrow_mut().clear();
@@ -7608,6 +7611,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             .any(|e| e.origin.is_some_and(|(g, l)| f == g && loc != l))
                     });
                     PARTED_SITE.with(|p| p.set(site));
+                    if cx.events.get(k + 1).is_some_and(|next| next.name == name) {
+                        job.swapped.set(Some(k));
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary calls {name} where the source is {}", doing(ev)),
                         None,
@@ -10498,6 +10504,7 @@ fn verify_attempt(
         certify: opts.certify,
         joins: opts.joins && !opts.merge,
         trace: Default::default(),
+        swapped: Default::default(),
         stray: Default::default(),
         partial_division: Default::default(),
         targets: Default::default(),
@@ -10601,12 +10608,15 @@ fn verify_attempt(
             }
             // A difference on a path where the order of evaluation the language leaves open
             // could be told apart: the path's subtree again, in the other order there (see
-            // `Ctx::flip_order`).  (Not where the two sides call different functions: that is
-            // mostly a callee the compiler did not treat as a black box, which the retry
-            // following it needs to see; the orders of the whole function remain for it.)
+            // `Ctx::flip_order`). A different callee usually calls for following its
+            // body. If the binary calls the other operand first, try that exact
+            // order before expanding either callee (#150).
             if let Err(Stop::Mismatch(why, _)) = &res
-                && !why.starts_with("binary calls")
-                && ctx.flip_order()
+                && if why.starts_with("binary calls") {
+                    job.swapped.get().is_some_and(|k| ctx.flip_calls(k))
+                } else {
+                    ctx.flip_order()
+                }
             {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
                     eprintln!("order turned round after {:?}", res.as_ref().err());

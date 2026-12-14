@@ -316,6 +316,8 @@ pub(crate) struct OrderPoint {
     flipped: bool,
     /// Both parts did something the other could tell apart.
     seen: bool,
+    /// Index of the first of two calls, one in each operand.
+    pub(crate) call_pair: Option<usize>,
 }
 
 /// An expression evaluated in the other order from some point of the exploration on (see
@@ -1045,6 +1047,7 @@ impl Ctx {
             pos,
             flipped,
             seen: false,
+            call_pair: None,
         });
         (other ^ flipped, n)
     }
@@ -1090,6 +1093,22 @@ impl Ctx {
         let open = |p: &OrderPoint| p.seen && !p.flipped;
         let fresh = |p: &OrderPoint| open(p) && !self.order_prefs.iter().any(|q| q.site == p.site);
         let n = (self.order_trail.iter().rposition(fresh)).or_else(|| self.order_trail.iter().rposition(open))?;
+        self.turn_at(n)
+    }
+
+    /// A call mismatch identified a particular pair of unsequenced operands.
+    pub(crate) fn flip_calls(&mut self, event: usize) -> bool {
+        let Some(n) = self
+            .order_trail
+            .iter()
+            .rposition(|p| p.seen && !p.flipped && p.call_pair == Some(event))
+        else {
+            return false;
+        };
+        self.turn_at(n).is_some()
+    }
+
+    fn turn_at(&mut self, n: usize) -> Option<OrderTurn> {
         let OrderPoint { site, pos, .. } = self.order_trail[n];
         if pos > self.decisions.len() {
             return None;
