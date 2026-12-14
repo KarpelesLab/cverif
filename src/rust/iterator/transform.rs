@@ -4,6 +4,7 @@
 use super::{terminal::assign, *};
 
 pub(super) enum Transform<'a> {
+    Pair(Box<Pair<'a>>),
     Map(closure::Closure<'a>),
     FilterMap(closure::Closure<'a>),
     MapWhile(closure::Closure<'a>),
@@ -27,7 +28,7 @@ impl Transform<'_> {
     pub(super) fn filters(&self) -> bool {
         !matches!(
             self,
-            Self::Map(_) | Self::Copy(_) | Self::Predicate(Predicate::Inspect, _)
+            Self::Pair(_) | Self::Map(_) | Self::Copy(_) | Self::Predicate(Predicate::Inspect, _)
         )
     }
 
@@ -49,10 +50,11 @@ impl<'a> Parser<'_, 'a> {
         suffix: &mut Cursor<'a>,
         setup: &mut Vec<Stmt>,
         span: &mut Span,
-        allow_pair: bool,
-    ) -> Result<(Vec<Transform<'a>>, Option<Pair<'a>>)> {
+        mut allow_pair: bool,
+        pair: &mut Option<Pair<'a>>,
+    ) -> Result<Vec<Transform<'a>>> {
         let mut stages = Vec::new();
-        let mut pair = None;
+        allow_pair &= pair.is_none();
         while let [dot, name, ..] = suffix.t {
             if dot.text != "."
                 || !matches!(
@@ -82,24 +84,27 @@ impl<'a> Parser<'_, 'a> {
             let name = suffix.ident()?;
             self.check_memory_method(name)?;
             let mut args = suffix.group("(")?;
-            if pair.is_some() && !matches!(name, "rev" | "take" | "skip" | "step_by") {
-                return Err("unsupported iterator callback on a pair".into());
+            if !matches!(name, "rev" | "take" | "skip" | "step_by")
+                && let Some(value) = pair.take()
+            {
+                stages.push(Transform::Pair(Box::new(value)));
             }
             let stage = match name {
                 "enumerate" => {
                     args.done()?;
                     if !allow_pair {
-                        return Err("expected a pair binding for enumerate".into());
+                        return Err("unsupported nested iterator pair".into());
                     }
+                    allow_pair = false;
                     if !stages.iter().any(Transform::filters) {
-                        pair = Some(Pair::Enumerate(span.clone()));
+                        *pair = Some(Pair::Enumerate(span.clone()));
                         continue;
                     }
                     // Increment after the predicates but before any subsequent
                     // skip or continue. The loop sees this item's zero-based index.
                     let loc = args.loc();
                     let n = self.iter_binding(setup, "<accepted count>", expr(loc, UINT, EK::Const(0)));
-                    pair = Some(Pair::Counted(offset(
+                    *pair = Some(Pair::Counted(offset(
                         n.clone(),
                         BinOp::Sub,
                         expr(loc, UINT, EK::Const(1)),
@@ -159,7 +164,7 @@ impl<'a> Parser<'_, 'a> {
             };
             stages.push(stage);
         }
-        Ok((stages, pair))
+        Ok(stages)
     }
 
     pub(super) fn copy_item(&mut self, item: Expr, cloned: bool) -> Result<Expr> {
@@ -181,6 +186,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn apply_transforms(
         &mut self,
         stages: Vec<Transform<'a>>,
+        pos: Expr,
         mut item: Expr,
         body: &mut Vec<Stmt>,
         depth: usize,
@@ -206,6 +212,10 @@ impl<'a> Parser<'_, 'a> {
         for stage in stages {
             let stop = matches!(stage, Transform::MapWhile(_));
             match stage {
+                Transform::Pair(pair) => {
+                    let tuple = pair.tuple(self, pos.clone(), item)?;
+                    item = self.iter_binding(body, "<iterator pair>", tuple);
+                }
                 Transform::Map(call) => {
                     let value = self.invoke(call, vec![item], depth)?;
                     if self.prog.types.get(value.ty as usize).is_none() || !self.prog.is_scalar(value.ty) {
@@ -223,8 +233,11 @@ impl<'a> Parser<'_, 'a> {
                     item = value;
                 }
                 Transform::Predicate(behavior, call) => {
-                    if self.prog.types.get(item.ty as usize).is_none() || !self.prog.is_scalar(item.ty) {
-                        return Err("expected a scalar item for an iterator predicate".into());
+                    if self.prog.types.get(item.ty as usize).is_none()
+                        || !(self.prog.is_scalar(item.ty)
+                            || types::is_tuple(self.prog, item.ty) && call.destructures_borrowed_pair())
+                    {
+                        return Err("expected a scalar or destructured pair for an iterator predicate".into());
                     }
                     item = self.iter_binding(body, "<predicate item>", item);
                     let EK::Load(place) = &item.kind else { unreachable!() };

@@ -86,6 +86,29 @@ enum Pair<'a> {
     Zip(Span, Box<Collection<'a>>),
 }
 
+impl Pair<'_> {
+    /// Build a private tuple only when a callback or binding consumes
+    /// the pair as one value. Direct for-loop destructuring uses fields.
+    fn tuple(self, parser: &mut Parser<'_, '_>, pos: Expr, item: Expr) -> Result<Expr> {
+        let loc = item.loc;
+        let fields = match self {
+            Self::Enumerate(before) => vec![before.ordinal(pos), item],
+            Self::Counted(index) => vec![index, item],
+            Self::Zip(before, right) => {
+                let other = right.span.position(before.ordinal(pos));
+                vec![item, right.element(parser, other, false)?]
+            }
+        };
+        if fields
+            .iter()
+            .any(|f| parser.prog.types.get(f.ty as usize).is_none() || !parser.prog.is_scalar(f.ty))
+        {
+            return Err("expected scalar Rust iterator pair fields".into());
+        }
+        parser.tuple(loc, fields)
+    }
+}
+
 impl<'a> Collection<'a> {
     pub(super) fn len(&self) -> Expr {
         self.span.len()
@@ -109,8 +132,14 @@ impl<'a> Collection<'a> {
         }
     }
 
+    fn materialize_pair(&mut self) {
+        if let Some(pair) = self.pair.take() {
+            self.stages.push(transform::Transform::Pair(Box::new(pair)));
+        }
+    }
+
     pub(super) fn items(
-        self,
+        mut self,
         parser: &mut Parser<'_, 'a>,
         step: Expr,
         first: Option<bool>,
@@ -119,8 +148,11 @@ impl<'a> Collection<'a> {
         depth: usize,
     ) -> Result<(Option<Expr>, Expr)> {
         let pos = self.span.position(step);
+        if first.is_none() {
+            self.materialize_pair();
+        }
         let ordinal = match (&self.pair, first) {
-            (None, None) => None,
+            (None, _) => None,
             (Some(Pair::Enumerate(before)), Some(false)) => Some(before.ordinal(pos.clone())),
             (Some(Pair::Counted(index)), Some(false)) => Some(index.clone()),
             (Some(Pair::Zip(before, right)), Some(first)) => {
@@ -135,10 +167,26 @@ impl<'a> Collection<'a> {
         let item = if self.stages.is_empty() {
             self.element(parser, pos, last)?
         } else {
-            let item = self.element(parser, pos, false)?;
-            let item = parser.apply_transforms(self.stages, item, body, depth)?;
+            let item = self.element(parser, pos.clone(), false)?;
+            let item = parser.apply_transforms(self.stages, pos, item, body, depth)?;
+            if let Some(first) = first
+                && ordinal.is_none()
+            {
+                if !types::is_tuple(parser.prog, item.ty) {
+                    return Err("expected a pair from the Rust iterator callback".into());
+                }
+                let left = parser.field(item.clone(), "0")?;
+                let right = parser.field(item, "1")?;
+                return Ok((
+                    Some(if first { parser.copy_item(left, false)? } else { left }),
+                    if last { parser.copy_item(right, false)? } else { right },
+                ));
+            }
             if last { parser.copy_item(item, false)? } else { item }
         };
+        if ordinal.is_none() && first.is_some() {
+            return Err("expected a Rust iterator pair".into());
+        }
         Ok((ordinal, item))
     }
 }
@@ -388,11 +436,7 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
-        let (stages, pair) = if pair.is_none() {
-            self.transforms(&mut suffix, setup, &mut span, allow_pair)?
-        } else {
-            (Vec::new(), pair)
-        };
+        let stages = self.transforms(&mut suffix, setup, &mut span, allow_pair, &mut pair)?;
         Ok((
             Collection {
                 source,

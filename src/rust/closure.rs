@@ -68,6 +68,21 @@ pub(super) struct Closure<'a> {
     body: Cursor<'a>,
 }
 
+impl Closure<'_> {
+    // A logical tuple has no external storage layout. A predicate can
+    // immediately destructure its borrow without exposing that address.
+    pub(super) fn destructures_borrowed_pair(&self) -> bool {
+        matches!(
+            self.params.as_slice(),
+            [Param {
+                refs: 1,
+                pattern: Pattern::Tuple(_),
+                ..
+            }]
+        )
+    }
+}
+
 pub(super) fn starts(c: Cursor<'_>) -> bool {
     matches!(c.peek(), "|" | "||" | "move")
 }

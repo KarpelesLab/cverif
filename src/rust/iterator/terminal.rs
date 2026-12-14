@@ -56,7 +56,7 @@ impl<'a> Parser<'_, 'a> {
         let start = self.scope.len();
         let mut setup = Vec::new();
         let input = source(self, *c, &mut setup)?;
-        let (collection, suffix) = self.adapters(input, &mut setup, false)?;
+        let (collection, suffix) = self.adapters(input, &mut setup, true)?;
         *c = suffix;
         let result = self.consume(collection, c, depth, &mut setup)?;
         self.scope.truncate(start);
@@ -191,6 +191,7 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             return Ok(iter.len());
         }
+        iter.materialize_pair();
         // last() must run all intervening callbacks in forward order.
         if matches!(name, "rfold" | "rposition" | "rfind" | "next_back" | "nth_back")
             || name == "last" && iter.stages.is_empty()
@@ -216,11 +217,12 @@ impl<'a> Parser<'_, 'a> {
         let i = self.iter_binding(setup, "<iterator step>", expr(loc, UINT, EK::Const(0)));
         let test = self.binary("<", i.clone(), iter.len())?;
         let step = stmt::range_step(id, UINT, loc, false);
-        let item = iter.element(self, iter.span.position(i.clone()), false)?;
+        let pos = iter.span.position(i.clone());
+        let item = iter.element(self, pos.clone(), false)?;
         let filtered = iter.stages.iter().any(transform::Transform::filters);
         let mut actions = Vec::new();
         let stages = std::mem::take(&mut iter.stages);
-        let item = self.apply_transforms(stages, item, &mut actions, depth)?;
+        let item = self.apply_transforms(stages, pos, item, &mut actions, depth)?;
         let (body, result) = match name {
             "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max" => {
                 self.select_item(name, args, item, setup, depth)?

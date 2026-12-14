@@ -157,7 +157,7 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let iter = self.iterator(src, &mut setup, first.is_some())?;
+            let iter = self.iterator(src, &mut setup, true)?;
             let len = iter.len();
             collection = Some(iter);
             (

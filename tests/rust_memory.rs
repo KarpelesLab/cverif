@@ -1482,3 +1482,60 @@ fn strides_count_only_items_that_reach_them() {
     let reversed = src.replace(".map(", ".rev().map(");
     assert!(matches!(raw(&reversed, code), Status::Unsupported(_)));
 }
+
+#[test]
+fn thumb_iterator_pair_callbacks() {
+    thumb_mutants(
+        "rust_iterator_pairs.rs",
+        &[
+            ("zipped_sum", "x.rotate_left(7)", "x.rotate_left(8)"),
+            ("zipped_back", ".rfold(11u32", ".fold(11u32"),
+            ("indexed_map", ".enumerate().rev().map", ".rev().enumerate().map"),
+            ("indexed_any", "(i as u32) + 13", "(i as u32) + 14"),
+            ("indexed_filter", "(i as u32) + 16", "(i as u32) + 15"),
+            ("selected_indices", "v != 17", "v != 18"),
+            ("indexed_loop", "i != 1 &&", "i != 2 &&"),
+            ("mapped_loop", "y.rotate_left(5)", "y.rotate_left(6)"),
+            ("pair_fields", "23u32", "24u32"),
+            ("mutate_indexed", "i as u32 + 29", "i as u32 + 30"),
+        ],
+    );
+}
+
+#[test]
+fn pair_callbacks_keep_both_fields_and_short_circuit() {
+    let src = r#"
+       #[no_mangle] fn f()->u32 {
+           let mut calls = 0u32;
+           let hit = [1u32, 2, 3].iter().zip([3u32, 2].iter())
+               .map(|(&x, &y)| { calls += 1; x * 10 + y })
+               .any(|v| v == 13);
+           calls + (hit as u32) * 10
+       }
+    "#;
+    let code = &[11, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let swapped = src.replace("(&x, &y)", "(&y, &x)");
+    assert!(matches!(raw(&swapped, code), Status::Mismatch(_)));
+    assert_eq!(raw(&swapped, &[2, 0x20, 0x70, 0x47]), Status::Proved);
+    let short = src.replace(".map(", ".take(0).map(");
+    assert_eq!(raw(&short, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    let indexed = r#"
+        #[no_mangle] fn f()->usize {
+            let select = |(i, &v)| i + v;
+            [2usize, 4, 5].iter().enumerate().map(select).sum()
+        }
+    "#;
+    assert_eq!(raw(indexed, &[14, 0x20, 0x70, 0x47]), Status::Proved);
+    for invalid in [
+        src.replace("(&x, &y)", "(&x, &y, _)"),
+        src.replace(".map(", ".enumerate().map("),
+        src.replace("3u32, 2].iter()", "3u32, 2].iter().enumerate()"),
+        src.replace(".map(", ".filter(|pair| pair.0 == pair.1).map("),
+        indexed.replace("(i, &v)", "(&i, &v)"),
+        indexed.replace("map(select).sum()", "next().is_some() as usize"),
+        format!("trait T {{ fn map(self); }} {indexed}"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}

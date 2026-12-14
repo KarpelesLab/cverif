@@ -474,7 +474,12 @@ requirements.
   discards items before numbering, while a later `skip` preserves the
   numbers of the remaining items. Reversing an enumerated, mapped
   sequence preserves its indices when the item count is known.
-  Callbacks on pairs and mixing callbacks with `zip` are unsupported.
+  A callback can consume a pair of scalar values or references from
+  `enumerate` or `zip`, as in `a.iter().zip(b).map(|(&x, &y)| x ^ y)`.
+  Predicates that borrow the pair need an explicit pattern such as
+  `filter(|&(i, &x)| x > i as u32)`. Nested pairs, callbacks on either
+  input before `zip` and lookups returning an optional pair remain
+  unsupported.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this
