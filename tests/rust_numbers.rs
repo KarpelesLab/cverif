@@ -3857,3 +3857,67 @@ fn nonzero_std_reexports_require_unshadowed_paths() {
         }
     }
 }
+
+#[test]
+fn rustc_integer_rounding_and_logs() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn multi(x:u32,y:u32)->bool{x.is_multiple_of(y)}
+        #[unsafe(no_mangle)] pub fn zero(x:u8)->bool{x.is_multiple_of(0)}
+        #[unsafe(no_mangle)] pub fn power(x:u16)->u16{x.checked_next_power_of_two().unwrap_or(5)}
+        #[unsafe(no_mangle)] pub fn block(x:u32)->u32{x.checked_next_multiple_of(16).unwrap_or(19)}
+        #[unsafe(no_mangle)] pub fn segment(x:u8,y:u8)->u8{x.checked_next_multiple_of(y).unwrap_or(23)}
+        #[unsafe(no_mangle)] pub fn binary(x:i64)->u32{x.checked_ilog2().unwrap_or(81)}
+        #[unsafe(no_mangle)] pub fn log(x:u16)->u32{(x|1).ilog2()}
+        #[unsafe(no_mangle)] pub fn decimal(x:i8)->u32{x.checked_ilog10().unwrap_or(31)}
+        #[unsafe(no_mangle)] pub fn digits(x:u16)->u32{(x|1).ilog10()}
+    "#;
+    let Some(image) = compile("round_log", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let changed = src
+        .replace("x.is_multiple_of", "(x ^ 1).is_multiple_of")
+        .replace("unwrap_or(5)", "unwrap_or(6)")
+        .replace("multiple_of(16)", "multiple_of(32)")
+        .replace("unwrap_or(23)", "unwrap_or(24)")
+        .replace("unwrap_or(81)", "unwrap_or(82)")
+        .replace("x|1", "x|11")
+        .replace("unwrap_or(31)", "unwrap_or(32)");
+    let r = checked(&image, &changed);
+    assert_eq!(r.funcs.len(), 9);
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn rustc_integer_rounding_preserves_panics_and_wrapping() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn power(x:u32)->u32{x.next_power_of_two()}
+        #[unsafe(no_mangle)] pub fn multiple(x:u32)->u32{x.next_multiple_of(32)}
+    "#;
+    let Some(image) = compile("round_wrap", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    for f in checked(&image, src).funcs {
+        assert!(
+            matches!(&f.status,Status::Unsupported(s) if s.contains("overflow")),
+            "{f:?}"
+        );
+    }
+    for (ty, body) in [
+        ("i16", "x.ilog2()"),
+        ("u32", "x.ilog10()"),
+        ("u32", "x.next_multiple_of(y)"),
+    ] {
+        let src = format!("#[no_mangle] fn power(x:{ty},y:{ty})->u32{{{body}}}");
+        for r in [check(&image, &src), checked(&image, &src)] {
+            assert!(
+                matches!(&r.funcs[0].status,Status::Unsupported(s) if s.contains("panic")||s.contains("zero")),
+                "{body}: {:?}",
+                r.funcs
+            );
+        }
+    }
+}

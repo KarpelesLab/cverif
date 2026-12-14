@@ -229,6 +229,35 @@ fn midpoint(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
     tm.add(floor, adjust)
 }
 
+/// A positive integer has exactly one highest set bit. For base 10,
+/// count the powers of ten it meets, stopping before the next threshold
+/// no longer fits. Both methods return u32 for every receiver width.
+fn logarithm(tm: &mut Terms, x: T, signed: bool, decimal: bool) -> (T, T) {
+    let w = tm.width(x);
+    let zero = tm.konst(w, 0);
+    let valid = if signed { tm.slt(zero, x) } else { tm.nonzero(x) };
+    let value = if decimal {
+        let mut n = tm.konst(32, 0);
+        let mut power = 1;
+        for exponent in 1.. {
+            if power > mask(w) / 10 {
+                break;
+            }
+            power *= 10;
+            let bound = tm.konst(w, power);
+            let reached = tm.ule(bound, x);
+            let next = tm.konst(32, exponent);
+            n = tm.ite(reached, next, n);
+        }
+        n
+    } else {
+        let high = tm.konst(32, u64::from(w - 1));
+        let leading = count(tm, "leading_zeros", x);
+        tm.sub(high, leading)
+    };
+    (value, valid)
+}
+
 /// A checked operation's value and the condition for returning it. Width
 /// and signedness are those of the Rust expression, without C promotions.
 pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
@@ -241,6 +270,36 @@ pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
     let r = match op {
+        "ilog2" | "ilog10" => return Some(logarithm(tm, x, signed, op == "ilog10")),
+        "next_power_of_two" if !signed => {
+            // Spread the top bit of x-1 downwards, then add one. Zero
+            // rounds to one. A carry out of the top bit rounds to zero
+            // only when overflow checks are disabled.
+            let zero = tm.konst(w, 0);
+            let one = tm.konst(w, 1);
+            let nz = tm.nonzero(x);
+            let prev = tm.sub(x, one);
+            let mut lower = tm.ite(nz, prev, zero);
+            let mut shift = 1;
+            while shift < w {
+                let more = tm.lshr_c(lower, shift.into());
+                lower = tm.or(lower, more);
+                shift *= 2;
+            }
+            sum(tm, lower, one, false, false)
+        }
+        "next_multiple_of" if !signed => {
+            let y = args.get(1)?.0;
+            let nz = tm.nonzero(y);
+            let rem = tm.urem(x, y);
+            let adjust = tm.nonzero(rem);
+            let diff = tm.sub(y, rem);
+            let zero = tm.konst(w, 0);
+            let delta = tm.ite(adjust, diff, zero);
+            let r = sum(tm, x, delta, false, false);
+            let fits = tm.not(r.overflow);
+            return Some((r.value, tm.and(nz, fits)));
+        }
         "shl" | "shr" => {
             let count = args.get(1)?.0;
             let width = tm.konst(32, u64::from(w));
@@ -414,6 +473,15 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
         }
         "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros" | "count_ones" => {
             count(tm, name, x)
+        }
+        "is_multiple_of" if !signed => {
+            let y = args.get(1)?.0;
+            let nz = tm.nonzero(y);
+            let rem = tm.urem(x, y);
+            // Only zero is a multiple of zero.
+            let residue = tm.ite(nz, rem, x);
+            let exact = tm.eq(residue, zero);
+            tm.zext(exact, 8)
         }
         "reverse_bits" => reverse_bits(tm, x),
         "from_bits" | "to_bits" => x,

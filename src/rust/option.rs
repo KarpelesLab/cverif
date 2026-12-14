@@ -147,7 +147,7 @@ impl<'a> Parser<'_, 'a> {
         self.tuple(loc, vec![low, high])
     }
 
-    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>) -> Result<Expr> {
+    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>, result: TypeId) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
         let (kind, op) = method.split_once('_').ok_or("expected an integer method")?;
         let checked = kind == "checked";
@@ -157,6 +157,9 @@ impl<'a> Parser<'_, 'a> {
                 args.push(self.resolve(b, ty)?)
             }
             ("shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
+            ("next_multiple_of", Some(b)) if checked && !self.prog.is_signed(ty) => args.push(self.resolve(b, ty)?),
+            ("next_power_of_two", None) if checked && !self.prog.is_signed(ty) => {}
+            ("ilog2" | "ilog10", None) if checked => {}
             ("neg", None) => {}
             ("abs", None) if self.prog.is_signed(ty) => {}
             _ => return Err(format!("unsupported Rust method '{method}'")),
@@ -167,7 +170,7 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ("wrapped", "overflow")
         };
-        let mut value = self.builtin(format!("__builtin_rust.{v}.{op}"), ty, reads.clone());
+        let mut value = self.builtin(format!("__builtin_rust.{v}.{op}"), result, reads.clone());
         let flag = self.builtin(format!("__builtin_rust.{f}.{op}"), BOOL, reads);
         // Compound initializers evaluate their items in source order.
         for save in saves.into_iter().rev() {
@@ -176,8 +179,8 @@ impl<'a> Parser<'_, 'a> {
         if !checked {
             return self.tuple(loc, vec![value, flag]);
         }
-        let width = self.prog.size_of(ty).unwrap();
-        let option = option_type(self.prog, ty)?;
+        let width = self.prog.size_of(result).unwrap();
+        let option = option_type(self.prog, result)?;
         Ok(self.aggregate(loc, option, vec![(0, value), (width, flag)]))
     }
 

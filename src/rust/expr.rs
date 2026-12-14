@@ -729,7 +729,12 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected a numeric method receiver".into());
         }
         if name.starts_with("checked_") || name.starts_with("overflowing_") {
-            return self.paired(a, name, b);
+            let result = if matches!(name, "checked_ilog2" | "checked_ilog10") {
+                UINT
+            } else {
+                ty
+            };
+            return self.paired(a, name, b, result);
         }
         let w = self.prog.bits(ty);
         let unsigned = match w {
@@ -743,6 +748,20 @@ impl<'a> Parser<'_, 'a> {
                 Ok(self.builtin(format!("__builtin_rust.{name}"), UINT, vec![a]))
             }
             ("reverse_bits", None) => Ok(self.builtin(format!("__builtin_rust.{name}"), ty, vec![a])),
+            ("ilog2" | "ilog10", None) => Ok(self.builtin(format!("__builtin_rust.checked.{name}"), UINT, vec![a])),
+            ("is_multiple_of", Some(b)) if !self.prog.is_signed(ty) => {
+                let b = self.resolve(b, ty)?;
+                Ok(self.builtin("__builtin_rust.is_multiple_of".into(), BOOL, vec![a, b]))
+            }
+            ("next_power_of_two", b @ None) | ("next_multiple_of", b @ Some(_)) if !self.prog.is_signed(ty) => {
+                let mut args = vec![a];
+                if let Some(b) = b {
+                    args.push(self.resolve(b, ty)?);
+                }
+                self.unchecked |= !self.overflow_checks;
+                let mode = if self.overflow_checks { "checked" } else { "wrapped" };
+                Ok(self.builtin(format!("__builtin_rust.{mode}.{name}"), ty, args))
+            }
             ("is_power_of_two", None) if !self.prog.is_signed(ty) => {
                 Ok(self.builtin(format!("__builtin_rust.{name}"), BOOL, vec![a]))
             }

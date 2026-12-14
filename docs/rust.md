@@ -597,6 +597,12 @@ requirements.
   operations `div_euclid` and `rem_euclid` include checked, wrapping and
   overflowing forms. Unsigned `div_ceil` rounds upward. A zero divisor
   still panics except for checked methods, which return `None`.
+  For unsigned integers, `is_multiple_of(0)` is true only at zero.
+  `next_multiple_of` and `next_power_of_two` follow the build's
+  overflow settings. Their checked forms return `None` on overflow,
+  and `checked_next_multiple_of` also returns `None` for a zero divisor.
+  Integer `ilog2` and `ilog10` require positive inputs. Their checked
+  forms return `Option<u32>` for signed and unsigned inputs.
   Unsigned types through 64 bits also support `carrying_add` and
   `borrowing_sub` with a boolean flag, and `carrying_mul` and
   `carrying_mul_add` with full-width addends. Multiplication returns

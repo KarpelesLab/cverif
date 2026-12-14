@@ -9252,8 +9252,13 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("slice.") {
                     return self.rust_slice_write(ctx, e, op, args, &vals);
                 }
-                if let Some((field, "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div")) =
-                    method.split_once('.')
+                if method == "is_multiple_of" && vals.len() == 2 {
+                    self.divides |= division_kind(ctx.tm.width(vals[0].0), false);
+                }
+                if let Some((
+                    field,
+                    "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div" | "next_multiple_of",
+                )) = method.split_once('.')
                     && matches!(field, "value" | "wrapped" | "checked")
                     && vals.len() == 2
                 {
@@ -9275,6 +9280,14 @@ impl<'a> CExec<'a> {
                             ));
                         }
                         let op = op.strip_prefix("wide.lo.").unwrap_or(op);
+                        if matches!(op, "ilog2" | "ilog10") {
+                            return Err(Stop::Unsupported(format!("Rust {op} may panic on a nonpositive input")));
+                        }
+                        if op == "next_multiple_of" {
+                            return Err(Stop::Unsupported(
+                                "Rust next_multiple_of may overflow or divide by zero".into(),
+                            ));
+                        }
                         if matches!(op, "div_ceil" | "saturating_div") {
                             return Err(Stop::Unsupported("Rust division by zero may panic".into()));
                         }
