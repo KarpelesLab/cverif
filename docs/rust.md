@@ -216,9 +216,15 @@ requirements.
   type. Comparisons produce booleans.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
-  literals, ASCII tests and case conversion, UTF-8 and UTF-16 lengths,
-  and selected Unicode predicates. Checking code that reads a lookup table
+  literals, ASCII tests and case conversion, digit conversions, UTF-8 and
+  UTF-16 lengths, and selected Unicode predicates. Checking code that reads a lookup table
   can require the linked image containing the table.
+- Borrowed `str` values use the slice calling convention. String and byte
+  string literals retain embedded zero bytes and their exact length.
+  Methods include `len`, `is_empty`, `as_bytes` and `as_ptr`. Equality,
+  prefix and suffix checks on strings and byte slices need a bounded
+  comparison length. If rustc introduces a `memcmp` call, the verifier
+  needs the corresponding library contract.
 - **Standalone files default to `-C overflow-checks=off`.** Use
   `--rust-overflow-checks` for a checked build, or supply Cargo messages
   to use each crate's own profile. With checks off, results relying on
@@ -242,9 +248,10 @@ requirements.
   saturate and map NaN to zero. Floating-point calculations share the
   [target model and its limits](limits.md), including NaN handling.
   Soft-float helpers must be available to the verifier.
-- Bindings, shadowing, assignments, early returns, tail expressions,
-  `if`/`else`, `while`, `break`, `continue` and calls to functions in the
-  same crate are supported. Use paths relative to the current module,
+- Bindings, shadowing, assignments, early returns, block and tail expressions,
+  `if`/`else`, `while`, `loop`, `break` and `continue` are supported.
+  A `loop` can yield a value through `break expr`. For calls within a
+  crate, use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
   A `for` loop can iterate over half-open and inclusive ranges such as
   `0..n` and `1..=n`. Iteration over arrays and
@@ -255,12 +262,16 @@ requirements.
   are assumed to have a declared discriminant. The verdict lists this
   assumption. A `match` expression can use literals, byte ranges, constants,
   alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
-  enum cases can list all values explicitly.
-- `Option` and `Result` support constructors, `if let`, `while let`, `match`
-  and selected methods. A `let` initializer can end in `?` to return early
-  for `None` or a matching error type. General error conversions are unsupported.
+  enum cases can list all values explicitly. Local enums can have unit,
+  tuple and named variants with scalar fields. Their storage layout stays
+  private, so these values cannot cross a function boundary or be borrowed.
+- `Option` and `Result` support constructors, `if let`, `while let`,
+  `let … else`, `match` and selected methods. An expression can use `?`
+  to return early for `None` or a matching error type, including in a
+  short-circuited operand. General error conversions are unsupported.
 - Local closures can use their definition scope or capture scalar values
-  with `move`. The verifier models lazy callbacks for `Option::map`,
+  with `move`. Mutations of captured state persist across calls.
+  The verifier models lazy callbacks for `Option::map`,
   `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`. Escaping
   closures and the layout of a closure environment remain unsupported.
 - Literal types can come from later uses of a local or range variable.
