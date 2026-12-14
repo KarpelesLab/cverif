@@ -8495,7 +8495,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let w = ctx.tm.width(v);
                     let float = p.is_float(ret_ty);
                     if crate::rust::nonzero::base(ret_ty).is_some() {
-                        let valid = ctx.tm.nonzero(m.regs[0]);
+                        let raw = if w == 64 {
+                            ctx.tm.concat(m.regs[1], m.regs[0])
+                        } else {
+                            ctx.tm.trunc(m.regs[0], w)
+                        };
+                        let valid = ctx.tm.nonzero(raw);
                         let yes = ctx.tm.konst(1, 1);
                         prove_eq(ctx, yes, valid, "Rust NonZero result validity")?;
                     }
@@ -10805,9 +10810,7 @@ fn verify_attempt(
             let data: Vec<_> = (0..size.div_ceil(4))
                 .map(|j| ctx.named_sym(&format!("copy_arg{i}.{j}"), 32))
                 .collect();
-            if crate::rust::nonzero::array(prog, ty) {
-                pre.extend(data.iter().map(|&word| ctx.tm.nonzero(word)));
-            }
+            crate::rust::nonzero::assume_array(prog, ty, &mut ctx.tm, &data, &mut pre);
             param_words.push(data.clone());
             copy_slots.push((struct_args.len(), size));
             struct_args.push((base, data));
@@ -10842,9 +10845,7 @@ fn verify_attempt(
             }
             words[0] = word;
         }
-        if crate::rust::nonzero::array(prog, ty) {
-            pre.extend(words.iter().map(|&word| ctx.tm.nonzero(word)));
-        }
+        crate::rust::nonzero::assume_array(prog, ty, &mut ctx.tm, &words, &mut pre);
         param_words.push(words.clone());
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
@@ -11741,12 +11742,12 @@ fn verify_attempt(
     if ctx.rust.nonzero_values {
         out.report
             .assumes
-            .push("Rust NonZeroU32 and NonZeroI32 values use one nonzero word".into());
+            .push("Rust NonZero values use one nonzero integer of the underlying width".into());
     }
     if ctx.rust.nonzero_option {
         out.report
             .assumes
-            .push("Rust Option<NonZeroU32> and Option<NonZeroI32> use one word with zero for None".into());
+            .push("Rust Option<NonZero> uses the underlying integer with zero for None".into());
     }
     if ctx.rust.char_values {
         out.report

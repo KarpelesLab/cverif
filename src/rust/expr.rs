@@ -454,10 +454,11 @@ impl<'a> Parser<'_, 'a> {
             if self.names.types.is_wide(a.ty) {
                 return self.wide_compare(s, a, b);
             }
-            if !matches!(s, "==" | "!=") && option::payload(self.prog, a.ty) == Some(RUST_NONZERO_I32) {
-                let a = self.signed_niche_rank(a)?;
-                let b = self.signed_niche_rank(b)?;
-                return self.binary(s, a, b);
+            if !matches!(s, "==" | "!=")
+                && let Some(raw) = option::payload(self.prog, a.ty).and_then(nonzero::base)
+                && self.prog.is_signed(raw)
+            {
+                return self.signed_niche_compare(s, a, b, raw);
             }
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());

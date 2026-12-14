@@ -1,4 +1,4 @@
-//! NonZeroU32 and NonZeroI32 have every bit pattern except zero. Their
+//! NonZero integers admit every bit pattern except zero. Their
 //! Options use that spare pattern for None, including at ABI boundaries.
 
 use super::{
@@ -6,20 +6,31 @@ use super::{
     *,
 };
 
+use crate::term::{T, Terms};
+
 pub(crate) fn base(ty: TypeId) -> Option<TypeId> {
-    match ty {
-        RUST_NONZERO_U32 => Some(UINT),
-        RUST_NONZERO_I32 => Some(INT),
-        _ => None,
-    }
+    let index = ty.checked_sub(RUST_NONZERO_START)?;
+    RUST_NONZERO_BASES.get(index as usize).copied()
+}
+
+fn from_raw(raw: TypeId) -> Option<TypeId> {
+    let index = RUST_NONZERO_BASES.iter().position(|&base| base == raw)?;
+    Some(RUST_NONZERO_START + index as TypeId)
 }
 
 pub(super) fn path(item: &str) -> Option<TypeId> {
-    match item {
-        "num::NonZeroU32" => Some(RUST_NONZERO_U32),
-        "num::NonZeroI32" => Some(RUST_NONZERO_I32),
-        _ => None,
-    }
+    let raw = match item.strip_prefix("num::NonZero")? {
+        "U8" => UCHAR,
+        "I8" => SCHAR,
+        "U16" => USHORT,
+        "I16" => SHORT,
+        "U32" | "Usize" => UINT,
+        "I32" | "Isize" => INT,
+        "U64" => ULLONG,
+        "I64" => LLONG,
+        _ => return None,
+    };
+    from_raw(raw)
 }
 
 pub(super) fn niche(p: &Program, ty: TypeId) -> bool {
@@ -36,8 +47,24 @@ pub(super) fn stored(p: &Program, ty: TypeId) -> TypeId {
 /// Restrict the contents of a by-value array at entry. A caller-owned
 /// copy lives in private memory, so a later load cannot introduce this
 /// precondition. An optional element must still admit zero.
-pub(crate) fn array(p: &Program, ty: TypeId) -> bool {
-    memory::fixed(p, ty).is_some_and(|(elem, _)| base(elem).is_some())
+pub(crate) fn assume_array(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T], pre: &mut Vec<T>) {
+    let Some((elem, count)) = memory::fixed(p, ty) else {
+        return;
+    };
+    if base(elem).is_none() {
+        return;
+    }
+    let width = p.bits(elem);
+    for i in 0..count as usize {
+        let bits = i * width as usize;
+        let index = bits / 32;
+        let value = if width == 64 {
+            tm.concat(words[index + 1], words[index])
+        } else {
+            tm.extract(words[index], (bits % 32) as u8, width)
+        };
+        pre.push(tm.nonzero(value));
+    }
 }
 
 /// Close a known number of nested type arguments. The lexer joins two
@@ -56,8 +83,7 @@ fn finish(c: &mut Tokens<'_, '_>, mut levels: usize) -> Result<()> {
     Ok(())
 }
 
-/// The primitive's spelling matters. usize and isize share their Thumb
-/// widths with u32 and i32, but are different Rust type arguments.
+/// Resolve the primitive name before lowering to its Thumb width.
 pub(super) fn generic(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: usize) -> Result<TypeId> {
     c.expect("<")?;
     let mut name = c.ident()?.to_owned();
@@ -65,11 +91,11 @@ pub(super) fn generic(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer
         name = modules::join(&name, c.ident()?);
     }
     finish(c, outer + 1)?;
-    match names.primitive_name(module, &name) {
-        Some("u32") => Ok(RUST_NONZERO_U32),
-        Some("i32") => Ok(RUST_NONZERO_I32),
-        _ => Err("unsupported Rust NonZero type argument".into()),
-    }
+    names
+        .primitive_name(module, &name)
+        .and_then(primitive)
+        .and_then(from_raw)
+        .ok_or_else(|| "unsupported Rust NonZero type argument".into())
 }
 
 pub(super) fn word(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: usize) -> Option<TypeId> {
@@ -183,22 +209,16 @@ impl<'a> Parser<'_, 'a> {
         let resolved = match (item, owner) {
             ("new", _) => Item::New(owner),
             ("get", _) => Item::Get(owner),
-            ("MIN", Some(ty)) => Item::Constant(
-                ty,
-                if ty == RUST_NONZERO_I32 {
-                    i32::MIN as u32 as u64
-                } else {
-                    1
-                },
-            ),
-            ("MAX", Some(ty)) => Item::Constant(
-                ty,
-                if ty == RUST_NONZERO_I32 {
-                    i32::MAX as u64
-                } else {
-                    u32::MAX as u64
-                },
-            ),
+            ("MIN" | "MAX", Some(ty)) => {
+                let width = self.prog.bits(ty);
+                let signed = self.prog.is_signed(ty);
+                let n = match item {
+                    "MIN" if signed => 1 << (width - 1),
+                    "MIN" => 1,
+                    _ => u64::MAX >> (64 - width + u8::from(signed)),
+                };
+                Item::Constant(ty, n)
+            }
             _ => return None,
         };
         *c = scan;
@@ -223,11 +243,7 @@ impl<'a> Parser<'_, 'a> {
         let input = item.input().unwrap_or(value.ty);
         let to = match item {
             Item::New(_) => {
-                let ty = match input {
-                    UINT => RUST_NONZERO_U32,
-                    INT => RUST_NONZERO_I32,
-                    _ => return Err("expected a typed 32-bit NonZero input".into()),
-                };
+                let ty = from_raw(input).ok_or("expected a supported integer for NonZero::new")?;
                 option::option_type(self.prog, ty)?
             }
             Item::Get(_) => base(input).ok_or("expected a NonZero word")?,
@@ -236,21 +252,25 @@ impl<'a> Parser<'_, 'a> {
         Ok(cast(self.resolve(value, input)?, to))
     }
 
-    /// Option orders None before every Some. For a signed payload zero
-    /// is in the middle of the raw domain. Give None a rank below i32::MIN.
-    pub(super) fn signed_niche_rank(&mut self, x: Expr) -> Result<Expr> {
-        let loc = x.loc;
-        let (save, word) = self.save("<optional word>", cast(x, INT));
-        let present = self.binary("!=", word.clone(), expr(loc, INT, EK::Const(0)))?;
-        let rank = expr(
-            loc,
-            LLONG,
-            EK::Cond(
-                Box::new(present),
-                Box::new(cast(word, LLONG)),
-                Box::new(expr(loc, LLONG, EK::Const(i64::MIN as u64))),
-            ),
-        );
-        Ok(block_expr::sequence(save, rank))
+    /// Order None before every Some, including the signed minimum. Save
+    /// both operands in source order before swapping for > or >=. This
+    /// needs no extra sentinel value, even when all 64 bits are in use.
+    pub(super) fn signed_niche_compare(&mut self, s: &str, a: Expr, b: Expr, raw: TypeId) -> Result<Expr> {
+        let zero = expr(a.loc, raw, EK::Const(0));
+        let (first, a) = self.save("<optional lhs>", cast(a, raw));
+        let (second, b) = self.save("<optional rhs>", cast(b, raw));
+        let (a, b) = if s.starts_with('>') { (b, a) } else { (a, b) };
+        let left_none = self.binary("==", a.clone(), zero.clone())?;
+        let right_some = self.binary("!=", b.clone(), zero)?;
+        let result = if s.ends_with('=') {
+            let le = self.binary("<=", a, b)?;
+            let both = self.binary("&", right_some, le)?;
+            self.binary("|", left_none, both)?
+        } else {
+            let lt = self.binary("<", a, b)?;
+            let either = self.binary("|", left_none, lt)?;
+            self.binary("&", right_some, either)?
+        };
+        Ok(block_expr::sequence(first, block_expr::sequence(second, result)))
     }
 }

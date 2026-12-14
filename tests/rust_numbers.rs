@@ -2591,7 +2591,7 @@ fn rustc_nonzero_words_and_optional_words() {
         };
         let report = checked(&image, src);
         for f in &report.funcs {
-            let required = f.assumes.iter().any(|a| a.contains("one nonzero word"));
+            let required = f.assumes.iter().any(|a| a.contains("one nonzero integer"));
             let optional = f.assumes.iter().any(|a| a.contains("zero for None"));
             match f.name.as_str() {
                 "get_u" | "sure" | "c_get_i" | "stack_nonzero" | "borrowed_valid" => {
@@ -2674,7 +2674,7 @@ fn nonzero_requires_known_types_and_unambiguous_methods() {
     let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     for decl in [
         "fn f(x:Option<Option<N>>)->Option<Option<N>>{x}",
-        "fn f(x:core::num::NonZeroU16)->core::num::NonZeroU16{x}",
+        "fn f(x:core::num::NonZeroU128)->core::num::NonZeroU128{x}",
         "fn f(x:vendor::num::NonZeroU32)->vendor::num::NonZeroU32{x}",
         "extern \"C\" fn f(x:Option<u32>)->Option<u32>{x}",
         "fn f(x:u32)->N{unsafe{N::new_unchecked(x)}}",
@@ -3389,9 +3389,9 @@ fn generic_nonzero_requires_the_exact_core_type_and_known_layout() {
     for ty in [
         "Option<u32>",
         "Option<Option<N<i32>>>",
-        "N<u16>",
-        "N<usize>",
-        "N<i64>",
+        "N<u128>",
+        "N<bool>",
+        "N<f64>",
         "vendor::num::NonZero<u32>",
         "vendor::option::Option<N<i32>>",
     ] {
@@ -3525,7 +3525,7 @@ fn rustc_nonzero_arrays_and_slices() {
         };
         let report = checked(&image, src);
         for f in &report.funcs {
-            let bare = f.assumes.iter().any(|a| a.contains("one nonzero word"));
+            let bare = f.assumes.iter().any(|a| a.contains("one nonzero integer"));
             let optional = f.assumes.iter().any(|a| a.contains("zero for None"));
             match f.name.as_str() {
                 "size" => {}
@@ -3653,5 +3653,175 @@ fn nonzero_ord_checks_bounds_and_trait_resolution() {
         "trait Other {fn min(self,rhs:I)->I;} #[no_mangle] fn f(x:I)->I{x.min(I::MAX)}",
     ] {
         assert!(matches!(run(body), Status::Unsupported(_)), "{body}");
+    }
+}
+
+#[test]
+fn rustc_nonzero_abi_widths() {
+    use std::fmt::Write;
+
+    let mut src = String::from("#![no_std]\nuse core::num::NonZero;\n");
+    for (raw, ty) in [
+        ("u8", "NonZeroU8"),
+        ("i8", "NonZeroI8"),
+        ("u16", "NonZeroU16"),
+        ("i16", "NonZeroI16"),
+        ("u32", "NonZeroU32"),
+        ("i32", "NonZeroI32"),
+        ("u64", "NonZeroU64"),
+        ("i64", "NonZeroI64"),
+        ("usize", "NonZeroUsize"),
+        ("isize", "NonZeroIsize"),
+    ] {
+        writeln!(src, "use core::num::{ty};").unwrap();
+        for (prefix, abi) in [("native", ""), ("c", "extern \"C\" ")] {
+            let export = format!("#[unsafe(no_mangle)] pub {abi}fn {prefix}");
+            writeln!(src, "{export}_id_{raw}(x:{ty})->NonZero<{raw}>{{x}}").unwrap();
+            writeln!(src, "{export}_new_{raw}(x:{raw})->Option<{ty}>{{NonZero::new(x)}}").unwrap();
+            writeln!(
+                src,
+                "{export}_map_{raw}(x:Option<{ty}>)->{raw}{{x.map_or(7,{ty}::get)}}"
+            )
+            .unwrap();
+            writeln!(src, "{export}_cast_{raw}(x:{ty})->u64{{x.get() as u64}}").unwrap();
+            writeln!(src, "{export}_min_{raw}()->{ty}{{{ty}::MIN}}").unwrap();
+            writeln!(src, "{export}_max_{raw}()->{ty}{{NonZero::<{raw}>::MAX}}").unwrap();
+        }
+    }
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-widths", &src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, &src), &src);
+        for (name, old, replacement) in [
+            ("native_new_i8", "new(x)", "new(x^1)"),
+            ("c_map_u8", "map_or(7", "map_or(9"),
+            ("native_cast_i16", "as u64", "as u16 as u64"),
+            ("c_cast_i8", "as u64", "as u8 as u64"),
+            ("native_min_i8", "MIN", "MAX"),
+            ("c_max_u16", "MAX", "MIN"),
+            ("native_max_i16", "MAX", "MIN"),
+            ("c_new_u64", "new(x)", "new(x^0x100000000)"),
+            ("native_min_i64", "MIN", "MAX"),
+            ("c_max_i64", "MAX", "MIN"),
+            ("native_new_usize", "new(x)", "new(x^1)"),
+            ("c_map_isize", "map_or(7", "map_or(-7"),
+        ] {
+            changed_function_mismatches(&image, &src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn rustc_nonzero_order_and_storage_across_widths() {
+    let src = r#"#![no_std]
+        use core::num::{NonZero as N, NonZeroU8 as U, NonZeroU16 as V, NonZeroU64 as L, NonZeroI8 as A, NonZeroI16 as B, NonZeroI64 as C};
+        #[unsafe(no_mangle)] pub fn small(a:Option<A>,b:Option<A>)->bool{a<b}
+        #[unsafe(no_mangle)] pub fn small_le(a:Option<B>,b:Option<B>)->bool{a<=b}
+        #[unsafe(no_mangle)] pub fn small_min(a:Option<A>,b:Option<A>)->Option<A>{a.min(b)}
+        #[unsafe(no_mangle)] pub fn small_max(a:Option<B>,b:Option<B>)->Option<B>{a.max(b)}
+        #[unsafe(no_mangle)] pub fn wide_gt(a:Option<C>,b:Option<C>)->bool{a>b}
+        #[unsafe(no_mangle)] pub fn wide_ge(a:Option<C>,b:Option<C>)->bool{a>=b}
+        #[unsafe(no_mangle)] pub fn wide_le(a:Option<C>,b:Option<C>)->bool{a<=b}
+        #[unsafe(no_mangle)] pub fn wide_lt(a:Option<C>,b:Option<C>)->bool{a<b}
+        #[unsafe(no_mangle)] pub fn wide_min(a:Option<C>,b:Option<C>)->Option<C>{a.min(b)}
+        #[unsafe(no_mangle)] pub fn wide_max(a:Option<C>,b:Option<C>)->Option<C>{a.max(b)}
+        #[unsafe(no_mangle)] pub fn below_min(x:Option<C>)->bool{x<Some(C::MIN)}
+        #[unsafe(no_mangle)] pub fn clipped(x:Option<C>)->Option<C>{x.clamp(None,Some(C::new(-4).unwrap()))}
+        #[unsafe(no_mangle)] pub fn first(x:[U;3])->bool{x[0].get()!=0&&x[1].get()!=0&&x[2].get()!=0}
+        #[unsafe(no_mangle)] pub fn second(x:[V;3])->bool{x[1].get()!=0&&x[2].get()!=0}
+        #[unsafe(no_mangle)] pub fn big(x:[C;2])->bool{x[0].get()!=0&&x[1].get()!=0}
+        #[unsafe(no_mangle)] pub fn lower(x:[L;1])->u32{x[0].get() as u32}
+        #[unsafe(no_mangle)] pub fn upper(x:[L;1])->u32{(x[0].get()>>32) as u32}
+        #[unsafe(no_mangle)] pub fn big_ref(x:&[C;2])->bool{x[1].get()!=0}
+        #[unsafe(no_mangle)] pub fn big_value(x:[Option<C>;2])->bool{x[1].is_some()}
+        #[unsafe(no_mangle)] pub fn middle(x:[Option<V>;3])->u16{x[1].map_or(0,V::get)}
+        #[unsafe(no_mangle)] pub fn packed(x:[Option<U>;3])->u8{x[2].map_or(0,U::get)}
+        #[unsafe(no_mangle)] pub fn ordered(x:Option<A>,p:&mut u8)->bool{({*p=4;x})>{*p=7;None}}
+        #[unsafe(no_mangle)] pub fn size()->usize{core::mem::size_of::<[Option<N<i16>>;3]>()}
+        #[unsafe(no_mangle)] pub fn size_large()->usize{core::mem::size_of::<Option<N<i64>>>()}
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:Option<L>,e:L)->u64{(a^b^c)as u64^d.unwrap_or(e).get()}
+        #[unsafe(no_mangle)] pub extern "C" fn stack_c(a:u32,b:u32,c:u32,d:Option<L>,e:L)->u64{(a^b^c)as u64^d.unwrap_or(e).get()}
+        #[unsafe(no_mangle)] pub fn generic(x:i64)->i64{N::new(x).map_or(-1,N::get)}
+        #[unsafe(no_mangle)] pub fn qualified(x:u16)->u16{N::<u16>::new(x).map_or(1,<N<u16>>::get)}
+        #[unsafe(no_mangle)] pub fn stack_narrow(a:u32,b:u32,c:u32,d:u32,e:Option<B>)->u32{a^b^c^d^e.map_or(-1,B::get) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn stack_narrow_c(a:u32,b:u32,c:u32,d:u32,e:Option<B>)->u32{a^b^c^d^e.map_or(-1,B::get) as u32}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-storage", src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, src), src);
+        for (name, old, replacement) in [
+            ("small", "a<b", "a>b"),
+            ("small_le", "a<=b", "a<b"),
+            ("wide_gt", "a>b", "a>=b"),
+            ("wide_ge", "a>=b", "a>b"),
+            ("wide_min", ".min", ".max"),
+            ("below_min", "<Some", "<=Some"),
+            ("clipped", "-4", "-5"),
+            ("ordered", "*p=7", "*p=9"),
+            ("first", "x[1].get()!=0", "x[1].get()==0"),
+            ("lower", "x[0].get()", "(x[0].get()>>32)"),
+            ("big_value", "is_some", "is_none"),
+            ("middle", "x[1]", "x[0]"),
+            ("packed", "x[2]", "x[1]"),
+            ("size", "i16", "i8"),
+            ("size_large", "i64", "i32"),
+            ("stack", "d.unwrap_or(e)", "e"),
+            ("stack_narrow_c", "map_or(-1", "map_or(1"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn nonzero_checks_use_the_declared_width() {
+    let image = |bytes: &[u8]| Image::from_raw(bytes, 0x1000, "00001000 T f\n").unwrap();
+    let run = |code: &Image, ty: &str, abi: &str, body: &str| {
+        let src = format!("use core::num::{ty} as N; #[no_mangle] {abi} fn f{body}");
+        check(code, &src).funcs.remove(0).status
+    };
+    let identity = image(&[0x70, 0x47]);
+    for (ty, shift) in [("NonZeroU8", 2), ("NonZeroI8", 2), ("NonZeroU16", 4), ("NonZeroI16", 4)] {
+        // Set the first bit above the width of the result, then return zero or one in its low bits.
+        let zero = image(&[1, 0x20, 0, shift, 0x70, 0x47]);
+        let one = image(&[1, 0x20, 0, shift, 1, 0x30, 0x70, 0x47]);
+        for abi in ["", "extern \"C\""] {
+            let invalid = run(&zero, ty, abi, "(x:N)->N{x}");
+            assert!(
+                matches!(&invalid, Status::Mismatch(reason) if reason.contains("NonZero result validity")),
+                "{ty}: {invalid:?}"
+            );
+            let result = run(&one, ty, abi, "()->N{N::new(1).unwrap()}");
+            let arg = run(&identity, ty, abi, "(x:N)->u32{x.get() as u32}");
+            if abi.is_empty() {
+                assert_eq!(result, Status::Proved, "{ty}");
+                assert!(matches!(arg, Status::Mismatch(_)), "{ty}: {arg:?}");
+            } else {
+                assert!(matches!(result, Status::Mismatch(_)), "{ty}: {result:?}");
+                assert_eq!(arg, Status::Proved, "{ty}");
+            }
+        }
+    }
+    let one = image(&[1, 0x20, 0x70, 0x47]);
+    let high = image(&[0, 0x20, 1, 0x21, 0x70, 0x47]);
+    let zero = image(&[0, 0x20, 0, 0x21, 0x70, 0x47]);
+    for ty in ["NonZeroI64", "NonZeroU64"] {
+        for abi in ["", "extern \"C\""] {
+            let body = "()->N{N::new(0x100000000).unwrap()}";
+            assert_eq!(run(&high, ty, abi, body), Status::Proved);
+            let invalid = run(&zero, ty, abi, body);
+            assert!(
+                matches!(&invalid, Status::Mismatch(reason) if reason.contains("NonZero result validity")),
+                "{ty}: {invalid:?}"
+            );
+            for condition in ["x[0].get() as u32!=0", "(x[0].get()>>32)!=0"] {
+                let body = format!("(x:[N;1])->bool{{{condition}}}");
+                let status = run(&one, ty, abi, &body);
+                assert!(matches!(status, Status::Mismatch(_)), "{ty}: {status:?}");
+            }
+        }
     }
 }

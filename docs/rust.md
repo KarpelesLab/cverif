@@ -400,23 +400,27 @@ access, `sym` and `clobber_abi` remain unsupported.
   sum in `r0` and the overflow flag in bit 0 of `r1`. A 64-bit field
   requires a private result buffer as for integer pairs. In this case
   the verifier checks the full byte containing the boolean.
-- The verifier recognizes `core::num::NonZeroU32` and `NonZeroI32`,
-  including the generic spellings `NonZero<u32>` and `NonZero<i32>`,
-  `new`, `get`, `MIN` and `MAX`. A path such as `NonZero::<u32>::new`
-  fixes the word type. Both `NonZero::new` and `NonZero::get` can also
-  infer it from a typed argument. Type aliases, references and layout
-  queries can also name `Option` of these words. Arrays and slices
-  preserve that distinction for every element, including when an
-  argument arrives as a private array copy. Under both native Rust
-  and `extern "C"`, it assumes that bare arguments and values read through
-  references are nonzero and checks that a bare result is nonzero. Each
-  `Option` of these types uses one word. Zero means `None`, and every
-  other bit pattern means `Some` of that value. Comparisons order `None`
-  before every `Some`, including negative signed values. The methods
-  can be passed directly to supported combinators, for example
-  `word.map_or(0, NonZeroU32::get)` or
+- The verifier recognizes `core::num::NonZero<T>` and named aliases such
+  as `NonZeroU8` and `NonZeroI64`. The integer can be signed or unsigned
+  with 8, 16, 32 or 64 bits. `usize` and `isize` are 32 bits on Thumb.
+  It supports `new`, `get`, `MIN` and `MAX`. A path such as
+  `NonZero::<u16>::new` fixes the integer type. Both `NonZero::new` and
+  `NonZero::get` can infer it from a typed argument.
+  Type aliases, references and layout queries can also name
+  `Option<NonZero<T>>`. Arrays and slices preserve that distinction for
+  every element, including when an argument arrives as a private copy.
+  The verifier assumes that bare arguments and values read through
+  references are nonzero and checks that a bare result is nonzero.
+  Both the bare and optional forms follow the underlying integer's
+  calling convention. Native Rust uses only the low bits of narrow
+  scalars and `extern "C"` uses sign or zero extension. For a 64-bit
+  value, the two words together determine whether the value is zero.
+  In an `Option`, zero means `None`, and every other bit pattern means
+  `Some` of that value. Comparisons order `None` before every `Some`,
+  including the signed minimum. The methods can be passed directly to
+  supported combinators, for example `word.map_or(0, NonZeroU32::get)` or
   `words.iter().copied().filter_map(NonZeroU32::new)`.
-  Other `NonZero` widths and nested optional layouts remain unsupported.
+  128-bit `NonZero` types and nested optional layouts remain unsupported.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is

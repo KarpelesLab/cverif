@@ -372,6 +372,7 @@ impl Names {
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
                 if self.standard_trait(&path)
+                    || self.core_path(&path).and_then(super::nonzero::path).is_some()
                     || matches!(
                         self.standard_item(&path),
                         Some("cmp" | "cmp::min" | "cmp::max" | "cmp::Ord" | "cmp::Ordering")
@@ -386,8 +387,6 @@ impl Names {
                             | "num"
                             | "num::NonZero"
                             | "option::Option"
-                            | "num::NonZeroU32"
-                            | "num::NonZeroI32"
                             | "str"
                             | "str::Utf8Error"
                             | "slice"

@@ -296,8 +296,8 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust panic=abort with terminal core panic imports, ignoring diagnostic arguments and handler behavior` | [Rust panic paths](rust.md#checking-panic-paths) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
-| `Rust NonZeroU32 and NonZeroI32 values use one nonzero word` | [Rust NonZero integers](rust.md#function-names-and-calling-conventions) |
-| `Rust Option<NonZeroU32> and Option<NonZeroI32> use one word with zero for None` | [Rust optional NonZero integers](rust.md#function-names-and-calling-conventions) |
+| `Rust NonZero values use one nonzero integer of the underlying width` | [Rust NonZero integers](rust.md#function-names-and-calling-conventions) |
+| `Rust Option<NonZero> uses the underlying integer with zero for None` | [Rust optional NonZero integers](rust.md#function-names-and-calling-conventions) |
 | `Rust char values are Unicode scalar values` | [Rust characters](rust.md#semantics-and-limits) |
 | `Rust str values do not start with a UTF-8 continuation byte` | [Rust string boundaries](rust.md#semantics-and-limits) |
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |

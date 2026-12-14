@@ -1084,7 +1084,7 @@ fn register_function(
                     .iter()
                     .chain([&ty.ret])
                     .map(scalar)
-                    .any(|t| matches!(t, LLONG | ULLONG)),
+                    .any(|t| prog.is_integer(t) && prog.bits(t) == 64),
             float_minmax: false,
             float_signum: false,
             float_abi: float_pair_abi

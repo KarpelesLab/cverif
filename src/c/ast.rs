@@ -58,9 +58,9 @@ pub const LONG: TypeId = 12;
 pub const ULONG: TypeId = 13;
 /// Rust char has u32's representation and a distinct set of valid values.
 pub(crate) const RUST_CHAR: TypeId = 14;
-/// Rust NonZero words retain their signedness and exclude zero.
-pub(crate) const RUST_NONZERO_U32: TypeId = 15;
-pub(crate) const RUST_NONZERO_I32: TypeId = 16;
+/// Distinct Rust NonZero identities, in the order used by Program::new.
+pub(crate) const RUST_NONZERO_START: TypeId = 15;
+pub(crate) const RUST_NONZERO_BASES: [TypeId; 8] = [UINT, INT, UCHAR, SCHAR, USHORT, SHORT, ULLONG, LLONG];
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -1129,10 +1129,10 @@ impl Program {
         // Keep UINT as the canonical id returned by interning this structure.
         let rust_char = p.distinct_copy(UINT);
         debug_assert_eq!(rust_char, RUST_CHAR);
-        let unsigned = p.distinct_copy(UINT);
-        let signed = p.distinct_copy(INT);
-        debug_assert_eq!(unsigned, RUST_NONZERO_U32);
-        debug_assert_eq!(signed, RUST_NONZERO_I32);
+        for (index, raw) in RUST_NONZERO_BASES.into_iter().enumerate() {
+            let id = p.distinct_copy(raw);
+            debug_assert_eq!(id, RUST_NONZERO_START + index as TypeId);
+        }
         p
     }
 
@@ -1531,7 +1531,9 @@ mod tests {
         assert_eq!(p.intern(p.ty(RUST_CHAR).clone()), UINT);
         assert_eq!(p.size_of(RUST_CHAR), Some(4));
         assert!(!p.is_signed(RUST_CHAR));
-        for (ty, raw) in [(RUST_NONZERO_U32, UINT), (RUST_NONZERO_I32, INT)] {
+        for (index, raw) in RUST_NONZERO_BASES.into_iter().enumerate() {
+            let ty = RUST_NONZERO_START + index as TypeId;
+            assert_eq!(crate::rust::nonzero::base(ty), Some(raw));
             assert!(!c.contains(&ty));
             assert_ne!(ty, RUST_CHAR);
             assert_eq!(p.ty(ty), p.ty(raw));
