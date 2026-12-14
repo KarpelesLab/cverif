@@ -185,6 +185,20 @@ fn thumb_references_and_arrays() {
             "set_bytes",
             "replace_pointer",
             "swap_pointer",
+            "wrap_words",
+            "wrap_negative",
+            "wrap_bytes",
+            "aligned",
+            "earlier",
+            "same_word",
+            "change_address",
+            "word_distance",
+            "byte_distance",
+            "forward_distance",
+            "forward_bytes",
+            "address_equal",
+            "read_address",
+            "write_device",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -226,6 +240,11 @@ fn thumb_references_and_arrays() {
                 "p.cast::<u16>().read_unaligned() as u32",
             )
             .replace("p.write_volatile(v ^ 1)", "p.write_volatile(v ^ 2)")
+            .replace("p.wrapping_add(n)", "p.wrapping_sub(n)")
+            .replace("wrapping_byte_offset(-4)", "wrapping_byte_offset(-3)")
+            .replace("q.offset_from(p)", "p.offset_from(q)")
+            .replace("q.offset_from_unsigned(p)", "q.byte_offset_from_unsigned(p)")
+            .replace("p < q", "p <= q")
             .replace("p.replace(99)", "p.replace(100)")
             .replace("p.write_bytes(0xa5, 2)", "p.write_bytes(0x5a, 2)")
             .replace("core::ptr::copy(p, p.add(1), 2)", "core::ptr::copy(p, p.add(1), 1)");
@@ -250,6 +269,11 @@ fn thumb_references_and_arrays() {
             "replace_pointer",
             "set_bytes",
             "raw_move",
+            "wrap_words",
+            "wrap_bytes",
+            "word_distance",
+            "forward_distance",
+            "earlier",
         ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
@@ -497,4 +521,23 @@ fn layout_queries_require_a_known_representation() {
     let src = "struct Pair { byte:u8, word:u32 } #[no_mangle] fn f()->usize { core::mem::size_of::<Pair>() }";
     assert!(matches!(raw(src, eight), Status::Unsupported(_)));
     assert_eq!(raw(&format!("#[repr(C)] {src}"), eight), Status::Proved);
+}
+
+#[test]
+fn wrapping_addresses_can_pass_through_zero() {
+    let f = "#[no_mangle] fn f()->usize { (0xffff_fffcusize as *const u32).wrapping_add(1).addr() }";
+    let zero = &[0, 0x20, 0x70, 0x47];
+    assert_eq!(raw(f, zero), Status::Proved);
+    assert!(matches!(raw(&f.replace("add(1)", "add(2)"), zero), Status::Mismatch(_)));
+    let back = f.replace("0xffff_fffcusize", "4usize").replace("add(1)", "sub(1)");
+    assert_eq!(raw(&back, zero), Status::Proved);
+}
+
+#[test]
+fn reference_comparisons_do_not_compare_addresses() {
+    // The two cells can contain identical words even at different addresses.
+    let f = "#[no_mangle] fn f(p:&u32,q:&u32)->u32 { (p == q) as u32 }";
+    let cmp = &[0x88, 0x42, 0x01, 0xd0, 0, 0x20, 0x70, 0x47, 1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(&f.replace("&u32", "*const u32"), cmp), Status::Proved);
+    assert!(matches!(raw(f, cmp), Status::Unsupported(_) | Status::Mismatch(_)));
 }

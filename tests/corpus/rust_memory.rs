@@ -637,3 +637,73 @@ pub unsafe fn replace_pointer(p: *mut u32) -> u32 {
 pub unsafe fn swap_pointer(p: *mut u32) {
     unsafe { p.swap(p.add(1)); }
 }
+
+#[unsafe(no_mangle)]
+pub fn wrap_words(p: *const u32, n: usize) -> usize {
+    p.wrapping_add(n).addr()
+}
+
+#[unsafe(no_mangle)]
+pub fn wrap_negative(p: *mut u16, n: isize) -> usize {
+    p.wrapping_offset(n).wrapping_sub(3).addr()
+}
+
+#[unsafe(no_mangle)]
+pub fn wrap_bytes(p: *const u32, n: usize) -> usize {
+    p.wrapping_byte_add(7).wrapping_byte_sub(n).wrapping_byte_offset(-4).addr()
+}
+
+#[unsafe(no_mangle)]
+pub fn aligned(p: *const u32) -> u32 {
+    p.is_aligned() as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn earlier(p: *const u32, q: *const u32) -> u32 {
+    (p < q) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn same_word(p: *const u32, q: *const u32) -> u32 {
+    (p == q.wrapping_add(1)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn change_address(p: *mut u16, address: usize) -> *mut u16 {
+    p.with_addr(address)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn word_distance(p: *const u32, q: *const u32) -> isize {
+    unsafe { q.offset_from(p) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn byte_distance(p: *mut u16, q: *const u8) -> isize {
+    unsafe { p.byte_offset_from(q) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn forward_distance(p: *const u32, q: *const u32) -> usize {
+    unsafe { q.offset_from_unsigned(p) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn forward_bytes(p: *mut u16, q: *mut u16) -> usize {
+    unsafe { p.byte_offset_from_unsigned(q) ^ 1 }
+}
+
+#[unsafe(no_mangle)]
+pub fn address_equal(p: *const u16, q: *const u8) -> u32 {
+    core::ptr::addr_eq(p, q) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn read_address(p: usize) -> u32 {
+    unsafe { core::ptr::with_exposed_provenance::<u32>(p).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn write_device(p: usize, v: u32) {
+    unsafe { core::ptr::without_provenance_mut::<u32>(p).write_volatile(v) }
+}

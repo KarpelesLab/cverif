@@ -32,19 +32,88 @@ impl Parser<'_, '_> {
     pub(super) fn pointer_method(&mut self, ptr: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let loc = ptr.loc;
         match (name, arg) {
-            ("add" | "sub" | "offset" | "byte_add" | "byte_sub" | "byte_offset", Some(i)) => {
-                let size = if name.starts_with("byte_") {
+            (
+                "add"
+                | "sub"
+                | "offset"
+                | "byte_add"
+                | "byte_sub"
+                | "byte_offset"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_offset"
+                | "wrapping_byte_add"
+                | "wrapping_byte_sub"
+                | "wrapping_byte_offset",
+                Some(i),
+            ) => {
+                let size = if name.contains("byte_") {
                     1
                 } else {
                     self.prog.size_of(elem).ok_or("unknown pointer element size")?
                 };
                 let i = self.resolve(i, if name.ends_with("offset") { INT } else { UINT })?;
+                if name.starts_with("wrapping_") {
+                    // Wrapping arithmetic may leave an allocation and even
+                    // wrap through zero. PtrAdd assumes in-bounds formation.
+                    let op = if name.ends_with("sub") { BinOp::Sub } else { BinOp::Add };
+                    let ty = ptr.ty;
+                    let size = expr(loc, UINT, EK::Const(u64::from(size)));
+                    let delta = expr(loc, UINT, EK::Bin(BinOp::Mul, Box::new(cast(i, UINT)), Box::new(size)));
+                    let address = self.ordered(cast(ptr, UINT), delta, |a, b| {
+                        expr(loc, UINT, EK::Bin(op, Box::new(a), Box::new(b)))
+                    });
+                    return Ok(cast(address, ty));
+                }
                 let i = if name.ends_with("sub") {
                     expr(loc, INT, EK::Neg(Box::new(cast(i, INT))))
                 } else {
                     i
                 };
                 Ok(self.offset(loc, ptr, i, size))
+            }
+            (
+                "offset_from" | "byte_offset_from" | "offset_from_unsigned" | "byte_offset_from_unsigned",
+                Some(other),
+            ) => {
+                let size = if name.starts_with("byte_") {
+                    if !matches!(self.prog.types.get(other.ty as usize), Some(Type::Ptr(_))) {
+                        return Err("expected a pointer origin".into());
+                    }
+                    1
+                } else {
+                    self.prog.size_of(elem).ok_or("unknown pointer element size")?
+                };
+                if size == 0 {
+                    return Err("offset_from panics for zero-sized elements".into());
+                }
+                let other = if name.starts_with("byte_") {
+                    other
+                } else {
+                    self.matching_pointer(other, elem)?
+                };
+                Ok(self.ordered(ptr, other, |a, b| {
+                    if name.ends_with("_unsigned") {
+                        let diff = expr(
+                            loc,
+                            UINT,
+                            EK::Bin(BinOp::Sub, Box::new(cast(a, UINT)), Box::new(cast(b, UINT))),
+                        );
+                        let stride = expr(loc, UINT, EK::Const(u64::from(size)));
+                        expr(loc, UINT, EK::Bin(BinOp::Div, Box::new(diff), Box::new(stride)))
+                    } else {
+                        expr(loc, INT, EK::PtrDiff(Box::new(a), Box::new(b), size))
+                    }
+                }))
+            }
+            ("with_addr", Some(address)) => {
+                let ty = ptr.ty;
+                Ok(sequence([ptr], cast(self.resolve(address, UINT)?, ty)))
+            }
+            ("is_aligned", None) => {
+                let mask = expr(loc, UINT, EK::Const(u64::from(self.prog.align_of(elem) - 1)));
+                let low = self.binary("&", cast(ptr, UINT), mask)?;
+                self.binary("==", low, expr(loc, UINT, EK::Const(0)))
             }
             ("cast_mut" | "cast_const", None) => Ok(ptr),
             ("addr" | "expose_provenance", None) => Ok(cast(ptr, UINT)),
@@ -215,6 +284,20 @@ impl<'a> Parser<'_, 'a> {
             return Ok(expr(args.loc(), self.prog.ptr_to(ty), EK::Const(0)));
         }
         let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
+        if matches!(
+            path,
+            "ptr::without_provenance"
+                | "ptr::without_provenance_mut"
+                | "ptr::with_exposed_provenance"
+                | "ptr::with_exposed_provenance_mut"
+        ) {
+            args.eat(",");
+            args.done()?;
+            let ty = expected
+                .filter(|&t| self.prog.is_arith(t))
+                .ok_or("expected a scalar pointer target")?;
+            return Ok(cast(self.resolve(ptr, UINT)?, self.prog.ptr_to(ty)));
+        }
         if matches!(path, "mem::size_of_val" | "mem::align_of_val") {
             args.eat(",");
             args.done()?;
@@ -249,7 +332,11 @@ impl<'a> Parser<'_, 'a> {
         args.done()?;
         match path {
             "ptr::eq" | "ptr::addr_eq" => {
-                let other = self.matching_pointer(arg.ok_or("expected two pointers")?, elem)?;
+                let other = arg.ok_or("expected two pointers")?;
+                if !matches!(self.prog.types.get(other.ty as usize), Some(Type::Ptr(t)) if path == "ptr::addr_eq" || *t == elem)
+                {
+                    return Err("unexpected pointer element type".into());
+                }
                 self.binary("==", cast(ptr, UINT), cast(other, UINT))
             }
             "ptr::from_ref" | "ptr::from_mut" if arg.is_none() => Ok(ptr),

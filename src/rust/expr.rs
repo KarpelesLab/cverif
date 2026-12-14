@@ -314,8 +314,13 @@ impl<'a> Parser<'_, 'a> {
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());
             }
+            // Raw thin pointers compare addresses. References normally
+            // compare their contents, potentially through a user trait.
+            if !deferred && self.prog.is_ptr(a.ty) && !memory::is_ref(self.prog, a.ty) {
+                return self.binary(s, cast(a, UINT), cast(b, UINT));
+            }
             if !deferred && (self.prog.is_ptr(a.ty) || !self.prog.is_scalar(a.ty)) {
-                return Err("Rust pointer or aggregate comparisons".into());
+                return Err("Rust reference or aggregate comparisons".into());
             }
             let op = match s {
                 "==" => Eq,
