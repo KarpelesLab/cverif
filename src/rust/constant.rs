@@ -74,6 +74,7 @@ pub(super) fn evaluate<'a>(
     let mut parser = Parser {
         control: Default::default(),
         closures: HashMap::new(),
+        inferred_arrays: HashMap::new(),
         generics: None,
         module,
         names: std::borrow::Cow::Borrowed(names),

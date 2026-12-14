@@ -475,7 +475,8 @@ requirements.
   `&[u8; 4]` in big-endian order. Float conversions preserve every bit,
   including NaN payloads. A later conversion can supply the element
   type of a local array, including in `let mut a = [0; 4]; a[2] = x;`
-  followed by `u32::from_le_bytes(a)`. An earlier read of an element
+  followed by `u32::from_le_bytes(a)`. You can call `a.len()` and
+  `a.is_empty()` before the conversion. An earlier read of an element
   can still require an annotation such as `[0u8; 4]`.
 - A slice of scalar elements can supply an array or an array reference
   when the expected type fixes the length. For example,

@@ -1368,6 +1368,12 @@ fn rustc_inferred_local_arrays() {
         #[unsafe(no_mangle)] pub fn index_order(mut b:u8)->u32{let mut a=[0;4];a[{b=b.wrapping_add(1);b as usize&3}]=b;u32::from_ne_bytes(a)}
         #[unsafe(no_mangle)] pub fn index_block(n:u8)->u32{u32::from_be_bytes({let mut a=[1;4];a[1]=n;a})}
         #[unsafe(no_mangle)] pub fn literal_modify()->u32{let mut a=[1;4];a[1]=23;u32::from_le_bytes(a)}
+        #[unsafe(no_mangle)] pub fn length()->usize{let a=[1,2,3];a.len()}
+        #[unsafe(no_mangle)] pub fn empty()->bool{let a=[1.0;0];a.is_empty()}
+        #[unsafe(no_mangle)] pub fn len_store(b:u8)->u32{let mut a=[0;4];a[a.len()-1]=b;u32::from_le_bytes(a)}
+        #[unsafe(no_mangle)] pub fn len_alias()->u32{let a=[2;4];let b=a;u32::from_le_bytes(a) ^ b.len() as u32}
+        #[unsafe(no_mangle)] pub fn len_cond(b:bool)->u32{let a=if b{[4,3]}else{[1;2]};let n=a.len();u16::from_ne_bytes(a) as u32 + n as u32}
+        #[unsafe(no_mangle)] pub fn len_effect(mut x:u32)->u32{let n=[{x=x.wrapping_add(7);0};0].len();x^n as u32}
     "#;
     if let Some(image) = compile("inferred-array", src, "thumbv7em-none-eabi", true) {
         proved(checked(&image, src), src);
@@ -1375,9 +1381,11 @@ fn rustc_inferred_local_arrays() {
             .replace("n=n.wrapping_add(1)", "n=n.wrapping_add(4)")
             .replace("a[3]=b", "a[2]=b")
             .replace("usize&3}]=b", "usize&3}]=b.wrapping_add(1)")
-            .replace("a[i&3]=b", "a[i]=b");
+            .replace("a[i&3]=b", "a[i]=b")
+            .replace("a.len()-1", "a.len()-2")
+            .replace("x.wrapping_add(7)", "x.wrapping_add(6)");
         let report = checked(&image, &wrong);
-        for name in ["effect", "pre_modify", "index_order"] {
+        for name in ["effect", "pre_modify", "index_order", "len_store", "len_effect"] {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
@@ -1393,6 +1401,8 @@ fn rustc_inferred_local_arrays() {
         "let x=1;let a=[x;4];let y:u16=x;u32::from_ne_bytes(a)",
         "let mut a=[1;4];a[3]=4u16;u32::from_ne_bytes(a)",
         "let mut a=[0;4];a[4]=1;u32::from_ne_bytes(a)",
+        "let a=[1;3];let len=a.len();u32::from_be_bytes(a)+len as u32",
+        "let a=if b{[1;4]}else{[2;3]};a.len() as u32",
     ] {
         let src = format!("#[no_mangle] pub fn f(b:bool)->u32{{{invalid}}}");
         let p = cverif::rust::parse_text("bytes.rs", &src).unwrap();

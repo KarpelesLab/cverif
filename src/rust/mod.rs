@@ -988,6 +988,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
 struct Parser<'p, 'a> {
     control: block_expr::Control,
     closures: HashMap<u32, closure::Closure<'a>>,
+    inferred_arrays: HashMap<u32, infer::Array>,
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
     module: &'a str,
@@ -1108,6 +1109,7 @@ pub(crate) fn parse_unit(
             let mut parser = Parser {
                 control: Default::default(),
                 closures: HashMap::new(),
+                inferred_arrays: HashMap::new(),
                 module: &module,
                 names: std::borrow::Cow::Borrowed(names),
                 generics: Some(generic::Calls {

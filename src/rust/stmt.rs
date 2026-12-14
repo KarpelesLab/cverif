@@ -85,6 +85,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn binding(&mut self, name: &str, value: Expr) -> SK {
         let var = self.locals.len() as u32;
+        if let Some(shape) = self.inferred_array(&value) {
+            self.inferred_arrays.insert(var, shape);
+        }
         self.locals.push(Local {
             name: name.into(),
             ty: value.ty,

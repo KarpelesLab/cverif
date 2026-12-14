@@ -527,6 +527,26 @@ impl<'a> Parser<'_, 'a> {
 
     fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
+        if matches!(name, "len" | "is_empty")
+            && let Some(array) = self.inferred_array(&a)
+        {
+            self.check_memory_method(name)?;
+            args.done()?;
+            let (ty, n) = if name == "len" {
+                (UINT, array.len)
+            } else {
+                (BOOL, u32::from(array.len == 0))
+            };
+            let result = expr(loc, ty, EK::Const(n.into()));
+            // Reading a local's length need not read an element. Its
+            // initializer still runs and can acquire a type from later uses.
+            if matches!(a.kind, EK::Load(_)) {
+                return Ok(result);
+            }
+            // An inline literal may have effects, even at length zero.
+            let ty = memory::array_type(self.prog, array.default, array.len)?;
+            return Ok(block_expr::sequence(self.resolve(a, ty)?, result));
+        }
         if inferred(ty) {
             return Err("method on a number of unknown type".into());
         }

@@ -26,7 +26,52 @@ fn fallback(ty: TypeId) -> TypeId {
     }
 }
 
+// An unsuffixed array already has a length. Keep it separately until
+// another use determines its stride, or numeric fallback applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Array {
+    pub len: u32,
+    pub default: TypeId,
+}
+
 impl Parser<'_, '_> {
+    pub(super) fn inferred_array(&self, x: &Expr) -> Option<Array> {
+        if x.ty != expr::INFER_ARRAY {
+            return None;
+        }
+        match &x.kind {
+            EK::Compound { items, .. } => Some(Array {
+                len: items.iter().map(|(n, _)| *n).sum(),
+                default: fallback(items.first()?.1.ty),
+            }),
+            EK::Load(place) => {
+                let EK::Local(id) = place.kind else { return None };
+                self.inferred_arrays.get(&id).copied()
+            }
+            EK::Comma(_, value) => self.inferred_array(value),
+            EK::Cond(_, a, b) => {
+                let shape = self.inferred_array(a)?;
+                (shape == self.inferred_array(b)?).then_some(shape)
+            }
+            _ => None,
+        }
+    }
+
+    fn local_type_or_default(&mut self, id: u32, value: &Expr) -> Result<TypeId> {
+        let ty = self.locals[id as usize].ty;
+        if ty == expr::INFER_ARRAY
+            && let Some(array) = self.inferred_arrays.get(&id)
+        {
+            // A local copied before its source was constrained shares
+            // that final element type, even when only its length is read.
+            if let Some(ty) = self.hint(value).filter(|&ty| memory::fixed(self.prog, ty).is_some()) {
+                return Ok(ty);
+            }
+            return memory::array_type(self.prog, array.default, array.len);
+        }
+        Ok(fallback(ty))
+    }
+
     pub(super) fn constrain(&mut self, place: &mut Expr, ty: TypeId) -> Result<()> {
         let EK::Local(id) = place.kind else {
             return Err("expected an untyped local".into());
@@ -53,7 +98,7 @@ impl Parser<'_, '_> {
             EK::Load(place) => self.hint(place),
             EK::Local(id) => {
                 let ty = self.locals[*id as usize].ty;
-                (!untyped(ty)).then_some(ty)
+                (!untyped(ty) && ty != expr::INFER_ARRAY).then_some(ty)
             }
             EK::Neg(x) | EK::BitNot(x) | EK::Comma(_, x) | EK::Bin(BinOp::Shl | BinOp::Shr, x, _) => self.hint(x),
             EK::Bin(_, x, y) | EK::Cond(_, x, y) => self.hint(x).or_else(|| self.hint(y)),
@@ -89,7 +134,7 @@ impl Parser<'_, '_> {
             && let EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) = &mut e.kind
             && let EK::Local(id) = lv.kind
         {
-            let ty = fallback(self.locals[id as usize].ty);
+            let ty = self.local_type_or_default(id, rhs)?;
             self.constrain(lv, ty)?;
             **rhs = self.resolve((**rhs).clone(), ty)?;
             e.ty = ty;
@@ -195,7 +240,7 @@ impl Parser<'_, '_> {
                     .first()
                     .is_some_and(|(_, x)| untyped(x.ty) || tagged(x.ty) || x.ty == expr::INFER_ARRAY) =>
             {
-                let ty = fallback(self.locals[*var as usize].ty);
+                let ty = self.local_type_or_default(*var, &items[0].1)?;
                 self.locals[*var as usize].ty = ty;
                 let value = &mut items[0].1;
                 *value = self.resolve(value.clone(), ty)?;
