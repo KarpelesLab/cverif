@@ -378,7 +378,19 @@ access, `sym` and `clobber_abi` remain unsupported.
   At the entry to a Rust function under verification, the byte length
   of a slice or string must fit in `isize::MAX`. This is at most
   536,870,911 elements for a slice of `u32` on Thumb.
-  An array passed by value under the C ABI uses AAPCS aggregate layout.
+- Native Rust `&[T]`, `&mut [T]` and `&str` results use `r0` for the
+  data pointer and `r1` for the element count or string byte length,
+  under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
+  original address. A returned view must fit in `isize::MAX` bytes.
+  The verifier rejects views into the returning function's local storage.
+  Rust's type and lifetime checks and the validity of unsafe pointers
+  remain prerequisites. An inlined helper can return a view into a caller's
+  array. Opaque calls returning slices and C ABI slice returns remain
+  unsupported. For constant-time checks, `--constant-time f:buf` marks the
+  slice pointer and length as secret. Use `--constant-time 'f:*buf'` to
+  mark the elements as secret. The check considers both result registers
+  when deciding whether the returned value is public.
+- An array passed by value under the C ABI uses AAPCS aggregate layout.
   Under the native Rust ABI an array up to four bytes uses one integer
   word, even for `[f32; 1]` on a hard-float target. Larger array results
   use a private caller-provided location in `r0` with element alignment.

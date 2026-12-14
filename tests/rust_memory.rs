@@ -42,8 +42,11 @@ fn aliasing_through_borrowed_locals() {
     assert_eq!(raw(&reversed, &[5, 0x30, 0x70, 0x47]), Status::Proved);
 }
 
-fn thumb_fixture(file: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
-    let target = "thumbv7em-none-eabi";
+fn thumb_fixture(file: &str, check: impl FnMut(&str, &str, &Image, &Report)) {
+    thumb_fixture_target(file, "thumbv7em-none-eabi", check);
+}
+
+fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
         .output()
@@ -2019,4 +2022,134 @@ fn explicit_conversions_check_trait_paths_and_qualified_inputs() {
         let status = raw(&changed, code);
         assert!(matches!(status, Status::Unsupported(_)), "{changed}: {status:?}");
     }
+}
+
+#[test]
+fn thumb_native_slice_returns() {
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        thumb_fixture_target("rust_slice_returns.rs", target, |level, src, image, report| {
+            for f in &report.funcs {
+                if f.status != Status::Proved {
+                    eprintln!("{target} at {level} {}: {:?}", f.name, f.status);
+                }
+            }
+            for (name, old, changed) in [
+                ("inside", "&a[1..4]", "&a[2..5]"),
+                ("inside", "&a[1..4]", "&a[1..5]"),
+                ("words", "&a[2..]", "&a[1..]"),
+                ("empty", "&a[4..]", "&a[3..3]"),
+                ("update", "a[0] = value", "a[1] = value"),
+                ("update", "&mut a[1..]", "&mut a[..3]"),
+                ("choose", "if select", "if !select"),
+                ("text", "    s\n", "    &s[..0]\n"),
+                ("bytes", "s.as_bytes()", "&s.as_bytes()[..0]"),
+                ("floats", "&a[3..7]", "&a[2..6]"),
+                ("greeting", "hello", "hello!"),
+                ("greeting", "hello", "jello"),
+                ("marker", "wire", "wires"),
+                ("middle_byte", "middle(a)[1]", "middle(a)[0]"),
+                ("local", "middle(&data)[0]", "middle(&data)[1]"),
+                ("prefix", "n & 3", "n & 2"),
+                ("indexed", "a[index & 3]", "a[index & 2]"),
+                ("by_data", "key[0] & 3", "key[0] & 2"),
+            ] {
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{target} at {level} {name}");
+                assert!(
+                    f.assumes
+                        .iter()
+                        .any(|a| a.contains("Rust native slice") && a.contains("r0") && a.contains("r1")),
+                    "{f:?}"
+                );
+                assert!(src.contains(old));
+                let p = cverif::rust::parse_text("slices.rs", &src.replace(old, changed)).unwrap();
+                let mut opts = Options::default();
+                opts.only.push(name.into());
+                let altered = verify(&p, image, &opts);
+                let f = altered.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{target} at {level} {f:?}");
+            }
+            let p = cverif::rust::parse_text("slices.rs", src).unwrap();
+            let mut opts = Options::default();
+            for (name, secret) in [
+                ("inside", "a"),
+                ("prefix", "n"),
+                ("update", "value"),
+                ("text", "*s"),
+                ("indexed", "index"),
+                ("by_data", "*key"),
+            ] {
+                opts.only.push(name.into());
+                opts.ct.funcs.push((name.into(), vec![secret.into()]));
+            }
+            cverif::ct::validate(&p, &opts.ct).unwrap();
+            let checked = verify(&p, image, &opts);
+            for (name, public) in [("inside", false), ("prefix", false), ("update", true), ("text", true)] {
+                let f = checked.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+                let ct = f.constant_time.as_ref().unwrap();
+                assert_eq!(ct.claim, "proved", "{f:?}");
+                assert_eq!(ct.public_return, public, "{f:?}");
+            }
+            for name in ["indexed", "by_data"] {
+                let f = checked.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn slice_returns_check_both_registers_even_for_empty_views() {
+    let identity = &[0x70, 0x47];
+    let set_len = &[0, 0x21, 0x70, 0x47];
+    let increment = &[1, 0x30, 0x70, 0x47];
+    for ty in ["&[u8]", "&mut [u8]", "&[u32]", "&[f64]", "&str"] {
+        let f = format!("#[no_mangle] fn f(a:{ty})->{ty}{{a}}");
+        assert_eq!(raw(&f, identity), Status::Proved, "{f}");
+        for code in [set_len.as_slice(), increment.as_slice()] {
+            assert!(matches!(raw(&f, code), Status::Mismatch(_)), "{f}");
+        }
+        let c_abi = f.replace("fn f", "extern \"C\" fn f");
+        assert!(matches!(raw(&c_abi, identity), Status::Unsupported(_)), "{c_abi}");
+    }
+    let f = "#[no_mangle] fn f<'a>(a:&'a [u8;3])->&'a [u8]{&a[..0]}";
+    assert_eq!(raw(f, set_len), Status::Proved);
+    assert!(matches!(
+        raw(&f.replace("[..0]", "[1..1]"), set_len),
+        Status::Mismatch(_)
+    ));
+    let unchecked = "#[no_mangle] fn f(a:&[u8])->&[u8]{&a[..4]}";
+    assert!(matches!(raw(unchecked, &[4, 0x21, 0x70, 0x47]), Status::Unsupported(_)));
+}
+
+#[test]
+fn slice_returns_reject_expired_storage_and_invalid_byte_lengths() {
+    let one = &[1, 0x20, 0x70, 0x47];
+    let f = r#"
+        fn view(x:u8) -> &'static [u8] {
+            let local = [x];
+            unsafe { core::slice::from_raw_parts(local.as_ptr(), 1) }
+        }
+        #[no_mangle] fn f(x:u8) -> usize { view(x).len() }
+    "#;
+    let bad = raw(f, one);
+    assert!(
+        matches!(bad,Status::Unsupported(ref msg) if msg.contains("expired local")),
+        "{bad:?}"
+    );
+    let valid = f.replace("local.as_ptr()", "b\"z\".as_ptr()");
+    assert_eq!(raw(&valid, one), Status::Proved);
+    // A raw view can be constructed from arbitrary values. Its caller
+    // cannot assume that an unchecked returned length fits in isize.
+    let f = r#"
+        #[no_mangle] unsafe fn f(p:*const u16,n:usize) -> &'static [u16] {
+            unsafe { core::slice::from_raw_parts(p,n) }
+        }
+    "#;
+    let bad = raw(f, &[0x70, 0x47]);
+    assert!(
+        matches!(bad,Status::Unsupported(ref msg) if msg.contains("isize::MAX")),
+        "{bad:?}"
+    );
 }

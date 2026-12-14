@@ -40,6 +40,26 @@ fn offset(ctx: &mut Ctx, addr: T, index: T, stride: u32) -> T {
 }
 
 impl CExec<'_> {
+    /// A returned view may refer into a caller's array. The callee's
+    /// own local array dies on return, even if it was passed by value.
+    pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, max: u32) -> R<()> {
+        let data = self.read(ctx, view, 4);
+        let frame = self.frames.last().expect("an activation");
+        if ctx.address_bases(data).into_iter().any(|base| {
+            frame.locals.contains(&base) || self.local_shapes.contains_key(&base) && !self.objs.contains_key(&base)
+        }) {
+            return self.unsupported("returned Rust slice refers to expired local storage", e);
+        }
+        let address = ctx.tm.add_const(view, 4);
+        let len = self.read(ctx, address, 4);
+        let limit = ctx.tm.konst(32, u64::from(max));
+        let fits = ctx.tm.ule(len, limit);
+        if !ctx.implied(fits) {
+            return self.unsupported("returned Rust slice may exceed isize::MAX bytes", e);
+        }
+        Ok(())
+    }
+
     fn swap_elements(&mut self, ctx: &mut Ctx, a: T, b: T, size: u8) {
         if size == 16 {
             // Preserve both halves of both inputs before writing either.

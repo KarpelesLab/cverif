@@ -518,7 +518,7 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             let Some((i, deref)) = param_ref(&names, p) else {
                 return Err(format!("--constant-time {name}: no parameter {p}"));
             };
-            if deref && !prog.is_ptr(f.ty.params[i]) {
+            if deref && !prog.is_ptr(f.ty.params[i]) && crate::rust::slice_max_len(prog, f.ty.params[i]).is_none() {
                 return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
             }
         }
@@ -1451,11 +1451,17 @@ impl Spec {
             };
             // The symbols of the value as the source sees it, and of the words that carry it
             // (named by their position when there are several).
+            let ty = f.ty.params.get(i).copied().unwrap_or(0);
+            let slice = crate::rust::slice_max_len(prog, ty).is_some();
             let mut leaves: Vec<T> = Vec::new();
             let w = words.get(i).map_or(&[][..], |w| &w[..]);
+            if slice && (mark.pointee || mark.value) && w.len() != 2 {
+                c.unsupported = Some(format!("expected both words of Rust slice parameter {name}"));
+            }
             for (j, &x) in w.iter().enumerate() {
                 let label = match w.len() {
                     1 => name.clone(),
+                    2 if slice => format!("{name}.{}", ["data", "len"][j]),
                     2 => format!("{name}.{}", ["lo", "hi"][j]),
                     _ => format!("{name}.word{j}"),
                 };
@@ -1467,8 +1473,8 @@ impl Spec {
             // A native Rust aggregate's private address is supplied by the
             // caller. The value consists only of the words above, including
             // when a large argument arrives indirectly through that address.
-            let ty = f.ty.params.get(i).copied().unwrap_or(0);
-            if !crate::rust::native_copy(prog, fid, ty)
+            if !slice
+                && !crate::rust::native_copy(prog, fid, ty)
                 && !prog.rust_transparent.contains_key(&ty)
                 && crate::rust::tagged::native_numeric_pair(prog, fid, ty).is_none()
             {
@@ -1490,7 +1496,12 @@ impl Spec {
                     c.entry_public.insert(l, mark.public_words);
                 }
             }
+            // The value of a slice includes the count, but only its
+            // first word points to the elements marked by *parameter.
             if mark.pointee {
+                if slice && let Some(&data) = w.first() {
+                    leaves = sym_leaves(ctx, data);
+                }
                 c.bases.extend(leaves.iter().copied());
                 for &l in &leaves {
                     c.base_params.insert(l, i);

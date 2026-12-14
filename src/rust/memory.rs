@@ -404,12 +404,9 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         if let Some(elem) = slice_elem(self.prog, x.ty) {
             let EK::Load(place) = x.kind else {
-                // A choice of string views or an unwrapped Option has
-                // no single place. Save it before selecting both words.
-                if !is_str(self.prog, x.ty) {
-                    return Err("expected a slice place".into());
-                }
-                let (save, read) = self.save("<str view>", x);
+                // A call or conditional has no single place. Save the
+                // view before selecting its pointer and length.
+                let (save, read) = self.save("<slice view>", x);
                 let (data, len) = self.array_parts(read)?;
                 return Ok((block_expr::sequence(save, data), len));
             };

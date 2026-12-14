@@ -81,6 +81,7 @@ pub(crate) struct Assumptions {
     pub str_boundary: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
+    pub slice_return_abi: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -95,6 +96,11 @@ type Result<T> = std::result::Result<T, String>;
 pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
     let elem = memory::slice_elem(prog, ty)?;
     (i32::MAX as u32).checked_div(prog.size_of(elem)?)
+}
+
+/// Native slice and str results pass both words in core registers.
+pub(crate) fn native_slice_result(prog: &Program, fid: u32) -> bool {
+    prog.rust.get(&fid).is_some_and(|a| a.slice_return_abi)
 }
 
 /// A repr(transparent) wrapper has the ABI of its only field. Other
@@ -464,8 +470,8 @@ fn signature(
     if dynamic::is_object(prog, ret) || (c_abi && params.iter().any(|&ty| dynamic::is_object(prog, ty))) {
         return Err("unsupported Rust trait object calling convention".into());
     }
-    if memory::slice_elem(prog, ret).is_some() {
-        return Err("returning a Rust slice".into());
+    if c_abi && memory::slice_elem(prog, ret).is_some() {
+        return Err("returning a Rust slice through the C ABI".into());
     }
     for &ty in params.iter().chain([&ret]) {
         if names.destructors.contains_key(&ty) {
@@ -982,6 +988,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .map(scalar)
                     .any(|t| t != BOOL && prog.bits(t) < 32),
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
+            slice_return_abi: !c_abi && memory::slice_elem(prog, ty.ret).is_some(),
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,
             native_record_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| tagged::copy_record(prog, t)),

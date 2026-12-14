@@ -8283,6 +8283,32 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ret = ret.map(|addr| cx.read_bytes(ctx, addr, p.bits(ret_ty) / 8));
                 }
                 if let Some(v) = ret
+                    && crate::rust::native_slice_result(p, job.fid)
+                {
+                    // Check both words, including the observable pointer
+                    // of an empty subslice. There is no hidden result slot.
+                    let ptr = cx.read_bytes(ctx, v, 4);
+                    let addr = ctx.tm.add_const(v, 4);
+                    let len = cx.read_bytes(ctx, addr, 4);
+                    prove_eq(ctx, len, m.regs[1], "Rust slice return length")?;
+                    // An unlocated literal has a private source address.
+                    // Compare the actual bytes at the binary's address for
+                    // a whole, nonempty literal. Subslice pointers remain
+                    // observable, including those at the end of an array.
+                    let what = "Rust slice return address";
+                    if let Some((base, off)) = ctx.private_split(ptr)
+                        && let Some(&sid) = cx.str_bases.get(&base)
+                        && ctx.tm.as_const(off) == Some(0)
+                        && let Some(n) = ctx.tm.as_const(len)
+                        && n > 0
+                        && n == p.strings[sid as usize].len() as u64
+                        && let Some(check) = literal_pointer(ctx, job, &cx, (ptr, m.regs[0]), what)
+                    {
+                        check?;
+                    } else {
+                        prove_eq(ctx, ptr, m.regs[0], what)?;
+                    }
+                } else if let Some(v) = ret
                     && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, ret_ty)
                 {
                     // Under AAPCS-VFP each register bank starts at zero.
@@ -10582,6 +10608,7 @@ fn verify_attempt(
     // modelled as a private object.
     let ret_slot = if record(f.ty.ret)
         && !prog.rust_transparent.contains_key(&f.ty.ret)
+        && !crate::rust::native_slice_result(prog, fid)
         && !crate::rust::tagged::pair(prog, f.ty.ret)
         && crate::rust::tagged::native_word_pair(prog, fid, f.ty.ret).is_none()
         && prog.size_of(f.ty.ret).unwrap_or(0) > 4
@@ -11681,6 +11708,12 @@ fn verify_attempt(
     if ctx.rust.slice_abi {
         out.report.assumes.push(
             "Rust slice arguments use a data pointer followed by a 32-bit length and span at most isize::MAX bytes"
+                .into(),
+        );
+    }
+    if ctx.rust.slice_return_abi {
+        out.report.assumes.push(
+            "Rust native slice and str results use r0 for the data pointer and r1 for the element count or byte length"
                 .into(),
         );
     }

@@ -843,7 +843,9 @@ pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine,
     ct.return_written(ctx);
     let Some(v) = ret else { return };
     let ret_ty = crate::rust::unwrap_transparent(p, f.ty.ret);
-    let got = if job.result_unused || matches!(p.ty(ret_ty), Type::Record(_)) {
+    let got = if !job.result_unused && crate::rust::native_slice_result(p, job.fid) {
+        Some(ctx.tm.concat(m.regs[1], m.regs[0]))
+    } else if job.result_unused || matches!(p.ty(ret_ty), Type::Record(_)) {
         None
     } else if job.hard && p.is_float(ret_ty) {
         Some(if ctx.tm.width(v) == 64 {

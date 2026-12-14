@@ -8968,6 +8968,7 @@ impl<'a> CExec<'a> {
                 || a.float_pair_abi
                 || a.transparent_abi
                 || a.pair_abi
+                || a.slice_return_abi
                 || a.unit_tag_abi
                 || a.native_array_abi
                 || a.native_record_abi
@@ -9137,7 +9138,7 @@ impl<'a> CExec<'a> {
         }
         if p.rust
             .get(&fid)
-            .is_some_and(|a| a.pair_abi || a.int128_abi || a.integer_pair_abi || a.float_pair_abi)
+            .is_some_and(|a| a.pair_abi || a.int128_abi || a.integer_pair_abi || a.float_pair_abi || a.slice_return_abi)
         {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
@@ -12026,6 +12027,7 @@ impl<'a> CExec<'a> {
             ctx.rust.unchecked |= a.unchecked;
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.slice_abi |= a.slice_abi;
+            ctx.rust.slice_return_abi |= a.slice_return_abi;
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
@@ -13092,6 +13094,9 @@ impl<'a> CExec<'a> {
                     // The result outlives the locals: copy it to a temporary.
                     let v = self.eval(ctx, e)?;
                     self.resumed()?;
+                    if let Some(max) = crate::rust::slice_max_len(p, ret_ty) {
+                        self.check_slice_return(ctx, e, v, max)?;
+                    }
                     let t = self.temp(ctx, "ret");
                     self.copy(ctx, t, v, p.size_of(ret_ty).unwrap_or(0));
                     return Ok(BodyEnd::Ret(Some(t)));
