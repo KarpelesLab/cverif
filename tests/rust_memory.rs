@@ -1113,6 +1113,14 @@ fn thumb_iterator_consumers() {
             ("visit_items", "*word ^= mask", "*word ^= !mask"),
             ("local_predicate", "(word & mask) == 1", "(word & mask) == 2"),
             ("sum_in_expr", "7u32.wrapping_add", "8u32.wrapping_add"),
+            ("matching_word", "word > 76", "word >= 76"),
+            ("matching_back", "word < 79", "word <= 79"),
+            ("first_valid", "word.checked_sub(83)", "word.checked_sub(84)"),
+            ("smallest", "copied().min()", "copied().max()"),
+            ("greatest", "iter().max()", "iter().min()"),
+            ("matching_nth", "x < 91).nth(1)", "x < 91).nth(0)"),
+            ("mapping_last", "96u32", "95u32"),
+            ("mapped_back", "probes << 3", "probes << 4"),
             ("mapped_words", "v.rotate_left(7)", "v.rotate_left(8)"),
             ("filtered_words", "v < 7", "v <= 7"),
             ("filtered_position", "v != 3", "v != 4"),
@@ -1261,4 +1269,54 @@ fn iterator_callbacks_preserve_side_effects_and_capture_modes() {
     assert!(matches!(raw(&panic, code), Status::Unsupported(_)));
     let skipped = panic.replace("v != 1", "v == 0");
     assert_eq!(raw(&skipped, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn extrema_retain_the_correct_reference_on_ties() {
+    let source = r#"
+        #[no_mangle] fn f(x: u32) -> u32 {
+            let mut a = [x,x];
+            if let Some(v) = a.iter_mut().max() { *v = 0; }
+            a[0]
+        }
+    "#;
+    let unchanged = &[0x70, 0x47];
+    assert_eq!(raw(source, unchanged), Status::Proved);
+    let min = source.replace("max()", "min()");
+    assert!(matches!(raw(&min, unchanged), Status::Mismatch(_)));
+    assert_eq!(raw(&min, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn iterator_calls_check_receiver_and_adapter_trait_ambiguity() {
+    let code = &[2, 0x20, 0x70, 0x47];
+    let array = "#[no_mangle] fn f(a:&[u32; 2])->usize { a.iter().count() }";
+    let range = "#[no_mangle] fn f()->usize { (0usize..2).rev().count() }";
+    let search = "#[no_mangle] fn f()->u32 { [2u32,1].iter().max().copied().unwrap_or(0) }";
+    let byte = r#"#[no_mangle] fn f()->usize { "ab".bytes().filter(|&x| x != 0).count() }"#;
+    for src in [array, range, search, byte] {
+        assert_eq!(raw(src, code), Status::Proved, "{src}");
+        for prefix in [
+            "use crate::other::Extension as _;",
+            "use crate::other::Extension;",
+            "trait Extension { fn count(self) -> usize; }",
+        ] {
+            let status = raw(&format!("{prefix} {src}"), code);
+            assert!(matches!(status, Status::Unsupported(_)), "{prefix} {src}: {status:?}");
+        }
+    }
+    // The by-value implementation for an array reference can beat the
+    // standard slice method reached by unsizing the array.
+    let local = format!(
+        r#"
+        trait Extension {{ fn iter(self) -> core::ops::Range<u32>; }}
+        impl Extension for &[u32;2] {{
+            fn iter(self) -> core::ops::Range<u32> {{ 0..9 }}
+        }}
+        {array}
+    "#
+    );
+    assert!(matches!(raw(&local, code), Status::Unsupported(_)));
+    // An unrelated, known free-function import remains usable.
+    assert_eq!(raw(&format!("use core::mem::size_of; {search}"), code), Status::Proved);
 }

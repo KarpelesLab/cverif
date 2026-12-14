@@ -205,3 +205,46 @@ pub fn separate_move_copy(mut x: u32, a: &[u32; 2]) -> u32 {
     let sum: u32 = a.iter().copied().map(f).sum();
     sum ^ f(71)
 }
+
+#[unsafe(no_mangle)]
+pub fn matching_word(a: &[u32; 3]) -> u32 {
+    a.iter().find(|&&word| word > 76).copied().unwrap_or(75)
+}
+
+#[unsafe(no_mangle)]
+pub fn matching_back(a: &[u32; 3]) -> u32 {
+    a.iter().copied().rfind(|&word| word < 79).unwrap_or(77)
+}
+
+#[unsafe(no_mangle)]
+pub fn first_valid(a: &[u32; 3]) -> u32 {
+    a.iter().find_map(|&word| word.checked_sub(83)).unwrap_or(81)
+}
+
+#[unsafe(no_mangle)]
+pub fn smallest(a: &[i32; 3]) -> i32 {
+    a.iter().copied().min().unwrap_or(-87)
+}
+
+#[unsafe(no_mangle)]
+pub fn greatest(a: &[u32; 3]) -> u32 {
+    a.iter().max().copied().unwrap_or(89)
+}
+
+#[unsafe(no_mangle)]
+pub fn matching_nth(a: &[u32; 3]) -> u32 {
+    a.iter().filter(|&&x| x < 91).nth(1).copied().unwrap_or(93)
+}
+
+#[unsafe(no_mangle)]
+pub fn mapping_last(a: &[u32; 3]) -> u32 {
+    let mut acc = 96u32;
+    a.iter().map(|&x| { acc = acc.rotate_left(5) ^ x; acc }).last().unwrap_or(97)
+}
+
+#[unsafe(no_mangle)]
+pub fn mapped_back(a: &[u32; 3]) -> u32 {
+    let mut probes = 0u32;
+    let last = a.iter().map(|&x| { probes += 1; x }).nth_back(1).unwrap_or(99);
+    last ^ (probes << 3)
+}

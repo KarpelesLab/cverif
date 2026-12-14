@@ -101,6 +101,70 @@ impl<'a> Parser<'_, 'a> {
         self.wrap_option(value, present)
     }
 
+    /// Select an item from the stream after all filters and maps. This
+    /// path visits skipped items too, preserving observable callback effects.
+    fn select_item(
+        &mut self,
+        name: &str,
+        mut args: Cursor<'a>,
+        item: Expr,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<(SK, Expr)> {
+        let loc = item.loc;
+        let stmt = |kind| Stmt { loc, kind };
+        let ty = item.ty;
+        if self.prog.types.get(ty as usize).is_none() || !(self.prog.is_arith(ty) || memory::is_ref(self.prog, ty)) {
+            return Err("unsupported Rust iterator selection item".into());
+        }
+        let found = self.iter_binding(setup, "<found>", expr(loc, BOOL, EK::Const(0)));
+        let best = self.iter_binding(setup, "<selected>", expr(loc, ty, EK::Const(0)));
+        let mut body = Vec::new();
+        let item = self.iter_binding(&mut body, "<candidate>", item);
+        let store = vec![
+            stmt(SK::Expr(assign(&found, expr(loc, BOOL, EK::Const(1))))),
+            stmt(SK::Expr(assign(&best, item.clone()))),
+        ];
+        match name {
+            "min" | "max" => {
+                let (x, y) = if memory::is_ref(self.prog, ty) {
+                    (self.copy_item(item, false)?, self.copy_item(best.clone(), false)?)
+                } else {
+                    (item, best.clone())
+                };
+                if !expr::integer(x.ty) && !matches!(x.ty, BOOL | RUST_CHAR) {
+                    return Err("unsupported iterator ordering".into());
+                }
+                // Rust min retains the first equal item, max the last.
+                // Short circuit before reading an uninitialized selection.
+                let beats = self.binary(if name == "min" { "<" } else { ">=" }, x, y)?;
+                let empty = Self::boolean(loc, EK::LogNot(Box::new(found.clone())));
+                let better = self.binary("||", empty, beats)?;
+                body.push(stmt(SK::If(better, Box::new(stmt(SK::Block(store))), None)));
+            }
+            "nth" | "nth_back" => {
+                let n = self.value_at(&mut args, Some(UINT), depth + 1)?;
+                args.eat(",");
+                let n = self.iter_binding(setup, "<remaining>", n);
+                let zero = expr(loc, UINT, EK::Const(0));
+                let ready = self.binary("==", n.clone(), zero)?;
+                let mut store = store;
+                store.push(stmt(SK::Break));
+                body.push(stmt(SK::If(ready, Box::new(stmt(SK::Block(store))), None)));
+                let next = offset(n.clone(), BinOp::Sub, expr(loc, UINT, EK::Const(1)));
+                body.push(stmt(SK::Expr(assign(&n, next))));
+            }
+            _ => {
+                body.extend(store);
+                if name != "last" {
+                    body.push(stmt(SK::Break));
+                }
+            }
+        }
+        args.done()?;
+        Ok((SK::Block(body), self.wrap_option(best, found)?))
+    }
+
     fn consume(
         &mut self,
         mut iter: Collection<'a>,
@@ -127,14 +191,23 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             return Ok(iter.len());
         }
-        if matches!(name, "rfold" | "rposition" | "last" | "next_back" | "nth_back") {
+        // last() must run all intervening callbacks in forward order.
+        if matches!(name, "rfold" | "rposition" | "rfind" | "next_back" | "nth_back")
+            || name == "last" && iter.stages.is_empty()
+        {
             iter.span.reversed = !iter.span.reversed;
         }
-        if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") {
-            if !iter.stages.is_empty() {
-                return Err("iterator lookup after a callback".into());
-            }
+        if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") && iter.stages.is_empty() {
             return self.iter_lookup(iter, name, args, setup, depth);
+        }
+        if matches!(name, "find" | "rfind" | "find_map") {
+            let call = self.callback(args, setup)?;
+            iter.stages.push(if name == "find_map" {
+                transform::Transform::FilterMap(call)
+            } else {
+                transform::Transform::Filter(call)
+            });
+            args.t = &[];
         }
         let id = self.locals.len() as u32;
         let i = self.iter_binding(setup, "<iterator step>", expr(loc, UINT, EK::Const(0)));
@@ -146,6 +219,9 @@ impl<'a> Parser<'_, 'a> {
         let stages = std::mem::take(&mut iter.stages);
         let item = self.apply_transforms(stages, item, &mut actions, depth)?;
         let (body, result) = match name {
+            "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max" => {
+                self.select_item(name, args, item, setup, depth)?
+            }
             "count" => {
                 args.done()?;
                 let n = self.iter_binding(setup, "<iterator count>", expr(loc, UINT, EK::Const(0)));

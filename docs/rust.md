@@ -413,8 +413,11 @@ requirements.
   `fold`, `rfold`, `any`, `all` or `for_each`. A fold needs a typed
   scalar initializer. Predicates stop at the first decisive item.
   `position` and `rposition` return an optional index. For scalar or
-  reference items, `next`, `next_back`, `last`, `nth` and `nth_back`
-  return an optional item. Out-of-range requests perform no load.
+  reference items, `next`, `next_back`, `last`, `nth`, `nth_back`, `find`,
+  `rfind` and `find_map` return an optional item. An absent item is never
+  loaded. A lookup through a callback chain still visits skipped items.
+  For integers, booleans and characters, `min` chooses the first tied
+  value and `max` chooses the last, including when iterating by reference.
   Some optimizations leave out-of-line iterator helpers in the binary.
   A helper call without a matching implementation can prevent a proof.
 - Before entering a loop or reducing a sequence of single items, a chain
