@@ -441,6 +441,9 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
+        if self.prog.is_atomic(owner) && memory::is_ref(self.prog, ty) {
+            return self.atomic_method(a, owner, name, args, depth);
+        }
         if dynamic::is_object(self.prog, ty) {
             return self.dynamic_call(a, name, args, depth);
         }
@@ -837,6 +840,13 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "("
+                    && !self.functions.contains_key(&path)
+                    && let Some(item @ ("sync::atomic::fence" | "sync::atomic::compiler_fence")) =
+                        self.names.core_path(&path)
+                {
+                    return self.atomic_fence(item, c.group("(")?);
+                }
                 if c.peek() == "!" && macros::is_standard(&name) {
                     return self.standard_macro(&name, &path, c, depth);
                 }

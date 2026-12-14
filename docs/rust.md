@@ -369,6 +369,13 @@ requirements.
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts.
+- Borrowed integer atomics from `core::sync::atomic` support 8-, 16- and
+  32-bit loads, stores, swaps and selected fetch operations with constant
+  orderings. The model also handles `fence` and `compiler_fence`. As for
+  C atomic built-ins, the single-threaded check compares observable reads,
+  writes and required memory barriers. A read-modify-write counts as a
+  read and a write. This cannot establish indivisibility, race freedom
+  or correctness under concurrent interference.
 - Shared and mutable references, fixed scalar arrays and borrowed scalar
   slices support loads and stores. Safe indexing requires a proof of the
   bounds check on every path. Array copies have independent storage.
@@ -383,7 +390,7 @@ requirements.
   the return value before running these destructors. Moves, overwrites,
   nested owners and unwinding remain unsupported.
 - General generic instantiation, arbitrary enum layouts, procedural macros,
-  async functions, naked Rust assembly and atomics remain outside this subset.
+  async functions and naked Rust assembly remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are

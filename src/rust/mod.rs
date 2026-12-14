@@ -3,6 +3,7 @@
 //! front end. In particular no compiler output stands in for the source.
 
 mod asm;
+mod atomic;
 mod block_expr;
 mod callback;
 mod cfg;
@@ -55,6 +56,7 @@ pub(crate) struct Assumptions {
     pub pair_abi: bool,
     pub tuple_abi: bool,
     pub object_abi: bool,
+    pub atomic_access: bool,
     pub wide_abi: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
@@ -179,6 +181,9 @@ impl<'s> Tokens<'_, 's> {
                 self.next()?;
             }
             let mutable = self.eat("mut");
+            if let Some(ty) = atomic::borrowed(self, prog, names, module) {
+                return Ok(ty);
+            }
             if self.eat("dyn") {
                 return self.dyn_type(names, module);
             }
@@ -813,6 +818,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             unchecked: false,
             core_paths: false,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
+            atomic_access: false,
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
             wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
@@ -962,6 +968,9 @@ pub(crate) fn parse_unit(
             parser.block(body, true, 0).and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
                 parser.prog.stmt_exprs.extend(parser.control.pending);
+                if parser.control.atomic {
+                    parser.prog.rust.get_mut(&id).unwrap().atomic_access = true;
+                }
                 if parser.core_paths {
                     parser.prog.rust.get_mut(&id).unwrap().core_paths = true;
                 }

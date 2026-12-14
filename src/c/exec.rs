@@ -11976,6 +11976,7 @@ impl<'a> CExec<'a> {
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.tuple_abi |= a.tuple_abi;
             ctx.rust.object_abi |= a.object_abi;
+            ctx.rust.atomic_access |= a.atomic_access;
             ctx.rust.wide_abi |= a.wide_abi;
             ctx.rust.narrow_abi |= a.narrow_abi;
         }

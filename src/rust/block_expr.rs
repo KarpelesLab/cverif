@@ -10,6 +10,7 @@ pub(super) struct Control {
     pub value_depth: usize,
     pub target: Option<loops::Target>,
     pub in_closure: bool,
+    pub atomic: bool,
     pub pending: Vec<(u32, StmtExpr)>,
 }
 

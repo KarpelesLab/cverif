@@ -11403,6 +11403,11 @@ fn verify_attempt(
             .assumes
             .push("Rust enum values have valid discriminants".into());
     }
+    if ctx.rust.atomic_access {
+        out.report
+            .assumes
+            .push("Rust atomic operations use the single-threaded access and barrier model".into());
+    }
     if ctx.rust.object_abi {
         out.report.assumes.push("Rust trait references use data and vtable words, with methods in declaration order after three header words".into());
     }
