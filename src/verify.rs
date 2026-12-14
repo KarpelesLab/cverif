@@ -14044,13 +14044,14 @@ fn library_qualified(
     image: &Image,
     fid: u32,
     at: &[u32],
+    deadline: Option<Instant>,
     store: Option<&crate::cache::Qualified>,
 ) -> bool {
     let name = &*prog.funcs[fid as usize].name;
     !at.is_empty()
         && at.iter().all(|&a| {
             let contracts = qualify::contracts_at(image, a, Some(name));
-            qualified(image, a, &contracts, QUALIFY_WORK, None, store).is_ok()
+            qualified(image, a, &contracts, QUALIFY_WORK, deadline, store).is_ok()
         })
 }
 
@@ -14114,6 +14115,12 @@ fn library_outcomes(
         qualified_store(image, opts)
     };
     run_jobs_with(fids, opts.jobs, permits, |fid| {
+        // All reference comparisons and fallback checks of every copy
+        // belong to the same routine and share its deadline (#149).
+        let opts = &Options {
+            deadline: opts.deadline_for(Instant::now()),
+            ..opts.clone()
+        };
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
             None => {
@@ -14133,6 +14140,7 @@ fn library_outcomes(
                 image,
                 fid,
                 code.get(&fid).map_or(&[], |v| v.as_slice()),
+                opts.deadline,
                 kept.as_ref(),
             )
         {
@@ -16518,6 +16526,32 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    /// The program can supply a routine under a standard name. A
+    /// fallback proof of its code must use the same deadline as the
+    /// comparison against the reference implementation (#149).
+    #[test]
+    fn library_code_fallback_respects_both_deadlines() {
+        use super::{CEnv, Duration, Image, Instant, LIBRARY_REFERENCE, Options, library_outcomes};
+        let (_, code) = LIBRARY_REFERENCE.iter().find(|(name, _)| *name == "memcpy").unwrap();
+        let bytes: Vec<_> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "1000 T memcpy\n").unwrap();
+        // Force the source comparison to fail. The actual bytes still
+        // satisfy the contract and would rescue it with time remaining.
+        let src = "void *memcpy(void *d, const void *s, unsigned n) { return d; }";
+        let prog = crate::c::parse_text("app.c", src, &Default::default()).unwrap();
+        let env = CEnv::new(&prog, &image);
+        let fid = prog.funcs.iter().position(|f| &*f.name == "memcpy").unwrap() as u32;
+        let code = [(fid, vec![0x1000])].into();
+        let run = |opts: &Options| library_outcomes(&prog, &image, &code, &[fid], env.aliasing, opts, false)[0].0;
+        assert!(run(&Options::default()));
+        let mut opts = Options::default();
+        opts.deadline = Some(Instant::now());
+        assert!(!run(&opts));
+        opts.deadline = None;
+        opts.time_limit = Duration::ZERO;
+        assert!(!run(&opts));
+    }
+
     #[test]
     fn clone_trials_leave_time_for_the_runtime_queue() {
         use super::{Duration, Instant, clone_trial_deadline};
