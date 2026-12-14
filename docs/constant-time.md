@@ -365,6 +365,19 @@ source-side range, a checked library copy or fill still bounds the bytes that
 may become secret by the length passed to the machine routine. This bound
 alone cannot show that a byte was initialized.
 
+When C code calls the library's `memcpy` or `memmove` directly on a
+non-trailing array member, a defined copy must stay within that array.
+For example, a variable-length copy into `state->message` can make the
+whole array secret while leaving the following count public. A copy
+through a byte pointer to the enclosing structure can reach the count.
+The checks on the actual addresses and length apply in both cases.
+
+An induction attempt can explore a hypothetical iteration that writes
+outside the range of the real loop. If that proof fails, only stores on
+the paths actually explored contribute to the caller's result. Violations
+and callee obligations still apply. An incomplete exploration bounds
+the caller's timing claim as well.
+
 A helper's check also records the words behind
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
