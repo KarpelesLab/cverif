@@ -334,6 +334,7 @@ impl Names {
                             | "mem"
                             | "arch"
                             | "arch::asm"
+                            | "mem::offset_of"
                             | "mem::size_of"
                             | "mem::size_of_val"
                             | "mem::align_of"

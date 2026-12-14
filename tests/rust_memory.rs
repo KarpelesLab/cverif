@@ -682,6 +682,9 @@ fn core_memory_paths_and_aliases() {
             "object_layout",
             "bytes_in_slice",
             "element_alignment",
+            "offset_constant",
+            "offset_nested",
+            "offset_borrow",
             "explicit_array_layout",
             "explicit_read",
             "same_address",
@@ -696,6 +699,9 @@ fn core_memory_paths_and_aliases() {
             .replace("x ^ 0x12", "x ^ 0x13")
             .replace("a[i]", "a[i] ^ 1")
             .replace("a[0] = v", "a[0] = !v")
+            .replace("0.1.word", "0.1.byte")
+            .replace("Header, 1.byte", "Header, 1.word")
+            .replace("Pair, word", "Pair, byte")
             .replace("size_of::<[u16; 7]>", "size_of::<[u16; 8]>")
             .replace("core::mem::size_of_val(a)", "core::mem::align_of_val(a)")
             .replace("core::ptr::eq(x, y)", "core::ptr::eq(x, x)");
@@ -705,6 +711,9 @@ fn core_memory_paths_and_aliases() {
             "via_alias",
             "via_slice",
             "via_mut_slice",
+            "offset_constant",
+            "offset_nested",
+            "offset_borrow",
             "explicit_array_layout",
             "bytes_in_slice",
             "same_address",
@@ -745,6 +754,44 @@ fn copy_with_overlap_preserves_the_original_source() {
     assert!(matches!(raw(src, code), Status::Mismatch(_)));
     let disjoint = src.replace("copy_to", "copy_to_nonoverlapping");
     assert_eq!(raw(&disjoint, code), Status::Proved);
+}
+
+#[test]
+fn offsets_require_known_fields_and_unshadowed_paths() {
+    let code = &[4, 0x20, 0x70, 0x47];
+    let pair = "#[repr(C)] struct Pair { a:u8, b:u32 }";
+    for (prefix, value) in [
+        ("", "core::mem::offset_of!(Pair,b)"),
+        ("use core::mem::offset_of;", "offset_of!(Pair,b)"),
+        ("use core::mem as m;", "m::offset_of![Pair,b,]"),
+        ("use core::mem::offset_of as at;", "at!{Pair,b}"),
+    ] {
+        let src = format!("{prefix} {pair} #[no_mangle] fn f()->usize {{ {value} }}");
+        assert_eq!(raw(&src, code), Status::Proved, "{src}");
+        for wrong in [
+            src.replace("#[repr(C)]", ""),
+            src.replace("(C)", "(packed)"),
+            src.replace("Pair,b", "Pair,c"),
+            src.replace("Pair,b", "Pair,a.b"),
+            src.replace("Pair,b", "&Pair,b"),
+            src.replace("core::", "external::core::"),
+            format!("mod core {{}} {src}"),
+        ] {
+            assert!(matches!(raw(&wrong, code), Status::Unsupported(_)), "{wrong}");
+        }
+    }
+    // A local macro takes precedence over an imported name in both
+    // constant definitions and function bodies.
+    for body in [
+        "const N:usize=at!(Pair,b); #[no_mangle] fn f()->usize {N}",
+        "#[no_mangle] fn f()->usize {at!(Pair,b)}",
+    ] {
+        let src = format!("{pair} use core::mem::offset_of as at; macro_rules! at {{(Pair,b)=>{{9usize}}}} {body}");
+        assert_eq!(raw(&src, &[9, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+        assert!(matches!(raw(&src, code), Status::Mismatch(_)), "{src}");
+        let failed = src.replace("(Pair,b)=>", "(Pair,a)=>");
+        assert!(matches!(raw(&failed, code), Status::Unsupported(_)), "{failed}");
+    }
 }
 
 #[test]

@@ -762,6 +762,9 @@ requirements.
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts.
+  `core::mem::offset_of!` supports fields of `#[repr(C)]` and
+  `#[repr(transparent)]` structs. Field paths may include nested
+  named and tuple struct fields such as `header.1.word`.
   `core::mem::transmute` and `transmute_copy` can reinterpret equal-sized
   integers, floats and fixed numeric arrays. The destination type can
   come from the call, a type annotation or a return type. Both layouts

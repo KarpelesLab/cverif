@@ -463,6 +463,51 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    fn record_field(&self, ty: TypeId, name: &str) -> Result<&Field> {
+        if !self.names.types.is_struct(ty) && !is_tuple(self.prog, ty) {
+            return Err("expected a struct".into());
+        }
+        let Type::Record(id) = *self.prog.ty(ty) else {
+            return Err("expected a record".into());
+        };
+        self.prog.records[id as usize]
+            .fields
+            .iter()
+            .find(|f| &*f.name == name)
+            .ok_or_else(|| format!("unknown Rust field '{name}'"))
+    }
+
+    /// The offset_of! macro accepts nested fields, including numeric
+    /// fields of tuple structs. Every parent must have a specified layout.
+    pub(super) fn offset_of(&mut self, c: &mut Cursor<'a>) -> Result<Expr> {
+        self.core_paths = true;
+        let loc = c.loc();
+        c.expect("!")?;
+        let mut args = c.group(c.peek())?;
+        let mut ty = args.ty(self.prog, &self.names, self.module)?;
+        args.expect(",")?;
+        let mut offset = 0u32;
+        loop {
+            // The lexer reads consecutive tuple indices like 1.0 as
+            // one numeric token, but here each index selects a field.
+            for name in args.next()?.split('.') {
+                self.names.types.require_layout(ty)?;
+                if !self.names.types.is_struct(ty) {
+                    return Err("offset_of! requires a Rust struct with known layout".into());
+                }
+                let field = self.record_field(ty, name)?;
+                offset = offset.checked_add(field.offset).ok_or("Rust field offset overflow")?;
+                ty = field.ty;
+            }
+            if !args.eat(".") {
+                break;
+            }
+        }
+        args.eat(",");
+        args.done()?;
+        Ok(expr::expr(loc, UINT, EK::Const(offset.into())))
+    }
+
     pub(super) fn field(&mut self, x: Expr, name: &str) -> Result<Expr> {
         let loc = x.loc;
         // A value expression such as make_pair(x) or a conditional
@@ -485,17 +530,7 @@ impl<'a> Parser<'_, 'a> {
         } else {
             return Err("expected Rust struct place".into());
         };
-        if !self.names.types.is_struct(place.ty) && !is_tuple(self.prog, place.ty) {
-            return Err("expected a struct".into());
-        }
-        let Type::Record(id) = *self.prog.ty(place.ty) else {
-            return Err("expected a record".into());
-        };
-        let field = self.prog.records[id as usize]
-            .fields
-            .iter()
-            .find(|f| &*f.name == name)
-            .ok_or_else(|| format!("unknown Rust field '{name}'"))?;
+        let field = self.record_field(place.ty, name)?;
         let ty = field.ty;
         let lv = Expr {
             loc,

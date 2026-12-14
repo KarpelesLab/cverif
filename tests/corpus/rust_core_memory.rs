@@ -103,3 +103,30 @@ pub fn imported_array(a: &[u32; 3]) -> u32 {
 pub unsafe fn imported_writer(p: *mut u32, value: u32) {
     unsafe { p.write_volatile(value) }
 }
+
+#[repr(C)]
+struct Header(u16, Pair);
+
+#[repr(transparent)]
+struct Wrapped(Header);
+
+type Packet = Wrapped;
+use core::mem::offset_of as field;
+
+const WORD_OFFSET: usize = field!(Packet, 0.1.word,);
+
+#[unsafe(no_mangle)]
+pub fn offset_constant() -> usize {
+    WORD_OFFSET
+}
+
+#[unsafe(no_mangle)]
+pub fn offset_nested() -> usize {
+    core::mem::offset_of!(Header, 1.byte)
+}
+
+#[unsafe(no_mangle)]
+pub fn offset_borrow(a: &[u8; 12]) -> u8 {
+    const INDEX: usize = field!(Pair, word);
+    a[INDEX]
+}

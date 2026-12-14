@@ -1216,6 +1216,9 @@ impl<'a> Parser<'_, 'a> {
                 if c.peek() == "!" && macros::is_standard(&name) {
                     return self.standard_macro(&name, &path, c, depth);
                 }
+                if c.peek() == "!" && self.names.core_path(&path) == Some("mem::offset_of") {
+                    return self.offset_of(c);
+                }
                 if c.peek() == "!" && self.names.core_path(&path) == Some("arch::asm") {
                     c.next()?;
                     return self.inline_asm(loc, c.group("(")?, depth);

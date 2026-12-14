@@ -257,12 +257,19 @@ impl<'s> Expander<'_, 's> {
                     let mark = self.defs.len();
                     self.items(body, out, module, depth + 1)?;
                     self.defs.truncate(mark);
-                } else if head.t.iter().any(|t| t.text == "fn") {
+                } else if head.peek() == "enum" || head.t.iter().any(|t| t.text == "fn") {
                     self.expressions(body, out, depth + 1)?;
                 } else {
                     out.extend_from_slice(body.t);
                 }
                 out.push(whole.last().unwrap().clone());
+            } else if matches!(head.peek(), "const" | "static")
+                && let Some(pos) = whole.iter().position(|t| t.text == "=")
+            {
+                // A textual macro can hide an imported offset_of! even
+                // when the invocation occurs in a constant initializer.
+                out.extend_from_slice(&whole[..=pos]);
+                self.expressions(cursor(&whole[pos + 1..]), out, depth + 1)?;
             } else {
                 out.extend_from_slice(whole);
             }

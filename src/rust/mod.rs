@@ -806,7 +806,16 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
         let shadows_type = |name: &str| primitive_name(name.strip_prefix("r#").unwrap_or(name));
-        let macro_call = head.t.iter().enumerate().any(|(i, t)| {
+        // Initializers of const and static items are expressions. A
+        // macro there cannot introduce a name in the surrounding module.
+        let declaration = if matches!(head.peek(), "const" | "static")
+            && let Some(i) = head.t.iter().position(|t| t.text == "=")
+        {
+            &head.t[..i]
+        } else {
+            head.t
+        };
+        let macro_call = declaration.iter().enumerate().any(|(i, t)| {
             t.text == "!"
                 && i > 0
                 && head.t[i - 1]
