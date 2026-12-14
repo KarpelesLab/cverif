@@ -546,7 +546,7 @@ fn signature(
             let mut spelling = args;
             let ty = tagged::signature_type(&mut args, prog, names, module, c_abi)?;
             spelling.t = &spelling.t[..spelling.t.len() - args.t.len()];
-            if let Some(mutable) = memory::slice_borrow(prog, names, ty, spelling) {
+            if let Some(mutable) = memory::slice_borrow(prog, names, module, ty, spelling) {
                 borrows.push((params.len(), mutable));
             }
             ty

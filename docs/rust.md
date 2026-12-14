@@ -506,7 +506,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   primitive slice or `&str` argument. This assumption appears in the
   report. Adjacent ranges are valid. Empty views can start anywhere
   within the other range, and two shared slices may overlap. The check
-  uses the parameter types as written, including optional lifetimes.
+  uses the parameter types as written, including optional lifetimes and
+  generic element parameters specialized to a known primitive.
   Raw pointers, type aliases, wrapped slices and elements with interior
   mutability do not imply disjointness. The check only applies on entry
   to the verified function, including under the C ABI.

@@ -93,7 +93,13 @@ pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
 /// The slice layout erases mutability. Only use the original, complete
 /// parameter spelling and a matching primitive element type. In particular
 /// aliases, wrappers and types with interior mutability supply no evidence.
-pub(super) fn slice_borrow(prog: &Program, names: &Names, ty: TypeId, mut src: Cursor<'_>) -> Option<bool> {
+pub(super) fn slice_borrow(
+    prog: &Program,
+    names: &Names,
+    module: &str,
+    ty: TypeId,
+    mut src: Cursor<'_>,
+) -> Option<bool> {
     let elem = slice_elem(prog, ty)?;
     src.expect("&").ok()?;
     if src.peek().starts_with('\'') {
@@ -105,7 +111,16 @@ pub(super) fn slice_borrow(prog: &Program, names: &Names, ty: TypeId, mut src: C
     }
     let mut slice = src.group("[").ok()?;
     let name = slice.ident().ok()?;
-    let primitive = primitive(name).or_else(|| names.types.wide_type(name))?;
+    // A generic specialization can supply the primitive element. Only
+    // accept its binding in this module, and still check the exact ID.
+    let builtin = |n| primitive(n).or_else(|| names.types.wide_type(n));
+    let primitive = builtin(name).or_else(|| {
+        let path = modules::join(module, name);
+        if !names.primitive_params.contains(&path) {
+            return None;
+        }
+        builtin(names.primitive_names.get(&path)?.as_str())
+    })?;
     (slice.t.is_empty() && src.t.is_empty() && primitive == elem).then_some(mutable)
 }
 
