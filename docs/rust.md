@@ -265,6 +265,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   in signatures and type aliases. Integer and boolean constants can come
   from an inherent impl, a trait impl or a trait default. A default body
   resolves `Self::N` through the trait, even when `H::N` is inherent.
+  Blocks can declare integer and boolean constants. They are visible
+  throughout the block, including before the declaration, in array
+  lengths, patterns and nested closures. Closures use the constants
+  in scope at the definition. A block constant can shadow a module
+  constant, which remains accessible by its qualified path.
   Local generic traits can take primitive type arguments. For example,
   `<H as Get<u32>>::get(h)` and `Get::<usize>::get(h)` may select different
   methods even though both results have the same width on Thumb.

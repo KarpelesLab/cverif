@@ -38,6 +38,7 @@ pub(super) fn join(module: &str, name: &str) -> String {
 pub(super) struct Names {
     pub constants: HashMap<String, (super::TypeId, u64)>,
     pub const_names: HashSet<String>,
+    pub block_constants: super::constant::Scope,
     pub statics: HashMap<String, Result<u32>>,
     pub current_impl: Option<super::TypeId>,
     pub associated: super::associated::Scope,
@@ -372,7 +373,9 @@ impl Names {
     // Keep names even when we could not evaluate the definition.
     pub(super) fn may_be_pattern(&self, module: &str, name: &str) -> bool {
         let path = join(module, super::macros::spelling(name));
-        self.is_imported(&path) || self.const_names.contains(&path)
+        self.is_imported(&path)
+            || self.const_names.contains(&path)
+            || self.block_constants.contains_key(super::macros::spelling(name))
     }
 
     // Implicit method lookup can only select a trait in scope. An alias

@@ -90,7 +90,7 @@ impl<'a> Parser<'_, 'a> {
             c.group("(")?.done()?;
             VOID
         } else {
-            c.ty(self.prog, self.names, self.module)?
+            c.ty(self.prog, &self.names, self.module)?
         };
         c.expect(">")?;
         option_type(self.prog, inner)

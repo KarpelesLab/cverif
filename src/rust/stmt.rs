@@ -46,6 +46,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let loc = c.loc();
         let start = self.scope.len();
+        let constants = self.enter_constants(c)?;
         let mut stmts = Vec::new();
         while !c.t.is_empty() {
             let loc = c.loc();
@@ -58,6 +59,7 @@ impl<'a> Parser<'_, 'a> {
             })?;
             stmts.push(Stmt { kind, loc });
         }
+        self.restore_constants(constants);
         self.scope.truncate(start);
         let mut tree = Stmt {
             kind: SK::Block(stmts),
@@ -218,7 +220,7 @@ impl<'a> Parser<'_, 'a> {
             }
             let mut parts = Vec::new();
             while !fields.t.is_empty() {
-                let ty = fields.ty(self.prog, self.names, self.module)?;
+                let ty = fields.ty(self.prog, &self.names, self.module)?;
                 if !self.prog.is_scalar(ty) {
                     return Err("expected a scalar Rust tuple field".into());
                 }
@@ -232,9 +234,9 @@ impl<'a> Parser<'_, 'a> {
             }
             types::tuple_type(self.prog, parts)
         } else if c.peek() == "Result" && self.option_prelude("Result") {
-            tagged::signature_type(c, self.prog, self.names, self.module, false)
+            tagged::signature_type(c, self.prog, &self.names, self.module, false)
         } else {
-            c.ty(self.prog, self.names, self.module)
+            c.ty(self.prog, &self.names, self.module)
         }
     }
 
@@ -256,6 +258,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         if c.eat(";") {
+            return Ok(SK::Empty);
+        }
+        if constant::block_item(c)?.is_some() {
             return Ok(SK::Empty);
         }
         let mut scan = *c;

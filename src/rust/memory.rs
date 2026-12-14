@@ -96,6 +96,14 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
             c.qualified_item(names, module, associated::Kind::Value)?
         } else {
             let mut name = c.ident()?.to_owned();
+            if c.peek() != "::"
+                && let Some(value) = names.block_constants.get(&name)
+            {
+                let Some((UINT, n)) = *value else {
+                    return Err("expected usize block constant".into());
+                };
+                return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
+            }
             let path = loop {
                 if !c.eat("::") {
                     break names.resolve(module, &name)?;
@@ -235,7 +243,7 @@ impl<'a> Parser<'_, 'a> {
         while !list.t.is_empty() {
             values.push(self.parse_expr(&mut list, 1, depth + 1)?);
             if values.len() == 1 && list.eat(";") {
-                repeat = Some(length(&mut list, self.names, self.module)?);
+                repeat = Some(length(&mut list, &self.names, self.module)?);
                 list.done()?;
                 break;
             }

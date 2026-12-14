@@ -76,7 +76,7 @@ pub(super) fn evaluate<'a>(
         closures: HashMap::new(),
         generics: None,
         module,
-        names,
+        names: std::borrow::Cow::Borrowed(names),
         functions: &HashMap::new(),
         locals: vec![],
         scope: vec![],
@@ -133,4 +133,85 @@ pub(super) fn escape(raw: &str) -> Result<u8> {
         [b'\\', b't'] => 9,
         _ => return Err("unsupported character escape".into()),
     })
+}
+
+/// Block items are visible even before their declaration. Reserve every
+/// name before evaluating an initializer, so a forward reference can never
+/// pick an outer constant of the same name. Closures keep their defining
+/// scope, independently of the block evaluating the call.
+pub(super) type Scope = Arc<HashMap<String, Option<(TypeId, u64)>>>;
+
+pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Cursor<'a>)>> {
+    if c.peek() != "const" || !c.t.get(2).is_some_and(|t| t.text == ":") {
+        return Ok(None);
+    }
+    c.next()?;
+    let name = c.ident()?;
+    let mut src = *c;
+    while !c.eat(";") {
+        if matches!(c.peek(), "(" | "[" | "{") {
+            c.group(c.peek())?;
+        } else {
+            c.next()?;
+        }
+    }
+    src.t = &src.t[..src.t.len() - c.t.len() - 1];
+    Ok(Some((name, src)))
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn restore_constants(&mut self, scope: Scope) {
+        if !Arc::ptr_eq(&scope, &self.names.block_constants) {
+            self.names.to_mut().block_constants = scope;
+        }
+    }
+
+    pub(super) fn enter_constants(&mut self, mut scan: Cursor<'a>) -> Result<Scope> {
+        let outer = self.names.block_constants.clone();
+        if !scan.t.iter().any(|t| t.text == "const") {
+            return Ok(outer);
+        }
+        let mut pending = Vec::new();
+        while !scan.t.is_empty() {
+            if matches!(scan.peek(), "(" | "[" | "{") {
+                scan.group(scan.peek())?;
+            } else if let Some((name, src)) = block_item(&mut scan)? {
+                if self.generics.is_none()
+                    || name == "_"
+                    || primitive_name(name)
+                    || pending.iter().any(|(n, _)| *n == name)
+                    || self
+                        .scope
+                        .iter()
+                        .any(|&id| macros::spelling(&self.locals[id as usize].name) == name)
+                {
+                    return Err(format!("ambiguous Rust block constant '{name}'"));
+                }
+                if pending.len() >= 256 {
+                    return Err("too many Rust block constants".into());
+                }
+                Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), None);
+                pending.push((name, src));
+            } else {
+                scan.next()?;
+            }
+        }
+        for _ in 0..64 {
+            let before = pending.len();
+            pending.retain(|&(name, src)| {
+                let Ok(value) = definition(self.prog, &self.names, self.module, src) else {
+                    return true;
+                };
+                Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), Some(value));
+                false
+            });
+            if pending.is_empty() {
+                return Ok(outer);
+            }
+            if before == pending.len() {
+                break;
+            }
+        }
+        Err("unresolved Rust block constants".into())
+    }
 }

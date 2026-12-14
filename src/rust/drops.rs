@@ -141,14 +141,14 @@ impl Parser<'_, '_> {
             }
             SK::Init { var, items, .. } => {
                 let ty = self.locals[*var as usize].ty;
-                if let Some(path) = self.names.destructors.get(&ty) {
+                if let Some(path) = self.names.destructors.get(&ty).cloned() {
                     let [(0, value)] = items.as_slice() else {
                         return Err("unsupported Rust guard initialization".into());
                     };
                     if live.len() >= 128 {
                         return Err("Rust destructor expansion limit".into());
                     }
-                    live.push(self.drop_call(*var, value, path)?);
+                    live.push(self.drop_call(*var, value, &path)?);
                 } else {
                     for (_, value) in items {
                         self.check_drop_use(value, false)?;

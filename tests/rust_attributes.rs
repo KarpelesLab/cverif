@@ -59,3 +59,8 @@ fn unsupported_calling_attributes_still_identify_native_symbols() {
         assert!(matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("attribute")));
     }
 }
+
+#[test]
+fn rustc_block_scoped_constants() {
+    rust_source::check_fixture("rust_constants", 5);
+}

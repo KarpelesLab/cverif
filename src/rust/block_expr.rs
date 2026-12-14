@@ -151,6 +151,7 @@ impl<'a> Parser<'_, 'a> {
             return Err("Rust expression block nesting limit".into());
         }
         let start = self.scope.len();
+        let constants = self.enter_constants(body)?;
         let loc = body.loc();
         // Find the last top-level semicolon. Parenthesized argument lists,
         // array lengths and nested closure bodies have their own delimiters.
@@ -180,6 +181,7 @@ impl<'a> Parser<'_, 'a> {
             value
         };
         self.control.value_depth -= 1;
+        self.restore_constants(constants);
         self.scope.truncate(start);
         if prefix.iter().any(needs_control) {
             Ok(self.control_value(prefix, tail))

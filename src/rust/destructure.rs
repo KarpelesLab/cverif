@@ -205,7 +205,7 @@ impl<'a> Bindings<'a> {
             "[" if array.is_some() => "[",
             "(" | "[" => return Err("Rust binding pattern type mismatch".into()),
             _ => {
-                let target = pat.scalar_type(p.names, p.module)?;
+                let target = pat.scalar_type(&p.names, p.module)?;
                 if target != ty || !p.names.types.is_struct(ty) {
                     return Err("expected a matching Rust struct pattern".into());
                 }

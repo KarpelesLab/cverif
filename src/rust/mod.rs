@@ -983,7 +983,7 @@ struct Parser<'p, 'a> {
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
     module: &'a str,
-    names: &'p Names,
+    names: std::borrow::Cow<'p, Names>,
     functions: &'p HashMap<String, (u32, Arc<FuncType>)>,
     locals: Vec<Local>,
     scope: Vec<u32>,
@@ -1101,7 +1101,7 @@ pub(crate) fn parse_unit(
                 control: Default::default(),
                 closures: HashMap::new(),
                 module: &module,
-                names,
+                names: std::borrow::Cow::Borrowed(names),
                 generics: Some(generic::Calls {
                     templates: &krate.templates,
                     names: &krate.names,

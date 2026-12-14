@@ -339,7 +339,7 @@ impl Template<'_> {
         &self,
         prog: &Program,
         names: &Names,
-        values: &[(Expr, &str)],
+        values: &[(Expr, String)],
         args: &mut [Option<Argument>],
     ) -> Result<()> {
         let mut sig = self.signature;
@@ -453,15 +453,15 @@ impl<'a> Parser<'_, 'a> {
                         }
                         let mut value = Cursor::new(&before[..before.len() - c.t.len()], c.file);
                         let id = primitive(ty).ok_or("unsupported const parameter type")?;
-                        let n = constant::evaluate(self.prog, self.names, self.module, id, &mut value)?;
+                        let n = constant::evaluate(self.prog, &self.names, self.module, id, &mut value)?;
                         value.done()?;
                         constant_arg(ty, n)?
                     } else {
                         let before = c.t;
-                        let ty = c.scalar_type(self.names, self.module)?;
+                        let ty = c.scalar_type(&self.names, self.module)?;
                         let target = Cursor::new(&before[..before.len() - c.t.len()], c.file);
-                        let spelling = associated::primitive_target(self.names, self.module, target);
-                        argument(self.names, ty, spelling.as_deref().unwrap_or(""))?
+                        let spelling = associated::primitive_target(&self.names, self.module, target);
+                        argument(&self.names, ty, spelling.as_deref().unwrap_or(""))?
                     });
                 }
                 i += 1;
@@ -486,13 +486,13 @@ impl<'a> Parser<'_, 'a> {
                 ""
             };
             let spelling = self.names.primitive_name(self.module, spelling).unwrap_or("");
-            values.push((value, spelling));
+            values.push((value, spelling.to_owned()));
             if !src.eat(",") {
                 src.done()?;
             }
         }
         if args.iter().any(Option::is_none) {
-            def.infer(self.prog, self.names, &values, &mut args)?;
+            def.infer(self.prog, &self.names, &values, &mut args)?;
         }
         let args = args
             .into_iter()

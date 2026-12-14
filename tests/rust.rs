@@ -401,3 +401,34 @@ fn match_binding_and_guard() {
     let missing = "const UNREAD:u32=unknown(); #[no_mangle] pub fn f(x:u32)->u32 { match x { UNREAD if x>0=>x,_=>x } }";
     assert!(matches!(raw(missing, code).funcs[0].status, Status::Unsupported(_)));
 }
+
+#[test]
+fn block_constants_follow_lexical_scope_and_keep_their_type() {
+    let code = &[5, 0x30, 0x70, 0x47];
+    for body in [
+        "let y = x + N; const N:u32 = 5; y",
+        "const N:u32 = A + 2; const A:u32 = 3; x + N",
+        "const N:u32 = 2; let y = { const N:u32 = 3; N }; x + y + N",
+        "const N:u32 = 3; let f = || N; { const N:u32 = 2; x + f() + N }",
+        "const N:u32 = 4; x + N + crate::N",
+        "const N:usize = core::mem::size_of::<u32>(); let a:[u8;N]=[1;N]; x + a[3] as u32 + N as u32",
+        "const N:u32 = 3; match x { N => 8, _ => x + 5 }",
+        "const N:i8 = -5; x - (N as u32)",
+    ] {
+        let src = format!("const N:u32=1; #[no_mangle] fn f(x:u32)->u32 {{ {body} }}");
+        let r = raw(&src, code);
+        assert_eq!(r.funcs[0].status, Status::Proved, "{body}");
+        assert!(matches!(
+            raw(&src, &[6, 0x30, 0x70, 0x47]).funcs[0].status,
+            Status::Mismatch(_)
+        ));
+    }
+    for body in [
+        "const N:u32 = N; x + N",
+        "const N:u32 = M; const M:u32 = N; x + N",
+        "const N:u32 = unknown(); x + N",
+    ] {
+        let src = format!("const N:u32=5; #[no_mangle] fn f(x:u32)->u32 {{ {body} }}");
+        assert!(matches!(raw(&src, code).funcs[0].status, Status::Unsupported(_)));
+    }
+}

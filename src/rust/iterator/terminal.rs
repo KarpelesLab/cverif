@@ -206,7 +206,7 @@ impl<'a> Parser<'_, 'a> {
         self.check_memory_method(name)?;
         let requested = if matches!(name, "sum" | "product") && c.eat("::") {
             c.expect("<")?;
-            let ty = c.ty(self.prog, self.names, self.module)?;
+            let ty = c.ty(self.prog, &self.names, self.module)?;
             c.eat(",");
             c.expect(">")?;
             Some(ty)

@@ -1000,6 +1000,12 @@ impl<'a> Parser<'_, 'a> {
                     return Ok(expr(loc, ty, EK::Const(n)));
                 }
                 if !matches!(c.peek(), "::" | "!")
+                    && let Some(value) = self.names.block_constants.get(name)
+                {
+                    let (ty, bits) = value.ok_or("unresolved Rust block constant")?;
+                    return Ok(expr(loc, ty, EK::Const(bits)));
+                }
+                if !matches!(c.peek(), "::" | "!")
                     && let Some(&id) = self
                         .scope
                         .iter()
@@ -1045,13 +1051,13 @@ impl<'a> Parser<'_, 'a> {
                             .flatten()
                             .any(|t| methods::base(t) == path)
                         {
-                            let interface = methods::application(c, self.names, self.module, path, false)?;
+                            let interface = methods::application(c, &self.names, self.module, path, false)?;
                             c.expect("::")?;
                             let callee = modules::join(&interface, c.ident()?);
                             return self.direct_call(loc, &callee, None, c.group("(")?, depth);
                         }
                         if self.names.types.instances.contains_key(&path) {
-                            let owner = impls::concrete_path(c, self.names, self.module, &path)?;
+                            let owner = impls::concrete_path(c, &self.names, self.module, &path)?;
                             if c.eat("::") {
                                 let method = modules::join(&owner, c.ident()?);
                                 let method =
@@ -1078,7 +1084,7 @@ impl<'a> Parser<'_, 'a> {
                                 && let Some(item) = self.names.core_memory_path(&path)
                             {
                                 c.expect("<")?;
-                                let ty = c.ty(self.prog, self.names, self.module)?;
+                                let ty = c.ty(self.prog, &self.names, self.module)?;
                                 c.eat(",");
                                 c.expect(">")?;
                                 return self.core_memory_call(item, Some(ty), c.group("(")?, depth);
@@ -1125,8 +1131,8 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return Ok(expr(loc, ty, EK::Const(0)));
                 }
-                if let Some(variant) = self.names.types.variants.get(&path) {
-                    return self.variant_value(variant, loc, c, depth);
+                if let Some(variant) = self.names.types.variants.get(&path).cloned() {
+                    return self.variant_value(&variant, loc, c, depth);
                 }
                 if let Some(&ty) = self.names.types.named.get(&path)
                     && self.names.types.is_struct(ty)
@@ -1193,7 +1199,7 @@ impl<'a> Parser<'_, 'a> {
             x = match op {
                 "?" => self.propagate(x)?,
                 "as" => {
-                    let to = c.ty(self.prog, self.names, self.module)?;
+                    let to = c.ty(self.prog, &self.names, self.module)?;
                     if x.ty == INFER {
                         x = self.resolve(x, INT)?;
                     }
@@ -1223,7 +1229,7 @@ impl<'a> Parser<'_, 'a> {
                         self.try_array_conversion(x, c, target, nesting)?
                     } else if name == "cast" && c.eat("::") {
                         c.expect("<")?;
-                        let to = c.ty(self.prog, self.names, self.module)?;
+                        let to = c.ty(self.prog, &self.names, self.module)?;
                         c.expect(">")?;
                         c.group("(")?.done()?;
                         self.cast_pointee(x, to)?
