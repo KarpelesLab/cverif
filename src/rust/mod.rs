@@ -6,6 +6,7 @@ mod cfg;
 pub use cfg::Options;
 mod expr;
 mod lex;
+pub mod project;
 mod stmt;
 pub(crate) mod symbols;
 
@@ -506,6 +507,9 @@ pub(crate) fn parse_unit(
             };
             parser.block(body, true, 0).and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
+                if parser.unchecked && opts.overflow_checks {
+                    return Err("ordinary arithmetic may panic with overflow checks enabled".into());
+                }
                 if parser.unchecked {
                     parser.prog.rust.get_mut(&id).unwrap().unchecked = true;
                 }

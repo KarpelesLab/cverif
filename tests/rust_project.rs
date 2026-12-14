@@ -55,3 +55,64 @@ fn unknown_configuration_is_not_silently_disabled() {
         assert!(opts.rust.add_cfg(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn cargo_messages_use_per_crate_features_and_profiles() {
+    use std::{fs, path::Path, process::Command};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-messages");
+    fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("lib.rs");
+    fs::write(
+        &root,
+        CRATE
+            .replace("#![crate_name=\"widget\"]", "")
+            .replace("feature = \"fast\"", "all(feature = \"fast\", device)"),
+    )
+    .unwrap();
+    let profile = r#"{"debug_assertions":false,"overflow_checks":false,"test":false}"#;
+    let path = root.display().to_string().replace('\\', "\\\\");
+    let messages = format!(
+        r#"{{"reason":"compiler-artifact","package_id":"widget","target":{{"kind":["lib"],"name":"my-widget","src_path":"{path}"}},"features":["fast"],"profile":{profile}}}
+{{"reason":"build-script-executed","package_id":"widget","cfgs":["device"]}}
+{{"reason":"build-finished","success":true}}"#
+    );
+    let build = dir.join("build.jsonl");
+    fs::write(&build, &messages).unwrap();
+    let image = dir.join("image.bin");
+    fs::write(&image, [1, 0x30, 0x70, 0x47, 0x70, 0x47]).unwrap();
+    let names = dir.join("image.sym");
+    fs::write(&names, "00001000 T f\n00001004 T _RNvC9my_widget9unchanged\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&image)
+        .args(["--base", "1000", "--symbols"])
+        .arg(&names)
+        .arg("--cargo-messages")
+        .arg(&build)
+        .args(["--cargo-crate", "my_widget"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("2 proved") && text.contains("my_widget::unchanged") && text.contains("Cargo my_widget"),
+        "{text}"
+    );
+    let parse = |text: &str| cverif::rust::project::parse(text, &Default::default(), None);
+    assert!(parse(&messages.replace("\"success\":true", "\"success\":false")).is_err());
+    let other = messages.replace("\"overflow_checks\":false", "\"overflow_checks\":true");
+    assert!(parse(&format!("{messages}\n{other}")).is_err());
+    let mut opts = Options::default();
+    opts.rust_targets = parse(&other).unwrap();
+    fs::write(&root, "#[no_mangle] pub fn checked(x: u32) -> u32 { x + 1 }").unwrap();
+    let p = cverif::c::parse_files(&[root], &opts).unwrap();
+    assert!(
+        p.funcs[0]
+            .unsupported
+            .as_ref()
+            .is_some_and(|s| s.contains("overflow checks"))
+    );
+}

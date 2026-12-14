@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 pub struct Options {
     /// Rust crate name and conditional compilation inputs.
     pub rust: crate::rust::Options,
+    /// Per-crate configuration from Cargo's JSON build messages.
+    pub rust_targets: Vec<crate::rust::project::Target>,
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, String)>,
     /// Macros undefined with `-U` (applied after `defines`).
@@ -1398,7 +1400,12 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = &pre.rust {
-            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src, &opts.rust)
+            let rust = opts
+                .rust_targets
+                .iter()
+                .find(|t| t.path == *path)
+                .map_or(&opts.rust, |t| &t.options);
+            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src, rust)
                 .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
             parse::UnitDecls::default()
         } else {

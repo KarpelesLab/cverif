@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 /// Build inputs for a Rust crate. Unspecified flags are unknown by default.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
     /// The build's `--crate-name`, overriding the source file stem.
@@ -13,6 +13,9 @@ pub struct Options {
     pub cfg: BTreeSet<String>,
     /// The supplied predicates describe all enabled configuration options.
     pub complete: bool,
+    /// Ordinary integer arithmetic is checked for overflow by the build.
+    pub overflow_checks: bool,
+    pub(crate) cargo: bool,
 }
 
 impl Options {
@@ -31,7 +34,7 @@ impl Options {
         if self.cfg.contains(key) {
             return Some(true);
         }
-        if self.complete {
+        if self.complete || self.cargo && (key.starts_with("feature=") || matches!(key, "test" | "debug_assertions")) {
             return Some(false);
         }
         // These properties hold for every target supported by cverif.

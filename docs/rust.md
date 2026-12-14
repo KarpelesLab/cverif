@@ -46,6 +46,25 @@ C preprocessor flags and compilation database entries apply to C. Supply the
 Rust files as source arguments. Give the build's crate name with
 `--crate-name` when it differs from the file stem.
 
+## Cargo builds
+
+Capture the build messages for the firmware you are checking. For example,
+a package that produces a Thumb executable named `sensor` can use
+
+```sh
+cargo build --release --target thumbv7em-none-eabi --message-format=json > build.jsonl
+cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl
+```
+
+cverif reads each crate root using its build name, enabled features,
+build-script `cfg` settings, debug assertions, test mode and overflow
+profile. Select a single crate with `--cargo-crate sensor` to exclude
+other targets, such as host build dependencies. Procedural macro and
+build-script targets themselves are skipped. Supply the original files
+at the paths recorded by Cargo. The messages do not contain all rustc
+flags. Give extra conditions as described below. A profile with overflow
+checks enabled leaves potentially panicking ordinary arithmetic unsupported.
+
 ## Conditional compilation
 
 For item attributes `cfg` and `cfg_attr`, give the predicates enabled when
@@ -133,7 +152,7 @@ requirements.
   including mixed-language calls. Rust references, slices, aggregates,
   volatile operations and atomics are outside this subset.
 - There is no module loading, macro expansion, trait resolution, generic
-  instantiation or Cargo feature selection. Unsupported bodies with known
+  instantiation. Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are

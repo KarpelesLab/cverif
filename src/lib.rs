@@ -14,6 +14,7 @@ pub(crate) mod fxhash;
 pub mod hardfp;
 pub mod image;
 pub mod inputs;
+mod json;
 pub mod library;
 pub mod lines;
 pub(crate) mod ranges;

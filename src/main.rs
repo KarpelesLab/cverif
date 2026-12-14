@@ -206,6 +206,9 @@ OPTIONS:
                            name the build gave the compiler (a compilation database's file,
                            else the file's compile unit in the debug information, with the
                            prefix maps the build recorded), else the name given to cverif
+    --cargo-messages <FILE> Rust crate roots, features, build-script flags and profiles from
+                           cargo build --message-format=json
+    --cargo-crate <NAME>   Use only the named crate from --cargo-messages
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
@@ -350,6 +353,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             .ok_or_else(|| format!("{what} needs a number"))
     };
     let mut mmio_given = false;
+    let mut messages = None;
+    let mut cargo_crate = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -563,6 +568,13 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .forced_includes
                 .push(it.next().ok_or("-include needs a file")?.into()),
+            "--cargo-messages" => {
+                if messages.is_some() {
+                    return Err("expected one --cargo-messages file".into());
+                }
+                messages = Some(it.next().ok_or("--cargo-messages needs a file")?);
+            }
+            "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
             "--rust-cfg" => {
@@ -623,6 +635,24 @@ fn parse_args() -> Result<Option<Args>, String> {
     a.opts.no_snan = a.assume.no_snan;
     if a.compare && !a.compile_commands.is_empty() {
         return Err("--compile-commands is not supported with --compare".into());
+    }
+    if let Some(path) = messages {
+        if pos.len() < if a.compare { 2 } else { 1 } {
+            return Err("expected binary before Cargo inputs".into());
+        }
+        if a.copts.rust.crate_name.is_some() {
+            return Err("Cargo sets the crate name. Select a crate with --cargo-crate".into());
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        a.copts.rust_targets = cverif::rust::project::parse(&text, &a.copts.rust, cargo_crate.as_deref())
+            .map_err(|e| format!("{path}: {e}"))?;
+        for target in &a.copts.rust_targets {
+            if !pos.contains(&target.path) {
+                pos.push(target.path.clone());
+            }
+        }
+    } else if cargo_crate.is_some() {
+        return Err("--cargo-crate requires --cargo-messages".into());
     }
     if a.compare {
         if pos.len() < 2 {
@@ -922,12 +952,26 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             .source_assumptions
             .push(("Rust cfg".into(), format!("{how} [{cfg}]")));
     }
+    for target in &copts.rust_targets {
+        let opts = &target.options;
+        let name = opts.crate_name.as_deref().unwrap_or_default();
+        let flags = opts.cfg.iter().cloned().collect::<Vec<_>>().join(", ");
+        let checks = if opts.overflow_checks { "on" } else { "off" };
+        report.source_assumptions.push((
+            format!("Cargo {name}"),
+            format!("{} with cfg [{flags}], overflow-checks={checks}", target.path.display()),
+        ));
+    }
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)
     let mut read_as = if rust_units == 0 {
         copts.target_read_as().describe()
     } else {
-        let mut description = "Rust (32-bit Thumb, -C overflow-checks=off for ordinary arithmetic)".to_string();
+        let mut description = if copts.rust_targets.is_empty() {
+            "Rust (32-bit Thumb, -C overflow-checks=off for ordinary arithmetic)".to_string()
+        } else {
+            "Rust (32-bit Thumb, per-crate Cargo settings)".to_string()
+        };
         if !rust_only {
             description.push_str(", C as ");
             description.push_str(&copts.target_read_as().describe());
