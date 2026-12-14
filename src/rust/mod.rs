@@ -242,7 +242,7 @@ impl<'s> Tokens<'_, 's> {
         let ty = if self.peek() == "[" {
             let mut array = self.group("[")?;
             let elem = array.scalar_type(names, module)?;
-            if !prog.is_scalar(elem) {
+            if !prog.is_scalar(elem) && !wide::is_wide(prog, elem) {
                 return Err("expected scalar array elements".into());
             }
             if borrow && array.t.is_empty() {

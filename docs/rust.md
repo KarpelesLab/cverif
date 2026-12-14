@@ -428,7 +428,9 @@ requirements.
   order. A result uses a private, 8-byte aligned 16-byte buffer passed
   in `r0`. This convention is an explicit assumption. References and
   aligned raw pointer reads and writes use the same 16-byte layout,
-  including in compound assignments. Passing a 128-bit integer by value
+  including in compound assignments. Arrays and slices of these types
+  support indexing and bounded copy, swap, fill and reverse operations.
+  Passing a 128-bit integer by value
   under the C ABI, unaligned or volatile pointer methods, and conversion
   to or from floating point remain unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges

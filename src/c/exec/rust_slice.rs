@@ -41,6 +41,18 @@ fn offset(ctx: &mut Ctx, addr: T, index: T, stride: u32) -> T {
 
 impl CExec<'_> {
     fn swap_elements(&mut self, ctx: &mut Ctx, a: T, b: T, size: u8) {
+        if size == 16 {
+            // Preserve both halves of both inputs before writing either.
+            let ah = ctx.tm.add_const(a, 8);
+            let bh = ctx.tm.add_const(b, 8);
+            let (lo_a, hi_a) = (self.read(ctx, a, 8), self.read(ctx, ah, 8));
+            let (lo_b, hi_b) = (self.read(ctx, b, 8), self.read(ctx, bh, 8));
+            ctx.mem_write(&mut self.mem, a, 8, lo_b);
+            ctx.mem_write(&mut self.mem, ah, 8, hi_b);
+            ctx.mem_write(&mut self.mem, b, 8, lo_a);
+            ctx.mem_write(&mut self.mem, bh, 8, hi_a);
+            return;
+        }
         let (va, vb) = (self.read(ctx, a, size), self.read(ctx, b, size));
         ctx.mem_write(&mut self.mem, a, size, vb);
         ctx.mem_write(&mut self.mem, b, size, va);
@@ -58,7 +70,7 @@ impl CExec<'_> {
         let Some(elem) = args.first().and_then(|a| p.pointee(a.ty)) else {
             return self.unsupported("expected Rust slice elements", e);
         };
-        let Some(stride @ (1 | 2 | 4 | 8)) = p.size_of(elem) else {
+        let Some(stride @ (1 | 2 | 4 | 8 | 16)) = p.size_of(elem) else {
             return self.unsupported("unknown Rust slice element size", e);
         };
         let &[(base, _), (len, _), ref rest @ ..] = values else {
@@ -141,7 +153,19 @@ impl CExec<'_> {
                     self.swap_elements(ctx, a, b, size);
                 }
             }
-            ("fill" | "write_bytes", &[(value, _)]) => {
+            ("fill", &[(lo, _), (mid, _), (top, _)]) if stride == 16 => {
+                // event_arg snapshots an aligned 16-byte record as one
+                // doubleword and two words before any destination write.
+                let bytes = byte_count(ctx, len, stride)?;
+                let hi = ctx.tm.concat(top, mid);
+                for i in (0..bytes).step_by(16) {
+                    let a = ctx.tm.add_const(base, u64::from(i));
+                    let b = ctx.tm.add_const(a, 8);
+                    ctx.mem_write(&mut self.mem, a, 8, lo);
+                    ctx.mem_write(&mut self.mem, b, 8, hi);
+                }
+            }
+            ("fill" | "write_bytes", &[(value, _)]) if stride <= 8 || method == "write_bytes" => {
                 let bytes = byte_count(ctx, len, stride)?;
                 if method == "write_bytes" || stride == 1 || ctx.tm.as_const(value) == Some(0) {
                     let byte = ctx.tm.trunc(value, 8);

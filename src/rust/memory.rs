@@ -288,7 +288,7 @@ impl<'a> Parser<'_, 'a> {
         repeat: Option<u32>,
     ) -> Result<Expr> {
         let n = repeat.unwrap_or(values.len() as u32);
-        if !self.prog.is_arith(elem) {
+        if !self.prog.is_arith(elem) && !wide::is_wide(self.prog, elem) {
             return Err("unsupported Rust array element type".into());
         }
         let stride = self.prog.size_of(elem).unwrap();
@@ -612,7 +612,7 @@ impl<'a> Parser<'_, 'a> {
     /// A fieldless enum can have a user-written Clone implementation even
     /// when its representation is an integer and it also implements Copy.
     pub(super) fn check_clone(&self, ty: TypeId) -> Result<()> {
-        if self.prog.rust_enums.contains_key(&ty) || !self.prog.is_arith(ty) {
+        if self.prog.rust_enums.contains_key(&ty) || !(self.prog.is_arith(ty) || wide::is_wide(self.prog, ty)) {
             return Err("unsupported user-defined Clone".into());
         }
         Ok(())

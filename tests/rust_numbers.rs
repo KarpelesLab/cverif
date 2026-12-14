@@ -2358,3 +2358,41 @@ fn rustc_int128_addresses_and_layout() {
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
 }
+
+#[test]
+fn rustc_int128_arrays_and_slices() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn safe(a:&[u128])->u128 {
+            if a.len() >= 2 { a[1] } else { 17u128 }
+        }
+        #[unsafe(no_mangle)] pub fn flip(a:&mut [u128;2]) { a.reverse(); }
+        #[unsafe(no_mangle)] pub fn fill(a:&mut [i128;2], x:i128) { a.fill(x); }
+        #[unsafe(no_mangle)] pub fn copy(a:&mut [i128;3]) { a.copy_within(0..1,1); }
+        #[unsafe(no_mangle)] pub fn from_be(x:&u128)->u128 { x.to_be() }
+        #[unsafe(no_mangle)] pub fn by_value(x:[u128;2])->u128 { x[0]^x[1] }
+        #[unsafe(no_mangle)] pub fn repeat(x:u128)->[u128;2] { [x;2] }
+        #[unsafe(no_mangle)] pub fn reset(x:&mut [u128]) {
+            if x.len() > 2 { x[2] ^= 1u128 << 126; }
+        }
+    "#;
+    let Some(image) = compile("int128-slice", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    let changed = src
+        .replace("a[1]", "a[0]")
+        .replace("a.reverse()", "a.swap(1,1)")
+        .replace("a.fill(x)", "a.fill(x^1)")
+        .replace("0..1,1", "0..1,0")
+        .replace("x.to_be()", "x.to_le()")
+        .replace("x[0]^x[1]", "x[0]|x[1]")
+        .replace("[x;2]", "[x^1;2]")
+        .replace("<< 126", "<< 125");
+    let r = check(&image, &changed);
+    for f in &r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+    let unsafe_index = check(&image, &src.replace("a.len() >= 2", "a.len() >= 1"));
+    let f = unsafe_index.funcs.iter().find(|f| f.name == "safe").unwrap();
+    assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+}

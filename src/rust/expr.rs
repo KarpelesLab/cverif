@@ -583,7 +583,7 @@ impl<'a> Parser<'_, 'a> {
             return self.char_method(a, owner, name, args, depth);
         }
         let (a, ty) = if owner != ty {
-            if !integer(owner) && !float(owner) {
+            if !integer(owner) && !float(owner) && !self.names.types.is_wide(owner) {
                 return Err(format!("unsupported reference method '{name}'"));
             }
             // A trait on &T or &mut T takes precedence over a numeric
