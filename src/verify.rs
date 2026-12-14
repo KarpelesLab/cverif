@@ -530,8 +530,7 @@ struct Job<'a> {
     /// `entered_past`).
     entered_past: std::sync::Arc<Vec<bool>>,
     inline_at: Option<CallSite>,
-    /// Calls are compared as events wherever possible, instead of following every callee.
-    modular: bool,
+    calls: CallMode,
     /// The solver's answers are certified (`Options::certify`).
     certify: bool,
     /// Functions may be cut where their paths join (`Options::joins`, without merging).
@@ -807,7 +806,7 @@ impl Job<'_> {
         // An attempt that is not to be retried has no culprit: its failures are the result.
         // (Without this an attempt with callees the linker may replace, run to its end,
         // stopped at the first failure and was read as having proved the function.)
-        if !self.modular {
+        if self.calls != CallMode::Retry {
             return None;
         }
         if let Some(f) = self.stray.get() {
@@ -4061,7 +4060,7 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             match_value(ctx, job, cx, esc, ev, (expect, got), &what)
         };
         if matches!(checked, Err(Stop::Mismatch(..)))
-            && job.modular
+            && job.calls == CallMode::Retry
             && let Some(fid) = argument_culprit(ctx, job, &cx.events[..k], expect, got)
         {
             job.stray.set(Some(fid));
@@ -4159,7 +4158,7 @@ fn match_memory(
             let what = format!("local {name} (offset {off}) at {}", call_desc(ev, k));
             let checked = match_value(ctx, job, cx, esc, ev, (v, bv), &what);
             if let Err(Stop::Mismatch(why, _)) = &checked
-                && job.modular
+                && job.calls == CallMode::Retry
                 && let Some(fid) = argument_culprit(ctx, job, &cx.events[..k], v, bv)
             {
                 // The earlier helper may have left the field alone. In a
@@ -6555,7 +6554,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();
     cx.inline_at = job.inline_at;
-    cx.modular = job.modular;
+    cx.modular = job.calls != CallMode::Follow;
     // (Where a followed function may end in the stack protector's check: see `protector_abort`.)
     cx.note_returns = ctx.stack_guard.is_some();
     *job.trace.borrow_mut() = (Vec::new(), 0);
@@ -6668,7 +6667,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         Err(e) => return Err(e),
     };
     crate::explain::report::note_source(&cx, ret, halted);
-    if job.modular {
+    if job.calls != CallMode::Follow {
         *job.targets.borrow_mut() = cx.indirect.clone();
         // Note a dependency on an optional call or a particular copy of a function when
         // the binary's call is matched.
@@ -6751,7 +6750,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // Code the compiler factored out of several functions (machine outliner) has
                 // no counterpart in the source: follow it like any other part of the caller.
                 // The same goes for code that discovery found and nothing names.
-                if job.modular && crate::discover::is_anonymous(&s.name) && UNIFIED.with(|u| u.borrow().is_some()) {
+                if job.calls != CallMode::Follow
+                    && crate::discover::is_anonymous(&s.name)
+                    && UNIFIED.with(|u| u.borrow().is_some())
+                {
                     // Discovery: which function of the source this is, is what is being found out.
                     return Callee::External(format!("?{addr:08x}"));
                 }
@@ -6841,7 +6843,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     }
     m.targets = job.env.targets.iter().map(|t| t.0).collect();
     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
-    m.modular = job.modular;
+    m.modular = job.calls != CallMode::Follow;
     m.vol = cx.volatile.clone();
     m.mmio = job.mmio.to_vec();
     m.plain = cx.plain_accesses(ctx);
@@ -9562,14 +9564,18 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     // what can be proved, never whether a proof holds.
     let mut spent: Effort = (0, 0, 0, 0);
     for _ in 0..MODULAR_RETRIES {
-        let modular = opaque.iter().any(|&b| b);
+        let calls = if opaque.iter().any(|&b| b) {
+            CallMode::Retry
+        } else {
+            CallMode::Follow
+        };
         let (o2, culprit) = verify_attempt(
             prog,
             image,
             env,
             fid,
             opts,
-            (std::sync::Arc::new(opaque.clone()), modular, None),
+            (std::sync::Arc::new(opaque.clone()), calls, None),
             true,
         );
         if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -9697,14 +9703,14 @@ fn verify_following_once(
                 env,
                 fid,
                 opts,
-                (std::sync::Arc::new(lib), true, None),
+                (std::sync::Arc::new(lib), CallMode::Retry, None),
                 false,
             );
             if culprit.is_none() {
                 return o;
             }
         }
-        return verify_attempt(prog, image, env, fid, opts, (none, false, None), false).0;
+        return verify_attempt(prog, image, env, fid, opts, (none, CallMode::Follow, None), false).0;
     }
     let start = Instant::now();
     let mut opaque = env.callable.clone();
@@ -9787,7 +9793,7 @@ fn verify_following_once(
                 env,
                 fid,
                 opts,
-                (std::sync::Arc::new(opaque), false, None),
+                (std::sync::Arc::new(opaque), CallMode::Finish, None),
                 false,
             )
             .0
@@ -9811,7 +9817,7 @@ fn verify_following_once(
             env,
             fid,
             opts,
-            (std::sync::Arc::new(opaque.clone()), true, None),
+            (std::sync::Arc::new(opaque.clone()), CallMode::Retry, None),
             false,
         );
         let Some(c) = culprit else {
@@ -9858,7 +9864,7 @@ fn verify_following_once(
                 env,
                 fid,
                 opts,
-                (std::sync::Arc::new(opaque), false, None),
+                (std::sync::Arc::new(opaque), CallMode::Finish, None),
                 false,
             )
             .0;
@@ -9887,7 +9893,7 @@ fn verify_following_once(
                 env,
                 fid,
                 opts,
-                (std::sync::Arc::new(opaque.clone()), true, Some((f, loc))),
+                (std::sync::Arc::new(opaque.clone()), CallMode::Retry, Some((f, loc))),
                 false,
             );
             if culprit.is_none() && trial.report.status == Status::Proved {
@@ -9920,7 +9926,7 @@ fn verify_following_once(
     } else {
         opts
     };
-    let o = verify_attempt(prog, image, env, fid, opts, (none, false, None), false).0;
+    let o = verify_attempt(prog, image, env, fid, opts, (none, CallMode::Follow, None), false).0;
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(
             "following every callee {}{}: {} work {} first {:?}",
@@ -10124,6 +10130,20 @@ fn unused_result(env: &CEnv, image: &Image, f: u32) -> bool {
 
 type CallSite = (u32, crate::c::lex::Loc);
 
+/// Finishing an interrupted modular attempt must keep comparing indirect
+/// calls as events on both sides. Enumerating all targets on that last pass
+/// can enter a callback whose helpers are still opaque while its binary
+/// has inlined them, spuriously reporting a missing call (#138).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallMode {
+    /// Stop early if a callee should be followed instead.
+    Retry,
+    /// Keep the same modular call policy, exploring to a verdict.
+    Finish,
+    /// Follow the callees, including possible targets of function pointers.
+    Follow,
+}
+
 /// One attempt with the given set of opaque callees.  Also returns the callee to follow
 /// instead when the attempt failed in a way that treating it as an event could explain.
 fn verify_attempt(
@@ -10132,7 +10152,7 @@ fn verify_attempt(
     env: &CEnv,
     fid: u32,
     opts: &Options,
-    (opaque, modular, inline_at): (std::sync::Arc<Vec<bool>>, bool, Option<CallSite>),
+    (opaque, calls, inline_at): (std::sync::Arc<Vec<bool>>, CallMode, Option<CallSite>),
     self_model: bool,
 ) -> (FuncOutcome, Option<u32>) {
     let f = &prog.funcs[fid as usize];
@@ -10596,7 +10616,7 @@ fn verify_attempt(
         inline_at,
         entered_past: std::sync::Arc::new(entered_past(prog, image, env, fid, sym.addr, &opaque)),
         opaque,
-        modular,
+        calls,
         certify: opts.certify,
         joins: opts.joins && !opts.merge,
         trace: Default::default(),
@@ -10907,7 +10927,7 @@ fn verify_attempt(
             }
             marks.push(("induction".into(), ctx.work()));
             ctx.prof_enter(|| "induction".into());
-            job.watch.set(job.modular);
+            job.watch.set(job.calls == CallMode::Retry);
             let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), &mut join_retry);
             job.watch.set(false);
             ctx.abandon = false;
@@ -15915,6 +15935,33 @@ mod tests {
             timing: true,
             ..routine
         }));
+    }
+
+    #[test]
+    fn signed_and_unsigned_quotients_need_the_same_nonnegative_dividend() {
+        use super::{Ctx, Limits, same_nonnegative_quotient};
+
+        let mut ctx = Ctx::new(Limits::default());
+        let x = ctx.tm.sym("x", 32);
+        let y = ctx.tm.sym("y", 32);
+        let k = ctx.tm.konst(32, 1000);
+        let source = ctx.tm.sdiv(x, k);
+        let binary = ctx.tm.udiv(x, k);
+        let other = ctx.tm.udiv(y, k);
+        let d = ctx.tm.konst(32, 500);
+        let changed = ctx.tm.udiv(x, d);
+
+        assert!(!same_nonnegative_quotient(&mut ctx, source, binary));
+        let zero = ctx.tm.konst(32, 0);
+        let negative = ctx.tm.slt(x, zero);
+        let nonnegative = ctx.tm.not(negative);
+        ctx.assume(nonnegative).unwrap();
+        assert!(same_nonnegative_quotient(&mut ctx, source, binary));
+        assert!(!same_nonnegative_quotient(&mut ctx, source, other));
+        assert!(!same_nonnegative_quotient(&mut ctx, source, changed));
+        let same = ctx.tm.eq(x, y);
+        ctx.assume(same).unwrap();
+        assert!(same_nonnegative_quotient(&mut ctx, source, other));
     }
 
     #[test]

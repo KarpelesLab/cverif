@@ -5973,6 +5973,43 @@ fn rounded_argument_of_a_sibling_call() {
     }
 }
 
+/// A final modular attempt keeps unknown function pointers as calls. The
+/// protection options are unknown without -g, but a wrong argument to the
+/// callback still differs on a path where the guard is unchanged (#138).
+#[test]
+fn final_attempt_preserves_an_indirect_sibling_call() {
+    let cc = &GCC_M4;
+    if !have(cc) {
+        return;
+    }
+    let src = corpus("callback_retry.c");
+    for (debug, changed) in [("-g0", false), ("-g", false), ("-g0", true)] {
+        let flags = [
+            "-Os",
+            "-fstack-protector-all",
+            debug,
+            if changed { "-DMUTANT=1" } else { "-DMUTANT=0" },
+        ];
+        let r = check(&build_as(cc, &src, &flags, false), &src);
+        let status = &func(&r, "relay").status;
+        if changed {
+            assert!(
+                matches!(status, Status::Mismatch(m) if m.contains("argument 1")),
+                "{}",
+                describe(&r)
+            );
+        } else if debug == "-g0" {
+            assert!(
+                matches!(status, Status::Inconclusive(m) if m.contains("stack protector")),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert_eq!(*status, Status::Proved, "{}", describe(&r));
+        }
+    }
+}
+
 /// cverif issue #138: GCC makes the stack protector's check before a sibling call that ends
 /// the function (`b memset` in Trezor's touch_deinit, `bx r3` in ui_progress): the function's
 /// frame is released there, and the callee runs after the function's exit point.  Where a
