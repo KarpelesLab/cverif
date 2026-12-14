@@ -5801,6 +5801,39 @@ fn stack_protector_in_a_piece() {
     }
 }
 
+/// Issue #153: an asm memory clobber may change the guard. The handler in the
+/// nested callee sees memory before the inlined wrapper stores the result.
+#[test]
+fn stack_protector_at_nested_returns() {
+    for cc in [&GCC_M4, &GCC_M3] {
+        if !have(cc) {
+            continue;
+        }
+        let src = corpus("protector_nested.c");
+        let flags = ["-Os", "-fstack-protector-all", "-g"];
+        let r = check(&build(cc, &src, &flags), &src);
+        assert_eq!(func(&r, "outer").status, Status::Proved, "{}", describe(&r));
+
+        // Neither return permits an unrelated store just before the handler.
+        let bad = build_edited(cc, &src, &flags, |text| {
+            in_function(text, "invoke", |f| {
+                replace_nth(
+                    f,
+                    "\tbl\t__stack_chk_fail\n",
+                    "\tmovs\tr1, #7\n\tldr\tr2, =count\n\tstr\tr1, [r2]\n\tbl\t__stack_chk_fail\n",
+                    0,
+                )
+            })
+        });
+        let r = check(&bad, &src);
+        assert!(
+            matches!(func(&r, "outer").status, Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
 /// The lines of the canary check of `f` (split in lines): from the load of the guard's
 /// address (`ldr r3, .L..`) to the label the check's branch over `bl __stack_chk_fail`
 /// goes to, both included.

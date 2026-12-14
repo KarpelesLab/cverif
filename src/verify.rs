@@ -11991,39 +11991,7 @@ fn returned_abort(
     guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
     differs: &dyn Fn(&mut Ctx, T, T) -> T,
 ) -> R<Option<usize>> {
-    let mut found = None;
-    for r in (cx.returns.iter().rev()).filter(|r| r.event == k && r.volatile == m.vol_pos) {
-        let protector = protector(job.prog, job.image, r.fid);
-        if protector == Protector::Off {
-            continue;
-        }
-        let entry = guard_in(ctx, &r.entry.0, r.entry.1);
-        let now = guard_in(ctx, &r.writes, r.epoch);
-        let mut changed = differs(ctx, entry, now);
-        for ev in &cx.events[r.entered..r.event] {
-            let v = guard_in(ctx, &ev.writes, ev.epoch);
-            let ne = differs(ctx, entry, v);
-            changed = ctx.tm.or(changed, ne);
-        }
-        if ctx.implied(changed) {
-            found = Some((r, protector));
-            break;
-        }
-    }
-    let Some((r, protector)) = found else {
-        return Ok(None);
-    };
-    compare_world(
-        ctx,
-        job,
-        &r.writes,
-        r.epoch,
-        &r.exposed,
-        m,
-        "memory at the call of __stack_chk_fail",
-        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-    )?;
-    protector_handler(job, protector, cx, name)
+    followed_abort(ctx, job, cx, m, k, name, guard_in, differs, false)
 }
 
 /// The binary calls the stack protector's handler `name` at event `k` of the source, before
@@ -12075,45 +12043,72 @@ fn followed_tail_abort(
     guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
     differs: &dyn Fn(&mut Ctx, T, T) -> T,
 ) -> R<Option<usize>> {
-    let mut found = None;
+    followed_abort(ctx, job, cx, m, k, name, guard_in, differs, true)
+}
+
+/// Check each eligible return, or each point just before a sibling call. Several
+/// followed functions can finish with the same call and volatile counts, but
+/// different memory. In particular an inlined wrapper may store a result after
+/// the nested callee's check (issue #153). Keep the first difference if none fit.
+#[allow(clippy::too_many_arguments)]
+fn followed_abort(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    k: usize,
+    name: &str,
+    guard_in: &dyn Fn(&mut Ctx, &[crate::sym::Write], u32) -> T,
+    differs: &dyn Fn(&mut Ctx, T, T) -> T,
+    tail: bool,
+) -> R<Option<usize>> {
+    let mut first = None;
     for r in cx.returns.iter().rev() {
-        let Some(t) = &r.tail else {
-            continue;
+        let (writes, epoch, exposed) = if tail {
+            let Some(t) = &r.tail else { continue };
+            if t.event != k || t.volatile != m.vol_pos || k < r.entered || k > r.event {
+                continue;
+            }
+            (&t.writes, t.epoch, &t.exposed)
+        } else {
+            if r.event != k || r.volatile != m.vol_pos {
+                continue;
+            }
+            (&r.writes, r.epoch, &r.exposed)
         };
-        if t.event != k || t.volatile != m.vol_pos || t.event < r.entered || t.event > r.event {
-            continue;
-        }
         let protector = protector(job.prog, job.image, r.fid);
         if protector == Protector::Off {
             continue;
         }
         let entry = guard_in(ctx, &r.entry.0, r.entry.1);
-        let before = guard_in(ctx, &t.writes, t.epoch);
-        let mut changed = differs(ctx, entry, before);
+        let now = guard_in(ctx, writes, epoch);
+        let mut changed = differs(ctx, entry, now);
         for ev in &cx.events[r.entered..k] {
             let v = guard_in(ctx, &ev.writes, ev.epoch);
             let ne = differs(ctx, entry, v);
             changed = ctx.tm.or(changed, ne);
         }
-        if ctx.implied(changed) {
-            found = Some((t, protector));
-            break;
+        if !ctx.implied(changed) {
+            continue;
+        }
+        match compare_world(
+            ctx,
+            job,
+            writes,
+            epoch,
+            exposed,
+            m,
+            "memory at the call of __stack_chk_fail",
+            &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+        ) {
+            Ok(()) => return protector_handler(job, protector, cx, name),
+            Err(e @ Stop::Mismatch(..)) => {
+                first.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
         }
     }
-    let Some((t, protector)) = found else {
-        return Ok(None);
-    };
-    compare_world(
-        ctx,
-        job,
-        &t.writes,
-        t.epoch,
-        &t.exposed,
-        m,
-        "memory at the call of __stack_chk_fail",
-        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-    )?;
-    protector_handler(job, protector, cx, name)
+    first.map_or(Ok(None), Err)
 }
 
 /// The end of `protector_abort` and `returned_abort`, where the guard changed while a
