@@ -202,3 +202,57 @@ pub(super) fn owners<'a>(
     }
     Ok(owners)
 }
+
+impl<'a> Parser<'_, 'a> {
+    /// A type annotation or callee parameter fixes the owner of a whole
+    /// constructor expression. Do not propagate that type through a later
+    /// operator, method, field projection, or cast.
+    pub(super) fn contextual_record(
+        &mut self,
+        src: &mut Cursor<'a>,
+        expected: TypeId,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        if self.names.types.instances.is_empty() {
+            return Ok(None);
+        }
+        let mut probe = *src;
+        let borrowed = probe.eat("&");
+        let ty = if borrowed && memory::is_ref(self.prog, expected) {
+            probe.eat("mut");
+            self.prog.pointee(expected).unwrap()
+        } else {
+            expected
+        };
+        if !self.names.types.is_struct(ty) {
+            return Ok(None);
+        }
+        let Ok(first) = probe.ident() else { return Ok(None) };
+        let mut name = first.to_owned();
+        while probe.eat("::") {
+            let Ok(part) = probe.ident() else { return Ok(None) };
+            name = modules::join(&name, part);
+        }
+        if !matches!(probe.peek(), "(" | "{") {
+            return Ok(None);
+        }
+        let path = self.names.resolve(self.module, &name)?;
+        if !self
+            .names
+            .types
+            .instances
+            .get(&path)
+            .is_some_and(|owners| owners.iter().any(|&(_, t)| t == ty))
+        {
+            return Ok(None);
+        }
+        let mut fields = probe;
+        probe.group(probe.peek())?;
+        if !matches!(probe.peek(), "" | "," | ";") {
+            return Ok(None);
+        }
+        let value = self.construct(src.loc(), ty, &mut fields, depth)?;
+        *src = fields;
+        Ok(Some(if borrowed { self.borrow(value)? } else { value }))
+    }
+}

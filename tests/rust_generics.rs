@@ -338,3 +338,41 @@ fn local_trait_implementation_binds_the_generic_owner() {
     let competing = format!("{src} impl<T: Custom> Value<T> {{ fn extra(&self)->u32 {{ self.n.rotate_left(1) }} }}");
     assert!(matches!(check(&competing, code), Status::Unsupported(_)));
 }
+
+#[test]
+fn annotations_and_parameters_determine_an_omitted_record_argument() {
+    let src = r#"
+        mod model { #[repr(C)] pub struct Item<T>(pub T); }
+        use model::Item;
+        impl<T> Item<T> { fn identity(n:T)->T { n } }
+        impl Item<u32> { fn add(&self)->u32 { self.0.wrapping_add(1) } }
+        impl Item<usize> { fn add(&self)->usize { self.0.wrapping_add(2) } }
+        fn value(a:&Item<u32>)->u32 { a.add() }
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 {
+            let first: Item<usize> = model::Item(x as usize);
+            let cb:fn(u32)->u32 = Item::<u32>::identity;
+            value(&Item(cb(first.add() as u32)))
+        }
+    "#;
+    let img = Image::from_raw(
+        &[3, 0x30, 0x70, 0x47, 0x70, 0x47],
+        0x1000,
+        "00001000 T f\n00001004 T _RNvMC3appINtNtB2_5model4ItemmE8identityB2_\n",
+    )
+    .unwrap();
+    let run = |source: &str| {
+        let p = cverif::rust::parse_text("app.rs", source).unwrap();
+        verify(&p, &img, &Default::default())
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    assert_eq!(run(src), Status::Proved);
+    let changed = src.replace("wrapping_add(2)", "wrapping_add(4)");
+    let status = run(&changed);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    let unknown = src.replace("let first: Item<usize>", "let first");
+    assert!(matches!(run(&unknown), Status::Unsupported(_)));
+}

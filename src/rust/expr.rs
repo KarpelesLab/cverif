@@ -806,6 +806,9 @@ impl<'a> Parser<'_, 'a> {
                             let owner = impls::concrete_path(c, self.names, self.module, &path)?;
                             if c.eat("::") {
                                 let method = modules::join(&owner, c.ident()?);
+                                if c.peek() != "(" {
+                                    return self.function_item(loc, &method);
+                                }
                                 return self.direct_call(loc, &method, None, c.group("(")?, depth);
                             }
                             let ty = *self
@@ -949,6 +952,10 @@ impl<'a> Parser<'_, 'a> {
             && let Some((elem, _)) = want.and_then(|t| super::memory::fixed(self.prog, t))
         {
             self.array_literal(c, Some(elem), 0)?
+        } else if let Some(ty) = want
+            && let Some(value) = self.contextual_record(c, ty, 0)?
+        {
+            value
         } else {
             self.parse_expr(c, 1, 0)?
         };
