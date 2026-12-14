@@ -86,7 +86,9 @@ dependencies by package ID and uses Cargo's resolved names, including
 renames and inherited workspace dependencies. Calls can use direct paths,
 `use` aliases and re-exports of ordinary functions. The report lists the
 source root chosen for each dependency. Multiple versions of a selected
-library with the same crate name are ambiguous and rejected.
+library with the same crate name are ambiguous unless one provides the
+code and the others only re-export a same-named Cargo dependency. A
+direct `--cargo-crate` selection must still name an unambiguous version.
 
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of

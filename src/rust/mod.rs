@@ -1168,6 +1168,17 @@ pub(crate) fn parse_unit(
         }
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    if opts.reexport_only
+        && krate.decls.iter().any(|d| {
+            let mut head = d.head;
+            !head.eat("extern") || !head.eat("crate") || d.body.is_some()
+        })
+    {
+        return Err(format!(
+            "ambiguous Cargo library '{}' contains declarations beyond re-exports",
+            krate.name
+        ));
+    }
     let exports = krate.names.finish_imports()?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());

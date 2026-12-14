@@ -185,6 +185,26 @@ pub(super) fn resolve(
             return Err(format!("ambiguous Cargo manifest for {}", item.package));
         }
     }
+    // A compatibility crate can re-export a newer version with the
+    // same library name (e.g. nb 0.1 forwards to nb 1). Only one package
+    // may contribute code for that name. Verify each forwarding crate's
+    // actual declarations after cfg selection and macro expansion.
+    let mut forwarding = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    let mut conflicts = BTreeSet::new();
+    for item in libraries.values().filter(|a| ambiguous.contains(a.name())) {
+        if graph
+            .as_ref()
+            .and_then(|g| g.get(&item.package))
+            .and_then(|deps| deps.get(item.name()))
+            .and_then(|dep| libraries.get(dep.as_str()))
+            .is_some_and(|dep| dep.name() == item.name() && dep.package != item.package)
+        {
+            forwarding.insert(&item.package);
+        } else if !providers.insert(item.name()) {
+            conflicts.insert(item.name());
+        }
+    }
     let mut pending: Vec<_> = artifacts
         .values()
         .filter(|a| only.is_none_or(|name| a.name() == name))
@@ -197,7 +217,9 @@ pub(super) fn resolve(
         if selected.contains_key(&item.target.path) {
             continue;
         }
-        if item.library && ambiguous.contains(item.name()) {
+        if item.library
+            && (conflicts.contains(item.name()) || only == Some(item.name()) && ambiguous.contains(item.name()))
+        {
             return Err(format!(
                 "ambiguous Cargo library '{}' from multiple packages",
                 item.name()
@@ -217,6 +239,7 @@ pub(super) fn resolve(
             insert(&mut edges, lib.name(), &item.package)?;
         }
         let mut target = item.target.clone();
+        target.options.reexport_only = forwarding.contains(&item.package);
         for (name, package) in edges {
             if let Some(&lib) = libraries.get(package.as_str()) {
                 target.options.dependencies.insert(name, lib.target.path.clone());
