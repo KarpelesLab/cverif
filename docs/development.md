@@ -195,3 +195,10 @@ It requires a proof for a selected function, changes its implementation
 in a temporary copy, recompiles and requires a mismatch against the
 original source. Other functions can be unsupported, bounded or
 unmatched. The totals depend on rustc and the code it emits.
+
+Add `--panic-abort` to check the same objects with the
+[`--rust-panic-abort` assumptions](rust.md). The script explicitly
+compiles with `panic=abort` in both runs. In this mode it also adds a
+stricter length check to the big-endian `read_u32` in each byteorder
+crate. A four-byte buffer then panics even though the original function
+returns normally. The changed code must produce a mismatch.

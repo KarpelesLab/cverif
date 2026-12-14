@@ -41,21 +41,30 @@ CASES = {
 }
 
 
-def check_crate(binary, root, work, cfg):
+def check_crate(binary, root, work, cfg, panic_abort):
     package = tomllib.loads((root / "Cargo.toml").read_text())["package"]
     key = f"{package['name']}-{package['version']}"
     if key not in CASES:
         raise SystemExit(f"no test case for {key}")
     name = package["name"].replace("-", "_")
-    function, file, before, after = CASES[key]
-    selected = f"{name}::{function}"
+    mutations = [CASES[key]]
+    if panic_abort and name in ("byteorder", "byteorder_lite"):
+        # Rejecting a four-byte input changes only the panic boundary.
+        read = "u32::from_be_bytes(buf[..4].try_into().unwrap())"
+        mutations.append((
+            "<BigEndian as ByteOrder>::read_u32", "lib.rs", read,
+            f"assert!(buf.len() > 4); {read}",
+        ))
     original = root / "src"
     changed = work / key / "src"
     shutil.copytree(original, changed)
-    source = (changed / file).read_text()
-    if source.count(before) != 1:
-        raise SystemExit(f"{key} expected one mutation site in {file}")
-    (changed / file).write_text(source.replace(before, after))
+    selected = []
+    for function, file, before, after in mutations:
+        selected.append(f"{name}::{function}")
+        source = (changed / file).read_text()
+        if source.count(before) != 1:
+            raise SystemExit(f"{key} expected one mutation site for {function} in {file}")
+        (changed / file).write_text(source.replace(before, after))
 
     for src, expected in [(original, "proved"), (changed, "mismatch")]:
         obj = work / key / f"{expected}.o"
@@ -63,6 +72,7 @@ def check_crate(binary, root, work, cfg):
             [
                 "rustc", f"--edition={package['edition']}", "--crate-name", name,
                 "--crate-type=lib", "--target", TARGET, "-O", "--emit=obj",
+                "-C", "panic=abort",
                 "-C", "link-dead-code=yes", "-C", "symbol-mangling-version=v0",
                 src / "lib.rs", "-o", obj,
             ],
@@ -73,37 +83,46 @@ def check_crate(binary, root, work, cfg):
             binary, obj, original / "lib.rs", "--crate-name", name,
             "--rust-cfg", cfg, "--json", output,
         ]
+        if panic_abort:
+            args.append("--rust-panic-abort")
         if expected == "mismatch":
-            args.extend(["--only", selected])
+            for function in selected:
+                args.extend(["--only", function])
         run = subprocess.run(args, stdout=subprocess.PIPE, text=True)
         if run.returncode != int(expected == "mismatch") or not output.exists():
             raise SystemExit(f"unexpected cverif result for {obj.name}\n{run.stdout}")
         report = json.loads(output.read_text())
         functions = report["functions"]
-        found = [f["status"] for f in functions if f["name"] == selected]
-        if found != [expected]:
-            raise SystemExit(f"{selected} expected {expected}, got {found}\n{run.stdout}")
+        for function in selected:
+            found = [f["status"] for f in functions if f["name"] == function]
+            if found != [expected]:
+                raise SystemExit(f"{function} expected {expected}, got {found}\n{run.stdout}")
         if expected == "proved":
             counts = Counter(f["status"] for f in functions)
             coverage = report["binary_coverage"]
             print(f"{key}  {len(functions)} matched  {dict(counts)}")
             print(f"  {coverage['proved']} of {coverage['total']} code bytes proved")
         else:
-            print(f"  changed {selected} rejected")
+            for function in selected:
+                print(f"  changed {function} rejected")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cverif", default="cverif", help="path to cverif")
+    parser.add_argument("--panic-abort", action="store_true",
+                        help="compare terminal panic paths and test stricter buffer checks")
     parser.add_argument("crates", type=Path, nargs="+", help=f"source roots for {', '.join(CASES)}")
     args = parser.parse_args()
     print(subprocess.check_output(["rustc", "--version"], text=True).strip())
     with tempfile.TemporaryDirectory(prefix="cverif-rust-") as directory:
         work = Path(directory)
         cfg = work / "target.cfg"
-        cfg.write_bytes(subprocess.check_output(["rustc", "--target", TARGET, "-O", "--print", "cfg"]))
+        cfg.write_bytes(subprocess.check_output(
+            ["rustc", "--target", TARGET, "-O", "-C", "panic=abort", "--print", "cfg"]
+        ))
         for root in args.crates:
-            check_crate(args.cverif, root, work, cfg)
+            check_crate(args.cverif, root, work, cfg, args.panic_abort)
 
 
 if __name__ == "__main__":
