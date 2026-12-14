@@ -15,6 +15,9 @@ pub(super) enum Kind {
 pub(super) struct Scope {
     candidates: HashMap<(Kind, String), HashSet<Option<String>>>,
     pub defer_trait_lookup: bool,
+    // Generic methods and projections use only the traits declared on
+    // the parameter. The concrete type may have unrelated inherent items.
+    pub bounds: HashMap<String, Vec<String>>,
     // Default bodies resolve Self through the trait even when a concrete
     // impl has a same-named inherent item. Impl bodies see the owner.
     pub context: Option<(String, bool)>,
@@ -39,6 +42,17 @@ impl Names {
         };
         let (base, name) = path.rsplit_once("::").unwrap();
         let selected = |interface: &str| format!("<{base} as {interface}>::{name}");
+        if let Some((param, _)) = spelling.split_once("::")
+            && let Some(bounds) = self.associated.bounds.get(param)
+        {
+            let mut choices = candidates.iter().flatten().filter(|path| bounds.contains(path));
+            if let Some(interface) = choices.next()
+                && choices.next().is_none()
+            {
+                return Ok(selected(interface));
+            }
+            return Err(format!("unresolved Rust trait bound for '{spelling}'"));
+        }
         let context = self
             .associated
             .context
@@ -79,7 +93,7 @@ impl Names {
 impl Tokens<'_, '_> {
     pub(super) fn qualified_item(&mut self, names: &Names, module: &str, kind: Kind) -> Result<String> {
         self.expect("<")?;
-        let spelling = if self.peek() == "Self" { "Self::" } else { "" };
+        let spelling = format!("{}::", self.peek());
         if self.peek() == "<" {
             return Err("nested associated type projection".into());
         }
@@ -98,7 +112,7 @@ impl Tokens<'_, '_> {
         if interface.is_some() {
             Ok(path)
         } else {
-            names.associated_path(module, spelling, path, kind)
+            names.associated_path(module, &spelling, path, kind)
         }
     }
 }

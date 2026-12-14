@@ -97,7 +97,18 @@ impl<'s> V0<'s> {
         Some(path)
     }
 
-    fn argument(&mut self) -> Option<String> {
+    fn argument(&mut self, records: bool) -> Option<String> {
+        if records && self.rest.starts_with(['N', 'B', 'I']) {
+            // A local record argument is relative to the function's
+            // crate. Its own generic arguments must remain primitive.
+            let generic = self.eat("I");
+            let full = self.namespace()?;
+            let mut path = full.strip_prefix(self.root.as_deref()?)?.strip_prefix("::")?.to_owned();
+            if generic {
+                path.push_str(&self.arguments(false)?);
+            }
+            return Some(path);
+        }
         let constant = self.eat("K");
         let (ty, tail) = self.rest.split_at_checked(1)?;
         self.rest = tail;
@@ -138,10 +149,10 @@ impl<'s> V0<'s> {
         })
     }
 
-    fn arguments(&mut self) -> Option<String> {
-        let mut args = vec![self.argument()?];
+    fn arguments(&mut self, records: bool) -> Option<String> {
+        let mut args = vec![self.argument(records)?];
         while !self.eat("E") {
-            args.push(self.argument()?);
+            args.push(self.argument(records)?);
         }
         Some(format!("<{}>", args.join(",")))
     }
@@ -164,7 +175,7 @@ impl<'s> V0<'s> {
         let generic_owner = method && self.eat("I");
         let mut name = self.namespace()?;
         if generic_owner {
-            name.push_str(&self.arguments()?);
+            name.push_str(&self.arguments(false)?);
         }
         if method && !name.contains("::") {
             return None;
@@ -180,7 +191,7 @@ impl<'s> V0<'s> {
         name.push_str(self.ident()?);
         if generic {
             name.push_str("::");
-            name.push_str(&self.arguments()?);
+            name.push_str(&self.arguments(true)?);
         }
         // A monomorphized method may have a trailing instantiating crate.
         // The same owner can also have a non-generic concrete impl.
@@ -349,7 +360,15 @@ mod tests {
             path("_RINvCslaHmacVbKlo_5basic9incrementKm1a_EB2_").as_deref(),
             Some("basic::increment::<26u32>")
         );
+        assert_eq!(
+            path("_RINvNtCs3SkwwY5uKbQ_15bounded_fixture3ops3bitINtNtB4_4data4CellmEEB4_").as_deref(),
+            Some("bounded_fixture::ops::bit::<data::Cell<u32>>")
+        );
         for sym in [
+            "_RINvC3app3fooNtB3_4WordEB2_",
+            "_RINvC3app3fooB2_EB2_",
+            "_RINvC3app3fooINtB2_4PairmEB2_",
+            "_RINvC3app3fooNtC4else4WordEB2_",
             "_RINvC3app3foomEB1_",
             "_RINvC3app3foomEB2_x",
             "_RINvC3app3fooEB2_",

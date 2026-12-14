@@ -511,7 +511,7 @@ impl<'a> Parser<'_, 'a> {
             return self.dynamic_call(a, name, args, depth);
         }
         if self.names.types.paths.contains_key(&owner) {
-            let path = self.method_path(owner, name)?;
+            let path = self.method_path(owner, name, &a)?;
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         if memory::is_str(self.prog, ty) {

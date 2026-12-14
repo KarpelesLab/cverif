@@ -214,8 +214,22 @@ impl<'a> Parser<'_, 'a> {
         self.direct_call(loc, &path, None, c.group("(")?, depth)
     }
 
-    pub(super) fn method_path(&self, owner: TypeId, name: &str) -> Result<String> {
+    pub(super) fn method_path(&self, owner: TypeId, name: &str, receiver: &Expr) -> Result<String> {
         let inherent = self.names.item_path(Some(owner), None, self.module, name);
+        if !self.names.associated.bounds.is_empty() {
+            let param = self
+                .generics
+                .as_ref()
+                .and_then(|calls| calls.receiver(receiver))
+                .filter(|param| self.names.associated.bounds.contains_key(*param))
+                .ok_or("expected a direct Rust generic receiver")?;
+            return self.names.associated_path(
+                self.module,
+                &modules::join(param, name),
+                inherent,
+                associated::Kind::Value,
+            );
+        }
         if !self.names.trait_methods.contains(name) {
             return Ok(inherent);
         }

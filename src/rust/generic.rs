@@ -14,6 +14,7 @@ pub(super) struct Templates<'a> {
 }
 
 struct Template<'a> {
+    original: Cursor<'a>,
     signature: Cursor<'a>,
     body: Cursor<'a>,
     module: String,
@@ -143,22 +144,16 @@ impl<'a> Templates<'a> {
         loc: Loc,
         c_abi: bool,
     ) -> Result<()> {
+        let original = head;
         let Ok(params) = parameters(&mut head) else {
             return Ok(());
         };
         if let Some(i) = head.t.iter().position(|t| t.text == "where") {
             head.t = &head.t[..i];
         }
-        // Calling a trait method in generic code can select a different
-        // implementation than looking up an inherent method on the concrete
-        // type. Primitive operators themselves retain their Rust semantics.
-        if params.iter().any(|p| p.constant.is_none())
-            && body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "(")
-        {
-            return Ok(());
-        }
         let path = modules::join(module, name);
         let def = Template {
+            original,
             signature: head,
             body,
             module: module.to_owned(),
@@ -237,6 +232,20 @@ impl Template<'_> {
         let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
         let mut names = bind(root, &self.module, bindings)?;
         names.current_impl = None;
+        let has_calls = self.body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "(");
+        for (param, arg) in self.params.iter().zip(args) {
+            if param.constant.is_some() {
+                continue;
+            }
+            if root.types.is_struct(arg.ty) {
+                let traits = bounds::interfaces(self.original, &names, &self.module, param.name, arg.ty)?;
+                names.associated.bounds.insert(param.name.into(), traits);
+            } else if has_calls {
+                // A trait on a generic parameter may shadow an inherent
+                // primitive operation with the same spelling.
+                return Err("method call in primitive Rust specialization".into());
+            }
+        }
         Ok(names)
     }
 }
@@ -256,11 +265,26 @@ pub(super) fn bind<'a>(
             names.const_names.insert(path.clone());
             names.constants.insert(path, (arg.ty, n));
         } else {
-            names.primitive_names.insert(path.clone(), arg.text.clone());
+            if !names.types.is_struct(arg.ty) {
+                names.primitive_names.insert(path.clone(), arg.text.clone());
+            }
             names.types.named.insert(path, arg.ty);
         }
     }
     Ok(names)
+}
+
+fn argument(names: &Names, ty: TypeId, spelling: &str) -> Result<Argument> {
+    if names.types.is_struct(ty)
+        && let Some(path) = names.types.paths.get(&ty)
+    {
+        return Ok(Argument {
+            text: path.clone(),
+            ty,
+            value: None,
+        });
+    }
+    inferred_type(ty, spelling)
 }
 
 pub(super) fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
@@ -308,10 +332,16 @@ pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
 }
 
 impl Template<'_> {
-    /// Unify only direct scalar and borrowed array arguments. The typed
+    /// Unify direct scalar, borrowed record and array arguments. The typed
     /// signature is checked again after substitution. In particular, an
     /// untyped literal never determines a type on its own.
-    fn infer(&self, prog: &Program, values: &[(Expr, &str)], args: &mut [Option<Argument>]) -> Result<()> {
+    fn infer(
+        &self,
+        prog: &Program,
+        names: &Names,
+        values: &[(Expr, &str)],
+        args: &mut [Option<Argument>],
+    ) -> Result<()> {
         let mut sig = self.signature;
         let mut params = sig.group("(")?;
         for (value, spelling) in values {
@@ -353,7 +383,7 @@ impl Template<'_> {
                 && args[i].is_none()
                 && (ty as usize) < prog.types.len()
             {
-                args[i] = Some(inferred_type(ty, spelling)?);
+                args[i] = Some(argument(names, ty, spelling)?);
             }
             if !params.eat(",") {
                 params.done()?;
@@ -364,6 +394,16 @@ impl Template<'_> {
 }
 
 impl Calls<'_, '_> {
+    pub(super) fn receiver(&self, value: &Expr) -> Option<&str> {
+        let EK::Load(lv) = &value.kind else { return None };
+        let EK::Local(id) = lv.kind else { return None };
+        self.templates
+            .spellings
+            .get(&self.caller)?
+            .get(id as usize)
+            .map(String::as_str)
+    }
+
     fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
         let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
         let name = format!("{}::{path}::<{display}>", self.krate);
@@ -421,7 +461,7 @@ impl<'a> Parser<'_, 'a> {
                         let ty = c.scalar_type(self.names, self.module)?;
                         let target = Cursor::new(&before[..before.len() - c.t.len()], c.file);
                         let spelling = associated::primitive_target(self.names, self.module, target);
-                        inferred_type(ty, spelling.as_deref().unwrap_or(""))?
+                        argument(self.names, ty, spelling.as_deref().unwrap_or(""))?
                     });
                 }
                 i += 1;
@@ -452,7 +492,7 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         if args.iter().any(Option::is_none) {
-            def.infer(self.prog, &values, &mut args)?;
+            def.infer(self.prog, self.names, &values, &mut args)?;
         }
         let args = args
             .into_iter()

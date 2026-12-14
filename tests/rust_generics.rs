@@ -163,6 +163,42 @@ fn rustc_v0_instantiations_and_changed_source() {
         return;
     }
     let src = r#"#![no_std]
+        mod data {
+            #[repr(C)] pub struct Word(pub u32);
+            #[repr(C)] pub struct Cell<T>(pub T);
+            pub trait Read {
+                type Value;
+                const K:u32=5;
+                fn fetch(&self)->Self::Value;
+            }
+            impl Read for Word {
+                type Value = u32;
+                const K:u32=7;
+                fn fetch(&self)->u32 { self.0.wrapping_add(1) }
+            }
+            impl Word {
+                pub const K:u32=10;
+                pub fn fetch(&self)->u32 { self.0.wrapping_add(2) }
+            }
+            impl<T:Copy> Read for Cell<T> {
+                type Value=T;
+                fn fetch(&self)->Self::Value { self.0 }
+            }
+        }
+        mod ops {
+            use crate::data::Read as Access;
+            #[inline(never)] pub fn read<T:Access>(x:&T)->T::Value { x.fetch() }
+            #[inline(never)] pub fn extra<T>(x:&T)->u32 where T: Access<Value=u32> {
+                T::fetch(x).wrapping_add(T::K)
+            }
+            #[inline(never)] pub fn bit<T:Access<Value=u32>>(x:&T)->u32 {
+                <T as Access>::fetch(x) ^ T::K
+            }
+        }
+        use data::{Cell, Word};
+        #[unsafe(no_mangle)] pub extern "C" fn get(x:&Word)->u32 { ops::read(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn more(x:&Word)->u32 { ops::extra::<Word>(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn cell(x:&Cell<u32>)->u32 { ops::bit(x) }
         pub mod lib {
             #[inline(never)] pub fn combine<T: core::ops::Add<Output=T>>(x:T,y:T)->T { x+y }
             #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
@@ -247,6 +283,12 @@ fn rustc_v0_instantiations_and_changed_source() {
     };
     let stdout = run(0);
     for name in [
+        "get",
+        "more",
+        "cell",
+        "basic::ops::read::<data::Word>",
+        "basic::ops::extra::<data::Word>",
+        "basic::ops::bit::<data::Cell<u32>>",
         "add",
         "incr",
         "array",
@@ -281,13 +323,18 @@ fn rustc_v0_instantiations_and_changed_source() {
     }
     fs::write(
         &path,
-        src.replace("wrapping_add(K)", "wrapping_sub(K)")
+        src.replace("self.0.wrapping_add(1)", "self.0.wrapping_sub(1)")
+            .replace("K:u32=5", "K:u32=6")
+            .replace("wrapping_add(K)", "wrapping_sub(K)")
             .replace("{ self.n }", "{ self.spare }")
             .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
     )
     .unwrap();
     let stdout = run(1);
     for owner in [
+        "basic::ops::read::<data::Word>",
+        "basic::ops::extra::<data::Word>",
+        "basic::ops::bit::<data::Cell<u32>>",
         "Pair<usize>::read",
         "Pair<u32>::read",
         "Buffer<4usize>::last",
@@ -427,4 +474,53 @@ fn fixed_record_arrays_use_the_declared_length_and_count() {
     }
     let out_of_bounds = src.replace("data[LEN-1]", "data[LEN]");
     assert!(matches!(check(&out_of_bounds, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn generic_dispatch_uses_the_parameter_bound_even_for_the_same_concrete_owner() {
+    let src = r#"
+        #[repr(C)] struct Word(u32);
+        trait A { fn read(&self)->u32; }
+        trait B { fn read(&self)->u32; }
+        impl A for Word { fn read(&self)->u32 { self.0 + 1 } }
+        impl B for Word { fn read(&self)->u32 { self.0 + 2 } }
+        impl Word { fn read(&self)->u32 { self.0 + 4 } }
+        fn add<T:A,U:B>(x:&T,y:&U) -> u32 { x.read() + y.read() }
+        #[no_mangle] pub extern "C" fn f(x:&Word)->u32 { add(x,x) }
+    "#;
+    // ldr r0,[r0]; lsls r0,r0,#1; adds r0,#3; bx lr
+    let code = &[0, 0x68, 0x40, 0, 3, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert_eq!(check(&src.replace("self.0 + 4", "self.0 + 7"), code), Status::Proved);
+    assert!(matches!(check(&src.replace("T:A", "T:B"), code), Status::Mismatch(_)));
+    let by_name = src.replace("x.read() + y.read()", "T::read(x) + <U as B>::read(y)");
+    assert_eq!(check(&by_name, code), Status::Proved);
+    for bad in [
+        src.replace("T:A", "T:A+B"),
+        src.replace("T:A", "T:Unknown"),
+        src.replace("T:A", "T"),
+        src.replace("impl A for Word", "#[cfg(maybe)] impl A for Word"),
+        src.replace("x.read() + y.read()", "let z=x; z.read() + y.read()"),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn record_specializations_check_associated_constraints_and_propagate_bounds() {
+    let src = r#"
+        mod inner {
+            #[repr(C)] pub struct Index(pub usize);
+            pub trait Input { type Word; fn read(&self)->Self::Word; }
+            impl Input for Index { type Word=usize; fn read(&self)->usize { self.0 } }
+        }
+        use inner::{Input as Reader, Index as Offset};
+        fn apply<T:Reader<Word=usize>>(x:&T)->usize { x.read() }
+        fn outer<U>(x:&U)->usize where U:Reader<Word=usize> { apply::<U>(x) }
+        #[no_mangle] pub extern "C" fn f(x:&Offset)->usize { outer(x) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let changed = src.replace("Reader<Word=usize>", "Reader<Word=u32>");
+    assert!(matches!(check(&changed, code), Status::Unsupported(_)));
 }

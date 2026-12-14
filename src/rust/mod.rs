@@ -6,6 +6,7 @@ mod asm;
 mod associated;
 mod atomic;
 mod block_expr;
+mod bounds;
 mod callback;
 mod cfg;
 pub(crate) mod character;
