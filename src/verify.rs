@@ -3338,6 +3338,24 @@ fn match_value(
             // after an allocation whose size the path determines)
             let rel = ctx.tm.sub(bb, sp0);
             let Some(d) = ctx.unique_value(rel) else {
+                // A missing store can leave the old word of a global where
+                // the source exposes a local's address. Its value might be
+                // a stack address on some inputs, but a feasible null value
+                // rules out every placement. Do not use a path selected by
+                // the still unknown address of that local as a witness.
+                if obj.size > 0
+                    && ctx.tm.as_const(off) == Some(0)
+                    && matches!(ctx.tm.node(b), crate::term::Node::Load(_, a) if ctx.tm.as_const(*a).is_some())
+                    && !ctx.pc.iter().any(|&p| ctx.address_bases(p).contains(&base))
+                {
+                    let nonnull = ctx.tm.nonzero(b);
+                    if let Err(Some(witness)) = ctx.check(nonnull) {
+                        return Err(Stop::Mismatch(
+                            format!("{what}: source passes the address of local {name}, binary passes null"),
+                            Some(witness),
+                        ));
+                    }
+                }
                 UNPLACED.with(|u| u.set(true));
                 return Err(Stop::Unsupported(format!(
                     "{what}: source passes the address of local {name}, binary passes {} which is not a fixed stack slot",
