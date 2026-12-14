@@ -1424,6 +1424,8 @@ fn declared_public(cc: Cc) {
                                     | "leak_store_info"
                                     | "h_compress"
                                     | "h_sink"
+                                    | "h_unknown"
+                                    | "ct_clock_after_call"
                                     | "h_update"
                                     | "h_put"
                             )
@@ -1439,13 +1441,17 @@ fn declared_public(cc: Cc) {
                 let want: &[&str] = match (how, n) {
                     ("none", _) | (_, "ct_plain_xor" | "h_compress" | "h_sink") => &[],
                     (_, "ct_final" | "ct_update" | "ct_local_ctx" | "h_update") => &["hctx.count"],
-                    (_, "ct_clock_after_call") => &["g_clock"],
+                    // The fixed store to g_sink alone can change neither
+                    // g_clock nor g_curve. Its alias through *g_curve is
+                    // still possible, as is a write through g_dest.
+                    (_, "ct_clock_after_call") => &[],
+                    (_, "ct_clock_after_unknown") => &["g_clock"],
                     // (The caller shows the words of the curve, a constant, to be public to
                     // h_curve, which is checked with all of memory secret but those: the
                     // claim does not need the declaration, see `ct::Mark::public_words`.)
                     (_, "ct_curve" | "h_curve") => &[],
                     (_, "ct_info" | "h_info") => &["*info_t.curve", "h_info:*inf"],
-                    (_, "ct_global_curve") => &["*g_curve", "g_curve"],
+                    (_, "ct_global_curve") => &["*g_curve"],
                     (_, "ct_algo_tag" | "h_memcmp_var") => &["h_memcmp_var:*s1", "h_memcmp_var:*s2"],
                     _ => continue,
                 };
@@ -2406,6 +2412,40 @@ fn public_fields_beside_a_fixed_secret() {
                     cc.name
                 );
             }
+        }
+    }
+}
+
+/// A helper that stores secrets in a static scratch pad and in the state
+/// of a caller's context (#74). Its caller can still rely on the public
+/// count, including through a wrapper. A read of either secret or a
+/// possible alias still gives a violation.
+#[test]
+fn static_stores_across_calls() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        let mut opts = options();
+        for name in ["run_static", "clear", "read_pad", "read_state", "read_alias"] {
+            opts.ct.funcs.push((name.into(), vec!["*0".into()]));
+        }
+        opts.ct.funcs.push(("prepare".into(), vec!["*1".into()]));
+        let r = check_source(&obj, &src, "cortex-m4", &[], &[], opts);
+        for name in ["run_static", "prepare_wrapper", "prepare", "finish", "clear"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for name in ["read_pad", "read_state", "read_alias"] {
+            let status = &func(&r, name).status;
+            assert!(
+                matches!(status, Status::CtViolation(_)),
+                "{} {name}: {status:?}",
+                cc.name
+            );
         }
     }
 }

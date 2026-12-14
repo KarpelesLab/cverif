@@ -281,6 +281,11 @@ is not reported for it, and one that reads the buffer's secret word (directly, t
 pointer, or through an index it cannot bound) still is. If the helper receives
 a pointer into a global structure, it can use the fields that every caller
 showed to be public, even when other fields at fixed addresses hold secrets.
+The caller also tracks which words of static objects the helper may write secrets to.
+For example, an HMAC initializer can write a secret to a static key pad and to part
+of a hash context. The count in a separate field stays public when the caller passes
+that context on. Reading the pad or an address that may overlap it still reads a
+secret. The same limit of 256 words applies across nested calls and copies.
 A secret stored at an address that
 depends on the secrets, or into a local object the helper can reach, still makes all of
 memory secret for it.

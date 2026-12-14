@@ -144,3 +144,49 @@ void secret_alias(const byte *key)
     record.count = *key;
     reset_and_read(&record, &record.count, *key);
 }
+
+/* The initializer writes secrets both to a static scratch pad and
+ * through its parameter. Its caller passes a separate global record.
+ * The count used in a subsequent pointer calculation stays public. */
+NI void prepare(Record *r, const byte *key)
+{
+    for (unsigned i = 0; i < 8; i++)
+        scratch[i] = key[i] ^ 0x36;
+    r->state[0] = *key;
+    r->count = 0;
+}
+
+NI void prepare_wrapper(Record *r, const byte *key)
+{
+    prepare(r, key);
+}
+
+NI void finish(Record *r)
+{
+    unsigned used = r->count & 63;
+    clear(r->data + used, 64 - used);
+}
+
+void run_static(const byte *key)
+{
+    prepare_wrapper(&record, key);
+    finish(&record);
+}
+
+void read_pad(const byte *key)
+{
+    prepare_wrapper(&record, key);
+    observed[scratch[4] & 7] = 1;
+}
+
+void read_state(const byte *key)
+{
+    prepare_wrapper(&record, key);
+    observed[record.state[0] & 7] = 1;
+}
+
+void read_alias(const byte *key, const byte *p)
+{
+    prepare_wrapper(&record, key);
+    observed[*p & 7] = 1;
+}

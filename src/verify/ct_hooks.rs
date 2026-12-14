@@ -593,6 +593,18 @@ pub(super) fn ct_event(
             }
         });
     if clean {
+        // Static objects have the same addresses in both functions. Keep
+        // the callee's writes there for our callers, and for our own loads
+        // after the call, even at addresses that may alias a parameter.
+        if let Some(words) = spec.fixed_stores.get(name) {
+            if !ct.dirty {
+                ct.fixed_stores.extend(words);
+                ct.dirty = ct.fixed_stores.len() > crate::ct::PLACE_WORDS as usize;
+            }
+            for (lo, hi) in crate::ct::fixed_runs(words) {
+                places.push((ctx.tm.konst(32, lo), (hi - lo) as u32));
+            }
+        }
         for &i in &behind {
             let Some(&v) = vals.get(i) else { continue };
             match extents.iter().find(|e| e.0 == i).and_then(|e| e.1) {
@@ -914,6 +926,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         needs: c.needs.iter().map(|(n, d)| (n.clone(), d.clone())).collect(),
         checked_for: Vec::new(),
         dirty: c.dirty,
+        fixed_stores: c.fixed_stores.clone(),
         dirty_params: c.dirty_params.iter().copied().collect(),
         dirty_extents: c.dirty_extents.iter().map(|(&i, &w)| (i, w)).collect(),
         store_masks: c.store_masks.clone(),
@@ -1402,6 +1415,7 @@ pub(super) fn ct_auto(
     // (The facts each function given secrets was last checked assuming, see `next_facts`.)
     let mut given: HashMap<String, crate::ct::Facts> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
+    let mut fixed: HashMap<String, BTreeSet<u32>> = HashMap::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut dext: HashMap<String, BTreeMap<usize, Option<crate::ct::StoreMask>>> = HashMap::new();
     let mut wr: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
@@ -1475,9 +1489,23 @@ pub(super) fn ct_auto(
         // one of them not to leave secrets in memory with fewer such parameters is checked
         // again too (the sets only grow).
         // (And where behind them: a caller that took fewer words is checked again too.)
+        let mut more_fixed = fixed.clone();
         let mut more_params = dparams.clone();
         let mut more_ext = dext.clone();
         for o in outs.iter() {
+            // The same for the union of static words across paths and copies.
+            // A check that counted on fewer must be repeated just as for
+            // a change in the words behind a pointer parameter.
+            if let Some(c) = o.report.constant_time.as_ref().filter(|c| !c.fixed_stores.is_empty()) {
+                let n = base(&o.report.name);
+                if !more.contains(n) {
+                    let words = more_fixed.entry(n.to_string()).or_default();
+                    words.extend(&c.fixed_stores);
+                    if words.len() > crate::ct::PLACE_WORDS as usize {
+                        more.insert(n.to_string());
+                    }
+                }
+            }
             if let Some(c) = o.report.constant_time.as_ref().filter(|c| !c.dirty_params.is_empty()) {
                 (more_params.entry(base(&o.report.name).to_string()).or_default())
                     .extend(c.dirty_params.iter().copied());
@@ -1491,6 +1519,12 @@ pub(super) fn ct_auto(
         let changed: HashSet<String> = (more_params.iter())
             .filter(|(n, p)| dparams.get(*n) != Some(*p))
             .map(|(n, _)| n.clone())
+            .chain(
+                more_fixed
+                    .iter()
+                    .filter(|(n, w)| fixed.get(*n) != Some(*w))
+                    .map(|(n, _)| n.clone()),
+            )
             .chain(
                 (more_ext.iter())
                     .filter(|(n, e)| dext.get(*n) != Some(*e))
@@ -1582,6 +1616,7 @@ pub(super) fn ct_auto(
             given.clear();
             tried.clear();
             more = HashSet::new();
+            more_fixed = HashMap::new();
             more_params = HashMap::new();
             more_ext = HashMap::new();
             more_ret = HashSet::new();
@@ -1647,6 +1682,7 @@ pub(super) fn ct_auto(
             break;
         }
         dirty = more;
+        fixed = more_fixed;
         dparams = more_params;
         dext = more_ext;
         secret_ret = more_ret;
@@ -1666,15 +1702,15 @@ pub(super) fn ct_auto(
         for (n, d) in checked_for.iter_mut() {
             d.facts = given.get(n).cloned();
         }
-        cur = std::sync::Arc::new(
-            (spec
-                .with_callees(&checked_for)
-                .with_dirty(&dirty)
-                .with_dirty_params(&dparams))
+        let mut next = spec
+            .with_callees(&checked_for)
+            .with_dirty(&dirty)
+            .with_dirty_params(&dparams)
             .with_store_masks(&dext)
             .with_written(&wr)
-            .with_secret_ret(&secret_ret),
-        );
+            .with_secret_ret(&secret_ret);
+        next.fixed_stores.clone_from(&fixed);
+        cur = std::sync::Arc::new(next);
         let with = Options {
             ct_spec: Some(cur.clone()),
             ..opts.clone()

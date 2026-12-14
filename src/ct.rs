@@ -432,8 +432,11 @@ pub struct Spec {
     /// Functions with code in the image that may leave secrets in memory (see
     /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
     dirty: HashSet<String>,
-    /// Functions with code in the image that store secrets only into memory behind some of
-    /// their pointer parameters marked secret (by position; see [`Checker::dirty_params`]).
+    /// The words in static objects that a function may leave secret
+    /// (see [`Checker::fixed_stores`]).
+    pub(crate) fixed_stores: HashMap<String, BTreeSet<u32>>,
+    /// Pointer parameters behind which a function may store secrets
+    /// (by position, see [`Checker::dirty_params`]).
     dirty_params: HashMap<String, BTreeSet<usize>>,
     /// Where behind those parameters they may store them (see [`Checker::dirty_extents`]): by
     /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
@@ -1091,6 +1094,7 @@ impl Spec {
             places: HashMap::new(),
             regs: HashMap::new(),
             dirty: HashSet::new(),
+            fixed_stores: HashMap::new(),
             dirty_params: HashMap::new(),
             dirty_extents: HashMap::new(),
             written: HashMap::new(),
@@ -1399,6 +1403,7 @@ impl Spec {
             callees: BTreeSet::new(),
             needs: BTreeMap::new(),
             dirty: false,
+            fixed_stores: BTreeSet::new(),
             dirty_params: BTreeSet::new(),
             dirty_extents: BTreeMap::new(),
             store_masks: BTreeMap::new(),
@@ -1552,13 +1557,7 @@ impl Spec {
         } else if let Some(words) = self.places.get(&*f.name) {
             // Checked for callers that left secrets in memory only at these words: they are
             // secret in every snapshot (see `Checker::meets_entry_places`), as runs of bytes.
-            for &w in words {
-                let (lo, hi) = (w as u64, w as u64 + 4);
-                match c.entry_places.last_mut() {
-                    Some(r) if r.1 == lo => r.1 = hi,
-                    _ => c.entry_places.push((lo, hi)),
-                }
-            }
+            c.entry_places = fixed_runs(words);
         }
         c.entry = (c.secret.clone(), c.epochs.clone(), c.from);
         c.refresh(ctx);
@@ -1581,6 +1580,33 @@ pub(crate) fn join_mask<M: Copy + Default + std::ops::BitOr<Output = M>>(
         (Some(a), Some(b)) => Some(a | b),
         _ => None,
     };
+}
+
+/// Add all aligned words meeting [lo, hi). Reject wrapping ranges and
+/// sets too large to track, as in [`Need::union`].
+fn add_fixed_words(lo: u64, hi: u64, words: &mut BTreeSet<u32>) -> Option<()> {
+    if hi > 1 << 32 || lo >= hi {
+        return (lo == hi).then_some(());
+    }
+    let (first, last) = (lo / 4, (hi - 1) / 4);
+    if last - first >= PLACE_WORDS as u64 {
+        return None;
+    }
+    words.extend((first..=last).map(|j| (4 * j) as u32));
+    (words.len() <= PLACE_WORDS as usize).then_some(())
+}
+
+/// Consecutive runs of aligned words as half-open byte ranges.
+pub(crate) fn fixed_runs(words: &BTreeSet<u32>) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &w in words {
+        let (lo, hi) = (w as u64, w as u64 + 4);
+        match runs.last_mut() {
+            Some(r) if r.1 == lo => r.1 = hi,
+            _ => runs.push((lo, hi)),
+        }
+    }
+    runs
 }
 
 /// The words of a mask (bit `j`: bytes `4j` to `4j + 3`) that the bytes `lo` to `hi - 1`
@@ -1857,14 +1883,15 @@ pub struct Checker {
     /// Functions with code in the image given secrets, with what they were given on any path:
     /// they are to be checked as constant time for (at least) that.
     pub needs: BTreeMap<String, Need>,
-    /// The function may leave secrets in memory its callers can read: it stored a value that
-    /// depends on the secrets outside its own frame, or called a function given secrets that
-    /// may (see [`Checker::stored`]).
+    /// The function may leave secrets in memory outside the places recorded
+    /// in `fixed_stores` and `dirty_params` (see [`Checker::stored`]).
     pub dirty: bool,
-    /// Where the function stores values that depend on the secrets only behind pointer
-    /// parameters (and not `dirty`): their positions.  A caller that passes memory it marks
-    /// secret, or a local object, for each of them has no new secret in the memory it treats
-    /// as public after the call (see [`Checker::secret_store_to`]).
+    /// The aligned words of static objects the function or its callees may
+    /// have written secrets to, over every path. As for [`Need::places`],
+    /// after [`PLACE_WORDS`] of them the function is `dirty`.
+    pub fixed_stores: BTreeSet<u32>,
+    /// Pointer parameters behind which the function may store secrets
+    /// (see [`Checker::secret_store_to`]).
     pub dirty_params: BTreeSet<usize>,
     /// For each parameter of `dirty_params`, where behind it the function stores values that
     /// depend on the secrets: a mask of the 4-byte words from the address the parameter
@@ -3653,19 +3680,8 @@ impl Checker {
             return None;
         }
         let mut words: BTreeSet<u32> = BTreeSet::new();
-        let add = |lo: u64, hi: u64, words: &mut BTreeSet<u32>| -> Option<()> {
-            if hi > 1 << 32 || lo >= hi {
-                return (lo == hi).then_some(());
-            }
-            let (first, last) = (lo / 4, (hi - 1) / 4);
-            if last - first >= PLACE_WORDS as u64 {
-                return None;
-            }
-            words.extend((first..=last).map(|j| (4 * j) as u32));
-            (words.len() <= PLACE_WORDS as usize).then_some(())
-        };
         for &(lo, hi) in &self.entry_places {
-            add(lo, hi, &mut words)?;
+            add_fixed_words(lo, hi, &mut words)?;
         }
         let mut places: Vec<(T, u32)> = (self.footprint.iter()).map(|&(_, a, n)| (a, n)).collect();
         for &(a, v) in writes {
@@ -3678,7 +3694,7 @@ impl Checker {
                 return None;
             }
             if let Some(k) = ctx.tm.as_const(a) {
-                add(k, k + n as u64, &mut words)?;
+                add_fixed_words(k, k + n as u64, &mut words)?;
                 continue;
             }
             // (A constant plus terms the path condition bounds.)
@@ -3687,7 +3703,7 @@ impl Checker {
             let base = ctx.tm.konst(32, k);
             let size = ctx.tm.konst(32, n as u64);
             let (lo, hi) = enclose(ctx, a, base, size, 4 * PLACE_WORDS as u64)?;
-            add(k + lo, k + hi, &mut words)?;
+            add_fixed_words(k + lo, k + hi, &mut words)?;
         }
         Some(words)
     }
@@ -3970,7 +3986,9 @@ impl Checker {
     /// Into a secret object: nothing more is secret than was (every caller treats the object
     /// as secret).  Through a pointer parameter (the address is computed from it and from
     /// nothing else secret or pointing to secret memory): that parameter joins
-    /// `dirty_params`.  Anywhere else: the function is `dirty`.
+    /// `dirty_params`. At a known place in a static object (with a size,
+    /// see [`Checker::secret_store_sized`]) the words join `fixed_stores`.
+    /// Anywhere else the function is `dirty`.
     ///
     /// Soundness.  A caller takes the call to leave the memory it treats as public as it
     /// found it only if, for every parameter in the callee's `dirty_params`, it passes memory
@@ -3984,8 +4002,11 @@ impl Checker {
     /// parameter (the same rule applies to it), and the caller takes all of memory as secret
     /// after the call, as after a store of its own through a pointer it does not know to
     /// point to secret memory (an alias of that memory may be read through another pointer).
-    /// Anything else (an argument pointing to an object of the image, a pointer loaded from
-    /// memory) makes the callee `dirty` for that caller: all of memory secret after the call.
+    /// A store in a static object is at the same place in the caller as
+    /// here, outside its local objects. The caller adds those words to
+    /// its own stores and to its footprint after the call, so any load
+    /// that may alias those words reads secret memory. An unknown place
+    /// still makes all memory secret.
     pub fn secret_store_to(&mut self, ctx: &mut Ctx, addr: T) {
         self.secret_store_extent(ctx, addr, None);
     }
@@ -4017,8 +4038,31 @@ impl Checker {
                 join_mask(&mut self.store_masks, p, w);
                 join_extent(&mut self.dirty_extents, p, w.and_then(|m| u64::try_from(m).ok()));
             }
-            Dest::Other => self.dirty = true,
+            Dest::Other => {
+                self.dirty = size.and_then(|n| self.fixed_store(ctx, addr, n)).is_none();
+            }
         }
+    }
+
+    /// Record a store contained in a known static object, for example
+    /// the temporary pad written alongside a caller's HMAC context (#74).
+    /// Bound an indexed store just as for [`Checker::secret_words_in_memory`].
+    fn fixed_store(&mut self, ctx: &mut Ctx, addr: T, size: T) -> Option<()> {
+        if ctx.tm.width(addr) != 32 || self.mentions(ctx, addr) {
+            return None;
+        }
+        let k = ctx.tm.linear(addr).1 as u32 as u64;
+        let base = ctx.tm.konst(32, k);
+        let (lo, hi) = enclose(ctx, addr, base, size, 4 * PLACE_WORDS as u64)?;
+        if !self
+            .spec
+            .public
+            .iter()
+            .any(|&(a, b)| a as u64 <= k + lo && k + hi <= b as u64)
+        {
+            return None;
+        }
+        add_fixed_words(k + lo, k + hi, &mut self.fixed_stores)
     }
 
     /// The words behind pointer parameter `p` that the `size` bytes from `addr` (an address
@@ -4855,6 +4899,8 @@ pub struct Outcome {
     pub checked_for: Vec<String>,
     /// The function may leave secrets in memory (see [`Checker::dirty`]).
     pub dirty: bool,
+    /// The words in static objects where it may store secrets (see [`Checker::fixed_stores`]).
+    pub fixed_stores: BTreeSet<u32>,
     /// Pointer parameters behind which it may store secrets (see [`Checker::dirty_params`]).
     pub dirty_params: Vec<usize>,
     /// Where behind each of them (see [`Checker::dirty_extents`]).

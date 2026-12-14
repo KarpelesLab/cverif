@@ -8703,6 +8703,7 @@ fn ct_same_summary(a: &crate::ct::Outcome, b: &crate::ct::Outcome) -> bool {
         && a.dirty == b.dirty
         && a.dirty_params == b.dirty_params
         && a.store_masks == b.store_masks
+        && a.fixed_stores == b.fixed_stores
         && a.written == b.written
         && a.assumed_written == b.assumed_written
         && a.wants_written == b.wants_written

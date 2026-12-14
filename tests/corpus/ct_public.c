@@ -97,12 +97,12 @@ CT uint32_t leak_local_count(const uint8_t *SECRET m)
     return c.state[0];
 }
 
-/* ---- an object read after a call that may have left secrets anywhere ----------------------- */
+/* ---- an object read after a call that may have left secrets in memory ---------------------- */
 
 uint32_t g_sink;
 PUBLIC uint32_t g_clock = 16000000;
 
-/* Stores a secret into a public object: after a call to it, all of memory is secret. */
+/* The caller knows the address that holds the secret. */
 NI void h_sink(const uint8_t *k)
 {
     g_sink = k[0];
@@ -111,6 +111,21 @@ NI void h_sink(const uint8_t *k)
 CT uint32_t ct_clock_after_call(const uint8_t *SECRET k)
 {
     h_sink(k);
+    return tbl[g_clock & 15];
+}
+
+/* An unknown destination may overlap the clock. Now the caller needs
+ * the declaration, even when the callee is checked. */
+uint32_t *g_dest = &g_sink;
+
+NI void h_unknown(const uint8_t *k)
+{
+    *g_dest = k[0];
+}
+
+CT uint32_t ct_clock_after_unknown(const uint8_t *SECRET k)
+{
+    h_unknown(k);
     return tbl[g_clock & 15];
 }
 
