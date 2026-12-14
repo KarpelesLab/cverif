@@ -188,8 +188,8 @@ impl<'s> Tokens<'_, 's> {
                 self.next()?;
             }
             let mutable = self.eat("mut");
-            if let Some(ty) = atomic::borrowed(self, prog, names, module) {
-                return Ok(ty);
+            if let Some(ty) = atomic::atomic_type(self, prog, names, module) {
+                return Ok(memory::reference(prog, ty));
             }
             if self.eat("dyn") {
                 return self.dyn_type(names, module);

@@ -1,4 +1,4 @@
-//! Integer atomics share the single-threaded access and barrier model
+//! Integer and boolean atomics share the single-threaded access and barrier model
 //! used by the C atomic built-ins. Accesses are observable at the atomic
 //! object's width. This does not prove linearizability or race freedom.
 
@@ -12,10 +12,17 @@ fn path(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
     names.resolve(module, &spelling)
 }
 
-pub(super) fn borrowed(c: &mut Tokens<'_, '_>, prog: &mut Program, names: &Names, module: &str) -> Option<TypeId> {
+pub(super) fn atomic_type(c: &mut Tokens<'_, '_>, prog: &mut Program, names: &Names, module: &str) -> Option<TypeId> {
     let mut scan = *c;
     let resolved = path(&mut scan, names, module).ok()?;
-    let elem = match names.core_path(&resolved)?.strip_prefix("sync::atomic::")? {
+    let elem = element(names.core_path(&resolved)?)?;
+    *c = scan;
+    Some(prog.atomic_of(elem))
+}
+
+fn element(path: &str) -> Option<TypeId> {
+    Some(match path.strip_prefix("sync::atomic::")? {
+        "AtomicBool" => BOOL,
         "AtomicI8" => SCHAR,
         "AtomicU8" => UCHAR,
         "AtomicI16" => SHORT,
@@ -23,10 +30,30 @@ pub(super) fn borrowed(c: &mut Tokens<'_, '_>, prog: &mut Program, names: &Names
         "AtomicI32" | "AtomicIsize" => INT,
         "AtomicU32" | "AtomicUsize" => UINT,
         _ => return None,
-    };
-    *c = scan;
-    let atomic = prog.atomic_of(elem);
-    Some(memory::reference(prog, atomic))
+    })
+}
+
+pub(super) fn initializer<'a>(
+    prog: &mut Program,
+    names: &Names,
+    module: &'a str,
+    ty: TypeId,
+    src: &mut Cursor<'a>,
+) -> Result<u64> {
+    let constructor = path(src, names, module)?;
+    let inner = names
+        .core_path(&constructor)
+        .and_then(|s| s.strip_suffix("::new"))
+        .and_then(element);
+    let elem = prog.unqual(ty);
+    if inner != Some(elem) {
+        return Err("expected a matching Rust atomic constructor".into());
+    }
+    let mut args = src.group("(")?;
+    let value = constant::evaluate(prog, names, module, elem, &mut args)?;
+    args.eat(",");
+    args.done()?;
+    Ok(value)
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -83,7 +110,15 @@ impl<'a> Parser<'_, 'a> {
         let ty = self.prog.unqual(elem);
         let (save, ptr) = self.save("<atomic>", receiver);
         let mut steps = vec![save];
-        let arg = if name != "load" {
+        if ty == BOOL && matches!(name, "fetch_add" | "fetch_sub" | "fetch_min" | "fetch_max") {
+            return Err("unsupported Rust AtomicBool method".into());
+        }
+        let arg = if name == "fetch_not" {
+            if ty != BOOL {
+                return Err("expected AtomicBool".into());
+            }
+            Some(expr(loc, BOOL, EK::Const(1)))
+        } else if name != "load" {
             let x = self.value_at(&mut args, Some(ty), depth + 1)?;
             args.expect(",")?;
             let (save, read) = self.save("<atomic operand>", x);
@@ -177,11 +212,13 @@ impl<'a> Parser<'_, 'a> {
                         "fetch_sub" => BinOp::Sub,
                         "fetch_and" | "fetch_nand" => BinOp::And,
                         "fetch_or" => BinOp::Or,
-                        "fetch_xor" => BinOp::Xor,
+                        "fetch_xor" | "fetch_not" => BinOp::Xor,
                         _ => return Err(format!("unsupported Rust atomic method '{name}'")),
                     };
                     let next = expr(loc, ty, EK::Bin(bin, Box::new(old.clone()), Box::new(x)));
-                    if op == "fetch_nand" {
+                    if op == "fetch_nand" && ty == BOOL {
+                        Self::boolean(loc, EK::LogNot(Box::new(next)))
+                    } else if op == "fetch_nand" {
                         expr(loc, ty, EK::BitNot(Box::new(next)))
                     } else {
                         next

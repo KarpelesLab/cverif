@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_atomic_accesses_and_barriers() {
-    rust_source::check_fixture("rust_atomic", 17);
+    rust_source::check_fixture("rust_atomic", 25);
 }
 
 fn check(order: &str, code: &[u8]) -> cverif::verify::Report {
@@ -90,4 +90,31 @@ fn compare_exchange_checks_both_outcomes_and_their_barriers() {
         run(&src.replace("::Acquire", "::Release"), &code),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn static_atomic_initializer_is_checked_separately_from_loads() {
+    let src = "use core::sync::atomic::{AtomicU32,Ordering};
+        #[no_mangle] static STATE:AtomicU32 = AtomicU32::new(11);
+        #[no_mangle] pub fn f()->u32 { STATE.load(Ordering::Relaxed) }";
+    // Returning the initializer without reading the atomic is wrong.
+    let image = Image::from_raw(
+        &[11, 0x20, 0x70, 0x47, 11, 0, 0, 0],
+        0x1000,
+        "00001000 T f\n00001004 D STATE\n",
+    )
+    .unwrap();
+    let run = |s: &str| {
+        let p = cverif::rust::parse_text("global.rs", s).unwrap();
+        verify(&p, &image, &Default::default())
+    };
+    let result = run(src);
+    assert_eq!(result.data_checked, 1);
+    assert!(result.data_issues.is_empty());
+    assert!(matches!(result.funcs[0].status, Status::Mismatch(_)));
+    let altered = run(&src.replace("new(11)", "new(12)"));
+    assert!(altered.data_issues.iter().any(|s| s.starts_with("STATE")));
+    let unread = run(&src.replace("AtomicU32::new", "other::new"));
+    assert!(!unread.data_unverified.is_empty());
+    assert!(matches!(unread.funcs[0].status, Status::Unsupported(_)));
 }

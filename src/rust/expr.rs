@@ -444,8 +444,9 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
-        if self.prog.is_atomic(owner) && memory::is_ref(self.prog, ty) {
-            return self.atomic_method(a, owner, name, args, depth);
+        if self.prog.is_atomic(owner) {
+            let receiver = if owner == ty { self.borrow(a)? } else { a };
+            return self.atomic_method(receiver, owner, name, args, depth);
         }
         if dynamic::is_object(self.prog, ty) {
             return self.dynamic_call(a, name, args, depth);

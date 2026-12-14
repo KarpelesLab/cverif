@@ -61,3 +61,34 @@ pub fn minimum(x:&AtomicI32, v:i32) -> i32 { x.fetch_min(v,Relaxed) }
 
 #[unsafe(no_mangle)]
 pub fn maximum(x:&Word, v:u32) -> u32 { x.fetch_max(v,Acquire) }
+
+use core::sync::atomic::AtomicBool;
+
+#[unsafe(no_mangle)]
+pub fn state(x:&AtomicBool) -> bool { x.load(Acquire) }
+
+#[unsafe(no_mangle)]
+pub fn update(x:&AtomicBool, v:bool) { x.store(v,Release) }
+
+#[unsafe(no_mangle)]
+pub fn flip(x:&AtomicBool) -> bool { x.fetch_not(Relaxed) }
+
+#[unsafe(no_mangle)]
+pub fn nand(x:&AtomicBool, v:bool) -> bool { x.fetch_nand(v, O::AcqRel) }
+
+#[unsafe(no_mangle)]
+pub fn set(x:&AtomicBool) -> bool { x.compare_exchange(false,true,Acquire,Relaxed).is_ok() }
+
+#[unsafe(no_mangle)]
+pub static COUNTER:Word = Word::new(0x1234_5678);
+#[unsafe(no_mangle)]
+pub static READY:AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+pub fn count() -> u32 { COUNTER.fetch_add(1, Relaxed) }
+
+#[unsafe(no_mangle)]
+pub fn mark() -> bool { READY.swap(true, O::SeqCst) }
+
+#[unsafe(no_mangle)]
+pub fn global() -> u32 { let r = &COUNTER; r.load(Acquire) }

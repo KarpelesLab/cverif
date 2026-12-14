@@ -5,6 +5,9 @@
 use super::*;
 
 fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, src: &mut Cursor<'a>) -> Result<u64> {
+    if prog.is_atomic(ty) {
+        return atomic::initializer(prog, names, module, ty, src);
+    }
     if matches!(ty, FLOAT | DOUBLE) {
         let negative = src.eat("-");
         let value = expr::literal(src.loc(), src.next()?, &names.types)?;
@@ -154,14 +157,20 @@ pub(super) fn collect(prog: &mut Program, externs: &mut Externs, krate: &mut Cra
                 return Err("unsupported Rust static declaration".to_string());
             }
             src.expect(":")?;
-            let ty = src.ty(prog, names, &d.module)?;
+            let ty = match atomic::atomic_type(&mut src, prog, names, &d.module) {
+                Some(ty) => ty,
+                None => src.ty(prog, names, &d.module)?,
+            };
             src.expect("=")?;
             Ok(ty)
         };
         match ty() {
             Ok(ty) => {
                 let reference = memory::is_ref(prog, ty) || memory::slice_elem(prog, ty).is_some();
-                pending.push((reference, d, name, path.clone(), write, ty, src));
+                // Atomic objects have interior mutability even in an
+                // immutable static binding.
+                let mutable = write || prog.is_atomic(ty);
+                pending.push((reference, d, name, path.clone(), mutable, ty, src));
                 names.statics.insert(path, Err("unresolved Rust static".into()));
             }
             Err(why) => {

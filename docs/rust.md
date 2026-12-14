@@ -384,7 +384,10 @@ requirements.
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts.
-- Borrowed integer atomics from `core::sync::atomic` support 8-, 16- and
+- The verifier recognizes `AtomicBool` and integer atomics from
+  `core::sync::atomic` through borrows and in statics initialized by
+  `new`. An atomic static can change even without `static mut`.
+  Integer atomics support 8-, 16- and
   32-bit loads, stores, swaps, strong `compare_exchange` and selected
   fetch operations, including `fetch_min` and `fetch_max`, with constant
   orderings. Compare-exchange checks the previous value on both outcomes,
