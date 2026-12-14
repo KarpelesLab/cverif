@@ -12,7 +12,7 @@ fn then(first: Expr, last: Expr) -> Expr {
 impl Parser<'_, '_> {
     pub(super) fn effects(&self, x: &Expr) -> bool {
         match &x.kind {
-            EK::Assign(..) | EK::AssignOp(..) | EK::Compound { .. } | EK::Call(..) => true,
+            EK::Assign(..) | EK::AssignOp(..) | EK::Compound { .. } | EK::Call(..) | EK::Asm(_) => true,
             EK::Deref(_) if self.prog.is_volatile(x.ty) => true,
             EK::Local(id) => self.control.pending.binary_search_by_key(id, |(k, _)| *k).is_ok(),
             _ => x.children().into_iter().any(|child| self.effects(child)),

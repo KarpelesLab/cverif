@@ -11412,7 +11412,7 @@ fn verify_attempt(
     if ctx.rust.core_paths {
         out.report
             .assumes
-            .push("Rust core memory paths refer to the standard core library".into());
+            .push("Rust core paths refer to the standard core library".into());
     }
     if ctx.rust.array_abi {
         out.report
@@ -12728,7 +12728,7 @@ fn asm_lints(prog: &Program, env: &CEnv, roots: &[u32]) -> Vec<AsmLint> {
         for e in exprs {
             match &e.kind {
                 EK::Func(g) => todo.push(*g),
-                EK::Asm(a) => {
+                EK::Asm(a) if !prog.rust.contains_key(&fid) => {
                     if !at.insert((e.loc.file, e.loc.line, a.template.clone())) {
                         continue;
                     }

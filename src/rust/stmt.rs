@@ -327,6 +327,16 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 None
             };
+            if let Some(ty @ (UINT | INT)) = ty
+                && c.eat(";")
+            {
+                // Rust checks definite initialization. An asm output can
+                // perform the first write to this local.
+                let id = self.locals.len() as u32;
+                self.locals.push(Local { name: name.into(), ty });
+                self.scope.push(id);
+                return Ok(SK::Empty);
+            }
             c.expect("=")?;
             if ty.is_none() && closure::starts(*c) {
                 return self.bind_closure(name, c);

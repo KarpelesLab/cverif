@@ -111,6 +111,12 @@ impl Parser<'_, '_> {
                     self.comparisons(x)?;
                 }
             }
+            EK::Asm(a) => {
+                let asm = Arc::make_mut(a);
+                for operand in asm.outputs.iter_mut().chain(&mut asm.inputs) {
+                    self.comparisons(&mut operand.expr)?;
+                }
+            }
             EK::Call(_, args) => {
                 for x in args {
                     self.comparisons(x)?;

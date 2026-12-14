@@ -1,0 +1,348 @@
+//! Rust inline Thumb assembly. Instantiate register operands independently
+//! of the binary, then use the shared assembler and executor. Accept only
+//! straight-line text whose register and flag effects are accounted for.
+
+use super::expr::expr;
+use super::*;
+use crate::thumb::{
+    assembler::{self, Target},
+    decode::{self, Cond, DpOp, Op, Operand, Shift, SysOp},
+};
+
+#[derive(Default)]
+struct Argument<'a> {
+    name: Option<&'a str>,
+    fixed: Option<u8>,
+    input: Option<Expr>,
+    output: Option<Expr>,
+    late: bool,
+    immediate: Option<i64>,
+}
+
+#[derive(Default)]
+struct Options {
+    nomem: bool,
+    pure: bool,
+    preserves_flags: bool,
+    nostack: bool,
+}
+
+impl Options {
+    fn parse(&mut self, mut list: Cursor<'_>) -> Result<()> {
+        while !list.t.is_empty() {
+            let flag = match list.ident()? {
+                "nomem" => &mut self.nomem,
+                "pure" => &mut self.pure,
+                "preserves_flags" => &mut self.preserves_flags,
+                "nostack" => &mut self.nostack,
+                other => return Err(format!("unsupported Rust asm option '{other}'")),
+            };
+            if std::mem::replace(flag, true) {
+                return Err("duplicate Rust asm option".into());
+            }
+            if !list.eat(",") {
+                list.done()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn literal(c: &mut Cursor<'_>) -> Result<String> {
+    let (text, bytes) = string::literal(c.next()?)?;
+    if bytes || !text.is_ascii() {
+        return Err("expected ASCII string for inline asm".into());
+    }
+    Ok(String::from_utf8(text).unwrap())
+}
+
+impl<'a> Parser<'_, 'a> {
+    fn asm_input(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let mut value = self.parse_expr(c, 1, depth + 1)?;
+        if value.ty == expr::INFER && !infer::reads_local(&value) {
+            value = self.resolve(value, INT)?;
+        }
+        if !matches!(value.ty, UINT | INT) || self.effects(&value) {
+            return Err("expected a side-effect-free Rust asm word operand".into());
+        }
+        Ok(value)
+    }
+
+    fn asm_output(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if c.eat("_") {
+            let var = self.locals.len() as u32;
+            self.locals.push(Local {
+                name: "<discarded asm output>".into(),
+                ty: UINT,
+            });
+            return Ok(expr(c.loc(), UINT, EK::Local(var)));
+        }
+        place(self.asm_input(c, depth)?)
+    }
+
+    fn asm_argument(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Argument<'a>> {
+        let mut arg = Argument::default();
+        if c.t.get(1).is_some_and(|t| t.text == "=") {
+            arg.name = Some(c.ident()?);
+            c.expect("=")?;
+        }
+        let kind = c.ident()?;
+        if kind == "const" {
+            let x = self.asm_input(c, depth)?;
+            let value = constant::fold(self.prog, &x).ok_or("non-constant Rust asm immediate")?;
+            arg.immediate = Some(value as i64);
+            return Ok(arg);
+        }
+        let mut class = c.group("(")?;
+        if !class.eat("reg") {
+            let reg = literal(&mut class)?;
+            let r = assembler::reg_of(&reg)
+                .filter(|r| matches!(r, 0..=6 | 8..=10 | 12))
+                .ok_or("unsupported explicit Rust asm register")?;
+            if arg.name.is_some() {
+                return Err("named explicit Rust asm register".into());
+            }
+            arg.fixed = Some(r);
+        }
+        class.done()?;
+        arg.late = matches!(kind, "lateout" | "inlateout");
+        match kind {
+            "in" => arg.input = Some(self.asm_input(c, depth)?),
+            "out" | "lateout" => arg.output = Some(self.asm_output(c, depth)?),
+            "inout" | "inlateout" => {
+                let value = self.asm_input(c, depth)?;
+                arg.output = Some(if c.eat("=>") {
+                    self.asm_output(c, depth)?
+                } else {
+                    place(value.clone())?
+                });
+                arg.input = Some(value);
+            }
+            _ => return Err(format!("unsupported Rust asm operand '{kind}'")),
+        }
+        Ok(arg)
+    }
+
+    pub(super) fn inline_asm(&mut self, loc: Loc, mut c: Cursor<'a>, depth: usize) -> Result<Expr> {
+        self.core_paths = true;
+        let mut text = literal(&mut c)?;
+        let mut options = Options::default();
+        let mut args = Vec::new();
+        let mut flags = false;
+        while c.eat(",") && !c.t.is_empty() {
+            if c.eat("options") {
+                flags = true;
+                options.parse(c.group("(")?)?;
+            } else if flags {
+                return Err("Rust asm operands after options".into());
+            } else if args.is_empty() && string::is_literal(c.peek()) {
+                text.push('\n');
+                text.push_str(&literal(&mut c)?);
+            } else {
+                if args.len() == 32 {
+                    return Err("too many Rust asm operands".into());
+                }
+                args.push(self.asm_argument(&mut c, depth)?);
+            }
+        }
+        c.done()?;
+        let asm = instantiate(&text, args, options)?;
+        Ok(expr(loc, VOID, EK::Asm(Arc::new(asm))))
+    }
+}
+
+fn place(value: Expr) -> Result<Expr> {
+    if let EK::Load(p) = value.kind
+        && matches!(p.kind, EK::Local(_))
+    {
+        return Ok(*p);
+    }
+    Err("expected a named word local for Rust asm output".into())
+}
+
+fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options) -> Result<Asm> {
+    let mut fixed = 0u16;
+    for r in args.iter().filter_map(|arg| arg.fixed) {
+        if fixed & (1 << r) != 0 {
+            return Err("overlapping explicit Rust asm registers".into());
+        }
+        fixed |= 1 << r;
+    }
+    let mut free = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12]
+        .into_iter()
+        .filter(|r| fixed & (1 << r) == 0);
+    let mut asm = Asm {
+        template: String::new(),
+        basic: true,
+        volatile: !opts.pure,
+        inputs: vec![],
+        outputs: vec![],
+        clobbers: vec![],
+    };
+    let mut slots = Vec::new();
+    let mut named = HashMap::new();
+    let (mut inputs, mut outputs, mut late) = (0u16, 0u16, 0u16);
+    for arg in args {
+        let value = if let Some(n) = arg.immediate {
+            n.to_string()
+        } else {
+            let r = arg.fixed.or_else(|| free.next()).ok_or("too many Rust asm registers")?;
+            let operand = |expr, constraint: &str| AsmOperand {
+                name: None,
+                constraint: constraint.into(),
+                expr,
+                reg: Some(r),
+            };
+            if let Some(src) = arg.input {
+                inputs |= 1 << r;
+                asm.inputs.push(operand(src, "r"));
+            }
+            if let Some(dst) = arg.output {
+                outputs |= 1 << r;
+                if arg.late {
+                    late |= 1 << r;
+                }
+                asm.outputs.push(operand(dst, "=r"));
+            }
+            format!("r{r}")
+        };
+        if let Some(name) = arg.name {
+            if named.insert(name, value).is_some() {
+                return Err("duplicate Rust asm operand".into());
+            }
+        } else if arg.fixed.is_none() {
+            slots.push(value);
+        }
+    }
+    if opts.pure && (!opts.nomem || outputs == 0) {
+        return Err("expected pure Rust asm with nomem and an output".into());
+    }
+    if !opts.nomem {
+        asm.clobbers.push("memory".into());
+    }
+    if !opts.preserves_flags {
+        asm.clobbers.push("cc".into());
+    }
+    let body = format_template(text, &slots, &named, fixed)?;
+    validate(&body, inputs, outputs, late, &opts)?;
+    // rustc's integrated assembler uses unified syntax even on Thumb-1.
+    asm.template = format!(".syntax unified\n{body}");
+    Ok(asm)
+}
+
+fn format_template(mut text: &str, slots: &[String], named: &HashMap<&str, String>, fixed: u16) -> Result<String> {
+    let mut next = 0usize;
+    let mut out = String::new();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    loop {
+        let (literal, rest) = text
+            .split_once('{')
+            .map_or((text, None), |(lit, rest)| (lit, Some(rest)));
+        if literal.contains('}')
+            || literal
+                .split(|c| !word(c))
+                .any(|token| assembler::reg_of(&token.to_ascii_lowercase()).is_some_and(|r| fixed & (1 << r) == 0))
+        {
+            return Err("unmatched brace or undeclared explicit Rust asm register".into());
+        }
+        out.push_str(literal);
+        let Some(rest) = rest else { break };
+        let (key, tail) = rest.split_once('}').ok_or("unclosed Rust asm placeholder")?;
+        if literal.ends_with(word) || tail.starts_with(word) || tail.starts_with('{') {
+            return Err("concatenated Rust asm operands".into());
+        }
+        let value = if key.is_empty() {
+            next += 1;
+            slots.get(next - 1)
+        } else if let Ok(index) = key.parse::<usize>() {
+            slots.get(index)
+        } else {
+            named.get(key)
+        };
+        out.push_str(value.ok_or("unknown Rust asm placeholder")?);
+        text = tail;
+    }
+    Ok(out)
+}
+
+fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Options) -> Result<()> {
+    use crate::c::exec::asm::check_insn;
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ",#_+-.".contains(c))
+        || text.lines().any(|s| s.trim_start().starts_with('.'))
+    {
+        return Err("unsupported Rust asm template syntax".into());
+    }
+    let stmts = assembler::parse(text)?;
+    if !stmts
+        .iter()
+        .all(|s| matches!(s, assembler::Stmt::Insn(i) if i.cond == Cond::Al))
+    {
+        return Err("expected straight-line Rust inline asm".into());
+    }
+    let code = assembler::assemble(&stmts, 0, Target::V7M, &|_| None)?;
+    // The shared executor treats an empty template as a compiler barrier.
+    // A split inout on such a template would still have to copy its input.
+    if code.insns.is_empty() && outputs != 0 {
+        return Err("Rust asm output on an empty template".into());
+    }
+    let mut live = available;
+    for &(addr, _, _) in &code.insns {
+        let op = decode::decode(&code.bytes[addr as usize..], addr, false)
+            .ok_or("truncated Rust asm")?
+            .op;
+        check_insn(&op, 0, code.end)?;
+        let (reads, writes) = match op {
+            Op::Dp {
+                op: DpOp::Adc | DpOp::Sbc,
+                ..
+            }
+            | Op::Dp {
+                src: Operand::Reg { shift: Shift::Rrx, .. },
+                ..
+            } => return Err("Rust asm reads carry".into()),
+            Op::Dp { s: true, .. } | Op::ShiftReg { s: true, .. } | Op::Mul { s: true, .. } if opts.preserves_flags => {
+                return Err("Rust asm changes preserved flags".into());
+            }
+            Op::Dp { .. }
+            | Op::ShiftReg { .. }
+            | Op::Movt { .. }
+            | Op::Mul { .. }
+            | Op::Mla { .. }
+            | Op::Mls { .. }
+            | Op::MulLong { .. }
+            | Op::Bfc { .. }
+            | Op::Bfi { .. }
+            | Op::Bfx { .. }
+            | Op::Extend { .. }
+            | Op::Clz { .. }
+            | Op::Rbit { .. }
+            | Op::Rev { .. }
+            | Op::Rev16 { .. }
+            | Op::Revsh { .. }
+            | Op::Nop => assembler::regs_of(&op).ok_or("unknown Rust asm register effects")?,
+            Op::Sys(sys) if !opts.pure && sys.event_name().is_some() => match sys {
+                SysOp::Mrs { rd, .. } => (0, 1 << rd),
+                SysOp::Msr { rn, .. } => (1 << rn, 0),
+                _ => (0, 0),
+            },
+            _ => return Err("unsupported Rust inline asm instruction".into()),
+        };
+        if reads & !available != 0 || writes & !outputs != 0 {
+            return Err("undeclared Rust asm register read or clobber".into());
+        }
+        // A late output can share an input register. Require all input
+        // values to have been consumed before the first such write.
+        if writes & late != 0 {
+            available &= !live;
+            live = 0;
+        }
+        available |= writes;
+        live &= !writes;
+    }
+    if outputs & !available != 0 {
+        return Err("unwritten Rust asm output".into());
+    }
+    Ok(())
+}

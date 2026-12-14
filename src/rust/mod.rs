@@ -2,6 +2,7 @@
 //! the same typed expressions, control-flow graphs and coverage points as the C
 //! front end. In particular no compiler output stands in for the source.
 
+mod asm;
 mod block_expr;
 mod cfg;
 pub(crate) mod character;

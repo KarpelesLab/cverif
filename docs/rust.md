@@ -168,6 +168,38 @@ the function unsupported. Debug variants require a known `debug_assertions`
 setting from Cargo or the supplied cfg flags. When disabled, their arguments
 can still constrain inferred types but have no runtime effects.
 
+## Inline Thumb assembly
+
+For `core::arch::asm!` and named imports of that macro, cverif substitutes
+registers into the source template and runs the [Thumb assembler and
+executor](assembly.md). The verifier chooses its own registers for `reg`
+operands. It also accepts explicit general-purpose registers such as
+`"r0"` and integer `const` operands. For example,
+
+```rust
+fn reverse(x: u32) -> u32 {
+    let y: u32;
+    unsafe {
+        core::arch::asm!("rev {out}, {input}",
+            out = lateout(reg) y, input = in(reg) x,
+            options(nomem, nostack, pure, preserves_flags));
+    }
+    y
+}
+```
+
+Use side-effect-free 32-bit integer inputs and explicitly typed local
+outputs. Operands can use `in`, `out`, `inout`, `lateout` and `inlateout`.
+Raw register names in instructions require an explicit register operand.
+A late output can share an input register, so a later instruction that
+still needs the original input can prevent verification.
+
+Supported templates contain straight-line integer instructions, hints and
+selected system instructions. The default includes a memory clobber.
+Options are limited to `nomem`, `nostack`, `pure` with `nomem`, and
+`preserves_flags`. Branches, labels, carry inputs, memory operands, stack
+access, `sym` and `clobber_abi` remain unsupported.
+
 ## Function names and calling conventions
 
 - `#[no_mangle]` and `#[unsafe(no_mangle)]` use the function name. For
@@ -314,7 +346,7 @@ requirements.
   when a trait or import might change resolution.
 - Dynamic trait dispatch, general generic instantiation, arbitrary enum
   layouts, procedural macros, automatic destruction, async functions,
-  inline Rust assembly and atomics remain outside this subset.
+  naked Rust assembly and atomics remain outside this subset.
   Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can

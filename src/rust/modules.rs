@@ -226,6 +226,8 @@ impl Names {
                         "ptr"
                             | "slice"
                             | "mem"
+                            | "arch"
+                            | "arch::asm"
                             | "mem::size_of"
                             | "mem::size_of_val"
                             | "mem::align_of"
