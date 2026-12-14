@@ -1801,7 +1801,22 @@ fn enclose(ctx: &mut Ctx, addr: T, base: T, size: T, limit: u64) -> Option<(u64,
             hi = hi.min(k + b);
         }
     }
-    (hi <= limit).then_some((k, hi))
+    if hi > limit {
+        return None;
+    }
+    // A pre-incrementing loop may express buffer[i] as base + k
+    // + stride * (i + 1), where k names the preceding word (#74).
+    // Preserve that word only when this path proves the displacement
+    // reaches the next word, including after machine-width wrapping.
+    let next = 4 - k % 4;
+    let lo = if bd >= next {
+        let n = ctx.tm.konst(32, next);
+        let after = ctx.tm.ule(n, d);
+        if ctx.implied_briefly(after) { k + next } else { k }
+    } else {
+        k
+    };
+    Some((lo.min(hi), hi))
 }
 
 /// Does the term `t` read memory?
@@ -5116,6 +5131,34 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Mark, Need, store_runs, word_mask};
+
+    /// GCC can keep a pointer one word before a buffer and increment
+    /// before the first access. Check a loop step with a nonzero index,
+    /// then allow a zero index and a nonzero one whose stride wraps.
+    #[test]
+    fn first_possible_word_of_an_indexed_store() {
+        use crate::sym::{Ctx, Limits};
+        let mut ctx = Ctx::new(Limits::default());
+        let base = ctx.tm.sym("context", 32);
+        let index = ctx.tm.sym("index", 32);
+        let delta = ctx.tm.shl_c(index, 2);
+        let start = ctx.tm.add_const(base, 36);
+        let addr = ctx.tm.add(start, delta);
+        let four = ctx.tm.konst(32, 4);
+        let zero = ctx.tm.konst(32, 0);
+        let max = ctx.tm.konst(32, 16);
+        let nonzero = ctx.tm.ne(index, zero);
+        let small = ctx.tm.ule(index, max);
+        ctx.pc.extend([small, nonzero]);
+        assert_eq!(super::enclose(&mut ctx, addr, base, four, 512), Some((40, 104)));
+        ctx.pc.pop();
+        assert_eq!(super::enclose(&mut ctx, addr, base, four, 512), Some((36, 104)));
+        let wrap = ctx.tm.konst(32, 1 << 30);
+        let wraps = ctx.tm.eq(index, wrap);
+        ctx.pc.clear();
+        ctx.pc.push(wraps);
+        assert_eq!(super::enclose(&mut ctx, addr, base, four, 512), Some((36, 40)));
+    }
 
     #[test]
     fn stores_across_the_public_mask_boundary() {
