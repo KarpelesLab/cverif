@@ -16544,8 +16544,10 @@ mod tests {
         let code = [(fid, vec![0x1000])].into();
         let run = |opts: &Options| library_outcomes(&prog, &image, &code, &[fid], env.aliasing, opts, false)[0].0;
         assert!(run(&Options::default()));
-        let mut opts = Options::default();
-        opts.deadline = Some(Instant::now());
+        let mut opts = Options {
+            deadline: Some(Instant::now()),
+            ..Options::default()
+        };
         assert!(!run(&opts));
         opts.deadline = None;
         opts.time_limit = Duration::ZERO;
