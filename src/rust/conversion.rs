@@ -5,9 +5,64 @@ use super::expr::{cast, expr};
 use super::*;
 
 impl<'a> Parser<'_, 'a> {
-    /// Keep the Result private to this chain. The successful array or
-    /// reference is never stored in the scalar Result representation.
-    pub(super) fn try_array_conversion(
+    /// Both the receiver type and, optionally, the standard conversion
+    /// trait can be written explicitly. Keep other traits out of this path.
+    pub(super) fn qualified_array_conversion(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        c.expect("<")?;
+        let owner = c.ty(self.prog, &self.names, self.module)?;
+        let (method, target, input) = if c.eat("as") {
+            let spelling = c.peek();
+            let prelude = matches!(spelling, "TryFrom" | "TryInto")
+                && c.t.get(1).is_some_and(|t| t.text == "<")
+                && !self.names.is_imported(&modules::join(self.module, spelling));
+            let path = methods::qualified(c, &self.names, self.module)?;
+            if !prelude && !self.names.standard_trait(&path) {
+                return Err("expected a standard Rust conversion trait".into());
+            }
+            self.core_paths |= !prelude;
+            c.expect("<")?;
+            let arg = c.ty(self.prog, &self.names, self.module)?;
+            c.eat(",");
+            if !c.eat(">>") {
+                c.expect(">")?;
+                c.expect(">")?;
+            }
+            match path.rsplit("::").next() {
+                Some("TryFrom") => ("try_from", owner, Some(arg)),
+                Some("TryInto") => ("try_into", arg, Some(owner)),
+                _ => return Err("expected TryInto or TryFrom".into()),
+            }
+        } else {
+            c.expect(">")?;
+            ("try_from", owner, None)
+        };
+        c.expect("::")?;
+        c.expect(method)?;
+        self.array_conversion_call(c, method, target, input, depth)
+    }
+
+    pub(super) fn array_conversion_call(
+        &mut self,
+        c: &mut Cursor<'a>,
+        method: &str,
+        target: TypeId,
+        input: Option<TypeId>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.check_memory_method(method)?;
+        let mut args = c.group("(")?;
+        let source = self.value_at(&mut args, input, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        let result = self.array_conversion_result(source, c, target, depth + 1)?;
+        // An owned temporary can itself be indexed or borrowed.
+        if memory::fixed(self.prog, result.ty).is_some() {
+            return Ok(self.aggregate(result.loc, result.ty, vec![(0, result)]));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn array_try_into(
         &mut self,
         source: Expr,
         c: &mut Cursor<'a>,
@@ -16,14 +71,27 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         self.check_memory_method("try_into")?;
         c.group("(")?.done()?;
+        let result = self.array_conversion_result(source, c, target, depth)?;
+        if expr::precedence(c.peek()) != 0 {
+            return Err("unknown target of Rust array conversion".into());
+        }
+        Ok(result)
+    }
+
+    /// Keep the Result private to this chain. The successful array or
+    /// reference is never stored in the scalar Result representation.
+    fn array_conversion_result(
+        &mut self,
+        source: Expr,
+        c: &mut Cursor<'a>,
+        target: TypeId,
+        depth: usize,
+    ) -> Result<Expr> {
         c.expect(".")?;
         let method = c.next()?;
         self.check_memory_method(method)?;
         let mut args = c.group("(")?;
         let propagate = method == "ok" && c.eat("?");
-        if expr::precedence(c.peek()) != 0 {
-            return Err("unknown target of Rust array conversion".into());
-        }
 
         let borrowed = memory::is_ref(self.prog, target);
         let array = if borrowed {
@@ -56,6 +124,16 @@ impl<'a> Parser<'_, 'a> {
         } else {
             return Err("expected a slice with matching elements".into());
         };
+
+        if matches!(method, "is_ok" | "is_err") {
+            args.done()?;
+            let test = if method == "is_err" {
+                Self::boolean(loc, EK::LogNot(Box::new(valid)))
+            } else {
+                valid
+            };
+            return Ok(sequence(save, test));
+        }
 
         // Only an exact length permits a copy. Snapshot the successful
         // result before any eager fallback or message can change the input.

@@ -842,6 +842,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
+            "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
             _ if labels::starts(*c) => self.named_value(c, depth),
@@ -1099,6 +1100,14 @@ impl<'a> Parser<'_, 'a> {
                 let path = self.names.resolve(self.module, &name)?;
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
+                    && let Some(owner) = path.strip_suffix("::try_from")
+                    && let Some(&target) = self.names.types.named.get(owner)
+                    && self.is_array(target)
+                {
+                    return self.array_conversion_call(c, "try_from", target, None, depth);
+                }
+                if c.peek() == "("
+                    && !self.functions.contains_key(&path)
                     && let Some(item @ ("sync::atomic::fence" | "sync::atomic::compiler_fence")) =
                         self.names.core_path(&path)
                 {
@@ -1226,7 +1235,7 @@ impl<'a> Parser<'_, 'a> {
                         && self.is_array(x.ty)
                         && let Some(target) = want
                     {
-                        self.try_array_conversion(x, c, target, nesting)?
+                        self.array_try_into(x, c, target, nesting)?
                     } else if name == "cast" && c.eat("::") {
                         c.expect("<")?;
                         let to = c.ty(self.prog, &self.names, self.module)?;

@@ -479,7 +479,11 @@ requirements.
   `try_into().unwrap()` requires exactly four bytes. The verifier also
   handles `expect(message)`, `unwrap_or(default)` and `ok()?` in this
   position. It copies an owned array before evaluating an eager argument
-  and preserves the original storage for borrowed arrays.
+  and preserves the original storage for borrowed arrays. The target can
+  also be explicit, as in `<[u8; 4]>::try_from(buf).is_ok()` or
+  `<&mut [u8; 4]>::try_from(buf).unwrap()`. A type alias can name the
+  array. These conversions require a directly consumed result and
+  unambiguous standard methods.
 - `f32` and `f64` support arithmetic, comparisons, conversions, bit
   reinterpretation and classification methods. Rust float-to-integer casts
   saturate and map NaN to zero. Floating-point calculations share the

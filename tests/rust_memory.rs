@@ -1957,3 +1957,58 @@ fn slice_conversion_saves_input_once_before_eager_arguments() {
     assert_eq!(raw(&f.replace("= 7", "= 1"), identity), Status::Proved);
     assert!(matches!(raw(f, identity), Status::Mismatch(_)));
 }
+
+#[test]
+fn thumb_explicit_conversions() {
+    thumb_mutants(
+        "rust_explicit_conversion.rs",
+        &[
+            ("explicit_array", "&a[1..5]", "&a[..4]"),
+            ("explicit_alias", "[5; 4]", "[6; 4]"),
+            ("explicit_borrow", "expect(\"three\")[1]", "expect(\"three\")[0]"),
+            ("explicit_write", "pair[1] = value", "pair[0] = value"),
+            ("explicit_temp", "&a[2..]", "&a[..2]"),
+            ("explicit_option", "from_ne_bytes(bytes)", "from_be_bytes(bytes)"),
+            ("explicit_into", "unwrap()[2]", "unwrap()[0]"),
+            ("convertible", ".is_ok()", ".is_err()"),
+            ("wrong_length", "[u16; 2]>::try_from(a)", "[u16; 3]>::try_from(a)"),
+        ],
+    );
+}
+
+#[test]
+fn explicit_conversions_check_trait_paths_and_qualified_inputs() {
+    let f = "#[no_mangle] fn f(x:u32)->u32 {
+        let a = [x];
+        <[u32;1] as TryFrom<&[u32]>>::try_from(&a).unwrap()[0]
+    }";
+    let code = &[0x70, 0x47];
+    assert_eq!(raw(f, code), Status::Proved);
+    for root in ["core", "std"] {
+        let qualified = f.replace("TryFrom", &format!("{root}::convert::TryFrom"));
+        assert_eq!(raw(&qualified, code), Status::Proved, "{qualified}");
+        let alias = format!("use {root}::convert::TryFrom as T; {}", f.replace("TryFrom", "T"));
+        assert_eq!(raw(&alias, code), Status::Proved, "{alias}");
+        let shadow = format!("mod {root} {{}} {qualified}");
+        assert!(matches!(raw(&shadow, code), Status::Unsupported(_)), "{shadow}");
+    }
+    let simple = f.replace(" as TryFrom<&[u32]>", "").replace("&a)", "&a[..])");
+    assert_eq!(raw(&simple, code), Status::Proved);
+    for changed in [
+        f.replace("TryFrom", "other::TryFrom"),
+        f.replace("TryFrom", "other::core::convert::TryFrom"),
+        f.replace("TryFrom", "core::hash::Hash"),
+        f.replace("TryFrom", "TryInto"),
+        f.replace("&[u32]", "&[u16]"),
+        f.replace("try_from(&a)", "try_from(&a, &a)"),
+        f.replace("try_from(&a)", "try_into(&a)"),
+        simple.replace("[u32;1]", "[u32;2]"),
+        format!("trait Other {{ fn try_from(a:&[u32])->[u32;1]; }} {simple}"),
+        format!("trait Other {{ fn r#try_from(a:&[u32])->[u32;1]; }} {simple}"),
+        format!("trait TryFrom<T> {{ fn try_from(a:T)->[u32;1]; }} {f}"),
+        format!("use other::TryFrom; {simple}"),
+    ] {
+        let status = raw(&changed, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{changed}: {status:?}");
+    }
+}
