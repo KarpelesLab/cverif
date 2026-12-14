@@ -53,6 +53,21 @@ mutants of both and with hand-written frames that misplace the stack pointer.
 every level (with `-Wall -Wextra -Werror`, so the annotations of `include/cverif.h` cost a
 compiler nothing) and expects each function's verdict, including where the compilers leak.
 
+For the caller propagation regression in [#74](https://github.com/KarpelesLab/cverif/issues/74),
+keep the original compilation database and constant-time marks together.
+Check the JSON reports from Trezor 2.13.1 with the chains present in each image.
+
+```sh
+python3 scripts/check-ct-hmac.py secmon.json sha256
+python3 scripts/check-ct-hmac.py firmware.json sha256 sha512 keccak
+```
+
+The script checks that the initializers, update and finalization routines and
+shared wipe were reached with the relevant callers. Missing edges, zero paths,
+unchecked timing and timing violations fail the check. It accepts bounded
+timing results for reproducing diagnostics and prints the status of each
+function. Always inspect the report for incomplete proofs and other findings.
+
 `tests/discover.rs` strips the symbols from linked images and measures what
 `--discover` finds against the ELF file (function starts and `$t`/`$d` bytes),
 damages symbol tables (entries deleted, sizes removed, addresses shifted, names
