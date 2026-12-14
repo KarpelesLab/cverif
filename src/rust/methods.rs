@@ -39,6 +39,7 @@ fn members<'a>(
             result.push((
                 name,
                 Decl {
+                    bindings: vec![],
                     owner: Some(owner),
                     interface: interface.map(str::to_owned),
                     module: d.module.clone(),
@@ -83,9 +84,17 @@ pub(super) fn collect(krate: &mut Crate<'_>) -> Result<()> {
     for d in &krate.decls {
         let mut head = d.head;
         head.eat("unsafe");
-        if !head.eat("impl") || d.export.unsupported.is_some() || head.peek() == "<" {
+        if !head.eat("impl") || d.export.unsupported.is_some() {
             continue;
         }
+        let params = if head.peek() == "<" {
+            let Ok(params) = impls::parameters(&mut head) else {
+                continue;
+            };
+            Some(params)
+        } else {
+            None
+        };
         let interface = if head.t.iter().any(|t| t.text == "for") {
             let Ok(path) = qualified(&mut head, &krate.names, &d.module) else {
                 continue;
@@ -97,25 +106,41 @@ pub(super) fn collect(krate: &mut Crate<'_>) -> Result<()> {
         } else {
             None
         };
-        let Ok(owner) = head.scalar_type(&krate.names, &d.module) else {
+        let Ok(owners) = impls::owners(head, &krate.names, &d.module, params.as_deref()) else {
             continue;
         };
-        if !head.t.is_empty() || !krate.names.types.paths.contains_key(&owner) {
-            continue;
-        }
-        let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
-        if let Some(path) = &interface {
-            krate.names.interfaces.entry(owner).or_default().push(path.clone());
-            // Specialize default methods in their declaring module. An
-            // unreadable override still shadows the trait's default body.
-            let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
-            for (name, item) in members(traits[path], owner, Some(path), &mut krate.name)? {
-                if !overrides.contains(name) && item.body.is_some() {
-                    methods.push(item);
+        for (owner, bindings) in owners {
+            let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
+            if let Some(path) = &interface {
+                krate.names.interfaces.entry(owner).or_default().push(path.clone());
+                // Specialize default methods in their declaring module. An
+                // unreadable override still shadows the trait's default body.
+                let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
+                for (name, item) in members(traits[path], owner, Some(path), &mut krate.name)? {
+                    if !overrides.contains(name) && item.body.is_some() {
+                        methods.push(item);
+                    }
                 }
             }
+            for (_, mut item) in concrete {
+                if !bindings.is_empty() {
+                    if item.export.symbol.is_some() {
+                        return Err("exported method in a generic Rust impl".into());
+                    }
+                    // A method on a type parameter may select a trait
+                    // instead of the concrete type's inherent method.
+                    // Keep the declaration to prevent a competing fallback.
+                    if item
+                        .body
+                        .is_some_and(|body| body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "("))
+                    {
+                        item.export.unsupported = Some("method lookup in a generic Rust impl".into());
+                    }
+                    item.bindings = bindings.clone();
+                }
+                methods.push(item);
+            }
         }
-        methods.extend(concrete.into_iter().map(|(_, item)| item));
     }
     krate.decls.extend(methods);
     Ok(())

@@ -169,12 +169,26 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn first<T: Copy, const N: usize>(x:&[T;N])->T { x[0] }
             #[inline(never)] pub fn read<'a>(x:&'a u32)->u32 { (*x).rotate_left(3) }
             #[inline(never)] pub fn signed<const K:i32>(x:i32)->i32 { x.wrapping_add(K) }
+            #[repr(C)] pub struct Pair<T> { pub n:T, pub spare:T }
+            impl<U: Copy> Pair<U> {
+                #[inline(never)] pub fn read(&self) -> U { self.n }
+                #[inline(never)] pub fn identity(x:U) -> U { x }
+            }
+            impl Pair<u32> {
+                #[inline(never)] pub fn increase(&self, x:u32) -> u32 { self.n.wrapping_add(x) }
+            }
         }
         #[unsafe(no_mangle)] pub extern "C" fn add(x:u32,y:u32)->u32{ lib::combine(x,y) }
         #[unsafe(no_mangle)] pub extern "C" fn incr(x:u32)->u32{ lib::increment::<5>(x) }
         #[unsafe(no_mangle)] pub extern "C" fn array(x:&[u32;4])->u32{ lib::first(x) }
         #[unsafe(no_mangle)] pub extern "C" fn read_ptr(x:&u32)->u32{ lib::read(x) }
         #[unsafe(no_mangle)] pub extern "C" fn neg(x:i32)->i32{ lib::signed::<-4>(x) }
+        use crate::lib::Pair as Words;
+        #[unsafe(no_mangle)] pub extern "C" fn wide(x:&Words<u32>, y:u32)->u32 {
+            x.read().wrapping_add(x.increase(y))
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn size(x:&Words<usize>)->usize { x.read() }
+        #[unsafe(no_mangle)] pub extern "C" fn typed(y:u32)->u32 { Words::<u32>::identity(y) }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-generics");
     fs::create_dir_all(&dir).unwrap();
@@ -221,6 +235,13 @@ fn rustc_v0_instantiations_and_changed_source() {
         "array",
         "read_ptr",
         "neg",
+        "wide",
+        "size",
+        "typed",
+        "basic::lib::Pair<u32>::read",
+        "basic::lib::Pair<usize>::read",
+        "basic::lib::Pair<u32>::identity",
+        "basic::lib::Pair<u32>::increase",
         "basic::lib::read",
         "basic::lib::signed::<-4i32>",
         "basic::lib::combine::<u32>",
@@ -234,12 +255,86 @@ fn rustc_v0_instantiations_and_changed_source() {
             "{name}: {stdout}"
         );
     }
-    fs::write(&path, src.replace("wrapping_add(K)", "wrapping_sub(K)")).unwrap();
+    fs::write(
+        &path,
+        src.replace("wrapping_add(K)", "wrapping_sub(K)")
+            .replace("{ self.n }", "{ self.spare }"),
+    )
+    .unwrap();
     let stdout = run(1);
+    for owner in ["Pair<usize>::read", "Pair<u32>::read"] {
+        assert!(
+            stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(owner)),
+            "{owner}: {stdout}"
+        );
+    }
     assert!(
         stdout
             .lines()
             .any(|l| l.starts_with("MISMATCH") && l.contains("basic::lib::increment::<5u32>")),
         "{stdout}"
     );
+}
+
+#[test]
+fn concrete_owners_preserve_aliases_and_equal_width_types() {
+    let src = r#"
+        #[repr(C)] struct Counter<T>(T);
+        impl Counter<u32> { fn bump(&self) -> u32 { self.0.wrapping_add(1) } }
+        impl Counter<usize> { fn bump(&self) -> usize { self.0.wrapping_add(2) } }
+        type Index = usize;
+        type Active = Counter<Index>;
+        #[no_mangle] pub extern "C" fn f(x:&Active)->usize { x.bump() }
+    "#;
+    let code = &[0, 0x68, 2, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let other = src.replace("x:&Active)->usize", "x:&Counter<u32>)->u32");
+    assert!(matches!(check(&other, code), Status::Mismatch(_)));
+    let unsupported = src.replace("Counter<Index>", "Counter<Unknown>");
+    assert!(matches!(check(&unsupported, code), Status::Unsupported(_)));
+    let unknown_layout = src.replace("#[repr(C)]", "");
+    assert!(matches!(check(&unknown_layout, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn generic_record_bindings_are_scoped_and_keep_parameter_order() {
+    let src = r#"
+        pub mod data {
+            #[repr(C)]
+            pub struct Pair<A,B> { pub a:A, pub b:B }
+        }
+        use data::Pair;
+        impl<X, Y: Copy> Pair<X,Y> {
+            fn second(&self) -> Y { self.b }
+        }
+        impl<T: Copy> Pair<T, u32> {
+            fn first(&self) -> T { self.a }
+        }
+        #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {
+            let pair = Pair::<i32, u32> { b:x, a:7 };
+            let y = pair.first() as u32;
+            pair.second().wrapping_add(y)
+        }
+    "#;
+    let code = &[7, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert!(matches!(check(&src.replace("a:7", "a:8"), code), Status::Mismatch(_)));
+    let wrong = src.replace("Pair<T, u32>", "Pair<T, usize>");
+    assert!(matches!(check(&wrong, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn local_trait_implementation_binds_the_generic_owner() {
+    let src = r#"
+        #[repr(C)] struct Value<T> { n:T, extra:u32 }
+        trait Extra { fn extra(&self) -> u32; }
+        impl<T> Extra for Value<T> { fn extra(&self) -> u32 { self.extra } }
+        #[no_mangle] pub extern "C" fn f(x:&Value<u32>)->u32 { x.extra() }
+    "#;
+    let code = &[0x40, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let changed = src.replace("self.extra", "self.extra ^ 1");
+    assert!(matches!(check(&changed, code), Status::Mismatch(_)));
+    let competing = format!("{src} impl<T: Custom> Value<T> {{ fn extra(&self)->u32 {{ self.n.rotate_left(1) }} }}");
+    assert!(matches!(check(&competing, code), Status::Unsupported(_)));
 }

@@ -9,6 +9,7 @@ pub(super) struct Types {
     pub variants: HashMap<String, variant::Variant>,
     pub variant_count: HashMap<TypeId, usize>,
     pub named: HashMap<String, TypeId>,
+    pub instances: HashMap<String, Vec<(Vec<String>, TypeId)>>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
     // must never be exposed to code outside that function.
@@ -18,6 +19,16 @@ pub(super) struct Types {
 }
 
 impl Types {
+    fn register_record(&mut self, ty: TypeId, repr: Option<&str>) {
+        if repr.is_none() {
+            self.local_only.insert(ty);
+        }
+        if repr == Some("transparent") {
+            self.transparent.insert(ty);
+        }
+        self.structs.insert(ty);
+    }
+
     pub fn is_struct(&self, ty: TypeId) -> bool {
         self.structs.contains(&ty)
     }
@@ -215,10 +226,32 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             unresolved.push((d, kind, path, head));
         }
     }
+    let mut pending = impls::requests(&krate.decls, names)?;
     // Each successful pass resolves at least one more name. Unresolved
     // dependencies remain unknown types and only fail bodies using them.
     for _ in 0..64 {
-        let before = unresolved.len();
+        let before = unresolved.len() + pending.len();
+        pending.retain(|request| {
+            let Some((path, args, scoped)) = request.resolve(names) else {
+                return true;
+            };
+            if names.types.named.contains_key(&path) {
+                return false;
+            }
+            let Ok(ty) = record(prog, &scoped, request.decl, &path, request.head) else {
+                return true;
+            };
+            names.types.register_record(ty, request.decl.export.repr);
+            names
+                .types
+                .instances
+                .entry(request.base.clone())
+                .or_default()
+                .push((args, ty));
+            names.types.paths.insert(ty, path.clone());
+            names.types.named.insert(path, ty);
+            false
+        });
         unresolved.retain(|(d, kind, path, initial)| {
             let mut head = *initial;
             if *kind == "const" {
@@ -255,13 +288,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 let Ok(ty) = record(prog, names, d, path, head) else {
                     return true;
                 };
-                if d.export.repr.is_none() {
-                    names.types.local_only.insert(ty);
-                }
-                if d.export.repr == Some("transparent") {
-                    names.types.transparent.insert(ty);
-                }
-                names.types.structs.insert(ty);
+                names.types.register_record(ty, d.export.repr);
                 ty
             };
             if *kind != "type" {
@@ -270,7 +297,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             names.types.named.insert(path.clone(), ty);
             false
         });
-        if before == unresolved.len() || unresolved.is_empty() {
+        if before == unresolved.len() + pending.len() || unresolved.is_empty() && pending.is_empty() {
             break;
         }
     }

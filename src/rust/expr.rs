@@ -768,6 +768,20 @@ impl<'a> Parser<'_, 'a> {
                 while c.eat("::") {
                     if c.peek() == "<" {
                         let path = self.names.resolve(self.module, &name)?;
+                        if self.names.types.instances.contains_key(&path) {
+                            let owner = impls::concrete_path(c, self.names, self.module, &path)?;
+                            if c.eat("::") {
+                                let method = modules::join(&owner, c.ident()?);
+                                return self.direct_call(loc, &method, None, c.group("(")?, depth);
+                            }
+                            let ty = *self
+                                .names
+                                .types
+                                .named
+                                .get(&owner)
+                                .ok_or("unknown generic Rust record")?;
+                            return self.construct(loc, ty, c, depth);
+                        }
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                             if !self.functions.contains_key(&path)
                                 && let Some(item) = self.names.core_memory_path(&path)

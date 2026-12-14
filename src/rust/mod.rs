@@ -14,6 +14,7 @@ pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
 mod generic;
+mod impls;
 mod infer;
 mod lex;
 mod loops;
@@ -226,7 +227,10 @@ impl<'s> Tokens<'_, 's> {
         if let Some(ty) = primitive(&name) {
             return Ok(ty);
         }
-        let path = names.resolve(module, &name)?;
+        let mut path = names.resolve(module, &name)?;
+        if self.peek() == "<" {
+            path = impls::concrete_path(self, names, module, &path)?;
+        }
         names
             .scalar_type(&path)?
             .ok_or_else(|| format!("unsupported Rust type '{name}'"))
@@ -307,6 +311,7 @@ fn primitive(name: &str) -> Option<TypeId> {
 }
 
 struct Item<'a> {
+    bindings: impls::Bindings<'a>,
     owner: Option<TypeId>,
     interface: Option<String>,
     module: String,
@@ -570,6 +575,7 @@ fn imports<'a>(
         let ty = f.ty.clone();
         let id = externs.function(prog, f)?;
         out.push(Item {
+            bindings: vec![],
             owner: None,
             interface: None,
             module: module.to_owned(),
@@ -583,6 +589,7 @@ fn imports<'a>(
 }
 
 struct Decl<'a> {
+    bindings: impls::Bindings<'a>,
     owner: Option<TypeId>,
     interface: Option<String>,
     module: String,
@@ -678,6 +685,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             continue;
         }
         krate.decls.push(Decl {
+            bindings: vec![],
             owner: None,
             interface: None,
             module: module.into(),
@@ -692,6 +700,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
 
 fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
     for Decl {
+        bindings,
         owner,
         interface,
         module,
@@ -734,7 +743,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             krate.templates.register(module, name, head, body, loc, c_abi)?;
             continue;
         }
-        if export.symbol.is_none() && (head.peek() != "(" || export.unsupported.is_some()) {
+        if export.symbol.is_none() && (head.peek() != "(" || export.unsupported.is_some() && bindings.is_empty()) {
             continue;
         }
         let body = body.ok_or("missing Rust function body")?;
@@ -750,7 +759,14 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         };
         let mut f = declaration(sym, loc);
         let original = head;
-        if let Err(e) = signature(prog, &mut f, &mut head, c_abi, &krate.names, module).and_then(|()| head.done()) {
+        let scoped;
+        let names = if bindings.is_empty() {
+            &krate.names
+        } else {
+            scoped = impls::bind(&krate.names, module, &bindings)?;
+            &scoped
+        };
+        if let Err(e) = signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|()| head.done()) {
             f.locals.clear();
             f.unsupported = Some(e);
         } else {
@@ -770,6 +786,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         register_function(prog, id, c_abi, export.symbol.is_none(), owner.is_some());
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
+            bindings,
             owner,
             interface,
             module: module.to_owned(),
@@ -888,6 +905,7 @@ pub(crate) fn parse_unit(
     loop {
         let scoped;
         let (module, id, body, names) = if let Some(Item {
+            bindings,
             owner,
             module,
             id,
@@ -897,7 +915,12 @@ pub(crate) fn parse_unit(
         {
             krate.names.current_impl = owner;
             let Some(body) = body else { continue };
-            (module, id, body, &krate.names)
+            if bindings.is_empty() {
+                (module, id, body, &krate.names)
+            } else {
+                scoped = impls::bind(&krate.names, &module, &bindings)?;
+                (module, id, body, &scoped)
+            }
         } else if let Some((module, id, body, bindings)) = krate.templates.next(&mut instances, &krate.names)? {
             scoped = bindings;
             (module, id, body, &scoped)

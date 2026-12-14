@@ -23,9 +23,9 @@ struct Template<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Param<'a> {
-    name: &'a str,
-    constant: Option<&'a str>,
+pub(super) struct Param<'a> {
+    pub name: &'a str,
+    pub constant: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -55,7 +55,7 @@ pub(super) struct Calls<'p, 'a> {
     pub caller: u32,
 }
 
-fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
+pub(super) fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
     head.expect("<")?;
     let mut params = Vec::new();
     while !head.eat(">") {
