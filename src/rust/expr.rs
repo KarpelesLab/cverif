@@ -1,0 +1,435 @@
+//! Integer expressions. Inference is local: a literal can take its type from
+//! the other operand or an enclosing annotation, assignment, call or return.
+//! Never guess the width of a binding from how the binary computes it.
+
+use super::*;
+
+// Only literal subtrees can have this type, and only during parsing.
+const INFER: TypeId = TypeId::MAX;
+
+fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
+    Expr { loc, ty, kind }
+}
+
+fn cast(x: Expr, ty: TypeId) -> Expr {
+    if x.ty == ty {
+        x
+    } else {
+        expr(x.loc, ty, EK::Cast(Box::new(x)))
+    }
+}
+
+fn integer(ty: TypeId) -> bool {
+    matches!(ty, UCHAR | SCHAR | SHORT | USHORT | UINT | INT | ULLONG | LLONG)
+}
+
+fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
+    let (digits, base) = match spelling.as_bytes() {
+        [b'0', b'x', ..] => (&spelling[2..], 16),
+        [b'0', b'o', ..] => (&spelling[2..], 8),
+        [b'0', b'b', ..] => (&spelling[2..], 2),
+        _ => (spelling, 10),
+    };
+    let cut = digits
+        .find(|c: char| c != '_' && !c.is_digit(base))
+        .unwrap_or(digits.len());
+    let (digits, suffix) = digits.split_at(cut);
+    let ty = if suffix.is_empty() {
+        INFER
+    } else {
+        primitive(suffix)
+            .filter(|&t| integer(t))
+            .ok_or_else(|| format!("unsupported Rust literal '{spelling}'"))?
+    };
+    let n = u64::from_str_radix(&digits.replace('_', ""), base).map_err(|_| format!("invalid integer '{spelling}'"))?;
+    Ok(expr(loc, ty, EK::Const(n)))
+}
+
+fn precedence(s: &str) -> u8 {
+    match s {
+        "||" => 1,
+        "&&" => 2,
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+        "|" => 4,
+        "^" => 5,
+        "&" => 6,
+        "<<" | ">>" => 7,
+        "+" | "-" => 8,
+        "*" | "/" | "%" => 9,
+        "as" => 10,
+        "." => 12,
+        _ => 0,
+    }
+}
+
+fn check_depth(depth: usize) -> Result<()> {
+    if depth > 64 {
+        Err("expression nesting limit".into())
+    } else {
+        Ok(())
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    /// Resolve a literal subtree before handing it to the shared IR. The only
+    /// defaulting done here is where no further constraint is possible.
+    pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == INFER && integer(ty) {
+            x.ty = ty;
+            x.kind = match x.kind {
+                EK::Const(n) => EK::Const(n),
+                EK::Neg(v) if self.prog.is_signed(ty) => EK::Neg(Box::new(self.resolve(*v, ty)?)),
+                EK::BitNot(v) => EK::BitNot(Box::new(self.resolve(*v, ty)?)),
+                EK::Bin(op, a, b) => {
+                    let a = self.resolve(*a, ty)?;
+                    return self.arithmetic(op, a, *b);
+                }
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                _ => return Err("invalid inferred integer expression".into()),
+            };
+        }
+        if ty == INFER || ty == VOID || ty != x.ty {
+            return Err("unknown or incompatible Rust operand type (try a suffix or type annotation)".into());
+        }
+        Ok(x)
+    }
+
+    fn unify(&mut self, a: Expr, b: Expr, default: TypeId) -> Result<(Expr, Expr)> {
+        let ty = [a.ty, b.ty, default].into_iter().find(|&t| t != INFER);
+        match ty {
+            Some(ty) => Ok((self.resolve(a, ty)?, self.resolve(b, ty)?)),
+            None => Ok((a, b)),
+        }
+    }
+
+    // The shared executor returns an int for C comparisons and logical
+    // operations. Narrow the result to Rust bool even in larger expressions.
+    fn boolean(loc: Loc, k: EK) -> Expr {
+        cast(expr(loc, INT, k), BOOL)
+    }
+
+    fn arithmetic(&mut self, op: BinOp, a: Expr, b: Expr) -> Result<Expr> {
+        let loc = a.loc;
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let (a, mut b) = if shift { (a, b) } else { self.unify(a, b, INFER)? };
+        let ty = a.ty;
+        if ty != INFER {
+            if !integer(ty) && !(ty == BOOL && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)) {
+                return Err("invalid Rust arithmetic operands".into());
+            }
+            if shift {
+                if b.ty == INFER {
+                    b = self.resolve(b, INT)?;
+                }
+                if !integer(b.ty) {
+                    return Err("non-integer shift count".into());
+                }
+                // Rust wrapping shifts take the count modulo the left width.
+                // C's out-of-range shift assumption must not discard inputs.
+                let m = expr(loc, UINT, EK::Const(u64::from(self.prog.bits(ty) - 1)));
+                b = expr(loc, UINT, EK::Bin(BinOp::And, Box::new(cast(b, UINT)), Box::new(m)));
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                // Even with overflow checks off Rust panics on division by
+                // zero and signed MIN / -1 (also MIN % -1).
+                if !matches!(b.kind, EK::Const(n) if n > 0 && n <= u64::MAX >> (64 - self.prog.bits(ty) + u8::from(self.prog.is_signed(ty))))
+                {
+                    return Err("Rust division or remainder that may panic".into());
+                }
+            }
+        }
+        Ok(expr(loc, ty, EK::Bin(op, Box::new(a), Box::new(b))))
+    }
+
+    pub(super) fn binary(&mut self, s: &str, a: Expr, b: Expr) -> Result<Expr> {
+        use BinOp::*;
+        let loc = a.loc;
+        if s == "&&" || s == "||" {
+            let a = Box::new(self.resolve(a, BOOL)?);
+            let b = Box::new(self.resolve(b, BOOL)?);
+            return Ok(Self::boolean(
+                loc,
+                if s == "&&" { EK::LogAnd(a, b) } else { EK::LogOr(a, b) },
+            ));
+        }
+        if precedence(s) == 3 {
+            let (mut a, mut b) = self.unify(a, b, INT)?;
+            if self.prog.is_ptr(a.ty) {
+                return Err("Rust pointer comparisons".into());
+            }
+            if s.starts_with('>') {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let op = match s {
+                "==" => Eq,
+                "!=" => Ne,
+                "<" | ">" => Lt,
+                _ => Le,
+            };
+            return Ok(Self::boolean(loc, EK::Bin(op, Box::new(a), Box::new(b))));
+        }
+        let op = match s {
+            "+" => Add,
+            "-" => Sub,
+            "*" => Mul,
+            "/" => Div,
+            "%" => Rem,
+            "&" => And,
+            "|" => Or,
+            "^" => Xor,
+            "<<" => Shl,
+            ">>" => Shr,
+            _ => return Err(format!("unsupported operator '{s}'")),
+        };
+        self.unchecked |= matches!(op, Add | Sub | Mul | Shl | Shr);
+        self.arithmetic(op, a, b)
+    }
+
+    fn call(&mut self, loc: Loc, id: u32, args: Vec<Expr>) -> Expr {
+        let ft = self.prog.funcs[id as usize].ty.clone();
+        let ret = ft.ret;
+        let ty = self.prog.intern(Type::Func(ft));
+        let f = expr(loc, ty, EK::Func(id));
+        let ptr = expr(loc, self.prog.ptr_to(ty), EK::Addr(Box::new(f)));
+        expr(loc, ret, EK::Call(Box::new(ptr), args))
+    }
+
+    /// Use the executor's bit-vector primitives. Only these internal names
+    /// are constructed here, never an arbitrary source method name.
+    fn builtin(&mut self, name: String, ret: TypeId, args: Vec<Expr>) -> Expr {
+        let loc = args[0].loc;
+        let params = args.iter().map(|x| x.ty).collect();
+        let ft = FuncType {
+            ret,
+            params,
+            variadic: false,
+            proto: true,
+            nonsecure: false,
+        };
+        let id = match self
+            .prog
+            .funcs
+            .iter()
+            .position(|f| *f.name == name && *f.ty == ft && f.body.is_none())
+        {
+            Some(i) => i as u32,
+            None => {
+                let id = self.prog.funcs.len() as u32;
+                self.prog
+                    .funcs
+                    .push(Func::declaration(name.into(), Arc::new(ft), false, false, loc));
+                id
+            }
+        };
+        self.call(loc, id, args)
+    }
+
+    fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (ty, loc) = (a.ty, a.loc);
+        if ty == INFER {
+            return Err("method on an integer of unknown type".into());
+        }
+        let b = if args.t.is_empty() {
+            None
+        } else {
+            let v = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            Some(v)
+        };
+        if let Some(elem) = self.prog.pointee(ty) {
+            return match (name, b) {
+                ("add", Some(i)) => {
+                    let i = self.resolve(i, UINT)?;
+                    let size = self.prog.size_of(elem).ok_or("unknown pointer element size")?;
+                    Ok(expr(loc, ty, EK::PtrAdd(Box::new(a), Box::new(i), size)))
+                }
+                _ => Err(format!("unsupported pointer method '{name}'")),
+            };
+        }
+        if !integer(ty) {
+            return Err("expected an integer method receiver".into());
+        }
+        let w = self.prog.bits(ty);
+        let unsigned = match w {
+            8 => UCHAR,
+            16 => USHORT,
+            32 => UINT,
+            _ => ULLONG,
+        };
+        match (name, b) {
+            ("wrapping_add", Some(b)) => self.arithmetic(BinOp::Add, a, b),
+            ("wrapping_sub", Some(b)) => self.arithmetic(BinOp::Sub, a, b),
+            ("wrapping_mul", Some(b)) => self.arithmetic(BinOp::Mul, a, b),
+            ("wrapping_neg", None) => Ok(expr(loc, ty, EK::Neg(Box::new(a)))),
+            ("wrapping_shl" | "wrapping_shr", Some(b)) => {
+                let b = self.resolve(b, UINT)?;
+                self.arithmetic(if name == "wrapping_shl" { BinOp::Shl } else { BinOp::Shr }, a, b)
+            }
+            ("rotate_left" | "rotate_right", Some(b)) => {
+                let b = self.resolve(b, UINT)?;
+                let builtin = format!("__builtin_{}{w}", name.replace('_', ""));
+                Ok(cast(
+                    self.builtin(builtin, unsigned, vec![cast(a, unsigned), cast(b, unsigned)]),
+                    ty,
+                ))
+            }
+            ("swap_bytes" | "to_be", None) if w > 8 => Ok(cast(
+                self.builtin(format!("__builtin_bswap{w}"), unsigned, vec![cast(a, unsigned)]),
+                ty,
+            )),
+            ("swap_bytes" | "to_be" | "to_le", None) => Ok(a),
+            ("count_ones", None) => {
+                let (name, to) = if w == 64 {
+                    ("__builtin_popcountll", ULLONG)
+                } else {
+                    ("__builtin_popcount", UINT)
+                };
+                Ok(cast(
+                    self.builtin(name.into(), INT, vec![cast(cast(a, unsigned), to)]),
+                    UINT,
+                ))
+            }
+            _ => Err(format!("unsupported Rust method '{name}'")),
+        }
+    }
+
+    fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = c.loc();
+        match c.peek() {
+            "(" | "{" | "unsafe" => {
+                if c.eat("unsafe") && c.peek() != "{" {
+                    return Err("expected an unsafe block".into());
+                }
+                let mut inner = c.group(c.peek())?;
+                let x = self.parse_expr(&mut inner, 1, depth + 1)?;
+                inner.done()?;
+                Ok(x)
+            }
+            "if" => {
+                c.next()?;
+                let cond = self.parse_expr(c, 1, depth + 1)?;
+                let cond = self.resolve(cond, BOOL)?;
+                let mut left = c.group("{")?;
+                let a = self.parse_expr(&mut left, 1, depth + 1)?;
+                left.done()?;
+                c.expect("else")?;
+                let mut right = c.group("{")?;
+                let b = self.parse_expr(&mut right, 1, depth + 1)?;
+                right.done()?;
+                let (a, b) = self.unify(a, b, INFER)?;
+                Ok(expr(loc, a.ty, EK::Cond(Box::new(cond), Box::new(a), Box::new(b))))
+            }
+            "true" | "false" => Ok(expr(loc, BOOL, EK::Const(u64::from(c.next()? == "true")))),
+            "-" | "!" | "*" => {
+                let op = c.next()?;
+                let x = self.parse_expr(c, 11, depth + 1)?;
+                match op {
+                    "*" => {
+                        if x.ty == INFER {
+                            return Err("expected a pointer".into());
+                        }
+                        let ty = self.prog.pointee(x.ty).ok_or("expected a pointer")?;
+                        // Rust raw memory has no C effective-type restriction. The
+                        // program may follow this body from another unit.
+                        self.prog.strict_aliasing_off = true;
+                        let lv = expr(loc, ty, EK::Deref(Box::new(x)));
+                        Ok(expr(loc, ty, EK::Load(Box::new(lv))))
+                    }
+                    "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
+                    "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
+                    "-" if x.ty == INFER || self.prog.is_signed(x.ty) => {
+                        self.unchecked = true;
+                        Ok(expr(loc, x.ty, EK::Neg(Box::new(x))))
+                    }
+                    _ => Err(format!("unsupported unary '{op}'")),
+                }
+            }
+            s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),
+            _ => {
+                let name = c.ident()?;
+                if c.eat("::") {
+                    let ty = primitive(name).filter(|&t| integer(t)).ok_or("unknown Rust path")?;
+                    let w = self.prog.bits(ty);
+                    let n = match c.next()? {
+                        "MAX" => u64::MAX >> (64 - w + u8::from(self.prog.is_signed(ty))),
+                        "MIN" if self.prog.is_signed(ty) => 1 << (w - 1),
+                        "MIN" => 0,
+                        "BITS" => return Ok(expr(loc, UINT, EK::Const(w.into()))),
+                        _ => return Err("unsupported associated item".into()),
+                    };
+                    return Ok(expr(loc, ty, EK::Const(n)));
+                }
+                if let Some(&id) = self
+                    .scope
+                    .iter()
+                    .rev()
+                    .find(|&&i| &*self.locals[i as usize].name == name)
+                {
+                    let ty = self.locals[id as usize].ty;
+                    let lv = expr(loc, ty, EK::Local(id));
+                    return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
+                }
+                let &id = self
+                    .functions
+                    .get(name)
+                    .ok_or_else(|| format!("unknown Rust name '{name}'"))?;
+                let f = &self.prog.funcs[id as usize];
+                if f.unsupported.is_some() || f.name.starts_with("__builtin_") {
+                    return Err(format!("unsupported Rust callee '{name}'"));
+                }
+                let ft = f.ty.clone();
+                let mut args = c.group("(")?;
+                let mut vs = Vec::new();
+                for &ty in &ft.params {
+                    if !vs.is_empty() {
+                        args.expect(",")?;
+                    }
+                    let arg = self.parse_expr(&mut args, 1, depth + 1)?;
+                    vs.push(self.resolve(arg, ty)?);
+                }
+                args.eat(",");
+                args.done()?;
+                Ok(self.call(loc, id, vs))
+            }
+        }
+    }
+
+    pub(super) fn parse_expr(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {
+        check_depth(depth)?;
+        let mut x = self.atom(c, depth)?;
+        let mut nesting = depth;
+        while precedence(c.peek()) >= min {
+            nesting += 1;
+            check_depth(nesting)?;
+            let op = c.next()?;
+            x = match op {
+                "as" => {
+                    let to = c.ty(self.prog)?;
+                    if x.ty == INFER {
+                        x = self.resolve(x, INT)?;
+                    }
+                    if !integer(to) || !(integer(x.ty) || x.ty == BOOL) {
+                        return Err("unsupported Rust cast".into());
+                    }
+                    cast(x, to)
+                }
+                "." => self.method(x, c.ident()?, c.group("(")?, nesting)?,
+                _ => {
+                    let y = self.parse_expr(c, precedence(op) + 1, nesting)?;
+                    self.binary(op, x, y)?
+                }
+            };
+        }
+        Ok(x)
+    }
+
+    pub(super) fn value(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {
+        let x = self.parse_expr(c, 1, 0)?;
+        let ty = want.unwrap_or(x.ty);
+        if ty == VOID && x.ty == VOID {
+            return Ok(x);
+        }
+        self.resolve(x, ty)
+    }
+}

@@ -288,7 +288,7 @@ impl Options {
     }
 }
 
-/// Parse a set of C translation units into one program.
+/// Parse C translation units and Rust source files (.rs) into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
     parse_units(paths, opts).map_err(|(_, e)| e)
 }
@@ -707,6 +707,9 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
 
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
+    if Path::new(name).extension().is_some_and(|e| e == "rs") {
+        return crate::rust::parse_text(name, src);
+    }
     let target = opts.told(&opts.target);
     // (No compile unit is known to be this text's: only what cverif was told.)
     let facts = gcc_facts(Path::new(name), None, None, opts);
@@ -733,6 +736,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             given_contract(None, opts, &target).or(facts.default_contract)
         };
         Ok(Pre {
+            rust: None,
             sem: semantics(&target, &opts.target, &facts),
             facts,
             toks,
@@ -802,6 +806,14 @@ fn parse_units_collect(
     // then goes file by file in the order given, as the units share one program.
     let preprocess = |index: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let path = &paths[index];
+        if path.extension().is_some_and(|e| e == "rs") {
+            let src = std::fs::read_to_string(path).map_err(|e| Fail {
+                at: Some(index),
+                msg: format!("{}: {e}", path.display()),
+                infeasible: None,
+            })?;
+            return Ok(Pre::rust(path, src));
+        }
         let unit = (opts.per_file.iter())
             .find(|(p, _)| p == path)
             .map_or(&none, |(_, u)| u);
@@ -922,6 +934,7 @@ fn parse_units_collect(
             contract.or(facts.default_contract)
         };
         Ok(Pre {
+            rust: None,
             toks,
             files: pp.files.clone(),
             auto_fill,
@@ -1279,6 +1292,9 @@ struct Fail {
 
 /// One preprocessed unit: its tokens and what the reading found.
 struct Pre {
+    // Rust units have no C tokens or alternative preprocessor readings.
+    // Keep the source for reassembly when a C unit has another reading.
+    rust: Option<String>,
     toks: Vec<lex::Token>,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
@@ -1302,6 +1318,42 @@ struct Pre {
     iso: Option<(u32, FactSource)>,
     /// What is known of the unit's compiler beyond its records (see `GccFacts`).
     facts: GccFacts,
+}
+
+impl Pre {
+    fn rust(path: &Path, src: String) -> Self {
+        Self {
+            rust: Some(src),
+            toks: Vec::new(),
+            files: vec![path.into()],
+            auto_fill: None,
+            contract: Some(FpContract::Off),
+            sem: Semantics {
+                wrapv: Some(true),
+                strict_aliasing: true,
+                aliasing_known: true,
+                signed_char: false,
+                ssp: None,
+                gcc_aliasing: false,
+            },
+            atoms: Default::default(),
+            name_dep: Default::default(),
+            unit_dep: 0,
+            derived: Default::default(),
+            weak_names: Default::default(),
+            hints: Vec::new(),
+            iso: None,
+            facts: GccFacts::default(),
+        }
+    }
+}
+
+/// Assemble a single Rust unit using the same file and unit numbering as for mixed programs.
+pub(crate) fn rust_text(name: &str, src: &str) -> Result<ast::Program, String> {
+    let path = Path::new(name);
+    assemble(&[path.into()], &Options::default(), &[&Pre::rust(path, src.into())])
+        .map(|(prog, _)| prog)
+        .map_err(|mut errors| errors.swap_remove(0).1)
 }
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
@@ -1343,18 +1395,24 @@ fn assemble(
             };
             ids.push(id);
         }
-        let toks = (pre.toks.iter().cloned())
-            .map(|mut t| {
-                t.loc.file = ids[t.loc.file as usize];
-                t
-            })
-            .collect();
-        prog.signed_char = sem.signed_char;
-        let d = parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
-            // (Back to the unit's own numbering, for its file table.)
-            e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
-            vec![(at, fmt_err(files, &e))]
-        })?;
+        let d = if let Some(src) = &pre.rust {
+            crate::rust::parse_unit(&mut prog, &mut externs, ids[0], src)
+                .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
+            parse::UnitDecls::default()
+        } else {
+            let toks = (pre.toks.iter().cloned())
+                .map(|mut t| {
+                    t.loc.file = ids[t.loc.file as usize];
+                    t
+                })
+                .collect();
+            prog.signed_char = sem.signed_char;
+            parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
+                // (Back to the unit's own numbering, for its file table.)
+                e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
+                vec![(at, fmt_err(files, &e))]
+            })?
+        };
         decls.push(d);
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
@@ -1381,7 +1439,7 @@ fn fmt_err(files: &[PathBuf], e: &lex::CError) -> String {
     format!("{f}:{}: {}", e.loc.line, e.msg)
 }
 
-/// Collect the C source files under a path (a file or a directory tree).
+/// Collect the C and Rust source files under a path (a file or a directory tree).
 pub fn collect_sources(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if root.is_file() {
@@ -1394,7 +1452,7 @@ pub fn collect_sources(root: &Path) -> std::io::Result<Vec<PathBuf>> {
             let p = ent?.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|e| e == "c") {
+            } else if p.extension().is_some_and(|e| e == "c" || e == "rs") {
                 out.push(p);
             }
         }

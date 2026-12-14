@@ -432,6 +432,8 @@ pub struct Ctx {
     /// Signed overflow was assumed not to happen in code of a unit whose options are not
     /// known (see `c::exec::CExec::no_overflow`).
     pub(crate) overflow_guessed: bool,
+    /// Assumptions of the Rust bodies this check has entered.
+    pub(crate) rust: crate::rust::Assumptions,
     /// Address of `__stack_chk_guard` in an image built with a stack protector (see
     /// `verify::Protector`).  Its bytes are memory like any other, on both sides.
     pub stack_guard: Option<u32>,
@@ -747,6 +749,7 @@ impl Ctx {
             unlinked_library: Default::default(),
             hang_dropped: false,
             overflow_guessed: false,
+            rust: Default::default(),
             stack_guard: None,
             exposed_accesses: 0,
             guard_kept: false,

@@ -18,6 +18,7 @@ pub mod library;
 pub mod lines;
 pub(crate) mod ranges;
 pub mod report;
+pub mod rust;
 pub mod sat;
 pub mod sym;
 pub mod term;

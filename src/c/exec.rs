@@ -11777,6 +11777,10 @@ impl<'a> CExec<'a> {
         if self.frames.len() >= ctx.limits.max_call_depth {
             return Err(Stop::Truncated("call depth limit".into()));
         }
+        if let Some(a) = p.rust.get(&fid) {
+            ctx.rust.unchecked |= a.unchecked;
+            ctx.rust.native_abi |= a.native_abi;
+        }
         self.activations += 1;
         // An activation whose call stack is that of a cut point (or leads to one) names its
         // locals after that call stack, so that every arrival at the cut point, whatever path

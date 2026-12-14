@@ -87,6 +87,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabi
 
       # (For scripts/ci_shard.py: `python` on every runner.)
       - name: Install Python

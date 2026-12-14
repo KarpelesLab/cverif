@@ -11285,6 +11285,14 @@ fn verify_attempt(
             .assumes
             .push("no exception between a load-exclusive and its store-exclusive".into());
     }
+    if ctx.rust.unchecked {
+        out.report.assumes.push("Rust -C overflow-checks=off".into());
+    }
+    if ctx.rust.native_abi {
+        out.report
+            .assumes
+            .push("Rust word arguments and results use AAPCS".into());
+    }
     if ctx.overflow_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(OVERFLOW_ASSUMPTION.into());
     }

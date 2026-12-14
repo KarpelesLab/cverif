@@ -22,7 +22,7 @@ macro_rules! print {
 }
 
 const USAGE: &str = "\
-cverif - prove that compiled machine code matches its C source
+cverif - prove that compiled machine code matches its C or Rust source
 
 USAGE:
     cverif [OPTIONS] <BINARY> <SOURCE>...
@@ -32,7 +32,7 @@ USAGE:
 ARGS:
     <BINARY>       ELF file with symbols (object or executable), or a raw binary, Intel HEX or
                    S-record image (with --symbols)
-    <SOURCE>...    C or assembly source files, or directories (searched recursively for *.c)
+    <SOURCE>...    C, Rust or assembly files, or directories (searched for *.c and *.rs)
 
 OPTIONS:
     -I <DIR>               Add an include directory
@@ -675,7 +675,7 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
                 files.extend(cverif::c::collect_sources(&s).map_err(|e| format!("{}: {e}", s.display()))?);
             }
             if files.is_empty() {
-                return Err("no C source files found".into());
+                return Err("no C or Rust source files found".into());
             }
             let mut copts = a.copts.with_target(image);
             copts.include_dirs = copts.include_dirs.iter().map(at).collect();
@@ -817,7 +817,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         }
     }
     if files.is_empty() && a.opts.asm_sources.is_empty() {
-        return Err("no C or assembly source files found".into());
+        return Err("no C, Rust or assembly source files found".into());
     }
     let copts = a.copts.with_target(&image);
     let (prog, skipped) = cverif::c::parse_files_lenient(&files, &copts)?;
@@ -825,7 +825,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         eprintln!("cverif: warning: skipping {}: {why}", file.display());
     }
     if skipped.len() == files.len() && a.opts.asm_sources.is_empty() {
-        return Err("none of the C source files could be parsed".into());
+        return Err("none of the C or Rust source files could be parsed".into());
     }
     // The marks of the symbol table mean what the same --constant-time, --secret and --public
     // mean.
@@ -892,7 +892,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     report.source_assumptions = a.copts.assumptions(&image);
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)
-    let mut read_as = copts.target_read_as().describe();
+    let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
+    let mut read_as = if rust_units == 0 {
+        copts.target_read_as().describe()
+    } else {
+        let mut description = "Rust (exported functions, 32-bit Thumb)".to_string();
+        if rust_units < prog.units.len() {
+            description.push_str(", C as ");
+            description.push_str(&copts.target_read_as().describe());
+        }
+        description
+    };
     if let Some(facts) = prog.gcc_facts_described() {
         read_as.push_str(", ");
         read_as.push_str(&facts);
@@ -1368,10 +1378,15 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     println!("core:            {}", image.profile);
     let flags = cverif::detect::detect(image);
     print!("{}", flags.render(explain_flags));
-    println!(
-        "source read as:  {} (taken from the image's records; -D and -U override)",
-        (r.source_read_as.clone()).unwrap_or_else(|| cverif::c::target::Target::for_image(image).describe())
-    );
+    let source = r
+        .source_read_as
+        .clone()
+        .unwrap_or_else(|| cverif::c::target::Target::for_image(image).describe());
+    if source.starts_with("Rust ") {
+        println!("source read as:  {source}");
+    } else {
+        println!("source read as:  {source} (taken from the image's records; -D and -U override)");
+    }
     for (name, meaning) in &r.source_assumptions {
         println!("assumptions:     {name} ({meaning})");
     }

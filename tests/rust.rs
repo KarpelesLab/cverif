@@ -1,0 +1,239 @@
+//! Both raw Thumb fixtures (no compiler needed) and actual rustc objects.
+//! In particular, test differences only visible on overflow or a large shift.
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::{path::Path, process::Command};
+
+fn raw(src: &str, code: &[u8]) -> Report {
+    let p = cverif::rust::parse_text("input.rs", src).unwrap();
+    let i = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let r = verify(&p, &i, &Options::default());
+    assert_eq!(r.funcs.len(), 1, "{:?}", r.absent);
+    r
+}
+
+#[test]
+fn signed_overflow_is_a_real_input() {
+    let src = "#[no_mangle] pub extern \"C\" fn f(x: i32) -> bool {\n x.wrapping_add(1) > x\n}";
+    // movs r0, #1 ; bx lr. Wrong only at i32::MAX.
+    let r = raw(src, &[1, 0x20, 0x70, 0x47]);
+    assert!(
+        matches!(&r.funcs[0].status, Status::Mismatch(why) if why.contains("7fffffff")),
+        "{:?}",
+        r.funcs
+    );
+    let r = raw(&src.replace("x.wrapping_add(1)", "(x + 1)"), &[1, 0x20, 0x70, 0x47]);
+    assert!(
+        matches!(&r.funcs[0].status, Status::Mismatch(why) if why.contains("7fffffff")),
+        "{:?}",
+        r.funcs
+    );
+}
+
+#[test]
+fn shifts_are_masked_in_the_source() {
+    // lsls r0, r1 ; bx lr. ARM gives zero for counts 32..255.
+    let r = raw(
+        "#[unsafe(no_mangle)] pub fn f(x:u32, y:u32)->u32 {x << y}",
+        &[0x88, 0x40, 0x70, 0x47],
+    );
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs);
+}
+
+#[test]
+fn line_numbers_and_build_assumptions() {
+    let code = &[1, 0x30, 0x70, 0x47]; // adds r0, #1 ; bx lr
+    let src =
+        "#![no_std]\n#[unsafe(export_name = \"f\")]\npub extern \"C\" fn g(x: i32) -> i32 {\n x.wrapping_add(1)\n}";
+    let r = raw(src, code);
+    assert_eq!(r.funcs[0].status, Status::Proved);
+    assert!(r.funcs[0].assumes.is_empty());
+    assert!(
+        r.src_points
+            .iter()
+            .any(|p| p.proved && p.file == "input.rs" && p.line == 4)
+    );
+    let r = raw(&src.replace("x.wrapping_add(1)", "x + 1"), code);
+    assert_eq!(r.funcs[0].status, Status::Proved);
+    assert!(r.funcs[0].assumes.iter().any(|a| a.contains("overflow-checks=off")));
+    let r = raw("#[no_mangle] pub fn f(x:u32)->u32{x.wrapping_add(1)}", code);
+    assert_eq!(r.funcs[0].status, Status::Proved);
+    assert!(r.funcs[0].assumes.iter().any(|a| a.contains("AAPCS")));
+}
+
+#[test]
+fn unsupported_constructs_are_local_and_never_proved() {
+    let code = &[0x70, 0x47];
+    for body in [
+        "x / y",
+        "x % y",
+        "x / 0",
+        "some_macro!(x)",
+        "match x { _ => x }",
+        "x.checked_add(y).unwrap()",
+        "let z = 0; x + z",
+    ] {
+        let src = format!("#[no_mangle] pub extern \"C\" fn f(x:u32,y:u32)->u32 {{ {body} }}");
+        let r = raw(&src, code);
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{body}: {:?}",
+            r.funcs
+        );
+    }
+    for src in [
+        "#[cfg(test)] #[no_mangle] pub extern \"C\" fn f(x:u32)->u32{x}",
+        "#[no_mangle] pub fn f(x:u8)->u8{x}",
+        "#[no_mangle] pub extern \"C\" fn f(x:&[u32])->u32{x[0]}",
+    ] {
+        assert!(
+            matches!(raw(src, code).funcs[0].status, Status::Unsupported(_)),
+            "{src}"
+        );
+    }
+    let src = r##"
+        #![no_std]
+        const EXAMPLE: &str = r#" } #[no_mangle] fn fake() { "#;
+        /* } /* { */ } */
+        #[no_mangle] pub extern "C" fn bad(x:u32) -> u32 { todo!("}") }
+        #[unsafe(no_mangle)] pub extern "C" fn f(x:u32) -> u32 { x }
+    "##;
+    let p = cverif::c::parse_text("demo.rs", src, &Default::default()).unwrap();
+    assert_eq!(p.funcs.len(), 2);
+    assert!(p.funcs[0].unsupported.is_some());
+    assert_eq!(raw(src, code).funcs[0].status, Status::Proved);
+    assert!(cverif::rust::parse_text("bad.rs", "#[no_mangle] fn f() {").is_err());
+}
+
+#[test]
+fn mixed_units_resolve_the_same_symbol_in_either_order() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.c"), "extern int f(int); int caller(int x) {return f(x);}").unwrap();
+    std::fs::write(
+        dir.join("b.rs"),
+        "#[unsafe(no_mangle)] pub extern \"C\" fn f(x:i32)->i32 {x.wrapping_add(1)}",
+    )
+    .unwrap();
+    let mut files = cverif::c::collect_sources(&dir).unwrap();
+    assert_eq!(files.len(), 2);
+    let i = Image::from_raw(
+        &[1, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47],
+        0x1000,
+        "00001000 T f\n00001004 T caller\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let p = cverif::c::parse_files(&files, &Default::default()).unwrap();
+        assert_eq!(p.funcs.len(), 2);
+        let r = verify(&p, &i, &Options::default());
+        assert_eq!(r.funcs.len(), 2);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{}", f.name);
+        }
+        files.reverse();
+    }
+}
+
+#[test]
+fn rustc_thumb_objects_and_cli() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-objects");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/thumb.rs");
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping rustc objects: install the {target} target");
+        return;
+    }
+    let obj = dir.join("thumb.o");
+    for level in ["2", "s"] {
+        let output = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "--target",
+                target,
+                "-C",
+                &format!("opt-level={level}"),
+                "-C",
+                "overflow-checks=off",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let result = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&source)
+            .args(["--constant-time", "mix:x", "--json"])
+            .arg(dir.join("report.json"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for name in [
+            "mix",
+            "choose",
+            "narrow",
+            "blend",
+            "store",
+            "twice",
+            "call_twice",
+            "sign",
+            "reverse",
+            "abs_delta",
+        ] {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with("PROVED") && l.split_whitespace().nth(1) == Some(name)),
+                "{name}: {stdout}"
+            );
+        }
+        assert!(stdout.contains("[constant time]"), "{stdout}");
+        let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
+        assert!(json.contains("Rust") && json.contains("mix"));
+    }
+    let changed = dir.join("changed.rs");
+    std::fs::write(
+        &changed,
+        std::fs::read_to_string(&source)
+            .unwrap()
+            .replace("rotate_left(7)", "rotate_left(8)"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&obj)
+        .arg(&changed)
+        .args(["--only", "mix"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("MISMATCH") && stdout.contains("mix"), "{stdout}");
+}
+
+#[test]
+fn no_assumption_that_a_shadowed_name_is_primitive() {
+    for prefix in [
+        "type u32 = i32;",
+        "type r#u32 = i32;",
+        "use types::*;",
+        "macro_rules! alias { () => { type u32 = i32; } } alias!();",
+        "#[make_alias] struct S;",
+    ] {
+        let src = format!("{prefix} #[no_mangle] pub extern \"C\" fn f(x:u32)->u32 {{x >> 1}}");
+        assert!(cverif::rust::parse_text("shadow.rs", &src).is_err(), "{src}");
+    }
+}

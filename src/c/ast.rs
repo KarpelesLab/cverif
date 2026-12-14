@@ -250,6 +250,29 @@ pub struct Func {
     pub(crate) nested: Vec<Rc<str>>,
 }
 
+impl Func {
+    pub(crate) fn declaration(name: Rc<str>, ft: Rc<FuncType>, is_static: bool, is_inline: bool, loc: Loc) -> Self {
+        Func {
+            name,
+            ty: ft,
+            is_static,
+            is_inline,
+            nparams: 0,
+            locals: Vec::new(),
+            body: None,
+            loc,
+            unsupported: None,
+            variadic_def: false,
+            opaque: false,
+            asm: None,
+            asm_blocks: Vec::new(),
+            naked: false,
+            auto_filled: Vec::new(),
+            nested: Vec::new(),
+        }
+    }
+}
+
 /// An inline assembly statement that the front end has no meaning for, but whose place in
 /// the function makes it comparable all the same: the binary must contain exactly these
 /// instructions (see `thumb::asm`) and reach them when the source reaches the statement, with
@@ -795,6 +818,8 @@ pub struct Program {
     /// None where they are not known (overflow is taken to be undefined, which a proof that
     /// relies on it then says: see `exec::CExec::no_overflow`).
     pub(crate) unit_wrapv: Vec<Option<bool>>,
+    /// Rust functions by id, with the assumptions their proofs need.
+    pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,
     /// `Some(1)` `-fstack-protector`, `Some(2)` `-all`, `Some(3)` `-strong`, `Some(4)`
     /// `-explicit` (see `target::Flags::stack_protector`); None where the options are not

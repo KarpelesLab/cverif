@@ -580,6 +580,25 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
 #[derive(Default)]
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
+impl Externs {
+    /// Link a definition from another front end with any C declaration already read.
+    pub(crate) fn define(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
+        match self.0.get(&f.name) {
+            Some(Sym::Func(id)) if prog.funcs[*id as usize].body.is_none() => {
+                prog.funcs[*id as usize] = f;
+                Ok(*id)
+            }
+            Some(_) => Err(format!("multiple definitions of {}", f.name)),
+            None => {
+                let id = prog.funcs.len() as u32;
+                self.0.insert(f.name.clone(), Sym::Func(id));
+                prog.funcs.push(f);
+                Ok(id)
+            }
+        }
+    }
+}
+
 pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
     parse_unit_filling(prog, externs, toks, None)
 }
@@ -2614,24 +2633,9 @@ impl<'a> Parser<'a> {
             }
             None => {
                 let id = self.prog.funcs.len() as u32;
-                self.prog.funcs.push(Func {
-                    name: sym.clone(),
-                    ty: ft,
-                    is_static: spec.is_static,
-                    is_inline: spec.is_inline,
-                    nparams: 0,
-                    locals: Vec::new(),
-                    body: None,
-                    loc,
-                    unsupported: None,
-                    variadic_def: false,
-                    opaque: false,
-                    asm: None,
-                    asm_blocks: Vec::new(),
-                    naked: false,
-                    auto_filled: Vec::new(),
-                    nested: Vec::new(),
-                });
+                self.prog
+                    .funcs
+                    .push(Func::declaration(sym.clone(), ft, spec.is_static, spec.is_inline, loc));
                 id
             }
         };
