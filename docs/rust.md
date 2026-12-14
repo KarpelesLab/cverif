@@ -590,7 +590,10 @@ requirements.
   methods cannot be determined, including an unresolved import, can
   still make the call unsupported.
 - A directly constructed local guard of a known-layout struct can have
-  a `Drop` implementation. The verifier runs destructors in reverse binding
+  a `Drop` implementation. For generic guards, every concrete layout in
+  the crate must have a matching destructor. This includes guards with
+  primitive type parameters or `usize` const parameters.
+  The verifier runs destructors in reverse binding
   order on scope exit, including early returns and loop exits. It saves
   the return value before running these destructors. Moves, overwrites,
   nested owners and unwinding remain unsupported.

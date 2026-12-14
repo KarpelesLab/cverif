@@ -57,3 +57,38 @@ pub fn changed_field(x:&mut u32, v:u32) {
     let mut g = Guard {p:x as *mut u32, value:v};
     g.value ^= 9;
 }
+
+#[repr(C)]
+struct Write<T:Copy> { p:*mut T, value:T }
+
+impl<T:Copy> Drop for Write<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe { *self.p = self.value; }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn set_word(p:*mut u32,v:u32) {
+    let _guard: Write<u32> = Write {p,value:v};
+}
+
+#[unsafe(no_mangle)]
+pub fn set_byte(p:*mut u8,v:u8) {
+    let _guard = Write::<u8> {p,value:v};
+}
+
+#[repr(C)]
+struct Set<const N:usize> { p:*mut usize }
+
+impl<const N:usize> Drop for Set<N> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe { *self.p = N; }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn set_constant(p:*mut usize) {
+    let _guard: Set<17> = Set {p};
+}

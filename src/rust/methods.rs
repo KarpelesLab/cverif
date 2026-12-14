@@ -246,18 +246,21 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<usize> {
             if pair[0].text == "fn" {
                 let name = pair[1].text;
                 if name == "drop" && !is_trait {
-                    let owner = drops::owner(prog, &krate.names, d)?;
-                    let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
-                    if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
-                        return Err("unsupported Rust Drop body".into());
+                    for (owner, bindings) in drops::owners(prog, krate, d)? {
+                        let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
+                        if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
+                            return Err("unsupported Rust Drop body".into());
+                        }
+                        let path = krate
+                            .names
+                            .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
+                        if krate.names.destructors.insert(owner, path).is_some() {
+                            return Err("duplicate Rust Drop implementation".into());
+                        }
+                        let mut item = items.pop().unwrap().1;
+                        specialize(&mut item, &bindings)?;
+                        methods.push(item);
                     }
-                    let path = krate
-                        .names
-                        .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
-                    if krate.names.destructors.insert(owner, path).is_some() {
-                        return Err("duplicate Rust Drop implementation".into());
-                    }
-                    methods.push(items.pop().unwrap().1);
                 }
                 if is_trait {
                     krate

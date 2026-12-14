@@ -6,9 +6,21 @@ use super::{expr::expr, *};
 
 pub(super) const TRAIT: &str = "core::ops::drop::Drop";
 
-pub(super) fn owner(prog: &Program, names: &Names, d: &Decl<'_>) -> Result<TypeId> {
+/// Match a Drop impl against every concrete owner the front end can
+/// construct. A missing match must never silently suppress a destructor.
+pub(super) fn owners<'a>(
+    prog: &Program,
+    krate: &Crate<'a>,
+    d: &Decl<'a>,
+) -> Result<Vec<(TypeId, impls::Bindings<'a>)>> {
+    let names = &krate.names;
     let mut head = d.head;
     head.expect("impl")?;
+    let params = if head.peek() == "<" {
+        Some(impls::parameters(&mut head)?)
+    } else {
+        None
+    };
     if head.eat("Drop") {
         if names.is_imported(&modules::join(&d.module, "Drop")) {
             return Err("ambiguous Rust Drop import".into());
@@ -24,16 +36,47 @@ pub(super) fn owner(prog: &Program, names: &Names, d: &Decl<'_>) -> Result<TypeI
         }
     }
     head.expect("for")?;
-    let owner = head.scalar_type(names, &d.module)?;
-    head.done()?;
-    if d.export.unsupported.is_some() || !names.types.is_struct(owner) {
-        return Err("unsupported Rust Drop implementation".into());
+    let mut target = head;
+    let base = methods::qualified(&mut target, names, &d.module)?;
+    let owners = if target.peek() == "<" {
+        // Only a directly declared generic type may have zero instances.
+        // An unresolved alias could refer to a type we already model.
+        let declared = krate.decls.iter().any(|item| {
+            let mut decl = item.head;
+            (decl.eat("struct") || decl.eat("enum"))
+                && decl.ident().is_ok_and(|n| modules::join(&item.module, n) == base)
+                && decl.peek() == "<"
+                && item.export.unsupported.is_none()
+        });
+        if !declared || names.types.named.contains_key(&base) {
+            return Err("unresolved generic Rust Drop owner".into());
+        }
+        let Some(instances) = names.types.instances.get(&base) else {
+            return Ok(vec![]);
+        };
+        let owners = impls::owners(head, names, &d.module, params.as_deref())?;
+        if owners.len() != instances.len() {
+            return Err("incomplete Rust Drop specialization".into());
+        }
+        owners
+    } else {
+        let owner = head.scalar_type(names, &d.module)?;
+        head.done()?;
+        if params.is_some() {
+            return Err("unexpected parameters on Rust Drop implementation".into());
+        }
+        vec![(owner, vec![])]
+    };
+    for &(owner, _) in &owners {
+        if d.export.unsupported.is_some() || !names.types.is_struct(owner) {
+            return Err("unsupported Rust Drop implementation".into());
+        }
+        names.types.require_layout(owner)?;
+        if prog.records.iter().any(|r| r.fields.iter().any(|f| f.ty == owner)) {
+            return Err("nested Rust destructor".into());
+        }
     }
-    names.types.require_layout(owner)?;
-    if prog.records.iter().any(|r| r.fields.iter().any(|f| f.ty == owner)) {
-        return Err("nested Rust destructor".into());
-    }
-    Ok(owner)
+    Ok(owners)
 }
 
 impl Parser<'_, '_> {
