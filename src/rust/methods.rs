@@ -182,15 +182,16 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
-        let &(id, ref ft) = self
-            .functions
-            .get(path)
-            .ok_or_else(|| format!("unknown Rust name '{path}'"))?;
+        let (id, ft) = if path.starts_with('@') {
+            self.names.dependency_function(path)?
+        } else {
+            self.functions.get(path).cloned()
+        }
+        .ok_or_else(|| format!("unknown Rust name '{path}'"))?;
         let f = &self.prog.funcs[id as usize];
         if f.unsupported.is_some() || f.name.starts_with("__builtin_") {
             return Err(format!("unsupported Rust callee '{path}'"));
         }
-        let ft = ft.clone();
         let mut values = Vec::new();
         if let Some(x) = receiver {
             if f.locals.first().is_none_or(|l| &*l.name != "self") {

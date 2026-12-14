@@ -32,6 +32,7 @@ mod types;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;
+pub(crate) use modules::Libraries;
 use modules::Names;
 use std::{collections::HashMap, sync::Arc};
 
@@ -592,6 +593,13 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         let (mut head, body) = src.item()?;
         option::note_declarations(&mut krate.names, module, head, body);
+        if head.peek() == "extern"
+            && head.t.get(1).is_some_and(|t| t.text == "crate")
+            && (export.unsupported.is_some() || export.symbol.is_some())
+        {
+            return Err(format!("unsupported attribute on extern crate on line {}", loc.line));
+        }
+        krate.names.note_item(module, head)?;
         krate.names.core_shadowed |= head.t.windows(2).any(|pair| {
             matches!(
                 pair[0].text,
@@ -792,6 +800,7 @@ pub(crate) fn parse_unit(
     ids: &[u16],
     sources: &[files::Source],
     opts: &Options,
+    libraries: &mut Libraries,
 ) -> Result<()> {
     let tokens = files::tokens(sources, opts)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
@@ -803,6 +812,7 @@ pub(crate) fn parse_unit(
         items: Vec::new(),
         external: HashMap::new(),
     };
+    krate.names.attach(opts, libraries)?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
         if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
             return Err(format!("ambiguous Rust module '{}'", source.module));
@@ -905,6 +915,16 @@ pub(crate) fn parse_unit(
                 );
             }
         }
+    }
+    if opts.cargo {
+        krate.names.current_impl = None;
+        libraries.insert(
+            sources[0].path.clone(),
+            Arc::new(modules::Library {
+                names: krate.names,
+                functions,
+            }),
+        );
     }
     Ok(())
 }

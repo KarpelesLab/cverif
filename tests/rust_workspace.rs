@@ -86,3 +86,207 @@ fn package_binary_uses_its_own_library() {
         [("shared", helper.as_path())]
     );
 }
+
+#[test]
+fn cross_crate_paths_preserve_source_names_and_lexical_scope() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+    let dir = fixture("cargo-links");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("math.rs");
+    let stream = format!(
+        "{}\n{}",
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    );
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    fs::write(
+        &helper,
+        r#"
+        pub use crate::detail::add as inc;
+        mod detail {
+            #[unsafe(export_name="linked_name")]
+            pub extern "C" fn add(x:u32)->u32 { x.wrapping_add(1) }
+        }
+    "#,
+    )
+    .unwrap();
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |source: &str, opts: &c::Options| {
+        fs::write(&main, source).unwrap();
+        // The consumer is supplied first. A path must be usable regardless
+        // of source order and the callee's exported linker name.
+        let p = c::parse_files(&[main.clone(), helper.clone()], opts).unwrap();
+        let report = verify(&p, &image, &Default::default());
+        report.funcs.iter().find(|f| f.name == "f").unwrap().status.clone()
+    };
+    let direct = r#"#[no_mangle] pub extern "C" fn f(x:u32)->u32 { math::inc(x).wrapping_add(2) }"#;
+    for src in [
+        direct,
+        r#"extern crate math as m;
+           #[no_mangle] pub extern "C" fn f(x:u32)->u32 { m::inc(x).wrapping_add(2) }"#,
+        r#"mod m { pub use math::inc as call; }
+           #[no_mangle] pub extern "C" fn f(x:u32)->u32 { m::call(x).wrapping_add(2) }"#,
+        r#"use math::inc as call;
+           mod math { pub fn inc(x:u32)->u32 { x.wrapping_add(3) } }
+           #[no_mangle] pub extern "C" fn f(x:u32)->u32 { call(x) }"#,
+    ] {
+        assert_eq!(check(src, &opts), Status::Proved, "{src}");
+    }
+    assert!(matches!(
+        check(&direct.replace("math::", "actual_math::"), &opts),
+        Status::Unsupported(_)
+    ));
+    opts.rust_targets = parse(&stream, &opts.rust, None).unwrap();
+    assert!(matches!(check(direct, &opts), Status::Unsupported(_)));
+}
+
+#[test]
+fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
+    use std::{fs, process::Command};
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping Cargo workspace: install the {target} target");
+        return;
+    }
+    let dir = fixture(&format!("cargo-workspace-{}", std::process::id()));
+    let app = dir.join("apps");
+    let helper = dir.join("helper");
+    for path in [&app, &helper] {
+        fs::create_dir_all(path.join("src")).unwrap();
+    }
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"[workspace]
+        resolver = "2"
+        members = ["apps", "helper"]
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        r#"[package]
+        name = "consumer"
+        version = "0.1.0"
+        edition = "2024"
+        [dependencies]
+        my-math = { package="math-lib", features=["fast", "more"], path="../helper" }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        helper.join("Cargo.toml"),
+        r#"[package]
+        name = "math-lib"
+        version = "0.1.0"
+        edition = "2024"
+        [lib]
+        name = "actual_math"
+        [features]
+        fast = []
+        more = []
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        r#"#![no_std]
+        use my_math::add as inc;
+        #[unsafe(no_mangle)]
+        pub extern "C" fn answer(x:u32)->u32 { inc(x).wrapping_add(2) }
+    "#,
+    )
+    .unwrap();
+    let body = r#"#![no_std]
+        #[cfg(all(feature="fast", feature="more"))]
+        #[inline(always)]
+        pub fn add(x:u32)->u32 { x.wrapping_add(1) }
+    "#;
+    let child = helper.join("src/lib.rs");
+    fs::write(&child, body).unwrap();
+    let build = dir.join("target");
+    let cargo = |args: &[&str], file: &str| {
+        let out = Command::new(env!("CARGO"))
+            .current_dir(&dir)
+            .env("CARGO_TARGET_DIR", &build)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let file = dir.join(file);
+        fs::write(&file, out.stdout).unwrap();
+        file
+    };
+    let messages = cargo(
+        &[
+            "rustc",
+            "--offline",
+            "--release",
+            "--message-format=json",
+            "--target",
+            target,
+            "-p",
+            "consumer",
+            "--",
+            "--emit=obj",
+        ],
+        "build.jsonl",
+    );
+    let graph = cargo(
+        &[
+            "metadata",
+            "--offline",
+            "--format-version=1",
+            "--filter-platform",
+            target,
+        ],
+        "metadata.json",
+    );
+    fn object(dir: &Path) -> Option<PathBuf> {
+        fs::read_dir(dir).unwrap().find_map(|file| {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                object(&path)
+            } else {
+                (path.file_name()?.to_str()?.starts_with("consumer-") && path.extension()? == "o").then_some(path)
+            }
+        })
+    }
+    let obj = object(&build.join(target).join("release")).unwrap();
+    let check = |metadata, verdict: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        cmd.arg(&obj)
+            .arg("--cargo-messages")
+            .arg(&messages)
+            .args(["--cargo-crate", "consumer"]);
+        if metadata {
+            cmd.arg("--cargo-metadata").arg(&graph);
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.lines().any(|l| l.starts_with(verdict) && l.contains("answer"))
+                && text.contains("Cargo consumer dependency my_math"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for metadata in [false, true] {
+        check(metadata, "PROVED");
+    }
+    fs::write(&child, body.replace("wrapping_add(1)", "wrapping_add(4)")).unwrap();
+    for metadata in [false, true] {
+        check(metadata, "MISMATCH");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -3,6 +3,24 @@
 
 use super::{Cursor, Result, primitive, primitive_name};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+type Function = (u32, Arc<super::FuncType>);
+pub(crate) type Libraries = HashMap<PathBuf, Arc<Library>>;
+
+/// Preserve the Rust path of each function separately from the spelling
+/// of its linker symbol, including extern "C" functions with export_name.
+pub(crate) struct Library {
+    pub(super) names: Names,
+    pub(super) functions: HashMap<String, Function>,
+}
+
+#[derive(Clone)]
+struct Alias {
+    module: String,
+    path: String,
+}
 
 pub(super) fn join(module: &str, name: &str) -> String {
     if module.is_empty() {
@@ -29,9 +47,11 @@ pub(super) struct Names {
     anonymous_import: bool,
     pub types: super::types::Types,
     modules: HashSet<String>,
-    // Both sides are relative to the crate root. An alias can itself name
-    // another alias, even one declared later in the file.
-    aliases: HashMap<String, String>,
+    // Resolve aliases after all local declarations are known. An import
+    // can itself name an alias, or refer to a dependency's extern name.
+    aliases: HashMap<String, Alias>,
+    dependencies: HashMap<String, Option<Arc<Library>>>,
+    local_names: HashSet<String>,
 }
 
 /// Resolve only the initial crate, self or super segments. A bare first
@@ -68,6 +88,81 @@ fn absolute(module: &str, path: &str) -> Result<String> {
 }
 
 impl Names {
+    pub(super) fn attach(&mut self, opts: &super::Options, libraries: &Libraries) -> Result<()> {
+        for (name, path) in &opts.dependencies {
+            if primitive_name(name) {
+                return Err(format!("Cargo dependency may shadow the primitive type '{name}'"));
+            }
+            self.core_shadowed |= name == "core";
+            self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_item(&mut self, module: &str, mut head: Cursor<'_>) -> Result<()> {
+        if self.dependencies.is_empty() {
+            return Ok(());
+        }
+        if head.eat("extern") && head.eat("crate") {
+            let name = head.ident()?;
+            let local = if head.eat("as") { head.ident()? } else { name };
+            if local != "_" {
+                let key = join(module, local);
+                self.local_names.insert(key.clone());
+                if self.dependencies.contains_key(name) {
+                    let alias = Alias {
+                        module: String::new(),
+                        path: format!("@{name}"),
+                    };
+                    if self.modules.contains(&key) || self.aliases.insert(key.clone(), alias).is_some() {
+                        return Err(format!("ambiguous extern crate '{key}'"));
+                    }
+                }
+            }
+        } else if matches!(head.peek(), "mod" | "struct" | "enum" | "type" | "trait" | "union")
+            && let Some(token) = head.t.get(1)
+        {
+            self.local_names
+                .insert(join(module, token.text.strip_prefix("r#").unwrap_or(token.text)));
+        }
+        Ok(())
+    }
+
+    fn qualify(&self, module: &str, path: &str, alias: Option<&str>) -> Result<String> {
+        if path.starts_with('@') {
+            return Ok(path.into());
+        }
+        let first = path.split("::").next().unwrap();
+        if self.dependencies.contains_key(first) {
+            let key = join(module, first);
+            if !self.local_names.contains(&key) && (!self.is_imported(&key) || alias == Some(&key)) {
+                return Ok(format!("@{path}"));
+            }
+        }
+        absolute(module, path)
+    }
+
+    pub(super) fn dependency_function(&self, path: &str) -> Result<Option<Function>> {
+        let mut names = self;
+        let mut path = path.to_owned();
+        for _ in 0..128 {
+            let Some((name, item)) = path.strip_prefix('@').and_then(|p| p.split_once("::")) else {
+                return Ok(None);
+            };
+            let lib = names
+                .dependencies
+                .get(name)
+                .and_then(Option::as_deref)
+                .ok_or_else(|| format!("unavailable Cargo dependency '{name}'"))?;
+            names = &lib.names;
+            path = names.resolve("", &format!("crate::{item}"))?;
+            if !path.starts_with('@') {
+                return Ok(lib.functions.get(&path).cloned());
+            }
+        }
+        Err("Rust dependency re-export limit".into())
+    }
+
     /// A leading core path may be relative to the current module in our
     /// resolver. Only strip such a prefix when it is a known local module.
     /// Never recognize an arbitrary external path by its suffix.
@@ -192,7 +287,7 @@ impl Names {
         {
             format!("{}{}", self.types.paths[&ty], &path[4..])
         } else {
-            absolute(module, path)?
+            self.qualify(module, path, None)?
         };
         let mut followed = HashSet::new();
         loop {
@@ -207,9 +302,10 @@ impl Names {
                     if !followed.insert(prefix.clone()) {
                         return Err(format!("cyclic Rust import of '{prefix}'"));
                     }
+                    let target = self.qualify(&alias.module, &alias.path, Some(&prefix))?;
                     next = Some(match full[prefix.len()..].strip_prefix("::") {
-                        Some(rest) => join(alias, rest),
-                        None => alias.clone(),
+                        Some(rest) => join(&target, rest),
+                        None => target,
                     });
                     break;
                 }
@@ -274,7 +370,13 @@ impl Names {
         }
         self.core_shadowed |= local == "core";
         let key = join(module, local);
-        if self.modules.contains(&key) || self.aliases.insert(key.clone(), absolute(module, &path)?).is_some() {
+        // Check invalid super paths even if the import is never used.
+        absolute(module, &path)?;
+        let alias = Alias {
+            module: module.to_owned(),
+            path,
+        };
+        if self.modules.contains(&key) || self.aliases.insert(key.clone(), alias).is_some() {
             return Err(format!("ambiguous Rust import '{key}'"));
         }
         Ok(())

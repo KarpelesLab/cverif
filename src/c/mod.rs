@@ -1380,6 +1380,7 @@ fn assemble(
     prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
     prog.hosted = opts.hosted;
     let mut externs = parse::Externs::default();
+    let mut libraries = crate::rust::Libraries::default();
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
@@ -1405,8 +1406,15 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = &pre.rust {
-            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, opts.rust_options(path))
-                .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
+            crate::rust::parse_unit(
+                &mut prog,
+                &mut externs,
+                &ids,
+                src,
+                opts.rust_options(path),
+                &mut libraries,
+            )
+            .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
             parse::UnitDecls::default()
         } else {
             let toks = (pre.toks.iter().cloned())

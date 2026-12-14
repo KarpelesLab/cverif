@@ -63,13 +63,37 @@ cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl
 
 cverif reads each crate root using its build name, enabled features,
 build-script `cfg` settings, debug assertions, test mode and overflow
-profile. Select a single crate with `--cargo-crate sensor` to exclude
-other targets, such as host build dependencies. Procedural macro and
-build-script targets themselves are skipped. Supply the original files
-at the paths recorded by Cargo. The messages do not contain all rustc
-flags. Give extra conditions as described below. With
+profile. Use `--cargo-crate sensor` to select the crate and its resolved
+library dependencies. This excludes unrelated targets such as host build
+dependencies. Procedural macro and build-script targets are skipped.
+Supply the original files at the paths recorded by Cargo. The messages
+omit some rustc flags. Give extra conditions as described below. With
 overflow checks enabled cverif has to prove that the operation cannot
 panic on each path reaching it.
+
+For calls into other crates, capture Cargo's resolved dependency graph
+with the same platform, features and lockfile as the build.
+
+```sh
+cargo metadata --offline --format-version=1 --filter-platform thumbv7em-none-eabi > metadata.json
+cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl \
+    --cargo-metadata metadata.json --cargo-crate sensor
+```
+
+cverif reads these files without running Cargo. It matches normal
+dependencies by package ID and uses Cargo's resolved names, including
+renames and inherited workspace dependencies. Calls can use direct paths,
+`use` aliases and re-exports of ordinary functions. The report lists the
+source root chosen for each dependency. Multiple versions of a selected
+library with the same crate name are ambiguous and rejected.
+
+Without `--cargo-metadata`, a binary can still call its own package's
+library. cverif also reads simple one-line entries in `[dependencies]` such
+as `math = { path = "../math" }` and
+`calc = { package = "math", path = "../math" }`. The manifest must
+match a compiled library's path. Supply metadata for optional,
+target-specific, registry and other dependencies. Calls through unresolved
+paths stay unsupported.
 
 ## Conditional compilation
 
