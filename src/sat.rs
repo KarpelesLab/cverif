@@ -460,11 +460,12 @@ pub struct Solver {
 }
 
 /// Debugging aid: with `CVERIF_SAT_RECORD` set to a directory, every solver records the calls
-/// made to it, and a solver that finds its own state broken (conflict analysis, see
-/// `Solver::analyze`) writes them there before it panics: `Record::replay` then makes the
-/// same calls on a new solver, which reaches the same state.  (The solver is deterministic
-/// given its calls: a wall-clock deadline is the only input the record leaves out.)
+/// made to it. Conflict analysis saves them before reporting a broken state. If another
+/// panic unwinds past the solver, its destructor saves the same information for replay.
+#[derive(Default)]
 struct Record {
+    /// Cleared on the first save so unwinding does not write the same record twice.
+    dir: Option<std::path::PathBuf>,
     /// The calls: a tag, then its numbers (`op`).
     ops: Vec<u32>,
 }
@@ -481,14 +482,15 @@ impl Record {
     /// (the one input that is not a call: with it, a replay stops where the run stopped).
     const CLOCK: u32 = 7;
 
-    fn dir() -> Option<&'static std::path::Path> {
-        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-        DIR.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD").map(Into::into))
-            .as_deref()
-    }
-
     fn start() -> Option<Box<Record>> {
-        Self::dir().map(|_| Box::new(Record { ops: Vec::new() }))
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let dir = DIR
+            .get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD").map(Into::into))
+            .as_ref()?;
+        Some(Box::new(Record {
+            dir: Some(dir.clone()),
+            ops: Vec::new(),
+        }))
     }
 
     /// Append a call: `tag`, the 64-bit `nums`, then the count of `items` and the items.
@@ -505,12 +507,18 @@ impl Record {
     }
 
     /// Write the record to a new file of the directory; its path.
-    fn save(&self) -> Option<std::path::PathBuf> {
+    fn save(&mut self) -> Option<std::path::PathBuf> {
+        use std::io::Write;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = self.dir.take()?;
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = Self::dir()?.join(format!("sat-{}-{n}.rec", std::process::id()));
-        let bytes: Vec<u8> = self.ops.iter().flat_map(|w| w.to_le_bytes()).collect();
-        std::fs::write(&path, bytes).ok()?;
+        let path = dir.join(format!("sat-{}-{n}.rec", std::process::id()));
+        // A record can be large. Avoid allocating a second copy during unwinding.
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+        for word in &self.ops {
+            file.write_all(&word.to_le_bytes()).ok()?;
+        }
+        file.flush().ok()?;
         Some(path)
     }
 
@@ -579,7 +587,7 @@ impl Record {
 impl Drop for Record {
     fn drop(&mut self) {
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ALL.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD_ALL").is_some()) {
+        if std::thread::panicking() || *ALL.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD_ALL").is_some()) {
             self.save();
         }
     }
@@ -1234,8 +1242,8 @@ impl Solver {
 
     /// With `CVERIF_SAT_RECORD`: write the record of the calls made (see `Record`).
     #[cold]
-    fn save_record(&self) {
-        if let Some(path) = self.record.as_ref().and_then(|r| r.save()) {
+    fn save_record(&mut self) {
+        if let Some(path) = self.record.as_mut().and_then(|r| r.save()) {
             eprintln!("sat: the calls made to the solver are recorded in {}", path.display());
         }
     }
@@ -3621,7 +3629,7 @@ mod tests {
         for seed in 1..40u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut s = Solver::new();
-            s.record = Some(Box::new(Record { ops: Vec::new() }));
+            s.record = Some(Box::default());
             let nvars = 6 + rng.below(30) as u32;
             let mut answers = Vec::new();
             for _ in 0..30 {
@@ -3657,12 +3665,35 @@ mod tests {
         }
     }
 
+    /// A panic outside conflict analysis still leaves a replayable sequence of calls.
+    #[test]
+    fn record_saved_during_unwind() {
+        let dir = std::env::temp_dir().join(format!("cverif-sat-unwind-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let error = std::panic::catch_unwind(|| {
+            let mut s = Solver::new();
+            s.record = Some(Box::new(Record {
+                dir: Some(dir.clone()),
+                ops: Vec::new(),
+            }));
+            s.add_clause(&[pos(0)]);
+            s.solve(&[neg(0)], NO_LIMIT);
+            panic!("outside analysis");
+        });
+        assert!(error.is_err());
+        let mut files = std::fs::read_dir(&dir).unwrap();
+        let answers = replay_file(files.next().unwrap().unwrap().path());
+        assert!(files.next().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(answers, [SatResult::Unsat]);
+    }
+
     /// A solve the wall clock stopped replays as it ran: the record says at which count of
     /// conflicts, and the replay stops there, so the calls after it meet the same state.
     #[test]
     fn a_clock_stop_replays() {
         let mut s = Solver::new();
-        s.record = Some(Box::new(Record { ops: Vec::new() }));
+        s.record = Some(Box::default());
         pigeonhole(&mut s, 7, 6);
         s.deadline = Some(Instant::now());
         // (The deadline is looked at when the count of conflicts is a multiple of 256.)
@@ -3687,14 +3718,18 @@ mod tests {
         let Some(path) = std::env::var_os("CVERIF_SAT_REPLAY") else {
             return;
         };
-        let bytes = std::fs::read(&path).expect("read the record");
+        let answers = replay_file(path);
+        eprintln!("replayed {} solves: {answers:?}", answers.len());
+    }
+
+    fn replay_file(path: impl AsRef<std::path::Path>) -> Vec<SatResult> {
+        let bytes = std::fs::read(path).expect("read the record");
         let ops: Vec<u32> = bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|w| u32::from_le_bytes(*w))
             .collect();
-        let (_, answers) = Record::replay(&ops, true);
-        eprintln!("replayed {} solves: {answers:?}", answers.len());
+        Record::replay(&ops, true).1
     }
 }
