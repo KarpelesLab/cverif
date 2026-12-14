@@ -200,6 +200,7 @@ impl Parser<'_, '_> {
                 let value = &mut items[0].1;
                 *value = self.resolve(value.clone(), ty)?;
             }
+            SK::Expr(x) if x.ty == expr::NEVER => *x = self.resolve(x.clone(), VOID)?,
             SK::Expr(x) if untyped(x.ty) => match &mut x.kind {
                 EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) => {
                     let EK::Local(id) = lv.kind else {

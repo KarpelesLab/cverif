@@ -519,10 +519,7 @@ impl<'a> Parser<'_, 'a> {
         if !c.t.is_empty() && !(labels::starts(saved) && left.ty == VOID && c.peek() != ";") {
             c.expect(";")?;
         }
-        if left.ty == expr::NEVER {
-            return Ok(SK::Expr(self.resolve(left, VOID)?));
-        }
-        if left.ty == VOID {
+        if matches!(left.ty, VOID | expr::NEVER) {
             return Ok(SK::Expr(left));
         }
         let ty = left.ty;

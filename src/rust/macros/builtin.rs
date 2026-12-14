@@ -2,13 +2,28 @@
 //! been collected. Only then can we distinguish a prelude macro or a
 //! core path from an unrelated import with the same last segment.
 
-use super::super::{BOOL, Cursor, EK, Expr, Parser, VOID, expr::expr, infer, modules};
+use super::super::{
+    BOOL, Cursor, EK, Expr, Parser, VOID,
+    block_expr::sequence,
+    expr::{NEVER, expr},
+    infer, modules,
+};
 use super::{Expander, Result, Token, Tokens, cursor, opening};
 
 pub(super) fn standard(name: &str) -> bool {
     matches!(
         name,
-        "matches" | "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne"
+        "panic"
+            | "unreachable"
+            | "todo"
+            | "unimplemented"
+            | "matches"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
     )
 }
 
@@ -97,6 +112,16 @@ impl<'a> Parser<'_, 'a> {
             "<standard>" => true,
             _ => return Err(format!("unexpanded Rust macro '{spelling}!'")),
         };
+        if matches!(name, "panic" | "unreachable" | "todo" | "unimplemented") {
+            // Even unreachable arguments may constrain a numeric local.
+            // The proof excludes every path reaching the invocation, so
+            // no formatting or unwinding behavior is assumed.
+            if !args.t.is_empty() && self.untyped_locals() {
+                return Err("Rust panic message may constrain an inferred local".into());
+            }
+            let guard = self.builtin("__builtin_rust.panic".into(), VOID, vec![expr(loc, BOOL, EK::Const(0))]);
+            return Ok(sequence(guard, expr(loc, NEVER, EK::Const(0))));
+        }
         // Disabled debug assertions still participate in type inference.
         // They can be omitted entirely if all visible locals are typed.
         if !enabled && !self.untyped_locals() {
@@ -135,6 +160,9 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn untyped_locals(&self) -> bool {
-        self.scope.iter().any(|&id| infer::untyped(self.locals[id as usize].ty))
+        self.scope.iter().any(|&id| {
+            let ty = self.locals[id as usize].ty;
+            infer::untyped(ty) || self.prog.types.get(ty as usize).is_none()
+        })
     }
 }

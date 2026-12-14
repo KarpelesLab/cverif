@@ -9181,13 +9181,13 @@ impl<'a> CExec<'a> {
                     }
                     return Ok(value);
                 }
-                if matches!(method, "assert" | "wide.divisor") && vals.len() == 1 {
+                if matches!(method, "assert" | "panic" | "wide.divisor") && vals.len() == 1 {
                     let holds = ctx.tm.nonzero(vals[0].0);
                     if !ctx.implied(holds) {
-                        let why = if method == "wide.divisor" {
-                            "Rust division or remainder by zero may panic"
-                        } else {
-                            "Rust assertion may panic"
+                        let why = match method {
+                            "wide.divisor" => "Rust division or remainder by zero may panic",
+                            "panic" => "a Rust panic macro may be reached",
+                            _ => "Rust assertion may panic",
                         };
                         return Err(Stop::Unsupported(why.into()));
                     }

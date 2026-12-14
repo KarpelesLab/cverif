@@ -167,6 +167,10 @@ the condition on every path reaching the assertion. A possible panic leaves
 the function unsupported. Debug variants require a known `debug_assertions`
 setting from Cargo or the supplied cfg flags. When disabled, their arguments
 can still constrain inferred types but have no runtime effects.
+For `panic!`, `unreachable!`, `todo!` and `unimplemented!`, the verifier
+must prove the invocation is unreachable. This also works in expressions
+such as a final wildcard arm of a match. Formatting and unwinding on a
+panic path remain unsupported.
 
 ## Inline Thumb assembly
 

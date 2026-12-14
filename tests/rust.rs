@@ -96,7 +96,7 @@ fn unsupported_constructs_are_local_and_never_proved() {
         #![no_std]
         const EXAMPLE: &str = r#" } #[no_mangle] fn fake() { "#;
         /* } /* { */ } */
-        #[no_mangle] pub extern "C" fn bad(x:u32) -> u32 { todo!("}") }
+        #[no_mangle] pub extern "C" fn bad(x:u32) -> u32 { unknown!("}") }
         #[unsafe(no_mangle)] pub extern "C" fn f(x:u32) -> u32 { x }
     "##;
     let p = cverif::c::parse_text("demo.rs", src, &Default::default()).unwrap();

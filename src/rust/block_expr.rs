@@ -64,7 +64,8 @@ fn prepend(kind: SK, tail: Expr, loc: Loc, remaining: &mut usize) -> Result<Expr
 /// Keep straight-line blocks as expressions for local type inference.
 fn needs_control(stmt: &Stmt) -> bool {
     match &stmt.kind {
-        SK::Empty | SK::Expr(_) | SK::Init { .. } => false,
+        SK::Expr(value) => value.ty == expr::NEVER,
+        SK::Empty | SK::Init { .. } => false,
         SK::Block(stmts) => stmts.iter().any(needs_control),
         SK::If(_, yes, no) => needs_control(yes) || no.as_deref().is_some_and(needs_control),
         _ => true,
@@ -74,6 +75,7 @@ fn needs_control(stmt: &Stmt) -> bool {
 fn jumps(stmt: &Stmt) -> bool {
     match &stmt.kind {
         SK::Return(_) | SK::Break | SK::Continue | SK::Goto(_) => true,
+        SK::Expr(value) => value.ty == expr::NEVER,
         SK::Block(stmts) => stmts.last().is_some_and(jumps),
         SK::If(_, yes, Some(no)) => jumps(yes) && jumps(no),
         _ => false,

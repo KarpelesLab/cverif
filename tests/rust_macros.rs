@@ -181,6 +181,13 @@ fn rustc_item_and_expression_macros() {
         #[unsafe(no_mangle)] pub extern "C" fn next_possible(x:u32)->u32 {
             matches!(x.checked_add(1), Some(n) if n > x) as u32
         }
+        #[unsafe(no_mangle)] pub extern "C" fn low_bits(x:u32)->u32 {
+            match x & 3 {
+                0..=2 => x,
+                3 => 17,
+                _ => unreachable!("only two bits"),
+            }
+        }
 
         macro_rules! child {
             ($name:ident) => {
@@ -268,6 +275,7 @@ fn rustc_item_and_expression_macros() {
         "seventh",
         "checked",
         "next_possible",
+        "low_bits",
         "from_before",
         "from_after",
         "from_leaf",
@@ -427,4 +435,33 @@ fn standard_macro_names_can_be_shadowed() {
         status(&f.replace("matches!", "other::matches!"), &[1, 0x20, 0x70, 0x47]),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn explicit_panics_are_obligations_in_diverging_arms() {
+    let identity = &[0x70, 0x47];
+    for text in [
+        "panic!(\"bad {}\", x)",
+        "unreachable!()",
+        "todo!()",
+        "core::unimplemented!()",
+    ] {
+        let src = format!("#[no_mangle] fn f(x:u32)->u32 {{ let a=if x!=x {{ {text}; }} else {{ x }}; a }}");
+        let result = status(&src, identity);
+        assert_eq!(result, Status::Proved, "{text}: {result:?}");
+        let possible = src.replace("x!=x", "x!=0");
+        let result = status(&possible, identity);
+        assert!(
+            matches!(&result,Status::Unsupported(why) if why.contains("panic macro")),
+            "{text}: {result:?}"
+        );
+        let src = format!("#[no_mangle] fn f(x:u32)->u32 {{ match x & 3 {{ 0..=3 => x, _ => {text} }} }}");
+        assert_eq!(status(&src, identity), Status::Proved);
+        assert!(matches!(
+            status(&src.replace("x & 3", "x & 7"), identity),
+            Status::Unsupported(_)
+        ));
+    }
+    let local = "macro_rules! panic { () => { 7u32 } } #[no_mangle] fn f(x:u32)->u32 { panic!() }";
+    assert!(matches!(status(local, identity), Status::Mismatch(_)));
 }
