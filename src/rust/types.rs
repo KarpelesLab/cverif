@@ -247,11 +247,13 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         }
     }
     let mut pending = impls::requests(&krate.decls, names)?;
-    let mut associated = None;
+    let mut associated = Vec::new();
+    let mut seen = HashSet::new();
+    names.associated.defer_trait_lookup = true;
     // Each successful pass resolves at least one more name. Unresolved
     // dependencies remain unknown types and only fail bodies using them.
     for _ in 0..64 {
-        let before = unresolved.len() + pending.len() + associated.as_ref().map_or(0, Vec::len);
+        let before = unresolved.len() + pending.len() + associated.len();
         pending.retain(|request| {
             let Some((path, args, scoped)) = request.resolve(names) else {
                 return true;
@@ -322,25 +324,27 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             names.types.named.insert(path.clone(), ty);
             false
         });
-        if let Some(items) = &mut associated {
-            associated::resolve(prog, names, items);
-        }
-        let remaining = unresolved.len() + pending.len() + associated.as_ref().map_or(0, Vec::len);
+        associated::resolve(prog, names, &mut associated);
+        let remaining = unresolved.len() + pending.len() + associated.len();
         if before == remaining || remaining == 0 {
-            if associated.is_none() {
-                // Establish concrete owners before looking up their items.
-                // Declarations using an associated type or constant are
-                // retried alongside the definitions on the next pass.
-                let items = associated::collect(names, &krate.decls)?;
-                if !items.is_empty() {
-                    associated = Some(items);
+            // A projection can unlock a type alias used as an impl
+            // owner. Discover those items before allowing implicit
+            // trait lookup to select a competing default.
+            let items = associated::collect(names, &krate.decls, &mut seen)?;
+            if !items.is_empty() {
+                associated.extend(items);
+                continue;
+            }
+            if names.associated.defer_trait_lookup {
+                names.associated.defer_trait_lookup = false;
+                if remaining != 0 {
                     continue;
                 }
             }
-            break;
+            return Ok(());
         }
     }
-    Ok(())
+    Err("Rust type and constant dependency limit".into())
 }
 
 impl<'a> Parser<'_, 'a> {

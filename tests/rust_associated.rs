@@ -107,6 +107,28 @@ fn unavailable_or_competing_constants_cannot_select_a_fallback() {
 }
 
 #[test]
+fn projections_can_unlock_a_concrete_impl_owner() {
+    let src = r#"
+        #[repr(C)] struct A(u32);
+        #[repr(C)] struct B<T>(T);
+        trait Project { type Word; }
+        impl Project for A { type Word = u32; }
+        type Word = <A as Project>::Word;
+        type Alias = B<Word>;
+        impl Alias { const N:u32=3; }
+        trait Get { const N:u32=2; }
+        impl Get for B<u32> {}
+        const ROOT: u32 = B::<u32>::N;
+        #[no_mangle] pub extern "C" fn f()->u32 { ROOT }
+    "#;
+    // A competing generic lookup can remain unsupported. It cannot
+    // silently use the default before learning about the alias.
+    assert!(matches!(check(src, &[2, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
+    let unique = src.replace("impl Get for B<u32> {}", "");
+    assert_eq!(check(&unique, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
 fn unknown_generic_bounds_cannot_choose_an_inherent_item_over_a_trait() {
     let src = r#"
         trait Activate {}

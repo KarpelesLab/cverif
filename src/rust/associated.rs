@@ -14,6 +14,7 @@ pub(super) enum Kind {
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     candidates: HashMap<(Kind, String), HashSet<Option<String>>>,
+    pub defer_trait_lookup: bool,
     // Default bodies resolve Self through the trait even when a concrete
     // impl has a same-named inherent item. Impl bodies see the owner.
     pub context: Option<(String, bool)>,
@@ -58,6 +59,9 @@ impl Names {
             || kind == Kind::Value && (self.types.variants.contains_key(&path) || self.constants.contains_key(&path))
         {
             return Ok(path);
+        }
+        if self.associated.defer_trait_lookup {
+            return Err(format!("pending Rust associated item '{path}'"));
         }
         let mut choices = candidates.iter().flatten().filter(|candidate| {
             context.is_some_and(|(active, _)| active == *candidate) || self.visible_trait(module, candidate)
@@ -160,7 +164,11 @@ pub(super) struct Pending<'a> {
     bindings: impls::Bindings<'a>,
 }
 
-pub(super) fn collect<'a>(names: &mut Names, decls: &[Decl<'a>]) -> Result<Vec<Pending<'a>>> {
+pub(super) fn collect<'a>(
+    names: &mut Names,
+    decls: &[Decl<'a>],
+    seen: &mut HashSet<(usize, TypeId)>,
+) -> Result<Vec<Pending<'a>>> {
     let mut traits = HashMap::new();
     for d in decls {
         let mut head = d.head;
@@ -176,7 +184,7 @@ pub(super) fn collect<'a>(names: &mut Names, decls: &[Decl<'a>]) -> Result<Vec<P
         }
     }
     let mut pending = Vec::new();
-    for d in decls {
+    for (index, d) in decls.iter().enumerate() {
         let Some((interface, owners)) = methods::implementation(d, names) else {
             continue;
         };
@@ -188,6 +196,9 @@ pub(super) fn collect<'a>(names: &mut Names, decls: &[Decl<'a>]) -> Result<Vec<P
             None => None,
         };
         for (owner, bindings) in owners {
+            if !seen.insert((index, owner)) {
+                continue;
+            }
             let mut overridden = HashSet::new();
             for (i, decl) in std::iter::once(d).chain(default).enumerate() {
                 let from_trait = i != 0;
@@ -202,7 +213,11 @@ pub(super) fn collect<'a>(names: &mut Names, decls: &[Decl<'a>]) -> Result<Vec<P
                     let base = names.item_path(Some(owner), None, &decl.module, def.name);
                     let path = names.item_path(Some(owner), interface.as_deref(), &decl.module, def.name);
                     let candidates = names.associated.candidates.entry((def.kind, base)).or_default();
-                    if !candidates.insert(interface.clone()) {
+                    // Once implicit lookups are allowed, a newly discovered
+                    // competing impl could change an already evaluated item.
+                    if !names.associated.defer_trait_lookup && !candidates.is_empty()
+                        || !candidates.insert(interface.clone())
+                    {
                         return Err(format!("ambiguous Rust associated item '{path}'"));
                     }
                     if def.kind == Kind::Value {
