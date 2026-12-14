@@ -12955,16 +12955,17 @@ fn library_jobs(
     relied: Option<&BTreeSet<String>>,
     ct_relied: &BTreeSet<&str>,
 ) -> Vec<LibraryJob> {
-    // Only calls which actually gave a routine secrets need its timing
-    // checked. Include direct marks too.
+    // The final report checks timing for direct marks and routines
+    // actually given secrets.
     let check_ct = |name: &str| {
         opts.ct_spec
             .as_ref()
             .is_some_and(|s| s.is_ct(name) || ct_relied.contains(name))
     };
-    // Before the callers run under --timeout, queue the linked routines
-    // with reference text. A declaration alone doesn't say whether the
-    // compiler kept a call. Select the actual report entries afterwards.
+    // Before the callers run under --timeout, queue linked routines
+    // with either reference text or a proof against a contract alone.
+    // A declaration alone doesn't say whether the compiler kept a call.
+    let early = relied.is_none() && opts.only.is_empty();
     let mut todo = Vec::new();
     let mut seen = HashSet::new();
     for (i, sym) in image.symbols.iter().enumerate() {
@@ -12972,14 +12973,9 @@ fn library_jobs(
         if sym.kind != SymKind::Func || !library_code(image, env, name) {
             continue;
         }
-        // Normally one verdict per address under the name calls use.
-        // Check timing under each name requested, with its own reference
-        // text and parameter marks. Aliases can have different prototypes.
         let timing = check_ct(name);
-        if !timing && image.func_at(sym.addr).is_none_or(|s| s.name != name) {
-            continue;
-        }
-        let selected = relied.is_some_and(|names| names.contains(name))
+        let selected = early
+            || relied.is_some_and(|names| names.contains(name))
             || ct_relied.contains(name)
             || opts.only.iter().any(|o| o == name)
             || (opts.only.is_empty() && timing);
@@ -12993,15 +12989,29 @@ fn library_jobs(
                         Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
                     )
             }
-            Some(_) => {
-                selected || (opts.only.is_empty() && (relied.is_none() || prog.funcs.iter().all(|f| *f.name != *name)))
-            }
+            Some(_) => selected || (opts.only.is_empty() && prog.funcs.iter().all(|f| *f.name != *name)),
         };
-        if wanted && seen.insert((sym.addr, name)) {
-            todo.push(LibraryJob {
-                symbol: i as u32,
-                timing,
-            });
+        if !wanted || !seen.insert((sym.addr, name)) {
+            continue;
+        }
+        let symbol = i as u32;
+        // Normally one verdict per address under the name calls use.
+        // Check timing under each name requested, with its own reference
+        // text and parameter marks. Aliases can have different prototypes.
+        if timing || image.func_at(sym.addr).is_some_and(|s| s.name == name) {
+            todo.push(LibraryJob { symbol, timing });
+        }
+        // For a memory or absolute-value routine, a caller may request
+        // timing even without a direct mark. Its policy is already known
+        // (see `library_routine`), so do that check early as well (#149).
+        // Keep both keys: a plain proof says nothing about timing, and an
+        // unused timing check must not affect the functional verdict.
+        if early
+            && !timing
+            && opts.ct_spec.is_some()
+            && (crate::ct::mem_policy(name).is_some() || abs_routine(name).is_some())
+        {
+            todo.push(LibraryJob { symbol, timing: true });
         }
     }
     todo
@@ -15042,8 +15052,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .filter_map(|f| f.constant_time.as_ref())
         .flat_map(|ct| ct.rests_on.iter().map(|(name, _)| name.as_str()))
         .collect();
-    // The actual dependencies may add a timing obligation or a helper
-    // qualified only on demand. Reuse only the exact jobs run earlier.
+    // Keep only the checks the actual dependencies call for. Reuse
+    // only exact jobs, including the timing obligation.
     let routines = library_jobs(prog, image, &env, opts, Some(&relied), &ct_relied);
     let remaining: Vec<u32> = (0..routines.len() as u32)
         .filter(|&i| !early.contains_key(&routines[i as usize]))
@@ -15936,6 +15946,56 @@ mod tests {
             timing: true,
             ..routine
         }));
+    }
+
+    /// A deadline reached while checking callers leaves no time to run
+    /// any job missing from the initial queue. Check the exact keys the
+    /// callers request, including a timing check under an alias (#149).
+    #[test]
+    fn runtime_queue_covers_late_timing_and_contract_requests() {
+        use super::{CEnv, Image, Options, library_jobs};
+        let image = Image::from_raw(
+            &[0; 16],
+            0x1000,
+            "1000 T memcpy\n1002 T bzero\n1002 T explicit_bzero\n1004 T __aeabi_uldivmod\n\
+             1006 T abs\n1008 T __gnu_cmse_nonsecure_call\n100a T strcmp\n",
+        )
+        .unwrap();
+        let prog = crate::c::parse_text("app.c", "void entry(void) {}", &Default::default()).unwrap();
+        let env = CEnv::new(&prog, &image);
+        let mut opts = Options::default();
+        opts.ct.funcs.push(("entry".into(), vec![]));
+        opts.ct_spec = Some(crate::ct::Spec::new(&prog, &image, &[], &opts.ct).unwrap().into());
+        let early = library_jobs(&prog, &image, &env, &opts, None, &Default::default());
+        let relied = ["__aeabi_uldivmod", "__gnu_cmse_nonsecure_call"]
+            .map(String::from)
+            .into();
+        let timed = ["memcpy", "explicit_bzero", "abs"].into();
+        let late = library_jobs(&prog, &image, &env, &opts, Some(&relied), &timed);
+        let key = |j: &super::LibraryJob| (image.symbols[j.symbol as usize].name.as_str(), j.timing);
+        for job in &late {
+            assert!(early.contains(job), "missing early proof for {:?}", key(job));
+        }
+        for name in timed {
+            assert!(late.iter().map(key).any(|k| k == (name, true)));
+        }
+        for name in &relied {
+            assert!(late.iter().map(key).any(|k| k == (name.as_str(), false)));
+        }
+        // An unrelated mark does not add timing claims or unused helpers
+        // to the report. Ordinary calls still get a separate plain check.
+        let plain = library_jobs(
+            &prog,
+            &image,
+            &env,
+            &opts,
+            Some(&Default::default()),
+            &Default::default(),
+        );
+        assert!(plain.iter().all(|j| early.contains(j) && !j.timing));
+        assert!(plain.iter().map(key).any(|k| k == ("memcpy", false)));
+        assert!(!plain.iter().map(key).any(|(n, _)| relied.contains(n)));
+        assert!(!early.iter().map(key).any(|k| k == ("strcmp", true)));
     }
 
     #[test]

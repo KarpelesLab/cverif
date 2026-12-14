@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 465;
+const FORMAT: u32 = 466;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -794,8 +794,11 @@ impl Qualified {
         };
         let o = format!("cverif-qualified {FORMAT}\n{line}\nend\n");
         let path = self.path(addr, contracts, work);
-        // (Written under another name first: another run may be reading.)
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        // The plain and timing jobs can reach the same contract on two
+        // workers. Give each writer its own file until it is complete.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{id}.tmp", std::process::id()));
         if std::fs::write(&tmp, o).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
