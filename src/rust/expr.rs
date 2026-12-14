@@ -533,10 +533,12 @@ impl<'a> Parser<'_, 'a> {
             }
             "if" => {
                 c.next()?;
-                let cond = self.parse_expr(c, 1, depth + 1)?;
-                let cond = self.resolve(cond, BOOL)?;
+                let (cond, binding) = self.condition(c, depth + 1)?;
                 let mut left = c.group("{")?;
+                let start = self.scope.len();
+                self.scope.extend(binding);
                 let a = self.parse_expr(&mut left, 1, depth + 1)?;
+                self.scope.truncate(start);
                 left.done()?;
                 c.expect("else")?;
                 let mut right = c.group("{")?;

@@ -356,3 +356,44 @@ fn methods_preserve_panic_paths_and_none() {
         );
     }
 }
+
+#[test]
+fn rustc_option_patterns() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn yes(x:u32,y:u32) -> u32 { if let Some(n) = x.checked_add(y) { n } else { x } }
+        #[unsafe(no_mangle)] pub extern "C" fn no(x:i32) -> i32 { if let None = x.checked_neg() { 87 } else { -x } }
+        #[unsafe(no_mangle)] pub extern "C" fn shadow(x:u32,y:u32) -> u32 { let z = if let Some(x) = x.checked_sub(y) { x } else { y }; x ^ z }
+        #[unsafe(no_mangle)] pub extern "C" fn guard(x:u32) -> u32 { if let Some(_) = x.checked_add(1) { return x + 1; } x }
+        #[unsafe(no_mangle)] pub extern "C" fn sweep(x:u32) -> u32 { let mut y = x & 3; while let Some(z) = y.checked_sub(1) { y = z; } y }
+        #[unsafe(no_mangle)] pub extern "C" fn matched(x:u32,y:u32) -> u32 { match x.checked_add(y) { Some(v) => v, None => y } }
+        #[unsafe(no_mangle)] pub extern "C" fn reverse(x:i32,y:i32) -> i32 { match x.checked_div(y) { None => 13, Some(v) => v, } }
+        #[unsafe(no_mangle)] pub extern "C" fn ignored(x:i32) -> bool { match x.checked_abs() { Some(_) => true, _ => false } }
+        #[unsafe(no_mangle)] pub extern "C" fn guarded(x:u32) -> u32 {
+            match x.checked_sub(1) {
+                Some(n) if n != 0 && 100 / n > 2 => n,
+                Some(_) => x,
+                None => 12,
+            }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn nested(x:u32) -> u32 {
+            let y:u32 = match x.checked_add(1) { None => 18, _ => 32 };
+            x ^ y
+        }
+    "#;
+    let Some(image) = compile("patterns", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+}
+
+#[test]
+fn integer_option_patterns_reject_ambiguous_bindings() {
+    // A constant is a refutable pattern, not a new binding.
+    let src = r#"const ZERO: u32 = 0;
+        #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {
+            if let Some(ZERO) = x.checked_add(0) { x } else { 21 }
+        }"#;
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let r = check(&identity, src);
+    assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{:?}", r.funcs[0]);
+}

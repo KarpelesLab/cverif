@@ -52,6 +52,9 @@ impl<'a> Parser<'_, 'a> {
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
         let mut arms = src.group("{")?;
+        if option::payload(self.prog, ty).is_some() {
+            return self.option_match(test, arms, depth);
+        }
         if !self.prog.is_integer(ty) {
             return Err("expected an integer or boolean match".into());
         }
@@ -59,7 +62,7 @@ impl<'a> Parser<'_, 'a> {
         let (save, value) = self.save("<match>", test);
         let mut covered = HashSet::new();
         let mut branches = vec![];
-        let mut result = loop {
+        let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
                 return Err("expected an exhaustive Rust match within nesting limit".into());
             }
@@ -125,6 +128,16 @@ impl<'a> Parser<'_, 'a> {
             }
             branches.push((cond, body));
         };
+        self.finish_match(loc, save, branches, result)
+    }
+
+    pub(super) fn finish_match(
+        &mut self,
+        loc: Loc,
+        save: Expr,
+        branches: Vec<(Expr, Expr)>,
+        mut result: Expr,
+    ) -> Result<Expr> {
         for (test, yes) in branches.into_iter().rev() {
             let (yes, no) = self.unify(yes, result, INFER)?;
             result = expr(loc, yes.ty, EK::Cond(Box::new(test), Box::new(yes), Box::new(no)));

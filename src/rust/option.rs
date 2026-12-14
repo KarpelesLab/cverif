@@ -113,3 +113,112 @@ impl<'a> Parser<'_, 'a> {
         Ok(then(save, result))
     }
 }
+
+enum Pattern<'a> {
+    Some(&'a str),
+    None,
+    Wildcard,
+}
+
+impl Pattern<'_> {
+    fn test(&self, flag: Expr) -> Expr {
+        match self {
+            Self::Some(_) => flag,
+            Self::None => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
+            Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
+        }
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+        let name = c.next()?;
+        if self.names.may_be_pattern(self.module, name) {
+            return Err(format!("ambiguous Option variant '{name}'"));
+        }
+        match name {
+            "Some" => {
+                let mut inner = c.group("(")?;
+                inner.eat("mut");
+                let binding = if inner.eat("..") { "_" } else { inner.ident()? };
+                inner.eat(",");
+                inner.done()?;
+                if self.names.may_be_pattern(self.module, binding) || matches!(binding, "true" | "false") {
+                    return Err(format!("unsupported constant pattern '{binding}'"));
+                }
+                Ok(Pattern::Some(binding))
+            }
+            "None" => Ok(Pattern::None),
+            "_" => Ok(Pattern::Wildcard),
+            _ => Err("expected Some or None".into()),
+        }
+    }
+
+    /// Only put the payload's binding in scope in its own arm. Assign
+    /// this private integer when evaluating the condition, so an inferred
+    /// arm can still get its type from the surrounding expression.
+    fn bind_option(&mut self, pat: &Pattern<'a>, save: Expr, value: Expr) -> (Expr, Option<u32>) {
+        if let Pattern::Some(name) = *pat
+            && name != "_"
+        {
+            let id = self.locals.len() as u32;
+            let (assign, _) = self.save(name, value);
+            return (then(save, assign), Some(id));
+        }
+        (save, None)
+    }
+
+    /// Read the condition after `if` or `while`. A let pattern can
+    /// introduce a binding for the successful branch.
+    pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Option<u32>)> {
+        if !c.eat("let") {
+            let cond = self.parse_expr(c, 1, depth)?;
+            return Ok((self.resolve(cond, BOOL)?, None));
+        }
+        let pat = self.option_pattern(c)?;
+        c.expect("=")?;
+        let x = self.parse_expr(c, 1, depth)?;
+        let (save, value, flag) = self.unpack(x)?;
+        let (save, binding) = self.bind_option(&pat, save, value);
+        Ok((then(save, pat.test(flag)), binding))
+    }
+
+    pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = test.loc;
+        let (mut save, value, flag) = self.unpack(test)?;
+        let (mut some, mut none) = (false, false);
+        let mut branches = Vec::new();
+        let result = loop {
+            if branches.len() + depth > 64 || arms.t.is_empty() {
+                return Err("expected an exhaustive Option match within nesting limit".into());
+            }
+            arms.eat("|");
+            let pat = self.option_pattern(&mut arms)?;
+            let binding;
+            (save, binding) = self.bind_option(&pat, save, value.clone());
+            let start = self.scope.len();
+            self.scope.extend(binding);
+            let mut cond = pat.test(flag.clone());
+            if arms.eat("if") {
+                let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
+                cond = self.binary("&&", cond, guard)?;
+            } else {
+                some |= matches!(pat, Pattern::Some(_) | Pattern::Wildcard);
+                none |= matches!(pat, Pattern::None | Pattern::Wildcard);
+            }
+            arms.expect("=>")?;
+            let block = arms.peek() == "{";
+            let body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            self.scope.truncate(start);
+            if !arms.eat(",") && !block {
+                arms.done()?;
+            }
+            if some && none {
+                arms.done()?;
+                break body;
+            }
+            branches.push((cond, body));
+        };
+        self.finish_match(loc, save, branches, result)
+    }
+}

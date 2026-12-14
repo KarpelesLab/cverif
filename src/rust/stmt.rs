@@ -387,8 +387,8 @@ impl<'a> Parser<'_, 'a> {
             let mut arms = Vec::new();
             let other = loop {
                 c.expect("if")?;
-                let test = self.value(c, Some(BOOL))?;
-                arms.push((test, c.group("{")?));
+                let (test, binding) = self.condition(c, 0)?;
+                arms.push((test, binding, c.group("{")?));
                 if arms.len() + depth > 48 {
                     return Err("too many nested branches".into());
                 }
@@ -402,9 +402,12 @@ impl<'a> Parser<'_, 'a> {
             let tail = tail && c.t.is_empty() && other.is_some();
             let depth = depth + arms.len();
             let mut no = other.map(|b| self.block(b, tail, depth).map(Box::new)).transpose()?;
-            for (test, body) in arms.into_iter().rev() {
+            for (test, binding, body) in arms.into_iter().rev() {
                 let loc = test.loc;
+                let start = self.scope.len();
+                self.scope.extend(binding);
                 let yes = Box::new(self.block(body, tail, depth)?);
+                self.scope.truncate(start);
                 no = Some(Box::new(Stmt {
                     kind: SK::If(test, yes, no),
                     loc,
@@ -413,8 +416,11 @@ impl<'a> Parser<'_, 'a> {
             return Ok(no.unwrap().kind);
         }
         if c.eat("while") {
-            let test = self.value(c, Some(BOOL))?;
+            let (test, binding) = self.condition(c, 0)?;
+            let start = self.scope.len();
+            self.scope.extend(binding);
             let body = self.block(c.group("{")?, false, depth + 1)?;
+            self.scope.truncate(start);
             return Ok(SK::While(test, Box::new(body)));
         }
         if c.peek() == "break" || c.peek() == "continue" {
