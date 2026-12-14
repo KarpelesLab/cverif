@@ -135,10 +135,24 @@ build predicates as `#[cfg]`. Procedural macros are outside this model.
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
+- A local trait with a concrete implementation can use static dispatch,
+  including default methods and qualified calls like `<H as Read>::delta(h)`.
+  Ambiguous method lookup can leave a body unsupported.
+- Generic free functions are specialized at source call sites. The front
+  end handles primitive types and scalar const arguments, with limited
+  inference from typed arguments. For example, use `fold::<u32, 4>(a)`
+  when inference cannot determine both arguments. Type aliases preserve
+  the distinction between `usize` and `u32` for symbol lookup. Lifetime
+  parameters do not affect the machine calling convention.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
   `no_mangle` alone does not specify a C ABI.
+- For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
+  the report records the assumed word order. The first word is the tag
+  (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
+  checked for either `Result` variant and only for `Some` in an `Option`.
+  An opaque call returning this pair can remain unsupported.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
   An array passed by value uses AAPCS aggregate layout. These assumptions
   appear in the report. Only small arrays of at most four bytes are accepted
@@ -158,6 +172,11 @@ requirements.
   64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
   their Rust widths. Integer casts truncate or extend according to the source
   type. Comparisons produce booleans.
+- A `char` input is assumed to be a Unicode scalar value. Character ranges
+  skip the surrogate interval. The verifier handles character and byte
+  literals, ASCII tests and case conversion, UTF-8 and UTF-16 lengths,
+  and selected Unicode predicates. Checking code that reads a lookup table
+  can require the linked image containing the table.
 - **Standalone files default to `-C overflow-checks=off`.** Use
   `--rust-overflow-checks` for a checked build, or supply Cargo messages
   to use each crate's own profile. With checks off, results relying on
@@ -185,8 +204,8 @@ requirements.
   `if`/`else`, `while`, `break`, `continue` and calls to functions in the
   same crate are supported. Use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
-  A `for` loop can iterate over a half-open integer range such as `0..n`
-  when at least one bound has a known type. Iteration over arrays and
+  A `for` loop can iterate over half-open and inclusive ranges such as
+  `0..n` and `1..=n`. Iteration over arrays and
   borrowed slices supports `iter`, `iter_mut`, `copied` and `enumerate`.
   The usual loop proof and unrolling limits apply.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
@@ -194,17 +213,29 @@ requirements.
   are assumed to have a declared discriminant. The verdict lists this
   assumption. A `match` expression can use literals, byte ranges, constants,
   alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
-  enum cases can list all values explicitly. For local `Option` values the
-  verifier also handles `if let`, `while let` and `match`.
-- Literal types come from the surrounding expression
-  or type annotation. Give a literal-only binding a suffix or annotation,
-  such as `let mut n = 0u32;`. Separate calls and pointer accesses into
-  statements when their evaluation order matters.
-- Raw pointers to integers support dereference, stores and in-bounds
-  `.add(index)`. As in C the accesses must be valid and aligned. A raw
+  enum cases can list all values explicitly.
+- `Option` and `Result` support constructors, `if let`, `while let`, `match`
+  and selected methods. A `let` initializer can end in `?` to return early
+  for `None` or a matching error type. General error conversions are unsupported.
+- Local closures can use their definition scope or capture scalar values
+  with `move`. The verifier models lazy callbacks for `Option::map`,
+  `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`. Escaping
+  closures and the layout of a closure environment remain unsupported.
+- Literal types can come from later uses of a local or range variable.
+  If inference fails, give a suffix or annotation such as `let mut n = 0u32;`.
+  Operands and call arguments are evaluated left to right. Built-in
+  assignments evaluate the right side before the destination.
+- Thin raw pointers support casts, address comparisons, offsets, wrapping
+  arithmetic and distances. Loads and stores include unaligned and volatile
+  operations. Each access must satisfy the validity and alignment rules of
+  the corresponding Rust operation. A raw
   dereference disables C type-based alias assumptions for the program,
   including mixed-language calls. The same conservative alias treatment
   applies to Rust borrows.
+- Operations resolved through `core::ptr`, `core::slice` and `core::mem`
+  assume those paths refer to the standard core library. These include
+  constructing slices from raw parts, copies, swaps and replacements.
+  Size and alignment queries require known layouts.
 - Shared and mutable references, fixed scalar arrays and borrowed scalar
   slices support loads and stores. Safe indexing requires a proof of the
   bounds check on every path. Array copies have independent storage.
@@ -213,9 +244,9 @@ requirements.
   A call to a runtime helper also needs a model or the helper's code.
   Methods reached through automatic borrowing can remain unsupported
   when a trait or import might change resolution.
-- Trait resolution, general generic instantiation, procedural macros,
-  automatic destruction, async functions, volatile operations and atomics
-  remain outside this subset.
+- Dynamic trait dispatch, general generic instantiation, arbitrary enum
+  layouts, procedural macros, automatic destruction, async functions,
+  inline Rust assembly and atomics remain outside this subset.
   Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
