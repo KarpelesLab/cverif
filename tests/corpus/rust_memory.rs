@@ -230,3 +230,72 @@ pub fn reference_loop(x:u32, y:u32)->u32 {
     }
     a[0] ^ a[1]
 }
+
+#[unsafe(no_mangle)]
+pub fn offset(a: &[u32; 4]) -> u32 {
+    let b = &a[1..3];
+    b[0] ^ b[1]
+}
+
+#[unsafe(no_mangle)]
+pub fn suffix(a: &[u32]) -> u32 {
+    if a.len() < 2 { return 7; }
+    let b = &a[1..];
+    b[0] ^ (b.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn segment(a: &[u8], i:usize, j:usize) -> usize {
+    if i <= j && j <= a.len() { a[i..j].len() } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub fn closed(a: &mut [u32], i:usize) {
+    if i < a.len() {
+        let p = &mut a[..=i];
+        p[i] ^= 7;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn entire(a: &[u32; 5]) -> u32 {
+    let b = &a[..];
+    b[4]
+}
+
+#[unsafe(no_mangle)]
+pub fn empty_tail(a: &[u32]) -> usize {
+    let b = &a[a.len()..];
+    b.len()
+}
+
+#[unsafe(no_mangle)]
+pub fn immediate(a: &[u32; 5]) -> u32 {
+    a[1..4][1]
+}
+
+#[unsafe(no_mangle)]
+pub fn chained(a: &[u32; 5]) -> u32 {
+    a[1..4][1..=2][1]
+}
+
+fn start(x: &mut usize) -> usize {
+    *x ^= 2;
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn side_effect(a: &[u32; 5]) -> u32 {
+    let mut i = 0usize;
+    let b = &a[start(&mut i)..];
+    b[1] ^ (i as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn iterate_middle(a: &[u32; 5]) -> u32 {
+    let mut x=0u32;
+    for &word in &a[1..4] {
+        x ^= word;
+    }
+    x
+}

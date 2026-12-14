@@ -114,6 +114,16 @@ fn thumb_references_and_arrays() {
             "xor_few",
             "change_few",
             "reference_loop",
+            "offset",
+            "suffix",
+            "segment",
+            "closed",
+            "entire",
+            "empty_tail",
+            "immediate",
+            "chained",
+            "side_effect",
+            "iterate_middle",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -139,10 +149,11 @@ fn thumb_references_and_arrays() {
         let altered = src
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("word ^ (i as u32)", "word ^ (i as u32 + 1)")
-            .replace("*word ^= value", "*word ^= !value");
+            .replace("*word ^= value", "*word ^= !value")
+            .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, &image, &Options::default());
-        for name in ["by_value", "xor_indices", "change_few"] {
+        for name in ["by_value", "xor_indices", "change_few", "chained"] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(f.status, Status::Mismatch(_)),
@@ -205,4 +216,24 @@ fn iterator_step_is_separate_from_item_binding() {
     assert!(matches!(raw(source, &[1, 0x30, 0x70, 0x47]), Status::Mismatch(_)));
     let source = format!("use crate::other::Trait; {source}");
     assert!(matches!(raw(&source, &[0x70, 0x47]), Status::Unsupported(_)));
+}
+
+#[test]
+fn slice_bounds_must_hold_even_for_an_unused_or_empty_slice() {
+    let code = &[0, 0x20, 0x70, 0x47]; // movs r0, #0; bx lr
+    let test = |range: &str| {
+        raw(
+            &format!("#[no_mangle] fn f(a:&[u32;4], i:usize)->usize {{ let _=&a[{range}]; 0 }}"),
+            code,
+        )
+    };
+    for valid in ["..", "4..", "4..4", "0..4", "3..=2", "..=3", "1..=3"] {
+        assert_eq!(test(valid), Status::Proved, "{valid}");
+    }
+    for invalid in ["..=usize::MAX", "..=4", "5..", "4..3", "4..=2", "i..i", "0..i", "..=i"] {
+        let status = test(invalid);
+        assert!(matches!(status, Status::Unsupported(_)), "{invalid}: {status:?}");
+    }
+    let src = "#[no_mangle] fn f(a:&[u32;4])->u32 { let b=&a[1..2]; b[1] }";
+    assert!(matches!(raw(src, code), Status::Unsupported(_)));
 }

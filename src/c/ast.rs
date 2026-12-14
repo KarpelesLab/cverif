@@ -332,8 +332,11 @@ pub enum BinOp {
     Shl,
     Shr,
     /// A Rust subscript before pointer arithmetic: the index itself,
-    /// only where the current path proves that it is below the length.
-    CheckedIndex,
+    /// only where the current path proves it is within bounds. Slice
+    /// boundaries, unlike element indices, may be one past the end.
+    CheckedIndex {
+        allow_end: bool,
+    },
     Eq,
     Ne,
     Lt,

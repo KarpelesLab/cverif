@@ -6183,7 +6183,7 @@ impl<'a> Parser<'a> {
                             (_, false) => x % y,
                         }
                     }
-                    BinOp::CheckedIndex => return None,
+                    BinOp::CheckedIndex { .. } => return None,
                     BinOp::And => x & y,
                     BinOp::Or => x | y,
                     BinOp::Xor => x ^ y,

@@ -534,8 +534,7 @@ impl<'a> Parser<'_, 'a> {
             "&" => {
                 c.next()?;
                 c.eat("mut");
-                let x = self.parse_expr(c, 11, depth + 1)?;
-                self.borrow(x)
+                self.expression(c, 11, depth + 1, true)
             }
             "-" | "!" | "*" => {
                 let op = c.next()?;
@@ -632,6 +631,10 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn parse_expr(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {
+        self.expression(c, min, depth, false)
+    }
+
+    fn expression(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize, borrowing: bool) -> Result<Expr> {
         check_depth(depth)?;
         let mut x = self.atom(c, depth)?;
         let mut nesting = depth;
@@ -639,10 +642,11 @@ impl<'a> Parser<'_, 'a> {
             nesting += 1;
             check_depth(nesting)?;
             if c.peek() == "[" {
-                let mut index = c.group("[")?;
-                let i = self.parse_expr(&mut index, 1, nesting)?;
-                index.done()?;
-                x = self.index(x, i)?;
+                let (value, slice) = self.subscript(x, c.group("[")?, nesting)?;
+                if borrowing && slice && precedence(c.peek()) < min {
+                    return Ok(value);
+                }
+                x = value;
                 continue;
             }
             let op = c.next()?;
@@ -674,7 +678,7 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
         }
-        Ok(x)
+        if borrowing { self.borrow(x) } else { Ok(x) }
     }
 
     pub(super) fn value(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {

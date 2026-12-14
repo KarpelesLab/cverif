@@ -234,8 +234,13 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn as_slice_value(&mut self, array: Expr) -> Result<Expr> {
-        let loc = array.loc;
         let (data, len) = self.array_parts(array)?;
+        Ok(self.slice_value(data, len))
+    }
+
+    fn slice_value(&mut self, data: Expr, len: Expr) -> Expr {
+        self.prog.strict_aliasing_off = true;
+        let loc = data.loc;
         let elem = self.prog.pointee(data.ty).unwrap();
         let ty = slice_type(self.prog, elem);
         let var = self.locals.len() as u32;
@@ -252,7 +257,7 @@ impl<'a> Parser<'_, 'a> {
                 items: vec![(0, data), (4, len)],
             },
         );
-        Ok(expr(loc, ty, EK::Load(Box::new(place))))
+        expr(loc, ty, EK::Load(Box::new(place)))
     }
 
     /// Get the pointer to element 0 and the length. Array expressions
@@ -263,16 +268,18 @@ impl<'a> Parser<'_, 'a> {
             let EK::Load(place) = x.kind else {
                 return Err("expected a slice place".into());
             };
-            // Taking the two fields separately cannot evaluate the receiver
-            // twice if it is a local. Reject other expressions for now.
-            if !matches!(place.kind, EK::Local(_)) {
-                return Err("expected a slice local or parameter".into());
-            }
-            let field = |ty, offset| {
-                let lv = expr(loc, ty, EK::Member(place.clone(), offset));
+            // The data pointer is always evaluated first. For a temporary
+            // slice, this initializes both fields exactly once.
+            let var = match place.kind {
+                EK::Local(var) | EK::Compound { var, .. } => var,
+                _ => return Err("expected a slice local or parameter".into()),
+            };
+            let field = |base, ty, offset| {
+                let lv = expr(loc, ty, EK::Member(base, offset));
                 expr(loc, ty, EK::Load(Box::new(lv)))
             };
-            return Ok((field(self.prog.ptr_to(elem), 0), field(UINT, 4)));
+            let stored = Box::new(expr(loc, x.ty, EK::Local(var)));
+            return Ok((field(place, self.prog.ptr_to(elem), 0), field(stored, UINT, 4)));
         }
         let (array, base) = if is_ref(self.prog, x.ty) {
             (self.prog.pointee(x.ty).unwrap(), x)
@@ -287,6 +294,74 @@ impl<'a> Parser<'_, 'a> {
         let data = expr(loc, ptr, EK::Cast(Box::new(base)));
         let count = expr(loc, UINT, EK::Const(u64::from(len)));
         Ok((data, count))
+    }
+
+    /// A range denotes a slice place. Its representation already includes
+    /// the reference, so a surrounding & or &mut must not borrow it twice.
+    pub(super) fn subscript(&mut self, x: Expr, mut sub: Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
+        let loc = sub.loc();
+        let range = |s: &str| matches!(s, ".." | "..=");
+        let start = if range(sub.peek()) {
+            expr(loc, UINT, EK::Const(0))
+        } else {
+            let value = self.parse_expr(&mut sub, 1, depth)?;
+            if !range(sub.peek()) {
+                sub.done()?;
+                return Ok((self.index(x, value)?, false));
+            }
+            self.resolve(value, UINT)?
+        };
+        let inclusive = sub.next()? == "..=";
+        let (base, len) = self.array_parts(x)?;
+        let end = if sub.t.is_empty() && !inclusive {
+            len.clone()
+        } else {
+            let value = self.parse_expr(&mut sub, 1, depth)?;
+            sub.done()?;
+            self.resolve(value, UINT)?
+        };
+
+        // Check an inclusive endpoint *before* adding one. This also
+        // rejects ..=usize::MAX without wrapping it to an empty range.
+        let check = |a: Expr, b: Expr, allow_end| {
+            expr(
+                loc,
+                UINT,
+                EK::Bin(BinOp::CheckedIndex { allow_end }, Box::new(a), Box::new(b)),
+            )
+        };
+        let end = if inclusive {
+            let i = check(end, len, false);
+            let one = expr(loc, UINT, EK::Const(1));
+            expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(i), Box::new(one)))
+        } else {
+            check(end, len, true)
+        };
+
+        // The pointer field evaluates and saves both bounds once, in
+        // source order. The length field then uses those very same values.
+        let mut save = |value| {
+            let id = self.locals.len() as u32;
+            self.locals.push(Local {
+                name: "<slice bound>".into(),
+                ty: UINT,
+            });
+            let lv = || Box::new(expr(loc, UINT, EK::Local(id)));
+            (
+                expr(loc, UINT, EK::Assign(lv(), Box::new(value))),
+                expr(loc, UINT, EK::Load(lv())),
+            )
+        };
+        let (lo, start) = save(start);
+        let (hi, end) = save(end);
+        let index = check(start.clone(), end.clone(), true);
+        let index = expr(loc, UINT, EK::Comma(Box::new(hi), Box::new(index)));
+        let index = expr(loc, UINT, EK::Comma(Box::new(lo), Box::new(index)));
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
+        let data = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(index), stride));
+        let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(end), Box::new(start)));
+        Ok((self.slice_value(data, count), true))
     }
 
     pub(super) fn index(&mut self, x: Expr, index: Expr) -> Result<Expr> {
@@ -304,7 +379,7 @@ impl<'a> Parser<'_, 'a> {
             _ => expr(
                 index.loc,
                 UINT,
-                EK::Bin(BinOp::CheckedIndex, Box::new(index), Box::new(len)),
+                EK::Bin(BinOp::CheckedIndex { allow_end: false }, Box::new(index), Box::new(len)),
             ),
         };
         self.prog.strict_aliasing_off = true;
@@ -323,7 +398,10 @@ impl<'a> Parser<'_, 'a> {
         }
         let (base, len) = self.array_parts(x)?;
         match name {
-            "as_ptr" | "as_mut_ptr" => Ok(base),
+            "as_ptr" | "as_mut_ptr" => {
+                self.prog.strict_aliasing_off = true;
+                Ok(base)
+            }
             "len" | "is_empty" => {
                 // Evaluate the place even when the length is statically
                 // known. The receiver could be the result of a call.

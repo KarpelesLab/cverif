@@ -51,7 +51,7 @@ pub(super) fn fold(p: &Program, e: &Expr) -> Option<u64> {
                 Le if signed => (sx <= sy) as u64,
                 Lt => (x < y) as u64,
                 Le => (x <= y) as u64,
-                CheckedIndex => return None,
+                CheckedIndex { .. } => return None,
             }
         }
         _ => return None,

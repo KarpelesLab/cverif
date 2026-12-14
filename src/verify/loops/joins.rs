@@ -302,7 +302,7 @@ fn definitions(p: &Program, f: &crate::c::ast::Func, body: &Body, plain: &[bool]
             EK::Bin(op, a, b) => {
                 !matches!(
                     op,
-                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::CheckedIndex
+                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::CheckedIndex { .. }
                 ) && !(p.is_signed(e.ty) && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul))
                     && !p.is_float(a.ty)
                     && pure(p, a, plain)
