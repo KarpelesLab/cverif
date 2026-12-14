@@ -49,3 +49,17 @@ pub fn tuple(x: u32) -> u32 {
 
 #[repr(transparent)]
 struct Wrap(u32);
+
+#[unsafe(no_mangle)]
+pub fn destructure(x: u32, y: u32) -> u32 {
+    let (mut y, x, _) = (x, y, 3u8);
+    y = y.rotate_right(5);
+    y ^ x
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn select_tuple(x: u16, y: u32) -> u32 {
+    let mut pair = (x, y);
+    pair.0 ^= 7;
+    (pair.0 as u32).wrapping_add(pair.1)
+}

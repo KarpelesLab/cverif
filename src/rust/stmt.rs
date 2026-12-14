@@ -351,11 +351,66 @@ impl<'a> Parser<'_, 'a> {
         ))
     }
 
+    fn tuple_binding(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
+        let loc = c.loc();
+        let mut names = c.group("(")?;
+        let mut bindings = Vec::new();
+        while !names.t.is_empty() {
+            names.eat("mut");
+            bindings.push(names.ident()?);
+            if !names.eat(",") {
+                names.done()?;
+            }
+        }
+        c.expect("=")?;
+        let value = self.value(c, None)?;
+        c.expect(";")?;
+        if !types::is_tuple(self.prog, value.ty) {
+            return Err("expected Rust tuple".into());
+        }
+        let ty = value.ty;
+        let Type::Record(id) = *self.prog.ty(ty) else {
+            unreachable!()
+        };
+        if self.prog.records[id as usize].fields.len() != bindings.len() {
+            return Err("tuple pattern has different arity".into());
+        }
+        // Evaluate the RHS once, before any bindings shadow existing names.
+        let var = self.locals.len() as u32;
+        let mut stmts = vec![Stmt {
+            loc,
+            kind: self.binding("<tuple>", value),
+        }];
+        for (i, name) in bindings.into_iter().enumerate() {
+            if name != "_" {
+                let place = Expr {
+                    loc,
+                    ty,
+                    kind: EK::Local(var),
+                };
+                let value = Expr {
+                    loc,
+                    ty,
+                    kind: EK::Load(Box::new(place)),
+                };
+                let field = self.field(value, &i.to_string())?;
+                stmts.push(Stmt {
+                    loc,
+                    kind: self.binding(name, field),
+                });
+            }
+        }
+        Ok(SK::Block(stmts))
+    }
+
     fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         if c.eat(";") {
             return Ok(SK::Empty);
         }
         if c.eat("let") {
+            if c.peek() == "(" {
+                return self.tuple_binding(c);
+            }
             c.eat("mut");
             let name = c.ident()?;
             let ty = if c.eat(":") {

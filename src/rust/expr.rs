@@ -500,8 +500,19 @@ impl<'a> Parser<'_, 'a> {
                 if c.eat("unsafe") && c.peek() != "{" {
                     return Err("expected an unsafe block".into());
                 }
+                let paren = c.peek() == "(";
                 let mut inner = c.group(c.peek())?;
                 let x = self.parse_expr(&mut inner, 1, depth + 1)?;
+                if paren && inner.eat(",") {
+                    let mut items = vec![x];
+                    while !inner.t.is_empty() {
+                        items.push(self.parse_expr(&mut inner, 1, depth + 1)?);
+                        if !inner.eat(",") {
+                            inner.done()?;
+                        }
+                    }
+                    return self.tuple(loc, items);
+                }
                 inner.done()?;
                 Ok(x)
             }

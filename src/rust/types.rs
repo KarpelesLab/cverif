@@ -55,7 +55,6 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
         decl.body.ok_or("missing fields")?
     };
     head.done()?;
-    let (mut size, mut alignment) = (0u32, 1u32);
     let mut fields = Vec::new();
     while !src.t.is_empty() {
         if src.eat("pub") && src.peek() == "(" {
@@ -73,6 +72,46 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
             return Err("unsupported Rust struct field".into());
         }
         names.types.require_layout(ty)?;
+        fields.push((name, ty));
+        if !src.eat(",") {
+            src.done()?;
+        }
+    }
+    if fields.is_empty() || decl.export.repr == Some("transparent") && fields.len() != 1 {
+        return Err("unsupported Rust record layout".into());
+    }
+    layout(prog, format!("Rust::{path}"), fields)
+}
+
+const TUPLE: &str = "<Rust tuple>";
+
+pub(super) fn is_tuple(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(TUPLE))
+}
+
+// Tuples only have a logical field order. No ABI or offsets are assumed
+// for a tuple in external storage.
+pub(super) fn tuple_type(prog: &mut Program, types: Vec<TypeId>) -> Result<TypeId> {
+    if let Some(&ty) = prog.rust_tuples.get(&types) {
+        return Ok(ty);
+    }
+    if types.is_empty()
+        || types
+            .iter()
+            .any(|&t| prog.types.get(t as usize).is_none() || prog.size_of(t).is_none_or(|s| s == 0))
+    {
+        return Err("expected known, sized Rust tuple components".into());
+    }
+    let members = types.iter().enumerate().map(|(i, &ty)| (i.to_string(), ty)).collect();
+    let ty = layout(prog, TUPLE.to_owned(), members)?;
+    prog.rust_tuples.insert(types, ty);
+    Ok(ty)
+}
+
+fn layout(prog: &mut Program, name: String, members: Vec<(String, TypeId)>) -> Result<TypeId> {
+    let (mut size, mut alignment) = (0u32, 1u32);
+    let mut fields = Vec::new();
+    for (name, ty) in members {
         let a = prog.align_of(ty);
         alignment = alignment.max(a);
         size = align(size, a)?;
@@ -87,17 +126,11 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
         size = size
             .checked_add(prog.size_of(ty).ok_or("unsized Rust field")?)
             .ok_or("Rust struct too large")?;
-        if !src.eat(",") {
-            src.done()?;
-        }
-    }
-    if fields.is_empty() || decl.export.repr == Some("transparent") && fields.len() != 1 {
-        return Err("unsupported Rust record layout".into());
     }
     let size = align(size, alignment)?;
     let id = prog.records.len() as u32;
     prog.records.push(Record {
-        name: Some(format!("Rust::{path}").into()),
+        name: Some(name.into()),
         is_union: false,
         fields,
         size,
@@ -200,6 +233,20 @@ impl<'a> Parser<'_, 'a> {
         if fields.len() != items.len() {
             return Err("missing Rust fields".into());
         }
+        Ok(self.aggregate(loc, ty, items))
+    }
+
+    pub(super) fn tuple(&mut self, loc: Loc, items: Vec<Expr>) -> Result<Expr> {
+        let ty = tuple_type(self.prog, items.iter().map(|x| x.ty).collect())?;
+        let Type::Record(id) = *self.prog.ty(ty) else {
+            unreachable!()
+        };
+        let fields = &self.prog.records[id as usize].fields;
+        let items = fields.iter().zip(items).map(|(f, x)| (f.offset, x)).collect();
+        Ok(self.aggregate(loc, ty, items))
+    }
+
+    fn aggregate(&mut self, loc: Loc, ty: TypeId, items: Vec<(u32, Expr)>) -> Expr {
         // Preserve Rust's evaluation order even with fields out of layout order.
         let var = self.locals.len() as u32;
         self.locals.push(Local {
@@ -215,11 +262,11 @@ impl<'a> Parser<'_, 'a> {
                 items,
             },
         };
-        Ok(Expr {
+        Expr {
             loc,
             ty,
             kind: EK::Load(Box::new(place)),
-        })
+        }
     }
 
     pub(super) fn field(&mut self, x: Expr, name: &str) -> Result<Expr> {
@@ -236,7 +283,7 @@ impl<'a> Parser<'_, 'a> {
         } else {
             return Err("expected Rust struct place".into());
         };
-        if !self.names.types.is_struct(place.ty) {
+        if !self.names.types.is_struct(place.ty) && !is_tuple(self.prog, place.ty) {
             return Err("expected a struct".into());
         }
         let Type::Record(id) = *self.prog.ty(place.ty) else {
