@@ -5,10 +5,10 @@ use super::{terminal::assign, *};
 
 pub(super) enum Transform<'a> {
     Pair(Box<Pair<'a>>),
-    Map(closure::Closure<'a>),
-    FilterMap(closure::Closure<'a>),
-    MapWhile(closure::Closure<'a>),
-    Predicate(Predicate, closure::Closure<'a>),
+    Map(closure::Callback<'a>),
+    FilterMap(closure::Callback<'a>),
+    MapWhile(closure::Callback<'a>),
+    Predicate(Predicate, closure::Callback<'a>),
     Copy(bool),
     // A step_by starts with no skipped items. Each yielded item
     // resets the counter to stride - 1.

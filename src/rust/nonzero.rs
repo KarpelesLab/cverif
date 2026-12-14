@@ -27,17 +27,13 @@ pub(super) fn niche(p: &Program, ty: TypeId) -> bool {
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn nonzero_item(
-        &mut self,
-        loc: Loc,
-        path: &str,
-        c: &mut Cursor<'a>,
-        depth: usize,
-    ) -> Result<Option<Expr>> {
-        let Some((owner, item)) = path.rsplit_once("::") else {
+    /// Both conversions preserve all bits. In particular, new accepts zero
+    /// and produces None. Resolve the owner before recognizing a callback.
+    pub(super) fn nonzero_conversion(&mut self, path: &str) -> Result<Option<(TypeId, TypeId)>> {
+        let Some((owner, item @ ("new" | "get"))) = path.rsplit_once("::") else {
             return Ok(None);
         };
-        if !matches!(item, "new" | "get" | "MIN" | "MAX") || self.functions.contains_key(path) {
+        if self.functions.contains_key(path) {
             return Ok(None);
         }
         let Some(ty) = self.names.scalar_type(owner)? else {
@@ -45,28 +41,45 @@ impl<'a> Parser<'_, 'a> {
         };
         let Some(raw) = base(ty) else { return Ok(None) };
         self.core_paths = true;
-        let result = match item {
-            "MIN" => expr(loc, ty, EK::Const(if raw == INT { i32::MIN as u32 as u64 } else { 1 })),
-            "MAX" => expr(
-                loc,
-                ty,
-                EK::Const(if raw == INT { i32::MAX as u64 } else { u32::MAX as u64 }),
-            ),
-            _ => {
-                let mut args = c.group("(")?;
-                let arg_ty = if item == "new" { raw } else { ty };
-                let value = self.value_at(&mut args, Some(arg_ty), depth + 1)?;
-                args.eat(",");
-                args.done()?;
-                if item == "new" {
-                    // Every input is valid. Zero maps directly to None.
-                    cast(value, option::option_type(self.prog, ty)?)
-                } else {
-                    cast(value, raw)
-                }
-            }
+        Ok(Some(if item == "new" {
+            (raw, option::option_type(self.prog, ty)?)
+        } else {
+            (ty, raw)
+        }))
+    }
+
+    pub(super) fn nonzero_item(
+        &mut self,
+        loc: Loc,
+        path: &str,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        if let Some((from, to)) = self.nonzero_conversion(path)? {
+            let mut args = c.group("(")?;
+            let value = self.value_at(&mut args, Some(from), depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            return Ok(Some(cast(value, to)));
+        }
+        let Some((owner, item @ ("MIN" | "MAX"))) = path.rsplit_once("::") else {
+            return Ok(None);
         };
-        Ok(Some(result))
+        if self.functions.contains_key(path) {
+            return Ok(None);
+        }
+        let Some(ty) = self.names.scalar_type(owner)? else {
+            return Ok(None);
+        };
+        let Some(raw) = base(ty) else { return Ok(None) };
+        self.core_paths = true;
+        let n = match (item, raw) {
+            ("MIN", INT) => i32::MIN as u32 as u64,
+            ("MIN", _) => 1,
+            (_, INT) => i32::MAX as u64,
+            _ => u32::MAX as u64,
+        };
+        Ok(Some(expr(loc, ty, EK::Const(n))))
     }
 
     /// Option orders None before every Some. For a signed payload zero

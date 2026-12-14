@@ -357,8 +357,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   references are nonzero and checks that a bare result is nonzero. Each
   `Option` of these types uses one word. Zero means `None`, and every
   other bit pattern means `Some` of that value. Comparisons order `None`
-  before every `Some`, including negative signed values. Other `NonZero`
-  widths and nested optional layouts remain unsupported.
+  before every `Some`, including negative signed values. The methods
+  can be passed directly to supported combinators, for example
+  `word.map_or(0, NonZeroU32::get)` or
+  `words.iter().copied().filter_map(NonZeroU32::new)`.
+  Other `NonZero` widths and nested optional layouts remain unsupported.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is

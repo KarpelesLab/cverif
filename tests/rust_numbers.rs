@@ -2682,3 +2682,75 @@ fn generic_associated_values_do_not_select_a_primitive_item() {
     let report = check(&image, src);
     assert!(matches!(report.funcs[0].status, Status::Unsupported(_)));
 }
+
+#[test]
+fn rustc_nonzero_function_callbacks() {
+    let src = r#"#![no_std]
+        use core::num::{NonZeroI32 as N, NonZeroU32};
+        type U = NonZeroU32;
+        #[unsafe(no_mangle)] pub fn map(x:Option<U>)->Option<u32>{x.map(U::get)}
+        #[unsafe(no_mangle)] pub fn map_signed(x:Option<N>)->Option<i32>{x.map(N::get)}
+        #[unsafe(no_mangle)] pub fn map_or(x:Option<U>)->u32{x.map_or(7,NonZeroU32::get)}
+        #[unsafe(no_mangle)] pub fn map_or_else(x:Option<N>)->i32{x.map_or_else(||-7,N::get)}
+        #[unsafe(no_mangle)] pub fn qualified(x:Option<N>)->i32{x.map_or(5,core::num::NonZeroI32::get)}
+        #[unsafe(no_mangle)] pub fn then(x:Option<u32>)->Option<U>{x.and_then(U::new)}
+        #[unsafe(no_mangle)] pub fn then_signed(x:Option<i32>)->Option<N>{x.and_then(core::num::NonZeroI32::new)}
+        #[unsafe(no_mangle)] pub fn nested(x:Option<u32>)->u32{x.and_then(U::new).map_or(13,U::get)}
+        #[unsafe(no_mangle)] pub fn select(x:i32)->i32{Some(x).and_then(N::new).map_or(4,N::get)}
+        #[unsafe(no_mangle)] pub fn eager(x:Option<N>,p:&mut i32)->i32{x.map_or({*p=23;11},N::get)}
+        #[unsafe(no_mangle)] pub fn lazy(x:Option<N>,p:&mut i32)->i32{x.map_or_else(||{*p=31;12},N::get)}
+        #[unsafe(no_mangle)] pub fn sum(x:&[u32;3])->u32{x.iter().copied().filter_map(U::new).map(U::get).sum()}
+        #[unsafe(no_mangle)] pub fn first(x:&[u32;3])->u32{x.iter().copied().filter_map(U::new).next().map_or(13,U::get)}
+        #[unsafe(no_mangle)] pub fn count(x:&[i32;3])->usize{x.iter().copied().filter_map(N::new).count()}
+        #[unsafe(no_mangle)] pub fn nonzero_count(x:&[i32;3])->usize{x.iter().copied().map_while(N::new).count()}
+    "#;
+    let changed = src
+        .replace("x.map(U::get)", "x.map(|v|v.get()^1)")
+        .replace("x.and_then(U::new)", "x.and_then(|v|U::new(v^1))")
+        .replace("map_or_else(||-7,N::get)", "map_or_else(||-8,N::get)")
+        .replace("*p=23;", "")
+        .replace("*p=31;", "")
+        .replace("filter_map(N::new)", "map_while(N::new)")
+        .replace(".next().map_or(13", ".next().map_or(12");
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-callbacks", src, target, false) else {
+            continue;
+        };
+        proved(check(&image, src), src);
+        let report = check(&image, &changed);
+        for name in [
+            "map",
+            "then",
+            "map_or_else",
+            "nested",
+            "eager",
+            "lazy",
+            "count",
+            "first",
+        ] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn nonzero_callbacks_require_a_known_owner_and_matching_argument() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = "use core::num::NonZeroU32 as U; #[no_mangle] fn f(x:Option<U>)->u32{x.map_or(0,U::get)}";
+    assert_eq!(check(&id, src).funcs[0].status, Status::Proved);
+    for changed in [
+        src.replace("U::get", "vendor::num::NonZeroU32::get"),
+        src.replace("U::get", "core::num::NonZeroI32::get"),
+        src.replace("U::get", "U::new"),
+        src.replace("U::get", "U::MAX"),
+        src.replace("x.map_or(0,U::get)", "x.unwrap_or_else(U::get).get()"),
+        format!(
+            "mod user {{pub fn get(x:super::U)->u32{{x.get()^1}}}} {}",
+            src.replace("U::get", "user::get")
+        ),
+    ] {
+        let status = check(&id, &changed).funcs.remove(0).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{changed}: {status:?}");
+    }
+}

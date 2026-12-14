@@ -69,12 +69,19 @@ pub(super) struct Closure<'a> {
     body: Cursor<'a>,
 }
 
-impl Closure<'_> {
+pub(super) enum Callback<'a> {
+    Local(Closure<'a>),
+    // Function items passed directly as callbacks have no captures.
+    NonZero { from: TypeId, to: TypeId },
+}
+
+impl Callback<'_> {
     // A logical tuple has no external storage layout. A predicate can
     // immediately destructure its borrow without exposing that address.
     pub(super) fn destructures_borrowed_pair(&self) -> bool {
+        let Self::Local(local) = self else { return false };
         matches!(
-            self.params.as_slice(),
+            local.params.as_slice(),
             [Param {
                 refs: 1,
                 pattern: Pattern::Tuple(_),
@@ -245,7 +252,14 @@ impl<'a> Parser<'_, 'a> {
         Ok(value)
     }
 
-    pub(super) fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
+    pub(super) fn invoke(&mut self, call: Callback<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
+        let call = match call {
+            Callback::NonZero { from, to } => {
+                let [arg] = args.try_into().map_err(|_| "expected one NonZero callback argument")?;
+                return Ok(expr::cast(self.resolve(arg, from)?, to));
+            }
+            Callback::Local(call) => call,
+        };
         if args.len() != call.params.len() || self.locals.len() > 16384 {
             return Err("Rust closure arity or expansion limit".into());
         }
@@ -372,14 +386,14 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
             }
         }
-        self.invoke(call, values, depth)
+        self.invoke(Callback::Local(call), values, depth)
     }
 
     /// Evaluate a callback argument at the call site, before deciding
     /// whether to run its body. A move closure passed by value receives
     /// its own copy of captured scalar state. Ordinary captures still
     /// refer to the original locals.
-    pub(super) fn callback(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Closure<'a>> {
+    pub(super) fn callback(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Callback<'a>> {
         let loc = args.loc();
         if args.t.last().is_some_and(|t| t.text == ",") {
             args.t = &args.t[..args.t.len() - 1];
@@ -387,6 +401,18 @@ impl<'a> Parser<'_, 'a> {
         let (mut call, moved) = if starts(args) {
             let moved = args.eat("move");
             (self.closure(args)?, moved)
+        } else if args.t.get(1).is_some_and(|t| t.text == "::") {
+            let mut name = args.ident()?.to_owned();
+            while args.eat("::") {
+                name.push_str("::");
+                name.push_str(args.ident()?);
+            }
+            args.done()?;
+            let path = self.names.resolve(self.module, &name)?;
+            let (from, to) = self
+                .nonzero_conversion(&path)?
+                .ok_or("unsupported Rust function callback")?;
+            return Ok(Callback::NonZero { from, to });
         } else {
             let name = args.binding_name()?;
             args.done()?;
@@ -400,7 +426,7 @@ impl<'a> Parser<'_, 'a> {
             (call.clone(), call.moved)
         };
         setup.extend(self.capture(&mut call, moved, loc)?);
-        Ok(call)
+        Ok(Callback::Local(call))
     }
 
     pub(super) fn option_closure(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
