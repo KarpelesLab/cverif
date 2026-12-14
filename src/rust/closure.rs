@@ -7,9 +7,16 @@ use super::expr::expr;
 use super::*;
 
 #[derive(Clone)]
+struct Param<'a> {
+    name: &'a str,
+    ty: Option<TypeId>,
+    copy: bool,
+}
+
+#[derive(Clone)]
 pub(super) struct Closure<'a> {
     scope: Vec<u32>,
-    params: Vec<(&'a str, Option<TypeId>)>,
+    params: Vec<Param<'a>>,
     ret: Option<TypeId>,
     body: Cursor<'a>,
 }
@@ -19,11 +26,12 @@ pub(super) fn starts(c: Cursor<'_>) -> bool {
 }
 
 impl<'a> Parser<'_, 'a> {
-    fn closure(&mut self, mut c: Cursor<'a>) -> Result<Closure<'a>> {
+    pub(super) fn closure(&mut self, mut c: Cursor<'a>) -> Result<Closure<'a>> {
         let mut params = vec![];
         if !c.eat("||") {
             c.expect("|")?;
             while !c.eat("|") {
+                let copy = c.eat("&");
                 c.eat("mut");
                 let name = c.ident()?;
                 let ty = if c.eat(":") {
@@ -31,7 +39,7 @@ impl<'a> Parser<'_, 'a> {
                 } else {
                     None
                 };
-                params.push((name, ty));
+                params.push(Param { name, ty, copy });
                 if !c.eat(",") {
                     c.expect("|")?;
                     break;
@@ -80,7 +88,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(SK::Block(captures))
     }
 
-    fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
+    pub(super) fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
         let mut captures = vec![];
         if moved {
             // Move closures snapshot captured scalar values at definition,
@@ -90,7 +98,7 @@ impl<'a> Parser<'_, 'a> {
                 let local = self.locals[*slot as usize].clone();
                 let captured = &*local.name;
                 if !seen.insert(local.name.clone())
-                    || closure.params.iter().any(|(n, _)| *n == captured)
+                    || closure.params.iter().any(|p| p.name == captured)
                     || !closure.body.t.iter().any(|t| t.text == captured)
                 {
                     continue;
@@ -115,18 +123,38 @@ impl<'a> Parser<'_, 'a> {
         Ok(captures)
     }
 
-    fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
+    pub(super) fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
         if args.len() != call.params.len() || self.locals.len() > 16384 {
             return Err("Rust closure arity or expansion limit".into());
         }
         let mut nested = call.scope;
         let mut before = vec![];
-        for ((name, ty), arg) in call.params.into_iter().zip(args) {
-            let ty = ty.unwrap_or(arg.ty);
+        let mut patterns = vec![];
+        for (param, arg) in call.params.into_iter().zip(args) {
+            let ty = param.ty.unwrap_or(arg.ty);
             let arg = self.resolve(arg, ty)?;
-            nested.push(self.locals.len() as u32);
-            before.push(self.save(name, arg).0);
+            if param.copy {
+                // Bind the pattern once all arguments have been evaluated.
+                if !memory::is_ref(self.prog, ty) {
+                    return Err("expected a reference for a Rust closure pattern".into());
+                }
+                let elem = self.prog.pointee(ty).unwrap();
+                if !self.prog.is_arith(elem) || self.prog.is_atomic(elem) {
+                    return Err("unsupported Rust reference pattern in closure".into());
+                }
+                self.prog.strict_aliasing_off = true;
+                let (save, ptr) = self.save("<closure argument>", arg);
+                before.push(save);
+                let place = expr(ptr.loc, elem, EK::Deref(Box::new(ptr)));
+                let value = expr(place.loc, elem, EK::Load(Box::new(place)));
+                nested.push(self.locals.len() as u32);
+                patterns.push(self.save(param.name, value).0);
+            } else {
+                nested.push(self.locals.len() as u32);
+                before.push(self.save(param.name, arg).0);
+            }
         }
+        before.extend(patterns);
         let previous = std::mem::replace(&mut self.scope, nested);
         let mut body = call.body;
         let outer = self.control.target.take();

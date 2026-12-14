@@ -100,3 +100,14 @@ pub fn argument_blocks(mut x: u32) -> u32 {
     let pair = |a:u32, b:u32| a.rotate_right(8) ^ b;
     pair({x ^= 1; x}, {x ^= 2; x})
 }
+
+#[unsafe(no_mangle)]
+pub fn pattern(x:&u32, b:u32) -> u32 {
+    let f = |a, &v: &u32| v.rotate_right(3) ^ a;
+    f(b, x)
+}
+
+#[unsafe(no_mangle)]
+pub fn selected(x:&[u32], b:u32) -> u32 {
+    x.get(1).map(|&v| v ^ b).unwrap_or(b)
+}

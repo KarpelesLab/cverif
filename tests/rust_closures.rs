@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 13);
+    rust_source::check_fixture("rust_closures", 15);
 }
 
 fn check(body: &str) -> Status {
@@ -57,4 +57,11 @@ fn expression_block_effects_are_conditional() {
         Status::Mismatch(_)
     ));
     assert!(matches!(check("let _ = { return 0; x }; x"), Status::Mismatch(_)));
+}
+
+#[test]
+fn reference_patterns_copy_the_pointed_to_value() {
+    let body = "let read = |&v| v; read(&x)";
+    assert_eq!(check(body), Status::Proved);
+    assert!(matches!(check(&body.replace("| v;", "| v^1;")), Status::Mismatch(_)));
 }
