@@ -236,6 +236,7 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
             #[inline(never)] pub fn first<T: Copy, const N: usize>(x:&[T;N])->T { x[0] }
             #[inline(never)] pub fn head_or<T:Copy>(x:&[T], d:T)->T { if x.is_empty() { d } else { x[0] } }
+            #[inline(never)] pub fn mask<T:core::ops::BitXor<Output=T>>(a:T,b:T)->T { a ^ b }
             #[inline(never)] pub fn replace<T>(x:&mut [T], k:T)->usize {
                 if x.len() > 1 { x[1] = k; }
                 x.len()
@@ -256,6 +257,8 @@ fn rustc_v0_instantiations_and_changed_source() {
         #[unsafe(no_mangle)] pub extern "C" fn array(x:&[u32;4])->u32{ lib::first(x) }
         #[unsafe(no_mangle)] pub fn head_or(x:&[usize], d:usize)->usize { lib::head_or(x,d) }
         #[unsafe(no_mangle)] pub fn set(x:&mut [u32], k:u32)->usize { lib::replace(x,k) }
+        #[unsafe(no_mangle)] pub fn mask_pair(x:u128,y:u128)->u128 { lib::mask(x,y) }
+        #[unsafe(no_mangle)] pub fn wide_head(x:&[i128],d:i128)->i128 { lib::head_or::<i128>(x,d) }
         #[unsafe(no_mangle)] pub extern "C" fn read_ptr(x:&u32)->u32{ lib::read(x) }
         #[unsafe(no_mangle)] pub extern "C" fn neg(x:i32)->i32{ lib::signed::<-4>(x) }
         use crate::lib::Pair as Words;
@@ -358,6 +361,10 @@ fn rustc_v0_instantiations_and_changed_source() {
         "basic::lib::first::<u32,4usize>",
         "basic::lib::head_or::<usize>",
         "basic::lib::replace::<u32>",
+        "basic::lib::mask::<u128>",
+        "basic::lib::head_or::<i128>",
+        "mask_pair",
+        "wide_head",
         "head_or",
         "set",
     ] {
@@ -376,6 +383,8 @@ fn rustc_v0_instantiations_and_changed_source() {
             .replace("{ self.n }", "{ self.spare }")
             .replace("if x.is_empty()", "if x.len() <= 1")
             .replace("x[1] = k", "x[0] = k")
+            .replace("BitXor", "BitAnd")
+            .replace("a ^ b", "a & b")
             .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
     )
     .unwrap();
@@ -392,6 +401,8 @@ fn rustc_v0_instantiations_and_changed_source() {
         "Buffer<8usize>::last",
         "basic::lib::head_or::<usize>",
         "basic::lib::replace::<u32>",
+        "basic::lib::mask::<u128>",
+        "basic::lib::head_or::<i128>",
     ] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(owner)),

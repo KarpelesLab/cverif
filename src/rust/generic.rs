@@ -290,6 +290,20 @@ pub(super) fn bind<'a>(
 }
 
 fn argument(names: &Names, ty: TypeId, spelling: &str) -> Result<Argument> {
+    // These two primitives use distinct record types installed per
+    // program, unlike the fixed IDs handled by inferred_type.
+    if names.types.is_wide(ty) {
+        return Ok(Argument {
+            text: if names.types.wide_type("i128") == Some(ty) {
+                "i128"
+            } else {
+                "u128"
+            }
+            .into(),
+            ty,
+            value: None,
+        });
+    }
     if names.types.is_struct(ty)
         && let Some(path) = names.types.paths.get(&ty)
     {

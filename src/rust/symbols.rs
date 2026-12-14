@@ -123,6 +123,8 @@ impl<'s> V0<'s> {
             "j" => "usize",
             "l" => "i32",
             "m" => "u32",
+            "n" if !constant => "i128",
+            "o" if !constant => "u128",
             "s" => "i16",
             "t" => "u16",
             "x" => "i64",
