@@ -12936,6 +12936,7 @@ fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, 
             | Op::Pack { rd, .. }
             | Op::QAddSub { rd, .. }
             | Op::Parallel { rd, .. }
+            | Op::ParallelSat { rd, .. }
             | Op::Sel { rd, .. }
             | Op::Clz { rd, .. }
             | Op::Rbit { rd, .. }

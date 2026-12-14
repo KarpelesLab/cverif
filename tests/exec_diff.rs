@@ -642,6 +642,17 @@ fn parallel_add_sub_and_sel() {
         let (sd, sn, sm) = (reg(&mut rng), reg(&mut rng), reg(&mut rng));
         let sel = [0xfaa0 | sn, 0xf080 | sd << 8 | sm];
         let bytes = |hws: &[u16]| -> Vec<u8> { hws.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        // Saturating forms preserve the incoming GE flags. The SEL
+        // following each one makes any unexpected flag update visible.
+        let sat = [par[0], par[1] | 0x10];
+        check_insn(&bytes(&sat), &mut rng, 2, MODES, &mut stats);
+        check_insn(
+            &bytes(&[sat[0], sat[1], sel[0], sel[1]]),
+            &mut rng,
+            2,
+            MODES,
+            &mut stats,
+        );
         check_insn(&bytes(&par), &mut rng, 2, MODES, &mut stats);
         check_insn(&bytes(&sel), &mut rng, 2, MODES, &mut stats);
         check_insn(

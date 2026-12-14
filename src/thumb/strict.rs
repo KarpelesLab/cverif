@@ -150,9 +150,9 @@ fn wide(hw1: u32, hw2: u32, in_it: bool, mid_block: bool) -> bool {
                 if hw1 & 0x80 == 0 {
                     return hw2 & 0xf0 == 0 && rn == 15;
                 }
-                // The signed saturating arithmetic instructions use two
+                // The scalar and parallel saturating instructions use two
                 // independent operands, unlike CLZ and REV.
-                if hw2 & 0xc0 == 0x80 && (hw1 >> 4) & 7 == 0 {
+                if (hw2 & 0xc0 == 0x80 && (hw1 >> 4) & 7 == 0) || hw2 & 0xb0 == 0x10 {
                     return rn == 15 || rn == 13 || rd == 13 || rm == 13;
                 }
                 // SEL and the parallel additions and subtractions: three registers, none the

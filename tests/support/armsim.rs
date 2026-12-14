@@ -938,10 +938,11 @@ impl Cpu {
                 self.r[rd as usize] = r;
                 return Ok(());
             }
-            if hw2 & 0xb0 == 0 {
-                // Parallel addition and subtraction (the forms that set GE), as the ARM ARM's
-                // pseudocode has them: lanes as integers, GE from their range.
-                if rn == 15 {
+            if hw2 & 0xa0 == 0 {
+                // Parallel add/sub: clamp integer lanes for the saturating
+                // forms and derive GE from their range for the ordinary forms.
+                let saturate = hw2 & 0x10 != 0;
+                if rn == 15 || saturate && [rn, rm, rd].contains(&13) {
                     return Err(Stop::Unpredictable(enc));
                 }
                 let signed = hw2 & 0x40 == 0;
@@ -991,13 +992,20 @@ impl Cpu {
                 };
                 let (mut r, mut ge) = (0u32, 0u8);
                 for (v, lo, w, set) in lanes {
+                    let v = match (saturate, signed) {
+                        (false, _) => v,
+                        (true, false) => v.clamp(0, (1 << w) - 1),
+                        (true, true) => v.clamp(-(1 << (w - 1)), (1 << (w - 1)) - 1),
+                    };
                     r |= (v as u32 & ((1u32 << w) - 1)) << lo;
                     if set {
                         ge |= (((1u32 << (w / 8)) - 1) << (lo / 8)) as u8;
                     }
                 }
                 self.r[rd as usize] = r;
-                self.ge = ge;
+                if !saturate {
+                    self.ge = ge;
+                }
                 return Ok(());
             }
             if hw2 & 0xc0 == 0x80 {

@@ -594,6 +594,15 @@ pub enum Op {
         rn: Reg,
         rm: Reg,
     },
+    /// QADD8 through UQSUB16. Each byte or halfword is independently
+    /// saturated to the lane's signed or unsigned range. GE is preserved.
+    ParallelSat {
+        op: ParOp,
+        signed: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// DSP signed saturating addition/subtraction of rm and rn. The
     /// doubling forms saturate 2*rn before combining it with rm.
     QAddSub {
@@ -1669,10 +1678,9 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
             _ => None,
         };
     }
-    // Parallel addition and subtraction (DSP), the forms that set GE (op2 00, bits 7:4 of
-    // the second halfword 0000 signed or 0100 unsigned; ARMv7-M A5.3.16, A5.3.17).  The
-    // saturating and halving forms are not decoded.
-    if hw2 & 0xb0 == 0 {
+    // Parallel addition and subtraction (DSP, ARMv7-M A5.3.16, A5.3.17).
+    // op2 = 00 updates GE. op2 = 01 saturates each lane instead.
+    if hw2 & 0xa0 == 0 {
         let op = match (hw1 >> 4) & 7 {
             0b000 => ParOp::Add8,
             0b001 => ParOp::Add16,
@@ -1682,15 +1690,14 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
             0b100 => ParOp::Sub8,
             _ => return None,
         };
-        return Some(Op::Parallel {
-            op,
-            signed: hw2 & 0x40 == 0,
-            rd,
-            rn,
-            rm,
+        let signed = hw2 & 0x40 == 0;
+        return Some(if hw2 & 0x10 == 0 {
+            Op::Parallel { op, signed, rd, rn, rm }
+        } else {
+            Op::ParallelSat { op, signed, rd, rn, rm }
         });
     }
-    None // saturating and halving parallel add/sub (DSP)
+    None // halving parallel add/sub (DSP)
 }
 
 /// 1111 1011: multiplies and divides.
@@ -2179,6 +2186,15 @@ impl fmt::Display for Op {
                 R(rn),
                 R(rm)
             ),
+            Op::ParallelSat { op, signed, rd, rn, rm } => write!(
+                f,
+                "{}{} {}, {}, {}",
+                if signed { "q" } else { "uq" },
+                op.name(),
+                R(rd),
+                R(rn),
+                R(rm)
+            ),
             Op::QAddSub {
                 rd,
                 rm,
@@ -2494,6 +2510,10 @@ mod tests {
         assert_eq!(text(&[0xf3c1, 0x0000], 0), "ubfx r0, r1, #0, #1");
         assert_eq!(text(&[0xf36f, 0x001f], 0), "bfc r0, #0, #32");
         assert_eq!(text(&[0xf301, 0x0000], 0), "ssat r0, #1, r1");
+        assert_eq!(text(&[0xfa80, 0xf051], 0), "uqadd8 r0, r0, r1");
+        assert_eq!(text(&[0xfa90, 0xf051], 0), "uqadd16 r0, r0, r1");
+        assert_eq!(text(&[0xfaa1, 0xf012], 0), "qasx r0, r1, r2");
+        assert_eq!(text(&[0xfad1, 0xf012], 0), "qsub16 r0, r1, r2");
         assert_eq!(text(&[0xfa82, 0xf081], 0), "qadd r0, r1, r2");
         assert_eq!(text(&[0xfa82, 0xf091], 0), "qdadd r0, r1, r2");
         assert_eq!(text(&[0xfa82, 0xf0a1], 0), "qsub r0, r1, r2");

@@ -1217,6 +1217,17 @@ m4:
     pkhbt r0, r1, r2, lsl #4
     sadd16 r0, r1, r2
     uqsub8 r0, r1, r2
+    uqadd8 r3, r4, r5
+    uqadd16 r8, r9, r10
+    uqsub16 r1, r1, r2
+    uqasx r0, r1, r2
+    uqsax r1, r1, r2
+    qadd8 r3, r4, r5
+    qadd16 r8, r9, r10
+    qsub8 r0, r1, r2
+    qsub16 r1, r1, r2
+    qasx r0, r1, r2
+    qsax r1, r1, r2
     sel r0, r1, r2
     sadd8 r3, r4, r5
     sasx r0, r1, r2

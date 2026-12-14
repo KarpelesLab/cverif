@@ -3494,7 +3494,8 @@ impl Machine {
             // the result's sign (signed: >= 0) or its carry (unsigned addition: >= 2^w) or its
             // absence of borrow (unsigned subtraction: >= 0), all three the top bit of the wide
             // result, inverted where the result is to be non-negative.
-            Op::Parallel { op, signed, rd, rn, rm } => {
+            Op::Parallel { op, signed, rd, rn, rm } | Op::ParallelSat { op, signed, rd, rn, rm } => {
+                let saturate = matches!(insn.op, Op::ParallelSat { .. });
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
                 // (width, lane of rn, lane of rm, subtract) per lane, low lane first.
                 let half = |lo_n: u8, lo_m: u8, sub: bool| (16u8, lo_n, lo_m, sub);
@@ -3517,13 +3518,30 @@ impl Machine {
                     };
                     let r = if sub { ctx.tm.sub(x, y) } else { ctx.tm.add(x, y) };
                     let top = ctx.tm.extract(r, w, 1);
-                    let flag = if !signed && !sub { top } else { ctx.tm.not(top) };
-                    let low = ctx.tm.extract(r, 0, w);
+                    let mut low = ctx.tm.extract(r, 0, w);
+                    if saturate {
+                        // For signed lanes the two top bits of the wide
+                        // result disagree exactly when it does not fit.
+                        let (overflow, limit) = if signed {
+                            let sign = ctx.tm.extract(low, w - 1, 1);
+                            let overflow = ctx.tm.xor(top, sign);
+                            let min = ctx.tm.konst(w, 1 << (w - 1));
+                            let max = ctx.tm.konst(w, mask(w - 1));
+                            (overflow, ctx.tm.ite(top, min, max))
+                        } else {
+                            (top, ctx.tm.konst(w, if sub { 0 } else { mask(w) }))
+                        };
+                        low = ctx.tm.ite(overflow, limit, low);
+                    }
                     result = Some(match result {
                         None => low,
                         Some(lo) => ctx.tm.concat(low, lo),
                     });
-                    // (A halfword lane sets two GE flags.)
+                    if saturate {
+                        continue;
+                    }
+                    // A halfword lane sets two GE flags.
+                    let flag = if !signed && !sub { top } else { ctx.tm.not(top) };
                     for _ in 0..w / 8 {
                         ge = Some(match ge {
                             None => flag,
@@ -3531,7 +3549,9 @@ impl Machine {
                         });
                     }
                 }
-                self.ge = ge.expect("a lane");
+                if let Some(flags) = ge {
+                    self.ge = flags;
+                }
                 self.set(rd, result.expect("a lane"))
             }
             Op::QAddSub {
