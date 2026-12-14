@@ -19,7 +19,7 @@ struct Template<'a> {
     body: Cursor<'a>,
     module: String,
     loc: Loc,
-    c_abi: bool,
+    abi: Abi,
     params: Vec<Param<'a>>,
 }
 
@@ -142,7 +142,7 @@ impl<'a> Templates<'a> {
         mut head: Cursor<'a>,
         body: Cursor<'a>,
         loc: Loc,
-        c_abi: bool,
+        abi: Abi,
     ) -> Result<()> {
         let original = head;
         let Ok(params) = parameters(&mut head) else {
@@ -158,7 +158,7 @@ impl<'a> Templates<'a> {
             body,
             module: module.to_owned(),
             loc,
-            c_abi,
+            abi,
             params,
         };
         if self.by_path.insert(path, def).is_some() {
@@ -443,12 +443,12 @@ impl Calls<'_, '_> {
         let names = def.bind(self.names, &args)?;
         let mut head = def.signature;
         let mut f = declaration(Arc::from(name.as_str()), def.loc);
-        let borrows = signature(prog, &mut f, &mut head, def.c_abi, &names, &def.module)?;
+        let borrows = signature(prog, &mut f, &mut head, def.abi == Abi::C, &names, &def.module)?;
         head.done()?;
         f.body = Some(Body::default());
         let id = prog.funcs.len() as u32;
         prog.funcs.push(f);
-        register_function(prog, id, def.c_abi, true, false, borrows);
+        register_function(prog, id, def.abi, true, false, borrows);
         self.instances.known.insert(name, id);
         self.instances.pending.push(Instance {
             path: path.to_owned(),

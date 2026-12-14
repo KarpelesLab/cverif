@@ -10632,7 +10632,10 @@ fn verify_attempt(
             .flatten();
     let mut classes = Vec::new();
     let mut shapes = Vec::new();
-    for t in physical {
+    // The caller location is a trailing word in the native ABI, absent
+    // from source expressions. Keep its register or stack value free.
+    let tracked = prog.rust.get(&fid).is_some_and(|a| a.track_caller);
+    for t in physical.chain(tracked.then_some(crate::c::ast::UINT)) {
         let (size, align8) = if indirect_copy(t) {
             (4, false)
         } else {
@@ -11049,6 +11052,9 @@ fn verify_attempt(
             stack_owner.pop();
             stack_args.pop();
         }
+    }
+    if tracked && let Some([Word::Stack(off)]) = places.next().as_deref() {
+        stack_args.push((*off, ctx.named_sym(&format!("stk{off}"), 32)));
     }
     let ct = ct_hooks::ct_setup(&mut ctx, opts, prog, fid, &args, &param_words, &pre, &regs);
     let (rt_fn, rt_cands) = rt_locals_of(prog, fid, &opaque);
@@ -11901,6 +11907,11 @@ fn verify_attempt(
             "Rust native slice and str results use r0 for the data pointer and r1 for the element count or byte length"
                 .into(),
         );
+    }
+    if ctx.rust.track_caller {
+        out.report
+            .assumes
+            .push("Rust #[track_caller] passes the caller location as a final native argument word".into());
     }
     if ctx.rust.native_abi {
         out.report

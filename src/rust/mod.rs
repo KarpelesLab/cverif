@@ -83,6 +83,7 @@ pub(crate) struct Assumptions {
     pub nonzero_option: bool,
     pub str_boundary: bool,
     pub native_abi: bool,
+    pub track_caller: bool,
     pub slice_abi: bool,
     pub slice_return_abi: bool,
     pub slice_variant_abi: bool,
@@ -628,6 +629,7 @@ fn signature(
 #[derive(Default)]
 struct Export<'a> {
     naked: bool,
+    track_caller: bool,
     repr: Option<&'a str>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
@@ -734,7 +736,11 @@ impl<'a> Export<'a> {
                     }
                 }
             }
-            "cfg" | "target_feature" | "track_caller" | "test" | "panic_handler" | "rustfmt" => {
+            "track_caller" => {
+                attr.done()?;
+                self.track_caller = true;
+            }
+            "cfg" | "target_feature" | "test" | "panic_handler" | "rustfmt" => {
                 self.skip_native |= matches!(key, "cfg" | "test" | "panic_handler");
                 self.unsupported = Some(format!("unsupported attribute '{key}'"));
             }
@@ -937,6 +943,13 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Abi {
+    C,
+    Native,
+    TrackCaller,
+}
+
 fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
     for Decl {
         bindings,
@@ -974,6 +987,12 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             return Err(format!("unsupported Rust export on line {}", loc.line));
         }
         let name = head.ident()?;
+        let abi = match (c_abi, export.track_caller) {
+            (true, false) => Abi::C,
+            (false, false) => Abi::Native,
+            (false, true) if !export.naked => Abi::TrackCaller,
+            _ => return Err("unsupported Rust track_caller calling convention".into()),
+        };
         generic::erase_lifetimes(&mut head);
         if head.peek() == "<"
             && owner.is_none()
@@ -982,7 +1001,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             && export.unsupported.is_none()
             && let Some(body) = body
         {
-            krate.templates.register(module, name, head, body, loc, c_abi)?;
+            krate.templates.register(module, name, head, body, loc, abi)?;
             continue;
         }
         if export.symbol.is_none() && (head.peek() != "(" || export.skip_native && bindings.is_empty()) {
@@ -1038,7 +1057,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             prog.funcs.push(f);
             id
         };
-        register_function(prog, id, c_abi, export.symbol.is_none(), owner.is_some(), borrows);
+        register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
             bindings,
@@ -1055,14 +1074,8 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
     Ok(())
 }
 
-fn register_function(
-    prog: &mut Program,
-    id: u32,
-    c_abi: bool,
-    mangled: bool,
-    method: bool,
-    borrows: Vec<(usize, bool)>,
-) {
+fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, method: bool, borrows: Vec<(usize, bool)>) {
+    let c_abi = abi == Abi::C;
     if borrows.len() > 1 && borrows.iter().any(|&(_, mutable)| mutable) {
         prog.rust_slice_borrows.insert(id, borrows);
     }
@@ -1133,6 +1146,7 @@ fn register_function(
             char_values: false,
             str_boundary: false,
             native_abi: !c_abi,
+            track_caller: abi == Abi::TrackCaller,
             narrow_abi: !c_abi
                 && ty
                     .params

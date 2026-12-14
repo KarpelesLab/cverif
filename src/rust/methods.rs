@@ -460,13 +460,17 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             {
                 continue;
             }
-            let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
+            let mut concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
             if let (Some(path), Some(decl)) = (&interface, interface_decl) {
                 // Specialize default methods in their declaring module. An
                 // unreadable override still shadows the trait's default body.
-                let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
+                let overrides: HashMap<_, _> = concrete.iter().enumerate().map(|(i, (name, _))| (*name, i)).collect();
                 for (name, mut item) in members(decl, owner, Some(path), &mut krate.name)? {
-                    if !overrides.contains(name) && item.body.is_some() {
+                    if let Some(&i) = overrides.get(name) {
+                        // The compiler propagates the trait method's hidden
+                        // caller location to its implementations.
+                        concrete[i].1.export.track_caller |= item.export.track_caller;
+                    } else if item.body.is_some() {
                         specialize(&mut item, &trait_bindings)?;
                         methods.push(item);
                     }

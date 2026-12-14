@@ -143,3 +143,71 @@ fn formatted_messages_cannot_discard_side_effects() {
         );
     }
 }
+
+#[test]
+fn track_caller_preserves_abort_conditions_and_prior_writes() {
+    let src = r#"#![no_std]
+        #[track_caller]
+        #[unsafe(no_mangle)]
+        pub fn raise() { panic!("bad") }
+
+        #[track_caller]
+        #[unsafe(no_mangle)]
+        pub fn checked(a: u32, b: u32, c: u32, out: &mut u32) -> u32 {
+            *out = 7;
+            assert!(a != (b ^ c));
+            a | b
+        }
+
+        #[track_caller]
+        #[inline(always)]
+        fn guard<const N: u32>(x:u32) -> u32 {
+            assert!(x != N);
+            x
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn caller(x:u32) -> u32 { guard::<5>(x) ^ 1 }
+
+        pub enum Type {}
+        pub trait Checked {
+            #[track_caller]
+            fn filter(x: u32) -> u32;
+        }
+        impl Checked for Type {
+            #[unsafe(no_mangle)]
+            fn filter(x: u32) -> u32 { assert!(x > 4); x }
+        }
+    "#;
+    let Some((image, _)) = compile("tracked", src) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = ["raise", "checked", "caller", "filter"].map(String::from).into();
+    let baseline = check(&image, src, &opts);
+    assert_eq!(baseline.funcs.len(), 4, "{:?}", baseline.absent);
+    for f in baseline.funcs {
+        assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+    }
+    opts.rust_panic_abort = true;
+    let r = check(&image, src, &opts);
+    assert_eq!(r.funcs.len(), 4);
+    for f in r.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.assumes.iter().any(|s| s.contains("track_caller")), "{f:?}");
+        assert!(f.assumes.iter().any(|s| s.contains("panic=abort")), "{f:?}");
+    }
+    let altered = src
+        .replace(r#"panic!("bad")"#, "return")
+        .replace("*out = 7;", "*out = if a == (b ^ c) { 8 } else { 7 };")
+        .replace("guard::<5>", "guard::<6>")
+        .replace("x > 4", "x > 5");
+    let Some((mutant, _)) = compile("tracked-mutant", &altered) else {
+        return;
+    };
+    let r = check(&mutant, src, &opts);
+    assert_eq!(r.funcs.len(), 4);
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}

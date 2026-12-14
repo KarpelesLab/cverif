@@ -396,6 +396,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
   `no_mangle` alone does not specify a C ABI.
+- For native functions and methods with `#[track_caller]`, cverif assumes
+  rustc passes the caller location in an extra word after the declared
+  arguments. Its value remains unconstrained. Implementations inherit the
+  attribute from a local trait method. A tracked function that can panic
+  still needs the [abort contract](#checking-panic-paths) to compare
+  failing paths. Reading `core::panic::Location::caller()`, converting a
+  tracked function to a function pointer and comparing a call without
+  following the tracked body remain unsupported.
 - For native 8-bit and 16-bit integers, the verifier leaves upper bits
   of incoming register and stack words unconstrained and checks only the
   low bits of the result. Standalone native `bool` arguments and results use
@@ -914,7 +922,7 @@ requirements.
 - General generic instantiation, arbitrary enum layouts, procedural macros,
   and async functions remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes
-  native functions marked `#[track_caller]` or `#[target_feature]` when
+  native functions marked `#[target_feature]` when
   their mangled names match. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are

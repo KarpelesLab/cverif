@@ -48,6 +48,14 @@ def check_crate(binary, root, work, cfg, panic_abort):
         raise SystemExit(f"no test case for {key}")
     name = package["name"].replace("-", "_")
     mutations = [CASES[key]]
+    if panic_abort and name == "arrayvec":
+        # This #[track_caller] function must always abort, even though
+        # the diagnostic location itself is outside the comparison.
+        mutations.append((
+            "arrayvec::extend_panic", "arrayvec.rs",
+            'panic!("ArrayVec: capacity exceeded in extend/from_iter");',
+            "return;",
+        ))
     if panic_abort and name in ("byteorder", "byteorder_lite"):
         # Rejecting a four-byte input changes only the panic boundary.
         read = "u32::from_be_bytes(buf[..4].try_into().unwrap())"

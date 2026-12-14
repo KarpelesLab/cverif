@@ -8999,6 +8999,7 @@ impl<'a> CExec<'a> {
         let ret_ty = f.ty.ret;
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
+                || a.track_caller
                 || a.int128_abi
                 || a.nonzero_values
                 || a.integer_pair_abi
@@ -9032,6 +9033,7 @@ impl<'a> CExec<'a> {
                 regs.push(ctx.tm.resize(v, 32, p.is_signed(pt)));
             }
             if args.len() != f.ty.params.len()
+                || p.rust.get(&fid).is_some_and(|a| a.track_caller)
                 || regs.len() > 4
                 || !p.is_scalar(ret_ty)
                 || p.is_float(ret_ty)
@@ -9151,6 +9153,10 @@ impl<'a> CExec<'a> {
                 Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
                 None => Ok(void),
             };
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.track_caller) {
+            // The source-level call has no argument for the hidden word.
+            return self.unsupported("out-of-line Rust track_caller call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.narrow_abi) {
             // The opaque event ABI would constrain unspecified upper bits.
@@ -12188,6 +12194,7 @@ impl<'a> CExec<'a> {
             ctx.rust_seen = true;
             ctx.rust.unchecked |= a.unchecked;
             ctx.rust.native_abi |= a.native_abi;
+            ctx.rust.track_caller |= a.track_caller;
             ctx.rust.slice_abi |= a.slice_abi;
             ctx.rust.slice_return_abi |= a.slice_return_abi;
             ctx.rust.slice_variant_abi |= a.slice_variant_abi;

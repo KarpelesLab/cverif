@@ -63,6 +63,11 @@ impl<'a> Parser<'_, 'a> {
         if f.unsupported.is_some() || f.name.starts_with("__builtin_") || ft.variadic {
             return Err(format!("unsupported Rust function item '{path}'"));
         }
+        // Reifying a tracked function uses a shim which supplies its
+        // own location. Its address is not the direct call target.
+        if self.prog.rust.get(&id).is_some_and(|a| a.track_caller) {
+            return Err("Rust track_caller function pointer shim".into());
+        }
         for &ty in &ft.params {
             word(ty)?;
         }
