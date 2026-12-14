@@ -1,0 +1,269 @@
+//! Rust tokens, retaining the spelling and source line. Even in items we cannot
+//! verify, braces in comments and literals must never delimit a function body.
+
+#[derive(Clone, Debug)]
+pub(super) struct Token<'a> {
+    pub text: &'a str,
+    pub line: u32,
+}
+
+type Length = Result<usize, &'static str>;
+
+fn block_comment(s: &[u8]) -> Length {
+    let mut depth = 1usize;
+    let mut i = 2;
+    while i < s.len() {
+        if s[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if s[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Ok(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Err("unterminated block comment")
+}
+
+fn ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn ident_end(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && (ident_start(s[i]) || s[i].is_ascii_digit()) {
+        i += 1;
+    }
+    i
+}
+
+fn number(s: &[u8]) -> Length {
+    if matches!(s, [b'0', b'x' | b'o' | b'b', ..]) {
+        // The parser checks the digits, radix and suffix together.
+        return Ok(ident_end(s, 0));
+    }
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        while matches!(s.get(*i), Some(b'0'..=b'9' | b'_')) {
+            *i += 1;
+        }
+    };
+    digits(&mut i);
+    // A range or a method call, e.g. 1..=2 or 1.wrapping_add(x), ends the number.
+    if s.get(i) == Some(&b'.') && !s.get(i + 1).is_some_and(|&c| c == b'.' || ident_start(c)) {
+        i += 1;
+        digits(&mut i);
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(s.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let start = i;
+        digits(&mut i);
+        if !s[start..i].iter().any(u8::is_ascii_digit) {
+            return Err("missing exponent digits");
+        }
+    }
+    Ok(ident_end(s, i))
+}
+
+fn string(s: &[u8], quote: usize) -> Length {
+    let mut i = quote + 1;
+    while i < s.len() {
+        match s[i] {
+            b'"' => return Ok(ident_end(s, i + 1)),
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    Err("unterminated string")
+}
+
+fn raw_string(s: &[u8], prefix: usize) -> Length {
+    let mut i = prefix;
+    while s.get(i) == Some(&b'#') {
+        i += 1;
+    }
+    let hashes = &s[prefix..i];
+    if s.get(i) != Some(&b'"') || hashes.len() > 255 {
+        return Err("invalid raw string prefix");
+    }
+    i += 1;
+    while i < s.len() {
+        if s[i] == b'"' && s[i + 1..].starts_with(hashes) {
+            return Ok(ident_end(s, i + 1 + hashes.len()));
+        }
+        i += 1;
+    }
+    Err("unterminated raw string")
+}
+
+fn character(src: &str, quote: usize) -> Length {
+    let s = src.as_bytes();
+    let start = quote + 1;
+    let len = match &s[start..] {
+        [b'\\', b'x', a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => 4,
+        [b'\\', b'u', b'{', rest @ ..] => {
+            let i = rest.iter().take_while(|&&c| c.is_ascii_hexdigit() || c == b'_').count();
+            if rest.get(i) != Some(&b'}') {
+                return Err("invalid character escape");
+            }
+            i + 4
+        }
+        [b'\\', b'\\' | b'\'' | b'"' | b'n' | b'r' | b't' | b'0', ..] => 2,
+        [b'\\' | b'\'' | b'\n' | b'\r', ..] | [] => return Err("invalid character literal"),
+        _ => src[start..].chars().next().unwrap().len_utf8(),
+    };
+    if s.get(start + len) != Some(&b'\'') {
+        return Err("unterminated character literal or unsupported lifetime");
+    }
+    Ok(ident_end(s, start + len + 1))
+}
+
+fn token(src: &str) -> Length {
+    let s = src.as_bytes();
+    match s {
+        [b'r', b'#', c, ..] if ident_start(*c) => Ok(ident_end(s, 2)),
+        [b'r', b'#' | b'"', ..] => raw_string(s, 1),
+        [b'b' | b'c', b'r', b'#' | b'"', ..] => raw_string(s, 2),
+        [b'"', ..] => string(s, 0),
+        [b'b' | b'c', b'"', ..] => string(s, 1),
+        [b'b', b'\'', ..] => character(src, 1),
+        [b'\'', b'r', b'#', c, ..] if ident_start(*c) => Ok(ident_end(s, 3)),
+        [b'\'', c, ..] if ident_start(*c) && s.get(2) != Some(&b'\'') => Ok(ident_end(s, 1)),
+        [b'\'', ..] => character(src, 0),
+        [b'0'..=b'9', ..] => number(s),
+        [c, ..] if ident_start(*c) => Ok(ident_end(s, 0)),
+        [b'<', b'<', b'=', ..] | [b'>', b'>', b'=', ..] | [b'.', b'.', b'.' | b'=', ..] => Ok(3),
+        [b'-' | b'=', b'>', ..] => Ok(2),
+        [c, b'=', ..] if b"+-*/%^!&|=<>".contains(c) => Ok(2),
+        [a, b, ..] if a == b && b"&|<>.:".contains(a) => Ok(2),
+        [c, ..] if b"()[]{}+-*/%^!&|=<>@.,;:#$?~".contains(c) => Ok(1),
+        _ => Err("unsupported character in Rust source"),
+    }
+}
+
+pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
+    let mut src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    // An interpreter directive can contain arbitrary text on its first line.
+    if let Some(rest) = src.strip_prefix("#!")
+        && !rest.trim_start().starts_with('[')
+    {
+        return Err("line 1: unsupported Rust shebang".into());
+    }
+    let mut out = Vec::new();
+    let mut line = 1usize;
+    while !src.is_empty() {
+        let (len, keep) = match src.as_bytes() {
+            [b'/', b'/', ..] => (Ok(src.find('\n').unwrap_or(src.len())), false),
+            [b'/', b'*', ..] => (block_comment(src.as_bytes()), false),
+            [b' ' | b'\t'..=b'\r', ..] => (Ok(1), false),
+            _ => (token(src), true),
+        };
+        let (text, rest) = src.split_at(len.map_err(|why| format!("line {line}: {why}"))?);
+        if keep {
+            out.push(Token {
+                text,
+                line: line.try_into().map_err(|_| "too many lines")?,
+            });
+        }
+        line += text.bytes().filter(|&b| b == b'\n').count();
+        src = rest;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spellings(src: &str) -> Vec<&str> {
+        lex(src).unwrap().into_iter().map(|t| t.text).collect()
+    }
+
+    #[test]
+    fn source_lines() {
+        let src = "\u{feff}//! }\r\n/** { /* /* } */ */\n */ fn\tfoo\n(\n) {\"\\\"\r\n}\" } // {";
+        let tokens = lex(src).unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| (t.text, t.line)).collect::<Vec<_>>(),
+            [
+                ("fn", 3),
+                ("foo", 3),
+                ("(", 4),
+                (")", 5),
+                ("{", 5),
+                ("\"\\\"\r\n}\"", 5),
+                ("}", 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn opaque_literals() {
+        let literals = [
+            r#""} \\ \" {""#,
+            r#"b"// }""#,
+            r##"cr#"/*"#"##,
+            r###"br##" } "# { "##"###,
+            r##"r#"#[unsafe(no_mangle)] pub extern "C" fn nope() {}"#"##,
+            r"'\''",
+            r"b'\x7d'",
+            r"'\u{7d}'",
+            "'🦀'",
+            "'a'",
+            "'{'",
+        ];
+        assert_eq!(spellings(&literals.join(" ")), literals);
+        assert_eq!(
+            spellings("'a 'static '_ 'r#for r#fn"),
+            ["'a", "'static", "'_", "'r#for", "r#fn"]
+        );
+    }
+
+    #[test]
+    fn numbers_and_operators() {
+        assert_eq!(spellings("#![no_std]"), ["#", "!", "[", "no_std", "]"]);
+        assert_eq!(
+            spellings("1..=2 3..n 0xff_u8.wrapping_add(0b0101)"),
+            [
+                "1",
+                "..=",
+                "2",
+                "3",
+                "..",
+                "n",
+                "0xff_u8",
+                ".",
+                "wrapping_add",
+                "(",
+                "0b0101",
+                ")"
+            ]
+        );
+        assert_eq!(
+            spellings("0o77 42usize 1. 1.02e-3f32 1e+3"),
+            ["0o77", "42usize", "1.", "1.02e-3f32", "1e+3"]
+        );
+        assert_eq!(
+            spellings("x::f()->u32{a<<=b>>2&&c!=d||e>=0} +/**/= > >"),
+            [
+                "x", "::", "f", "(", ")", "->", "u32", "{", "a", "<<=", "b", ">>", "2", "&&", "c", "!=", "d", "||",
+                "e", ">=", "0", "}", "+", "=", ">", ">"
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_input() {
+        assert!(lex("#!/bin/example").is_err());
+        for bad in ["/* /* */", "r##\"x\"#", "\"\\", "b'}", "1e-", "'ä", "💡", "`"] {
+            let e = lex(&format!("a\r\n{bad}")).unwrap_err();
+            assert!(e.starts_with("line 2:"), "{bad} => {e}");
+        }
+    }
+}
