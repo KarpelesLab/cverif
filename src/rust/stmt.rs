@@ -65,6 +65,7 @@ impl<'a> Parser<'_, 'a> {
         };
         if depth == 0 {
             self.finish_numbers(&mut tree)?;
+            self.finish_control()?;
             if self
                 .locals
                 .iter()
@@ -296,6 +297,20 @@ impl<'a> Parser<'_, 'a> {
         if c.eat(";") {
             return Ok(SK::Empty);
         }
+        if c.peek() == "let"
+            && c.t
+                .get(1)
+                .is_some_and(|t| matches!(t.text, "Some" | "None" | "Ok" | "Err"))
+        {
+            let (test, binding) = self.condition(c, 0)?;
+            c.expect("else")?;
+            let failure = self.block(c.group("{")?, false, depth + 1)?;
+            c.expect(";")?;
+            // The pattern binding is invisible in the else block.
+            self.scope.extend(binding);
+            let missing = Self::boolean(test.loc, EK::LogNot(Box::new(test)));
+            return Ok(SK::If(missing, Box::new(failure), None));
+        }
         if c.eat("let") {
             if c.peek() == "(" {
                 return self.tuple_binding(c);
@@ -317,8 +332,7 @@ impl<'a> Parser<'_, 'a> {
             if ty.is_none() && closure::starts(*c) {
                 return self.bind_closure(name, c);
             }
-            let propagate = c.t.iter().take_while(|t| t.text != ";").any(|t| t.text == "?");
-            let value = if ty.is_some() && !propagate {
+            let value = if ty.is_some() {
                 self.value(c, ty)?
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
@@ -329,10 +343,6 @@ impl<'a> Parser<'_, 'a> {
                     self.resolve(value, ty)?
                 }
             };
-            if c.eat("?") {
-                c.expect(";")?;
-                return self.propagate(name, ty, value);
-            }
             c.expect(";")?;
             if name == "_" {
                 return Ok(SK::Expr(value));

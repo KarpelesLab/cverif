@@ -81,3 +81,43 @@ pub fn local_result(x:u32)->u32 {
     let result: Result<u32,u32> = if x != 0 { Ok(x) } else { Err(1) };
     result.err().unwrap_or(42)
 }
+
+#[unsafe(no_mangle)]
+pub fn nested_question(a: u32, b: u32) -> Option<u32> {
+    Some(a.checked_sub(b)?.checked_add(5)? ^ b)
+}
+
+#[unsafe(no_mangle)]
+pub fn conditional_question(a: Result<u32, i32>, choose: u32) -> Result<u32, i32> {
+    Ok(if choose > 2 { a? ^ choose } else { 7 })
+}
+
+#[unsafe(no_mangle)]
+pub fn lazy_question(a: Option<u32>, b: u32) -> Option<u32> {
+    Some((b == 0 || a? > b) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn field_question(mut x: u32, y: u32) -> Option<u32> {
+    let (before, after) = (x, { x ^= 1; x.checked_add(y) }?);
+    Some(before ^ after)
+}
+
+#[unsafe(no_mangle)]
+pub fn present_or_shadow(x: u32, y: u32) -> u32 {
+    let Some(x) = x.checked_sub(y) else { return x; };
+    x.rotate_left(1)
+}
+
+#[unsafe(no_mangle)]
+pub fn recover_code(x: Result<i32, u32>) -> u32 {
+    let Err(code) = x else { return 5 };
+    code.wrapping_add(1)
+}
+
+#[unsafe(no_mangle)]
+pub fn choose_ok(x: Result<u32, i32>) -> u32 {
+    let Ok(mut y) = x else { return 0 };
+    y ^= 7;
+    y
+}

@@ -399,6 +399,27 @@ impl Lower<'_> {
         }
     }
 
+    fn snapshot(&mut self, v: Expr) -> Expr {
+        let (ty, loc) = (v.ty, v.loc);
+        let t = self.temp(ty);
+        let local = Expr {
+            kind: EK::Local(t),
+            ty,
+            loc,
+        };
+        let set = Expr {
+            kind: EK::Assign(Box::new(local.clone()), Box::new(v)),
+            ty,
+            loc,
+        };
+        self.op(OpKind::Eval(set), loc);
+        Expr {
+            kind: EK::Load(Box::new(local)),
+            ty,
+            loc,
+        }
+    }
+
     /// The operands `ops` of an operator or a call (values, not lvalues), evaluated in no
     /// particular order, with what remains of each after `hoist`.  An operand that does more
     /// than compute a value and comes before one that contains a statement expression is
@@ -411,24 +432,7 @@ impl Lower<'_> {
             let v = self.hoist(x)?;
             let later = ops[i + 1..].iter().any(|y| self.contains(y, false));
             if later && self.effects(&v) && v.ty != VOID {
-                let (ty, loc) = (v.ty, v.loc);
-                let t = self.temp(ty);
-                let local = Expr {
-                    kind: EK::Local(t),
-                    ty,
-                    loc,
-                };
-                let set = Expr {
-                    kind: EK::Assign(Box::new(local.clone()), Box::new(v)),
-                    ty,
-                    loc,
-                };
-                self.op(OpKind::Eval(set), loc);
-                out.push(Expr {
-                    kind: EK::Load(Box::new(local)),
-                    ty,
-                    loc,
-                });
+                out.push(self.snapshot(v));
             } else {
                 out.push(v);
             }
@@ -501,8 +505,17 @@ impl Lower<'_> {
             }
             EK::Compound { var, zero, items } => {
                 let mut out = Vec::with_capacity(items.len());
-                for (off, x) in items {
-                    out.push((*off, *h(x)?));
+                for (index, (off, x)) in items.iter().enumerate() {
+                    let mut v = self.hoist(x)?;
+                    // In a Rust tuple or record, evaluate this field before
+                    // advancing into a later field's early return or loop.
+                    // Even a pure read can change across that boundary.
+                    if self.prog.rust.contains_key(&self.fid)
+                        && items[index + 1..].iter().any(|(_, y)| self.contains(y, false))
+                    {
+                        v = self.snapshot(v);
+                    }
+                    out.push((*off, v));
                 }
                 EK::Compound {
                     var: *var,

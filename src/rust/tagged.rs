@@ -53,9 +53,12 @@ pub(super) fn signature_type(
 }
 
 impl Parser<'_, '_> {
-    /// A let-initializer ending in ? evaluates its operand once. Its
-    /// unsuccessful path returns from the enclosing function immediately.
-    pub(super) fn propagate(&mut self, name: &str, want: Option<TypeId>, value: Expr) -> Result<SK> {
+    /// Evaluate the operand once, and leave the surrounding function on
+    /// its failure path. Closures have a different return destination.
+    pub(super) fn propagate(&mut self, value: Expr) -> Result<Expr> {
+        if self.control.in_closure || self.generics.is_none() {
+            return Err("unsupported Rust ? return destination".into());
+        }
         let loc = value.loc;
         let ty = value.ty;
         let (save, payload, flag) = self.unpack(value)?;
@@ -75,7 +78,7 @@ impl Parser<'_, '_> {
             loc,
             kind: SK::Return(Some(failure)),
         };
-        let mut stmts = vec![
+        let stmts = vec![
             Stmt {
                 loc,
                 kind: SK::Expr(save),
@@ -85,19 +88,9 @@ impl Parser<'_, '_> {
                 kind: SK::If(missing, Box::new(exit), None),
             },
         ];
-        if name != "_" {
-            let ty = want.unwrap_or(payload.ty);
-            let payload = self.resolve(payload, ty)?;
-            stmts.push(Stmt {
-                loc,
-                kind: self.binding(name, payload),
-            });
-        }
-        Ok(SK::Block(stmts))
+        Ok(self.control_value(stmts, payload))
     }
-}
 
-impl Parser<'_, '_> {
     pub(super) fn make_result(&mut self, ty: TypeId, x: Expr, error: bool) -> Result<Expr> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;

@@ -72,7 +72,7 @@ pub(super) fn evaluate<'a>(
         return Err("expected integer constant".into());
     }
     let mut parser = Parser {
-        value_depth: 0,
+        control: Default::default(),
         closures: HashMap::new(),
         generics: None,
         module,

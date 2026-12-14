@@ -769,7 +769,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
 }
 
 struct Parser<'p, 'a> {
-    value_depth: usize,
+    control: block_expr::Control,
     closures: HashMap<u32, closure::Closure<'a>>,
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
@@ -855,7 +855,7 @@ pub(crate) fn parse_unit(
             Err(why.clone())
         } else {
             let mut parser = Parser {
-                value_depth: 0,
+                control: Default::default(),
                 closures: HashMap::new(),
                 module: &module,
                 names,
@@ -878,6 +878,7 @@ pub(crate) fn parse_unit(
             };
             parser.block(body, true, 0).and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
+                parser.prog.stmt_exprs.extend(parser.control.pending);
                 if parser.core_paths {
                     parser.prog.rust.get_mut(&id).unwrap().core_paths = true;
                 }

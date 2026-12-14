@@ -14,6 +14,7 @@ impl Parser<'_, '_> {
         match &x.kind {
             EK::Assign(..) | EK::AssignOp(..) | EK::Compound { .. } | EK::Call(..) => true,
             EK::Deref(_) if self.prog.is_volatile(x.ty) => true,
+            EK::Local(id) => self.control.pending.binary_search_by_key(id, |(k, _)| *k).is_ok(),
             _ => x.children().into_iter().any(|child| self.effects(child)),
         }
     }

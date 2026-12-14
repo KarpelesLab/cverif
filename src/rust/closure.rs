@@ -129,7 +129,9 @@ impl<'a> Parser<'_, 'a> {
         }
         let previous = std::mem::replace(&mut self.scope, nested);
         let mut body = call.body;
+        let was_closure = std::mem::replace(&mut self.control.in_closure, true);
         let parsed = self.parse_expr(&mut body, 1, depth + 1);
+        self.control.in_closure = was_closure;
         self.scope = previous;
         let mut result = parsed?;
         body.done()?;

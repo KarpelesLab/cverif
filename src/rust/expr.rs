@@ -100,7 +100,7 @@ fn precedence(s: &str) -> u8 {
         "+" | "-" => 8,
         "*" | "/" | "%" => 9,
         "as" => 10,
-        "." | "[" => 12,
+        "." | "[" | "?" => 12,
         _ => 0,
     }
 }
@@ -780,6 +780,7 @@ impl<'a> Parser<'_, 'a> {
             }
             let op = c.next()?;
             x = match op {
+                "?" => self.propagate(x)?,
                 "as" => {
                     let to = c.ty(self.prog, self.names, self.module)?;
                     if x.ty == INFER {

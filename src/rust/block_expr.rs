@@ -5,6 +5,13 @@
 use super::expr::expr;
 use super::*;
 
+#[derive(Default)]
+pub(super) struct Control {
+    value_depth: usize,
+    pub in_closure: bool,
+    pub pending: Vec<(u32, StmtExpr)>,
+}
+
 fn unit(loc: Loc) -> Expr {
     expr(loc, VOID, EK::Const(0))
 }
@@ -50,8 +57,35 @@ fn prepend(kind: SK, tail: Expr, loc: Loc, remaining: &mut usize) -> Result<Expr
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// Reuse statement-expression lowering for a jump inside an operand.
+    /// Until the function has parsed successfully the marker belongs to
+    /// this parser only. A later body must never inherit pending statements.
+    pub(super) fn control_value(&mut self, stmts: Vec<Stmt>, value: Expr) -> Expr {
+        let loc = value.loc;
+        let id = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<control>".into(),
+            ty: INT,
+        });
+        self.control.pending.push((id, StmtExpr { stmts, void: true }));
+        let local = expr(loc, INT, EK::Local(id));
+        let marker = expr(loc, INT, EK::Load(Box::new(local)));
+        sequence(expr::cast(marker, VOID), value)
+    }
+
+    pub(super) fn finish_control(&mut self) -> Result<()> {
+        let mut pending = std::mem::take(&mut self.control.pending);
+        for (_, block) in pending.iter_mut().rev() {
+            for stmt in block.stmts.iter_mut().rev() {
+                self.finish_numbers(stmt)?;
+            }
+        }
+        self.control.pending = pending;
+        Ok(())
+    }
+
     pub(super) fn value_block(&mut self, mut body: Cursor<'a>, depth: usize) -> Result<Expr> {
-        if self.value_depth >= 24 || depth > 64 {
+        if self.control.value_depth >= 24 || depth > 64 {
             return Err("Rust expression block nesting limit".into());
         }
         let start = self.scope.len();
@@ -68,7 +102,7 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         let mut prefix = vec![];
-        self.value_depth += 1;
+        self.control.value_depth += 1;
         while body.t.len() > tail_len {
             let loc = body.loc();
             let kind = self.statement(&mut body, false, depth + 1)?;
@@ -81,7 +115,7 @@ impl<'a> Parser<'_, 'a> {
             body.done()?;
             value
         };
-        self.value_depth -= 1;
+        self.control.value_depth -= 1;
         self.scope.truncate(start);
         prepend(SK::Block(prefix), tail, loc, &mut 96)
     }

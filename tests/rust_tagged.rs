@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 12);
+    rust_source::check_fixture("rust_tagged", 19);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -50,4 +50,28 @@ fn check_both_result_variants() {
     ));
     let shadow = format!("struct Result<T,E>(T,E); {src}");
     assert!(matches!(status(&shadow, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn try_preserves_errors_and_branch_selection() {
+    let code = &[0x70, 0x47];
+    let src = "#[no_mangle] pub fn f(x:Result<u32,i32>)->Result<u32,i32>{Ok(x?)}";
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("Ok(x?)", "Ok(x? ^ 1)"), code),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        status(&src.replace("Ok(x?)", "Ok(if false { x? } else { 0 })"), code),
+        Status::Mismatch(_)
+    ));
+    let src = "#[no_mangle] pub fn f(x:Option<u32>)->Option<u32>{let inner=|| Some(x?); inner()}";
+    assert!(matches!(status(src, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn failed_parse_does_not_affect_the_next_function() {
+    let src = "fn invalid(x:Option<u32>)->Option<u32>{let v=x?; unread(v)}
+               #[no_mangle] pub fn f(x:u32)->u32{ let y=x; y }";
+    assert_eq!(status(src, &[0x70, 0x47]), Status::Proved);
 }
