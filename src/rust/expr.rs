@@ -624,12 +624,15 @@ impl<'a> Parser<'_, 'a> {
         } else {
             (a, ty)
         };
-        if let Some(raw) = nonzero::base(ty)
-            && name == "get"
-        {
-            args.done()?;
+        if nonzero::base(ty).is_some() {
             self.core_paths = true;
-            return Ok(cast(a, raw));
+            if name == "get" {
+                args.done()?;
+                return self.convert_nonzero(nonzero::Item::Get(Some(ty)), a);
+            }
+            let method = nonzero::Method::resolve(self.prog, ty, name)
+                .ok_or_else(|| format!("unsupported Rust NonZero method '{name}'"))?;
+            return self.nonzero_method(method, a, args, depth);
         }
         if matches!(name, "map_or" | "map_or_else")
             && (option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty))
@@ -728,6 +731,11 @@ impl<'a> Parser<'_, 'a> {
         if !integer(ty) {
             return Err("expected a numeric method receiver".into());
         }
+        self.integer_method(a, name, b)
+    }
+
+    pub(super) fn integer_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
+        let (ty, loc) = (a.ty, a.loc);
         if name.starts_with("checked_") || name.starts_with("overflowing_") {
             let result = if matches!(name, "checked_ilog2" | "checked_ilog10") {
                 UINT

@@ -72,7 +72,7 @@ pub(super) struct Closure<'a> {
 pub(super) enum Callback<'a> {
     Local(Closure<'a>),
     // Function items passed directly as callbacks have no captures.
-    NonZero(nonzero::Item),
+    NonZero(nonzero::Item<'a>),
 }
 
 impl Callback<'_> {

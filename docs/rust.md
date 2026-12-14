@@ -409,7 +409,7 @@ access, `sym` and `clobber_abi` remain unsupported.
   `NonZeroU8` and `NonZeroI64`, and their `std::num` re-exports. The integer
   can be signed or unsigned with 8, 16, 32 or 64 bits. `usize` and `isize`
   are 32 bits on Thumb.
-  It supports `new`, `get`, `MIN` and `MAX`. A path such as
+  It supports `new`, `get`, `MIN`, `MAX` and `BITS`. A path such as
   `NonZero::<u16>::new` fixes the integer type. Both `NonZero::new` and
   `NonZero::get` can infer it from a typed argument.
   Type aliases, references and layout queries can also name
@@ -423,8 +423,17 @@ access, `sym` and `clobber_abi` remain unsupported.
   value, the two words together determine whether the value is zero.
   In an `Option`, zero means `None`, and every other bit pattern means
   `Some` of that value. Comparisons order `None` before every `Some`,
-  including the signed minimum. The methods can be passed directly to
-  supported combinators, for example `word.map_or(0, NonZeroU32::get)` or
+  including the signed minimum.
+  Both signs support `checked_mul`, `saturating_mul`, `count_ones`,
+  `leading_zeros`, `trailing_zeros`, `highest_one`, `lowest_one` and
+  the two `isolate_*_one` methods. Unsigned values support `checked_add`
+  and `saturating_add` with a primitive integer, plus `midpoint`,
+  `div_ceil`, `bit_width`, `is_power_of_two` and `cast_signed`.
+  Signed values support `cast_unsigned`, `is_negative`, `is_positive`,
+  `abs`, `unsigned_abs` and checked, wrapping, saturating and overflowing
+  absolute value and negation. Overflowing methods produce local pairs.
+  Unary methods can be passed directly to supported combinators, for
+  example `word.map_or(0, NonZeroU32::get)` or
   `words.iter().copied().filter_map(NonZeroU32::new)`.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,

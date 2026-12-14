@@ -3921,3 +3921,120 @@ fn rustc_integer_rounding_preserves_panics_and_wrapping() {
         }
     }
 }
+
+#[test]
+fn rustc_nonzero_integer_methods() {
+    let src = r#"#![no_std]
+        use core::num::{NonZero as N,NonZeroU8 as U,NonZeroI8 as I,NonZeroU16 as V,NonZeroI16 as J,NonZeroU32 as W,NonZeroI32 as K,NonZeroU64 as L,NonZeroI64 as M};
+        #[unsafe(no_mangle)] pub fn bits()->u32{N::<u8>::BITS+M::BITS}
+        #[unsafe(no_mangle)] pub fn lead(x:I)->u32{x.leading_zeros()}
+        #[unsafe(no_mangle)] pub fn trail(x:V)->u32{x.trailing_zeros()}
+        #[unsafe(no_mangle)] pub fn high(x:K)->u32{x.highest_one()}
+        #[unsafe(no_mangle)] pub fn low(x:L)->u32{x.lowest_one()}
+        #[unsafe(no_mangle)] pub fn top(x:W)->W{x.isolate_highest_one()}
+        #[unsafe(no_mangle)] pub fn bottom(x:J)->J{x.isolate_lowest_one()}
+        #[unsafe(no_mangle)] pub fn count(x:K)->W{x.count_ones()}
+        #[unsafe(no_mangle)] pub fn width(x:L)->W{x.bit_width()}
+        #[unsafe(no_mangle)] pub fn power(x:U)->bool{x.is_power_of_two()}
+        #[unsafe(no_mangle)] pub fn power_l(x:L)->bool{x.is_power_of_two()}
+        #[unsafe(no_mangle)] pub fn double(x:W)->Option<W>{x.checked_add(x.get())}
+        #[unsafe(no_mangle)] pub fn plus(x:U,y:u8)->Option<U>{x.checked_add(y)}
+        #[unsafe(no_mangle)] pub fn plus_l(x:L,y:u64)->Option<L>{x.checked_add(y)}
+        #[unsafe(no_mangle)] pub fn up(x:V,y:u16)->V{x.saturating_add(y)}
+        #[unsafe(no_mangle)] pub fn up_l(x:L,y:u64)->L{x.saturating_add(y)}
+        #[unsafe(no_mangle)] pub fn mult_u(x:U,y:U)->Option<U>{x.checked_mul(y)}
+        #[unsafe(no_mangle)] pub fn mult_i(x:I,y:I)->Option<I>{x.checked_mul(y)}
+        #[unsafe(no_mangle)] pub fn mult_w(x:W,y:W)->Option<W>{x.checked_mul(y)}
+        #[unsafe(no_mangle)] pub fn sat_u(x:U,y:U)->U{x.saturating_mul(y)}
+        #[unsafe(no_mangle)] pub fn sat_i(x:I,y:I)->I{x.saturating_mul(y)}
+        #[unsafe(no_mangle)] pub fn sat_w(x:W,y:W)->W{x.saturating_mul(y)}
+        #[unsafe(no_mangle)] pub fn mid(x:W,y:W)->W{x.midpoint(y)}
+        #[unsafe(no_mangle)] pub fn mid_l(x:L,y:L)->L{x.midpoint(y)}
+        #[unsafe(no_mangle)] pub fn ceil(x:V,y:V)->V{x.div_ceil(y)}
+        #[unsafe(no_mangle)] pub fn ceil_w(x:W,y:W)->W{x.div_ceil(y)}
+        #[unsafe(no_mangle)] pub fn signed(x:L)->M{x.cast_signed()}
+        #[unsafe(no_mangle)] pub fn unsigned(x:J)->V{x.cast_unsigned()}
+        #[unsafe(no_mangle)] pub fn negative(x:M)->bool{x.is_negative()}
+        #[unsafe(no_mangle)] pub fn positive(x:I)->bool{x.is_positive()}
+        #[unsafe(no_mangle)] pub fn abs(x:M)->M{x.abs()}
+        #[unsafe(no_mangle)] pub fn magnitude(x:M)->L{x.unsigned_abs()}
+        #[unsafe(no_mangle)] pub fn capped(x:K)->K{x.saturating_abs()}
+        #[unsafe(no_mangle)] pub fn wrap(x:J)->J{x.wrapping_abs()}
+        #[unsafe(no_mangle)] pub fn invert(x:I)->I{x.wrapping_neg()}
+        #[unsafe(no_mangle)] pub fn sat_n(x:M)->M{x.saturating_neg()}
+        #[unsafe(no_mangle)] pub fn checked_a(x:J)->Option<J>{x.checked_abs()}
+        #[unsafe(no_mangle)] pub fn checked_n(x:K)->Option<K>{x.checked_neg()}
+        #[unsafe(no_mangle)] pub fn overflow_a(x:I)->bool{x.overflowing_abs().1}
+        #[unsafe(no_mangle)] pub fn overflow_n(x:M)->M{x.overflowing_neg().0}
+        #[unsafe(no_mangle)] pub fn qualifier(x:J)->Option<J>{<N<i16>>::checked_neg(x)}
+        #[unsafe(no_mangle)] pub fn binary(x:V,y:V)->Option<V>{V::checked_mul(x,y)}
+        #[unsafe(no_mangle)] pub fn callback(x:Option<K>)->Option<K>{x.and_then(K::checked_neg)}
+        #[unsafe(no_mangle)] pub fn callback2(x:Option<L>)->u32{x.map_or(0,L::trailing_zeros)}
+        #[unsafe(no_mangle)] pub fn from_ref(x:&U)->U{x.saturating_add(3)}
+        #[unsafe(no_mangle)] pub fn ordered(x:&mut U)->Option<U>{U::checked_mul(*x,{*x=U::MIN;*x})}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-methods", src, target, false) else {
+            continue;
+        };
+        proved(check(&image, src), src);
+        for (name, old, replacement) in [
+            ("bits", "u8", "u16"),
+            ("lead", "leading_zeros", "trailing_zeros"),
+            ("low", "lowest_one", "highest_one"),
+            ("top", "isolate_highest_one", "isolate_lowest_one"),
+            ("count", "x.count_ones()", "W::MIN"),
+            ("width", "bit_width", "count_ones"),
+            ("power", "x.is_power_of_two()", "x==U::MIN"),
+            ("plus", "checked_add(y)", "checked_add(1)"),
+            ("plus_l", "checked_add(y)", "checked_add(y^0x100000000)"),
+            ("up", "saturating_add(y)", "saturating_add(1)"),
+            ("mult_i", "checked_mul(y)", "checked_mul(x)"),
+            ("sat_u", "saturating_mul(y)", "saturating_mul(x)"),
+            ("mid", "midpoint(y)", "midpoint(x)"),
+            ("ceil", "div_ceil(y)", "div_ceil(x)"),
+            ("negative", "is_negative", "is_positive"),
+            ("magnitude", "unsigned_abs", "cast_unsigned"),
+            ("capped", "saturating_abs", "wrapping_abs"),
+            ("wrap", "wrapping_abs", "wrapping_neg"),
+            ("invert", "wrapping_neg", "saturating_neg"),
+            ("checked_a", "checked_abs", "checked_neg"),
+            ("checked_n", "checked_neg", "checked_abs"),
+            ("overflow_a", ".1", ".0.is_positive()"),
+            ("overflow_n", "overflowing_neg", "overflowing_abs"),
+            ("binary", "checked_mul(x,y)", "checked_mul(y,y)"),
+            ("callback", "checked_neg", "checked_abs"),
+            ("callback2", "map_or(0", "map_or(1"),
+            ("from_ref", "saturating_add(3)", "saturating_add(4)"),
+            ("ordered", "*x=U::MIN", "*x=U::MAX"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn nonzero_method_arity_and_member_types_are_checked() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for decl in [
+        "fn f(x:I)->I{x.saturating_add(1)}",
+        "fn f(x:U)->Option<U>{x.checked_mul(1)}",
+        "fn f(x:U)->Option<U>{x.checked_add(x)}",
+        "fn f(x:U)->Option<U>{x.checked_neg()}",
+        "fn f(x:U)->Option<U>{U::checked_mul(x)}",
+        "fn f(x:I)->Option<I>{U::checked_mul(x,x)}",
+        "fn f(x:U)->U{x.cast_unsigned()}",
+        "fn f(x:U)->U{x.wrapping_neg()}",
+        "fn f(x:U)->u32{x.count_ones()}",
+        "fn f(x:Option<U>)->Option<U>{x.and_then(U::checked_mul)}",
+        "fn f(x:Option<U>)->Option<I>{x.and_then(I::checked_neg)}",
+        "fn f(x:Option<U>)->u32{x.map_or(0,U::BITS)}",
+        "fn f(x:U)->bool{x.is_power_of_two(0)}",
+        "fn f(x:I)->u32{x.bit_width().get()}",
+        "fn f(x:&U)->U{x.wrapping_abs()}",
+    ] {
+        let src = format!("use core::num::{{NonZeroU32 as U,NonZeroI32 as I}}; #[no_mangle] {decl}");
+        let status = check(&id, &src).funcs.remove(0).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{decl}: {status:?}");
+    }
+}

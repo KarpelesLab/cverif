@@ -147,7 +147,9 @@ impl<'a> Parser<'_, 'a> {
         self.tuple(loc, vec![low, high])
     }
 
-    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>, result: TypeId) -> Result<Expr> {
+    /// Compute the result and flag on primitive integers. A NonZero
+    /// method gives its successful or wrapped value a narrower domain.
+    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>, output: TypeId) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
         let (kind, op) = method.split_once('_').ok_or("expected an integer method")?;
         let checked = kind == "checked";
@@ -170,18 +172,19 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ("wrapped", "overflow")
         };
+        let result = nonzero::base(output).unwrap_or(output);
         let mut value = self.builtin(format!("__builtin_rust.{v}.{op}"), result, reads.clone());
         let flag = self.builtin(format!("__builtin_rust.{f}.{op}"), BOOL, reads);
         // Compound initializers evaluate their items in source order.
         for save in saves.into_iter().rev() {
             value = then(save, value);
         }
-        if !checked {
-            return self.tuple(loc, vec![value, flag]);
+        let value = expr::cast(value, output);
+        if checked {
+            self.wrap_option(value, flag)
+        } else {
+            self.tuple(loc, vec![value, flag])
         }
-        let width = self.prog.size_of(result).unwrap();
-        let option = option_type(self.prog, result)?;
-        Ok(self.aggregate(loc, option, vec![(0, value), (width, flag)]))
     }
 
     /// Save the receiver before reading both fields, even when the

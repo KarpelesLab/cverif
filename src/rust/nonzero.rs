@@ -144,17 +144,19 @@ pub(super) fn optional(
 /// The owner may be inferred from a typed argument to NonZero::new or
 /// NonZero::get. A named or explicitly specialized owner fixes the type.
 #[derive(Clone, Copy)]
-pub(super) enum Item {
+pub(super) enum Item<'a> {
     New(Option<TypeId>),
     Get(Option<TypeId>),
+    Method(Method<'a>),
     Constant(TypeId, u64),
 }
 
-impl Item {
+impl Item<'_> {
     fn input(self) -> Option<TypeId> {
         match self {
             Self::New(ty) => ty.and_then(base),
             Self::Get(ty) => ty,
+            Self::Method(m) => Some(m.owner),
             Self::Constant(..) => None,
         }
     }
@@ -163,7 +165,7 @@ impl Item {
 impl<'a> Parser<'_, 'a> {
     /// Handle both expression paths and callbacks. Only commit to this
     /// parse after resolving the exact standard owner and associated item.
-    pub(super) fn nonzero_member(&mut self, c: &mut Cursor<'a>) -> Option<Item> {
+    pub(super) fn nonzero_member(&mut self, c: &mut Cursor<'a>) -> Option<Item<'a>> {
         let mut scan = *c;
         let (owner, item) = if scan.eat("<") {
             let ty = word(&mut scan, &self.names, self.module, 1)?;
@@ -189,9 +191,6 @@ impl<'a> Parser<'_, 'a> {
                 name.push_str("::");
                 name.push_str(item);
                 if scan.peek() != "::" {
-                    if !matches!(item, "new" | "get" | "MIN" | "MAX") {
-                        return None;
-                    }
                     let path = self.names.resolve(self.module, &name).ok()?;
                     if self.functions.contains_key(&path) {
                         return None;
@@ -209,6 +208,7 @@ impl<'a> Parser<'_, 'a> {
         let resolved = match (item, owner) {
             ("new", _) => Item::New(owner),
             ("get", _) => Item::Get(owner),
+            ("BITS", Some(ty)) => Item::Constant(UINT, u64::from(self.prog.bits(ty))),
             ("MIN" | "MAX", Some(ty)) => {
                 let width = self.prog.bits(ty);
                 let signed = self.prog.is_signed(ty);
@@ -219,6 +219,7 @@ impl<'a> Parser<'_, 'a> {
                 };
                 Item::Constant(ty, n)
             }
+            (name, Some(ty)) => Item::Method(Method::resolve(self.prog, ty, name)?),
             _ => return None,
         };
         *c = scan;
@@ -226,12 +227,20 @@ impl<'a> Parser<'_, 'a> {
         Some(resolved)
     }
 
-    pub(super) fn nonzero_item(&mut self, loc: Loc, item: Item, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn nonzero_item(&mut self, loc: Loc, item: Item<'_>, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         if let Item::Constant(ty, n) = item {
             return Ok(expr(loc, ty, EK::Const(n)));
         }
         let mut args = c.group("(")?;
         let value = self.value_at(&mut args, item.input(), depth + 1)?;
+        if let Item::Method(method) = item {
+            if method.rhs.is_some() {
+                args.expect(",")?;
+            } else {
+                args.eat(",");
+            }
+            return self.nonzero_method(method, value, args, depth);
+        }
         args.eat(",");
         args.done()?;
         self.convert_nonzero(item, value)
@@ -239,7 +248,7 @@ impl<'a> Parser<'_, 'a> {
 
     /// Both conversions preserve all bits. In particular, new accepts
     /// every raw input and maps zero directly to None.
-    pub(super) fn convert_nonzero(&mut self, item: Item, value: Expr) -> Result<Expr> {
+    pub(super) fn convert_nonzero(&mut self, item: Item<'_>, value: Expr) -> Result<Expr> {
         let input = item.input().unwrap_or(value.ty);
         let to = match item {
             Item::New(_) => {
@@ -247,6 +256,13 @@ impl<'a> Parser<'_, 'a> {
                 option::option_type(self.prog, ty)?
             }
             Item::Get(_) => base(input).ok_or("expected a NonZero word")?,
+            Item::Method(method) => {
+                let value = self.resolve(value, input)?;
+                if method.rhs.is_some() {
+                    return Err("expected a unary NonZero callback".into());
+                }
+                return self.apply_nonzero_method(method, value, None);
+            }
             Item::Constant(..) => return Err("NonZero constant is not callable".into()),
         };
         Ok(cast(self.resolve(value, input)?, to))
@@ -272,5 +288,116 @@ impl<'a> Parser<'_, 'a> {
             self.binary("&", right_some, either)?
         };
         Ok(block_expr::sequence(first, block_expr::sequence(second, result)))
+    }
+}
+
+/// Resolve the exact argument and result types before lowering anything
+/// to primitive arithmetic. Addition accepts a possibly zero rhs.
+/// Multiplication and division require two NonZero operands.
+#[derive(Clone, Copy)]
+pub(super) struct Method<'a> {
+    owner: TypeId,
+    name: &'a str,
+    rhs: Option<TypeId>,
+    output: TypeId,
+}
+
+impl<'a> Method<'a> {
+    pub(super) fn resolve(p: &Program, owner: TypeId, name: &'a str) -> Option<Self> {
+        let signed = p.is_signed(owner);
+        let other_sign = || {
+            let raw = RUST_NONZERO_BASES
+                .into_iter()
+                .find(|&t| p.bits(t) == p.bits(owner) && p.is_signed(t) != signed)?;
+            from_raw(raw)
+        };
+        let (rhs, output) = match name {
+            "leading_zeros" | "trailing_zeros" | "highest_one" | "lowest_one" => (None, UINT),
+            "isolate_highest_one" | "isolate_lowest_one" => (None, owner),
+            "count_ones" => (None, from_raw(UINT)?),
+            "checked_mul" | "saturating_mul" => (Some(owner), owner),
+            "checked_add" | "saturating_add" if !signed => (Some(base(owner)?), owner),
+            "midpoint" | "div_ceil" if !signed => (Some(owner), owner),
+            "is_power_of_two" if !signed => (None, BOOL),
+            "bit_width" if !signed => (None, from_raw(UINT)?),
+            "cast_signed" if !signed => (None, other_sign()?),
+            "cast_unsigned" | "unsigned_abs" if signed => (None, other_sign()?),
+            "is_negative" | "is_positive" if signed => (None, BOOL),
+            "abs" | "checked_abs" | "checked_neg" | "saturating_abs" | "saturating_neg" | "wrapping_abs"
+            | "wrapping_neg" | "overflowing_abs" | "overflowing_neg"
+                if signed =>
+            {
+                (None, owner)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            owner,
+            name,
+            rhs,
+            output,
+        })
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn nonzero_method(
+        &mut self,
+        method: Method<'_>,
+        a: Expr,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let rhs = if let Some(ty) = method.rhs {
+            let x = self.value_at(&mut args, Some(ty), depth + 1)?;
+            args.eat(",");
+            Some(cast(x, base(method.owner).unwrap()))
+        } else {
+            None
+        };
+        args.done()?;
+        self.apply_nonzero_method(method, a, rhs)
+    }
+
+    fn apply_nonzero_method(&mut self, method: Method<'_>, a: Expr, b: Option<Expr>) -> Result<Expr> {
+        let Method {
+            owner, name, output, ..
+        } = method;
+        let loc = a.loc;
+        let ty = base(owner).unwrap();
+        let a = cast(a, ty);
+        let one = || expr(loc, ty, EK::Const(1));
+        let width = u64::from(self.prog.bits(ty));
+        let bits = |n| expr(loc, UINT, EK::Const(n));
+        let value = match name {
+            "cast_unsigned" | "cast_signed" => a,
+            "div_ceil" => {
+                // For positive integers this identity avoids overflowing
+                // x + y - 1. Both adjustments are in range.
+                let prev = self.integer_method(a, "wrapping_sub", Some(one()))?;
+                let q = self.integer_method(prev, "wrapping_div", b)?;
+                self.integer_method(q, "wrapping_add", Some(one()))?
+            }
+            "lowest_one" => self.integer_method(a, "trailing_zeros", None)?,
+            "isolate_lowest_one" => {
+                let n = self.integer_method(a, "trailing_zeros", None)?;
+                self.integer_method(one(), "wrapping_shl", Some(n))?
+            }
+            "highest_one" | "isolate_highest_one" | "bit_width" => {
+                let n = self.integer_method(a, "leading_zeros", None)?;
+                let end = if name == "bit_width" { width } else { width - 1 };
+                let n = self.integer_method(bits(end), "wrapping_sub", Some(n))?;
+                if name == "isolate_highest_one" {
+                    self.integer_method(one(), "wrapping_shl", Some(n))?
+                } else {
+                    n
+                }
+            }
+            _ if name.starts_with("checked_") || name.starts_with("overflowing_") => {
+                return self.paired(a, name, b, output);
+            }
+            _ => self.integer_method(a, name, b)?,
+        };
+        Ok(cast(value, output))
     }
 }
