@@ -7,7 +7,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Control {
-    value_depth: usize,
+    pub value_depth: usize,
+    pub target: Option<loops::Target>,
     pub in_closure: bool,
     pub pending: Vec<(u32, StmtExpr)>,
 }

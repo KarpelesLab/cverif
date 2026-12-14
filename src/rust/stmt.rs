@@ -230,7 +230,7 @@ impl<'a> Parser<'_, 'a> {
             read(id, ty)
         };
         body.push(stmt(self.binding(name, value)));
-        body.push(self.block(c.group("{")?, false, depth + 1)?);
+        body.push(self.ordinary_loop_body(c.group("{")?, depth + 1)?);
         self.scope.truncate(start);
         setup.push(stmt(SK::For(
             None,
@@ -356,6 +356,9 @@ impl<'a> Parser<'_, 'a> {
             return self.for_loop(c, depth);
         }
         if c.eat("return") {
+            if self.control.in_closure {
+                return Err("unsupported explicit Rust closure return".into());
+            }
             let x = if c.t.is_empty() || c.peek() == ";" {
                 if self.ret != VOID {
                     return Err("missing Rust return value".into());
@@ -401,20 +404,40 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(no.unwrap().kind);
         }
+        if c.peek() == "loop" {
+            let mut after = *c;
+            after.next()?;
+            let body = after.group("{")?;
+            // A loop value used by another operator is an ordinary operand.
+            if !after.t.is_empty() && expr::precedence(after.peek()) == 0 {
+                let (stmt, value) = self.loop_body(body, depth)?;
+                if value.is_some() && after.peek() != ";" {
+                    return Err("unused Rust loop result".into());
+                }
+                *c = after;
+                return Ok(stmt.kind);
+            }
+            if after.t.is_empty() && (!tail || self.ret == VOID) {
+                *c = after;
+                return Ok(self.loop_body(body, depth)?.0.kind);
+            }
+        }
         if c.eat("while") {
             let (test, binding) = self.condition(c, 0)?;
             let start = self.scope.len();
             self.scope.extend(binding);
-            let body = self.block(c.group("{")?, false, depth + 1)?;
+            let body = self.ordinary_loop_body(c.group("{")?, depth + 1)?;
             self.scope.truncate(start);
             return Ok(SK::While(test, Box::new(body)));
         }
-        if c.peek() == "break" || c.peek() == "continue" {
-            let is_break = c.next()? == "break";
+        if c.eat("break") {
+            return self.loop_break(c);
+        }
+        if c.eat("continue") {
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
-            return Ok(if is_break { SK::Break } else { SK::Continue });
+            return Ok(SK::Continue);
         }
         if c.eat("unsafe") || c.peek() == "{" {
             let group = c.group("{")?;

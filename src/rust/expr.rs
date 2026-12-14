@@ -88,7 +88,7 @@ pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
     Ok(expr(loc, ty, EK::Const(n)))
 }
 
-fn precedence(s: &str) -> u8 {
+pub(super) fn precedence(s: &str) -> u8 {
     match s {
         "||" => 1,
         "&&" => 2,
@@ -588,6 +588,12 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
+            "loop" => {
+                c.next()?;
+                let (stmt, value) = self.loop_body(c.group("{")?, depth)?;
+                let value = value.ok_or("expected a Rust loop result")?;
+                Ok(self.control_value(vec![stmt], value))
+            }
             "[" => self.array_literal(c, None, depth),
             "{" | "unsafe" => {
                 c.eat("unsafe");
