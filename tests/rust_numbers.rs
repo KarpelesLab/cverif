@@ -1988,12 +1988,125 @@ fn transparent_integers_inherit_the_fields_extension_rules() {
             run("u64", abi, "(x:u64)->T{T(x^0x100000000)}"),
             Status::Mismatch(_)
         ));
-        for outside in ["f32", "bool", "char", "[u8;4]", "*const u8"] {
+        for outside in ["char", "[u8;4]", "*const u8"] {
             assert!(matches!(run(outside, abi, "(x:T)->T{x}"), Status::Unsupported(_)));
         }
         let nested = format!(
             "#[repr(transparent)] struct Inner(u32); #[repr(transparent)] struct Outer(Inner); #[no_mangle] {abi} fn f(x:Outer)->Outer{{x}}"
         );
         assert!(matches!(check(&image, &nested).funcs[0].status, Status::Unsupported(_)));
+    }
+}
+
+#[test]
+fn rustc_transparent_bool_and_float_wrappers() {
+    let src = r#"#![no_std]
+        #[repr(transparent)] pub struct Flag(pub bool);
+        #[repr(transparent)] pub struct F(pub f32);
+        #[repr(transparent)] pub struct D {pub d:f64}
+        #[unsafe(no_mangle)] pub fn flip(x:Flag)->Flag{Flag(!x.0)}
+        #[unsafe(no_mangle)] pub fn active(a:Flag,b:Flag)->bool{a.0&&b.0}
+        #[unsafe(no_mangle)] pub fn bit(x:Flag)->u32{x.0 as u32}
+        #[unsafe(no_mangle)] pub fn is_set(x:u32)->Flag{Flag(x!=0)}
+        #[unsafe(no_mangle)] pub fn float(v:F)->u32{v.0.to_bits()}
+        #[unsafe(no_mangle)] pub fn double(v:D)->u64{v.d.to_bits()}
+        #[unsafe(no_mangle)] pub fn as_f(x:u32)->F{F(f32::from_bits(x))}
+        #[unsafe(no_mangle)] pub fn as_d(x:u64)->D{D{d:f64::from_bits(x)}}
+        #[unsafe(no_mangle)] pub fn neg_f(a:F)->F{F(-a.0)}
+        #[unsafe(no_mangle)] pub fn neg_d(a:D)->D{D{d:-a.d}}
+        #[unsafe(no_mangle)] pub fn mixed(a:F,b:D,c:Flag)->D{D{d:if c.0{f64::from_bits(a.0.to_bits() as u64)}else{b.d}}}
+        #[unsafe(no_mangle)] pub fn select(a:u32,b:F,c:D,d:f32)->u64{(a as u64)^((b.0.to_bits()^d.to_bits()) as u64)^c.d.to_bits()}
+        #[unsafe(no_mangle)] pub fn save(a:F,p:&mut F)->F{let prev=p.0;p.0=a.0;F(prev)}
+        #[unsafe(no_mangle)] pub fn load(a:D,b:&mut D)->D{let prev=b.d;b.d=a.d;D{d:prev}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_flip(x:Flag)->Flag{Flag(!x.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_active(a:Flag,b:Flag)->bool{a.0&&b.0}
+        #[unsafe(no_mangle)] pub extern "C" fn c_bit(x:Flag)->u32{x.0 as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn c_is_set(x:u32)->Flag{Flag(x!=0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_float(v:F)->u32{v.0.to_bits()}
+        #[unsafe(no_mangle)] pub extern "C" fn c_double(v:D)->u64{v.d.to_bits()}
+        #[unsafe(no_mangle)] pub extern "C" fn c_as_f(x:u32)->F{F(f32::from_bits(x))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_as_d(x:u64)->D{D{d:f64::from_bits(x)}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_neg_f(a:F)->F{F(-a.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_neg_d(a:D)->D{D{d:-a.d}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_mixed(a:F,b:D,c:Flag)->D{D{d:if c.0{f64::from_bits(a.0.to_bits() as u64)}else{b.d}}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_select(a:u32,b:F,c:D,d:f32)->u64{(a as u64)^((b.0.to_bits()^d.to_bits()) as u64)^c.d.to_bits()}
+        #[unsafe(no_mangle)] pub extern "C" fn c_save(a:F,p:&mut F)->F{let prev=p.0;p.0=a.0;F(prev)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_load(a:D,b:&mut D)->D{let prev=b.d;b.d=a.d;D{d:prev}}
+        #[unsafe(no_mangle)] pub fn leak(v:F,p:&[u8;4])->u8{p[(v.0.to_bits()&3) as usize]}
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:u32,x:Flag)->u32{a^b^c^d^(x.0 as u32)}
+        #[unsafe(no_mangle)] pub fn spill(_a:D,_b:D,_c:D,_d:D,_e:D,_f:D,_g:D,_h:D,i:F,j:D)->u64{j.d.to_bits()^(i.0.to_bits() as u64)}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("scalar-wrappers", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        let pcs = if image.hard_float { "AAPCS-VFP" } else { "base AAPCS" };
+        for f in &report.funcs {
+            assert!(f.assumes.iter().any(|a| a.contains("repr(transparent)")), "{f:?}");
+            let fp = f.assumes.iter().any(|a| a.contains("native f32") && a.contains(pcs));
+            let flag = matches!(f.name.as_str(), "flip" | "active" | "bit" | "is_set" | "stack");
+            assert_eq!(fp, !flag && !f.name.starts_with("c_"), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("flip", "Flag(!x.0)", "Flag(x.0)"),
+            ("c_active", "a.0&&b.0", "a.0||b.0"),
+            ("is_set", "Flag(x!=0)", "Flag(x==0)"),
+            ("stack", "x.0 as u32", "(!x.0) as u32"),
+            ("float", "v.0.to_bits()", "v.0.to_bits()^1"),
+            ("c_double", "v.d.to_bits()", "v.d.to_bits()^0x100000000"),
+            ("c_as_f", "F(f32::from_bits(x))", "F(f32::from_bits(x^1))"),
+            ("as_d", "d:f64::from_bits(x)", "d:f64::from_bits(x^0x100000000)"),
+            ("neg_f", "F(-a.0)", "F(a.0)"),
+            ("c_neg_d", "d:-a.d", "d:a.d"),
+            ("mixed", "if c.0", "if !c.0"),
+            ("save", "p.0=a.0;", ""),
+            ("c_load", "b.d=a.d;", ""),
+            ("spill", "j.d.to_bits()", "j.d.to_bits()^0x100000000"),
+        ] {
+            let p = cverif::rust::parse_text("wrappers.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+        let p = cverif::rust::parse_text("wrappers.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["leak", "float", "double"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["v".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if f.name == "leak" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_bool_requires_a_full_zero_or_one() {
+    for abi in ["", "extern \"C\""] {
+        let run = |body: &str, code: &[u8]| {
+            let src = format!("#[repr(transparent)] struct Flag(bool); #[no_mangle] {abi} fn f{body}");
+            let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+            check(&image, &src).funcs.remove(0).status
+        };
+        // The caller has already extended the argument, so bx lr suffices.
+        assert_eq!(run("(v:Flag)->u32{v.0 as u32}", &[0x70, 0x47]), Status::Proved);
+        let returns = |n| run("()->Flag{Flag(false)}", &[n, 0x20, 0x70, 0x47]);
+        assert_eq!(returns(0), Status::Proved);
+        assert!(matches!(returns(2), Status::Mismatch(_)));
+        // Bit 8 must also be zero even though the field occupies one byte.
+        assert!(matches!(
+            run("()->Flag{Flag(false)}", &[1, 0x20, 0, 2, 0x70, 0x47]),
+            Status::Mismatch(_)
+        ));
     }
 }

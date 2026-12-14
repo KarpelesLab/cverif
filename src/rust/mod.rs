@@ -91,6 +91,12 @@ pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
     (i32::MAX as u32).checked_div(prog.size_of(elem)?)
 }
 
+/// A repr(transparent) wrapper has the ABI of its only field. Other
+/// types retain their usual calling convention.
+pub(crate) fn unwrap_transparent(prog: &Program, ty: TypeId) -> TypeId {
+    prog.rust_transparent.get(&ty).copied().unwrap_or(ty)
+}
+
 /// Native Rust passes these aggregates in one integer word up to four
 /// bytes (even float arrays under AAPCS-VFP) or by private pointer above.
 pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
@@ -461,7 +467,7 @@ fn signature(
         }
         names.types.require_layout(ty)?;
         if let Some(&field) = prog.rust_transparent.get(&ty) {
-            if !expr::integer(field) {
+            if !expr::integer(field) && !matches!(field, BOOL | FLOAT | DOUBLE) {
                 return Err("unsupported transparent Rust wrapper field".into());
             }
             continue;
@@ -896,7 +902,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
 
 fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
     let ty = &prog.funcs[id as usize].ty;
-    let scalar = |t: &TypeId| *prog.rust_transparent.get(t).unwrap_or(t);
+    let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
     let arrays = ty
         .params
         .iter()
@@ -931,7 +937,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .any(|t| matches!(t, LLONG | ULLONG)),
             float_minmax: false,
             float_signum: false,
-            float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| prog.is_float(t)),
+            float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
             enum_values: false,
             char_values: false,
             str_boundary: false,

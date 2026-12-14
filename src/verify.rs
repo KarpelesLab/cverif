@@ -8236,7 +8236,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     (ret, halted, c_cut) =
                         c_resume_held(ctx, job, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?;
                 }
-                crate::explain::report::note_return(&m, ret.map(|v| ctx.tm.width(v)), job.hard && p.is_float(f.ty.ret));
+                let ret_ty = crate::rust::unwrap_transparent(p, f.ty.ret);
+                let width = ret.map(|v| {
+                    if ret_ty == f.ty.ret {
+                        ctx.tm.width(v)
+                    } else {
+                        p.bits(ret_ty)
+                    }
+                });
+                crate::explain::report::note_return(&m, width, job.hard && p.is_float(ret_ty));
                 if c_cut.is_some() {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!(
@@ -8271,12 +8279,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 // A transparent wrapper is a record in the source, but
                 // returns exactly as the scalar stored at offset zero.
-                let ret_ty = if let Some(&field) = p.rust_transparent.get(&f.ty.ret) {
-                    ret = ret.map(|addr| cx.read_bytes(ctx, addr, p.bits(field) / 8));
-                    field
-                } else {
-                    f.ty.ret
-                };
+                if ret_ty != f.ty.ret {
+                    ret = ret.map(|addr| cx.read_bytes(ctx, addr, p.bits(ret_ty) / 8));
+                }
                 if let Some(v) = ret
                     && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, ret_ty)
                 {
@@ -10444,7 +10449,7 @@ fn verify_attempt(
             .filter(|(i, _)| Some(*i) != dropped)
             .flat_map(|(_, &t)| match crate::rust::tagged::native_integer_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
-                None => [Some(*prog.rust_transparent.get(&t).unwrap_or(&t)), None],
+                None => [Some(crate::rust::unwrap_transparent(prog, t)), None],
             })
             .flatten();
     let mut classes = Vec::new();
@@ -10652,10 +10657,10 @@ fn verify_attempt(
             args.push(base);
             continue;
         }
-        // Only the low bits matter under the native Rust convention.
+        // Native Rust leaves upper bits of narrow integers unspecified.
         // Under the C ABI a transparent integer wrapper inherits the
         // field's extension, unlike a record with a single field.
-        let carrier = *prog.rust_transparent.get(&ty).unwrap_or(&ty);
+        let carrier = crate::rust::unwrap_transparent(prog, ty);
         let w = prog.bits(carrier);
         let unextended = carrier != crate::c::ast::BOOL && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi);
         if w < 32 && !unextended && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
@@ -11565,7 +11570,7 @@ fn verify_attempt(
     if ctx.rust.transparent_abi {
         out.report
             .assumes
-            .push("Rust repr(transparent) integer wrappers use the ABI of their field".into());
+            .push("Rust repr(transparent) wrappers use the ABI of their scalar field".into());
     }
     if ctx.rust.integer_pair_abi {
         out.report

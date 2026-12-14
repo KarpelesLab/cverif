@@ -362,10 +362,13 @@ access, `sym` and `clobber_abi` remain unsupported.
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
-  A transparent wrapper with one integer field of 8 to 64 bits uses
-  that field's calling convention, including extension of narrow values
-  under the C ABI. For example, a transparent wrapper around `u64`
-  returns in `r0` and `r1`. Opaque calls with transparent wrappers,
+  A transparent wrapper with one field of type `bool`, `f32`, `f64` or
+  an 8- to 64-bit integer uses that field's calling convention. Narrow
+  integers follow the extension rules of the selected ABI, while `bool`
+  uses a full word containing zero or one. A wrapper around `u64`
+  returns in `r0` and `r1`. A wrapper around `f64` returns in those
+  registers under base AAPCS and in `d0` under AAPCS-VFP.
+  Opaque calls with transparent wrappers,
   nested wrappers and other transparent field types remain unsupported
   by value.
 - For `repr(C)` structs passed by value under the native ABI, the
