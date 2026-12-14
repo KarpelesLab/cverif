@@ -831,6 +831,8 @@ pub struct Program {
     pub(crate) rust_arrays: HashMap<TypeId, TypeId>,
     /// Logical tuples for Rust local values, indexed by component types.
     pub(crate) rust_tuples: HashMap<Vec<TypeId>, TypeId>,
+    /// Valid discriminants for integer-representation Rust enums.
+    pub(crate) rust_enums: std::collections::BTreeMap<TypeId, Vec<u64>>,
     /// Rust functions by id, with the assumptions their proofs need.
     pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,

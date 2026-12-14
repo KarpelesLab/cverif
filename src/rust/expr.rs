@@ -269,6 +269,9 @@ impl<'a> Parser<'_, 'a> {
         }
         if precedence(s) == 3 {
             let (mut a, mut b) = self.unify(a, b, INT)?;
+            if self.prog.rust_enums.contains_key(&a.ty) {
+                return Err("enum comparison requires resolving the comparison trait".into());
+            }
             if self.prog.is_ptr(a.ty) || !self.prog.is_scalar(a.ty) {
                 return Err("Rust pointer or aggregate comparisons".into());
             }
@@ -671,7 +674,11 @@ impl<'a> Parser<'_, 'a> {
                     if x.ty == INFER_FLOAT {
                         x = self.resolve(x, DOUBLE)?;
                     }
-                    if !(integer(to) || float(to)) || !(integer(x.ty) || float(x.ty) || (x.ty == BOOL && integer(to))) {
+                    if !(integer(to) || float(to))
+                        || !(integer(x.ty)
+                            || float(x.ty)
+                            || ((x.ty == BOOL || self.prog.rust_enums.contains_key(&x.ty)) && integer(to)))
+                    {
                         return Err("unsupported Rust cast".into());
                     }
                     cast(x, to)

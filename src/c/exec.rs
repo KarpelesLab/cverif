@@ -6233,6 +6233,18 @@ impl<'a> CExec<'a> {
         self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
+        // A fieldless Rust enum may only contain one of its declared
+        // discriminants. Use the source declaration even for sparse tags.
+        if let Some(tags) = self.prog().rust_enums.get(&ty) {
+            ctx.rust.enum_values = true;
+            let mut valid = ctx.tm.fals();
+            for &tag in tags {
+                let k = ctx.tm.konst(size as u8 * 8, tag);
+                let is_tag = ctx.tm.eq(v, k);
+                valid = ctx.tm.or(valid, is_tag);
+            }
+            ctx.assume(valid)?;
+        }
         if self.prog().unqual(ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
             let ok = ctx.tm.ult(v, two);

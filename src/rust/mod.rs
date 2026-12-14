@@ -29,6 +29,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Assumptions {
     pub unchecked: bool,
+    pub enum_values: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
@@ -655,6 +656,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             id,
             Assumptions {
                 unchecked: false,
+                enum_values: false,
                 native_abi: !c_abi,
                 slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
                 array_abi: ty

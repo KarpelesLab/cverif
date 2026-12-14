@@ -143,6 +143,42 @@ pub(super) fn layout(prog: &mut Program, name: String, members: Vec<(String, Typ
     Ok(prog.intern(Type::Record(id)))
 }
 
+// Handle only fieldless enums with an explicit integer representation.
+// Keep each enum distinct from other enums and from its underlying type.
+fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) -> Result<TypeId> {
+    let repr = d
+        .export
+        .repr
+        .and_then(primitive)
+        .filter(|&t| prog.is_integer(t) && t != BOOL)
+        .ok_or("expected integer repr on Rust enum")?;
+    let mut variants = d.body.ok_or("expected Rust enum body")?;
+    let mut values = Vec::new();
+    let mut next = 0u64;
+    while !variants.t.is_empty() {
+        let variant = modules::join(path, variants.ident()?);
+        let value = if variants.eat("=") {
+            constant::evaluate(prog, names, &d.module, repr, &mut variants)?
+        } else {
+            next
+        };
+        if !variants.eat(",") {
+            variants.done()?;
+        }
+        next = value.wrapping_add(1);
+        values.push((variant, value));
+    }
+    if values.is_empty() {
+        return Err("uninhabited Rust enum".into());
+    }
+    let ty = prog.distinct_copy(repr);
+    prog.rust_enums.insert(ty, values.iter().map(|&(_, v)| v).collect());
+    for (variant, v) in values {
+        names.constants.insert(variant, (ty, v));
+    }
+    Ok(ty)
+}
+
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let names = &mut krate.names;
     let mut unresolved = Vec::new();
@@ -164,7 +200,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             }
             continue;
         }
-        if !matches!(head.peek(), "type" | "struct") || d.export.unsupported.is_some() {
+        if !matches!(head.peek(), "type" | "struct" | "enum") || d.export.unsupported.is_some() {
             continue;
         }
         let kind = head.next()?;
@@ -189,7 +225,15 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 names.constants.insert(path.clone(), value);
                 return false;
             }
-            let ty = if *kind == "type" {
+            let ty = if *kind == "enum" {
+                if !head.t.is_empty() {
+                    return true;
+                }
+                let Ok(ty) = enumeration(prog, names, d, path) else {
+                    return true;
+                };
+                ty
+            } else if *kind == "type" {
                 let result = head.expect("=").and_then(|_| head.ty(prog, names, &d.module));
                 let Ok(ty) = result else { return true };
                 if !head.t.is_empty() {

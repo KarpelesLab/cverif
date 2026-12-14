@@ -115,7 +115,11 @@ impl<'a> Parser<'_, 'a> {
             if !arms.eat(",") && !block {
                 arms.done()?;
             }
-            if !guarded && (catch_all || ty == BOOL && covered.contains(&0) && covered.contains(&1)) {
+            let complete = match self.prog.rust_enums.get(&ty) {
+                Some(tags) => tags.iter().all(|v| covered.contains(v)),
+                None => ty == BOOL && covered.contains(&0) && covered.contains(&1),
+            };
+            if !guarded && (catch_all || complete) {
                 arms.done()?;
                 break body;
             }

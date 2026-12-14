@@ -52,7 +52,7 @@ fn rustc_record_layout_and_values() {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let i = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         let r = verify(&p, &i, &Default::default());
-        assert_eq!(r.funcs.len(), 13, "{:?}", r.absent);
+        assert_eq!(r.funcs.len(), 15, "{:?}", r.absent);
         let bad: Vec<_> = r
             .funcs
             .iter()
@@ -61,4 +61,28 @@ fn rustc_record_layout_and_values() {
             .collect();
         assert!(bad.is_empty(), "{level}: {bad:?}");
     }
+}
+
+#[test]
+fn only_declared_discriminants_are_valid() {
+    let src = r#"#[repr(u8)] pub enum Bit { Off, On }
+        #[no_mangle] pub extern "C" fn f(b: Bit) -> u32 {
+            match b { Bit::Off => 0, Bit::On => 1 }
+        }"#;
+    let code = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |s: &str| {
+        let p = cverif::rust::parse_text("enum.rs", s).unwrap();
+        verify(&p, &code, &Default::default()).funcs.remove(0)
+    };
+    let f = run(src);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|a| a.contains("valid discriminants")));
+    assert!(matches!(
+        run(&src.replace("Off, On", "Off, On = 2")).status,
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        run(&src.replace("#[repr(u8)]", "")).status,
+        Status::Unsupported(_)
+    ));
 }

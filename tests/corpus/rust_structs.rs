@@ -108,3 +108,24 @@ pub fn flag(x: u32) -> u32 {
         false => x,
     }
 }
+
+#[repr(u8)]
+pub enum Mode { Idle, Ready = 3, Busy }
+use Mode::{Ready, Busy};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mode_code(x: Mode) -> u32 {
+    match x {
+        Mode::Idle => 4,
+        Ready => 2,
+        Busy => 9,
+    }
+}
+
+#[repr(i16)]
+pub enum Flag { Error = -2, Unset, Valid = 1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flag_number(x: Flag) -> i32 {
+    x as i32
+}

@@ -11288,6 +11288,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.enum_values {
+        out.report
+            .assumes
+            .push("Rust enum values have valid discriminants".into());
+    }
     if ctx.rust.array_abi {
         out.report
             .assumes
