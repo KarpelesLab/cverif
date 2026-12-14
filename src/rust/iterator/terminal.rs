@@ -221,8 +221,10 @@ impl<'a> Parser<'_, 'a> {
         }
         iter.materialize_pair();
         // last() must run all intervening callbacks in forward order.
-        if matches!(name, "rfold" | "rposition" | "rfind" | "next_back" | "nth_back")
-            || name == "last" && iter.stages.is_empty()
+        if matches!(
+            name,
+            "rfold" | "try_rfold" | "rposition" | "rfind" | "next_back" | "nth_back"
+        ) || name == "last" && iter.stages.is_empty()
         {
             if iter.stages.iter().any(transform::Transform::forward_only) {
                 return Err("reverse consumption after a limited iterator callback".into());
@@ -281,6 +283,7 @@ impl<'a> Parser<'_, 'a> {
                 let next = self.binary(if product { "*" } else { "+" }, acc.clone(), item)?;
                 (SK::Expr(assign(&acc, next)), acc)
             }
+            "try_fold" | "try_rfold" | "try_for_each" => self.try_fold(name, args, item, setup, depth)?,
             "fold" | "rfold" => {
                 let init = self.parse_expr(&mut args, 1, depth + 1)?;
                 args.expect(",")?;

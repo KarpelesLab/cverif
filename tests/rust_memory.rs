@@ -1611,3 +1611,94 @@ fn key_selection_computes_once_and_retains_the_correct_tie() {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
     }
 }
+
+#[test]
+fn thumb_fallible_iterator_consumers() {
+    thumb_mutants(
+        "rust_iterator_try.rs",
+        &[
+            ("try_sum", "n.checked_add(x)", "n.checked_sub(x)"),
+            ("try_back", "try_rfold(0u32", "try_fold(0u32"),
+            ("try_result", "Err(-17)", "Err(-18)"),
+            ("try_error", "e ^ 47", "e ^ 48"),
+            ("try_visit", "v == 53", "v == 54"),
+            ("try_write", "*x += 7", "*x += 8"),
+            ("try_unit", "x != 61", "x != 62"),
+            ("try_pair", "unwrap_or(67)", "unwrap_or(68)"),
+            ("try_filtered", "x != 71", "x != 72"),
+        ],
+    );
+}
+
+#[test]
+fn fallible_consumers_return_the_first_error_and_stop_prior_adapters() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut mapped = 0u32;
+            let mut calls = 0u32;
+            let result = [1u32, 3, 5, 0].iter().map(|&v| {
+                mapped += 1;
+                15 / v
+            }).try_for_each(|v| -> Result<(), u32> {
+                calls += 1;
+                if v < 10 { return Err(v); }
+                Ok(())
+            });
+            mapped * 50 + calls * 10 + result.unwrap_err()
+        }
+    "#;
+    // The second item fails with Err(5). A later error or division by
+    // zero in the mapper must never be reached.
+    let code = &[125, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let later = src.replace("v < 10", "v < 5");
+    assert!(matches!(raw(&later, code), Status::Mismatch(_)));
+    assert_eq!(raw(&later, &[183, 0x20, 0x70, 0x47]), Status::Proved);
+    let panic = src.replace("v < 10", "v < 3");
+    assert!(matches!(raw(&panic, code), Status::Unsupported(_)));
+    let option = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut calls = 0u32;
+            let result = [1u32, 2, 3].iter().try_rfold(6u32, |n, &x| -> Option<u32> {
+                calls += 1;
+                let y = n.checked_sub(x * 2)?;
+                Some(y + 1)
+            });
+            result.unwrap_or(9) + calls
+        }
+    "#;
+    assert_eq!(raw(option, &[11, 0x20, 0x70, 0x47]), Status::Proved);
+    assert_eq!(
+        raw(&option.replace("try_rfold", "try_fold"), &[12, 0x20, 0x70, 0x47]),
+        Status::Proved
+    );
+}
+
+#[test]
+fn empty_try_fold_evaluates_the_initializer_and_preserves_unit() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut n = 0u32;
+            let result = [0u32].iter().take(0).try_fold(
+                { n += 3; () },
+                |(), &v| -> Result<(), ()> { n += 7; if v == 0 { Err(()) } else { Ok(()) } }
+            );
+            n + (result.is_ok() as u32)
+        }
+    "#;
+    let code = &[4, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let item = src.replace("take(0)", "take(1)");
+    assert_eq!(raw(&item, &[10, 0x20, 0x70, 0x47]), Status::Proved);
+    let fold = "#[no_mangle] fn f()->u32 { [3u32].iter().try_fold(1u32, |n, &x| Some(n+x)).unwrap() }";
+    assert_eq!(raw(fold, code), Status::Proved);
+    for invalid in [
+        fold.replace("Some(n+x)", "n+x"),
+        fold.replace("Some(n+x)", "Some(())"),
+        fold.replace("|n, &x|", "|(), &x|"),
+        fold.replace("try_fold(1u32, |n, &x| Some(n+x))", "try_for_each(|&x| Some(x))"),
+        format!("trait T {{ fn try_fold(self); }} {fold}"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}

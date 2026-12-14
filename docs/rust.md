@@ -483,6 +483,11 @@ requirements.
   the closure once per item to get an integer, boolean or character key.
   `reduce` uses the first item as its accumulator and calls the reducer
   for each remaining item. An empty input returns `None`.
+  `try_fold`, `try_rfold` and `try_for_each` stop at the first `None`
+  or `Err` and preserve the error payload. An empty input succeeds with
+  the initial accumulator, or `()` for `try_for_each`. Fallible folds
+  need a typed scalar or unit initializer. A closure can specify its
+  result explicitly, as in `|n, &x| -> Result<u32, ()> { Ok(n ^ x) }`.
   Some optimizations leave out-of-line iterator helpers in the binary.
   A helper call without a matching implementation can prevent a proof.
 - Before entering a loop or reducing a sequence of single items, a chain

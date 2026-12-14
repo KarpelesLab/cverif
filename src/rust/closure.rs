@@ -53,7 +53,7 @@ fn pattern<'a>(c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
             group.done()?;
         }
     }
-    if fields.len() < 2 {
+    if fields.len() == 1 {
         return Err("expected multiple fields in a Rust tuple pattern".into());
     }
     Ok(Pattern::Tuple(fields))
@@ -252,6 +252,13 @@ impl<'a> Parser<'_, 'a> {
         let mut patterns = vec![];
         for (param, arg) in call.params.into_iter().zip(args) {
             let ty = param.ty.unwrap_or(arg.ty);
+            if matches!(&param.pattern, Pattern::Tuple(fields) if fields.is_empty()) {
+                if param.refs != 0 || param.ty.is_some_and(|ty| ty != VOID) {
+                    return Err("expected unit for a Rust closure pattern".into());
+                }
+                before.push(self.resolve(arg, VOID)?);
+                continue;
+            }
             if let Pattern::Name(name) = param.pattern
                 && param.refs == 0
             {

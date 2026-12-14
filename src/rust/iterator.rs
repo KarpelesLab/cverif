@@ -4,6 +4,7 @@ mod groups;
 mod range;
 mod terminal;
 mod transform;
+mod try_fold;
 
 use super::expr::expr;
 use super::*;
