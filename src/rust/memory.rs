@@ -328,6 +328,28 @@ impl<'a> Parser<'_, 'a> {
         Ok((data, count))
     }
 
+    /// Convert an inclusive endpoint to a half-open bound only after
+    /// checking it, so ..=usize::MAX cannot wrap to the empty range.
+    fn range_end(&mut self, c: &mut Cursor<'a>, len: Expr, depth: usize) -> Result<Expr> {
+        let loc = c.loc();
+        let inclusive = c.eat("..=");
+        if !inclusive {
+            c.expect("..")?;
+            if matches!(c.peek(), "" | ",") {
+                return Ok(len);
+            }
+        }
+        let value = self.parse_expr(c, 1, depth)?;
+        let end = self.resolve(value, UINT)?;
+        Ok(if inclusive {
+            let i = checked(end, len, false);
+            let one = expr(loc, UINT, EK::Const(1));
+            expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(i), Box::new(one)))
+        } else {
+            checked(end, len, true)
+        })
+    }
+
     /// A range denotes a slice place. Its representation already includes
     /// the reference, so a surrounding & or &mut must not borrow it twice.
     pub(super) fn subscript(&mut self, x: Expr, mut sub: Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
@@ -343,25 +365,9 @@ impl<'a> Parser<'_, 'a> {
             }
             self.resolve(value, UINT)?
         };
-        let inclusive = sub.next()? == "..=";
         let (base, len) = self.array_parts(x)?;
-        let end = if sub.t.is_empty() && !inclusive {
-            len.clone()
-        } else {
-            let value = self.parse_expr(&mut sub, 1, depth)?;
-            sub.done()?;
-            self.resolve(value, UINT)?
-        };
-
-        // Check an inclusive endpoint *before* adding one. This also
-        // rejects ..=usize::MAX without wrapping it to an empty range.
-        let end = if inclusive {
-            let i = checked(end, len, false);
-            let one = expr(loc, UINT, EK::Const(1));
-            expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(i), Box::new(one)))
-        } else {
-            checked(end, len, true)
-        };
+        let end = self.range_end(&mut sub, len, depth)?;
+        sub.done()?;
 
         // The pointer field evaluates and saves both bounds once, in
         // source order. The length field then uses those very same values.
@@ -413,6 +419,50 @@ impl<'a> Parser<'_, 'a> {
         self.tuple(loc, vec![left, right])
     }
 
+    fn slice_write(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (base, len) = self.array_parts(x)?;
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let mut values = vec![base, len.clone()];
+        match name {
+            "copy_from_slice" | "clone_from_slice" | "swap_with_slice" => {
+                let src = self.parse_expr(&mut args, 1, depth)?;
+                let ty = slice_type(self.prog, elem);
+                let src = self.resolve(src, ty)?;
+                let (src, n) = self.array_parts(src)?;
+                values.extend([src, n]);
+            }
+            "copy_within" => {
+                let start = if matches!(args.peek(), ".." | "..=") {
+                    expr(args.loc(), UINT, EK::Const(0))
+                } else {
+                    let start = self.parse_expr(&mut args, 1, depth)?;
+                    self.resolve(start, UINT)?
+                };
+                let end = self.range_end(&mut args, len, depth)?;
+                args.expect(",")?;
+                let to = self.parse_expr(&mut args, 1, depth)?;
+                values.extend([start, end, self.resolve(to, UINT)?]);
+            }
+            "fill" => {
+                let value = self.parse_expr(&mut args, 1, depth)?;
+                values.push(self.resolve(value, elem)?);
+            }
+            "swap" => {
+                let a = self.parse_expr(&mut args, 1, depth)?;
+                args.expect(",")?;
+                let b = self.parse_expr(&mut args, 1, depth)?;
+                values.push(checked(self.resolve(a, UINT)?, len.clone(), false));
+                values.push(checked(self.resolve(b, UINT)?, len, false));
+            }
+            "reverse" => {}
+            _ => return Err(format!("unsupported array method '{name}'")),
+        }
+        args.eat(",");
+        args.done()?;
+        self.prog.strict_aliasing_off = true;
+        Ok(self.builtin(format!("__builtin_rust.slice.{name}"), VOID, values))
+    }
+
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         if self.array_traits {
             return Err(format!("possible trait method '{name}'"));
@@ -423,6 +473,12 @@ impl<'a> Parser<'_, 'a> {
             args.eat(",");
             args.done()?;
             return self.split_at(x, mid);
+        }
+        if !matches!(
+            name,
+            "len" | "is_empty" | "as_slice" | "as_mut_slice" | "as_ptr" | "as_mut_ptr"
+        ) {
+            return self.slice_write(x, name, args, depth + 1);
         }
         args.done()?;
         let loc = x.loc;

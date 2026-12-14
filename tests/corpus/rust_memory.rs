@@ -342,3 +342,90 @@ pub fn side_split(a: &[u32; 5]) -> u32 {
     let (l, r) = a[1..4].split_at(choose(&mut i));
     r[1] ^ l[0] ^ (i as u32)
 }
+
+#[unsafe(no_mangle)]
+pub fn copy_pair(dst: &mut [u32; 2], src: &[u32; 2]) {
+    dst.copy_from_slice(src);
+}
+
+#[unsafe(no_mangle)]
+pub fn clone_pair(dst: &mut [u16; 3], src: &[u16; 3]) {
+    dst.clone_from_slice(src);
+}
+
+#[unsafe(no_mangle)]
+pub fn copy_halves(a: &mut [u32; 6]) {
+    let (l, r) = a.split_at_mut(3);
+    r.copy_from_slice(l);
+}
+
+#[unsafe(no_mangle)]
+pub fn overlap_right(a: &mut [u32; 3]) {
+    a.copy_within(0..2, 1);
+}
+
+#[unsafe(no_mangle)]
+pub fn overlap_left(a: &mut [u32; 3]) {
+    a.copy_within(1.., 0);
+}
+
+#[unsafe(no_mangle)]
+pub fn overlap_closed(a: &mut [u16; 4]) {
+    a.copy_within(..=1, 1);
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange(a: &mut [u32], i: usize, j: usize) {
+    if i < a.len() && j < a.len() {
+        a.swap(i, j);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn reverse_words(a: &mut [u32; 5]) {
+    a.reverse();
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange_halves(a: &mut [u32; 6]) {
+    let (l, r) = a.split_at_mut(3);
+    r.swap_with_slice(l);
+}
+
+#[unsafe(no_mangle)]
+pub fn fill_words(a: &mut [u32; 3], v: u32) {
+    a.fill(v);
+}
+
+#[unsafe(no_mangle)]
+pub fn fill_bytes(a: &mut [u8; 4], v: u32) {
+    a.fill(v as u8);
+}
+
+#[unsafe(no_mangle)]
+pub fn copy_prefix(a: &mut [u32], b: &[u32]) {
+    if a.len() >= 2 && b.len() >= 3 {
+        a[..2].copy_from_slice(&b[1..3]);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn local_shift(x:u32,y:u32) -> u32 {
+    let mut a=[x,y,2,3];
+    a.copy_within(..2,1);
+    a[1] ^ a[2]
+}
+
+#[unsafe(no_mangle)]
+pub fn change_slice(a: &mut [u32], x:u32) {
+    if a.len() == 3 {
+        a.fill(x);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn fill_short(a: &mut [u32], x: u32) {
+    if a.len() <= 4 {
+        a.fill(x);
+    }
+}

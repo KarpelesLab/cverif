@@ -130,6 +130,21 @@ fn thumb_references_and_arrays() {
             "split_field",
             "end_parts",
             "side_split",
+            "copy_pair",
+            "clone_pair",
+            "copy_halves",
+            "overlap_right",
+            "overlap_left",
+            "overlap_closed",
+            "exchange",
+            "reverse_words",
+            "exchange_halves",
+            "fill_words",
+            "fill_bytes",
+            "copy_prefix",
+            "local_shift",
+            "change_slice",
+            "fill_short",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -157,10 +172,24 @@ fn thumb_references_and_arrays() {
             .replace("word ^ (i as u32)", "word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
             .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]")
-            .replace("a.split_at_mut(3)", "a.split_at_mut(2)");
+            .replace("l[1] = (x as u16) ^ r[0]", "l[1] = (x as u16) ^ r[1]")
+            .replace("copy_within(0..2, 1)", "copy_within(0..1, 1)")
+            .replace("a.swap(i, j)", "a.swap(i, i)")
+            .replace("a.fill(v as u8)", "a.fill(!v as u8)")
+            .replace("a[..2].copy_from_slice(&b[1..3])", "a[..2].copy_from_slice(&b[0..2])");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, &image, &Options::default());
-        for name in ["by_value", "xor_indices", "change_few", "chained", "partition"] {
+        for name in [
+            "by_value",
+            "xor_indices",
+            "change_few",
+            "chained",
+            "partition",
+            "overlap_right",
+            "exchange",
+            "fill_bytes",
+            "copy_prefix",
+        ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(f.status, Status::Mismatch(_)),
@@ -254,4 +283,33 @@ fn split_point_can_equal_the_length() {
     assert!(matches!(raw(&unchecked, zero), Status::Unsupported(_)));
     let read = src.replace("b.len()", "b[0] as usize");
     assert!(matches!(raw(&read, zero), Status::Unsupported(_)));
+}
+
+#[test]
+fn slice_writes_require_all_bounds() {
+    let test = |body: &str| {
+        let src = format!("#[no_mangle] fn f(a:&mut [u32;4], i:usize) {{ {body} }}");
+        raw(&src, &[0x70, 0x47])
+    };
+    for stmt in [
+        "a.copy_within(.., 0);",
+        "a.copy_within(4.., 4);",
+        "a.swap(3, 3);",
+        "a[..0].fill(3);",
+    ] {
+        assert_eq!(test(stmt), Status::Proved, "{stmt}");
+    }
+    for stmt in [
+        "a.swap(0, i);",
+        "a.copy_within(..2, 3);",
+        "a.copy_within(..2, usize::MAX);",
+        "a.copy_within(2..1, 1);",
+        "a.copy_within(..=4, 0);",
+        "a.copy_within(4.., 5);",
+        "a.copy_from_slice(&[0u32;3]);",
+        "a.swap_with_slice(&mut [0u32;3]);",
+    ] {
+        let status = test(stmt);
+        assert!(matches!(status, Status::Unsupported(_)), "{stmt}: {status:?}");
+    }
 }

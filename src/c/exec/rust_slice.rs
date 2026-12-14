@@ -1,0 +1,146 @@
+//! Memory effects of Rust's slice methods on scalar elements. Both the
+//! receiver and each argument have already been evaluated in source order.
+
+use super::*;
+
+fn byte_count(ctx: &mut Ctx, count: T, stride: u32) -> R<u32> {
+    let count = ctx.settle(count)?;
+    let limit = MAX_MEM_INLINE / u64::from(stride);
+    if let Some(n) = ctx.unique_value(count).filter(|&n| n <= limit) {
+        return Ok(n as u32 * stride);
+    }
+
+    // For a short dynamic range, explore each feasible size. Prove the
+    // outer limit before splitting paths, so no length is silently lost.
+    let (mut lo, mut hi) = (0u64, limit.min(16));
+    let upper = ctx.tm.konst(32, hi);
+    let bounded = ctx.tm.ule(count, upper);
+    if !ctx.implied(bounded) {
+        return Err(Stop::Unsupported(
+            "Rust slice operation requires a small bounded length".into(),
+        ));
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let k = ctx.tm.konst(32, mid);
+        let lower = ctx.tm.ule(count, k);
+        ctx.fork_kind = 4;
+        if ctx.branch(lower)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo as u32 * stride)
+}
+
+fn offset(ctx: &mut Ctx, addr: T, index: T, stride: u32) -> T {
+    let bytes = ctx.tm.scale(index, u64::from(stride));
+    ctx.tm.add(addr, bytes)
+}
+
+impl CExec<'_> {
+    fn swap_elements(&mut self, ctx: &mut Ctx, a: T, b: T, size: u8) {
+        let (va, vb) = (self.read(ctx, a, size), self.read(ctx, b, size));
+        ctx.mem_write(&mut self.mem, a, size, vb);
+        ctx.mem_write(&mut self.mem, b, size, va);
+    }
+
+    pub(super) fn rust_slice_write(
+        &mut self,
+        ctx: &mut Ctx,
+        e: &Expr,
+        method: &str,
+        args: &[Expr],
+        values: &[(T, bool)],
+    ) -> R<T> {
+        let p = self.prog();
+        let Some(elem) = args.first().and_then(|a| p.pointee(a.ty)) else {
+            return self.unsupported("expected Rust slice elements", e);
+        };
+        let Some(stride @ (1 | 2 | 4 | 8)) = p.size_of(elem) else {
+            return self.unsupported("unknown Rust slice element size", e);
+        };
+        let &[(base, _), (len, _), ref rest @ ..] = values else {
+            return self.unsupported("invalid Rust slice arguments", e);
+        };
+        // Rust slice references point to aligned storage even when empty.
+        let align = p.align_of(elem);
+        typed_alignment(ctx, base, align);
+        let size = stride as u8;
+        match (method, rest) {
+            ("copy_from_slice" | "clone_from_slice" | "swap_with_slice", &[(other, _), (n, _)]) => {
+                typed_alignment(ctx, other, align);
+                let equal = ctx.tm.eq(len, n);
+                if !ctx.implied(equal) {
+                    return self.unsupported("Rust slice lengths may differ", e);
+                }
+                let bytes = byte_count(ctx, len, stride)?;
+                let count = ctx.tm.konst(32, u64::from(bytes));
+                self.range_in_object(ctx, base, count)?;
+                self.range_in_object(ctx, other, count)?;
+                if method == "swap_with_slice" {
+                    for i in (0..bytes).step_by(stride as usize) {
+                        let a = ctx.tm.add_const(base, u64::from(i));
+                        let b = ctx.tm.add_const(other, u64::from(i));
+                        self.swap_elements(ctx, a, b, size);
+                    }
+                } else {
+                    self.inline_mem.push((self.events.len(), "memcpy", u64::from(bytes)));
+                    self.copy(ctx, base, other, bytes);
+                }
+            }
+            ("copy_within", &[(start, _), (end, _), (to, _)]) => {
+                // The source endpoint is already checked by the front end.
+                // Require ordered bounds and enough room without risking
+                // overflow in the test for the destination.
+                let ordered = ctx.tm.ule(start, end);
+                let n = ctx.tm.sub(end, start);
+                let last = ctx.tm.sub(len, n);
+                let fits = ctx.tm.ule(to, last);
+                let ok = ctx.tm.and(ordered, fits);
+                if !ctx.implied(ok) {
+                    return self.unsupported("Rust copy_within may be out of bounds", e);
+                }
+                let bytes = byte_count(ctx, n, stride)?;
+                let dst = offset(ctx, base, to, stride);
+                let src = offset(ctx, base, start, stride);
+                let count = ctx.tm.konst(32, u64::from(bytes));
+                self.range_in_object(ctx, dst, count)?;
+                self.range_in_object(ctx, src, count)?;
+                // copy snapshots all source bytes before writing any of them.
+                self.inline_mem.push((self.events.len(), "memmove", u64::from(bytes)));
+                self.copy(ctx, dst, src, bytes);
+            }
+            ("swap", &[(i, _), (j, _)]) => {
+                // Both indices were checked before forming either address.
+                let a = offset(ctx, base, i, stride);
+                let b = offset(ctx, base, j, stride);
+                self.swap_elements(ctx, a, b, size);
+            }
+            ("reverse", []) => {
+                let bytes = byte_count(ctx, len, stride)?;
+                for i in (0..bytes / stride / 2).map(|i| i * stride) {
+                    let a = ctx.tm.add_const(base, u64::from(i));
+                    let b = ctx.tm.add_const(base, u64::from(bytes - stride - i));
+                    self.swap_elements(ctx, a, b, size);
+                }
+            }
+            ("fill", &[(value, _)]) => {
+                let bytes = byte_count(ctx, len, stride)?;
+                if stride == 1 || ctx.tm.as_const(value) == Some(0) {
+                    let byte = ctx.tm.trunc(value, 8);
+                    self.inline_mem.push((self.events.len(), "memset", u64::from(bytes)));
+                    mem_fill(ctx, &mut self.mem, base, byte, bytes);
+                } else {
+                    for i in (0..bytes).step_by(stride as usize) {
+                        let addr = ctx.tm.add_const(base, u64::from(i));
+                        ctx.mem_write(&mut self.mem, addr, size, value);
+                    }
+                }
+            }
+            _ => return self.unsupported("unknown Rust slice operation", e),
+        }
+        Ok(ctx.tm.konst(32, 0))
+    }
+}

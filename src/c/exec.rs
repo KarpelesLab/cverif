@@ -9,6 +9,7 @@ use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
 pub mod asm;
+mod rust_slice;
 
 /// Placement of the program's objects in the binary's address space.
 #[derive(Clone)]
@@ -3435,6 +3436,19 @@ fn printf_writes_output_only(fmt: &[u8]) -> bool {
 /// What a result that relies on a `sprintf` or `snprintf` into a local writing nothing else
 /// says it assumes (see `CExec::string_into_local`).
 pub(crate) const PRINTF_INTO_LOCAL: &str = "sprintf and snprintf with a format without %n, wide or floating-point conversions write nothing but their destination, errno included";
+
+/// Typed accesses require natural alignment, including when a Rust
+/// slice operation is lowered directly to memory effects.
+fn typed_alignment(ctx: &mut Ctx, a: T, align: u32) {
+    if align > 1 && align.is_power_of_two() {
+        let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
+        let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
+        let ok = ctx.tm.eq(low, zero);
+        if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            ctx.ub.push(ok);
+        }
+    }
+}
 
 fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if dst == src || size == 0 {
@@ -7100,14 +7114,7 @@ impl<'a> CExec<'a> {
                 // Accessing an object through a pointer that is not suitably aligned for its
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
                 let align = p.align_of(e.ty).min(packed_bound(p, ptr).unwrap_or(u32::MAX));
-                if align > 1 && align.is_power_of_two() {
-                    let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
-                    let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
-                    let ok = ctx.tm.eq(low, zero);
-                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                        ctx.ub.push(ok);
-                    }
-                }
+                typed_alignment(ctx, a, align);
                 // Two objects of the same structure type are the same object or do not overlap:
                 // a member access through `p->m` implies such an object at `p`.
                 if let Type::Record(_) = p.ty(e.ty)
@@ -9107,6 +9114,9 @@ impl<'a> CExec<'a> {
             // contain the dot, and asm labels are not Rust expressions.
             name if name.starts_with("__builtin_rust.") && self.rust_body() => {
                 let method = &name["__builtin_rust.".len()..];
+                if let Some(op) = method.strip_prefix("slice.") {
+                    return self.rust_slice_write(ctx, e, op, args, &vals);
+                }
                 if let Some(op) = method.strip_prefix("checked.")
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
