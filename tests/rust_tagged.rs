@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 19);
+    rust_source::check_fixture("rust_tagged", 27);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -78,4 +78,46 @@ fn failed_parse_does_not_affect_the_next_function() {
     let src = "fn invalid(x:Option<u32>)->Option<u32>{let v=x?; unread(v)}
                #[no_mangle] pub fn f(x:u32)->u32{ let y=x; y }";
     assert_eq!(status(src, &[0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn unit_results_only_check_the_active_payload() {
+    let identity = &[0x70, 0x47];
+    let wrong_payload = &[0, 0x21, 0x70, 0x47];
+    for (ty, variant, tag, change) in [
+        ("Result<(),u32>", "Ok(())", 0, "Err(1)"),
+        ("Result<i32,()>", "Err(())", 1, "Ok(1)"),
+    ] {
+        let source = format!("#[no_mangle] pub fn f(x:{ty})->{ty} {{ x }}");
+        assert_eq!(status(&source, identity), Status::Proved);
+        assert!(matches!(status(&source, wrong_payload), Status::Mismatch(_)));
+        let constant = source.replace("{ x }", &format!("{{ {variant} }}"));
+        let code = &[tag, 0x20, 17, 0x21, 0x70, 0x47];
+        assert_eq!(status(&constant, code), Status::Proved);
+        assert!(matches!(
+            status(&constant.replace(variant, change), code),
+            Status::Mismatch(_)
+        ));
+    }
+}
+
+#[test]
+fn unit_results_keep_effects_and_propagate_errors() {
+    let identity = &[0x70, 0x47];
+    let src = "#[no_mangle] fn f(x:Result<(),i32>)->Result<(),i32> { let () = x?; Ok(()) }";
+    assert_eq!(status(src, identity), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("let () = x?;", ""), identity),
+        Status::Mismatch(_)
+    ));
+    let src = "#[no_mangle] fn f(mut x:u32)->u32 { let r: Result<(),i32> = Ok({x ^= 7;}); r.unwrap(); x ^ 7 }";
+    assert_eq!(status(src, identity), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("x ^= 7", "x ^= 5"), identity),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        status(&src.replace("Ok({x ^= 7;})", "Err(7)"), identity),
+        Status::Unsupported(_)
+    ));
 }

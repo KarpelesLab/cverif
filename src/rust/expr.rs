@@ -128,6 +128,9 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == VOID && ty == VOID {
+            return Ok(x);
+        }
         if x.ty == NEVER {
             if inferred(ty) {
                 return Err("unresolved type after a Rust control transfer".into());
@@ -1225,9 +1228,6 @@ impl<'a> Parser<'_, 'a> {
             self.parse_expr(c, 1, depth)?
         };
         let ty = want.unwrap_or(x.ty);
-        if ty == VOID && x.ty == VOID {
-            return Ok(x);
-        }
         self.resolve(x, ty)
     }
 }

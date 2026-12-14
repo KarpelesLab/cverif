@@ -8286,14 +8286,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let tag = cx.read_bytes(ctx, tag_addr, 1);
                     let tag = ctx.tm.zext(tag, 32);
                     prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
-                    // Both Result variants have a payload. Option only
-                    // specifies the second word on Some paths.
+                    // On a unit or None path the payload word is unspecified.
                     let value = cx.read_bytes(ctx, v, 4);
-                    let got = if p.rust_results.contains_key(&f.ty.ret) {
-                        m.regs[1]
-                    } else {
-                        let present = ctx.tm.nonzero(tag);
-                        ctx.tm.ite(present, m.regs[1], value)
+                    let present = ctx.tm.nonzero(tag);
+                    let got = match p.rust_results.get(&f.ty.ret) {
+                        Some((_, crate::c::ast::VOID)) => ctx.tm.ite(present, value, m.regs[1]),
+                        None | Some((crate::c::ast::VOID, _)) => ctx.tm.ite(present, m.regs[1], value),
+                        Some(_) => m.regs[1],
                     };
                     prove_eq(ctx, value, got, "Rust return payload")?;
                 } else if let Some(v) = ret

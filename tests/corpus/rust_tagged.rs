@@ -121,3 +121,45 @@ pub fn choose_ok(x: Result<u32, i32>) -> u32 {
     y ^= 7;
     y
 }
+
+#[unsafe(no_mangle)]
+pub fn check_value(x:u32) -> Result<(),u32> {
+    if x > 15 { Err(x) } else { Ok(()) }
+}
+
+#[unsafe(no_mangle)]
+pub fn nonzero(x:u32) -> Result<u32,()> {
+    if x == 0 { Err(()) } else { Ok(x) }
+}
+
+#[unsafe(no_mangle)]
+pub fn invert_status(a:Result<(),i32>) -> Result<i32,()> {
+    match a { Ok(()) => Err(()), Err(code) => Ok(code) }
+}
+
+#[unsafe(no_mangle)]
+pub fn code_or_zero(a:Result<u32,()>) -> u32 {
+    match a { Err(()) => 0, Ok(code) => code }
+}
+
+#[unsafe(no_mangle)]
+pub fn after_check(a:Result<(),i32>, y:u32) -> Result<u32,i32> {
+    a?;
+    Ok(y ^ 8)
+}
+
+#[unsafe(no_mangle)]
+pub fn accumulate(a:Result<u32,()>, y:&mut u32) -> Result<(),u32> {
+    let Ok(v) = a else { return Err(42) };
+    Ok({ *y = v; })
+}
+
+#[unsafe(no_mangle)]
+pub fn clear_error(a:Result<u32,i32>) -> Result<u32,()> {
+    a.map_err(|_| ())
+}
+
+#[unsafe(no_mangle)]
+pub fn apply_check(a:Result<(),i32>, y:u32) -> u32 {
+    a.map_or_else(|code| code.unsigned_abs(), |_| y.wrapping_add(1))
+}

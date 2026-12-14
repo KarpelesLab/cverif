@@ -183,7 +183,12 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
         let inner = payload(self.prog, x.ty)
-            .or_else(|| self.prog.rust_results.get(&x.ty).map(|&(ok, _)| ok))
+            .or_else(|| {
+                self.prog
+                    .rust_results
+                    .get(&x.ty)
+                    .map(|&(ok, err)| tagged::storage(ok, err))
+            })
             .ok_or("expected Option or Result")?;
         let (save, local) = self.save("<receiver>", x);
         let EK::Load(place) = local.kind else { unreachable!() };
@@ -304,7 +309,14 @@ impl<'a> Parser<'_, 'a> {
                 let mut inner = c.group("(")?;
                 let copy = inner.eat("&");
                 inner.eat("mut");
-                let binding = if inner.eat("..") { "_" } else { inner.binding_name()? };
+                let binding = if inner.eat("..") {
+                    "_"
+                } else if inner.peek() == "(" {
+                    inner.group("(")?.done()?;
+                    "()"
+                } else {
+                    inner.binding_name()?
+                };
                 inner.eat(",");
                 inner.done()?;
                 if self.names.may_be_pattern(self.module, binding)
@@ -338,18 +350,29 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<(Expr, Option<u32>)> {
         let (name, copy, value) = match (pat, self.prog.rust_results.get(&ty)) {
             (Pattern::Some(n, copy), None) => (*n, *copy, value),
-            (Pattern::Ok(n), Some(_)) => (*n, false, value),
-            (Pattern::Err(n), Some(&(_, err))) => (*n, false, expr::cast(value, err)),
+            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, tagged::project(value, ok)),
+            (Pattern::Err(n), Some(&(_, err))) => (*n, false, tagged::project(value, err)),
             (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
             _ => return Err("pattern and scrutinee types differ".into()),
         };
-        if name != "_" {
+        if name == "()" {
+            if value.ty != VOID || copy {
+                return Err("expected Rust unit payload".into());
+            }
+        } else if name != "_" {
             let value = if copy {
                 self.copied_payload(value, flag.clone())?
             } else {
                 value
             };
             let id = self.locals.len() as u32;
+            if value.ty == VOID {
+                self.locals.push(Local {
+                    name: name.into(),
+                    ty: VOID,
+                });
+                return Ok((save, Some(id)));
+            }
             let (assign, _) = self.save(name, value);
             return Ok((then(save, assign), Some(id)));
         }

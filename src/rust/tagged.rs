@@ -6,7 +6,35 @@ use super::*;
 
 pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
     matches!(option::payload(p, ty), Some(UINT | INT))
-        || matches!(p.rust_results.get(&ty), Some((UINT | INT, UINT | INT)))
+        || matches!(
+            p.rust_results.get(&ty),
+            Some((UINT | INT, UINT | INT | VOID) | (VOID, UINT | INT))
+        )
+}
+
+/// The private slot stores either variant. A unit variant has no bits
+/// of its own, so use the type of the other variant for the slot.
+pub(super) fn storage(ok: TypeId, err: TypeId) -> TypeId {
+    if ok == VOID { err } else { ok }
+}
+
+/// Read a variant from a previously saved Result. Never interpret the
+/// unspecified second word on the path carrying unit.
+pub(super) fn project(slot: Expr, ty: TypeId) -> Expr {
+    if ty == VOID {
+        expr(slot.loc, VOID, EK::Const(0))
+    } else {
+        cast(slot, ty)
+    }
+}
+
+fn payload_type(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeId> {
+    if c.peek() == "(" {
+        c.group("(")?.done()?;
+        Ok(VOID)
+    } else {
+        c.scalar_type(names, module)
+    }
 }
 
 fn word_integer(ty: TypeId) -> bool {
@@ -34,7 +62,9 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
-    if ok != err && !(matches!(ok, UINT | INT) && matches!(err, UINT | INT)) {
+    if (ok == VOID && err == VOID)
+        || (ok != err && !(matches!(ok, UINT | INT | VOID) && matches!(err, UINT | INT | VOID)))
+    {
         return Err("unsupported Rust Result payload types".into());
     }
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
@@ -43,7 +73,7 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
     let ty = types::layout(
         prog,
         "<Rust Result>".into(),
-        vec![("value".into(), ok), ("error".into(), BOOL)],
+        vec![("value".into(), storage(ok, err)), ("error".into(), BOOL)],
     )?;
     prog.rust_results.insert(ty, (ok, err));
     Ok(ty)
@@ -74,13 +104,13 @@ pub(super) fn signature_type(
             return Err(format!("expected an unshadowed native Rust {name}"));
         }
         c.expect("<")?;
-        let inner = c.scalar_type(names, module)?;
+        let inner = payload_type(c, names, module)?;
         if name == "Result" {
             c.expect(",")?;
-            let err = c.scalar_type(names, module)?;
+            let err = payload_type(c, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if !matches!(inner, UINT | INT) || !matches!(err, UINT | INT) {
+            if !matches!(inner, UINT | INT | VOID) || !matches!(err, UINT | INT | VOID) {
                 return Err("unsupported Rust Result representation".into());
             }
             return result_type(prog, inner, err);
@@ -106,13 +136,14 @@ impl Parser<'_, '_> {
         let ret = self.return_type();
         let loc = value.loc;
         let ty = value.ty;
-        let (save, payload, flag) = self.unpack(value)?;
+        let (save, mut payload, flag) = self.unpack(value)?;
         // An unannotated closure may only reveal its output type in
         // the tail or at the call site. Keep an inferred Err or None
         // until then, just like a literal constructor. In particular
         // the successful payload type can change across a question mark.
-        let (failure, missing) = if let Some(&(_, err)) = self.prog.rust_results.get(&ty) {
-            let error = cast(payload.clone(), err);
+        let (failure, missing) = if let Some(&(ok, err)) = self.prog.rust_results.get(&ty) {
+            let error = project(payload.clone(), err);
+            payload = project(payload, ok);
             let failure = match ret {
                 Some(ret) => self.make_result(ret, error, true)?,
                 None => expr(loc, expr::INFER_RESULT, EK::BitNot(Box::new(error))),
@@ -149,24 +180,32 @@ impl Parser<'_, '_> {
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));
-        let width = self.prog.size_of(ok).ok_or("unsized Rust Result payload")?;
-        Ok(self.aggregate(loc, ty, vec![(0, cast(value, ok)), (width, flag)]))
+        let slot = storage(ok, err);
+        let width = self.prog.size_of(slot).ok_or("unsized Rust Result payload")?;
+        let stored = if value.ty == VOID {
+            block_expr::sequence(value, expr(loc, slot, EK::Const(0)))
+        } else {
+            cast(value, slot)
+        };
+        Ok(self.aggregate(loc, ty, vec![(0, stored), (width, flag)]))
     }
 
     pub(super) fn result_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let (ok, err) = self.prog.rust_results[&x.ty];
         let loc = x.loc;
-        let (save, payload, failed) = self.unpack(x)?;
+        let (save, slot, failed) = self.unpack(x)?;
+        let payload = project(slot.clone(), ok);
+        let error = project(slot, err);
         let passed = Self::boolean(loc, EK::LogNot(Box::new(failed.clone())));
         let result = match (name, arg) {
             ("is_ok", None) => passed,
             ("is_err", None) => failed,
             ("ok", None) => self.wrap_option(payload, passed)?,
-            ("err", None) => self.wrap_option(cast(payload, err), failed)?,
+            ("err", None) => self.wrap_option(error, failed)?,
             ("unwrap", arg @ None) | ("expect", arg @ Some(_)) => self.require_variant(payload, passed, arg)?,
-            ("unwrap_err", arg @ None) | ("expect_err", arg @ Some(_)) => {
-                self.require_variant(cast(payload, err), failed, arg)?
-            }
+            ("unwrap_err", arg @ None) | ("expect_err", arg @ Some(_)) => self.require_variant(error, failed, arg)?,
+            ("unwrap_or_default", None) if ok == VOID => payload,
+            ("unwrap_or", Some(fallback)) if ok == VOID => self.resolve(fallback, VOID)?,
             ("unwrap_or_default", None) if self.prog.is_arith(ok) => {
                 let fallback = expr(loc, ok, EK::Const(0));
                 self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, fallback])

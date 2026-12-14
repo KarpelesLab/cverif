@@ -1,11 +1,7 @@
 //! Option and Result callbacks. Evaluate the receiver once, then all
 //! argument expressions in order. Only the chosen callback runs.
 
-use super::{
-    block_expr::sequence,
-    expr::{cast, expr},
-    *,
-};
+use super::{block_expr::sequence, expr::expr, *};
 
 /// Split the arguments of map_or_else. Each callback has at most one
 /// parameter. Commas in blocks, calls or tuples belong to that callback.
@@ -67,7 +63,10 @@ impl<'a> Parser<'_, 'a> {
         let mut setup = vec![];
         let fallback = if lazy {
             let default = self.callback(first_callback(&mut args)?, &mut setup)?;
-            let errors = result.map(|(_, err)| cast(value.clone(), err)).into_iter().collect();
+            let errors = result
+                .map(|(_, err)| tagged::project(value.clone(), err))
+                .into_iter()
+                .collect();
             self.invoke(default, errors, depth)?
         } else {
             let default = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -80,6 +79,11 @@ impl<'a> Parser<'_, 'a> {
             flag
         };
         let map = self.callback(args, &mut setup)?;
+        let value = if let Some((ok, _)) = result {
+            tagged::project(value, ok)
+        } else {
+            value
+        };
         let mapped = self.invoke(map, vec![value], depth)?;
         let out = if lazy {
             let choice = self.branch(loc, test, mapped, fallback)?;
@@ -102,7 +106,8 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         let (ok, err) = self.prog.rust_results[&x.ty];
         let (save, value, failed) = self.unpack(x)?;
-        let error = cast(value.clone(), err);
+        let error = tagged::project(value.clone(), err);
+        let value = tagged::project(value, ok);
         let mut setup = vec![];
         let call = self.callback(args, &mut setup)?;
         let on_error = matches!(name, "unwrap_or_else" | "is_err_and" | "map_err" | "or_else");

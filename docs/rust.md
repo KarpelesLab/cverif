@@ -301,7 +301,9 @@ access, `sym` and `clobber_abi` remain unsupported.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
-  checked for either `Result` variant and only for `Some` in an `Option`.
+  checked on every path that carries an integer. For `Result<(), E>`
+  or `Result<T, ()>`, the unit variant leaves that word unspecified,
+  as does `None` in an `Option`.
   An opaque call returning this pair can remain unsupported.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
   At the entry to a Rust function under verification, the byte length
