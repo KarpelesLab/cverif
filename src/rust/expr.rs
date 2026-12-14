@@ -766,7 +766,7 @@ impl<'a> Parser<'_, 'a> {
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }
-                if let Some(&(ty, v)) = self.names.constants.get(&path) {
+                if let Some((ty, v)) = self.names.constant(&path)? {
                     return Ok(expr(loc, ty, EK::Const(v)));
                 }
                 if let Some(&ty) = self.names.types.named.get(&path)

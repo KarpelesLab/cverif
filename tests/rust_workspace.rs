@@ -109,8 +109,10 @@ fn cross_crate_paths_preserve_source_names_and_lexical_scope() {
     fs::write(
         &helper,
         r#"
-        pub use crate::detail::add as inc;
+        pub use crate::detail::{add as inc, Word, OFFSET};
         mod detail {
+            pub type Word = u32;
+            pub const OFFSET: Word = 2;
             #[unsafe(export_name="linked_name")]
             pub extern "C" fn add(x:u32)->u32 { x.wrapping_add(1) }
         }
@@ -129,6 +131,11 @@ fn cross_crate_paths_preserve_source_names_and_lexical_scope() {
     let direct = r#"#[no_mangle] pub extern "C" fn f(x:u32)->u32 { math::inc(x).wrapping_add(2) }"#;
     for src in [
         direct,
+        r#"use math::{Word as Number, OFFSET as STEP};
+           const EXTRA: Number = STEP + 1;
+           #[no_mangle] pub extern "C" fn f(x:math::Word)->Number { x.wrapping_add(EXTRA) }"#,
+        r#"fn math(x:u32)->u32 { x.wrapping_add(math::OFFSET) }
+           #[no_mangle] pub extern "C" fn f(x:u32)->u32 { math(math::inc(x)) }"#,
         r#"extern crate math as m;
            #[no_mangle] pub extern "C" fn f(x:u32)->u32 { m::inc(x).wrapping_add(2) }"#,
         r#"mod m { pub use math::inc as call; }
@@ -201,13 +208,15 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     fs::write(
         app.join("src/lib.rs"),
         r#"#![no_std]
-        use my_math::add as inc;
+        use my_math::{add as inc, Word as Number};
         #[unsafe(no_mangle)]
-        pub extern "C" fn answer(x:u32)->u32 { inc(x).wrapping_add(2) }
+        pub extern "C" fn answer(x:Number)->Number { inc(x).wrapping_add(my_math::BASE) }
     "#,
     )
     .unwrap();
     let body = r#"#![no_std]
+        pub type Word = u32;
+        pub const BASE: Word = 2;
         #[cfg(all(feature="fast", feature="more"))]
         #[inline(always)]
         pub fn add(x:u32)->u32 { x.wrapping_add(1) }

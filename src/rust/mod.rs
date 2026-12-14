@@ -213,10 +213,7 @@ impl<'s> Tokens<'_, 's> {
         }
         let path = names.resolve(module, &name)?;
         names
-            .types
-            .named
-            .get(&path)
-            .copied()
+            .scalar_type(&path)?
             .ok_or_else(|| format!("unsupported Rust type '{name}'"))
     }
 }

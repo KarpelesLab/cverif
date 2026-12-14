@@ -134,7 +134,7 @@ impl Names {
             return Ok(path.into());
         }
         let first = path.split("::").next().unwrap();
-        if self.dependencies.contains_key(first) {
+        if (path.contains("::") || alias.is_some()) && self.dependencies.contains_key(first) {
             let key = join(module, first);
             if !self.local_names.contains(&key) && (!self.is_imported(&key) || alias == Some(&key)) {
                 return Ok(format!("@{path}"));
@@ -143,7 +143,10 @@ impl Names {
         absolute(module, path)
     }
 
-    pub(super) fn dependency_function(&self, path: &str) -> Result<Option<Function>> {
+    fn dependency_item(&self, path: &str) -> Result<Option<(&Library, String)>> {
+        if !path.starts_with('@') {
+            return Ok(None);
+        }
         let mut names = self;
         let mut path = path.to_owned();
         for _ in 0..128 {
@@ -158,10 +161,32 @@ impl Names {
             names = &lib.names;
             path = names.resolve("", &format!("crate::{item}"))?;
             if !path.starts_with('@') {
-                return Ok(lib.functions.get(&path).cloned());
+                return Ok(Some((lib, path)));
             }
         }
         Err("Rust dependency re-export limit".into())
+    }
+
+    pub(super) fn dependency_function(&self, path: &str) -> Result<Option<Function>> {
+        Ok(self
+            .dependency_item(path)?
+            .and_then(|(lib, item)| lib.functions.get(&item).cloned()))
+    }
+
+    pub(super) fn constant(&self, path: &str) -> Result<Option<(super::TypeId, u64)>> {
+        if let Some((lib, item)) = self.dependency_item(path)? {
+            return Ok(lib.names.constants.get(&item).copied());
+        }
+        Ok(self.constants.get(path).copied())
+    }
+
+    pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
+        if let Some((lib, item)) = self.dependency_item(path)? {
+            // Only aliases to primitive types are portable here. User
+            // records need their defining crate's layout and ABI checks.
+            return Ok(lib.names.primitive_names.get(&item).and_then(|name| primitive(name)));
+        }
+        Ok(self.types.named.get(path).copied())
     }
 
     /// A leading core path may be relative to the current module in our
@@ -244,9 +269,11 @@ impl Names {
         if primitive(name).is_some() {
             return Some(name);
         }
-        self.primitive_names
-            .get(&self.resolve(module, name).ok()?)
-            .map(String::as_str)
+        let path = self.resolve(module, name).ok()?;
+        if let Some((lib, item)) = self.dependency_item(&path).ok()? {
+            return lib.names.primitive_names.get(&item).map(String::as_str);
+        }
+        self.primitive_names.get(&path).map(String::as_str)
     }
 
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {

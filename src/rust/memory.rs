@@ -97,7 +97,7 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
             name = modules::join(&name, c.ident()?);
         }
         let path = names.resolve(module, &name)?;
-        let Some(&(UINT, n)) = names.constants.get(&path) else {
+        let Some((UINT, n)) = names.constant(&path)? else {
             return Err("expected usize constant".into());
         };
         return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
