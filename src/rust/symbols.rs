@@ -120,6 +120,7 @@ impl<'s> V0<'s> {
         if !constant {
             return Some(ty.into());
         }
+        let negative = ty.starts_with('i') && self.eat("n");
         let (digits, tail) = self.rest.split_once('_')?;
         if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -130,6 +131,8 @@ impl<'s> V0<'s> {
             ("bool", 0) => "false".into(),
             ("bool", 1) => "true".into(),
             ("bool", _) => return None,
+            (_, 0) if negative => return None,
+            _ if negative => format!("-{n}{ty}"),
             _ => format!("{n}{ty}"),
         })
     }

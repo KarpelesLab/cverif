@@ -97,6 +97,21 @@ fn nested_instances_propagate_the_type_and_const_arguments() {
 }
 
 #[test]
+fn lifetimes_alone_do_not_require_instantiation() {
+    let src = r#"
+        pub fn read<'a, 'b>(x:&'a u32, y:&'b u32)->u32 where 'a: 'b { *x ^ *y }
+        #[no_mangle] extern "C" fn f<'a>(p:&'a u32)->u32 { *p }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    assert!(
+        p.funcs
+            .iter()
+            .any(|f| &*f.name == "app::read" && f.unsupported.is_none())
+    );
+    assert_eq!(check(src, &[0, 0x68, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
 fn unresolved_types_and_trait_calls_are_not_guessed() {
     for (definition, call) in [
         ("fn pick<T>(x:T)->T{x}", "pick(7)"),
@@ -129,10 +144,14 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn combine<T: core::ops::Add<Output=T>>(x:T,y:T)->T { x+y }
             #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
             #[inline(never)] pub fn first<T: Copy, const N: usize>(x:&[T;N])->T { x[0] }
+            #[inline(never)] pub fn read<'a>(x:&'a u32)->u32 { (*x).rotate_left(3) }
+            #[inline(never)] pub fn signed<const K:i32>(x:i32)->i32 { x.wrapping_add(K) }
         }
         #[unsafe(no_mangle)] pub extern "C" fn add(x:u32,y:u32)->u32{ lib::combine(x,y) }
         #[unsafe(no_mangle)] pub extern "C" fn incr(x:u32)->u32{ lib::increment::<5>(x) }
         #[unsafe(no_mangle)] pub extern "C" fn array(x:&[u32;4])->u32{ lib::first(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn read_ptr(x:&u32)->u32{ lib::read(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn neg(x:i32)->i32{ lib::signed::<-4>(x) }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-generics");
     fs::create_dir_all(&dir).unwrap();
@@ -177,6 +196,10 @@ fn rustc_v0_instantiations_and_changed_source() {
         "add",
         "incr",
         "array",
+        "read_ptr",
+        "neg",
+        "basic::lib::read",
+        "basic::lib::signed::<-4i32>",
         "basic::lib::combine::<u32>",
         "basic::lib::increment::<5u32>",
         "basic::lib::first::<u32,4usize>",

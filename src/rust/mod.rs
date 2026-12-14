@@ -668,6 +668,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             return Err(format!("unsupported Rust export on line {}", loc.line));
         }
         let name = head.ident()?;
+        generic::erase_lifetimes(&mut head);
         if head.peek() == "<"
             && owner.is_none()
             && export.symbol.is_none()

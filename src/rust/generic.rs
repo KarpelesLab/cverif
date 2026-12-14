@@ -110,6 +110,29 @@ fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
     Ok(params)
 }
 
+/// Lifetimes have no runtime argument or separate linker identity. A
+/// function generic over lifetimes alone can be checked as an ordinary
+/// function even when this crate contains no direct call to it.
+pub(super) fn erase_lifetimes(head: &mut Cursor<'_>) {
+    let mut scan = *head;
+    if scan.peek() != "<"
+        || !scan.t.get(1).is_some_and(|t| t.text.starts_with('\''))
+        || !parameters(&mut scan).is_ok_and(|params| params.is_empty())
+    {
+        return;
+    }
+    if let Some(i) = scan.t.iter().position(|t| t.text == "where") {
+        if !scan.t[i + 1..]
+            .iter()
+            .all(|t| t.text.starts_with('\'') || matches!(t.text, ":" | "," | "+"))
+        {
+            return;
+        }
+        scan.t = &scan.t[..i];
+    }
+    *head = scan;
+}
+
 impl<'a> Templates<'a> {
     pub fn register(
         &mut self,
@@ -256,6 +279,7 @@ fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
         ("bool", 0) => "false".into(),
         ("bool", 1) => "true".into(),
         ("bool", _) => return Err("invalid bool const argument".into()),
+        _ if ty.starts_with('i') => format!("{}{ty}", n as i64),
         _ => format!("{n}{ty}"),
     };
     Ok(Argument {
@@ -366,6 +390,7 @@ impl<'a> Parser<'_, 'a> {
                         if c.peek() == "{" {
                             c.group("{")?;
                         } else {
+                            c.eat("-");
                             c.next()?;
                         }
                         let mut value = Cursor::new(&before[..before.len() - c.t.len()], c.file);
