@@ -278,7 +278,10 @@ a constant index, or at an index the path bounds), the helper is not checked wit
 memory secret but with those words secret (up to 256 of them), every other global public: a
 helper that reads a UI language or a busy flag after its caller stored a secret into a buffer
 is not reported for it, and one that reads the buffer's secret word (directly, through a
-pointer, or through an index it cannot bound) still is.  A secret stored at an address that
+pointer, or through an index it cannot bound) still is. If the helper receives
+a pointer into a global structure, it can use the fields that every caller
+showed to be public, even when other fields at fixed addresses hold secrets.
+A secret stored at an address that
 depends on the secrets, or into a local object the helper can reach, still makes all of
 memory secret for it.
 A call passes the helper every register, not only those its parameters take: where one that
@@ -313,7 +316,7 @@ updating its context), for a call that passes for each of those parameters memor
 secret or a local object of the caller: the bytes it changed are in memory the caller already
 treats as secret, or in the local object, and a public global read after the call (a clock, a
 round count) stays public.  Where behind each such parameter the callee stores secrets is part
-of its check (its extent: the 4-byte words from the address the parameter holds, up to 256
+of its check (its extent: the 4-byte words from the address the parameter holds, up to 512
 bytes, that some store of a secret may meet, the offsets bounded on each path).  After the
 call, only those words are secret: in a local object (the rest of it holds what it held, or
 what the callee stored there, public), behind a pointer parameter of the caller (which counts

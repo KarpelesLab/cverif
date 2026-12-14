@@ -205,10 +205,10 @@ pub struct Mark {
     pub value: bool,
     /// The memory it points to is secret.
     pub pointee: bool,
-    /// Where the callee is checked with every byte of memory secret ([`Need::memory`]): the
-    /// 4-byte words from the address this pointer holds on that still hold public values (bit
-    /// `j`: bytes `4j` to `4j + 3`), as the caller's memory shows them at the call (see
-    /// [`Checker::public_words`]).  Meaningless without [`Need::memory`].
+    /// Where the caller may leave secrets in memory ([`Need::memory`] or [`Need::places`]):
+    /// the 4-byte words behind this pointer that still hold public values (bit `j`: bytes
+    /// `4j` to `4j + 3`), as the caller's memory shows them at the call (see
+    /// [`Checker::public_words`]).
     pub public_words: u64,
 }
 
@@ -230,10 +230,9 @@ pub struct Need {
     /// Without [`Need::memory`]: the 4-byte words of memory, by address (a multiple of 4),
     /// that may hold secrets the callers left there at fixed places (see
     /// [`Checker::secret_words_in_memory`]); the callee is checked with those words secret in
-    /// every snapshot of memory, and the rest of memory as public as for a call that left no
-    /// secret in memory.  At most [`PLACE_WORDS`] of them; beyond, [`Need::memory`].  (The
-    /// marks' [`Mark::public_words`] then hold the words behind each parameter the call
-    /// showed to be public, for a union with a need of all of memory.)
+    /// each snapshot of memory, except for words the callers showed public behind a
+    /// parameter ([`Mark::public_words`]) or the callee overwrote with public values.
+    /// At most [`PLACE_WORDS`] of them; beyond, [`Need::memory`].
     pub places: BTreeSet<u32>,
     /// The registers that may hold secrets at the call while carrying none of the callee's
     /// parameters (a value the caller keeps, what an earlier call given secrets left), as a
@@ -353,7 +352,7 @@ impl Need {
     pub fn covers(&self, o: &Need) -> bool {
         (self.memory || !o.memory)
             && (o.marks.iter().enumerate()).all(|(i, &n)| self.marks.get(i).copied().unwrap_or_default().covers(n))
-            && (!self.memory
+            && ((!self.memory && self.places.is_empty())
                 || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
             && (self.memory || o.places.is_subset(&self.places))
             && o.regs & !self.regs == 0
@@ -407,6 +406,12 @@ pub const PUBLIC_WORDS: u32 = 64;
 /// tracks, word by word: below this many bytes.
 pub const EXTENT_BYTES: u32 = 4 * PUBLIC_WORDS;
 
+// A nested buffer can start near byte 256 and continue beyond it (#74).
+// The public 64-bit mask stays conservative on overflow. Internally keep
+// an extra 64 words so a store there needn't taint the whole object.
+pub(crate) type StoreMask = u128;
+const STORE_BYTES: u32 = 4 * StoreMask::BITS;
+
 /// Most writes a path keeps for [`Checker::written_words`] (see [`Checker::wrote`]).
 const MAX_WRITTEN: usize = 4096;
 
@@ -433,7 +438,7 @@ pub struct Spec {
     /// Where behind those parameters they may store them (see [`Checker::dirty_extents`]): by
     /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
     /// where no bound is known.  A parameter of `dirty_params` missing here has none.
-    dirty_extents: HashMap<String, BTreeMap<usize, Option<u64>>>,
+    dirty_extents: HashMap<String, BTreeMap<usize, Option<StoreMask>>>,
     /// Functions with code in the image whose check found words behind pointer parameters
     /// that every path that returns writes (see [`Checker::written_words`]): by position, a
     /// mask of the 4-byte words from the address the parameter holds on, and whether that is
@@ -1184,6 +1189,10 @@ impl Spec {
     /// address the parameter holds on (see [`Checker::dirty_extents`]), `None` where no bound
     /// is known.
     pub fn dirty_extent(&self, name: &str, i: usize) -> Option<u64> {
+        self.store_mask(name, i).and_then(|m| u64::try_from(m).ok())
+    }
+
+    pub(crate) fn store_mask(&self, name: &str, i: usize) -> Option<StoreMask> {
         self.dirty_extents.get(name).and_then(|e| e.get(&i).copied().flatten())
     }
 
@@ -1191,11 +1200,18 @@ impl Spec {
     /// pointer parameters at most in those words (see [`Spec::dirty_extent`]; the words
     /// only grow, and `None` is every offset).
     pub fn with_dirty_extents(&self, extents: &HashMap<String, BTreeMap<usize, Option<u64>>>) -> Spec {
+        self.with_store_masks(extents)
+    }
+
+    pub(crate) fn with_store_masks<M: Copy + Into<StoreMask>>(
+        &self,
+        extents: &HashMap<String, BTreeMap<usize, Option<M>>>,
+    ) -> Spec {
         let mut s = self.clone();
         for (n, e) in extents {
             let have = s.dirty_extents.entry(n.clone()).or_default();
             for (&i, &w) in e {
-                join_extent(have, i, w);
+                join_mask(have, i, w.map(Into::into));
             }
         }
         s
@@ -1385,6 +1401,7 @@ impl Spec {
             dirty: false,
             dirty_params: BTreeSet::new(),
             dirty_extents: BTreeMap::new(),
+            store_masks: BTreeMap::new(),
             written: Vec::new(),
             written_words: BTreeMap::new(),
             assumed_written: BTreeSet::new(),
@@ -1451,9 +1468,10 @@ impl Spec {
             if mark.value {
                 c.secret.extend(leaves.iter().copied());
             }
-            // (Checked with all of memory secret: the words behind the pointer its callers
-            // show to be public, see `Checker::public_words`.)
-            if mark.public_words != 0 && self.memory.contains(&*f.name) {
+            // A public word behind this pointer stays public even when other
+            // words at fixed addresses hold secrets. Its address may no longer
+            // be fixed in this check of the callee (#74).
+            if mark.public_words != 0 && (self.memory.contains(&*f.name) || self.places.contains_key(&*f.name)) {
                 for &l in &leaves {
                     c.entry_public.insert(l, mark.public_words);
                 }
@@ -1550,7 +1568,15 @@ impl Spec {
 
 /// Add the words `w` (`None`: every offset) to what `extents` holds for parameter `i`.
 pub fn join_extent(extents: &mut BTreeMap<usize, Option<u64>>, i: usize, w: Option<u64>) {
-    let e = extents.entry(i).or_insert(Some(0));
+    join_mask(extents, i, w);
+}
+
+pub(crate) fn join_mask<M: Copy + Default + std::ops::BitOr<Output = M>>(
+    extents: &mut BTreeMap<usize, Option<M>>,
+    i: usize,
+    w: Option<M>,
+) {
+    let e = extents.entry(i).or_insert(Some(M::default()));
     *e = match (*e, w) {
         (Some(a), Some(b)) => Some(a | b),
         _ => None,
@@ -1558,29 +1584,33 @@ pub fn join_extent(extents: &mut BTreeMap<usize, Option<u64>>, i: usize, w: Opti
 }
 
 /// The words of a mask (bit `j`: bytes `4j` to `4j + 3`) that the bytes `lo` to `hi - 1`
-/// meet, if they all lie below [`EXTENT_BYTES`].
-fn word_mask(lo: u64, hi: u64) -> Option<u64> {
-    if hi > EXTENT_BYTES as u64 || lo > hi {
+/// meet, if they all lie below [`STORE_BYTES`].
+fn word_mask(lo: u64, hi: u64) -> Option<StoreMask> {
+    if hi > STORE_BYTES as u64 || lo > hi {
         return None;
     }
     if lo == hi {
         return Some(0);
     }
-    Some((lo / 4..=(hi - 1) / 4).fold(0u64, |m, j| m | (1 << j)))
+    Some((lo / 4..=(hi - 1) / 4).fold(0 as StoreMask, |m, j| m | (1 << j)))
 }
 
 /// The runs of words a mask holds (see [`Checker::dirty_extents`]), as (first byte, byte
 /// count).
 pub fn word_runs_of(mask: u64) -> Vec<(u32, u32)> {
+    store_runs(mask.into())
+}
+
+pub(crate) fn store_runs(mask: StoreMask) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut j = 0;
-    while j < 64 {
+    while j < StoreMask::BITS {
         if mask & (1 << j) == 0 {
             j += 1;
             continue;
         }
         let start = j;
-        while j < 64 && mask & (1 << j) != 0 {
+        while j < StoreMask::BITS && mask & (1 << j) != 0 {
             j += 1;
         }
         out.push((4 * start, 4 * (j - start)));
@@ -1840,9 +1870,12 @@ pub struct Checker {
     /// depend on the secrets: a mask of the 4-byte words from the address the parameter
     /// holds on (bit `j`: bytes `4j` to `4j + 3`, offsets below [`EXTENT_BYTES`]), or `None`
     /// where some such store is at an offset not known to lie there (see
-    /// [`Checker::secret_store_sized`]).  A caller uses it to know which bytes a call may have
-    /// made secret: only those (see `verify::ct_hooks::ct_event`).
+    /// [`Checker::secret_store_sized`]). A store outside this public mask makes the
+    /// extent unknown here, even if it still fits the wider internal mask.
     pub dirty_extents: BTreeMap<usize, Option<u64>>,
+    /// The same extents up to `STORE_BYTES`, for tracking which bytes a call
+    /// may have made secret in its caller (see `verify::ct_hooks::ct_event`).
+    pub(crate) store_masks: BTreeMap<usize, Option<StoreMask>>,
     /// The bytes this path has written so far, for certain: (address, count).  Kept for
     /// [`Checker::written_words`], from the start of the path or segment (see
     /// [`Checker::wrote`]).
@@ -2409,13 +2442,13 @@ impl Checker {
         if fresh.is_none() && (self.epochs.contains(&m) || self.from.is_some_and(|f| m >= f)) {
             return true;
         }
-        // (Checked with all of memory secret: but the words its callers show to be public,
-        // in any snapshot of memory, see `Checker::entry_public_at`; the places of `footprint`
-        // below are secret all the same.)
-        if fresh.is_none() && self.entry_world && !self.entry_public_at(ctx, m, a, size) {
-            return true;
-        }
-        if self.meets_entry_places(ctx, a, size) {
+        // A load that might read a secret the callers left in memory may still
+        // be a word they showed public behind this parameter. A later store to
+        // that word is checked separately against `footprint` below.
+        if fresh.is_none()
+            && (self.entry_world || self.meets_entry_places(ctx, a, size))
+            && !self.entry_public_at(ctx, m, a, size)
+        {
             return true;
         }
         if (self.footprint.iter().enumerate()).any(|(i, &(from, w, n))| {
@@ -3355,8 +3388,8 @@ impl Checker {
     /// memory at the 4-byte words `places` (by address, see
     /// [`Checker::secret_words_in_memory`]) and nowhere else but secret memory: it is checked
     /// with those words secret ([`Need::places`]).  `public[i]` then holds the words behind
-    /// argument `i` that hold public values, as with `memory` (for a union with a need of all
-    /// of memory, see [`Need::union`]).  More than [`PLACE_WORDS`] places: as `memory`.
+    /// argument `i` that hold public values, as with `memory` (see [`Need::union`]).
+    /// More than [`PLACE_WORDS`] places: as `memory`.
     /// `regs`: the registers that carry none of the callee's parameters and may hold a secret
     /// at the call (see [`Checker::secret_registers`]); the callee is checked with them secret
     /// ([`Need::regs`]).
@@ -3452,9 +3485,9 @@ impl Checker {
     }
 
     /// The words from `v` on (`n` bytes, at most [`PUBLIC_WORDS`] words) that hold public
-    /// values at a call that gives `v` to a callee checked with all of memory secret
-    /// ([`Need::memory`]), as a mask (see [`Mark::public_words`]); `read(ctx, a)` is the word
-    /// at `a` as this function's memory holds it at the call.
+    /// values at a call that gives `v` to a callee checked with secrets in memory
+    /// ([`Need::memory`] or [`Need::places`]), as a mask (see [`Mark::public_words`]). The word
+    /// at `a` as this function's memory holds it at the call is `read(ctx, a)`.
     ///
     /// Soundness.  A word counts as public when the term this function would load there
     /// mentions no secret: the same rule as for its own loads (what it stored there, its
@@ -3462,8 +3495,8 @@ impl Checker {
     /// memory model cannot rule out, which make the load a choice among what may be there).
     /// Two runs on the same path then hold the same bytes there at the call.  The callee reads
     /// the memory at its entry as those bytes at its pointer parameter plus the same offset
-    /// (see `Checker::entry_public_at`): the same bytes, equal in both runs.  Every other
-    /// byte of memory is secret for it, as before.  `v` itself must be public: a pointer
+    /// (see `Checker::entry_public_at`): the same bytes, equal in both runs. Other bytes
+    /// keep their classification.  `v` itself must be public: a pointer
     /// whose value depends on the secrets would put the words elsewhere in the two runs.
     pub fn public_words(&mut self, ctx: &mut Ctx, v: T, n: u32, read: &mut dyn FnMut(&mut Ctx, T) -> T) -> u64 {
         if n == 0 || self.mentions(ctx, v) || self.points_secret(ctx, v) {
@@ -3981,7 +4014,8 @@ impl Checker {
             Dest::Secret(Some(p)) | Dest::Param(p) => {
                 self.dirty_params.insert(p);
                 let w = size.and_then(|n| self.param_extent(ctx, p, addr, n));
-                join_extent(&mut self.dirty_extents, p, w);
+                join_mask(&mut self.store_masks, p, w);
+                join_extent(&mut self.dirty_extents, p, w.and_then(|m| u64::try_from(m).ok()));
             }
             Dest::Other => self.dirty = true,
         }
@@ -3990,12 +4024,12 @@ impl Checker {
     /// The words behind pointer parameter `p` that the `size` bytes from `addr` (an address
     /// built of the parameter, see [`Checker::dest_kind`]) meet, as a mask (see
     /// [`Checker::dirty_extents`]), if the offsets are bounded.
-    fn param_extent(&mut self, ctx: &mut Ctx, p: usize, addr: T, size: T) -> Option<u64> {
+    fn param_extent(&mut self, ctx: &mut Ctx, p: usize, addr: T, size: T) -> Option<StoreMask> {
         let leaves = sym_leaves(ctx, addr);
         let base = leaves
             .into_iter()
             .find(|l| self.ptr_params.get(l) == Some(&p) || self.base_params.get(l) == Some(&p))?;
-        let (lo, hi) = enclose(ctx, addr, base, size, EXTENT_BYTES as u64)?;
+        let (lo, hi) = enclose(ctx, addr, base, size, STORE_BYTES as u64)?;
         word_mask(lo, hi)
     }
 
@@ -4825,6 +4859,7 @@ pub struct Outcome {
     pub dirty_params: Vec<usize>,
     /// Where behind each of them (see [`Checker::dirty_extents`]).
     pub dirty_extents: Vec<(usize, Option<u64>)>,
+    pub(crate) store_masks: BTreeMap<usize, Option<StoreMask>>,
     /// The words behind pointer parameters that every path that returns writes (see
     /// [`Checker::written_words`]), by position, and whether only for an argument that is
     /// not null.
@@ -4854,4 +4889,39 @@ pub struct Outcome {
     /// The list `violations` is cut short: some checks past the first violation were not
     /// made, or not settled (see `Checker::unchecked`).  Why, with how many instructions.
     pub cut_short: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mark, Need, store_runs, word_mask};
+
+    #[test]
+    fn stores_across_the_public_mask_boundary() {
+        // Include both words for an unaligned store across byte 256.
+        let both = word_mask(255, 257).unwrap();
+        let last = word_mask(511, 512).unwrap();
+        assert_eq!(store_runs(both | last), [(252, 8), (508, 4)]);
+        assert_eq!(word_mask(512, 512), Some(0));
+        assert_eq!(word_mask(511, 513), None);
+        assert!(u64::try_from(both).is_err());
+    }
+
+    #[test]
+    fn fixed_places_require_public_words_at_every_call() {
+        let mut first = Need {
+            marks: vec![Mark {
+                public_words: 0b11,
+                ..Mark::default()
+            }],
+            places: [0x1000].into(),
+            ..Need::default()
+        };
+        let mut second = first.clone();
+        second.marks[0].public_words = 0b10;
+        assert!(!first.covers(&second));
+        assert!(second.covers(&first));
+        first.union(&second);
+        assert_eq!(first.marks[0].public_words, 0b10);
+        assert!(first.covers(&second));
+    }
 }

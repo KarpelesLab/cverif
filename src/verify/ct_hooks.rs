@@ -557,7 +557,7 @@ pub(super) fn ct_event(
     let mut places: Vec<(T, u32)> = Vec::new();
     // (By argument: the words behind it the callee may have made secret, `None` for all, and
     // whether it is built of a pointer parameter of this function.)
-    let mut extents: Vec<(usize, Option<u64>, bool)> = Vec::new();
+    let mut extents: Vec<(usize, Option<crate::ct::StoreMask>, bool)> = Vec::new();
     let clean = body.is_some()
         && !spec.is_dirty(name)
         && behind.iter().all(|&i| {
@@ -565,11 +565,11 @@ pub(super) fn ct_event(
             if pointees.get(i).copied().unwrap_or(false) {
                 return true;
             }
-            let extent = spec.dirty_extent(name, i);
+            let extent = spec.store_mask(name, i);
             let kind = ct.dest_kind(ctx, v);
             extents.push((i, extent, matches!(kind, crate::ct::Dest::Param(_))));
             let runs = |ctx: &mut Ctx| -> Vec<(T, u32)> {
-                (crate::ct::word_runs_of(extent.unwrap_or(0)).into_iter())
+                (crate::ct::store_runs(extent.unwrap_or(0)).into_iter())
                     .map(|(off, n)| (ctx.tm.add_const(v, off as u64), n))
                     .collect()
             };
@@ -597,7 +597,7 @@ pub(super) fn ct_event(
                 // (Stores of this function's own, as far as its callers are concerned: at
                 // those places.)
                 Some(w) if !pointees.get(i).copied().unwrap_or(false) => {
-                    for (off, n) in crate::ct::word_runs_of(w) {
+                    for (off, n) in crate::ct::store_runs(w) {
                         let a = ctx.tm.add_const(v, off as u64);
                         let size = ctx.tm.konst(32, n as u64);
                         ct.secret_store_sized(ctx, a, size);
@@ -641,8 +641,8 @@ pub(super) fn ct_event(
                     continue;
                 }
                 let w = if behind.contains(&i) {
-                    match spec.dirty_extent(name, i) {
-                        Some(e) => w & !e,
+                    match spec.store_mask(name, i) {
+                        Some(e) => w & !(e as u64),
                         None => 0,
                     }
                 } else {
@@ -751,7 +751,7 @@ fn local_secret_bytes(
     obj: &crate::sym::Escaped,
     behind: &[usize],
     pointees: &[bool],
-    extents: &[(usize, Option<u64>, bool)],
+    extents: &[(usize, Option<crate::ct::StoreMask>, bool)],
     written: &[u64],
 ) -> Option<BTreeSet<u32>> {
     if obj.dynamic.is_some() {
@@ -780,7 +780,7 @@ fn local_secret_bytes(
             Err(()) if param => continue,
             Err(()) => return None,
         };
-        for (off, n) in crate::ct::word_runs_of(w?) {
+        for (off, n) in crate::ct::store_runs(w?) {
             secret.extend((0..n).map(|b| k.wrapping_add(off + b)));
         }
     }
@@ -914,6 +914,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         dirty: c.dirty,
         dirty_params: c.dirty_params.iter().copied().collect(),
         dirty_extents: c.dirty_extents.iter().map(|(&i, &w)| (i, w)).collect(),
+        store_masks: c.store_masks.clone(),
         written: (c.written_words.iter())
             .filter_map(|(&i, &(w, nonnull))| w.filter(|&w| w != 0).map(|w| (i, w, nonnull)))
             .collect(),
@@ -1400,7 +1401,7 @@ pub(super) fn ct_auto(
     let mut given: HashMap<String, crate::ct::Facts> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
-    let mut dext: HashMap<String, BTreeMap<usize, Option<u64>>> = HashMap::new();
+    let mut dext: HashMap<String, BTreeMap<usize, Option<crate::ct::StoreMask>>> = HashMap::new();
     let mut wr: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
     // (What the restart below starts from: the results of the first run, the words found.)
     let mut seed: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
@@ -1480,8 +1481,8 @@ pub(super) fn ct_auto(
                     .extend(c.dirty_params.iter().copied());
                 let e = more_ext.entry(base(&o.report.name).to_string()).or_default();
                 for &i in &c.dirty_params {
-                    let w = c.dirty_extents.iter().find(|x| x.0 == i).and_then(|x| x.1);
-                    crate::ct::join_extent(e, i, w);
+                    let w = c.store_masks.get(&i).copied().flatten();
+                    crate::ct::join_mask(e, i, w);
                 }
             }
         }
@@ -1668,7 +1669,7 @@ pub(super) fn ct_auto(
                 .with_callees(&checked_for)
                 .with_dirty(&dirty)
                 .with_dirty_params(&dparams))
-            .with_dirty_extents(&dext)
+            .with_store_masks(&dext)
             .with_written(&wr)
             .with_secret_ret(&secret_ret),
         );

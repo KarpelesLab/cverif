@@ -2326,6 +2326,57 @@ fn path_fixed_values() {
 
 // ----- secrets left in memory at fixed places (`ct_places.c`, #114) ----------------------------
 
+/// A fixed-address secret beside a public pointer and count must not make
+/// either value secret in a helper (#74). Another caller that stores a secret
+/// in the field itself must still be accounted for, even with both marked.
+#[test]
+fn public_fields_beside_a_fixed_secret() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m33", "-Os").unwrap();
+        let check = |entry: &str, other: Option<&str>| {
+            let mut opts = options();
+            for name in [entry, "clear"].into_iter().chain(other) {
+                opts.ct.funcs.push((name.into(), vec!["*0".into()]));
+            }
+            check_source(&obj, &src, "cortex-m33", &[], &[], opts)
+        };
+        for entry in ["entry", "local_entry"] {
+            let r = check(entry, None);
+            for name in [entry, "clear", "init", "update"] {
+                let f = func(&r, name);
+                assert_eq!(f.status, Status::Proved, "{} {entry} {name}", cc.name);
+                assert_eq!(claim(f), "proved", "{} {entry} {name}", cc.name);
+            }
+        }
+        let r = check("public_reset", None);
+        for name in ["public_reset", "reset_and_read", "reset"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for (caller, helper) in [
+            ("secret_alias", "reset_and_read"),
+            ("secret_count", "update"),
+            ("secret_pointer", "clear"),
+            ("secret_last", "use_last"),
+        ] {
+            let r = check("entry", Some(caller));
+            for name in [caller, helper] {
+                let status = &func(&r, name).status;
+                assert!(
+                    matches!(status, Status::CtViolation(_)),
+                    "{} {name}: {status:?}",
+                    cc.name
+                );
+            }
+        }
+    }
+}
+
 /// A caller that stores a secret into a global at a fixed address (`buf[40] = len`) gives its
 /// callee secrets in memory only at that word: the callee reads every other global as public
 /// (`name` on the UI language `lang`, `next` on `buf[44]`), to any depth (`mid_ok`), as for a

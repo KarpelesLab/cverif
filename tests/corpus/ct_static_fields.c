@@ -1,0 +1,117 @@
+/* A helper receives a pointer into a static object whose first word holds
+ * a secret. The addresses and byte count are public at the call (#74). */
+typedef unsigned char byte;
+typedef struct {
+    unsigned state[16];
+    unsigned count;
+    byte *dest;
+    byte data[128];
+} Record;
+
+extern void explicit_bzero(void *, unsigned);
+
+#if defined(__clang__) || defined(__CVERIF__)
+#define NI __attribute__((noinline))
+#else
+#define NI __attribute__((noipa))
+#endif
+
+Record record;
+byte scratch[128];
+byte observed[8];
+
+NI void clear(byte *p, unsigned n)
+{
+    explicit_bzero(p, n);
+}
+
+NI void init(Record *r)
+{
+    clear(r->dest, 16);
+}
+
+NI void update(Record *r)
+{
+    if (r->count) observed[r->count & 7] = 1;
+}
+
+void entry(const byte *key)
+{
+    record.state[0] = *key;
+    record.dest = scratch;
+    init(&record);
+    update(&record);
+}
+
+void secret_count(const byte *key)
+{
+    record.count = *key;
+    update(&record);
+}
+
+void secret_pointer(const byte *key)
+{
+    record.dest = scratch + (*key & 7);
+    init(&record);
+}
+
+/* A store in the final word of a nested record lies beyond byte 256 of
+ * the outer object. Only that word is secret after the call. */
+typedef struct {
+    byte pad[128];
+    Record nested;
+} Box;
+
+NI void fill(Box *box, const byte *key)
+{
+    box->nested.data[127] = *key;
+    box->nested.count = 0;
+    box->nested.dest = scratch;
+}
+
+void local_entry(const byte *key)
+{
+    Box box;
+    fill(&box, key);
+    init(&box.nested);
+    update(&box.nested);
+}
+
+NI void use_last(Record *r)
+{
+    observed[r->data[127] & 7] = 1;
+}
+
+void secret_last(const byte *key)
+{
+    Box box;
+    fill(&box, key);
+    use_last(&box.nested);
+}
+
+/* Entry secrets are overwritten only where the callee gives every byte a
+ * public value. A second pointer to that same word may overwrite it again. */
+NI void reset(Record *r, unsigned *out, unsigned value)
+{
+    r->state[5] = r->count;
+    r->count = 0;
+    *out = value;
+}
+
+NI void reset_and_read(Record *r, unsigned *out, unsigned value)
+{
+    reset(r, out, value);
+    observed[r->count & 7] = 1;
+}
+
+void public_reset(const byte *key)
+{
+    record.count = *key;
+    reset_and_read(&record, &record.count, 0);
+}
+
+void secret_alias(const byte *key)
+{
+    record.count = *key;
+    reset_and_read(&record, &record.count, *key);
+}
