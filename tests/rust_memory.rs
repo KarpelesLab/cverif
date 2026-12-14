@@ -554,3 +554,135 @@ fn reference_comparisons_do_not_compare_addresses() {
     assert_eq!(raw(&f.replace("&u32", "*const u32"), cmp), Status::Proved);
     assert!(matches!(raw(f, cmp), Status::Unsupported(_) | Status::Mismatch(_)));
 }
+
+#[test]
+fn static_initializers_and_persistent_storage() {
+    thumb_fixture("rust_statics.rs", |level, src, image, report| {
+        for name in [
+            "read_const",
+            "read_indirect",
+            "read_view",
+            "static_index",
+            "table_address",
+            "from_private",
+            "reset",
+            "count",
+            "update",
+            "record",
+            "bump",
+            "register",
+            "get_address",
+        ] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{name} at {level}");
+        }
+        assert_eq!(report.data_checked, 8);
+        assert!(report.data_issues.is_empty(), "{:?}", report.data_issues);
+        let altered = src
+            .replace("0x1234_5678", "0x1234_5679")
+            .replace("0x1133", "0x1134")
+            .replace("COUNTER = v", "COUNTER = !v")
+            .replace("COUNTER ^= v", "COUNTER ^= !v")
+            .replace("11, 17", "11, 18")
+            .replace("SCALE * 6", "SCALE * 5")
+            .replace("BUFFER[i & 3]", "BUFFER[i & 2]");
+        let p = cverif::rust::parse_text("rust_statics.rs", &altered).unwrap();
+        let r = verify(&p, image, &Options::default());
+        for name in ["ticks", "BUFFER", "rust_statics::bar::TABLE", "ANSWER"] {
+            assert!(
+                r.data_issues.iter().any(|d| d.starts_with(name)),
+                "{name}: {:?}",
+                r.data_issues
+            );
+        }
+        for name in ["read_const", "reset", "update", "record"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{name}: {:?}", f.status);
+        }
+    });
+}
+
+#[test]
+fn static_mut_is_not_reset_on_entry() {
+    let source = "#[no_mangle] static mut STATE: u32 = 11; #[no_mangle] unsafe fn f()->u32 { STATE }";
+    let p = cverif::rust::parse_text("input.rs", source).unwrap();
+    let image = Image::from_raw(
+        &[11, 0x20, 0x70, 0x47, 11, 0, 0, 0],
+        0x1000,
+        "00001000 T f\n00001004 D STATE\n",
+    )
+    .unwrap();
+    let report = verify(&p, &image, &Options::default());
+    assert_eq!(report.data_checked, 1);
+    assert!(report.data_issues.is_empty());
+    assert!(matches!(report.funcs[0].status, Status::Mismatch(_)));
+}
+
+#[test]
+fn static_names_need_the_full_module_path() {
+    let source = "mod a { pub static mut G:u32=1; } mod b { pub static mut G:u32=2; }";
+    let p = cverif::rust::parse_text("app.rs", source).unwrap();
+    let bind = |names: &str| {
+        let image = Image::from_raw(&[1, 0, 0, 0, 2, 0, 0, 0], 0x1000, names).unwrap();
+        cverif::c::exec::bind_symbols(&p, &image).globals
+    };
+    for names in [
+        "1000 D _RNvNtCs5_3app1a1G\n1004 D _RNvNtCs5_3app1b1G\n",
+        "1000 D _ZN3app1a1G17h0123456789abcdefE\n1004 D _ZN3app1b1G17hf123456789abcdefE\n",
+    ] {
+        assert_eq!(bind(names), [Some(0x1000), Some(0x1004)]);
+    }
+    for names in [
+        "1000 D _RNvNtCs5_3app1a1G\n1004 D _RNvNtCs6_3app1a1G\n",
+        "1000 D _RNvNtCs5_3app1c1G\n1004 D _RNvCs5_3app1G\n",
+        "1000 T _RNvNtCs5_3app1a1G\n1004 T _RNvNtCs5_3app1b1G\n",
+    ] {
+        assert_eq!(bind(names), [None, None]);
+    }
+}
+
+#[test]
+fn unreadable_static_is_never_assumed_to_be_zero() {
+    let source = "const fn g()->u32 { 8 } static STATE: u32 = g(); #[no_mangle] fn f()->u32 { STATE }";
+    let p = cverif::rust::parse_text("input.rs", source).unwrap();
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let report = verify(&p, &image, &Options::default());
+    assert!(report.data_unverified.iter().any(|d| d.contains("input::STATE")));
+    assert!(matches!(report.funcs[0].status, Status::Unsupported(_)));
+}
+
+#[test]
+fn static_linkage_across_c_and_rust() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-static-link");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = [dir.join("state.c"), dir.join("lib.rs")];
+    // ldr r0, [pc, #4]; ldr r0, [r0]; bx lr; nop; .word &state; .word 11
+    let image = Image::from_raw(
+        &[1, 0x48, 0, 0x68, 0x70, 0x47, 0, 0xbf, 12, 16, 0, 0, 11, 0, 0, 0],
+        0x1000,
+        "00001000 T f\n0000100c D state\n",
+    )
+    .unwrap();
+    for (c, rust) in [
+        (
+            "unsigned state=11;",
+            r#"unsafe extern "C" { #[link_name="state"] static mut VALUE: u32; } #[no_mangle] unsafe fn f()->u32 { VALUE }"#,
+        ),
+        (
+            "extern unsigned state; unsigned f(void) { return state; }",
+            r#"#[unsafe(export_name="state")] pub static mut VALUE:u32 = 11;"#,
+        ),
+    ] {
+        std::fs::write(&files[0], c).unwrap();
+        std::fs::write(&files[1], rust).unwrap();
+        for _ in 0..2 {
+            let p = cverif::c::parse_files(&files, &Default::default()).unwrap();
+            assert_eq!(p.globals.len(), 1);
+            let report = verify(&p, &image, &Options::default());
+            assert!(report.data_issues.is_empty(), "{:?}", report.data_issues);
+            assert_eq!(report.data_checked, 1);
+            assert_eq!(report.funcs[0].status, Status::Proved);
+            files.reverse();
+        }
+    }
+}

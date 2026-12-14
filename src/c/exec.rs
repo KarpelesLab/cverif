@@ -694,7 +694,12 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             .max_by_key(|f| f.loc.line)
     };
     let digits = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
+    let rust_objects = crate::rust::symbols::objects(prog, image);
     for (i, g) in prog.globals.iter().enumerate() {
+        if prog.rust_statics.contains(&(i as u32)) {
+            out.globals.push(rust_objects.get(&*g.name).copied().flatten());
+            continue;
+        }
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
         let objects = || image.symbols.iter().filter(|s| s.kind != SymKind::Func);
         let a = if g.is_local_static {

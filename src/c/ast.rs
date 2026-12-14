@@ -837,6 +837,10 @@ pub struct Program {
     pub(crate) rust_results: std::collections::BTreeMap<TypeId, (TypeId, TypeId)>,
     /// Valid discriminants for integer-representation Rust enums.
     pub(crate) rust_enums: std::collections::BTreeMap<TypeId, Vec<u64>>,
+    /// Source static definitions for which the initial value could not be read.
+    pub(crate) rust_unverified_statics: Vec<String>,
+    /// Static objects with a Rust-mangled symbol (crate and module path).
+    pub(crate) rust_statics: std::collections::BTreeSet<u32>,
     /// Rust functions by id, with the assumptions their proofs need.
     pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,

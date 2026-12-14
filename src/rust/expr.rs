@@ -636,6 +636,19 @@ impl<'a> Parser<'_, 'a> {
             "true" | "false" => Ok(expr(loc, BOOL, EK::Const(u64::from(c.next()? == "true")))),
             "&" => {
                 c.next()?;
+                if c.peek() == "raw" && c.t.get(1).is_some_and(|t| matches!(t.text, "const" | "mut")) {
+                    c.next()?;
+                    c.next()?;
+                    let x = self.parse_expr(c, 11, depth + 1)?;
+                    let EK::Load(place) = x.kind else {
+                        return Err("expected a raw address of a place".into());
+                    };
+                    if self.prog.types.get(x.ty as usize).is_none() || !self.prog.is_arith(x.ty) {
+                        return Err("expected a scalar for a raw address".into());
+                    }
+                    self.prog.strict_aliasing_off = true;
+                    return Ok(expr(loc, self.prog.ptr_to(x.ty), EK::Addr(place)));
+                }
                 c.eat("mut");
                 self.expression(c, 11, depth + 1, true)
             }
@@ -746,6 +759,12 @@ impl<'a> Parser<'_, 'a> {
                 let path = self.names.resolve(self.module, &name)?;
                 if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                     return self.generic_call(loc, &path, c, depth);
+                }
+                if let Some(item) = self.names.statics.get(&path) {
+                    let id = *item.as_ref().map_err(|why| format!("Rust static '{path}': {why}"))?;
+                    let ty = self.prog.globals[id as usize].ty;
+                    let place = expr(loc, ty, EK::Global(id));
+                    return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }
                 if let Some(&(ty, v)) = self.names.constants.get(&path) {
                     return Ok(expr(loc, ty, EK::Const(v)));

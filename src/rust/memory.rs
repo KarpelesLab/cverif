@@ -303,6 +303,7 @@ impl<'a> Parser<'_, 'a> {
             fn stored(place: &Expr) -> Result<Box<Expr>> {
                 let kind = match &place.kind {
                     EK::Local(var) | EK::Compound { var, .. } => EK::Local(*var),
+                    EK::Global(id) => EK::Global(*id),
                     EK::Member(parent, offset) => EK::Member(stored(parent)?, *offset),
                     _ => return Err("expected a slice local, field or parameter".into()),
                 };

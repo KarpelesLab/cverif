@@ -348,10 +348,9 @@ pub struct Report {
     pub data_issues: Vec<String>,
     /// Number of source-defined objects whose initial contents were compared.
     pub data_checked: usize,
-    /// Initialised data that was compared only in part: words of a compared object that hold
-    /// what cverif cannot tie to a value of the binary (the address of a label, GNU `&&label`),
-    /// each checked only for not being plainly wrong.  Not verified: listed, not counted as
-    /// differences.
+    /// Incomplete data comparisons, including unsupported Rust static initializers
+    /// and GNU label addresses (`&&label`) whose exact values are unknown.
+    /// These do not count as differences.
     pub data_unverified: Vec<String>,
     /// Source lines never reached by a proved path: (file, line).
     pub uncovered_lines: Vec<(String, u32)>,
@@ -12708,6 +12707,9 @@ fn asm_suggestion(insns: &[String]) -> Option<String> {
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
     report.data_issues.extend(env.data_notes.iter().cloned());
+    report
+        .data_unverified
+        .extend(prog.rust_unverified_statics.iter().cloned());
     for (i, g) in prog.globals.iter().enumerate() {
         if !g.defined {
             continue;

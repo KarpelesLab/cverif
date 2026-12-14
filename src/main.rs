@@ -1452,10 +1452,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         if r.data_unverified.is_empty() {
             String::new()
         } else {
-            format!(
-                ", {} with words not verified (label addresses)",
-                r.data_unverified.len()
-            )
+            format!(", {} not fully verified", r.data_unverified.len())
         }
     );
     if r.no_snan {

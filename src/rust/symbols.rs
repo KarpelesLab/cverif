@@ -212,14 +212,30 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// More than one code address for a path (e.g. two crate versions) is
-/// ambiguous. Leave it unbound instead of choosing by order or by behaviour.
 pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
+    let functions = prog
+        .rust
+        .iter()
+        .filter(|(_, a)| a.mangled)
+        .map(|(&id, a)| (&*prog.funcs[id as usize].name, a.method));
+    bind(image, functions, true)
+}
+
+pub(crate) fn objects(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
+    let statics = prog
+        .rust_statics
+        .iter()
+        .map(|&id| (&*prog.globals[id as usize].name, false));
+    bind(image, statics, false)
+}
+
+/// More than one address for a path (e.g. two crate versions) is
+/// ambiguous. Leave it unbound instead of choosing by order or by behaviour.
+fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: bool) -> HashMap<String, Option<u32>> {
     let mut map = HashMap::new();
     let mut names = HashMap::new();
-    for (&id, a) in &prog.rust {
-        let name = &*prog.funcs[id as usize].name;
-        if a.mangled && names.insert(name, a.method).is_some() {
+    for (name, method) in source {
+        if names.insert(name, method).is_some() {
             // Two source files claim the same module path.
             map.insert(name.to_string(), None);
         }
@@ -228,7 +244,7 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32
         return map;
     }
     for s in &image.symbols {
-        if s.kind == SymKind::Func
+        if (s.kind == SymKind::Func) == code
             && let Some((name, method)) = decode(&s.name)
         {
             let Some(&expected_method) = names.get(name.as_str()) else {

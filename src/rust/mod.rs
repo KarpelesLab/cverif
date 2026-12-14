@@ -24,6 +24,7 @@ mod order;
 mod pattern;
 mod pointer;
 pub mod project;
+mod statics;
 mod stmt;
 mod string;
 pub(crate) mod symbols;
@@ -463,7 +464,8 @@ impl<'a> Export<'a> {
                 attr.done()?;
             }
             "no_std" | "no_main" if inner => {}
-            "inline" | "cold" | "must_use" | "allow" | "deny" | "warn" | "forbid" | "doc" | "link_section" => {}
+            "inline" | "cold" | "must_use" | "allow" | "deny" | "warn" | "forbid" | "doc" | "link_section" | "used" => {
+            }
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
             "repr" => {
                 let mut args = attr.group("(")?;
@@ -505,7 +507,7 @@ fn imports<'a>(
     externs: &mut Externs,
     module: &str,
     mut block: Cursor<'a>,
-    names: &Names,
+    names: &mut Names,
     out: &mut Vec<Item<'a>>,
 ) -> Result<()> {
     while !block.t.is_empty() {
@@ -525,6 +527,14 @@ fn imports<'a>(
             block.eat("unsafe");
         }
         let loc = block.loc();
+        if block.eat("static") {
+            let (declaration, body) = block.item()?;
+            if body.is_some() {
+                break;
+            }
+            statics::external(prog, externs, names, module, link, declaration)?;
+            continue;
+        }
         if !block.eat("fn") {
             break;
         }
@@ -682,7 +692,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                 && let Some(block) = body
             {
                 if export.unsupported.is_none() && export.symbol.is_none() {
-                    imports(prog, externs, module, block, &krate.names, &mut krate.items)?;
+                    imports(prog, externs, module, block, &mut krate.names, &mut krate.items)?;
                 }
                 continue;
             }
@@ -826,6 +836,7 @@ pub(crate) fn parse_unit(
         return Err("configured crate name differs from #![crate_name]".into());
     }
     types::collect(prog, &mut krate)?;
+    statics::collect(prog, externs, &mut krate)?;
     methods::collect(&mut krate)?;
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
@@ -835,6 +846,7 @@ pub(crate) fn parse_unit(
             .item_path(i.owner, i.interface.as_deref(), &i.module, i.name);
         if krate.templates.contains(&path)
             || krate.names.is_imported(&path)
+            || krate.names.statics.contains_key(&path)
             || functions.insert(path, (i.id, i.ty.clone())).is_some()
         {
             return Err(format!("ambiguous Rust definition of {}", i.name));

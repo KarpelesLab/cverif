@@ -129,6 +129,21 @@ Without `link_name`, the declaration uses the Rust identifier as the
 symbol. Use simple function declarations with named parameters. Reading
 an import block stops at the first unsupported declaration.
 
+## Static storage
+
+The verifier compares supported `static` and `static mut` initializers
+with the image. Each function sees the current value of a mutable static,
+which may have changed since initialization. Initializers can use integer
+constant expressions, floating literals, arrays of scalars, and references
+to named scalars and arrays. A static slice can refer to an array in the
+same crate. Use `&raw const` or `&raw mut` to take a raw address of a scalar.
+
+Names follow the same export and module rules as free functions. An
+`extern "C"` block can declare a static with an optional `#[link_name]`.
+A matching C declaration and Rust definition of a scalar share storage.
+An unsupported initializer appears under `DATA-UNVERIF`, and a function
+that uses that static stays unsupported.
+
 ## Modules and macros
 
 Use the crate root when a Rust file declares external modules. For example,

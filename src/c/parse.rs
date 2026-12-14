@@ -581,6 +581,32 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
 impl Externs {
+    /// Share an exported static with C declarations of the same symbol.
+    pub(crate) fn object(&mut self, prog: &mut Program, g: Global) -> Result<u32, String> {
+        match self.0.get(&g.name) {
+            Some(Sym::Global(id)) => {
+                let prev = &mut prog.globals[*id as usize];
+                if prev.ty != g.ty || prev.is_const != g.is_const || prev.is_volatile != g.is_volatile {
+                    return Err(format!("incompatible declarations of {}", g.name));
+                }
+                if g.defined {
+                    if prev.defined {
+                        return Err(format!("multiple definitions of {}", g.name));
+                    }
+                    *prev = g;
+                }
+                Ok(*id)
+            }
+            Some(_) => Err(format!("multiple definitions of {}", g.name)),
+            None => {
+                let id = prog.globals.len() as u32;
+                self.0.insert(g.name.clone(), Sym::Global(id));
+                prog.globals.push(g);
+                Ok(id)
+            }
+        }
+    }
+
     /// Link a function from another front end with the C declarations already read.
     pub(crate) fn function(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
         match self.0.get(&f.name) {

@@ -34,6 +34,7 @@ pub(super) fn join(module: &str, name: &str) -> String {
 pub(super) struct Names {
     pub constants: HashMap<String, (super::TypeId, u64)>,
     pub const_names: HashSet<String>,
+    pub statics: HashMap<String, Result<u32>>,
     pub current_impl: Option<super::TypeId>,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
     // Keep Rust spellings of primitive aliases and generic substitutions.
