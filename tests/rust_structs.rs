@@ -94,3 +94,35 @@ fn static_dispatch_checks_the_chosen_body() {
         Status::Proved
     );
 }
+
+#[test]
+fn unresolved_impls_do_not_fall_back_to_a_different_method() {
+    let base = r#"
+        #[repr(C)] struct Value { n:u32 }
+        trait Read { fn read(&self) -> u32; }
+        impl Read for Value { fn read(&self) -> u32 { self.n } }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { x.read() }
+    "#;
+    let code = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for extra in [
+        "#[cfg(maybe)] impl Value { fn read(&self)->u32 { self.n + 1 } }",
+        "impl Value { #[cfg(maybe)] fn read(&self)->u32 { self.n + 1 } }",
+        "trait Other { fn read(&mut self)->u32 { 1 } } #[cfg(maybe)] impl Other for Value {}",
+        "trait Other { #[cfg(maybe)] fn read(&mut self)->u32; } impl Other for Value { #[cfg(maybe)] fn read(&mut self)->u32 { 1 } }",
+    ] {
+        let src = format!("{base}\n{extra}");
+        let run = |src: &str, complete: bool| {
+            let mut opts = cverif::c::Options::default();
+            opts.rust.complete = complete;
+            let p = cverif::c::parse_text("methods.rs", src, &opts).unwrap();
+            verify(&p, &code, &Default::default()).funcs.remove(0).status
+        };
+        assert!(matches!(run(&src, false), Status::Unsupported(_)), "{src}");
+        assert_eq!(
+            run(&src.replace("x.read()", "<Value as Read>::read(x)"), false),
+            Status::Proved,
+            "{src}"
+        );
+        assert_eq!(run(&src, true), Status::Proved, "{src}");
+    }
+}

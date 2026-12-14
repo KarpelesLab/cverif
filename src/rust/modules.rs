@@ -41,6 +41,7 @@ pub(super) struct Names {
     // Some distinct Rust types share a TypeId on Thumb.
     pub primitive_names: HashMap<String, String>,
     pub trait_methods: HashSet<String>,
+    pub method_candidates: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
     pub option_shadows: HashSet<String>,

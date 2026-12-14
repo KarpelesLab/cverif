@@ -93,7 +93,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                 krate.names.trait_methods.insert(name.into());
             }
         }
-        if is_trait && d.export.unsupported.is_none() {
+        if is_trait {
             let name = head.ident()?;
             if head.t.is_empty() {
                 traits.insert(modules::join(&d.module, name), d);
@@ -106,7 +106,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
     for d in &krate.decls {
         let mut head = d.head;
         head.eat("unsafe");
-        if !head.eat("impl") || d.export.unsupported.is_some() {
+        if !head.eat("impl") {
             continue;
         }
         let params = if head.peek() == "<" {
@@ -132,9 +132,28 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
             continue;
         };
         for (owner, bindings) in owners {
-            let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
+            // A method with an unresolved cfg, attribute or signature
+            // can still win method lookup. Never fall back to a different
+            // trait just because that implementation is readable.
+            let interface_decl = interface.as_ref().map(|path| traits[path]);
             if let Some(path) = &interface {
                 krate.names.interfaces.entry(owner).or_default().push(path.clone());
+            }
+            for decl in std::iter::once(d).chain(interface_decl) {
+                if let Some(body) = decl.body {
+                    for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {
+                        let path = krate
+                            .names
+                            .item_path(Some(owner), interface.as_deref(), &decl.module, pair[1].text);
+                        krate.names.method_candidates.insert(path);
+                    }
+                }
+            }
+            if d.export.unsupported.is_some() || interface_decl.is_some_and(|t| t.export.unsupported.is_some()) {
+                continue;
+            }
+            let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
+            if let Some(path) = &interface {
                 // Specialize default methods in their declaring module. An
                 // unreadable override still shadows the trait's default body.
                 let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
@@ -212,8 +231,8 @@ impl<'a> Parser<'_, 'a> {
             .flatten()
             .filter(|path| self.names.visible_trait(self.module, path))
             .map(|path| self.names.item_path(Some(owner), Some(path), self.module, name))
-            .filter(|p| self.functions.contains_key(p));
-        if !self.functions.contains_key(&inherent)
+            .filter(|p| self.names.method_candidates.contains(p));
+        if !self.names.method_candidates.contains(&inherent)
             && let Some(path) = candidates.next()
             && candidates.next().is_none()
         {
