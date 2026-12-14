@@ -283,6 +283,15 @@ requirements.
   64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
   their Rust widths. Integer casts truncate or extend according to the source
   type. Comparisons produce booleans.
+- Local `u128` and `i128` values use two 64-bit halves. The verifier checks
+  full-width literals, integer casts, comparisons, bitwise operations, shifts,
+  rotations, bit counts, bit and byte reversal, and little-endian and
+  big-endian conversions. Addition, subtraction, multiplication, negation
+  and signed absolute values support overflow checks and their explicit
+  wrapping, checked, overflowing and saturating methods where defined.
+  Checked results can use local `Option` values. External layouts, wide
+  arguments and results, floating-point conversions, division and remainder
+  for these types are unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and

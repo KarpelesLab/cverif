@@ -992,3 +992,25 @@ fn rustc_wide_integer_methods_and_options() {
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
 }
+
+#[test]
+fn rustc_wide_bit_methods() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn rot(x:u64,y:u64,n:u32)->u64{(((x as u128)<<64)|y as u128).rotate_left(n) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn ror(x:i32,n:u32)->u32{((x as i128).rotate_right(n)>>64) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn swap(x:u64)->u64{(((x as i128)<<64).swap_bytes()) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn rev(x:u64)->u64{((x as u128).reverse_bits()>>64) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn be(x:u32)->u32{((x as u128).to_le().to_be()>>96) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn lead(x:u64)->u32{(x as u128).leading_zeros()}
+        #[unsafe(no_mangle)] pub extern "C" fn trail(x:u64,y:u64)->u32{(((x as u128)<<64)|y as u128).trailing_zeros()}
+        #[unsafe(no_mangle)] pub extern "C" fn ones(x:i32)->u32{(x as i128).leading_ones()}
+        #[unsafe(no_mangle)] pub extern "C" fn tail(x:i32)->u32{(x as i128).trailing_ones()}
+        #[unsafe(no_mangle)] pub extern "C" fn count(x:u32)->u32{(x as u128).count_ones()}
+        #[unsafe(no_mangle)] pub extern "C" fn zeros(x:i16)->u32{(x as i128).count_zeros()}
+        #[unsafe(no_mangle)] pub extern "C" fn power(x:u32)->bool{((x as u128)<<64).is_power_of_two()}
+    "#;
+    let Some(image) = compile("wide-bits", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+}

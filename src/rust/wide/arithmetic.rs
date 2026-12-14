@@ -125,6 +125,26 @@ impl Words {
         (bits, tm.and(fits, valid))
     }
 
+    fn rotate(self, tm: &mut Terms, count: T, left: bool) -> Self {
+        let count = if left { count } else { tm.neg(count) };
+        let cross = tm.extract(count, 6, 1);
+        let mask = tm.konst(64, 63);
+        let shift = tm.and(count, mask);
+        let width = tm.konst(64, 64);
+        let back = tm.sub(width, shift);
+        let mix = |tm: &mut Terms, a, b| {
+            let low = tm.shl(a, shift);
+            let high = tm.lshr(b, back);
+            tm.or(low, high)
+        };
+        let lo = mix(tm, self.lo, self.hi);
+        let hi = mix(tm, self.hi, self.lo);
+        Self {
+            lo: tm.ite(cross, hi, lo),
+            hi: tm.ite(cross, lo, hi),
+        }
+    }
+
     fn shift(self, tm: &mut Terms, rhs: Self, left: bool, signed: bool) -> (Self, T) {
         let zero = tm.konst(64, 0);
         let width = tm.konst(64, 128);
@@ -178,6 +198,7 @@ pub(in crate::rust) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> 
             let sign = a.sign(tm);
             (Words::select(tm, sign, neg, a), ok)
         }
+        "rotate_left" | "rotate_right" => (a.rotate(tm, b.lo, op == "rotate_left"), tm.tru()),
         "shl" | "shr" => a.shift(tm, b, op == "shl", signed),
         _ => return None,
     };
@@ -262,6 +283,14 @@ mod tests {
                     (x.add(&mut tm, y, true, true), signed(i.overflowing_sub(j))),
                     (x.multiply(&mut tm, y, false), a.overflowing_mul(b)),
                     (x.multiply(&mut tm, y, true), signed(i.overflowing_mul(j))),
+                    (
+                        (x.rotate(&mut tm, y.lo, true), tm.tru()),
+                        (a.rotate_left(b as u32), false),
+                    ),
+                    (
+                        (x.rotate(&mut tm, y.lo, false), tm.tru()),
+                        (a.rotate_right(b as u32), false),
+                    ),
                     (x.shift(&mut tm, y, true, false), (a.wrapping_shl(b as u32), b >= 128)),
                     (x.shift(&mut tm, y, false, false), (a.wrapping_shr(b as u32), b >= 128)),
                     (

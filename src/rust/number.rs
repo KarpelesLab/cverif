@@ -8,7 +8,7 @@ use crate::term::{T, Terms, mask};
 /// C's __builtin_ctz would discard a real input of trailing_zeros.
 fn count(tm: &mut Terms, name: &str, mut x: T) -> T {
     let w = tm.width(x);
-    if name.ends_with("_ones") || name == "count_zeros" {
+    if matches!(name, "leading_ones" | "trailing_ones" | "count_zeros") {
         x = tm.not(x);
     }
     let n = if name.starts_with("leading_") {
@@ -305,7 +305,9 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
             let present = tm.nonzero(args.get(1)?.0);
             tm.ite(present, x, args.get(2)?.0)
         }
-        "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros" => count(tm, name, x),
+        "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros" | "count_ones" => {
+            count(tm, name, x)
+        }
         "reverse_bits" => reverse_bits(tm, x),
         "from_bits" | "to_bits" => x,
         name if name.starts_with("is_") && !matches!(name, "is_positive" | "is_negative" | "is_power_of_two") => {

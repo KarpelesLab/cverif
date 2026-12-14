@@ -150,8 +150,61 @@ impl Parser<'_, '_> {
         self.wide_arithmetic("ordinary", "sub", zero, x)
     }
 
+    fn wide_count(&mut self, a: Expr, name: &str) -> Result<Expr> {
+        let loc = a.loc;
+        let (init, lo, hi) = self.split_wide(a);
+        let (first, second) = if name.starts_with("leading_") {
+            (hi, lo)
+        } else {
+            (lo, hi)
+        };
+        let method = format!("__builtin_rust.{name}");
+        let x = self.builtin(method.clone(), UINT, vec![first]);
+        let y = self.builtin(method, UINT, vec![second]);
+        // For leading/trailing runs count the second limb only if
+        // all 64 bits of the first limb matched.
+        let y = if name.starts_with("count_") {
+            y
+        } else {
+            let full = self.binary("==", x.clone(), expr(loc, UINT, EK::Const(64)))?;
+            let zero = expr(loc, UINT, EK::Const(0));
+            expr(loc, UINT, EK::Cond(Box::new(full), Box::new(y), Box::new(zero)))
+        };
+        let n = expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(x), Box::new(y)));
+        Ok(sequence(init, n))
+    }
+
     pub(super) fn wide_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
         let signed = a.ty == self.names.types.wide[1];
+        if matches!(name, "rotate_left" | "rotate_right") {
+            let count = self.resolve(b.ok_or("expected rotation count")?, UINT)?;
+            return self.wide_arithmetic("wrapping", name, a, count);
+        }
+        if b.is_none() {
+            match name {
+                "to_le" => return Ok(a),
+                "reverse_bits" | "swap_bytes" | "to_be" => {
+                    let (loc, ty) = (a.loc, a.ty);
+                    let (init, lo, hi) = self.split_wide(a);
+                    let method = if name == "reverse_bits" {
+                        "__builtin_rust.reverse_bits"
+                    } else {
+                        "__builtin_bswap64"
+                    };
+                    let low = self.builtin(method.into(), ULLONG, vec![hi]);
+                    let high = self.builtin(method.into(), ULLONG, vec![lo]);
+                    return Ok(sequence(init, self.aggregate(loc, ty, vec![(0, low), (8, high)])));
+                }
+                "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros"
+                | "count_ones" => return self.wide_count(a, name),
+                "is_power_of_two" if !signed => {
+                    let n = self.wide_count(a, "count_ones")?;
+                    let one = expr(n.loc, UINT, EK::Const(1));
+                    return self.binary("==", n, one);
+                }
+                _ => {}
+            }
+        }
         if signed && b.is_none() && matches!(name, "is_negative" | "is_positive") {
             let zero = self.wide_constant(a.loc, a.ty, 0);
             return self.wide_compare(if name == "is_negative" { "<" } else { ">" }, a, zero);
@@ -188,7 +241,7 @@ impl Parser<'_, '_> {
         let (first, x, high_x) = self.split_wide(a);
         let (second, y, high_y) = if self.names.types.is_wide(b.ty) {
             self.split_wide(b)
-        } else if matches!(op, "shl" | "shr") {
+        } else if matches!(op, "shl" | "shr" | "rotate_left" | "rotate_right") {
             let count = if b.ty == expr::INFER { self.resolve(b, INT)? } else { b };
             if !integer(count.ty) {
                 return Err("non-integer shift count".into());
