@@ -280,3 +280,47 @@ void reset_then_read_state(Record *r, unsigned count)
     r->count = count;
     observe_state(r);
 }
+
+/* An initializer stores secret state and a public count through the
+ * same marked pointer. The count is public when it returns. */
+NI void initialize_marked(Record *r)
+{
+    r->state[0] = r->state[1];
+    r->count = 0;
+}
+
+void initialize_and_finish(Record *r)
+{
+    initialize_marked(r);
+    finish(r);
+}
+
+void initialize_and_read(Record *r)
+{
+    initialize_marked(r);
+    observed[r->count & 7] = 1;
+}
+
+NI void initialize_alias(Record *r, unsigned *out)
+{
+    r->count = 0;
+    *out = r->state[1];
+}
+
+void reread_alias(Record *r)
+{
+    initialize_alias(r, &r->count);
+    observed[r->count & 7] = 1;
+}
+
+NI void overwrite(Record *r)
+{
+    r->count = r->state[1];
+}
+
+void reread_after_call(Record *r)
+{
+    initialize_marked(r);
+    overwrite(r);
+    observed[r->count & 7] = 1;
+}

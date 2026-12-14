@@ -650,12 +650,14 @@ pub(super) fn ct_event(
         if world {
             ct.world_secret_from(ctx, ev.epoch + 1);
         } else {
-            // (The words the callee gives a public value to, behind each argument that does
-            // not point to memory this call marks secret: those it writes on every path that
-            // returns, but the words of its extent there.  See `ct::Checker::fresh_from`.)
+            // The callee gives a word a public value if every returning
+            // path writes it and no secret store can reach it. Stores via
+            // unmarked arguments are in places. A different marked writer
+            // may alias a marked argument without appearing there (#74).
             let mut fresh: Vec<(T, u32)> = Vec::new();
+            let marked = |i: usize| pointees.get(i).copied().unwrap_or(false);
             for (i, &w) in written.iter().enumerate() {
-                if w == 0 || pointees.get(i).copied().unwrap_or(false) {
+                if w == 0 || (marked(i) && behind.iter().any(|&j| j != i && marked(j))) {
                     continue;
                 }
                 let w = if behind.contains(&i) {

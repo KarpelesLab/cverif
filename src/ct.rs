@@ -2566,13 +2566,18 @@ impl Checker {
         }) {
             return true;
         }
-        // A caller can overwrite individual words even behind a marked
-        // pointer (#74). Only trust these words in the entry snapshot.
-        // Stores in this snapshot are in the load term. Later snapshots
-        // may hide a secret store through the marked pointer, which
+        // A caller or an initializer can overwrite individual words
+        // behind a marked pointer (#74). Trust the word in that snapshot
+        // only. Stores in the snapshot are in the load term, but later
+        // snapshots can hide stores through the marked pointer that
         // keep_secret_stores need not record in the footprint.
-        if self.mentions_base(ctx, a) && !(m == 0 && self.entry_public_at(ctx, m, a, size)) {
-            return true;
+        if self.mentions_base(ctx, a) {
+            // A store to a secret global is also absent from a helper's
+            // summary and could overlap the word behind this pointer.
+            let initialized = self.spec.objects.is_empty() && fresh.is_some_and(|(e, _)| e == m);
+            if !initialized && !(m == 0 && self.entry_public_at(ctx, m, a, size)) {
+                return true;
+            }
         }
         if self.spec.objects.is_empty() {
             return false;
@@ -4042,7 +4047,11 @@ impl Checker {
         }
         // (Where memory may hold secrets, the words may be ones it makes public: a check made
         // before they were known is made again with them, see `Checker::wants_written`.)
-        if self.world_secret() || !self.footprint.is_empty() || !self.entry_places.is_empty() {
+        if self.world_secret()
+            || !self.footprint.is_empty()
+            || !self.entry_places.is_empty()
+            || places.iter().any(|&(a, _)| self.mentions_base(ctx, a))
+        {
             self.wants_written.insert(callee.to_string());
         }
         let k = self.footprint.len();

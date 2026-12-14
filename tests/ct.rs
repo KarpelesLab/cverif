@@ -2822,3 +2822,47 @@ fn public_fields_in_marked_pointees() {
         );
     }
 }
+
+/// A complete write by an initializer establishes the public count
+/// in a marked context. Another write can invalidate it (#74).
+#[test]
+fn public_fields_after_marked_initializer() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        let mut opts = options();
+        for name in [
+            "initialize_and_finish",
+            "initialize_and_read",
+            "clear",
+            "reread_alias",
+            "reread_after_call",
+        ] {
+            opts.ct.funcs.push((name.to_string(), vec!["*0".into()]));
+        }
+        let r = check_source(&obj, &src, "cortex-m4", &[], &[], opts);
+        for name in [
+            "initialize_and_finish",
+            "initialize_and_read",
+            "initialize_marked",
+            "finish",
+            "clear",
+        ] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for name in ["reread_alias", "reread_after_call"] {
+            let f = func(&r, name);
+            assert!(
+                matches!(f.status, Status::CtViolation(_)),
+                "{} {name}: {:?}",
+                cc.name,
+                f.status
+            );
+        }
+    }
+}
