@@ -269,6 +269,27 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
         }
         "block" if first == "{" => tree(input)?,
         "block" => return Ok(None),
+        "meta" => {
+            // A meta item is a path with optional delimited arguments
+            // or a name-value pair. Keep the fragment opaque if a second
+            // macro receives it. Do not choose between competing arms
+            // without parsing the full attribute expression grammar.
+            if !last {
+                return Err("ambiguous Rust meta fragment".into());
+            }
+            input.eat("::");
+            if input.ident().is_err() {
+                return Ok(None);
+            }
+            while input.eat("::") {
+                input.ident()?;
+            }
+            if opening(input.peek()) {
+                tree(input)?;
+            } else if input.eat("=") && capture("literal", input, true)?.is_none() {
+                return Err("expected a literal in a Rust meta fragment".into());
+            }
+        }
         "expr" | "expr_2021" | "ty" | "path" => {
             // Only take a syntax fragment when no later arm could be the
             // one rustc selected. The invocation is assumed valid Rust.

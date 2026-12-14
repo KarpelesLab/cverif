@@ -166,7 +166,10 @@ unresolved variant lists prevent reading the crate.
 
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. It handles item and expression
-invocations, common captures and nested repetitions. Local variables
+invocations, common captures and nested repetitions. A `meta` capture can
+carry an attribute path, delimited arguments or a literal name-value pair.
+Generated items use the same `cfg` selection as ordinary source items.
+Local variables
 and labels introduced in an expansion have their own scope. Captured
 tokens keep the caller's scope, including when forwarded to another
 macro. Fragment matching and hygiene remain partial. Unsupported
