@@ -572,11 +572,16 @@ fn static_initializers_and_persistent_storage() {
             "bump",
             "register",
             "get_address",
+            "static_str",
+            "static_bytes",
+            "static_fixed",
+            "static_copy",
         ] {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
         }
-        assert_eq!(report.data_checked, 8);
+        assert!(report.data_unverified.is_empty(), "{:?}", report.data_unverified);
+        assert_eq!(report.data_checked, 12);
         assert!(report.data_issues.is_empty(), "{:?}", report.data_issues);
         let altered = src
             .replace("0x1234_5678", "0x1234_5679")
@@ -585,10 +590,23 @@ fn static_initializers_and_persistent_storage() {
             .replace("COUNTER ^= v", "COUNTER ^= !v")
             .replace("11, 17", "11, 18")
             .replace("SCALE * 6", "SCALE * 5")
-            .replace("BUFFER[i & 3]", "BUFFER[i & 2]");
+            .replace("BUFFER[i & 3]", "BUFFER[i & 2]")
+            .replace("café", "cafè")
+            .replace("aBcD", "aBcE")
+            .replace("Hi", "Ho")
+            .replace("RUST", "rust");
         let p = cverif::rust::parse_text("rust_statics.rs", &altered).unwrap();
         let r = verify(&p, image, &Options::default());
-        for name in ["ticks", "BUFFER", "rust_statics::bar::TABLE", "ANSWER"] {
+        for name in [
+            "ticks",
+            "BUFFER",
+            "rust_statics::bar::TABLE",
+            "ANSWER",
+            "TEXT",
+            "BYTES",
+            "FIXED",
+            "COPY",
+        ] {
             assert!(
                 r.data_issues.iter().any(|d| d.starts_with(name)),
                 "{name}: {:?}",

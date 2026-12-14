@@ -22,6 +22,39 @@ fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, sr
     constant::evaluate(prog, names, module, ty, src)
 }
 
+/// A byte string can be copied into an array or borrowed as a thin
+/// array reference or a slice. A string literal always carries a byte count.
+fn literal(prog: &mut Program, ty: TypeId, mut src: Cursor<'_>) -> Result<Init> {
+    let copy = src.eat("*");
+    let (bytes, binary) = string::literal(src.next()?)?;
+    src.done()?;
+    let n = u32::try_from(bytes.len()).map_err(|_| "string is too long")?;
+    if copy && binary && memory::fixed(prog, ty) == Some((UCHAR, n)) {
+        return Ok(Init {
+            bytes,
+            relocs: Vec::new(),
+        });
+    }
+    let slice = memory::slice_elem(prog, ty) == Some(UCHAR);
+    let fixed = memory::is_ref(prog, ty) && prog.pointee(ty).and_then(|t| memory::fixed(prog, t)) == Some((UCHAR, n));
+    if copy || !(slice || fixed) || memory::is_str(prog, ty) == binary {
+        return Err("incompatible static string type".into());
+    }
+    if bytes.is_empty() {
+        return Err("address of an empty static string".into());
+    }
+    let id = prog.strings.len() as u32;
+    prog.strings.push(bytes.into());
+    let mut init = Init {
+        bytes: vec![0; 4],
+        relocs: vec![(0, SymRef::Str(id), 0)],
+    };
+    if slice {
+        init.bytes.extend(n.to_le_bytes());
+    }
+    Ok(init)
+}
+
 fn initializer<'a>(
     prog: &mut Program,
     names: &Names,
@@ -29,6 +62,9 @@ fn initializer<'a>(
     ty: TypeId,
     mut src: Cursor<'a>,
 ) -> Result<Init> {
+    if string::is_literal(src.peek()) || src.peek() == "*" && src.t.get(1).is_some_and(|t| string::is_literal(t.text)) {
+        return literal(prog, ty, src);
+    }
     let mut init = Init::default();
     if memory::is_ref(prog, ty) || memory::slice_elem(prog, ty).is_some() {
         src.expect("&")?;

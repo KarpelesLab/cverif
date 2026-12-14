@@ -136,7 +136,10 @@ with the image. Each function sees the current value of a mutable static,
 which may have changed since initialization. Initializers can use integer
 constant expressions, floating literals, arrays of scalars, and references
 to named scalars and arrays. A static slice can refer to an array in the
-same crate. Use `&raw const` or `&raw mut` to take a raw address of a scalar.
+same crate. Nonempty string and byte string literals can initialize borrowed
+strings, slices and byte arrays. An array can use `*b"RUST"` to copy the four
+bytes into its own storage. Use `&raw const` or `&raw mut` for raw addresses
+of scalars.
 
 Names follow the same export and module rules as free functions. An
 `extern "C"` block can declare a static with an optional `#[link_name]`.
