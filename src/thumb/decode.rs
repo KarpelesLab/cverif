@@ -587,6 +587,15 @@ pub enum Op {
         rn: Reg,
         rm: Reg,
     },
+    /// DSP signed saturating addition/subtraction of rm and rn. The
+    /// doubling forms saturate 2*rn before combining it with rm.
+    QAddSub {
+        rd: Reg,
+        rm: Reg,
+        rn: Reg,
+        sub: bool,
+        double: bool,
+    },
     /// SEL (DSP): each byte of `rd` is that of `rn` where its GE flag is set, of `rm` where not.
     Sel {
         rd: Reg,
@@ -1628,6 +1637,16 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
         }
         return None;
     }
+    // QADD/QDADD/QSUB/QDSUB have distinct Rm and Rn, in that order.
+    if hw2 & 0xc0 == 0x80 && (hw1 >> 4) & 7 == 0 {
+        return Some(Op::QAddSub {
+            rd,
+            rm,
+            rn,
+            sub: hw2 & 0x20 != 0,
+            double: hw2 & 0x10 != 0,
+        });
+    }
     // SEL (miscellaneous operations, op1 10 op2 00), whatever its registers.
     if hw2 & 0xf0 == 0x80 && (hw1 >> 4) & 7 == 2 {
         return Some(Op::Sel { rd, rn, rm });
@@ -1640,7 +1659,7 @@ fn decode32_dp_reg(hw1: u32, hw2: u32) -> Option<Op> {
             (1, 2) => Some(Op::Rbit { rd, rm }),
             (1, 3) => Some(Op::Revsh { rd, rm }),
             (3, 0) => Some(Op::Clz { rd, rm }),
-            _ => None, // saturating arithmetic (DSP)
+            _ => None,
         };
     }
     // Parallel addition and subtraction (DSP), the forms that set GE (op2 00, bits 7:4 of
@@ -2146,6 +2165,21 @@ impl fmt::Display for Op {
                 R(rn),
                 R(rm)
             ),
+            Op::QAddSub {
+                rd,
+                rm,
+                rn,
+                sub,
+                double,
+            } => write!(
+                f,
+                "q{}{} {}, {}, {}",
+                if double { "d" } else { "" },
+                if sub { "sub" } else { "add" },
+                R(rd),
+                R(rm),
+                R(rn)
+            ),
             Op::Sel { rd, rn, rm } => write!(f, "sel {}, {}, {}", R(rd), R(rn), R(rm)),
             Op::Revsh { rd, rm } => write!(f, "revsh {}, {}", R(rd), R(rm)),
             Op::Sat {
@@ -2442,6 +2476,10 @@ mod tests {
         assert_eq!(text(&[0xf3c1, 0x0000], 0), "ubfx r0, r1, #0, #1");
         assert_eq!(text(&[0xf36f, 0x001f], 0), "bfc r0, #0, #32");
         assert_eq!(text(&[0xf301, 0x0000], 0), "ssat r0, #1, r1");
+        assert_eq!(text(&[0xfa82, 0xf081], 0), "qadd r0, r1, r2");
+        assert_eq!(text(&[0xfa82, 0xf091], 0), "qdadd r0, r1, r2");
+        assert_eq!(text(&[0xfa82, 0xf0a1], 0), "qsub r0, r1, r2");
+        assert_eq!(text(&[0xfa82, 0xf0b1], 0), "qdsub r0, r1, r2");
         assert_eq!(text(&[0xfa51, 0xf0a2], 0), "uxtab r0, r1, r2, ror #16");
     }
 

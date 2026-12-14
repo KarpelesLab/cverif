@@ -606,6 +606,21 @@ fn random_32bit_encodings() {
     report("32-bit", &stats);
 }
 
+#[test]
+fn signed_saturating_dsp_arithmetic() {
+    let mut rng = Rng(0x5e1e_c7ed_c001_beef);
+    let mut stats = Stats::default();
+    for op in [0x80u8, 0x90, 0xa0, 0xb0] {
+        for rd in 0..3 {
+            // QADD, QDADD, QSUB, QDSUB rd, r0, r1. Include overlap
+            // with both inputs and force all three evaluation modes.
+            let bytes = [0x81, 0xfa, op, 0xf0 | rd];
+            check_insn(&bytes, &mut rng, 63 * scale(), MODES, &mut stats);
+        }
+    }
+    report("signed saturating DSP arithmetic", &stats);
+}
+
 /// The parallel additions and subtractions of the DSP extension and SEL: each alone, each
 /// followed by a SEL that shows the GE flags it set, and SEL of the flags the state starts
 /// with (newlib's `strlen` and `strcmp` for ARMv7E-M test bytes so).

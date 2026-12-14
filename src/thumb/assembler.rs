@@ -2696,6 +2696,7 @@ pub fn regs_of(op: &Op) -> Option<(u16, u16)> {
         Op::Clz { rd, rm } | Op::Rbit { rd, rm } | Op::Rev { rd, rm } | Op::Rev16 { rd, rm } | Op::Revsh { rd, rm } => {
             (b(rm), b(rd))
         }
+        Op::QAddSub { rd, rn, rm, .. } => (b(rm) | b(rn), b(rd)),
         Op::Sat { rd, rn, .. } => (b(rn), b(rd)),
         _ => return None,
     })

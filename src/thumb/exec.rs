@@ -3534,6 +3534,33 @@ impl Machine {
                 self.ge = ge.expect("a lane");
                 self.set(rd, result.expect("a lane"))
             }
+            Op::QAddSub {
+                rd,
+                rm,
+                rn,
+                sub,
+                double,
+            } => {
+                // A widened operation cannot wrap. Saturate each result
+                // independently. As for SSAT, no modelled instruction reads Q.
+                let clamp = |ctx: &mut Ctx, v| {
+                    let tm = &mut ctx.tm;
+                    let lo = tm.konst(33, 0x1_8000_0000);
+                    let hi = tm.konst(33, 0x7fff_ffff);
+                    let (low, high) = (tm.slt(v, lo), tm.slt(hi, v));
+                    let v = tm.ite(high, hi, v);
+                    tm.ite(low, lo, v)
+                };
+                let (x, y) = (self.reg(ctx, rm), self.reg(ctx, rn));
+                let (x, mut y) = (ctx.tm.sext(x, 33), ctx.tm.sext(y, 33));
+                if double {
+                    let twice = ctx.tm.add(y, y);
+                    y = clamp(ctx, twice);
+                }
+                let sum = if sub { ctx.tm.sub(x, y) } else { ctx.tm.add(x, y) };
+                let res = clamp(ctx, sum);
+                self.set(rd, ctx.tm.trunc(res, 32))
+            }
             Op::Sel { rd, rn, rm } => {
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
                 let mut result: Option<T> = None;

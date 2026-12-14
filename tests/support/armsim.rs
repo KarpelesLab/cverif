@@ -910,6 +910,20 @@ impl Cpu {
                 }
                 return Err(Stop::Unsupported(enc));
             }
+            if hw1 & 0xfff0 == 0xfa80 && hw2 & 0xc0 == 0x80 {
+                if [rn, rm, rd].iter().any(|&r| r == 13 || r == 15) {
+                    return Err(Stop::Unpredictable(enc));
+                }
+                let x = self.r[rm as usize] as i32;
+                let y = self.r[rn as usize] as i32;
+                self.r[rd as usize] = match (hw2 >> 4) & 3 {
+                    0 => x.saturating_add(y),
+                    1 => x.saturating_add(y.saturating_mul(2)),
+                    2 => x.saturating_sub(y),
+                    _ => x.saturating_sub(y.saturating_mul(2)),
+                } as u32;
+                return Ok(());
+            }
             if hw2 & 0xf0 == 0x80 && (hw1 >> 4) & 7 == 2 {
                 // SEL: each byte from Rn where its GE flag is set, else from Rm
                 if rn == 15 {

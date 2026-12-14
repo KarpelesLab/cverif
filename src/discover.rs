@@ -391,6 +391,7 @@ fn written(op: &Op) -> u16 {
         | Op::Extend16 { rd, .. }
         | Op::Pack { rd, .. }
         | Op::MulHigh { rd, .. }
+        | Op::QAddSub { rd, .. }
         | Op::Parallel { rd, .. }
         | Op::Sel { rd, .. }
         | Op::Sat { rd, .. } => r(*rd),
