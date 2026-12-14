@@ -833,3 +833,48 @@ pub fn inferred_table(i: usize) -> u32 {
     if i >= words.len() { return 17; }
     words[i] as u32
 }
+
+#[unsafe(no_mangle)]
+pub fn zipped_backwards(a: &[u32; 4], b: &[u16; 2]) -> u32 {
+    let mut x = 0u32;
+    for (&left, &right) in a.iter().zip(b).rev() {
+        x = x.rotate_left(5) ^ left ^ (right as u32);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn zipped_windows(a: &[u32; 4], b: &[u32; 4]) -> u32 {
+    let mut x = 2u32;
+    for (left, &right) in a.iter().rev().skip(1).zip(b.iter().rev()).rev().take(2) {
+        x = x.rotate_left(5) ^ *left ^ right;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn zipped_update(words: &mut [u32; 7]) {
+    let (a, b) = words.split_at_mut(4);
+    for (dst, word) in a.iter_mut().zip(b.iter().copied()) {
+        *dst ^= word.rotate_left(11);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn zipped_slices(a: &[u32], b: &[u32]) -> u32 {
+    let mut x = 0u32;
+    for (left, right) in a.iter().copied().zip(b.iter().copied()).take(3) {
+        x = x.rotate_left(5) ^ left ^ right;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn zipped_effects(a: &[u32; 4], b: &[u32; 4]) -> u32 {
+    let mut n = 0usize;
+    let mut x = 3u32;
+    for (&left, &right) in a.iter().skip(bump_count(&mut n)).zip(b.iter().take(bump_count(&mut n))) {
+        x = x.rotate_left(5) ^ left ^ right;
+    }
+    x ^ (n as u32)
+}

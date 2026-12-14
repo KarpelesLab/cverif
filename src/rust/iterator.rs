@@ -48,8 +48,13 @@ pub(super) struct Collection {
     source: Expr,
     refs: bool,
     span: Span,
-    // The numbering is fixed at enumerate(), before subsequent adapters.
-    numbered: Option<Span>,
+    pair: Option<Pair>,
+}
+
+// Both adapters fix their mapping before a subsequent skip, take or rev.
+enum Pair {
+    Enumerate(Span),
+    Zip(Span, Box<Collection>),
 }
 
 impl Collection {
@@ -57,11 +62,41 @@ impl Collection {
         self.span.len()
     }
 
-    pub(super) fn item(self, parser: &mut Parser<'_, '_>, step: Expr) -> Result<(Expr, Option<Expr>)> {
-        let position = self.span.position(step);
-        let ordinal = self.numbered.map(|span| span.ordinal(position.clone()));
-        let item = parser.index(self.source, position)?;
-        Ok((if self.refs { parser.borrow(item)? } else { item }, ordinal))
+    fn element(&self, parser: &mut Parser<'_, '_>, index: Expr, by_ref: bool) -> Result<Expr> {
+        if by_ref && !self.refs {
+            return Err("expected a reference item in Rust loop".into());
+        }
+        let item = parser.index(self.source.clone(), index)?;
+        if self.refs && !by_ref {
+            parser.borrow(item)
+        } else {
+            Ok(item)
+        }
+    }
+
+    pub(super) fn items(
+        self,
+        parser: &mut Parser<'_, '_>,
+        step: Expr,
+        first: Option<bool>,
+        last: bool,
+    ) -> Result<(Option<Expr>, Expr)> {
+        let pos = self.span.position(step);
+        match (&self.pair, first) {
+            (None, None) => Ok((None, self.element(parser, pos, last)?)),
+            (Some(Pair::Enumerate(before)), Some(false)) => {
+                let ordinal = before.ordinal(pos.clone());
+                Ok((Some(ordinal), self.element(parser, pos, last)?))
+            }
+            (Some(Pair::Zip(before, right)), Some(first)) => {
+                let other = right.span.position(before.ordinal(pos.clone()));
+                Ok((
+                    Some(self.element(parser, pos, first)?),
+                    right.element(parser, other, last)?,
+                ))
+            }
+            _ => Err("loop binding does not match Rust iterator items".into()),
+        }
     }
 }
 
@@ -76,14 +111,33 @@ impl<'a> Parser<'_, 'a> {
         expr(loc, ty, EK::Load(Box::new(place)))
     }
 
+    /// Clip before adding the count to an index. In particular
+    /// skip(usize::MAX) always yields the empty span.
+    fn limit_span(&mut self, span: &mut Span, n: Expr, skip: bool, setup: &mut Vec<Stmt>) -> Result<()> {
+        let len = span.len();
+        let within = self.binary("<=", n.clone(), len.clone())?;
+        let n = expr(n.loc, UINT, EK::Cond(Box::new(within), Box::new(n), Box::new(len)));
+        let edge = if span.reversed {
+            offset(span.hi.clone(), BinOp::Sub, n)
+        } else {
+            offset(span.lo.clone(), BinOp::Add, n)
+        };
+        let edge = self.iter_binding(setup, "<iterator bound>", edge);
+        if skip != span.reversed {
+            span.lo = edge;
+        } else {
+            span.hi = edge;
+        }
+        Ok(())
+    }
+
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
     pub(super) fn iterator(
         &mut self,
         mut src: Cursor<'a>,
-        enumerate: bool,
-        by_ref: bool,
         setup: &mut Vec<Stmt>,
+        allow_pair: bool,
     ) -> Result<Collection> {
         let mut suffix = src;
         while !suffix.t.is_empty() {
@@ -137,7 +191,7 @@ impl<'a> Parser<'_, 'a> {
             hi,
             reversed: false,
         };
-        let mut numbered = None;
+        let mut pair = None;
         let mut count = 0;
         while suffix.eat(".") {
             count += 1;
@@ -148,8 +202,20 @@ impl<'a> Parser<'_, 'a> {
             let mut args = suffix.group("(")?;
             match name {
                 "rev" => span.reversed = !span.reversed,
-                "enumerate" if numbered.is_none() => numbered = Some(span.clone()),
-                "copied" | "cloned" if refs && numbered.is_none() => {
+                "enumerate" if allow_pair && pair.is_none() => pair = Some(Pair::Enumerate(span.clone())),
+                "zip" if allow_pair && pair.is_none() => {
+                    if let [rest @ .., comma] = args.t
+                        && comma.text == ","
+                    {
+                        args.t = rest;
+                    }
+                    let other = self.iterator(args, setup, false)?;
+                    let before = span.clone();
+                    self.limit_span(&mut span, other.len(), false, setup)?;
+                    pair = Some(Pair::Zip(before, Box::new(other)));
+                    continue;
+                }
+                "copied" | "cloned" if refs && pair.is_none() => {
                     if name == "cloned" {
                         self.check_clone(self.prog.pointee(base.ty).unwrap())?;
                     }
@@ -159,39 +225,18 @@ impl<'a> Parser<'_, 'a> {
                     let n = self.value(&mut args, Some(UINT))?;
                     args.eat(",");
                     let n = self.iter_binding(setup, "<iterator count>", n);
-                    // Clip before adding the count to an index. In particular
-                    // skip(usize::MAX) always yields the empty span.
-                    let len = span.len();
-                    let within = self.binary("<=", n.clone(), len.clone())?;
-                    let n = expr(n.loc, UINT, EK::Cond(Box::new(within), Box::new(n), Box::new(len)));
-                    let edge = if span.reversed {
-                        offset(span.hi.clone(), BinOp::Sub, n)
-                    } else {
-                        offset(span.lo.clone(), BinOp::Add, n)
-                    };
-                    let edge = self.iter_binding(setup, "<iterator bound>", edge);
-                    if (name == "skip") != span.reversed {
-                        span.lo = edge;
-                    } else {
-                        span.hi = edge;
-                    }
+                    self.limit_span(&mut span, n, name == "skip", setup)?;
                 }
                 _ => return Err(format!("unsupported Rust iterator adapter '{name}'")),
             }
             args.done()?;
         }
         suffix.done()?;
-        if enumerate != numbered.is_some() {
-            return Err("expected a pair binding for enumerate()".into());
-        }
-        if by_ref && !refs {
-            return Err("expected a reference item in Rust loop".into());
-        }
         Ok(Collection {
             source,
-            refs: refs && !by_ref,
+            refs,
             span,
-            numbered,
+            pair,
         })
     }
 }

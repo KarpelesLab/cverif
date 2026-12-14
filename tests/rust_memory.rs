@@ -130,6 +130,11 @@ fn thumb_references_and_arrays() {
             "inferred_copy",
             "inferred_empty",
             "inferred_return",
+            "zipped_backwards",
+            "zipped_windows",
+            "zipped_update",
+            "zipped_slices",
+            "zipped_effects",
             "inferred_table",
             "offset",
             "suffix",
@@ -252,6 +257,11 @@ fn thumb_references_and_arrays() {
             .replace("120, 125, 130", "120, 125, 131")
             .replace("&[bump(&mut x); 0]", "&[0; 0]")
             .replace("41, 42, 43, 44", "41, 42, 43, 45")
+            .replace("a.iter().zip(b).rev()", "a.iter().rev().zip(b.iter().rev())")
+            .replace("skip(1).zip(b.iter().rev())", "skip(1).zip(b.iter())")
+            .replace("word.rotate_left(11)", "word.rotate_left(10)")
+            .replace("zip(b.iter().copied()).take(3)", "zip(b.iter().copied()).take(2)")
+            .replace("zip(b.iter().take(bump_count(&mut n)))", "zip(b.iter().take(2))")
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("x ^= word ^ (i as u32)", "x ^= word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
@@ -298,6 +308,11 @@ fn thumb_references_and_arrays() {
             "inferred_copy",
             "inferred_empty",
             "inferred_return",
+            "zipped_backwards",
+            "zipped_windows",
+            "zipped_update",
+            "zipped_slices",
+            "zipped_effects",
             "xor_indices",
             "change_few",
             "chained",
@@ -806,4 +821,24 @@ fn typed_array_literals_respect_grouping_and_bounds() {
     }
     let source = "#[no_mangle] fn f(out: &mut [u8; 3])->u32 { out.copy_from_slice(&[1, 2]); 3 }";
     assert!(matches!(raw(source, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn zipped_empty_inputs_and_unsupported_nested_pairs() {
+    let source = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f(a:&[u8;2])->usize {
+            let mut n = 0usize;
+            for (_, _) in a.iter().take(0).zip(a.iter().skip(bump(&mut n)),).rev() { return 99; }
+            n
+        }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(source, code), Status::Proved);
+    let ignored = source.replace("skip(bump(&mut n))", "skip(0)");
+    assert!(matches!(raw(&ignored, code), Status::Mismatch(_)));
+    for suffix in [".zip(a)", ".enumerate()"] {
+        let nested = source.replace("skip(bump(&mut n))", &format!("skip(bump(&mut n)){suffix}"));
+        assert!(matches!(raw(&nested, code), Status::Unsupported(_)));
+    }
 }

@@ -99,18 +99,19 @@ impl<'a> Parser<'_, 'a> {
     /// a private index. Use the CFG's step edge so continue advances once.
     fn for_loop(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
         let loc = c.loc();
-        let index_name = if c.eat("(") {
+        let first = if c.eat("(") {
+            let by_ref = c.eat("&");
             c.eat("mut");
             let name = c.ident()?;
             c.expect(",")?;
-            Some(name)
+            Some((name, by_ref))
         } else {
             None
         };
         let by_ref = c.eat("&");
         c.eat("mut");
         let name = c.ident()?;
-        if index_name.is_some() {
+        if first.is_some() {
             c.eat(",");
             c.expect(")")?;
         }
@@ -143,7 +144,7 @@ impl<'a> Parser<'_, 'a> {
         let mut collection = None;
         let inclusive = scan.peek() == "..=";
         let (lo, hi) = if inclusive || scan.peek() == ".." {
-            if by_ref || index_name.is_some() {
+            if by_ref || first.is_some() {
                 return Err("expected a single integer range binding".into());
             }
             self.bounds(c, inclusive)?
@@ -151,7 +152,7 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let iter = self.iterator(src, index_name.is_some(), by_ref, &mut setup)?;
+            let iter = self.iterator(src, &mut setup, first.is_some())?;
             let len = iter.len();
             collection = Some(iter);
             (
@@ -180,9 +181,9 @@ impl<'a> Parser<'_, 'a> {
         let step = range_step(id, ty, loc, inclusive);
 
         let value = if let Some(iter) = collection {
-            let (item, index) = iter.item(self, read(id, ty))?;
-            if let (Some(index_name), Some(index)) = (index_name, index) {
-                body.push(stmt(self.binding(index_name, index)));
+            let (left, item) = iter.items(self, read(id, ty), first.map(|(_, r)| r), by_ref)?;
+            if let (Some((name, _)), Some(left)) = (first, left) {
+                body.push(stmt(self.binding(name, left)));
             }
             item
         } else {
