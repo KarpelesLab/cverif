@@ -358,7 +358,10 @@ requirements.
   support `to_le_bytes`, `to_be_bytes`, `to_ne_bytes` and the corresponding
   `from_*` functions. For example, `u32::from_be_bytes(*packet)` reads a
   `&[u8; 4]` in big-endian order. Float conversions preserve every bit,
-  including NaN payloads.
+  including NaN payloads. A later conversion can supply the element
+  type of a local array, including in `let mut a = [0; 4]; a[2] = x;`
+  followed by `u32::from_le_bytes(a)`. An earlier read of an element
+  can still require an annotation such as `[0u8; 4]`.
 - `f32` and `f64` support arithmetic, comparisons, conversions, bit
   reinterpretation and classification methods. Rust float-to-integer casts
   saturate and map NaN to zero. Floating-point calculations share the

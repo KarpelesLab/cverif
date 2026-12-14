@@ -64,6 +64,25 @@ impl Parser<'_, '_> {
     /// Finish comparison operands that shared an unresolved local type.
     /// Walk only forms built by the Rust parser.
     fn comparisons(&mut self, e: &mut Expr) -> Result<()> {
+        if e.ty == expr::INFER_ARRAY
+            && let EK::Assign(lv, rhs) = &e.kind
+            && let EK::PtrAdd(array, index, 0) = &lv.kind
+        {
+            let EK::Load(place) = &array.kind else {
+                return Err("expected a local array".into());
+            };
+            let EK::Local(id) = place.kind else {
+                return Err("expected a local array".into());
+            };
+            let array = self.resolve((**array).clone(), self.locals[id as usize].ty)?;
+            let target = self.index(array, (**index).clone())?;
+            let EK::Load(place) = target.kind else { unreachable!() };
+            let rhs = self.resolve((**rhs).clone(), target.ty)?;
+            // The right operand is evaluated before the index expression.
+            *e = self.ordered(rhs, *place, |value, place| {
+                expr::expr(place.loc, place.ty, EK::Assign(Box::new(place), Box::new(value)))
+            });
+        }
         // Block expressions hold their local initializers as assignments.
         // Their tail or a later assignment may have fixed the local type.
         if (untyped(e.ty) || e.ty == expr::INFER_ARRAY)

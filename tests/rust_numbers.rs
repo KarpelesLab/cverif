@@ -1364,12 +1364,27 @@ fn rustc_inferred_local_arrays() {
         #[unsafe(no_mangle)] pub fn float()->f32{let x=[1.0,2.5];let y:[f32;2]=x; y[0]}
         #[unsafe(no_mangle)] pub fn reused()->u32{let a=[1,2,3,4];let x=u32::from_be_bytes(a); u32::from_le_bytes(a)^x}
         #[unsafe(no_mangle)] pub fn modify(b:u8)->u32{let mut a=[1,2,3,4];let x=u32::from_be_bytes(a); a[3]=b; u32::from_le_bytes(a)^x}
+        #[unsafe(no_mangle)] pub fn pre_modify(b:u8)->u32{let mut a=[0;4];a[3]=b;u32::from_be_bytes(a)}
+        #[unsafe(no_mangle)] pub fn whole(b:u8)->u32{let mut a=[0;4];if b==42 {a=[1,2,3,4];}u32::from_be_bytes(a)}
+        #[unsafe(no_mangle)] pub fn dyn_modify(b:u8,i:usize)->u32{let mut a=[0;4];a[i&3]=b;u32::from_le_bytes(a)}
+        #[unsafe(no_mangle)] pub fn index_order(mut b:u8)->u32{let mut a=[0;4];a[{b=b.wrapping_add(1);b as usize&3}]=b;u32::from_ne_bytes(a)}
+        #[unsafe(no_mangle)] pub fn index_block(n:u8)->u32{u32::from_be_bytes({let mut a=[1;4];a[1]=n;a})}
+        #[unsafe(no_mangle)] pub fn literal_modify()->u32{let mut a=[1;4];a[1]=23;u32::from_le_bytes(a)}
     "#;
     if let Some(image) = compile("inferred-array", src, "thumbv7em-none-eabi", true) {
         proved(checked(&image, src), src);
-        let wrong = checked(&image, &src.replace("n=n.wrapping_add(1)", "n=n.wrapping_add(4)"));
-        let f = wrong.funcs.iter().find(|f| f.name == "effect").unwrap();
-        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        let wrong = src
+            .replace("n=n.wrapping_add(1)", "n=n.wrapping_add(4)")
+            .replace("a[3]=b", "a[2]=b")
+            .replace("usize&3}]=b", "usize&3}]=b.wrapping_add(1)")
+            .replace("a[i&3]=b", "a[i]=b");
+        let report = checked(&image, &wrong);
+        for name in ["effect", "pre_modify", "index_order"] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+        let f = report.funcs.iter().find(|f| f.name == "dyn_modify").unwrap();
+        assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
     }
     for invalid in [
         "let a=[1,2,3];u32::from_le_bytes(a)",
@@ -1378,6 +1393,8 @@ fn rustc_inferred_local_arrays() {
         "let a=[1.0;4];u32::from_ne_bytes(a)",
         "let a=if b{[1,2,3,4]}else{[1,2]};u32::from_ne_bytes(a)",
         "let x=1;let a=[x;4];let y:u16=x;u32::from_ne_bytes(a)",
+        "let mut a=[1;4];a[3]=4u16;u32::from_ne_bytes(a)",
+        "let mut a=[0;4];a[4]=1;u32::from_ne_bytes(a)",
     ] {
         let src = format!("#[no_mangle] pub fn f(b:bool)->u32{{{invalid}}}");
         let p = cverif::rust::parse_text("bytes.rs", &src).unwrap();

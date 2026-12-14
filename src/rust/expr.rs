@@ -1115,7 +1115,16 @@ impl<'a> Parser<'_, 'a> {
                 continue;
             }
             if c.peek() == "[" {
-                let (value, slice) = self.subscript(x, c.group("[")?, nesting)?;
+                let mut sub = c.group("[")?;
+                if x.ty == INFER_ARRAY && c.peek() == "=" {
+                    // A later use of the array can supply the stride and
+                    // bound for a store. Zero marks a pending subscript.
+                    let i = self.value_at(&mut sub, Some(UINT), nesting)?;
+                    sub.done()?;
+                    let place = expr(x.loc, INFER_ARRAY, EK::PtrAdd(Box::new(x), Box::new(i), 0));
+                    return Ok(expr(place.loc, INFER_ARRAY, EK::Load(Box::new(place))));
+                }
+                let (value, slice) = self.subscript(x, sub, nesting)?;
                 if borrowing && slice && precedence(c.peek()) < min {
                     return Ok(value);
                 }

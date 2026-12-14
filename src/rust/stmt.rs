@@ -444,6 +444,14 @@ impl<'a> Parser<'_, 'a> {
                 return Err("unsupported assignment target".into());
             };
             let op = c.next()?;
+            if op == "=" && lv.ty == expr::INFER_ARRAY {
+                let rhs = self.parse_expr(c, 1, 0)?;
+                if !c.t.is_empty() {
+                    c.expect(";")?;
+                }
+                let store = expr::expr(lv.loc, expr::INFER_ARRAY, EK::Assign(lv, Box::new(rhs)));
+                return Ok(SK::Expr(store));
+            }
             let shift = matches!(op, "<<=" | ">>=");
             let rhs = if shift || infer::untyped(lv.ty) {
                 self.parse_expr(c, 1, 0)?
