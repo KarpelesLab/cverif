@@ -272,7 +272,13 @@ impl<'s> Tokens<'_, 's> {
         }
         if borrow {
             Ok(memory::reference(prog, ty))
-        } else if ptr && ty != BOOL && (prog.is_scalar(ty) || names.types.is_struct(ty) || wide::is_wide(prog, ty)) {
+        } else if ptr
+            && ty != BOOL
+            && (prog.is_scalar(ty)
+                || names.types.is_struct(ty)
+                || wide::is_wide(prog, ty)
+                || memory::numeric_array(prog, ty))
+        {
             Ok(prog.ptr_to(ty))
         } else if ptr {
             Err("unsupported raw pointer target".into())

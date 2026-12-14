@@ -1017,8 +1017,10 @@ impl<'a> Parser<'_, 'a> {
                     let EK::Load(place) = x.kind else {
                         return Err("expected a raw address of a place".into());
                     };
-                    if self.prog.types.get(x.ty as usize).is_none() || !self.prog.is_arith(x.ty) {
-                        return Err("expected a scalar for a raw address".into());
+                    if self.prog.types.get(x.ty as usize).is_none()
+                        || !(self.prog.is_arith(x.ty) || memory::numeric_array(self.prog, x.ty))
+                    {
+                        return Err("expected a scalar or numeric array for a raw address".into());
                     }
                     self.prog.strict_aliasing_off = true;
                     return Ok(expr(loc, self.prog.ptr_to(x.ty), EK::Addr(place)));
@@ -1254,6 +1256,7 @@ impl<'a> Parser<'_, 'a> {
         want: Option<TypeId>,
     ) -> Result<Expr> {
         check_depth(depth)?;
+        let mut operand = *c;
         let mut x = self.atom(c, depth)?;
         let mut nesting = depth;
         while precedence(c.peek()) >= min {
@@ -1341,7 +1344,12 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
         }
-        if borrowing { self.borrow(x) } else { Ok(x) }
+        if borrowing {
+            operand.t = &operand.t[..operand.t.len() - c.t.len()];
+            self.borrow_operand(x, operand)
+        } else {
+            Ok(x)
+        }
     }
 
     pub(super) fn value(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {

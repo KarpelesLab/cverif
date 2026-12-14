@@ -83,6 +83,54 @@ fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &s
 }
 
 #[test]
+fn thumb_raw_numeric_arrays_and_borrowed_temporaries() {
+    thumb_fixture("rust_array_pointers.rs", |level, src, image, report| {
+        assert_eq!(report.funcs.len(), 11, "{:?}", report.absent);
+        let bad = report
+            .funcs
+            .iter()
+            .filter(|f| f.status != Status::Proved)
+            .map(|f| (&f.name, &f.status))
+            .collect::<Vec<_>>();
+        assert!(bad.is_empty(), "{level}: {bad:?}");
+        let changed = src
+            .replace("bytes[1]", "bytes[0]")
+            .replace("bytes[6]", "bytes[5]")
+            .replace("to_be_bytes()", "to_le_bytes()")
+            .replace("p.add(1)", "p.add(0)")
+            .replace("wrapping_add(3)", "wrapping_add(4)");
+        let p = cverif::rust::parse_text("rust_array_pointers.rs", &changed).unwrap();
+        let r = verify(&p, image, &Options::default());
+        for name in ["big", "little", "write", "words", "once"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
+        }
+    });
+}
+
+#[test]
+fn raw_array_operations_require_supported_element_validity_and_alignment() {
+    for ty in ["[bool;4]", "[char;2]", "[u16;0]", "[u8;16385]"] {
+        let src = format!("#[no_mangle] fn f(p:*const {ty})->u32 {{ 0 }}");
+        assert!(
+            matches!(raw(&src, &[0, 0x20, 0x70, 0x47]), Status::Unsupported(_)),
+            "{ty}"
+        );
+    }
+    for body in [
+        "unsafe { u32::from_ne_bytes(p.read_unaligned()) }",
+        "unsafe { u32::from_ne_bytes(p.read_volatile()) }",
+        "let ptr = &42u32; *ptr",
+    ] {
+        let src = format!("#[no_mangle] fn f(p:*const [u8;4])->u32 {{ {body} }}");
+        assert!(
+            matches!(raw(&src, &[0, 0x20, 0x70, 0x47]), Status::Unsupported(_)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn thumb_references_and_arrays() {
     thumb_fixture("rust_memory.rs", |level, src, image, r| {
         let names = [

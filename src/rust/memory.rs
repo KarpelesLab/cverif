@@ -168,6 +168,42 @@ pub(super) fn slice_transfer(name: &str) -> bool {
     matches!(name, "copy_from_slice" | "clone_from_slice" | "swap_with_slice")
 }
 
+// An ordinary load of these arrays preserves all bits. Do not extend
+// raw casts to arrays whose elements have restricted valid values.
+pub(super) fn numeric_array(prog: &Program, ty: TypeId) -> bool {
+    fixed(prog, ty).is_some_and(|(elem, n)| {
+        (1..=MAX_ELEMENTS).contains(&n)
+            && (expr::integer(elem) || matches!(elem, FLOAT | DOUBLE) || wide::is_wide(prog, elem))
+    })
+}
+
+// Even an identity conversion such as x.to_le() is a value, while (x)
+// and *p are places. A lowered load alone cannot distinguish these cases.
+fn numeric_place(mut source: Cursor<'_>) -> Result<bool> {
+    while source.peek() == "(" {
+        let mut scan = source;
+        let inner = scan.group("(")?;
+        if !scan.t.is_empty() {
+            break;
+        }
+        source = inner;
+    }
+    if source.peek() != "*" && source.t.last().is_some_and(|t| matches!(t.text, ")" | "}" | "?")) {
+        return Ok(false);
+    }
+    while !source.t.is_empty() {
+        if source.eat("as") {
+            return Ok(false);
+        }
+        if matches!(source.peek(), "(" | "[" | "{") {
+            source.group(source.peek())?;
+        } else {
+            source.next()?;
+        }
+    }
+    Ok(true)
+}
+
 fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
@@ -341,6 +377,20 @@ impl<'a> Parser<'_, 'a> {
             Some(v) => expr(loc, ty, EK::Comma(Box::new(v), Box::new(value))),
             None => value,
         })
+    }
+
+    pub(super) fn borrow_operand(&mut self, x: Expr, source: Cursor<'_>) -> Result<Expr> {
+        if self.byte_number(x.ty) && (!matches!(x.kind, EK::Load(_)) || !numeric_place(source)?) {
+            // A borrow of a computed number refers to its own temporary.
+            // Keep the computation in source order and evaluate it once.
+            // A constant expression may be promoted to static storage.
+            if !infer::reads_local(&x) {
+                return Err("possibly promoted Rust numeric constant".into());
+            }
+            let (init, read) = self.save("<borrowed number>", x);
+            return Ok(block_expr::sequence(init, self.borrow(read)?));
+        }
+        self.borrow(x)
     }
 
     pub(super) fn borrow(&mut self, x: Expr) -> Result<Expr> {

@@ -19,12 +19,12 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
-        if !(self.prog.is_arith(to) || wide::is_wide(self.prog, to))
+        if !(self.prog.is_arith(to) || wide::is_wide(self.prog, to) || memory::numeric_array(self.prog, to))
             || to == BOOL
             || !matches!(self.prog.types.get(x.ty as usize), Some(Type::Ptr(_)))
             || memory::is_ref(self.prog, x.ty)
         {
-            return Err("expected a raw pointer cast to a scalar type".into());
+            return Err("expected a raw pointer cast to a scalar or numeric array".into());
         }
         Ok(cast(x, self.prog.ptr_to(to)))
     }
@@ -140,7 +140,9 @@ impl Parser<'_, '_> {
             }
             ("read" | "read_volatile" | "read_unaligned", arg @ None)
             | ("write" | "write_volatile" | "write_unaligned", arg @ Some(_))
-                if self.prog.is_arith(elem) || wide::is_wide(self.prog, elem) && matches!(name, "read" | "write") =>
+                if self.prog.is_arith(elem)
+                    || (wide::is_wide(self.prog, elem) || memory::numeric_array(self.prog, elem))
+                        && matches!(name, "read" | "write") =>
             {
                 let access = if name.ends_with("_volatile") {
                     if !integer(elem) {
@@ -308,8 +310,16 @@ impl<'a> Parser<'_, 'a> {
             .types
             .get(ptr.ty as usize)
             .and_then(|_| self.prog.pointee(ptr.ty));
-        let Some(elem) = elem.filter(|&ty| self.prog.is_arith(ty)) else {
-            return Err("expected a pointer to a Rust scalar".into());
+        let Some(elem) = elem.filter(|&ty| {
+            self.prog.is_arith(ty)
+                || wide::is_wide(self.prog, ty) && matches!(path, "slice::from_raw_parts" | "slice::from_raw_parts_mut")
+                || (memory::numeric_array(self.prog, ty) || wide::is_wide(self.prog, ty))
+                    && matches!(
+                        path,
+                        "ptr::read" | "ptr::write" | "ptr::from_ref" | "ptr::from_mut" | "ptr::eq" | "ptr::addr_eq"
+                    )
+        }) else {
+            return Err("unsupported Rust pointer target".into());
         };
         if expected.is_some_and(|t| t != elem) {
             return Err("explicit type differs from the pointer element type".into());

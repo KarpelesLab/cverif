@@ -688,7 +688,12 @@ requirements.
   assignments evaluate the right side before the destination.
 - Thin raw pointers support casts, address comparisons, offsets, wrapping
   arithmetic and distances. Loads and stores include unaligned and volatile
-  operations. Each access must satisfy the validity and alignment rules of
+  operations. Pointers to nonempty fixed arrays of integers and floats
+  support casts and ordinary aligned reads and writes, including
+  `p.cast::<[u8; 4]>().read()`. A borrow such as `&x.to_be()` saves
+  the computed number in a temporary. Numeric constants that may be
+  promoted to static storage remain unsupported here.
+  Each access must satisfy the validity and alignment rules of
   the corresponding Rust operation. A raw
   dereference disables C type-based alias assumptions for the program,
   including mixed-language calls. The same conservative alias treatment
