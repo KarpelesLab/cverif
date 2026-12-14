@@ -502,3 +502,40 @@ fn inferred_locals_use_their_final_width() {
         );
     }
 }
+
+#[test]
+fn rustc_unsuffixed_ranges_and_conditions() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn count() -> u32 { let mut n = 0; for i in 0..4 { n += i; } n }
+        #[unsafe(no_mangle)] pub extern "C" fn indices(a:&[u8;4]) -> u32 { let mut n = 0; for i in 0..4 { n += a[i] as u32; } n }
+        #[unsafe(no_mangle)] pub extern "C" fn testing(a:&[u8;4]) -> u32 { let mut n = 0; let mut i = 0; while i < 4 { n += a[i] as u32; i += 1; } n }
+        #[unsafe(no_mangle)] pub extern "C" fn reversed(a:&[u8;4]) -> u32 { let mut n = 0; let mut i = 4; while i > 0 { i -= 1; n += a[i] as u32; } n }
+        #[unsafe(no_mangle)] pub extern "C" fn index(a:&[u8;4]) -> u32 { let mut n = 0; let upper = 4; for i in 0..upper { n += a[i] as u32; } n ^ 3 }
+        #[unsafe(no_mangle)] pub extern "C" fn negative() -> i32 { let mut y = 0; for i in -2..4 { y += i; } y }
+        #[unsafe(no_mangle)] pub extern "C" fn branch(x:bool) -> u8 { let mut a = 3; if x && a != 0 { a = 5; } a }
+        #[unsafe(no_mangle)] pub extern "C" fn safe(x:u8) -> u8 { let mut n = 0; if x != 0 { n = 8; } if n > 2 { n + x / n } else { x } }
+    "#;
+    let Some(image) = compile("unsuffixed", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+}
+
+#[test]
+fn inferred_comparison_uses_the_later_constraint() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = r#"#[no_mangle] pub extern "C" fn f() -> u8 {
+        let n = 255;
+        if n + 1 == 0 { return 0; }
+        n
+    }"#;
+    assert_eq!(check(&zero, src).funcs[0].status, Status::Proved);
+    let r = checked(&zero, src);
+    assert!(
+        matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("overflow")),
+        "{:?}",
+        r.funcs[0]
+    );
+    let r = checked(&zero, &src.replace("u8", "u16"));
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
+}

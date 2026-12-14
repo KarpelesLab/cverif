@@ -85,6 +85,16 @@ fn check_order(prog: &Program, tree: &Stmt) -> Result<()> {
     result
 }
 
+/// The induction variable is strictly below the end on every step.
+pub(super) fn range_step(id: u32, ty: TypeId, loc: Loc) -> Expr {
+    use super::expr::expr;
+    let local = expr(loc, ty, EK::Local(id));
+    let prev = expr(loc, ty, EK::Prev);
+    let one = expr(loc, ty, EK::Const(1));
+    let next = expr(loc, ty, EK::Bin(BinOp::Add, Box::new(prev), Box::new(one)));
+    expr(loc, ty, EK::AssignOp(Box::new(local), Box::new(next), false))
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(super) fn block(&mut self, mut c: Cursor<'a>, tail: bool, depth: usize) -> Result<Stmt> {
         if depth > 48 {
@@ -256,26 +266,7 @@ impl<'a> Parser<'_, 'a> {
         setup.push(stmt(self.binding("<range start>", lo)));
         setup.push(stmt(self.binding("<range end>", hi)));
         let test = self.binary("<", read(id, ty), read(id + 1, ty))?;
-        let prev = Expr {
-            kind: EK::Prev,
-            loc,
-            ty,
-        };
-        let one = Expr {
-            kind: EK::Const(1),
-            loc,
-            ty,
-        };
-        let next = Expr {
-            kind: EK::Bin(BinOp::Add, Box::new(prev), Box::new(one)),
-            loc,
-            ty,
-        };
-        let step = Expr {
-            kind: EK::AssignOp(Box::new(local(id, ty)), Box::new(next), false),
-            loc,
-            ty,
-        };
+        let step = range_step(id, ty, loc);
 
         if let Some(index_name) = index_name {
             body.push(stmt(self.binding(index_name, read(id, ty))));

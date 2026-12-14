@@ -13,6 +13,8 @@ fn narrow(p: &Program, ty: TypeId, n: u64) -> u64 {
 }
 
 pub(super) fn fold(p: &Program, e: &Expr) -> Option<u64> {
+    // A local whose type is still being inferred is not a constant.
+    p.types.get(e.ty as usize)?;
     if !p.is_integer(e.ty) && e.ty != BOOL {
         return None;
     }

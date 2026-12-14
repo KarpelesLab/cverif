@@ -265,14 +265,14 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Bin(op, Box::new(a), Box::new(b))))
     }
 
-    /// A range must have a known integer width before reading the body.
+    /// An integer range can also get its width from uses of the loop variable.
     pub(super) fn bounds(&mut self, c: &mut Cursor<'a>) -> Result<(Expr, Expr)> {
         let lo = self.parse_expr(c, 1, 0)?;
         c.expect("..")?;
         let hi = self.parse_expr(c, 1, 0)?;
         let (lo, hi) = self.unify(lo, hi, INFER)?;
-        if !integer(lo.ty) {
-            return Err("expected integer range bounds of known type".into());
+        if !integer(lo.ty) && lo.ty != INFER {
+            return Err("expected integer range bounds".into());
         }
         Ok((lo, hi))
     }
@@ -289,11 +289,14 @@ impl<'a> Parser<'_, 'a> {
             ));
         }
         if precedence(s) == 3 {
-            let (mut a, mut b) = self.unify(a, b, INT)?;
+            // A comparison's result is bool, so any constraint on the
+            // operands may come later, e.g. while i < 4 { a[i] ... }.
+            let deferred = a.ty == b.ty && infer::untyped(a.ty) && (infer::reads_local(&a) || infer::reads_local(&b));
+            let (mut a, mut b) = self.unify(a, b, if deferred { INFER } else { INT })?;
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());
             }
-            if self.prog.is_ptr(a.ty) || !self.prog.is_scalar(a.ty) {
+            if !deferred && (self.prog.is_ptr(a.ty) || !self.prog.is_scalar(a.ty)) {
                 return Err("Rust pointer or aggregate comparisons".into());
             }
             if s.starts_with('>') {
