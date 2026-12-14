@@ -9050,6 +9050,17 @@ impl<'a> CExec<'a> {
         } else {
             &*f.name
         } {
+            // A Rust method emitted by the front end. No C identifier can
+            // contain the dot, and asm labels are not Rust expressions.
+            name if name.starts_with("__builtin_rust.")
+                && self.frames.last().is_some_and(|fr| p.rust.contains_key(&fr.func)) =>
+            {
+                let method = &name["__builtin_rust.".len()..];
+                if let Some(v) = crate::rust::number::eval(&mut ctx.tm, method, &vals) {
+                    return Ok(v);
+                }
+                return self.unsupported("unknown Rust numeric method", e);
+            }
             "__builtin_unreachable" => return Err(Stop::Undefined),
             // The value itself; that it may be revealed concerns only constant-time checking.
             "__cverif_declassify" if vals.len() == 1 => {

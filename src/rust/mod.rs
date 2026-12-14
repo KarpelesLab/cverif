@@ -8,6 +8,7 @@ mod expr;
 mod lex;
 mod memory;
 mod modules;
+pub(crate) mod number;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;

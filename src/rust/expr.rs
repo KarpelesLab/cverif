@@ -284,6 +284,31 @@ impl<'a> Parser<'_, 'a> {
             _ => ULLONG,
         };
         match (name, b) {
+            ("count_zeros" | "leading_zeros" | "leading_ones" | "trailing_zeros" | "trailing_ones", None) => {
+                Ok(self.builtin(format!("__builtin_rust.{name}"), UINT, vec![a]))
+            }
+            ("reverse_bits", None) => Ok(self.builtin(format!("__builtin_rust.{name}"), ty, vec![a])),
+            ("is_power_of_two", None) if !self.prog.is_signed(ty) => {
+                Ok(self.builtin(format!("__builtin_rust.{name}"), BOOL, vec![a]))
+            }
+            (
+                "abs" | "wrapping_abs" | "unsigned_abs" | "signum" | "saturating_abs" | "saturating_neg"
+                | "is_positive" | "is_negative",
+                None,
+            ) if self.prog.is_signed(ty) => {
+                self.unchecked |= name == "abs";
+                let result = match name {
+                    "is_negative" | "is_positive" => BOOL,
+                    "unsigned_abs" => unsigned,
+                    _ => ty,
+                };
+                Ok(self.builtin(format!("__builtin_rust.{name}"), result, vec![a]))
+            }
+            ("saturating_add" | "saturating_sub" | "saturating_mul" | "abs_diff", Some(b)) => {
+                let b = self.resolve(b, ty)?;
+                let result = if name == "abs_diff" { unsigned } else { ty };
+                Ok(self.builtin(format!("__builtin_rust.{name}"), result, vec![a, b]))
+            }
             ("wrapping_add", Some(b)) => self.arithmetic(BinOp::Add, a, b),
             ("wrapping_sub", Some(b)) => self.arithmetic(BinOp::Sub, a, b),
             ("wrapping_mul", Some(b)) => self.arithmetic(BinOp::Mul, a, b),
