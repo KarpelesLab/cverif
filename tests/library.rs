@@ -1325,6 +1325,26 @@ fn early_library_proofs_preserve_timing_obligations() {
     }
 }
 
+/// An expired deadline also prevents a fallback proof against a memory
+/// contract, including retries for successively stronger alignments.
+#[test]
+fn memory_contract_fallback_honors_deadline() {
+    let Some(elf) = memory_contracts_image(false) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = ["memcpy", "__aeabi_memclr4"].map(String::from).into();
+    opts.deadline = Some(std::time::Instant::now());
+    let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+    for name in &opts.only {
+        let status = &func(&r, name).status;
+        assert!(
+            matches!(status, Status::Bounded(why) if why.contains("time limit")),
+            "{name}: {status:?}"
+        );
+    }
+}
+
 /// An explicit timing request for an aligned routine cannot be discharged
 /// by proving its memory contract alone (#148).
 #[test]

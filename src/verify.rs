@@ -12963,7 +12963,9 @@ fn library_routine(
     kept: Option<&crate::cache::Qualified>,
 ) -> Option<FuncOutcome> {
     let start = Instant::now();
-    let division_deadline = opts.deadline_for(start);
+    // All attempts for this symbol share the same budget, including the
+    // fallback to an aligned contract after the text comparison (#149).
+    let deadline = opts.deadline_for(start);
     let name = known.name.as_str();
     // (The run-time ABI's floating-point routines take their arguments by the base standard,
     // in the core registers, whatever the program's (RTABI 3.1.1): on a hard-float image the
@@ -12973,9 +12975,9 @@ fn library_routine(
     }
     let Some(spec) = crate::library::spec(name) else {
         let c = qualify::contract(name)?;
-        let (work, what, deadline) = match c {
-            qualify::Contract::Divide64 { .. } => (DIVIDE64_WORK, "64-bit division", division_deadline),
-            _ => (QUALIFY_WORK, "a call into the non-secure state", None),
+        let (work, what) = match c {
+            qualify::Contract::Divide64 { .. } => (DIVIDE64_WORK, "64-bit division"),
+            _ => (QUALIFY_WORK, "a call into the non-secure state"),
         };
         let contracts = qualify::contracts_at(image, known.addr, None);
         let contracts = if contracts.contains(&c) { contracts } else { vec![c] };
@@ -13005,7 +13007,7 @@ fn library_routine(
     let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
     let mut unproved = None;
     if divides && opts.ct_spec.is_none() {
-        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, division_deadline, kept).err();
+        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, deadline, kept).err();
         let Some(why) = why else {
             let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
             o.report.assembly = false;
@@ -13040,7 +13042,7 @@ fn library_routine(
         jobs: 1,
         dump: 0,
         at: None,
-        deadline: if divides { division_deadline } else { opts.deadline },
+        deadline,
         work_limit: if named {
             opts.work_limit
         } else {
@@ -13109,11 +13111,12 @@ fn library_routine(
         Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
     ) && !divides
     {
-        match qualified(image, known.addr, &contracts, QUALIFY_WORK, None, kept) {
+        match qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept) {
             Ok(()) => {
                 r.report.status = Status::Proved;
                 r.report.assumes.clear();
             }
+            Err(e) if e.contains("time limit") => r.report.status = Status::Bounded(e),
             Err(e) => why = Some(e),
         }
     }
@@ -13140,7 +13143,7 @@ fn library_routine(
             else {
                 break;
             };
-            match qualified(image, known.addr, &given, QUALIFY_WORK, None, kept) {
+            match qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept) {
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
@@ -13157,6 +13160,11 @@ fn library_routine(
                     ));
                     break;
                 }
+                Err(e) if e.contains("time limit") => {
+                    // The difference may be outside the aligned contract.
+                    r.report.status = Status::Bounded(e);
+                    break;
+                }
                 Err(e) if e.contains(qualify::MISALIGNED) => {}
                 Err(_) => break,
             }
@@ -13165,9 +13173,7 @@ fn library_routine(
     r.cov.clear();
     r.report.library = Some(spec.what);
     r.report.detail = None;
-    if divides {
-        r.report.millis = start.elapsed().as_millis();
-    }
+    r.report.millis = start.elapsed().as_millis();
     if spec.kind == crate::library::Kind::Sign
         && let Status::Mismatch(why) = &r.report.status
     {
