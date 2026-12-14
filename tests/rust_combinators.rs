@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_option_and_result_callbacks() {
-    rust_source::check_fixture("rust_combinators", 20);
+    rust_source::check_fixture("rust_combinators", 25);
 }
 
 fn check(body: &str) -> Status {
@@ -86,4 +86,28 @@ fn boolean_options_distinguish_values_from_callbacks() {
         check("let a:Option<u32> = false.then_some({ x ^= 1; 3 }); a.unwrap_or(x ^ 1)"),
         Status::Proved
     );
+}
+
+#[test]
+fn eager_and_lazy_errors_preserve_order_and_panic_paths() {
+    let eager = "Some(x).ok_or({ x ^= 3; () }).unwrap()";
+    assert_eq!(check(eager), Status::Proved);
+    let effect = "let _ = Some(x).ok_or({ x ^= 3; () }); x ^ 3";
+    assert_eq!(check(effect), Status::Proved);
+    assert!(matches!(
+        check(&effect.replace("ok_or(", "ok_or_else(|| ")),
+        Status::Mismatch(_)
+    ));
+    let fallback = "Some(x).ok_or_else(|| 1/x).unwrap()";
+    assert_eq!(check(fallback), Status::Proved);
+    assert!(matches!(
+        check(&fallback.replace("ok_or_else(|| ", "ok_or(")),
+        Status::Unsupported(_)
+    ));
+    let missing = "false.then_some(1u32).ok_or_else(|| x).unwrap_err()";
+    assert_eq!(check(missing), Status::Proved);
+    assert!(matches!(
+        check(&missing.replace("|| x", "|| x ^ 1")),
+        Status::Mismatch(_)
+    ));
 }

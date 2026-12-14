@@ -494,6 +494,9 @@ requirements.
   A boolean can produce an option with `then` or `then_some`.
   The closure passed to `then` runs only on true. The argument to
   `then_some` is evaluated for both boolean values.
+  `Option::ok_or` evaluates its error argument on both paths.
+  `ok_or_else` calls the error closure only for `None`. These conversions
+  can feed `?` when the error type is known.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`

@@ -106,3 +106,28 @@ pub fn conditional_eager(x:u32, mut y:u32) -> u32 {
 pub fn option_recovery(x:Option<u32>, y:u32) -> Option<u32> {
     x.or_else(|| (y > 0).then(|| y.wrapping_sub(1)))
 }
+
+#[unsafe(no_mangle)]
+pub fn error_if_absent(x: Option<u32>) -> Result<u32, i32> {
+    x.ok_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub fn lazy_error(x: Option<u32>, error: &mut u32) -> Result<u32, u32> {
+    x.ok_or_else(|| { *error = 7; 7u32 })
+}
+
+#[unsafe(no_mangle)]
+pub fn eager_error(x: Option<u32>, error: &mut u32) -> Result<u32, u32> {
+    x.ok_or({ *error = 7; 7u32 })
+}
+
+#[unsafe(no_mangle)]
+pub fn apply(x:Option<u32>, y:Option<u32>) -> Result<u32,()> {
+    Ok(x.ok_or(())? ^ y.ok_or(())?)
+}
+
+#[unsafe(no_mangle)]
+pub fn eager_unit(x:Option<u32>, y:&mut u32) {
+    x.map_or({*y = 1;}, |v| { *y = v; })
+}

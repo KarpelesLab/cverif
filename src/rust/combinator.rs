@@ -20,26 +20,40 @@ fn first_callback<'a>(args: &mut Cursor<'a>) -> Result<Cursor<'a>> {
 }
 
 impl<'a> Parser<'_, 'a> {
-    /// Save the boolean before evaluating the argument. For then_some,
-    /// the value itself is evaluated even when the boolean is false.
-    pub(super) fn bool_option(&mut self, test: Expr, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let loc = test.loc;
-        let (setup, test) = self.save("<condition>", test);
-        let mut captures = vec![];
-        let (eager, value) = if lazy {
+    /// An eager method argument must run, even for unit. Do not assign
+    /// a unit value to a temporary with storage.
+    fn eager_argument(&mut self, arg: Expr) -> (Expr, Expr) {
+        if arg.ty == VOID {
+            let unit = expr(arg.loc, VOID, EK::Const(0));
+            (arg, unit)
+        } else {
+            self.save("<argument>", arg)
+        }
+    }
+
+    /// The receiver has already been saved. Setup runs unconditionally,
+    /// while the closure body (or the saved argument) belongs in one arm.
+    fn value_or_call(&mut self, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<(Expr, Expr)> {
+        if lazy {
+            let mut captures = vec![];
+            let loc = args.loc();
             let call = self.callback(args, &mut captures)?;
-            (None, self.invoke(call, vec![], depth)?)
+            let setup = Self::capture_prefix(captures, expr(loc, VOID, EK::Const(0)))?;
+            Ok((setup, self.invoke(call, vec![], depth)?))
         } else {
             let arg = self.parse_expr(&mut args, 1, depth + 1)?;
             args.eat(",");
             args.done()?;
-            if arg.ty == VOID {
-                (Some(arg), expr(loc, VOID, EK::Const(0)))
-            } else {
-                let (init, value) = self.save("<then_some>", arg);
-                (Some(init), value)
-            }
-        };
+            Ok(self.eager_argument(arg))
+        }
+    }
+
+    /// Save the boolean before evaluating the argument. For then_some,
+    /// the value itself is evaluated even when the boolean is false.
+    pub(super) fn bool_option(&mut self, test: Expr, lazy: bool, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = test.loc;
+        let (setup, test) = self.save("<condition>", test);
+        let (init, value) = self.value_or_call(lazy, args, depth)?;
         let (some, none) = if infer::untyped(value.ty) {
             (
                 expr(loc, expr::INFER_OPTION, EK::Cast(Box::new(value))),
@@ -53,11 +67,25 @@ impl<'a> Parser<'_, 'a> {
             )
         };
         let result = self.branch(loc, test, some, none)?;
-        let result = match eager {
-            Some(init) => sequence(init, result),
-            None => Self::capture_prefix(captures, result)?,
+        Ok(sequence(setup, sequence(init, result)))
+    }
+
+    pub(super) fn option_result(&mut self, x: Expr, lazy: bool, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = x.loc;
+        let (save, value, present) = self.unpack(x)?;
+        let (init, error) = self.value_or_call(lazy, args, depth)?;
+        let (ok, err) = if infer::untyped(error.ty) {
+            // A surrounding Result annotation can supply the error width.
+            (
+                expr(loc, expr::INFER_RESULT, EK::Cast(Box::new(value))),
+                expr(loc, expr::INFER_RESULT, EK::BitNot(Box::new(error))),
+            )
+        } else {
+            let ty = tagged::result_type(self.prog, value.ty, error.ty)?;
+            (self.make_result(ty, value, false)?, self.make_result(ty, error, true)?)
         };
-        Ok(sequence(setup, result))
+        let choice = self.branch(loc, present, ok, err)?;
+        Ok(sequence(save, sequence(init, choice)))
     }
 
     pub(super) fn map_default(&mut self, x: Expr, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -96,10 +124,10 @@ impl<'a> Parser<'_, 'a> {
             // Even on success a default expression can mutate a capture
             // or panic. Save it before constructing the map closure.
             let (mapped, fallback) = self.unify(mapped, fallback, expr::INFER)?;
-            if self.prog.types.get(fallback.ty as usize).is_none() || fallback.ty == VOID {
+            if self.prog.types.get(fallback.ty as usize).is_none() {
                 return Err("expected a typed map_or default or result".into());
             }
-            let (init, default) = self.save("<map_or default>", fallback);
+            let (init, default) = self.eager_argument(fallback);
             let choice = self.branch(loc, test, mapped, default)?;
             sequence(init, Self::capture_prefix(setup, choice)?)
         };
