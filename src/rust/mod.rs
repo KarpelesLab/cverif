@@ -275,7 +275,11 @@ impl<'s> Tokens<'_, 's> {
         }
         let ty = if self.peek() == "[" {
             let mut array = self.group("[")?;
-            let elem = array.scalar_type(names, module)?;
+            let elem = if let Some(ty) = nonzero::optional(&mut array, prog, names, module, 0) {
+                ty
+            } else {
+                array.scalar_type(names, module)?
+            };
             if !prog.is_scalar(elem) && !wide::is_wide(prog, elem) {
                 return Err("expected scalar array elements".into());
             }
@@ -1025,8 +1029,13 @@ fn register_function(
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
     let mut int128_abi = false;
-    let nonzero_values = ty.params.iter().chain([&ty.ret]).any(|&t| nonzero::base(t).is_some());
-    let nonzero_option = ty.params.iter().chain([&ty.ret]).any(|&t| nonzero::niche(prog, t));
+    let mut nonzero_values = false;
+    let mut nonzero_option = false;
+    for &t in ty.params.iter().chain([&ty.ret]) {
+        let stored = nonzero::stored(prog, t);
+        nonzero_values |= nonzero::base(stored).is_some();
+        nonzero_option |= nonzero::niche(prog, stored);
+    }
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
     let mut bool_pair_abi = false;

@@ -10758,6 +10758,9 @@ fn verify_attempt(
             let data: Vec<_> = (0..size.div_ceil(4))
                 .map(|j| ctx.named_sym(&format!("copy_arg{i}.{j}"), 32))
                 .collect();
+            if crate::rust::nonzero::array(prog, ty) {
+                pre.extend(data.iter().map(|&word| ctx.tm.nonzero(word)));
+            }
             param_words.push(data.clone());
             copy_slots.push((struct_args.len(), size));
             struct_args.push((base, data));
@@ -10791,6 +10794,9 @@ fn verify_attempt(
                 }
             }
             words[0] = word;
+        }
+        if crate::rust::nonzero::array(prog, ty) {
+            pre.extend(words.iter().map(|&word| ctx.tm.nonzero(word)));
         }
         param_words.push(words.clone());
         if record(ty) {

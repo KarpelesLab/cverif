@@ -403,7 +403,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   `new`, `get`, `MIN` and `MAX`. A path such as `NonZero::<u32>::new`
   fixes the word type. Both `NonZero::new` and `NonZero::get` can also
   infer it from a typed argument. Type aliases, references and layout
-  queries can also name `Option` of these words. Under both native Rust
+  queries can also name `Option` of these words. Arrays and slices
+  preserve that distinction for every element, including when an
+  argument arrives as a private array copy. Under both native Rust
   and `extern "C"`, it assumes that bare arguments and values read through
   references are nonzero and checks that a bare result is nonzero. Each
   `Option` of these types uses one word. Zero means `None`, and every

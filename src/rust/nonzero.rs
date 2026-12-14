@@ -26,6 +26,20 @@ pub(super) fn niche(p: &Program, ty: TypeId) -> bool {
     option::payload(p, ty).and_then(base).is_some()
 }
 
+/// Include the element type of borrowed or by-value storage when
+/// reporting the layout assumptions used by a function.
+pub(super) fn stored(p: &Program, ty: TypeId) -> TypeId {
+    let ty = memory::slice_elem(p, ty).or_else(|| p.pointee(ty)).unwrap_or(ty);
+    memory::fixed(p, ty).map_or(ty, |(elem, _)| elem)
+}
+
+/// Restrict the contents of a by-value array at entry. A caller-owned
+/// copy lives in private memory, so a later load cannot introduce this
+/// precondition. An optional element must still admit zero.
+pub(crate) fn array(p: &Program, ty: TypeId) -> bool {
+    memory::fixed(p, ty).is_some_and(|(elem, _)| base(elem).is_some())
+}
+
 /// Close a known number of nested type arguments. The lexer joins two
 /// adjacent closers, as in Option<NonZero<u32>>. Keep shift operators in
 /// expressions untouched.

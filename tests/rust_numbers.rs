@@ -3488,3 +3488,97 @@ fn generic_nonzero_methods_respect_explicit_owners() {
         #[no_mangle] fn f(x:u32)->u32{NonZero::new(x)}"#;
     assert_ne!(check(&image, local).funcs[0].status, Status::Proved);
 }
+
+#[test]
+fn rustc_nonzero_arrays_and_slices() {
+    let src = r#"#![no_std]
+        use core::num::NonZeroU32 as N;
+        type O=Option<N>;
+        #[unsafe(no_mangle)] pub fn direct(x:&Option<N>)->bool{x.is_some()}
+        #[unsafe(no_mangle)] pub fn map(x:&Option<N>)->u32{x.map_or(0,N::get)}
+        #[unsafe(no_mangle)] pub fn deref(x:&Option<N>)->bool{(*x).is_some()}
+        #[unsafe(no_mangle)] pub fn opt_alias(x:&[O;2])->bool{x[1].is_some()}
+        #[unsafe(no_mangle)] pub fn opt(x:&[Option<N>;2])->bool{x[1].is_some()}
+        #[unsafe(no_mangle)] pub fn opt_slice(x:&[Option<N>])->bool{!x.is_empty()&&x[0].is_some()}
+        #[unsafe(no_mangle)] pub fn bare(x:&[N;2])->bool{x[1].get()!=0}
+        #[unsafe(no_mangle)] pub fn bare_value(x:[N;2])->bool{x[1].get()!=0}
+        #[unsafe(no_mangle)] pub fn bare_word(x:[N;1])->bool{x[0].get()!=0}
+        #[unsafe(no_mangle)] pub fn bare_slice(x:&[N])->bool{x.is_empty()||x[0].get()!=0}
+        #[unsafe(no_mangle)] pub fn opt_value(x:[O;2])->bool{x[1].is_some()}
+        #[unsafe(no_mangle)] pub fn opt_value_w(x:[O;1])->bool{x[0].is_some()}
+        #[unsafe(no_mangle)] pub fn fill(x:O)->[O;2]{[x;2]}
+        #[unsafe(no_mangle)] pub fn direct_fill(x:O)->[Option<N>;2]{[x;2]}
+        #[unsafe(no_mangle)] pub fn size()->usize{core::mem::size_of::<[Option<N>;3]>()}
+        #[unsafe(no_mangle)] pub fn opt_lookup(x:&[Option<N>])->u32{match x.first(){Some(v)=>v.map_or(0,N::get),None=>7}}
+        #[unsafe(no_mangle)] pub fn set(p:&mut [O;2],x:N){p[0]=Some(x);p[1]=None;}
+        #[unsafe(no_mangle)] pub fn changes(p:&mut [Option<N>;2])->O{let old=p[0];p[0]=p[1];old}
+        #[unsafe(no_mangle)] pub fn get_array(v:[Option<core::num::NonZero<u32>>;2])->u32{v[0].map_or(0,N::get)^v[1].map_or(0,N::get)}
+        #[unsafe(no_mangle)] pub fn all_bare(x:[N;2])->bool{x[0].get()!=0&&x[1].get()!=0}
+        #[unsafe(no_mangle)] pub extern "C" fn c_words(x:[N;2])->bool{x[0].get()!=0&&x[1].get()!=0}
+        #[unsafe(no_mangle)] pub extern "C" fn c_opt(x:[O;2])->bool{x[0].is_some()&&x[1].is_some()}
+        #[unsafe(no_mangle)] pub fn signed(x:[core::num::NonZeroI32;3])->bool{x[2].get()!=0}
+        #[unsafe(no_mangle)] pub fn leak(x:[Option<N>;2],p:&[u8;4])->u8{p[x[1].is_some()as usize]}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero-arrays", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let bare = f.assumes.iter().any(|a| a.contains("one nonzero word"));
+            let optional = f.assumes.iter().any(|a| a.contains("zero for None"));
+            match f.name.as_str() {
+                "size" => {}
+                "set" => assert!(bare && optional, "{f:?}"),
+                "bare" | "bare_slice" | "bare_value" | "bare_word" | "all_bare" | "c_words" | "signed" => {
+                    assert!(bare && !optional, "{f:?}")
+                }
+                _ => assert!(optional && !bare, "{f:?}"),
+            }
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("direct", "is_some", "is_none"),
+            ("map", "map_or(0", "map_or(1"),
+            ("opt", "x[1]", "x[0]"),
+            ("bare_value", "!=0", "==0"),
+            ("bare_word", "!=0", "==0"),
+            ("opt_value", "is_some()", "is_none()"),
+            ("opt_value_w", "is_some()", "is_none()"),
+            ("opt_slice", "is_some()", "is_none()"),
+            ("direct_fill", "[x;2]", "[None;2]"),
+            ("size", ";3]", ";4]"),
+            ("opt_lookup", "None=>7", "None=>8"),
+            ("changes", "p[0]=p[1];", ""),
+            ("set", "p[1]=None;", ""),
+            ("c_opt", "&&", "||"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+        let p = cverif::rust::parse_text("narr.rs", src).unwrap();
+        let mut opts = Options::default();
+        opts.only.push("leak".into());
+        opts.ct.funcs.push(("leak".into(), vec!["x".into()]));
+        let f = verify(&p, &image, &opts).funcs.remove(0);
+        assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn nonzero_array_inputs_only_exclude_zero_for_bare_elements() {
+    let one = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for abi in ["", "extern \"C\""] {
+        for n in [1, 2, 5] {
+            let run = |ty: &str, condition: &str| {
+                let src = format!(
+                    "use core::num::NonZeroU32 as N; #[no_mangle] {abi} fn f(x:[{ty};{n}])->bool{{x[{}]{condition}}}",
+                    n - 1
+                );
+                check(&one, &src).funcs.remove(0).status
+            };
+            assert_eq!(run("N", ".get()!=0"), Status::Proved);
+            assert!(matches!(run("Option<N>", ".is_some()"), Status::Mismatch(_)));
+            assert!(matches!(run("u32", "!=0"), Status::Mismatch(_)));
+        }
+    }
+}
