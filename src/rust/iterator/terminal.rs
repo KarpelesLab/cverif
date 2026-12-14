@@ -46,19 +46,84 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(in crate::rust) fn iterator_terminal(&mut self, value: Expr, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        self.reduce(c, depth, |parser, suffix, setup| {
+            parser.array_receiver(value, suffix, setup)
+        })
+    }
+
+    pub(in crate::rust) fn range_terminal(
+        &mut self,
+        range: Cursor<'a>,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        if c.peek() != "." || range::operator(range)?.is_none() {
+            return Ok(None);
+        }
+        self.check_memory_method("range iterator")?;
+        self.reduce(c, depth, |parser, suffix, setup| {
+            let (lo, ty, hi, end) = parser.range_source(range, setup)?.ok_or("expected a range")?;
+            end.done()?;
+            Ok((lo, Item::Range(ty), hi, suffix))
+        })
+        .map(Some)
+    }
+
+    fn reduce(
+        &mut self,
+        c: &mut Cursor<'a>,
+        depth: usize,
+        source: impl FnOnce(&mut Self, Cursor<'a>, &mut Vec<Stmt>) -> Result<(Expr, Item, Expr, Cursor<'a>)>,
+    ) -> Result<Expr> {
         if self.control.value_depth >= 24 {
             return Err("iterator expression nesting limit".into());
         }
         self.control.value_depth += 1;
         let start = self.scope.len();
         let mut setup = Vec::new();
-        let input = self.array_receiver(value, *c, &mut setup)?;
+        let input = source(self, *c, &mut setup)?;
         let (collection, suffix) = self.adapters(input, &mut setup, false)?;
         *c = suffix;
         let result = self.consume(collection, c, depth, &mut setup)?;
         self.scope.truncate(start);
         self.control.value_depth -= 1;
         Ok(self.control_value(setup, result))
+    }
+
+    /// The supported chains can skip items without running user code.
+    /// Select only inside the Some branch so an absent item never loads
+    /// memory or computes a reversed position past an empty range.
+    fn iter_lookup(
+        &mut self,
+        iter: Collection,
+        name: &str,
+        mut args: Cursor<'a>,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let loc = args.loc();
+        let n = if matches!(name, "nth" | "nth_back") {
+            let n = self.value_at(&mut args, Some(UINT), depth + 1)?;
+            args.eat(",");
+            self.iter_binding(setup, "<iterator lookup>", n)
+        } else {
+            expr(loc, UINT, EK::Const(0))
+        };
+        args.done()?;
+        let present = self.binary("<", n.clone(), iter.len())?;
+        let value = iter.element(self, iter.span.position(n), false)?;
+        if self.prog.types.get(value.ty as usize).is_none()
+            || !(self.prog.is_arith(value.ty) || memory::is_ref(self.prog, value.ty))
+        {
+            return Err("unsupported Rust iterator lookup item".into());
+        }
+        let empty = expr(loc, value.ty, EK::Const(0));
+        let value = expr(
+            loc,
+            value.ty,
+            EK::Cond(Box::new(present.clone()), Box::new(value), Box::new(empty)),
+        );
+        self.wrap_option(value, present)
     }
 
     fn consume(
@@ -87,19 +152,27 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             return Ok(iter.len());
         }
-        if name == "rfold" {
+        if matches!(name, "rfold" | "rposition" | "last" | "next_back" | "nth_back") {
             iter.span.reversed = !iter.span.reversed;
+        }
+        if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") {
+            return self.iter_lookup(iter, name, args, setup, depth);
         }
         let id = self.locals.len() as u32;
         let i = self.iter_binding(setup, "<iterator step>", expr(loc, UINT, EK::Const(0)));
         let test = self.binary("<", i.clone(), iter.len())?;
         let step = stmt::range_step(id, UINT, loc, false);
         let copy = matches!(name, "sum" | "product") && matches!(iter.item, Item::Reference);
-        let item = iter.element(self, iter.span.position(i), copy)?;
+        let item = iter.element(self, iter.span.position(i.clone()), copy)?;
         let (body, result) = match name {
             "sum" | "product" => {
                 args.done()?;
-                if !expr::integer(item.ty) || requested.is_some_and(|ty| ty != item.ty) {
+                let item = if let Some(ty) = requested {
+                    self.resolve(item, ty)?
+                } else {
+                    item
+                };
+                if !expr::integer(item.ty) {
                     return Err("unsupported Rust iterator reduction type".into());
                 }
                 let product = name == "product";
@@ -119,6 +192,28 @@ impl<'a> Parser<'_, 'a> {
                 let next = self.invoke(call, vec![acc.clone(), item], depth)?;
                 let next = self.resolve(next, acc.ty)?;
                 (SK::Expr(assign(&acc, next)), acc)
+            }
+            "position" | "rposition" => {
+                let found = self.iter_binding(setup, "<found>", expr(loc, BOOL, EK::Const(0)));
+                let pos = self.iter_binding(setup, "<position>", expr(loc, UINT, EK::Const(0)));
+                let call = self.iter_closure(args, setup)?;
+                let cond = self.invoke(call, vec![item], depth)?;
+                let cond = self.resolve(cond, BOOL)?;
+                // The returned position is in the original traversal order,
+                // even when rposition starts searching at the back.
+                let ordinal = if name == "rposition" {
+                    let last = offset(iter.len(), BinOp::Sub, expr(loc, UINT, EK::Const(1)));
+                    offset(last, BinOp::Sub, i)
+                } else {
+                    i
+                };
+                let yes = expr(loc, BOOL, EK::Const(1));
+                let body = stmt(SK::Block(vec![
+                    stmt(SK::Expr(assign(&found, yes))),
+                    stmt(SK::Expr(assign(&pos, ordinal))),
+                    stmt(SK::Break),
+                ]));
+                (SK::If(cond, Box::new(body), None), self.wrap_option(pos, found)?)
             }
             "any" | "all" => {
                 let all = name == "all";

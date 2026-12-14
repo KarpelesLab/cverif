@@ -65,3 +65,70 @@ pub fn local_predicate(a: &[u32; 4], mask: u32) -> bool {
 pub fn sum_in_expr(a: &[u32; 3]) -> u32 {
     7u32.wrapping_add(a.iter().sum())
 }
+
+#[unsafe(no_mangle)]
+pub fn lookup_nth(a: &[u32; 4], n: usize) -> u32 {
+    a.iter().nth(n).copied().unwrap_or(13)
+}
+
+#[unsafe(no_mangle)]
+pub fn lookup_tail(a: &[u32; 5], n: usize) -> u32 {
+    a.iter().copied().nth_back(n).unwrap_or(17)
+}
+
+#[unsafe(no_mangle)]
+pub fn select_next(a: &mut [u32; 4], v: u32) {
+    if let Some(dst) = a.iter_mut().skip(1).next() {
+        *dst = v ^ 19;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn select_back(a: &[u32]) -> u32 {
+    a.iter().next_back().copied().unwrap_or(23)
+}
+
+#[unsafe(no_mangle)]
+pub fn last_byte(a: &str) -> u32 {
+    a.bytes().last().unwrap_or(27) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn find_first(a: &[u32; 4], x: u32) -> usize {
+    a.iter().position(|&v| v == x).unwrap_or(31)
+}
+
+#[unsafe(no_mangle)]
+pub fn find_last(a: &[u32; 4], x: u32) -> usize {
+    a.iter().copied().rposition(|v| v == x).unwrap_or(35)
+}
+
+#[unsafe(no_mangle)]
+pub fn find_transformed(a: &[u32; 5], x: u32) -> usize {
+    a.iter().rev().skip(1).rposition(|&v| v < x).unwrap_or(39)
+}
+
+#[unsafe(no_mangle)]
+pub fn range_count(n: u32) -> usize {
+    (3u32..n).step_by(2).count()
+}
+
+#[unsafe(no_mangle)]
+pub fn range_fold(x: u32) -> u32 {
+    (1u32..5).rev().fold(x, |v, n| v.rotate_left(3) ^ n)
+}
+
+#[unsafe(no_mangle)]
+pub fn range_sum() -> u32 {
+    (2..6).sum::<u32>()
+}
+
+#[unsafe(no_mangle)]
+pub fn range_last(x: i32) -> i32 {
+    (-7i32..x).last().unwrap_or(42)
+}
+
+#[unsafe(no_mangle)]
+pub fn range_position(x: u32) -> usize {
+    (1u32..5).position(|v| v == x).unwrap_or(8)
+}

@@ -6,7 +6,7 @@ use crate::rust::expr::{INFER, cast};
 
 /// A range operator inside another expression, for example a slice
 /// subscript, does not introduce a range iterator.
-fn operator(mut src: Cursor<'_>) -> Result<Option<bool>> {
+pub(super) fn operator(mut src: Cursor<'_>) -> Result<Option<bool>> {
     while !src.t.is_empty() {
         match src.peek() {
             "(" | "[" | "{" => {

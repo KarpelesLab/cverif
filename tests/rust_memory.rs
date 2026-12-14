@@ -1113,6 +1113,19 @@ fn thumb_iterator_consumers() {
             ("visit_items", "*word ^= mask", "*word ^= !mask"),
             ("local_predicate", "(word & mask) == 1", "(word & mask) == 2"),
             ("sum_in_expr", "7u32.wrapping_add", "8u32.wrapping_add"),
+            ("range_count", "(3u32..n)", "(4u32..n)"),
+            ("range_fold", "(1u32..5).rev()", "(1u32..4).rev()"),
+            ("range_sum", "(2..6)", "(2..5)"),
+            ("range_last", "(-7i32..x)", "(-6i32..x)"),
+            ("range_position", "(1u32..5).position", "(1u32..4).position"),
+            ("lookup_nth", "nth(n).copied()", "nth_back(n).copied()"),
+            ("lookup_tail", "nth_back(n).unwrap_or(17)", "nth(n).unwrap_or(17)"),
+            ("select_next", "iter_mut().skip(1).next()", "iter_mut().skip(2).next()"),
+            ("select_back", "next_back().copied()", "next().copied()"),
+            ("last_byte", "bytes().last()", "bytes().next()"),
+            ("find_first", "iter().position(", "iter().rposition("),
+            ("find_last", "copied().rposition(", "copied().position("),
+            ("find_transformed", "skip(1).rposition(", "skip(1).position("),
         ],
     );
 }
@@ -1173,4 +1186,39 @@ fn reduction_overflow_follows_the_rust_profile() {
             r.funcs[0].status
         );
     }
+}
+
+#[test]
+fn iterator_lookups_do_not_read_absent_items() {
+    let code = &[1, 0x20, 0x70, 0x47];
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f(a:&[u32])->usize {
+            let mut n = 0usize;
+            let hit = a.iter().take(0).nth_back(bump(&mut n));
+            if hit.is_some() { return 7; }
+            n
+        }
+    "#;
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(
+        raw(&src.replace("bump(&mut n)", "0"), code),
+        Status::Mismatch(_)
+    ));
+    let src = "#[no_mangle] fn f(a:&[u32])->u32 { a.iter().nth(usize::MAX).copied().unwrap_or(1) }";
+    assert_eq!(raw(src, code), Status::Proved);
+    let panic = src.replace("unwrap_or(1)", "unwrap()");
+    assert!(matches!(raw(&panic, code), Status::Unsupported(_)));
+    let seek = "#[no_mangle] fn f(a:&[u32;2])->usize { a.iter().skip(2).position(|&x| x == 3).unwrap_or(1) }";
+    assert_eq!(raw(seek, code), Status::Proved);
+}
+
+#[test]
+fn consuming_range_checks() {
+    let code = &[14, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] fn f()->u32 { (2..=5).sum::<u32>() }";
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace("..=", ".."), code), Status::Mismatch(_)));
+    let src = "#[no_mangle] fn f()->u32 { (0u32..=u32::MAX).count() as u32 }";
+    assert!(matches!(raw(src, code), Status::Unsupported(_)));
 }

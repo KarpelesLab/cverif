@@ -725,6 +725,9 @@ impl<'a> Parser<'_, 'a> {
             }
             "(" => {
                 let mut inner = c.group("(")?;
+                if let Some(value) = self.range_terminal(inner, c, depth)? {
+                    return Ok(value);
+                }
                 let x = self.parse_expr(&mut inner, 1, depth + 1)?;
                 if inner.eat(",") {
                     let mut items = vec![x];
