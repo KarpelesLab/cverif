@@ -192,7 +192,7 @@ impl Names {
     /// A leading core path may be relative to the current module in our
     /// resolver. Only strip such a prefix when it is a known local module.
     /// Never recognize an arbitrary external path by its suffix.
-    fn core_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(super) fn core_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.core_shadowed {
             return None;
         }

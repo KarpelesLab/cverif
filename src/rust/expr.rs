@@ -729,7 +729,7 @@ impl<'a> Parser<'_, 'a> {
                     };
                     return Ok(expr(loc, ty, EK::Const(n)));
                 }
-                if c.peek() != "::"
+                if !matches!(c.peek(), "::" | "!")
                     && let Some(&id) = self
                         .scope
                         .iter()
@@ -783,6 +783,9 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "!" && macros::is_standard(&name) {
+                    return self.standard_macro(&name, &path, c, depth);
+                }
                 if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                     return self.generic_call(loc, &path, c, depth);
                 }

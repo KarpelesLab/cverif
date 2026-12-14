@@ -170,6 +170,15 @@ fn rustc_item_and_expression_macros() {
         macro_rules! sum { ($base:expr $(, $arg:expr)* $(,)?) => { $base $( + $arg )* } }
         #[unsafe(no_mangle)] pub extern "C" fn sixth(x:u32)->u32 { sum!(x, 10, 20, 30,) }
         #[unsafe(no_mangle)] pub extern "C" fn seventh(x:u32)->u32 { sum!(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn checked(x:u32)->u32 {
+            assert!(x & 7 < 8, "invalid value {x}");
+            assert_eq!(x.wrapping_sub(x), 0);
+            if x != 0 { assert_ne!(x, 0); }
+            if matches!(x, 2..=5 | 9) { 42 } else { 7 }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn next_possible(x:u32)->u32 {
+            matches!(x.checked_add(1), Some(n) if n > x) as u32
+        }
 
         macro_rules! child {
             ($name:ident) => {
@@ -255,6 +264,8 @@ fn rustc_item_and_expression_macros() {
         "fifth",
         "sixth",
         "seventh",
+        "checked",
+        "next_possible",
         "from_before",
         "from_after",
         "from_leaf",
@@ -270,6 +281,7 @@ fn rustc_item_and_expression_macros() {
         &path,
         src.replace("rotate_right(1)", "rotate_right(2)")
             .replace("fifth => 12", "fifth => 13")
+            .replace("2..=5 | 9", "2..=5 | 10")
             .replace("wrapping_add(14)", "wrapping_add(99)"),
     )
     .unwrap();
@@ -281,10 +293,136 @@ fn rustc_item_and_expression_macros() {
             "{stdout}"
         );
     }
-    for name in ["first", "fifth", "from_before"] {
+    for name in ["first", "fifth", "from_before", "checked"] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
             "{stdout}"
         );
     }
+}
+
+#[test]
+fn assertions_must_hold_on_every_reaching_path() {
+    let identity = &[0x70, 0x47];
+    let function = |body: &str| {
+        format!(
+            r#"
+        macro_rules! zero {{ () => {{ 0u32 }} }}
+        #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{ {body} x }}
+    "#
+        )
+    };
+    let checked = function(
+        r#"
+        if x != zero!() { assert_ne!(x, 0, "bad value {}", 10 / x); }
+        core::assert_eq!(x.wrapping_sub(x), zero!(),);
+        assert!(matches!(x, 0..=10 | 11..,));
+        assert!(x == x, "never evaluated {}", 1u32 / x);
+    "#,
+    );
+    assert_eq!(status(&checked, identity), Status::Proved);
+    for check in [
+        "assert!(false);",
+        "assert!(x < 10);",
+        "assert_eq!(x, 1);",
+        "assert_ne!(x, 7);",
+    ] {
+        let result = status(&function(check), identity);
+        assert!(
+            matches!(&result, Status::Unsupported(why) if why.contains("assertion may panic")),
+            "{check}: {result:?}"
+        );
+    }
+    let src = r#"
+        #[no_mangle] pub extern "C" fn f(mut x:u32)->u32 {
+            assert_eq!({ x = x.wrapping_add(1); x }, x);
+            x
+        }
+    "#;
+    assert_eq!(status(src, &[1, 0x30, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(status(src, identity), Status::Mismatch(_)));
+}
+
+#[test]
+fn debug_assertions_need_the_build_flag_and_skip_disabled_operands() {
+    let src = r#"
+        #[no_mangle] pub extern "C" fn f(mut x:u32)->u32 {
+            debug_assert_eq!({ x = x.wrapping_add(1); x }, x);
+            debug_assert_ne!(x, x.wrapping_add(1));
+            debug_assert!(x == x);
+            x
+        }
+    "#;
+    let check = |src: &str, opts: &c::Options, add: bool| {
+        let p = c::parse_text("app.rs", src, opts).unwrap();
+        let bytes: &[u8] = if add { &[1, 0x30, 0x70, 0x47] } else { &[0x70, 0x47] };
+        let image = Image::from_raw(bytes, 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let mut opts = c::Options::default();
+    assert!(matches!(check(src, &opts, false), Status::Unsupported(why) if why.contains("debug_assertions")));
+    opts.rust.complete = true;
+    assert_eq!(check(src, &opts, false), Status::Proved);
+    assert!(matches!(check(src, &opts, true), Status::Mismatch(_)));
+    let constrained = r#"
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 {
+            let high = 0xffff_ffff;
+            debug_assert_eq!(high, u32::MAX);
+            x.wrapping_add((high >> 31) as u32)
+        }
+    "#;
+    assert_eq!(check(constrained, &opts, true), Status::Proved);
+    let may_fail = src.replace("debug_assert!(x == x)", "debug_assert!(false)");
+    assert_eq!(check(&may_fail, &opts, false), Status::Proved);
+    opts.rust.add_cfg("debug_assertions").unwrap();
+    assert_eq!(check(src, &opts, true), Status::Proved);
+    assert!(matches!(check(&may_fail, &opts, true), Status::Unsupported(why) if why.contains("assertion may panic")));
+}
+
+#[test]
+fn matches_evaluates_once_and_guards_are_conditional() {
+    let src = r#"
+        #[no_mangle] pub extern "C" fn f(mut x:u32)->u32 {
+            assert!(matches!({ x = x.wrapping_add(1); x }, _));
+            assert!(matches!(x, 0) || matches!(x, n @ 1.. if n / n == 1));
+            if x < u32::MAX {
+                assert!(core::matches!(x.checked_add(1), Some(v) if v > x,));
+            } else {
+                assert!(matches!(x.checked_add(1), None));
+            }
+            x
+        }
+    "#;
+    assert_eq!(status(src, &[1, 0x30, 0x70, 0x47]), Status::Proved);
+    let changed = src.replace("v > x", "v < x");
+    assert!(matches!(
+        status(&changed, &[1, 0x30, 0x70, 0x47]),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn standard_macro_names_can_be_shadowed() {
+    let f = "#[no_mangle] pub fn f(x:u32)->u32 { assert!(true); x }";
+    for prefix in [
+        "use external::assert;",
+        "use external::other as assert;",
+        "macro_rules! assert { ($a:pat) => { 1 } }",
+    ] {
+        assert!(
+            matches!(status(&format!("{prefix} {f}"), &[0x70, 0x47]), Status::Unsupported(_)),
+            "{prefix}"
+        );
+    }
+    let f = "#[no_mangle] pub fn f(x:u32)->u32 { matches!(x, _) as u32 }";
+    let shadow = "macro_rules! matches { ($x:expr, _) => { false } }";
+    assert_eq!(status(&format!("{shadow} {f}"), &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(
+        status(&format!("use other::matches; {f}"), &[1, 0x20, 0x70, 0x47]),
+        Status::Unsupported(_)
+    ));
+    assert!(matches!(
+        status(&f.replace("matches!", "other::matches!"), &[1, 0x20, 0x70, 0x47]),
+        Status::Unsupported(_)
+    ));
 }

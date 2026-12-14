@@ -161,6 +161,13 @@ hygiene remain partial. Unsupported expansions can leave an expression
 unreadable or prevent reading the module. The `cfg!` macro uses the same
 build predicates as `#[cfg]`. Procedural macros are outside this model.
 
+`matches!` uses the same patterns and guards as `match` and evaluates its
+input once. For `assert!`, `assert_eq!` and `assert_ne!`, cverif must prove
+the condition on every path reaching the assertion. A possible panic leaves
+the function unsupported. Debug variants require a known `debug_assertions`
+setting from Cargo or the supplied cfg flags. When disabled, their arguments
+can still constrain inferred types but have no runtime effects.
+
 ## Function names and calling conventions
 
 - `#[no_mangle]` and `#[unsafe(no_mangle)]` use the function name. For

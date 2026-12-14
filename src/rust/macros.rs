@@ -6,7 +6,12 @@
 //! which the parser then reports as unsupported. Failure to expand an item
 //! is a crate error, since the item could introduce a shadowing definition.
 
+mod builtin;
 mod rules;
+
+pub(super) fn is_standard(path: &str) -> bool {
+    builtin::standard(path.rsplit("::").next().unwrap())
+}
 
 use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, modules};
 use std::{collections::HashMap, sync::Arc};
@@ -52,9 +57,10 @@ pub(super) fn expand<'s>(
     defs: Scope<'s>,
 ) -> Result<Expansion<'s>> {
     if defs.is_empty()
-        && !tokens
-            .windows(2)
-            .any(|t| t[0].text == "macro_use" || matches!(t[0].text, "macro_rules" | "cfg") && t[1].text == "!")
+        && !tokens.windows(2).any(|t| {
+            t[0].text == "macro_use"
+                || (matches!(t[0].text, "macro_rules" | "cfg") || builtin::standard(t[0].text)) && t[1].text == "!"
+        })
     {
         return Ok(Expansion {
             tokens,
@@ -258,6 +264,10 @@ impl<'s> Expander<'_, 's> {
                         text: "<unexpanded>",
                         ..start[0].clone()
                     });
+                } else if builtin::standard(name) {
+                    out.extend_from_slice(&start[..3]);
+                    self.standard_args(name, args, line, out, depth + 1)?;
+                    out.push(start[args.t.len() + 3].clone());
                 } else {
                     out.extend_from_slice(&start[..start.len() - src.t.len()]);
                 }

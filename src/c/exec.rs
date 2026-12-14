@@ -9156,6 +9156,13 @@ impl<'a> CExec<'a> {
                     }
                     return Ok(value);
                 }
+                if method == "assert" && vals.len() == 1 {
+                    let holds = ctx.tm.nonzero(vals[0].0);
+                    if !ctx.implied(holds) {
+                        return Err(Stop::Unsupported("Rust assertion may panic".into()));
+                    }
+                    return Ok(void);
+                }
                 if method == "unwrap" && vals.len() == 2 {
                     let present = ctx.tm.nonzero(vals[1].0);
                     if !ctx.implied(present) {
