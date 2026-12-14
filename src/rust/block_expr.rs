@@ -9,7 +9,8 @@ use super::*;
 pub(super) struct Control {
     pub value_depth: usize,
     pub target: Option<loops::Target>,
-    pub in_closure: bool,
+    pub closure: Option<closure::Exit>,
+    pub labels: usize,
     pub atomic: bool,
     pub pending: Vec<(u32, StmtExpr)>,
 }
@@ -74,7 +75,7 @@ fn needs_control(stmt: &Stmt) -> bool {
 /// its postfix operators) to the expression parser.
 fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
     match scan.peek() {
-        "while" | "for" => return Ok(true),
+        "while" | "for" | "return" | "break" | "continue" => return Ok(true),
         "if" | "loop" | "unsafe" | "{" => {}
         _ => return Ok(false),
     }

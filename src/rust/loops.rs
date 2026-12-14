@@ -28,13 +28,7 @@ impl<'a> Parser<'_, 'a> {
         let body = self.block(body, false, depth + 1)?;
         let target = std::mem::replace(&mut self.control.target, outer);
         self.control.value_depth -= 1;
-        let result = if let Some(Target::Value(id)) = target {
-            let ty = self.locals[id as usize].ty;
-            let slot = expr(loc, ty, EK::Local(id));
-            Some(expr(loc, ty, EK::Load(Box::new(slot))))
-        } else {
-            None
-        };
+        let result = target.unwrap().read(self, loc);
         let cond = expr(loc, BOOL, EK::Const(1));
         let stmt = Stmt {
             loc,
@@ -53,40 +47,61 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(SK::Break);
         }
-        let mut value = self.parse_expr(c, 1, 0)?;
+        let value = self.parse_expr(c, 1, 0)?;
         if !c.t.is_empty() {
             c.expect(";")?;
         }
-        let var = match self.control.target {
-            Some(Target::Pending) => {
-                if value.ty == VOID || (!infer::untyped(value.ty) && self.prog.types.get(value.ty as usize).is_none()) {
-                    return Err("unresolved Rust loop result".into());
+        let mut target = self.control.target.take().ok_or("unexpected Rust break value")?;
+        let init = target.write(self, value)?;
+        self.control.target = Some(target);
+        Ok(SK::Block(vec![Stmt { loc, kind: init }, Stmt { loc, kind: SK::Break }]))
+    }
+}
+
+// Loop breaks and closure returns may reach the same destination
+// from different branches. Assign the selected value before jumping.
+impl Target {
+    pub(super) fn read(&self, p: &Parser<'_, '_>, loc: Loc) -> Option<Expr> {
+        let Self::Value(id) = *self else { return None };
+        let ty = p.locals[id as usize].ty;
+        let slot = expr(loc, ty, EK::Local(id));
+        Some(expr(loc, ty, EK::Load(Box::new(slot))))
+    }
+
+    pub(super) fn write(&mut self, p: &mut Parser<'_, '_>, mut value: Expr) -> Result<SK> {
+        if value.ty == VOID && !matches!(self, Self::Value(_)) {
+            *self = Self::Unit;
+            return Ok(SK::Expr(value));
+        }
+        let var = match *self {
+            Self::Pending => {
+                if !infer::untyped(value.ty) && p.prog.types.get(value.ty as usize).is_none() {
+                    return Err("unresolved Rust exit value".into());
                 }
-                let id = self.locals.len() as u32;
-                self.locals.push(Local {
-                    name: "<loop result>".into(),
+                let id = p.locals.len() as u32;
+                p.locals.push(Local {
+                    name: "<exit value>".into(),
                     ty: value.ty,
                 });
-                self.control.target = Some(Target::Value(id));
+                *self = Self::Value(id);
                 id
             }
-            Some(Target::Value(id)) => {
-                let ty = self.locals[id as usize].ty;
+            Self::Value(id) => {
+                let ty = p.locals[id as usize].ty;
                 if infer::untyped(ty) {
-                    let mut local = expr(loc, ty, EK::Local(id));
-                    self.constrain(&mut local, value.ty)?;
+                    let mut local = expr(value.loc, ty, EK::Local(id));
+                    p.constrain(&mut local, value.ty)?;
                 } else {
-                    value = self.resolve(value, ty)?;
+                    value = p.resolve(value, ty)?;
                 }
                 id
             }
-            _ => return Err("unexpected Rust break value".into()),
+            Self::Unit => return Err("unexpected Rust exit value".into()),
         };
-        let init = SK::Init {
+        Ok(SK::Init {
             var,
             zero: false,
             items: vec![(0, value)],
-        };
-        Ok(SK::Block(vec![Stmt { loc, kind: init }, Stmt { loc, kind: SK::Break }]))
+        })
     }
 }

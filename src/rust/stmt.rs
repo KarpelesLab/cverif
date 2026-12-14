@@ -253,6 +253,19 @@ impl<'a> Parser<'_, 'a> {
         Ok(SK::Block(stmts))
     }
 
+    pub(super) fn local_type(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+        if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
+            self.option_annotation(c)
+        } else if c.peek() == "(" && c.t.get(1).is_some_and(|t| t.text == ")") {
+            c.group("(")?;
+            Ok(VOID)
+        } else if c.peek() == "(" || c.peek() == "Result" && self.option_prelude("Result") {
+            tagged::signature_type(c, self.prog, self.names, self.module, false)
+        } else {
+            c.ty(self.prog, self.names, self.module)
+        }
+    }
+
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         if c.eat(";") {
             return Ok(SK::Empty);
@@ -276,17 +289,7 @@ impl<'a> Parser<'_, 'a> {
             }
             c.eat("mut");
             let name = c.ident()?;
-            let ty = if c.eat(":") {
-                Some(if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
-                    self.option_annotation(c)?
-                } else if c.peek() == "(" || c.peek() == "Result" && self.option_prelude("Result") {
-                    tagged::signature_type(c, self.prog, self.names, self.module, false)?
-                } else {
-                    c.ty(self.prog, self.names, self.module)?
-                })
-            } else {
-                None
-            };
+            let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
             if let Some(ty @ (UINT | INT)) = ty
                 && c.eat(";")
             {
@@ -325,21 +328,22 @@ impl<'a> Parser<'_, 'a> {
             return self.for_loop(c, depth);
         }
         if c.eat("return") {
-            if self.control.in_closure {
-                return Err("unsupported explicit Rust closure return".into());
-            }
+            let loc = c.loc();
+            let expected = self.return_type();
             let x = if c.t.is_empty() || c.peek() == ";" {
-                if self.ret != VOID {
+                if expected.is_some_and(|ty| ty != VOID) {
                     return Err("missing Rust return value".into());
                 }
                 None
+            } else if let Some(ty) = expected {
+                Some(self.value(c, Some(ty))?)
             } else {
-                Some(self.value(c, Some(self.ret))?)
+                Some(self.parse_expr(c, 1, 0)?)
             };
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
-            return Ok(SK::Return(x));
+            return self.return_to_caller(loc, x);
         }
         if c.peek() == "if" {
             let mut arms = Vec::new();

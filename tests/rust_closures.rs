@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 15);
+    rust_source::check_fixture("rust_closures", 21);
 }
 
 fn check(body: &str) -> Status {
@@ -64,4 +64,18 @@ fn reference_patterns_copy_the_pointed_to_value() {
     let body = "let read = |&v| v; read(&x)";
     assert_eq!(check(body), Status::Proved);
     assert!(matches!(check(&body.replace("| v;", "| v^1;")), Status::Mismatch(_)));
+}
+
+#[test]
+fn early_exit_returns_to_the_closure_caller() {
+    let body = "let f = || { if x == 3 { return 4; } x }; let y = f(); if x == 3 { y - 1 } else { y }";
+    assert_eq!(check(body), Status::Proved);
+    assert!(matches!(
+        check(&body.replace("return 4", "return 5")),
+        Status::Mismatch(_)
+    ));
+    let body = "let f = || -> Option<u32> { Some(x.checked_add(1)? - 1) }; f().unwrap_or(u32::MAX)";
+    assert_eq!(check(body), Status::Proved);
+    assert!(matches!(check(&body.replace("u32::MAX", "0")), Status::Mismatch(_)));
+    assert_eq!(check("let f = || { return x; }; f()"), Status::Proved);
 }

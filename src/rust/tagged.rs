@@ -89,19 +89,20 @@ impl Parser<'_, '_> {
     /// Evaluate the operand once, and leave the surrounding function on
     /// its failure path. Closures have a different return destination.
     pub(super) fn propagate(&mut self, value: Expr) -> Result<Expr> {
-        if self.control.in_closure || self.generics.is_none() {
+        if self.generics.is_none() {
             return Err("unsupported Rust ? return destination".into());
         }
+        let ret = self.return_type().ok_or("Rust ? needs a closure result type")?;
         let loc = value.loc;
         let ty = value.ty;
         let (save, payload, flag) = self.unpack(value)?;
         let (failure, missing) = if let Some(&(_, err)) = self.prog.rust_results.get(&ty) {
-            if !self.prog.rust_results.get(&self.ret).is_some_and(|&(_, to)| to == err) {
+            if !self.prog.rust_results.get(&ret).is_some_and(|&(_, to)| to == err) {
                 return Err("Rust ? requires a supported error conversion".into());
             }
-            (self.make_result(self.ret, cast(payload.clone(), err), true)?, flag)
+            (self.make_result(ret, cast(payload.clone(), err), true)?, flag)
         } else {
-            let inner = option::payload(self.prog, self.ret).ok_or("expected an Option return type for ?")?;
+            let inner = option::payload(self.prog, ret).ok_or("expected an Option return type for ?")?;
             (
                 self.make_option(loc, inner, None)?,
                 Self::boolean(loc, EK::LogNot(Box::new(flag))),
@@ -109,7 +110,7 @@ impl Parser<'_, '_> {
         };
         let exit = Stmt {
             loc,
-            kind: SK::Return(Some(failure)),
+            kind: self.return_to_caller(loc, Some(failure))?,
         };
         let stmts = vec![
             Stmt {

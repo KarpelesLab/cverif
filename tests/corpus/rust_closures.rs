@@ -111,3 +111,62 @@ pub fn pattern(x:&u32, b:u32) -> u32 {
 pub fn selected(x:&[u32], b:u32) -> u32 {
     x.get(1).map(|&v| v ^ b).unwrap_or(b)
 }
+
+#[unsafe(no_mangle)]
+pub fn early(x:u32, y:u32) -> u32 {
+    let f = |n:u32| {
+        if n == 0 { return 13; }
+        x / n
+    };
+    f(y) ^ f(x)
+}
+
+#[unsafe(no_mangle)]
+pub fn inner_exit(x:u32) -> u32 {
+    let outer = |a:u32| {
+        let inner = |b:u32| {
+            if b == 0 { return a; }
+            b ^ 3
+        };
+        if a == 4 { return 1; }
+        inner(a) ^ 8
+    };
+    outer(x).wrapping_add(9)
+}
+
+#[unsafe(no_mangle)]
+pub fn option_exit(x:u32) -> u32 {
+    let f = |v:u32| -> Option<u32> {
+        let n = v.checked_add(2)?;
+        if n > 120 { return None; }
+        Some(n.rotate_left(3))
+    };
+    f(x).unwrap_or(7)
+}
+
+#[unsafe(no_mangle)]
+pub fn result_exit(x:Result<u32,i32>) -> u32 {
+    let f = || -> Result<u32,i32> { Ok(x? ^ 17) };
+    match f() { Ok(v) => v, Err(e) => e as u32 ^ 1 }
+}
+
+#[unsafe(no_mangle)]
+pub fn from_loop(x:u32) -> u32 {
+    let f = |a:u32| {
+        for i in 0..4u32 {
+            if (a & (1 << i)) != 0 { return i; }
+        }
+        4
+    };
+    x ^ f(x)
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_exit(mut x:u32) -> u32 {
+    let mut f = || {
+        if x == 3 { return; }
+        x ^= 11;
+    };
+    f();
+    x
+}

@@ -378,6 +378,9 @@ requirements.
   short-circuited operand. General error conversions are unsupported.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across calls.
+  Parameters can copy a borrowed scalar with a pattern such as `|&v|`.
+  Explicit returns in a closure leave only that invocation. Use a return
+  annotation such as `|| -> Option<u32> { Some(input?) }` for `?`.
   The verifier models lazy callbacks for `Option::map`,
   `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`. Escaping
   closures and the layout of a closure environment remain unsupported.

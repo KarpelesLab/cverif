@@ -25,7 +25,31 @@ pub(super) fn starts(c: Cursor<'_>) -> bool {
     matches!(c.peek(), "|" | "||" | "move")
 }
 
+pub(super) struct Exit {
+    expected: Option<TypeId>,
+    target: loops::Target,
+    label: Arc<str>,
+}
+
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn return_type(&self) -> Option<TypeId> {
+        match &self.control.closure {
+            Some(exit) => exit.expected,
+            None => Some(self.ret),
+        }
+    }
+
+    pub(super) fn return_to_caller(&mut self, loc: Loc, value: Option<Expr>) -> Result<SK> {
+        let Some(mut exit) = self.control.closure.take() else {
+            return Ok(SK::Return(value));
+        };
+        let value = value.unwrap_or_else(|| expr(loc, VOID, EK::Const(0)));
+        let store = exit.target.write(self, value)?;
+        let jump = SK::Goto(exit.label.clone());
+        self.control.closure = Some(exit);
+        Ok(SK::Block(vec![Stmt { loc, kind: store }, Stmt { loc, kind: jump }]))
+    }
+
     pub(super) fn closure(&mut self, mut c: Cursor<'a>) -> Result<Closure<'a>> {
         let mut params = vec![];
         if !c.eat("||") {
@@ -35,7 +59,7 @@ impl<'a> Parser<'_, 'a> {
                 c.eat("mut");
                 let name = c.ident()?;
                 let ty = if c.eat(":") {
-                    Some(c.ty(self.prog, self.names, self.module)?)
+                    Some(self.local_type(&mut c)?)
                 } else {
                     None
                 };
@@ -47,7 +71,7 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         let ret = if c.eat("->") {
-            Some(c.ty(self.prog, self.names, self.module)?)
+            Some(self.local_type(&mut c)?)
         } else {
             None
         };
@@ -158,15 +182,43 @@ impl<'a> Parser<'_, 'a> {
         let previous = std::mem::replace(&mut self.scope, nested);
         let mut body = call.body;
         let outer = self.control.target.take();
-        let was_closure = std::mem::replace(&mut self.control.in_closure, true);
+        self.control.labels += 1;
+        let outer_exit = self.control.closure.replace(Exit {
+            expected: call.ret,
+            target: loops::Target::Pending,
+            label: format!("<closure {}>", self.control.labels).into(),
+        });
         let parsed = self.parse_expr(&mut body, 1, depth + 1);
-        self.control.in_closure = was_closure;
+        let mut exit = std::mem::replace(&mut self.control.closure, outer_exit).unwrap();
         self.control.target = outer;
         self.scope = previous;
         let mut result = parsed?;
         body.done()?;
-        if let Some(ty) = call.ret {
+        let loc = result.loc;
+        if result.ty != VOID
+            && let Some(ty) = call.ret
+        {
             result = self.resolve(result, ty)?;
+        }
+        if !matches!(exit.target, loops::Target::Pending) {
+            // The tail also reaches this invocation's label. A unit tail
+            // after an unconditional return has no value to store.
+            let store = if result.ty == VOID {
+                SK::Expr(result)
+            } else {
+                exit.target.write(self, result)?
+            };
+            let label = SK::Label(exit.label);
+            let read = exit
+                .target
+                .read(self, loc)
+                .unwrap_or_else(|| expr(loc, VOID, EK::Const(0)));
+            result = self.control_value(vec![Stmt { loc, kind: store }, Stmt { loc, kind: label }], read);
+        }
+        if let Some(ty) = call.ret
+            && ty != result.ty
+        {
+            return Err("incompatible Rust closure result".into());
         }
         for save in before.into_iter().rev() {
             result = sequence(save, result);
