@@ -44,6 +44,13 @@ address down to place a local aligned on 16 to 64 bytes (`bic rN, rN, #15`,
 for each value the stack pointer's bits above bit 2 can have up to that
 alignment; it is proved if every case is.
 
+When a call exposes a fixed-size local and the verifier has identified its
+stack slot, the local and a statically allocated object have separate storage.
+If a proposed difference depends on overlapping them, cverif checks it again
+with those two byte ranges disjoint. The static object needs a definition
+in the source and an object symbol covering it in writable memory. Gaps
+between objects remain available to the stack.
+
 Memory is modelled with the guarantees a compiler may use and no others. A
 local whose address has not been given away aliases nothing; once it has been
 passed to an external function or stored where one can find it, any pointer

@@ -3294,6 +3294,49 @@ fn not_sure_difference(e: &Stop) -> bool {
     matches!(e, Stop::Mismatch(w, _) if w.contains(NOT_SURE_LITERAL))
 }
 
+/// A live stack slot cannot overlap an object of static storage duration.
+/// Supply this fact lazily, for the pair a counterexample puts together
+/// (issue #152). Use only a bound, fixed-size slot and the actual bytes of
+/// a definition in the image. The rest of a writable segment, including
+/// gaps between objects and space reserved for the stack, stays available.
+fn static_separation(ctx: &mut Ctx, job: &Job, esc: &Escapes, ev: &Event, model: &Env) -> Option<T> {
+    let mut memo = Default::default();
+    for obj in &ev.escaped {
+        let Some(&(bb, _, size)) = esc.map.get(&obj.base) else {
+            continue;
+        };
+        if size == 0 || obj.dynamic.is_some() {
+            continue;
+        }
+        let base = ctx.tm.eval(bb, model, &mut memo) as u32;
+        let Some(end) = base.checked_add(size) else { continue };
+        for (g, &addr) in job.prog.globals.iter().zip(&job.env.global_addr) {
+            let Some(addr) = addr else { continue };
+            if !g.defined || addr >= end || job.env.is_synthetic(addr) {
+                continue;
+            }
+            let Some(n) = job.prog.size_of(g.ty) else { continue };
+            if n == 0
+                || addr.checked_add(n).is_none_or(|top| top <= base)
+                || !job.image.segment_at(addr).is_some_and(|s| s.writable)
+                || job.image.read(addr, n).is_none()
+                || !job
+                    .image
+                    .symbols
+                    .iter()
+                    .any(|s| s.kind == SymKind::Object && s.addr == addr && s.size >= n)
+            {
+                continue;
+            }
+            let len = ctx.tm.konst(32, size as u64);
+            let a = ctx.tm.konst(32, addr as u64);
+            let n = ctx.tm.konst(32, n as u64);
+            return Some(apart(ctx, bb, len, a, n));
+        }
+    }
+    None
+}
+
 /// Compare a value the source hands to the outside world with the binary's.  Besides plain
 /// equality this accepts pointers that correspond: the address of a C local against its slot in
 /// the binary's stack frame (the correspondence is fixed the first time it is seen), and string
@@ -3313,19 +3356,30 @@ fn match_value(
     let Some((c, b)) = determinate_part(ctx, c, b) else {
         return Ok(());
     };
+    let prove = |ctx: &mut Ctx, esc: &Escapes| {
+        let mut result = prove_eq(ctx, c, b, what);
+        while let Err(Stop::Mismatch(_, Some(model))) = &result
+            && let Some(fact) = static_separation(ctx, job, esc, ev, model)
+            && !ctx.pc.contains(&fact)
+        {
+            ctx.pc.push(fact);
+            result = prove_eq(ctx, c, b, what);
+        }
+        result
+    };
     if ctx.tm.width(c) != 32 {
         bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
-        return prove_eq(ctx, c, b, what);
+        return prove(ctx, esc);
     }
     if let Some(r) = literal_pointer(ctx, job, cx, (c, b), what) {
         return r;
     }
     let Some((base, off)) = ctx.private_split(c) else {
         bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
-        return prove_eq(ctx, c, b, what);
+        return prove(ctx, esc);
     };
     let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
-        return prove_eq(ctx, c, b, what);
+        return prove(ctx, esc);
     };
     if obj.dynamic.is_some() {
         return bind_dynamic(ctx, job, esc, ev, obj, (off, b), what);

@@ -123,6 +123,29 @@ fn rests_on(r: &Report, name: &str, on: &str) -> String {
         .clone()
 }
 
+/// A byte stored through memcpy's return value cannot land in a live local
+/// when its address is inside the linked static array (issue #152).
+#[test]
+fn exposed_stack_slot_and_writable_static_are_disjoint() {
+    let src = "static_slot.c";
+    for (tag, flags, defines) in [
+        ("slot-bss", &["-DBINARY"][..], &[][..]),
+        ("slot-data", &["-DBINARY", "-DDATA"], &["DATA"]),
+        ("slot-mutant", &["-DBINARY", "-DMUTANT"], &[]),
+    ] {
+        let Some(elf) = link(tag, "cortex-m3", &[(src, flags), ("mini.c", &[])]) else {
+            continue;
+        };
+        let r = check_with(&elf, src, defines);
+        let status = &func(&r, "dispatch").status;
+        if flags.contains(&"-DMUTANT") {
+            assert!(matches!(status, Status::Mismatch(_)), "{tag}: {}", describe(&r));
+        } else {
+            assert_eq!(status, &Status::Proved, "{tag}: {}", describe(&r));
+        }
+    }
+}
+
 #[test]
 fn library_routines_have_verdicts_of_their_own() {
     let mut ran = 0;
