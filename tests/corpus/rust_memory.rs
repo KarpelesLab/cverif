@@ -429,3 +429,67 @@ pub fn fill_short(a: &mut [u32], x: u32) {
         a.fill(x);
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn get_word(a: &[u32], i: usize) -> u32 {
+    a.get(i).copied().unwrap_or(7)
+}
+
+#[unsafe(no_mangle)]
+pub fn get_byte(a: &[u8; 7], i: usize) -> u32 {
+    match a.get(i) {
+        Some(&b) => b as u32,
+        None => 255,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn head(a: &[u32]) -> u32 {
+    if let Some(&word) = a.first() { word } else { 3 }
+}
+
+#[unsafe(no_mangle)]
+pub fn tail(a: &[u32]) -> u32 {
+    a.last().cloned().unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub fn change_one(a: &mut [u16], i: usize, x: u32) {
+    if let Some(word) = a.get_mut(i) {
+        *word = x as u16;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn head_mut(a: &mut [u32]) {
+    if let Some(word) = a.first_mut() {
+        *word ^= 42;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn tail_mut(a: &mut [u32]) {
+    if let Some(word) = a.last_mut() {
+        *word ^= 42;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn safe_unwrap(a: &[u32], i: usize) -> u32 {
+    if i < a.len() { *a.get(i).unwrap() } else { 17 }
+}
+
+#[unsafe(no_mangle)]
+pub fn item_or_other(a: &[u32], b: &u32, i: usize) -> u32 {
+    *a.get(i).unwrap_or(b)
+}
+
+#[unsafe(no_mangle)]
+pub fn presence(a: &[u32], i: usize) -> u32 {
+    a.get(i).is_some() as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn no_item(a: &[u32; 3]) -> u32 {
+    a.get(usize::MAX).copied().unwrap_or(37)
+}

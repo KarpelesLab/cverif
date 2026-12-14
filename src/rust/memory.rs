@@ -142,22 +142,6 @@ fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
-    /// Store the result of a scalar expression for later use. Callers
-    /// sequence the assignment ahead of every read of the temporary.
-    fn saved(&mut self, value: Expr) -> (Expr, Expr) {
-        let (loc, ty) = (value.loc, value.ty);
-        let id = self.locals.len() as u32;
-        self.locals.push(Local {
-            name: "<slice operand>".into(),
-            ty,
-        });
-        let lv = || Box::new(expr(loc, ty, EK::Local(id)));
-        (
-            expr(loc, ty, EK::Assign(lv(), Box::new(value))),
-            expr(loc, ty, EK::Load(lv())),
-        )
-    }
-
     pub(super) fn array_literal(&mut self, c: &mut Cursor<'a>, expected: Option<TypeId>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         let mut list = c.group("[")?;
@@ -371,8 +355,8 @@ impl<'a> Parser<'_, 'a> {
 
         // The pointer field evaluates and saves both bounds once, in
         // source order. The length field then uses those very same values.
-        let (lo, start) = self.saved(start);
-        let (hi, end) = self.saved(end);
+        let (lo, start) = self.save("<slice operand>", start);
+        let (hi, end) = self.save("<slice operand>", end);
         let index = checked(start.clone(), end.clone(), true);
         let index = expr(loc, UINT, EK::Comma(Box::new(hi), Box::new(index)));
         let index = expr(loc, UINT, EK::Comma(Box::new(lo), Box::new(index)));
@@ -408,8 +392,8 @@ impl<'a> Parser<'_, 'a> {
     fn split_at(&mut self, x: Expr, mid: Expr) -> Result<Expr> {
         let loc = x.loc;
         let (base, len) = self.array_parts(x)?;
-        let (data, base) = self.saved(base);
-        let (left_len, mid) = self.saved(checked(mid, len.clone(), true));
+        let (data, base) = self.save("<slice operand>", base);
+        let (left_len, mid) = self.save("<slice operand>", checked(mid, len.clone(), true));
         let left = self.slice_value(data, left_len);
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;
@@ -417,6 +401,55 @@ impl<'a> Parser<'_, 'a> {
         let right_len = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
         let right = self.slice_value(addr, right_len);
         self.tuple(loc, vec![left, right])
+    }
+
+    /// Unlike indexing, an absent item is None. Build the pointer only
+    /// on the in-range path, and never read an element just to form Some.
+    fn lookup(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = x.loc;
+        let (base, len) = self.array_parts(x)?;
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
+        let (init_base, base) = self.save("<slice data>", base);
+        let (init_len, len) = self.save("<slice length>", len);
+        let mut init = vec![init_base, init_len];
+        let (index, present) = match name {
+            "get" | "get_mut" => {
+                let index = self.parse_expr(&mut args, 1, depth + 1)?;
+                let index = self.resolve(index, UINT)?;
+                args.eat(",");
+                let (save, index) = self.save("<slice index>", index);
+                init.push(save);
+                let ok = self.binary("<", index.clone(), len)?;
+                (index, ok)
+            }
+            "first" | "first_mut" => {
+                let zero = expr(loc, UINT, EK::Const(0));
+                let ok = self.binary("!=", len, zero.clone())?;
+                (zero, ok)
+            }
+            "last" | "last_mut" => {
+                let ok = self.binary("!=", len.clone(), expr(loc, UINT, EK::Const(0)))?;
+                let one = expr(loc, UINT, EK::Const(1));
+                let last = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(one)));
+                (last, ok)
+            }
+            _ => return Err("unsupported slice lookup".into()),
+        };
+        args.done()?;
+        self.prog.strict_aliasing_off = true;
+        let ty = reference(self.prog, elem);
+        let ptr = expr(loc, ty, EK::PtrAdd(Box::new(base), Box::new(index), stride));
+        let absent = expr(loc, ty, EK::Const(0));
+        let mut value = expr(
+            loc,
+            ty,
+            EK::Cond(Box::new(present.clone()), Box::new(ptr), Box::new(absent)),
+        );
+        for assignment in init.into_iter().rev() {
+            value = expr(loc, ty, EK::Comma(Box::new(assignment), Box::new(value)));
+        }
+        self.wrap_option(value, present)
     }
 
     fn slice_write(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -466,6 +499,9 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         if self.array_traits {
             return Err(format!("possible trait method '{name}'"));
+        }
+        if matches!(name, "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
+            return self.lookup(x, name, args, depth);
         }
         if matches!(name, "split_at" | "split_at_mut") {
             let mid = self.parse_expr(&mut args, 1, depth + 1)?;

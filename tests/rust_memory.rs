@@ -145,6 +145,17 @@ fn thumb_references_and_arrays() {
             "local_shift",
             "change_slice",
             "fill_short",
+            "get_word",
+            "get_byte",
+            "head",
+            "tail",
+            "change_one",
+            "head_mut",
+            "tail_mut",
+            "safe_unwrap",
+            "item_or_other",
+            "presence",
+            "no_item",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -176,7 +187,10 @@ fn thumb_references_and_arrays() {
             .replace("copy_within(0..2, 1)", "copy_within(0..1, 1)")
             .replace("a.swap(i, j)", "a.swap(i, i)")
             .replace("a.fill(v as u8)", "a.fill(!v as u8)")
-            .replace("a[..2].copy_from_slice(&b[1..3])", "a[..2].copy_from_slice(&b[0..2])");
+            .replace("a[..2].copy_from_slice(&b[1..3])", "a[..2].copy_from_slice(&b[0..2])")
+            .replace("a.get(i).copied().unwrap_or(7)", "a.get(i).copied().unwrap_or(6)")
+            .replace("a.first_mut()", "a.last_mut()")
+            .replace("a.last().cloned()", "a.first().cloned()");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, &image, &Options::default());
         for name in [
@@ -189,6 +203,9 @@ fn thumb_references_and_arrays() {
             "exchange",
             "fill_bytes",
             "copy_prefix",
+            "get_word",
+            "head_mut",
+            "tail",
         ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
@@ -312,4 +329,19 @@ fn slice_writes_require_all_bounds() {
         let status = test(stmt);
         assert!(matches!(status, Status::Unsupported(_)), "{stmt}: {status:?}");
     }
+}
+
+#[test]
+fn absence_is_a_value_until_unwrapped() {
+    let src = "#[no_mangle] fn f(a:&[u32; 1])->u32 { a.get(usize::MAX).copied().unwrap_or(5) }";
+    let five = &[5, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, five), Status::Proved);
+    let empty = src.replace("[u32; 1]", "[u32; 0]").replace("get(usize::MAX)", "last()");
+    assert_eq!(raw(&empty, five), Status::Proved);
+    let panic = src.replace("unwrap_or(5)", "unwrap()");
+    assert!(matches!(raw(&panic, five), Status::Unsupported(_)));
+    let panic = "#[no_mangle] fn f(a:&[u32])->u32 { *a.first().unwrap() }";
+    // The load agrees on every nonempty slice. The empty case can still panic.
+    let status = raw(panic, &[0x00, 0x68, 0x70, 0x47]);
+    assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
 }

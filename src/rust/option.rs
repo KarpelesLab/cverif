@@ -179,10 +179,42 @@ impl<'a> Parser<'_, 'a> {
         Ok((save, read(inner, 0), read(BOOL, self.prog.size_of(inner).unwrap())))
     }
 
+    pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
+        let width = self.prog.size_of(value.ty).ok_or("unsized Option value")?;
+        let ty = option_type(self.prog, value.ty)?;
+        Ok(self.aggregate(value.loc, ty, vec![(0, value), (width, present)]))
+    }
+
+    /// A None never dereferences the private placeholder for the absent
+    /// reference. Only built-in scalar Clone implementations copy by value.
+    fn copied_payload(&mut self, value: Expr, present: Expr) -> Result<Expr> {
+        let loc = value.loc;
+        if !memory::is_ref(self.prog, value.ty) {
+            return Err("expected an Option of a reference".into());
+        }
+        let ty = self.prog.pointee(value.ty).unwrap();
+        if !self.prog.is_arith(ty) {
+            return Err("expected scalar Option payload".into());
+        }
+        self.prog.strict_aliasing_off = true;
+        let place = expr(loc, ty, EK::Deref(Box::new(value)));
+        let item = expr(loc, ty, EK::Load(Box::new(place)));
+        let absent = expr(loc, ty, EK::Const(0));
+        Ok(expr(
+            loc,
+            ty,
+            EK::Cond(Box::new(present), Box::new(item), Box::new(absent)),
+        ))
+    }
+
     pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let (save, value, flag) = self.unpack(x)?;
         let (ty, loc) = (value.ty, value.loc);
         let result = match (name, arg) {
+            ("copied" | "cloned", None) => {
+                let copied = self.copied_payload(value, flag.clone())?;
+                return self.wrap_option(then(save, copied), flag);
+            }
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
             ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ty, vec![value, flag]),
@@ -204,7 +236,7 @@ impl<'a> Parser<'_, 'a> {
 }
 
 enum Pattern<'a> {
-    Some(&'a str),
+    Some(&'a str, bool),
     None,
     Wildcard,
 }
@@ -212,7 +244,7 @@ enum Pattern<'a> {
 impl Pattern<'_> {
     fn test(&self, flag: Expr) -> Expr {
         match self {
-            Self::Some(_) => flag,
+            Self::Some(..) => flag,
             Self::None => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
             Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
         }
@@ -228,6 +260,7 @@ impl<'a> Parser<'_, 'a> {
         match name {
             "Some" => {
                 let mut inner = c.group("(")?;
+                let copy = inner.eat("&");
                 inner.eat("mut");
                 let binding = if inner.eat("..") { "_" } else { inner.ident()? };
                 inner.eat(",");
@@ -235,7 +268,7 @@ impl<'a> Parser<'_, 'a> {
                 if self.names.may_be_pattern(self.module, binding) || matches!(binding, "true" | "false") {
                     return Err(format!("unsupported constant pattern '{binding}'"));
                 }
-                Ok(Pattern::Some(binding))
+                Ok(Pattern::Some(binding, copy))
             }
             "None" => Ok(Pattern::None),
             "_" => Ok(Pattern::Wildcard),
@@ -246,15 +279,20 @@ impl<'a> Parser<'_, 'a> {
     /// Only put the payload's binding in scope in its own arm. Assign
     /// the private payload when evaluating the condition, so an inferred
     /// arm can still get its type from the surrounding expression.
-    fn bind_option(&mut self, pat: &Pattern<'a>, save: Expr, value: Expr) -> (Expr, Option<u32>) {
-        if let Pattern::Some(name) = *pat
+    fn bind_option(&mut self, pat: &Pattern<'a>, save: Expr, value: Expr, flag: &Expr) -> Result<(Expr, Option<u32>)> {
+        if let Pattern::Some(name, copy) = *pat
             && name != "_"
         {
+            let value = if copy {
+                self.copied_payload(value, flag.clone())?
+            } else {
+                value
+            };
             let id = self.locals.len() as u32;
             let (assign, _) = self.save(name, value);
-            return (then(save, assign), Some(id));
+            return Ok((then(save, assign), Some(id)));
         }
-        (save, None)
+        Ok((save, None))
     }
 
     /// Read the condition after `if` or `while`. A let pattern can
@@ -268,7 +306,7 @@ impl<'a> Parser<'_, 'a> {
         c.expect("=")?;
         let x = self.parse_expr(c, 1, depth)?;
         let (save, value, flag) = self.unpack(x)?;
-        let (save, binding) = self.bind_option(&pat, save, value);
+        let (save, binding) = self.bind_option(&pat, save, value, &flag)?;
         Ok((then(save, pat.test(flag)), binding))
     }
 
@@ -284,7 +322,7 @@ impl<'a> Parser<'_, 'a> {
             arms.eat("|");
             let pat = self.option_pattern(&mut arms)?;
             let binding;
-            (save, binding) = self.bind_option(&pat, save, value.clone());
+            (save, binding) = self.bind_option(&pat, save, value.clone(), &flag)?;
             let start = self.scope.len();
             self.scope.extend(binding);
             let mut cond = pat.test(flag.clone());
@@ -292,7 +330,7 @@ impl<'a> Parser<'_, 'a> {
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
                 cond = self.binary("&&", cond, guard)?;
             } else {
-                some |= matches!(pat, Pattern::Some(_) | Pattern::Wildcard);
+                some |= matches!(pat, Pattern::Some(..) | Pattern::Wildcard);
                 none |= matches!(pat, Pattern::None | Pattern::Wildcard);
             }
             arms.expect("=>")?;
