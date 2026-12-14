@@ -76,11 +76,13 @@ Whether contraction is allowed is taken, per translation unit, from
 compilation database, else from cverif's own `-ffp-contract=off` (only `off`,
 which asks the most of the binary: `on` and `fast` given to cverif are not
 taken), else from the unit's records (the flags GCC records in the debug
-information). Where nothing says, it is not known (the C standard leaves the
-default to the implementation, and what a compiler chooses is not something the
-image shows): a function proved with a product fused is verified again with
-contraction off, and is proved only if proved both ways; otherwise it is
-INCONCLUSIVE (`not_sure`), never a difference. A build that does not fuse
+information). For GCC 8 through 16, where the unit's own records or build
+command identify its options, the C dialect decides the default. GNU dialects
+(including the default dialect) allow contraction (`fast`) and ISO dialects
+disable it (`off`). Function-specific optimization options or an unknown
+dialect leave the default undecided. When contraction is undecided, a
+function proved with a product fused is verified again with contraction off.
+It is proved only if proved both ways and otherwise INCONCLUSIVE (`not_sure`). A build that does not fuse
 needs nothing. `#pragma STDC FP_CONTRACT OFF`
 anywhere in a unit turns it off for the whole unit. With contraction off a
 fused multiply-add is a mismatch (with an input whose result differs).

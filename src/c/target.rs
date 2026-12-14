@@ -834,6 +834,31 @@ pub(crate) fn producer_compiler(producer: &str) -> Compiler {
     }
 }
 
+/// GCC's C front end defaults to fast contraction in GNU dialects and
+/// disables it in ISO dialects (`c_common_post_options`). Only called
+/// with a unit's complete options. Explicit settings take precedence.
+pub(crate) fn gcc_default_contract<S: AsRef<str>>(compiler: Compiler, args: &[S]) -> Option<super::FpContract> {
+    if !matches!(compiler, Compiler::Gcc(8..=16, ..)) {
+        return None;
+    }
+    let mut strict = false;
+    for a in args.iter().map(AsRef::as_ref) {
+        if a == "-ansi" {
+            strict = true;
+        } else if let Some(v) = a.strip_prefix("-std=").or_else(|| a.strip_prefix("--std=")) {
+            std_value(v)?;
+            strict = !v.starts_with("gnu");
+        } else if a == "-funsafe-math-optimizations" {
+            return None;
+        }
+    }
+    Some(if strict {
+        super::FpContract::Off
+    } else {
+        super::FpContract::Fast
+    })
+}
+
 /// Whether GCC builds a unit compiled with the options `args` (in order) with strict
 /// aliasing: the last of `-fstrict-aliasing` and `-fno-strict-aliasing` decides where one is
 /// given; otherwise the last `-O` option, which turns it on at `-O2`, `-O3` and `-Os` and
@@ -943,9 +968,7 @@ impl Target {
             .collect();
         // (A unit's own records replace the image's: one that records its flags without
         // `-ffp-contract=` was built with the default.)
-        if !flags.is_empty() {
-            self.fp_contract_flag = None;
-        }
+        self.fp_contract_flag = None;
         for f in &flags {
             if let Some(v) = f.strip_prefix("-ffp-contract=") {
                 self.fp_contract_flag = super::FpContract::parse(v).or(self.fp_contract_flag);
@@ -1046,6 +1069,7 @@ impl Target {
         t.cmse = None;
         t.sanitize = None;
         t.single_constant = None;
+        t.fp_contract_flag = None;
         t
     }
 
@@ -1805,6 +1829,23 @@ mod tests {
     use super::*;
     use crate::c::FpContract;
 
+    #[test]
+    fn gcc_contraction_requires_a_known_dialect_and_compiler() {
+        let gcc = Compiler::Gcc(13, 3, 1);
+        for (flag, expected) in [
+            ("-std=gnu11", Some(FpContract::Fast)),
+            ("-Os", Some(FpContract::Fast)),
+            ("-std=c11", Some(FpContract::Off)),
+            ("-ansi", Some(FpContract::Off)),
+            ("-std=unknown", None),
+            ("-funsafe-math-optimizations", None),
+        ] {
+            assert_eq!(gcc_default_contract(gcc, &[flag]), expected);
+        }
+        assert_eq!(gcc_default_contract(Compiler::Clang(16, 0, 0), &["-std=gnu11"]), None);
+        assert_eq!(gcc_default_contract(Compiler::Unknown, &["-std=gnu11"]), None);
+    }
+
     /// Contraction: GCC's default is `fast` in the GNU modes and `off` in the ISO ones,
     /// clang's is `on`, nothing is assumed of an unknown compiler; a recorded
     /// `-ffp-contract=` (or `-ffast-math`) wins, and a unit's own records replace the image's.
@@ -1825,6 +1866,8 @@ mod tests {
         );
         let off = gcc.for_unit("GNU C17 13.2.1 -mthumb -O2 -ffp-contract=off");
         assert_eq!(off.fp_contract(), FpContract::Off);
+        assert_eq!(off.without_records().fp_contract_flag, None);
+        assert_eq!(off.for_unit("GNU C11 13.3.1").fp_contract_flag, None);
         assert_eq!(
             off.for_unit("GNU C17 13.2.1 -mthumb -Os").fp_contract(),
             FpContract::Fast

@@ -143,9 +143,9 @@ unless it names `-fsingle-precision-constant` (taken where the compiler is GCC);
 aliasing holds or not where it names `-fstrict-aliasing` or `-fno-strict-aliasing`, and,
 GCC's default, in a unit GCC built (as its records say, or `--compiler gcc-...` where the
 image does not name the compiler) at `-O2`, `-O3` or `-Os` (see
-[how-it-works.md](how-it-works.md#strict-aliasing)); floating-point contraction only
-where it names `-ffp-contract=` (or `-ffast-math`), since the default is the compiler's
-(GCC's is `fast` in its GNU modes). `-ffp-contract=` given to cverif alone does the same
+[how-it-works.md](how-it-works.md#strict-aliasing)). Floating-point contraction follows
+`-ffp-contract=` (or `-ffast-math`) or the [GCC dialect default](floating-point.md)
+where the compiler and options are known. `-ffp-contract=` given to cverif alone does the same
 for every unit. What neither the image nor the command line settles is not known: a
 function whose proof relied on the reading that asks least of the binary is verified
 again with all of them read the way that asks most (`-fwrapv`, `-fno-strict-aliasing`,
@@ -194,7 +194,7 @@ records it; clang records no options, so give it to cverif or in a compilation
 database); what it changes is in
 [how-it-works.md](how-it-works.md#locals-the-compiler-fills--ftrivial-auto-var-init).
 So is `-ffp-contract=` (whether a floating-point `a * b + c` may be fused, with the
-compiler's default for the unit's language where nothing is recorded); see
+GCC default where the unit's options identify its dialect); see
 [floating-point.md](floating-point.md).
 `__ARM_FEATURE_CMSE` is 1 on an ARMv8-M core (Baseline, Mainline, v8.1-M, from the
 build attributes or `--cpu`), as GCC and clang define it, and 3 for a unit whose

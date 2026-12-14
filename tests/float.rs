@@ -676,6 +676,30 @@ fn edit_in(text: &str, func: &str, from: &str, to: &str) -> String {
     format!("{}{to}{}", &text[..at], &text[at + from.len()..])
 }
 
+/// GCC records the C dialect but omits the default -ffp-contract (#154).
+/// The same fused instruction must still fail with contraction disabled.
+#[test]
+fn contraction_from_gcc_dialect() {
+    let gcc = Toolchain {
+        name: "gcc-m33-default",
+        cc: GCC,
+        flags: &["-mthumb", "-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"],
+    };
+    if !gcc.available() {
+        return;
+    }
+    let src = corpus("fpcontract.c");
+    let obj = gcc.compile(&src, "-Os", &["-g", "-std=gnu11"]);
+    let madd = |r: &Report| r.funcs.iter().find(|f| f.name == "madd").unwrap().status.clone();
+    let r = check_obj_for_image(&obj, &src, None);
+    assert_eq!(madd(&r), Status::Proved, "{}", describe(&r));
+    let r = check_obj_for_image(&obj, &src, Some(cverif::c::FpContract::Off));
+    assert!(matches!(madd(&r), Status::Mismatch(_)), "{}", describe(&r));
+    let obj = gcc.compile(&src, "-Os", &["-g0", "-std=gnu11"]);
+    let r = check_obj_for_image(&obj, &src, None);
+    assert!(matches!(madd(&r), Status::Inconclusive(_)), "{}", describe(&r));
+}
+
 const CONTRACTION: &str = "floating-point contraction allowed";
 
 /// Where the build lets the compiler contract `a * b + c` within an expression (C11 6.5p8)

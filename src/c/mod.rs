@@ -77,7 +77,8 @@ pub struct Options {
     /// unsuffixed floating constants are `double` unless `-fsingle-precision-constant` is
     /// (taken for GCC only); strict aliasing where `-fstrict-aliasing` or
     /// `-fno-strict-aliasing` is named, or for a unit GCC built at `-O2`, `-O3` or `-Os`
-    /// (see `GccFacts`); contraction only where `-ffp-contract=` (or `-ffast-math`) is named.
+    /// (see `GccFacts`). Contraction follows `-ffp-contract=`, `-ffast-math` or the default
+    /// for a known GCC version and C dialect.
     /// What it does not settle is verified both ways.  (Not the stack protector, which only
     /// the records decide.)
     pub command_line: Option<Vec<String>>,
@@ -261,7 +262,7 @@ impl Options {
             v.push((
                 "options".to_string(),
                 format!(
-                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does), and what it means where it says: no -fwrapv, the type of unsuffixed floating constants, -ffp-contract= where named, strict aliasing where named or, in units GCC built, at -O2, -O3 or -Os (see source read as), and, where it names a strict ISO mode (-std=c99, not -std=gnu99), that a call of a name the standard leaves to the program is made as a call: a reading of an answer only the compiler knows under which a function the image has would call, first thing, a function the image lacks is not the build, in any unit the same compiler built with the same options",
+                    "every unit whose options the image does not record is read as compiled with {} (--options), which decides __OPTIMIZE__, __STDC_VERSION__ and the like (how the source is read, as -D does), and what it means where it says: no -fwrapv, the type of unsuffixed floating constants, -ffp-contract= where named or from a known GCC dialect, strict aliasing where named or, in units GCC built, at -O2, -O3 or -Os (see source read as), and, where it names a strict ISO mode (-std=c99, not -std=gnu99), that a call of a name the standard leaves to the program is made as a call: a reading of an answer only the compiler knows under which a function the image has would call, first thing, a function the image lacks is not the build, in any unit the same compiler built with the same options",
                     cl.join(" ")
                 ),
             ));
@@ -368,9 +369,7 @@ impl Options {
 /// `-fsingle-precision-constant` a constant has the standard's type (C11 6.4.4.2p4), the
 /// language's own meaning, whatever the compiler; with it, GCC's documented meaning is
 /// taken only where the compiler is GCC, as for records (`Target::apply_records`).
-/// Contraction is known only where the command line names it: where it does not, the
-/// default is the compiler's (GCC's is `fast` in its GNU modes), which a command line does
-/// not show, and it stays not known.
+/// The GCC default for a known dialect is handled separately in `gcc_facts`.
 fn given_facts(t: &mut target::Target, cl: &[String]) {
     let single = (cl.iter().rev())
         .find_map(|a| match a.as_str() {
@@ -389,16 +388,10 @@ fn given_facts(t: &mut target::Target, cl: &[String]) {
     }
 }
 
-/// Whether a unit's floating-point expressions may be contracted (`a * b + c` computed as a
-/// fused multiply-add, rounded once), where something other than a belief about the
-/// compiler says: the unit's own command line (a compilation database), else
-/// `-ffp-contract=` given to cverif, else what its debug information records
-/// (`-ffp-contract=`, `-ffast-math`) or `--options` names (see `given_facts`): a command
-/// line given to cverif is a fact about the build, as the records are.  Otherwise None: the
-/// C standard leaves the default to the implementation (C11 6.5p8, 7.12.2), and what GCC or
-/// clang choose is not something the image shows.  Such a unit is read as allowing
-/// contraction, and a proof that relied on it is verified again with contraction off (see
-/// `verify::verify_function`): proved only if proved both ways.
+/// Explicit floating-point contraction settings, in order of precedence.
+/// Otherwise try the unit's GCC default after checking for function-specific
+/// options. If that is unknown, a proof relying on contraction is checked
+/// again with contraction off (see `verify::verify_function`).
 fn given_contract(unit: Option<FpContract>, opts: &Options, target: &target::Target) -> Option<FpContract> {
     unit.or(opts.fp_contract).or(target.fp_contract_flag)
 }
@@ -462,7 +455,7 @@ pub(crate) enum FactSource {
     CommandLine,
 }
 
-/// The two facts about what GCC does that are taken as known, and only of a unit GCC
+/// The facts about what GCC does that are taken as known, and only of a unit GCC
 /// built (as its own `DW_AT_producer` records, or, where the image records no compiler for
 /// it, as `--compiler` names): no other compiler's behaviour is taken, and nothing of a
 /// unit whose compiler or options are not known.  Each with where it was read.
@@ -474,6 +467,8 @@ pub(crate) struct GccFacts {
     /// and `-fstrict-aliasing` / `-fno-strict-aliasing` decide where given (see
     /// `target::gcc_strict_aliasing`).
     pub aliasing: Option<FactSource>,
+    /// Default contraction mode when the compiler and dialect are known (#154).
+    pub default_contract: Option<FpContract>,
     /// GCC 12 and later define `__FILE_NAME__` (the base name of the file being
     /// preprocessed, as a string literal): `defined(__FILE_NAME__)` is 1 unless the source
     /// or `-U` undefines it, rather than not_sure.
@@ -533,10 +528,14 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
                     ));
                 }
             }
+            facts.default_contract = target::gcc_default_contract(compiler, args);
             (on, FactSource::Recorded)
         }
         None => match given.first() {
-            Some((_, cl)) => (target::gcc_strict_aliasing(cl), FactSource::CommandLine),
+            Some((_, cl)) => {
+                facts.default_contract = target::gcc_default_contract(compiler, cl);
+                (target::gcc_strict_aliasing(cl), FactSource::CommandLine)
+            }
             None => return facts,
         },
     };
@@ -550,7 +549,7 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
     facts
 }
 
-/// `facts`, without GCC's strict aliasing where the unit's functions may have options of
+/// Drop the defaults for aliasing and contraction where functions may have options of
 /// their own: an `optimize` attribute (`__attribute__((optimize("O1")))` builds that function
 /// at `-O1`, without strict aliasing, whatever the unit's options), or a pragma that sets
 /// them (see `lex::Preprocessor::function_options`).  Then what the unit's options say is not
@@ -558,6 +557,7 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
 fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token]) -> GccFacts {
     if optimize_attribute(toks) || pp.function_options {
         facts.aliasing = None;
+        facts.default_contract = None;
     }
     facts
 }
@@ -707,14 +707,15 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             msg: fmt_err(&pp.files, &e),
             infeasible: pp.infeasible(),
         })?;
+        let facts = own_options_only(facts.clone(), &pp, &toks);
         let contract = if pp.fp_contract_off {
             Some(FpContract::Off)
         } else {
-            given_contract(None, opts, &target)
+            given_contract(None, opts, &target).or(facts.default_contract)
         };
         Ok(Pre {
-            sem: semantics(&target, &opts.target, &own_options_only(facts.clone(), &pp, &toks)),
-            facts: own_options_only(facts.clone(), &pp, &toks),
+            sem: semantics(&target, &opts.target, &facts),
+            facts,
             toks,
             files: pp.files.clone(),
             auto_fill: None,
@@ -895,12 +896,12 @@ fn parse_units_collect(
             .map_err(|e| pfail(&pp, &e))?;
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
+        let facts = own_options_only(facts, &pp, &toks);
         let contract = if pp.fp_contract_off {
             Some(FpContract::Off)
         } else {
-            contract
+            contract.or(facts.default_contract)
         };
-        let facts = own_options_only(facts, &pp, &toks);
         Ok(Pre {
             toks,
             files: pp.files.clone(),
