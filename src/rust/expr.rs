@@ -399,6 +399,9 @@ impl<'a> Parser<'_, 'a> {
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
         }
+        if owner == RUST_CHAR || owner == UCHAR && name.contains("ascii") {
+            return self.char_method(a, owner, name, args, depth);
+        }
         if super::memory::is_ref(self.prog, ty) {
             return Err(format!("unsupported reference method '{name}'"));
         }

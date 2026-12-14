@@ -16,6 +16,10 @@ fn checked(image: &Image, src: &str) -> Report {
     verify(&prog, image, &Options::default())
 }
 
+fn output_dir(tag: &str, target: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-numbers-{tag}-{target}"))
+}
+
 fn compile(tag: &str, src: &str, target: &str, checked: bool) -> Option<Image> {
     let out = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -25,7 +29,7 @@ fn compile(tag: &str, src: &str, target: &str, checked: bool) -> Option<Image> {
         eprintln!("skipping Rust numeric object test: install the {target} target");
         return None;
     }
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-numbers-{tag}-{target}"));
+    let dir = output_dir(tag, target);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("numbers.rs");
     let obj = dir.join("numbers.o");
@@ -677,4 +681,110 @@ fn invalid_characters_and_conversions_are_rejected() {
             "{src}"
         );
     }
+}
+
+#[test]
+fn rustc_ascii_and_utf_lengths() {
+    let mut src = String::from(
+        r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn utf8(c:char)->usize { c.len_utf8() }
+        #[unsafe(no_mangle)] pub extern "C" fn utf16(c:char)->usize { c.len_utf16() }
+        #[unsafe(no_mangle)] pub extern "C" fn control(c:char)->bool { c.is_control() }
+        #[unsafe(no_mangle)] pub extern "C" fn borrowed(c:&char)->bool { c.eq_ignore_ascii_case(&'Q') }
+        #[unsafe(no_mangle)] pub extern "C" fn compare(c:&u8,d:&u8)->bool { c.eq_ignore_ascii_case(d) }
+    "#,
+    );
+    for ty in ["char", "u8"] {
+        for name in [
+            "is_ascii",
+            "is_ascii_lowercase",
+            "is_ascii_uppercase",
+            "is_ascii_alphabetic",
+            "is_ascii_alphanumeric",
+            "is_ascii_digit",
+            "is_ascii_hexdigit",
+            "is_ascii_control",
+            "is_ascii_whitespace",
+            "is_ascii_graphic",
+            "is_ascii_punctuation",
+            "to_ascii_lowercase",
+            "to_ascii_uppercase",
+        ] {
+            let ret = if name.starts_with("is_") { "bool" } else { ty };
+            src.push_str(&format!(
+                r#"#[unsafe(no_mangle)] pub extern "C" fn {ty}_{name}(x:{ty})->{ret} {{ x.{name}() }}"#
+            ));
+        }
+        src.push_str(&format!(
+            r#"#[unsafe(no_mangle)] pub extern "C" fn {ty}_eq(x:{ty},y:{ty})->bool {{x.eq_ignore_ascii_case(&y)}}"#
+        ));
+    }
+    let Some(image) = compile("ascii", &src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, &src), &src);
+    let r = checked(&image, &src.replace("x.is_ascii_lowercase()", "x.is_ascii_uppercase()"));
+    for f in r.funcs.iter().filter(|f| f.name.ends_with("is_ascii_lowercase")) {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn a_trait_can_win_over_an_ascii_method_taking_a_reference() {
+    let src = r#"trait Other { fn is_ascii(self) -> bool; }
+        impl Other for char { fn is_ascii(self) -> bool { false } }
+        #[no_mangle] pub extern "C" fn f(x:char) -> bool { x.is_ascii() }"#;
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let f = check(&zero, src).funcs.remove(0);
+    assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+}
+
+#[test]
+fn rustc_unicode_whitespace_table() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn whitespace(c:char)->bool { c.is_whitespace() }
+    "#;
+    let target = "thumbv7em-none-eabi";
+    let Some(image) = compile("whitespace", src, target, true) else {
+        return;
+    };
+    if image
+        .externals
+        .values()
+        .any(|n| n.contains("white_space14WHITESPACE_MAP"))
+    {
+        let f = checked(&image, src).funcs.remove(0);
+        assert!(
+            matches!(&f.status, Status::Unsupported(why) if why.contains("Unicode whitespace table")),
+            "{f:?}"
+        );
+    }
+    if Command::new("arm-none-eabi-ld").arg("--version").output().is_err() {
+        return;
+    }
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    let core = std::fs::read_dir(String::from_utf8_lossy(&libdir.stdout).trim())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name().unwrap().to_string_lossy().starts_with("libcore-")
+                && p.extension().is_some_and(|e| e == "rlib")
+        })
+        .unwrap();
+    let dir = output_dir("whitespace", target);
+    let image = dir.join("whitespace.elf");
+    let result = Command::new("arm-none-eabi-ld")
+        .args(["--gc-sections", "--entry=whitespace", "-Ttext=0x08000000"])
+        .arg(dir.join("numbers.o"))
+        .arg(core)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let image = Image::from_elf(&std::fs::read(image).unwrap()).unwrap();
+    proved(checked(&image, src), src);
 }

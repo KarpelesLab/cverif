@@ -9163,6 +9163,24 @@ impl<'a> CExec<'a> {
                         return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
                     }
                 }
+                // The core Unicode table lives in another object. If it is
+                // still an unresolved import, an arbitrary byte at its
+                // relocation address is not evidence of a mismatch.
+                if method == "char.is_whitespace"
+                    && self
+                        .env
+                        .lib_unresolved
+                        .iter()
+                        .any(|n| n.contains("white_space14WHITESPACE_MAP"))
+                {
+                    let limit = ctx.tm.konst(32, 128);
+                    let ascii = ctx.tm.ult(vals[0].0, limit);
+                    if !ctx.implied(ascii) {
+                        return Err(Stop::Unsupported(
+                            "link core's Unicode whitespace table to verify char::is_whitespace".into(),
+                        ));
+                    }
+                }
                 if let Some(v) = crate::rust::number::eval(&mut ctx.tm, method, &vals) {
                     return Ok(v);
                 }

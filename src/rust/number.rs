@@ -275,7 +275,7 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
     let w = tm.width(x);
     let zero = tm.konst(w, 0);
     if let Some(method) = name.strip_prefix("char.") {
-        return super::character::eval(tm, method, x);
+        return super::character::eval(tm, method, args);
     }
     if let Some((field, op)) = name.split_once('.') {
         let (value, valid) = checked(tm, op, args)?;
