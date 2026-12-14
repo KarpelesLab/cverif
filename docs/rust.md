@@ -87,6 +87,13 @@ renames and inherited workspace dependencies. Calls can use direct paths,
 source root chosen for each dependency. Multiple versions of a selected
 library with the same crate name are ambiguous and rejected.
 
+`use my_math::*` and `use my_math::prelude::*` can import public names
+from a resolved dependency. A dependency glob requires a known set of
+ordinary functions, primitive type aliases, scalar constants, statics or
+modules. Private and `pub(crate)` items stay inside their crate. An
+unresolved export, a trait, or a name that might shadow primitive types
+or the standard `Option` and `Result` constructors blocks the glob.
+
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such
 as `math = { path = "../math" }` and
@@ -165,8 +172,9 @@ Variant-level `#[cfg]` and `#[cfg_attr]` are evaluated before importing
 names or numbering discriminants. Local declarations and explicit imports
 take precedence. A child module needs its own imports. Public re-exports
 can be followed through other local modules. Ambiguous names, cyclic glob
-imports and globs from unavailable modules, external crates or enums with
-unresolved variant lists prevent reading the crate.
+imports and globs from unavailable modules or enums with unresolved
+variant lists prevent reading the crate. Cross-crate globs require a
+resolved Cargo dependency as described above.
 
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. `#[macro_use] mod helpers;`

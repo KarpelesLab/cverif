@@ -1,22 +1,37 @@
-//! Expand crate-local module and enum globs after collecting named imports and
+//! Expand module and enum globs after collecting named imports and
 //! declarations. Imported names remain in the importing module, with
 //! visibility restricted by both the item and the use declaration.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn inside(module: &str, ancestor: &str) -> bool {
     ancestor.is_empty() || module == ancestor || module.strip_prefix(ancestor).is_some_and(|s| s.starts_with("::"))
 }
 
-/// A crate-local visibility is the subtree rooted at this module. For
-/// local globs, pub and pub(crate) have the same set of importers.
-pub(in crate::rust) fn visibility(src: &mut Cursor<'_>, module: &str) -> Result<String> {
+// Compared only when both scopes contain the same module. The less
+// restrictive one comes first: Public, Local(""), Local("m"), Local("m::n").
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::rust) enum Visibility {
+    Public,
+    Local(String),
+}
+
+impl Visibility {
+    fn contains(&self, module: &str) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Local(scope) => inside(module, scope),
+        }
+    }
+}
+
+pub(in crate::rust) fn visibility(src: &mut Cursor<'_>, module: &str) -> Result<Visibility> {
     if !src.eat("pub") {
-        return Ok(module.into());
+        return Ok(Visibility::Local(module.into()));
     }
     if src.peek() != "(" {
-        return Ok(String::new());
+        return Ok(Visibility::Public);
     }
     let mut group = src.group("(")?;
     group.eat("in");
@@ -29,21 +44,22 @@ pub(in crate::rust) fn visibility(src: &mut Cursor<'_>, module: &str) -> Result<
     if !inside(module, &scope) {
         return Err("unsupported Rust visibility restriction".into());
     }
-    Ok(scope)
+    Ok(Visibility::Local(scope))
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Globs {
     // module -> declared name -> visibility. Keep unsupported declarations
     // too since they still take precedence over an imported item.
-    members: BTreeMap<String, BTreeMap<String, String>>,
-    pub(super) pending: Vec<(String, String, String)>,
+    members: BTreeMap<String, BTreeMap<String, Visibility>>,
+    pub(super) pending: Vec<(String, String, Visibility)>,
+    traits: HashSet<String>,
     enums: HashSet<String>,
-    opaque: HashSet<String>,
+    pub(super) opaque: HashSet<String>,
 }
 
 impl Globs {
-    pub(super) fn declare(&mut self, module: &str, name: &str, visibility: &str) {
+    pub(super) fn declare(&mut self, module: &str, name: &str, visibility: &Visibility) {
         if name == "_" {
             return;
         }
@@ -53,24 +69,24 @@ impl Globs {
             .or_default()
             .entry(name.into())
             .and_modify(|old| {
-                if visibility.len() < old.len() {
-                    *old = visibility.into();
+                if visibility < old {
+                    *old = visibility.clone();
                 }
             })
-            .or_insert_with(|| visibility.into());
+            .or_insert_with(|| visibility.clone());
     }
 
     // Imports precede type collection. Only collect variant names here, leaving
     // discriminants and payloads to the enum parser. A variant has its enum's
     // visibility, and a variant attribute can change which names exist.
-    fn variants(&mut self, path: &str, visible: &str, mut body: Cursor<'_>) -> Result<()> {
+    fn variants(&mut self, path: &str, visible: &Visibility, mut body: Cursor<'_>) -> Result<()> {
         while !body.t.is_empty() {
             self.declare(path, body.variant_item()?, visible);
         }
         Ok(())
     }
 
-    pub(super) fn note(&mut self, module: &str, visible: &str, mut head: Cursor<'_>, body: Option<Cursor<'_>>) {
+    pub(super) fn note(&mut self, module: &str, visible: &Visibility, mut head: Cursor<'_>, body: Option<Cursor<'_>>) {
         if head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":") {
             self.declare(module, head.t[1].text, visible);
             return;
@@ -106,6 +122,12 @@ impl Globs {
                 return;
             }
         }
+        if head.peek() == "trait"
+            && let Some(name) = head.t.get(1)
+        {
+            self.traits
+                .insert(join(module, name.text.strip_prefix("r#").unwrap_or(name.text)));
+        }
         let is_enum = head.peek() == "enum";
         if head.eat("static") {
             head.eat("mut");
@@ -132,23 +154,92 @@ impl Globs {
     }
 }
 
+/// A library exposes only unrestricted public items. A private module's
+/// items may still be exported under other names by a public re-export.
+pub(in crate::rust) struct Exports {
+    modules: BTreeMap<String, BTreeSet<String>>,
+    traits: HashSet<String>,
+}
+
 impl Names {
-    pub(in crate::rust) fn finish_imports(&mut self) -> Result<()> {
+    fn dependency_glob(&self, path: &str) -> Result<BTreeMap<String, Visibility>> {
+        let (name, rest) = path.split_once("::").unwrap_or((path, ""));
+        let lib = self
+            .dependencies
+            .get(name)
+            .and_then(Option::as_deref)
+            .ok_or_else(|| format!("unavailable Cargo dependency '{name}'"))?;
+        let mut module = String::new();
+        for segment in rest.split("::").filter(|s| !s.is_empty()) {
+            if !lib
+                .exports
+                .modules
+                .get(&module)
+                .is_some_and(|exports| exports.contains(segment))
+            {
+                return Err(format!("unresolved or private Cargo glob import '{path}::*'"));
+            }
+            module = lib.names.resolve("", &join("crate", &join(&module, segment)))?;
+        }
+        let exported = lib
+            .exports
+            .modules
+            .get(&module)
+            .ok_or_else(|| format!("unresolved Cargo glob import '{path}::*'"))?;
+        let mut members = BTreeMap::new();
+        for item in exported {
+            let target = lib.names.resolve("", &join("crate", &join(&module, item)))?;
+            let (owner, target) = lib.names.dependency_item(&target)?.unwrap_or((lib, target));
+            // An imported trait can affect implicit method lookup. Only
+            // admit names with a known non-trait definition, including
+            // public aliases and re-exports through a private module.
+            if primitive_name(item)
+                || matches!(
+                    item.as_str(),
+                    "core" | "std" | "cfg" | "Drop" | "Option" | "Some" | "None" | "Result" | "Ok" | "Err"
+                )
+                || owner.exports.traits.contains(&target)
+                || !(owner.functions.contains_key(&target)
+                    || owner.names.modules.contains(&target)
+                    || owner.names.constants.contains_key(&target)
+                    || owner.names.primitive_names.contains_key(&target)
+                    || owner.names.statics.contains_key(&target))
+            {
+                return Err(format!("unsupported Cargo glob item '{path}::{item}'"));
+            }
+            members.insert(item.clone(), Visibility::Public);
+        }
+        Ok(members)
+    }
+
+    pub(in crate::rust) fn finish_imports(&mut self) -> Result<Exports> {
         let Globs {
             mut members,
             pending,
+            traits,
             enums,
             opaque,
         } = std::mem::take(&mut self.globs);
-        let mut imports = BTreeMap::<String, Vec<(String, String)>>::new();
+        let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
         for (module, path, visible) in pending {
-            let source = self.resolve(&module, &path)?;
+            // Even a single segment can designate a crate in a use path.
+            let mut source = self.qualify(&module, &path, Some("*"))?;
+            if !source.starts_with('@') {
+                source = self.resolve(&module, &path)?;
+            }
+            if let Some(dependency) = source.strip_prefix('@') {
+                if !members.contains_key(&source) {
+                    members.insert(source.clone(), self.dependency_glob(dependency)?);
+                }
+                imports.entry(module).or_default().push((source, visible));
+                continue;
+            }
             let mut parent = String::new();
             for name in source.split("::").filter(|s| !s.is_empty()) {
                 if !members
                     .get(&parent)
                     .and_then(|m| m.get(name))
-                    .is_some_and(|scope| inside(&module, scope))
+                    .is_some_and(|scope| scope.contains(&module))
                 {
                     return Err(format!("unresolved or private Rust glob import '{path}::*'"));
                 }
@@ -173,22 +264,27 @@ impl Names {
                 return Err("cyclic Rust glob imports".into());
             }
             for module in ready {
-                let mut selected = BTreeMap::<String, (String, String)>::new();
+                let mut selected = BTreeMap::<String, (String, Visibility)>::new();
                 for (source, visible) in imports.remove(&module).unwrap() {
                     for (name, scope) in members.get(&source).into_iter().flatten() {
-                        if !inside(&module, scope) || members.get(&module).is_some_and(|m| m.contains_key(name)) {
+                        if !scope.contains(&module) || members.get(&module).is_some_and(|m| m.contains_key(name)) {
                             continue;
                         }
                         if primitive_name(name) {
                             return Err(format!("glob import may shadow primitive type '{name}'"));
                         }
+                        // Glob sources were resolved before importing any names.
+                        // A newly imported crate name could change that choice.
+                        if self.dependencies.contains_key(name) {
+                            return Err(format!("glob import may shadow Cargo dependency '{name}'"));
+                        }
                         let target = self.resolve("", &join("crate", &join(&source, name)))?;
-                        let restriction = if scope.len() > visible.len() { scope } else { &visible };
+                        let restriction = scope.max(&visible);
                         if let Some((prior, old_scope)) = selected.get_mut(name) {
                             if *prior != target {
                                 return Err(format!("ambiguous Rust glob import '{}'", join(&module, name)));
                             }
-                            if restriction.len() < old_scope.len() {
+                            if restriction < old_scope {
                                 *old_scope = restriction.clone();
                             }
                         } else {
@@ -221,6 +317,21 @@ impl Names {
                 return Err(format!("ambiguous Rust string module '{}'", alias.path));
             }
         }
-        Ok(())
+        let mut exports = Exports {
+            modules: BTreeMap::new(),
+            traits,
+        };
+        for module in self.modules.iter().map(String::as_str).chain([""]) {
+            if !opaque.contains(module) {
+                let names = members
+                    .remove(module)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(name, visibility)| (visibility == Visibility::Public).then_some(name))
+                    .collect();
+                exports.modules.insert(module.into(), names);
+            }
+        }
+        Ok(exports)
     }
 }

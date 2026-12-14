@@ -3,6 +3,7 @@
 
 mod globs;
 use super::{Cursor, Result, primitive, primitive_name};
+use globs::Visibility;
 pub(super) use globs::visibility;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ pub(crate) type Libraries = HashMap<PathBuf, Arc<Library>>;
 /// Preserve the Rust path of each function separately from the spelling
 /// of its linker symbol, including extern "C" functions with export_name.
 pub(crate) struct Library {
+    pub(super) exports: globs::Exports,
     pub(super) names: Names,
     pub(super) functions: HashMap<String, Function>,
 }
@@ -115,7 +117,7 @@ impl Names {
     pub(super) fn note_item(
         &mut self,
         module: &str,
-        visible: &str,
+        visible: &Visibility,
         mut head: Cursor<'_>,
         body: Option<Cursor<'_>>,
     ) -> Result<()> {
@@ -418,12 +420,19 @@ impl Names {
 
     /// Parse a use tree including nested groups, self and renaming.
     /// Never ignore a glob that might introduce a shadowing type.
-    pub(super) fn import(&mut self, module: &str, visible: &str, c: &mut Cursor<'_>) -> Result<()> {
+    pub(super) fn import(&mut self, module: &str, visible: &Visibility, c: &mut Cursor<'_>) -> Result<()> {
         self.use_tree(module, visible, c, "", 0)?;
         c.expect(";")
     }
 
-    fn use_tree(&mut self, module: &str, visible: &str, c: &mut Cursor<'_>, start: &str, depth: usize) -> Result<()> {
+    fn use_tree(
+        &mut self,
+        module: &str,
+        visible: &Visibility,
+        c: &mut Cursor<'_>,
+        start: &str,
+        depth: usize,
+    ) -> Result<()> {
         if depth > 48 {
             return Err("Rust use nesting limit".into());
         }
@@ -443,7 +452,7 @@ impl Names {
                 if path.is_empty() {
                     return Err("missing Rust glob import path".into());
                 }
-                self.globs.pending.push((module.into(), path, visible.into()));
+                self.globs.pending.push((module.into(), path, visible.clone()));
                 return Ok(());
             }
             let next = c.ident()?;
@@ -457,6 +466,9 @@ impl Names {
         };
         let local = if c.eat("as") { c.ident()? } else { leaf };
         if local == "_" {
+            if *visible == Visibility::Public {
+                self.globs.opaque.insert(module.into());
+            }
             self.anonymous_import = true;
             return Ok(());
         }

@@ -155,6 +155,96 @@ fn cross_crate_paths_preserve_source_names_and_lexical_scope() {
 }
 
 #[test]
+fn dependency_globs_follow_the_selected_package_and_public_reexports() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-dependency-globs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let old = dir.join("v1.rs");
+    let new = dir.join("v2.rs");
+    let stream = [
+        artifact(&new, "math@2", "math_v2", "lib"),
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&old, "math@1", "math_v1", "lib"),
+    ]
+    .join("\n");
+    let library = r#"
+        mod inner {
+            pub type Word = u32;
+            pub const STEP:Word = 2;
+            pub fn bump(x:Word)->Word { x + 1 }
+            pub(crate) const RESTRICTED:u32 = 3;
+            pub(super) trait Hidden { fn wrapping_add(self, x:u32)->u32; }
+        }
+        pub mod api { pub use crate::inner::*; }
+        pub use api as prelude;
+        pub use api::*;
+        const PRIVATE:u32 = 7;
+    "#;
+    std::fs::write(&old, library).unwrap();
+    std::fs::write(&new, library.replace("x + 1", "x + 4")).unwrap();
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |version: &str, imports: &str, body: &str| -> Result<Status, String> {
+        let graph = GRAPH.replace("math@1", version);
+        let mut opts = c::Options::default();
+        opts.rust_targets = parse_with_metadata(&stream, Some(&graph), &opts.rust, Some("sensor"))?;
+        let paths = opts
+            .rust_targets
+            .iter()
+            .rev()
+            .map(|t| t.path.clone())
+            .collect::<Vec<_>>();
+        let source = format!(r#"{imports} #[no_mangle] pub extern "C" fn f(x:u32)->u32 {{ {body} }}"#);
+        std::fs::write(&main, source).unwrap();
+        let p = c::parse_files(&paths, &opts)?;
+        let report = verify(&p, &image, &Default::default());
+        Ok(report.funcs.iter().find(|f| f.name == "f").unwrap().status.clone())
+    };
+    for imports in [
+        "use math::*;",
+        "use math::api::*;",
+        "use math::prelude::*;",
+        "use math as other; use other::*;",
+        "extern crate math as other; use other::*;",
+        "mod local { pub use math::prelude::*; } use local::*;",
+    ] {
+        let body = "let y:Word=bump(x); y.wrapping_add(STEP)";
+        assert_eq!(check("math@1", imports, body).unwrap(), Status::Proved, "{imports}");
+        assert!(
+            matches!(check("math@2", imports, body), Ok(Status::Mismatch(_))),
+            "{imports}"
+        );
+    }
+    for name in ["PRIVATE", "RESTRICTED"] {
+        assert!(matches!(
+            check("math@1", "use math::*;", &format!("x + {name}")),
+            Ok(Status::Unsupported(_))
+        ));
+    }
+    for imports in ["use math::inner::*;", "use math_v1::*;", "use absent::*;"] {
+        assert!(check("math@1", imports, "x+3").is_err(), "{imports}");
+    }
+    for extra in [
+        "pub trait Other { fn wrapping_add(&self,x:u32)->u32; }",
+        "pub trait Other {} pub fn Other() {}",
+        "mod hidden { pub trait Extension {} } pub use hidden::Extension as Extra;",
+        "mod hidden { pub trait Extension {} } pub use hidden::Extension as _;",
+        "pub mod math {}",
+        "pub type Option = u32;",
+        "pub fn Some(x:u32)->u32 { x }",
+        "pub type u32 = i32;",
+        "pub use absent::Thing;",
+    ] {
+        std::fs::write(&old, format!("{library} {extra}")).unwrap();
+        assert!(check("math@1", "use math::*;", "x.wrapping_add(3)").is_err(), "{extra}");
+    }
+}
+
+#[test]
 fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     use std::{fs, process::Command};
     let target = "thumbv7em-none-eabi";
@@ -211,6 +301,12 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         use my_math::{add as inc, Word as Number};
         #[unsafe(no_mangle)]
         pub extern "C" fn answer(x:Number)->Number { inc(x).wrapping_add(my_math::BASE) }
+
+        mod nested {
+            use my_math::prelude::*;
+            #[unsafe(no_mangle)]
+            pub extern "C" fn via_glob(x:Word)->Word { add(x) ^ BASE }
+        }
     "#,
     )
     .unwrap();
@@ -220,6 +316,7 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         #[cfg(all(feature="fast", feature="more"))]
         #[inline(always)]
         pub fn add(x:u32)->u32 { x.wrapping_add(1) }
+        pub mod prelude { pub use crate::{add, Word, BASE}; }
     "#;
     let child = helper.join("src/lib.rs");
     fs::write(&child, body).unwrap();
@@ -284,7 +381,9 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            text.lines().any(|l| l.starts_with(verdict) && l.contains("answer"))
+            ["answer", "via_glob"].iter().all(|name| text
+                .lines()
+                .any(|l| l.starts_with(verdict) && l.split_whitespace().nth(1) == Some(name)))
                 && text.contains("Cargo consumer dependency my_math"),
             "{text}\n{}",
             String::from_utf8_lossy(&out.stderr)

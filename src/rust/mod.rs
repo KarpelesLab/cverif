@@ -996,7 +996,7 @@ pub(crate) fn parse_unit(
         }
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
-    krate.names.finish_imports()?;
+    let exports = krate.names.finish_imports()?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
@@ -1134,6 +1134,7 @@ pub(crate) fn parse_unit(
         libraries.insert(
             sources[0].path.clone(),
             Arc::new(modules::Library {
+                exports,
                 names: krate.names,
                 functions,
             }),
