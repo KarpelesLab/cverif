@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_option_and_result_callbacks() {
-    rust_source::check_fixture("rust_combinators", 12);
+    rust_source::check_fixture("rust_combinators", 16);
 }
 
 fn check(body: &str) -> Status {
@@ -39,4 +39,30 @@ fn eager_defaults_precede_move_capture() {
     assert!(matches!(check(&body.replace("x ^= 7", "x ^= 8")), Status::Mismatch(_)));
     assert!(matches!(check("Some(x).map_or(7/x, |v| v)"), Status::Unsupported(_)));
     assert_eq!(check("Some(x).map_or_else(|| 7/x, |v| v)"), Status::Proved);
+}
+
+#[test]
+fn messages_run_after_the_receiver_even_on_success() {
+    let body = r#"let y = {x ^= 5; Some(x)}.expect({ x = x.wrapping_add(1); "present" });
+                  y ^ 5 ^ (x ^ y.wrapping_add(1))"#;
+    assert_eq!(check(body), Status::Proved);
+    assert!(matches!(
+        check(&body.replacen("add(1)", "add(2)", 1)),
+        Status::Mismatch(_)
+    ));
+    for (receiver, method, other) in [
+        ("let a:Option<u32> = Some(x);", "expect", "None"),
+        ("let a:Result<u32,u32> = Ok(x);", "expect", "Err(x)"),
+        ("let a:Result<u32,u32> = Err(x);", "expect_err", "Ok(x)"),
+    ] {
+        let body = format!(r#"{receiver} a.{method}("message")"#);
+        assert_eq!(check(&body), Status::Proved);
+        let failure = format!(
+            "{} = {other}; a.{method}(\"message\")",
+            receiver.split_once(" = ").unwrap().0
+        );
+        assert!(matches!(check(&failure), Status::Unsupported(ref msg) if msg.contains("may panic")));
+        let division = body.replace("\"message\"", "{ x = 1 / x; \"message\" }");
+        assert!(matches!(check(&division), Status::Unsupported(_)));
+    }
 }

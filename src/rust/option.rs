@@ -197,6 +197,20 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(value.loc, ty, vec![(0, value), (width, present)]))
     }
 
+    /// The receiver is already saved. Evaluate the message even on success
+    /// and check the variant before loading the payload, including records
+    /// such as a borrowed string which cannot be passed to a scalar builtin.
+    pub(super) fn require_variant(&mut self, value: Expr, valid: Expr, message: Option<Expr>) -> Result<Expr> {
+        let check = self.builtin("__builtin_rust.unwrap".into(), VOID, vec![valid]);
+        let result = then(check, value);
+        match message {
+            Some(x) if memory::is_str(self.prog, x.ty) => Ok(then(x, result)),
+            Some(x) if x.ty == expr::NEVER => Ok(then(self.resolve(x, VOID)?, result)),
+            Some(_) => Err("expected a Rust string message".into()),
+            None => Ok(result),
+        }
+    }
+
     /// A None never dereferences the private placeholder for the absent
     /// reference. Only built-in scalar Clone implementations copy by value.
     fn copied_payload(&mut self, value: Expr, present: Expr) -> Result<Expr> {
@@ -232,11 +246,7 @@ impl<'a> Parser<'_, 'a> {
             }
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
-            ("unwrap", None) if memory::is_str(self.prog, ty) || self.names.types.is_wide(ty) => {
-                let checked = self.builtin("__builtin_rust.unwrap".into(), BOOL, vec![flag.clone(), flag]);
-                then(checked, value)
-            }
-            ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ty, vec![value, flag]),
+            ("unwrap", arg @ None) | ("expect", arg @ Some(_)) => self.require_variant(value, flag, arg)?,
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());
             }

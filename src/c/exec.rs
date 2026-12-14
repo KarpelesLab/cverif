@@ -9202,12 +9202,12 @@ impl<'a> CExec<'a> {
                     }
                     return Ok(void);
                 }
-                if method == "unwrap" && vals.len() == 2 {
-                    let present = ctx.tm.nonzero(vals[1].0);
+                if method == "unwrap" && vals.len() == 1 {
+                    let present = ctx.tm.nonzero(vals[0].0);
                     if !ctx.implied(present) {
-                        return Err(Stop::Unsupported("Rust Option::unwrap may panic".into()));
+                        return Err(Stop::Unsupported("Rust unwrap or expect may panic".into()));
                     }
-                    return Ok(vals[0].0);
+                    return Ok(void);
                 }
                 if matches!(method, "value.div" | "value.rem" | "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
                     self.divides |= division_kind(ctx.tm.width(vals[0].0), vals[0].1);

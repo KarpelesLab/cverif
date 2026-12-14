@@ -152,8 +152,14 @@ impl Parser<'_, '_> {
             ("is_err", None) => failed,
             ("ok", None) => self.wrap_option(payload, passed)?,
             ("err", None) => self.wrap_option(cast(payload, err), failed)?,
-            ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ok, vec![payload, passed]),
-            ("unwrap_err", None) => self.builtin("__builtin_rust.unwrap".into(), err, vec![cast(payload, err), failed]),
+            ("unwrap", arg @ None) | ("expect", arg @ Some(_)) => self.require_variant(payload, passed, arg)?,
+            ("unwrap_err", arg @ None) | ("expect_err", arg @ Some(_)) => {
+                self.require_variant(cast(payload, err), failed, arg)?
+            }
+            ("unwrap_or_default", None) if self.prog.is_arith(ok) => {
+                let fallback = expr(loc, ok, EK::Const(0));
+                self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, fallback])
+            }
             ("unwrap_or", Some(fallback)) => {
                 let v = self.resolve(fallback, ok)?;
                 self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, v])

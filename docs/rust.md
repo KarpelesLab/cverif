@@ -457,6 +457,10 @@ requirements.
   `let … else`, `match` and selected methods. An expression can use `?`
   to return early for `None` or a matching error type, including in a
   short-circuited operand. General error conversions are unsupported.
+  For `unwrap`, `expect` and their `_err` variants, cverif must prove
+  the receiver has the required variant. It evaluates an `expect`
+  message after the receiver, including on successful paths.
+  Scalar results can use `unwrap_or_default`.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`

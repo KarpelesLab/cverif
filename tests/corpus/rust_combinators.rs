@@ -60,3 +60,28 @@ pub fn lazy_option(x:Option<u32>, mut y:u32) -> u32 {
 pub fn eager_capture(x:Option<u32>, mut y:u32) -> u32 {
     x.map_or({y ^= 7; y}, move |v| v ^ y)
 }
+
+#[unsafe(no_mangle)]
+pub fn present(x: Option<u32>, mut y: u32) -> u32 {
+    if x.is_some() {
+        let value = x.expect({ y ^= 9; "present" });
+        value.wrapping_add(y)
+    } else {
+        y
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn expect_ok(x: Result<u32,i32>) -> u32 {
+    if x.is_err() { 33 } else { x.expect("success") }
+}
+
+#[unsafe(no_mangle)]
+pub fn expect_error(x: Result<u32,i32>) -> i32 {
+    if x.is_err() { x.expect_err("failure") } else { 11 }
+}
+
+#[unsafe(no_mangle)]
+pub fn default_result(x: Result<u32,i32>) -> u32 {
+    x.unwrap_or_default()
+}
