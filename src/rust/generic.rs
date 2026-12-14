@@ -263,7 +263,14 @@ pub(super) fn bind<'a>(
         }
         if let Some(n) = arg.value {
             names.const_names.insert(path.clone());
-            names.constants.insert(path, (arg.ty, n));
+            names.constants.insert(
+                path,
+                constant::Value {
+                    ty: arg.ty,
+                    bits: n,
+                    core_paths: false,
+                },
+            );
         } else {
             if !names.types.is_struct(arg.ty) {
                 names.primitive_params.insert(path.clone());
@@ -456,7 +463,8 @@ impl<'a> Parser<'_, 'a> {
                         let id = primitive(ty).ok_or("unsupported const parameter type")?;
                         let n = constant::evaluate(self.prog, &self.names, self.module, id, &mut value)?;
                         value.done()?;
-                        constant_arg(ty, n)?
+                        self.core_paths |= n.core_paths;
+                        constant_arg(ty, n.bits)?
                     } else {
                         let before = c.t;
                         let ty = c.scalar_type(&self.names, self.module)?;

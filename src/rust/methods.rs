@@ -496,7 +496,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn trait_call(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         let path = c.qualified_item(&self.names, self.module, associated::Kind::Value)?;
-        if let Some((ty, n)) = self.names.constant(&path)? {
+        if let Some((ty, n)) = self.named_constant(&path)? {
             return Ok(expr::expr(loc, ty, EK::Const(n)));
         }
         self.direct_call(loc, &path, None, c.group("(")?, depth)

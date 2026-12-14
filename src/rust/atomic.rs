@@ -53,7 +53,7 @@ pub(super) fn initializer<'a>(
     let value = constant::evaluate(prog, names, module, elem, &mut args)?;
     args.eat(",");
     args.done()?;
-    Ok(value)
+    Ok(value.bits)
 }
 
 impl<'a> Parser<'_, 'a> {

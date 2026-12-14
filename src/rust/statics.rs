@@ -22,7 +22,7 @@ fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, sr
         };
         return Ok(bits ^ (u64::from(negative) << (prog.bits(ty) - 1)));
     }
-    constant::evaluate(prog, names, module, ty, src)
+    constant::evaluate(prog, names, module, ty, src).map(|v| v.bits)
 }
 
 /// A byte string can be copied into an array or borrowed as a thin

@@ -98,13 +98,22 @@ fn check_unit(prog: &Program, value: &Expr) -> Result<()> {
     Err("unsupported Rust unit constant".into())
 }
 
-fn evaluated<'a>(
+/// Preserve the assumptions behind a folded value when it passes through
+/// other constants, an associated item or a dependency re-export.
+#[derive(Clone, Copy)]
+pub(super) struct Value {
+    pub ty: TypeId,
+    pub bits: u64,
+    pub core_paths: bool,
+}
+
+pub(super) fn evaluate<'a>(
     prog: &mut Program,
     names: &Names,
     module: &'a str,
     ty: TypeId,
     src: &mut Cursor<'a>,
-) -> Result<(u64, bool)> {
+) -> Result<Value> {
     if !prog.is_integer(ty) && !matches!(ty, BOOL | VOID) {
         return Err("expected integer constant".into());
     }
@@ -132,17 +141,11 @@ fn evaluated<'a>(
     } else {
         fold(parser.prog, &expr).ok_or("unsupported Rust constant expression")?
     };
-    Ok((n, parser.core_paths))
-}
-
-pub(super) fn evaluate<'a>(
-    prog: &mut Program,
-    names: &Names,
-    module: &'a str,
-    ty: TypeId,
-    src: &mut Cursor<'a>,
-) -> Result<u64> {
-    evaluated(prog, names, module, ty, src).map(|(n, _)| n)
+    Ok(Value {
+        ty,
+        bits: n,
+        core_paths: parser.core_paths,
+    })
 }
 
 fn read_definition<'a>(
@@ -151,7 +154,7 @@ fn read_definition<'a>(
     module: &'a str,
     mut src: Cursor<'a>,
     anonymous: bool,
-) -> Result<((TypeId, u64), bool)> {
+) -> Result<Value> {
     src.expect(":")?;
     let ty = if anonymous && src.peek() == "(" {
         src.group("(")?.done()?;
@@ -160,18 +163,13 @@ fn read_definition<'a>(
         src.scalar_type(names, module)?
     };
     src.expect("=")?;
-    let (v, paths) = evaluated(prog, names, module, ty, &mut src)?;
+    let v = evaluate(prog, names, module, ty, &mut src)?;
     src.done()?;
-    Ok(((ty, v), paths))
+    Ok(v)
 }
 
-pub(super) fn definition<'a>(
-    prog: &mut Program,
-    names: &Names,
-    module: &'a str,
-    src: Cursor<'a>,
-) -> Result<(TypeId, u64)> {
-    read_definition(prog, names, module, src, false).map(|(value, _)| value)
+pub(super) fn definition<'a>(prog: &mut Program, names: &Names, module: &'a str, src: Cursor<'a>) -> Result<Value> {
+    read_definition(prog, names, module, src, false)
 }
 
 pub(super) fn byte(loc: Loc, spelling: &str) -> Result<Expr> {
@@ -229,6 +227,13 @@ pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Curs
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn named_constant(&mut self, path: &str) -> Result<Option<(TypeId, u64)>> {
+        Ok(self.names.constant(path)?.map(|value| {
+            self.core_paths |= value.core_paths;
+            (value.ty, value.bits)
+        }))
+    }
+
     pub(super) fn restore_constants(&mut self, scope: Scope) {
         if !Arc::ptr_eq(&scope, &self.names.block_constants) {
             self.names.to_mut().block_constants = scope;
@@ -274,19 +279,20 @@ impl<'a> Parser<'_, 'a> {
         for _ in 0..64 {
             let before = pending.len();
             pending.retain(|&(name, src)| {
-                let Ok((value, paths)) = read_definition(self.prog, &self.names, self.module, src, false) else {
+                let Ok(value) = definition(self.prog, &self.names, self.module, src) else {
                     return true;
                 };
-                self.core_paths |= paths;
-                Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), Some(value));
+                self.core_paths |= value.core_paths;
+                Arc::make_mut(&mut self.names.to_mut().block_constants)
+                    .insert(name.into(), Some((value.ty, value.bits)));
                 false
             });
             if pending.is_empty() {
                 // Underscore items bind no name, so all of them can use
                 // named constants from anywhere in the enclosing block.
                 for src in anonymous {
-                    let (_, paths) = read_definition(self.prog, &self.names, self.module, src, true)?;
-                    self.core_paths |= paths;
+                    let value = read_definition(self.prog, &self.names, self.module, src, true)?;
+                    self.core_paths |= value.core_paths;
                 }
                 return Ok(outer);
             }

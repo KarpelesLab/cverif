@@ -36,7 +36,7 @@ pub(super) fn join(module: &str, name: &str) -> String {
 
 #[derive(Clone, Default)]
 pub(super) struct Names {
-    pub constants: HashMap<String, (super::TypeId, u64)>,
+    pub constants: HashMap<String, super::constant::Value>,
     pub const_names: HashSet<String>,
     pub block_constants: super::constant::Scope,
     pub statics: HashMap<String, Result<u32>>,
@@ -227,7 +227,7 @@ impl Names {
             .map_err(|why| format!("Rust static '{path}': {why}"))
     }
 
-    pub(super) fn constant(&self, path: &str) -> Result<Option<(super::TypeId, u64)>> {
+    pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Value>> {
         if let Some((lib, item)) = self.dependency_item(path)? {
             return Ok(lib.names.constants.get(&item).copied());
         }

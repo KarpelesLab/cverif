@@ -182,7 +182,11 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         .ok_or("expected integer repr on Rust enum")?;
     let mut variants = d.body.ok_or("expected Rust enum body")?;
     let mut values = Vec::new();
-    let mut next = 0u64;
+    let mut next = constant::Value {
+        ty: repr,
+        bits: 0,
+        core_paths: false,
+    };
     while !variants.t.is_empty() {
         let variant = modules::join(path, variants.variant_name()?);
         let value = if variants.eat("=") {
@@ -193,16 +197,19 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         if !variants.eat(",") {
             variants.done()?;
         }
-        next = value.wrapping_add(1);
+        next = constant::Value {
+            bits: value.bits.wrapping_add(1),
+            ..value
+        };
         values.push((variant, value));
     }
     if values.is_empty() {
         return Err("uninhabited Rust enum".into());
     }
     let ty = prog.distinct_copy(repr);
-    prog.rust_enums.insert(ty, values.iter().map(|&(_, v)| v).collect());
-    for (variant, v) in values {
-        names.constants.insert(variant, (ty, v));
+    prog.rust_enums.insert(ty, values.iter().map(|(_, v)| v.bits).collect());
+    for (variant, value) in values {
+        names.constants.insert(variant, constant::Value { ty, ..value });
     }
     Ok(ty)
 }

@@ -434,6 +434,30 @@ fn block_constants_follow_lexical_scope_and_keep_their_type() {
 }
 
 #[test]
+fn folded_constants_keep_standard_library_assumptions() {
+    let declarations = r#"
+        use core::mem::size_of;
+        const N: usize = size_of::<u32>();
+        const FOUR: usize = N;
+        struct Packet;
+        impl Packet { const WIDTH: usize = FOUR; }
+        #[repr(u8)] enum Code { Width = (N-1) as u8, End }
+        const PLAIN: usize = 4;
+    "#;
+    for value in ["N", "FOUR", "Packet::WIDTH", "Code::End as usize", "PLAIN"] {
+        let source = format!("{declarations} #[no_mangle] fn f()->usize {{ {value} }}");
+        let report = raw(&source, &[4, 0x20, 0x70, 0x47]);
+        let f = &report.funcs[0];
+        assert_eq!(f.status, Status::Proved, "{value}");
+        assert_eq!(
+            f.assumes.iter().any(|s| s.contains("standard core library")),
+            value != "PLAIN",
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn anonymous_block_constants_check_each_assertion() {
     let src = r#"
         use core::mem::align_of;

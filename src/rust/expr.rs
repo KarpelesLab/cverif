@@ -1156,7 +1156,7 @@ impl<'a> Parser<'_, 'a> {
                                 let method =
                                     self.names
                                         .associated_path(self.module, &name, method, associated::Kind::Value)?;
-                                if let Some((ty, n)) = self.names.constant(&method)? {
+                                if let Some((ty, n)) = self.named_constant(&method)? {
                                     return Ok(expr(loc, ty, EK::Const(n)));
                                 }
                                 if c.peek() != "(" {
@@ -1222,7 +1222,7 @@ impl<'a> Parser<'_, 'a> {
                 let path = self
                     .names
                     .associated_path(self.module, &name, path, associated::Kind::Value)?;
-                if let Some((ty, v)) = self.names.constant(&path)? {
+                if let Some((ty, v)) = self.named_constant(&path)? {
                     return Ok(expr(loc, ty, EK::Const(v)));
                 }
                 if let Some(&ty) = self.names.types.named.get(&path)
