@@ -793,8 +793,7 @@ impl<'a> Parser<'_, 'a> {
                 if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                     return self.generic_call(loc, &path, c, depth);
                 }
-                if let Some(item) = self.names.statics.get(&path) {
-                    let id = *item.as_ref().map_err(|why| format!("Rust static '{path}': {why}"))?;
+                if let Some(id) = self.names.static_id(&path)? {
                     let ty = self.prog.globals[id as usize].ty;
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));

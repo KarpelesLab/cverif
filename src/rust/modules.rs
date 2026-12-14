@@ -173,6 +173,18 @@ impl Names {
             .and_then(|(lib, item)| lib.functions.get(&item).cloned()))
     }
 
+    pub(super) fn static_id(&self, path: &str) -> Result<Option<u32>> {
+        let result = if let Some((lib, item)) = self.dependency_item(path)? {
+            lib.names.statics.get(&item)
+        } else {
+            self.statics.get(path)
+        };
+        result
+            .cloned()
+            .transpose()
+            .map_err(|why| format!("Rust static '{path}': {why}"))
+    }
+
     pub(super) fn constant(&self, path: &str) -> Result<Option<(super::TypeId, u64)>> {
         if let Some((lib, item)) = self.dependency_item(path)? {
             return Ok(lib.names.constants.get(&item).copied());

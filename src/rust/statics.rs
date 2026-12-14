@@ -73,11 +73,7 @@ fn initializer<'a>(
             name = modules::join(&name, src.ident()?);
         }
         let path = names.resolve(module, &name)?;
-        let id = *names
-            .statics
-            .get(&path)
-            .and_then(|v| v.as_ref().ok())
-            .ok_or("unknown referenced static")?;
+        let id = names.static_id(&path)?.ok_or("unknown referenced static")?;
         let target = prog.globals[id as usize].ty;
         init.relocs.push((0, SymRef::Global(id), 0));
         init.bytes.resize(4, 0);

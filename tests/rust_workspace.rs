@@ -299,3 +299,68 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cross_crate_static_references_keep_the_defining_storage() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+    let dir = fixture("cargo-static-links");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("math.rs");
+    let stream = format!(
+        "{}\n{}",
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib")
+    );
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    let source = r#"
+        use math::{TOTAL as ticks, WORDS as table};
+        #[no_mangle] pub static VIEW: &[u32] = &table;
+        #[no_mangle] pub unsafe fn f() -> u32 { ticks }
+    "#;
+    fs::write(
+        &helper,
+        r#"
+        pub use detail::{COUNT as TOTAL, WORDS};
+        mod detail {
+            #[unsafe(export_name="external")] pub static mut COUNT: u32 = 11;
+            #[unsafe(no_mangle)] pub static WORDS: [u32; 2] = [4, 8];
+        }
+    "#,
+    )
+    .unwrap();
+    // ldr r0, [pc,#4]; ldr r0, [r0]; bx lr; nop; .word &external
+    let image = Image::from_raw(
+        &[
+            1, 0x48, 0, 0x68, 0x70, 0x47, 0, 0xbf, 12, 16, 0, 0, 11, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 16, 16, 0, 0, 2,
+            0, 0, 0,
+        ],
+        0x1000,
+        "00001000 T f\n0000100c D external\n00001010 R WORDS\n00001018 R VIEW\n",
+    )
+    .unwrap();
+    let check = |source: &str| {
+        fs::write(&main, source).unwrap();
+        let p = c::parse_files(&[main.clone(), helper.clone()], &opts).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.data_checked, 3);
+        assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+        assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+        r.funcs[0].status.clone()
+    };
+    assert_eq!(check(source), Status::Proved);
+    assert!(matches!(
+        check(&source.replace("{ ticks }", "{ ticks ^ 1 }")),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check(&source.replace("TOTAL as ticks", "MISSING as ticks")),
+        Status::Unsupported(_)
+    ));
+}
