@@ -404,7 +404,9 @@ requirements.
   to return early for `None` or a matching error type, including in a
   short-circuited operand. General error conversions are unsupported.
 - Local closures can use their definition scope or capture scalar values
-  with `move`. Mutations of captured state persist across calls.
+  with `move`. Mutations of captured state persist across direct calls.
+  Passing a named `move` closure by value to an iterator or `Option`
+  method copies its current scalar state.
   Parameters can copy a borrowed scalar with a pattern such as `|&v|`.
   Explicit returns and `?` leave only that invocation. A closure can get
   its result type from the tail or the caller. When inference is

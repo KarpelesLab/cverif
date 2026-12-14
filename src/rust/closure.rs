@@ -10,12 +10,13 @@ use super::*;
 struct Param<'a> {
     name: &'a str,
     ty: Option<TypeId>,
-    copy: bool,
+    refs: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct Closure<'a> {
     scope: Vec<u32>,
+    moved: bool,
     params: Vec<Param<'a>>,
     ret: Option<TypeId>,
     body: Cursor<'a>,
@@ -55,7 +56,13 @@ impl<'a> Parser<'_, 'a> {
         if !c.eat("||") {
             c.expect("|")?;
             while !c.eat("|") {
-                let copy = c.eat("&");
+                let refs = if c.eat("&&") {
+                    2
+                } else if c.eat("&") {
+                    1 + usize::from(c.eat("&"))
+                } else {
+                    0
+                };
                 c.eat("mut");
                 let name = c.ident()?;
                 let ty = if c.eat(":") {
@@ -63,7 +70,7 @@ impl<'a> Parser<'_, 'a> {
                 } else {
                     None
                 };
-                params.push(Param { name, ty, copy });
+                params.push(Param { name, ty, refs });
                 if !c.eat(",") {
                     c.expect("|")?;
                     break;
@@ -80,6 +87,7 @@ impl<'a> Parser<'_, 'a> {
         }
         Ok(Closure {
             scope: self.scope.clone(),
+            moved: false,
             params,
             ret,
             body: c,
@@ -114,6 +122,7 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
         let mut captures = vec![];
+        closure.moved = moved;
         if moved {
             // Move closures snapshot captured scalar values at definition,
             // even if a Copy variable is assigned again before the call.
@@ -157,20 +166,22 @@ impl<'a> Parser<'_, 'a> {
         for (param, arg) in call.params.into_iter().zip(args) {
             let ty = param.ty.unwrap_or(arg.ty);
             let arg = self.resolve(arg, ty)?;
-            if param.copy {
+            if param.refs > 0 {
                 // Bind the pattern once all arguments have been evaluated.
-                if !memory::is_ref(self.prog, ty) {
-                    return Err("expected a reference for a Rust closure pattern".into());
-                }
-                let elem = self.prog.pointee(ty).unwrap();
-                if !self.prog.is_arith(elem) || self.prog.is_atomic(elem) {
-                    return Err("unsupported Rust reference pattern in closure".into());
-                }
                 self.prog.strict_aliasing_off = true;
-                let (save, ptr) = self.save("<closure argument>", arg);
+                let (save, mut value) = self.save("<closure argument>", arg);
                 before.push(save);
-                let place = expr(ptr.loc, elem, EK::Deref(Box::new(ptr)));
-                let value = expr(place.loc, elem, EK::Load(Box::new(place)));
+                for _ in 0..param.refs {
+                    if !memory::is_ref(self.prog, value.ty) {
+                        return Err("expected a reference for a Rust closure pattern".into());
+                    }
+                    let elem = self.prog.pointee(value.ty).unwrap();
+                    if self.prog.is_atomic(elem) || !(self.prog.is_arith(elem) || memory::is_ref(self.prog, elem)) {
+                        return Err("unsupported Rust reference pattern in closure".into());
+                    }
+                    let place = expr(value.loc, elem, EK::Deref(Box::new(value)));
+                    value = expr(place.loc, elem, EK::Load(Box::new(place)));
+                }
                 nested.push(self.locals.len() as u32);
                 patterns.push(self.save(param.name, value).0);
             } else {
@@ -240,17 +251,39 @@ impl<'a> Parser<'_, 'a> {
         self.invoke(call, values, depth)
     }
 
-    pub(super) fn option_closure(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let (save, value, flag) = self.unpack(x)?;
-        let loc = value.loc;
+    /// Evaluate a callback argument at the call site, before deciding
+    /// whether to run its body. A move closure passed by value receives
+    /// its own copy of captured scalar state. Ordinary captures still
+    /// refer to the original locals.
+    pub(super) fn callback(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Closure<'a>> {
+        let loc = args.loc();
         if args.t.last().is_some_and(|t| t.text == ",") {
             args.t = &args.t[..args.t.len() - 1];
         }
-        // The immediate closure is created after evaluating the receiver.
-        // Its body executes only in the selected branch.
-        let moved = args.eat("move");
-        let mut call = self.closure(args)?;
-        let captures = self.capture(&mut call, moved, loc)?;
+        let (mut call, moved) = if starts(args) {
+            let moved = args.eat("move");
+            (self.closure(args)?, moved)
+        } else {
+            let name = args.ident()?;
+            args.done()?;
+            let call = self
+                .scope
+                .iter()
+                .rev()
+                .find(|&&id| &*self.locals[id as usize].name == name)
+                .and_then(|id| self.closures.get(id))
+                .ok_or("expected a local Rust closure")?;
+            (call.clone(), call.moved)
+        };
+        setup.extend(self.capture(&mut call, moved, loc)?);
+        Ok(call)
+    }
+
+    pub(super) fn option_closure(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (save, value, flag) = self.unpack(x)?;
+        let loc = value.loc;
+        let mut captures = vec![];
+        let call = self.callback(args, &mut captures)?;
         let condition = |a: Expr, b: Expr| expr(loc, a.ty, EK::Cond(Box::new(flag.clone()), Box::new(a), Box::new(b)));
         let result = match name {
             "unwrap_or_else" => {

@@ -526,7 +526,12 @@ impl<'a> Parser<'_, 'a> {
         if super::memory::is_ref(self.prog, ty) {
             return Err(format!("unsupported reference method '{name}'"));
         }
-        if option::payload(self.prog, ty).is_some() && closure::starts(args) {
+        if option::payload(self.prog, ty).is_some()
+            && matches!(
+                name,
+                "map" | "and_then" | "unwrap_or_else" | "is_some_and" | "is_none_or"
+            )
+        {
             return self.option_closure(a, name, args, depth);
         }
         if let Some(elem) = self.prog.pointee(ty) {

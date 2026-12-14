@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 24);
+    rust_source::check_fixture("rust_closures", 26);
 }
 
 fn check(body: &str) -> Status {
@@ -78,4 +78,18 @@ fn early_exit_returns_to_the_closure_caller() {
     assert_eq!(check(body), Status::Proved);
     assert!(matches!(check(&body.replace("u32::MAX", "0")), Status::Mismatch(_)));
     assert_eq!(check("let f = || { return x; }; f()"), Status::Proved);
+}
+
+#[test]
+fn passing_a_closure_by_value_copies_move_state() {
+    let moved = "let mut f = move |v:u32| { x ^= v; x }; let _ = Some(3u32).map(f); f(0u32)";
+    assert_eq!(check(moved), Status::Proved);
+    assert!(matches!(
+        check(&moved.replace("f(0u32)", "f(1u32)")),
+        Status::Mismatch(_)
+    ));
+    let direct = "let mut f = move |v:u32| { x ^= v; x }; f(3u32); f(0u32)";
+    assert!(matches!(check(direct), Status::Mismatch(_)));
+    let borrowed = "let f = |v:u32| { x ^= v; x }; let _ = Some(3u32).map(f); x";
+    assert!(matches!(check(borrowed), Status::Mismatch(_)));
 }

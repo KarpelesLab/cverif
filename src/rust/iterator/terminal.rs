@@ -20,31 +20,6 @@ impl<'a> Parser<'_, 'a> {
                     && self.is_array(ty)))
     }
 
-    fn iter_closure(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<closure::Closure<'a>> {
-        if let [rest @ .., last] = args.t
-            && last.text == ","
-        {
-            args.t = rest;
-        }
-        if !closure::starts(args) {
-            let name = args.ident()?;
-            args.done()?;
-            return self
-                .scope
-                .iter()
-                .rev()
-                .find(|&&id| &*self.locals[id as usize].name == name)
-                .and_then(|id| self.closures.get(id))
-                .cloned()
-                .ok_or("expected a local Rust iterator closure".into());
-        }
-        let loc = args.loc();
-        let moved = args.eat("move");
-        let mut call = self.closure(args)?;
-        setup.extend(self.capture(&mut call, moved, loc)?);
-        Ok(call)
-    }
-
     pub(in crate::rust) fn iterator_terminal(&mut self, value: Expr, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.reduce(c, depth, |parser, suffix, setup| {
             parser.array_receiver(value, suffix, setup)
@@ -188,7 +163,7 @@ impl<'a> Parser<'_, 'a> {
                     return Err("fold requires a typed scalar initializer".into());
                 }
                 let acc = self.iter_binding(setup, "<iterator result>", init);
-                let call = self.iter_closure(args, setup)?;
+                let call = self.callback(args, setup)?;
                 let next = self.invoke(call, vec![acc.clone(), item], depth)?;
                 let next = self.resolve(next, acc.ty)?;
                 (SK::Expr(assign(&acc, next)), acc)
@@ -196,7 +171,7 @@ impl<'a> Parser<'_, 'a> {
             "position" | "rposition" => {
                 let found = self.iter_binding(setup, "<found>", expr(loc, BOOL, EK::Const(0)));
                 let pos = self.iter_binding(setup, "<position>", expr(loc, UINT, EK::Const(0)));
-                let call = self.iter_closure(args, setup)?;
+                let call = self.callback(args, setup)?;
                 let cond = self.invoke(call, vec![item], depth)?;
                 let cond = self.resolve(cond, BOOL)?;
                 // The returned position is in the original traversal order,
@@ -219,7 +194,7 @@ impl<'a> Parser<'_, 'a> {
                 let all = name == "all";
                 let init = expr(loc, BOOL, EK::Const(u64::from(all)));
                 let acc = self.iter_binding(setup, "<iterator result>", init);
-                let call = self.iter_closure(args, setup)?;
+                let call = self.callback(args, setup)?;
                 let cond = self.invoke(call, vec![item], depth)?;
                 let cond = self.resolve(cond, BOOL)?;
                 let stop = if all {
@@ -232,7 +207,7 @@ impl<'a> Parser<'_, 'a> {
                 (SK::If(stop, Box::new(body), None), acc)
             }
             "for_each" => {
-                let call = self.iter_closure(args, setup)?;
+                let call = self.callback(args, setup)?;
                 let body = self.invoke(call, vec![item], depth)?;
                 if body.ty != VOID {
                     return Err("for_each closure must return unit".into());

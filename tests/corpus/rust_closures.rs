@@ -193,3 +193,18 @@ pub fn infer_chain(x:u32, y:u32) -> u32 {
     };
     f(x).unwrap_or(1)
 }
+
+#[unsafe(no_mangle)]
+pub fn copied_callback(mut x:u32, y:Option<u32>) -> u32 {
+    let mut f = move |v:u32| { x ^= v; x };
+    let a = f(3);
+    let b = y.map(f).unwrap_or(a);
+    b ^ f(0)
+}
+
+#[unsafe(no_mangle)]
+pub fn shared_callback(mut x:u32, y:Option<u32>) -> u32 {
+    let f = |v:u32| { x ^= v; x };
+    let _ = y.map(f);
+    x
+}
