@@ -1453,6 +1453,15 @@ impl Terms {
                 return self.zext(q, w);
             }
         }
+        // Unsigned division of two equally widened operands fits in
+        // their original width. Division by zero returns zero at either
+        // width. This also matches hardware UDIV on byte and halfword data.
+        if let (&Node::ZExt(x), &Node::ZExt(y)) = (self.node(a), self.node(b))
+            && self.width(x) == self.width(y)
+        {
+            let quotient = self.udiv(x, y);
+            return self.zext(quotient, w);
+        }
         self.intern(Node::UDiv(a, b), w)
     }
 
@@ -3491,6 +3500,16 @@ impl Terms {
                 let k = self.konst(wx, rv);
                 return self.eq(x, k);
             }
+            // The largest possible unsigned quotient occurs only for
+            // MAX / 1. In particular 1 + (x - 1) / d cannot wrap to
+            // zero when x is nonzero, for any d including zero.
+            Node::UDiv(x, dv) if rv == mask(w) => {
+                let max = self.konst(w, rv);
+                let one = self.konst(w, 1);
+                let at_max = self.eq(x, max);
+                let by_one = self.eq(dv, one);
+                return self.and(at_max, by_one);
+            }
             // floor(x / d) == 0  <=>  x < d  (unsigned, d a non-zero constant).
             Node::UDiv(x, dv) if rv == 0 && self.as_const(dv).is_some_and(|d| d > 0) => {
                 return self.ult(x, dv);
@@ -4432,6 +4451,38 @@ mod tests {
         // The bound itself no longer fits below 16 bits.
         let narrow = tm.trunc(sum, 15);
         assert_eq!(tm.ubound(narrow, 0), mask(15));
+    }
+
+    #[test]
+    fn unsigned_quotient_width_and_maximum() {
+        for w in [2, 8, 16, 32, 64] {
+            let mut tm = Terms::new();
+            let x = tm.sym("x", w);
+            let d = tm.sym("d", w);
+            let Node::Sym(xid) = *tm.node(x) else { unreachable!() };
+            let Node::Sym(did) = *tm.node(d) else { unreachable!() };
+            let q = tm.udiv(x, d);
+            let (a, b) = (tm.zext(x, 64), tm.zext(d, 64));
+            assert_eq!(tm.udiv(a, b), tm.zext(q, 64));
+            let max = tm.konst(w, mask(w));
+            let one = tm.konst(w, 1);
+            let (at_max, by_one) = (tm.eq(x, max), tm.eq(d, one));
+            let is_max = tm.eq(q, max);
+            assert_eq!(is_max, tm.and(at_max, by_one));
+            for a in [0, 1, mask(w) - 1, mask(w)] {
+                for b in [0, 1, 2, mask(w)] {
+                    let mut env = Env::default();
+                    env.syms.insert(xid, a);
+                    env.syms.insert(did, b);
+                    let expected = a.checked_div(b).unwrap_or(0);
+                    assert_eq!(tm.eval(q, &env, &mut Default::default()), expected);
+                    assert_eq!(
+                        tm.eval(is_max, &env, &mut Default::default()),
+                        u64::from(expected == mask(w))
+                    );
+                }
+            }
+        }
     }
 
     /// A signed 32-bit divisor passed to a 64-bit helper as a pair of
