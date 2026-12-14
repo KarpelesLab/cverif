@@ -402,6 +402,8 @@ impl<'a> Parser<'_, 'a> {
         let saved = *c;
         let left = if tail && let Some(literal) = self.expected_array(c, self.ret, 0, true)? {
             literal
+        } else if tail && let Some(record) = self.contextual_record(c, self.ret, 0, true)? {
+            record
         } else {
             self.parse_expr(c, 1, 0)?
         };

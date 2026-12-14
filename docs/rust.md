@@ -298,7 +298,8 @@ access, `sym` and `clobber_abi` remain unsupported.
   `Counter<u32>` and `Buffer<u8, 16>`. The front end specializes inherent
   methods and local trait implementations for the owners named in the
   source. A constructor can use `Counter::<u32>(x)` or take its type from
-  an annotation or a direct call's parameter. V0 symbols identify the
+  an annotation, a direct call's parameter or the return type of a
+  function ending with the constructor. V0 symbols identify the
   owner and its arguments, as in `app::Counter<usize>::read`. Inside a
   generic impl, method calls on type parameters remain unsupported.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
@@ -370,6 +371,10 @@ access, `sym` and `clobber_abi` remain unsupported.
   equal-width integers use that convention under an explicit assumption
   of declaration order. Larger mixed-width tuples remain unsupported.
   Local field operations can use the default layout when offsets stay private.
+  Fields can be read directly from temporary values such as `pair(x).1`
+  or `(if flag { a } else { b }).value`. The verifier evaluates the
+  expression once and keeps borrowed temporary fields separate from the
+  original inputs.
 
 ## Semantics and limits
 

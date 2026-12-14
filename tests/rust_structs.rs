@@ -27,6 +27,11 @@ fn rustc_record_layout_and_values() {
 }
 
 #[test]
+fn rustc_fields_of_temporary_values() {
+    rust_source::check_fixture("rust_projection", 11);
+}
+
+#[test]
 fn only_declared_discriminants_are_valid() {
     let src = r#"#[repr(u8)] pub enum Bit { Off, On }
         #[no_mangle] pub extern "C" fn f(b: Bit) -> u32 {

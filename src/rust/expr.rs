@@ -1225,7 +1225,7 @@ impl<'a> Parser<'_, 'a> {
         {
             literal
         } else if let Some(ty) = want
-            && let Some(value) = self.contextual_record(c, ty, depth)?
+            && let Some(value) = self.contextual_record(c, ty, depth, false)?
         {
             value
         } else {

@@ -41,6 +41,32 @@ fn arguments_comparisons_and_assignment_places() {
 }
 
 #[test]
+fn temporary_fields_are_evaluated_once_and_keep_their_own_storage() {
+    let helpers = r#"
+        #[derive(Clone,Copy)]
+        #[repr(transparent)] struct Value(u32);
+        fn next(p:&mut u32)->Value { Value(bump(p)) }
+        fn both(p:&mut u32)->(u32,u32) { (bump(p),bump(p)) }
+        fn set(p:&mut u32){*p=42}
+    "#;
+    for (body, expected, wrong) in [
+        ("pair(next(&mut x).0,next(&mut x).0)", 89, 98),
+        ("both(&mut x).0 + x", 17, 18),
+        ("both(&mut x).1 + x", 18, 17),
+        (
+            "let a=Value(3); let b=Value(5); set(&mut (if x>1{a}else{b}).0); a.0",
+            3,
+            42,
+        ),
+    ] {
+        let src = format!("{HELPERS} {helpers} #[no_mangle] pub fn f()->u32 {{let mut x=7u32; {body}}}");
+        let status = |n| check(&src, &[n, 0x20, 0x70, 0x47]);
+        assert_eq!(status(expected), Status::Proved, "{body}");
+        assert!(matches!(status(wrong), Status::Mismatch(_)), "{body}");
+    }
+}
+
+#[test]
 fn volatile_read_order_is_part_of_the_result() {
     let src = "#[no_mangle] unsafe fn f(p:*const u32)->u32 { p.read_volatile() ^ p.add(1).read_volatile() }";
     // Both binaries xor the same words. Only the first reads p[0] first.

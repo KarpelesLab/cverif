@@ -244,6 +244,7 @@ impl<'a> Parser<'_, 'a> {
         src: &mut Cursor<'a>,
         expected: TypeId,
         depth: usize,
+        tail_only: bool,
     ) -> Result<Option<Expr>> {
         if self.names.types.instances.is_empty() {
             return Ok(None);
@@ -280,7 +281,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let mut fields = probe;
         probe.group(probe.peek())?;
-        if !matches!(probe.peek(), "" | "," | ";") {
+        if !probe.t.is_empty() && (tail_only || !matches!(probe.peek(), "," | ";")) {
             return Ok(None);
         }
         let value = self.construct(src.loc(), ty, &mut fields, depth)?;

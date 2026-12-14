@@ -433,6 +433,14 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn field(&mut self, x: Expr, name: &str) -> Result<Expr> {
         let loc = x.loc;
+        // A value expression such as make_pair(x) or a conditional
+        // creates a temporary before field projection. Keep its own
+        // storage so a borrow of the field cannot mutate a copied input.
+        let x = if !matches!(x.kind, EK::Load(_)) && (self.names.types.is_struct(x.ty) || is_tuple(self.prog, x.ty)) {
+            self.aggregate(loc, x.ty, vec![(0, x)])
+        } else {
+            x
+        };
         let place = if memory::is_ref(self.prog, x.ty) {
             self.prog.strict_aliasing_off = true;
             Expr {
