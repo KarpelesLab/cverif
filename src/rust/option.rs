@@ -42,14 +42,15 @@ pub(super) fn note_declarations(names: &mut Names, module: &str, head: Cursor<'_
     }
 }
 
-/// A private logical record. This layout is never exposed through the
-/// ABI, borrowed, or used to read input memory.
+/// Options usually use private logical records. A NonZero payload
+/// instead uses a single scalar with zero encoding None.
 pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
     prog.rust_options.get(&ty).copied()
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if !integer(inner)
+        && nonzero::base(inner).is_none()
         && !tagged::unit(prog, inner)
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
@@ -61,7 +62,11 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if let Some((&ty, _)) = prog.rust_options.iter().find(|(_, t)| **t == inner) {
         return Ok(ty);
     }
-    let ty = tagged::layout(prog, OPTION, inner, "present")?;
+    let ty = if let Some(raw) = nonzero::base(inner) {
+        prog.distinct_copy(raw)
+    } else {
+        tagged::layout(prog, OPTION, inner, "present")?
+    };
     prog.rust_options.insert(ty, inner);
     Ok(ty)
 }
@@ -97,6 +102,13 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
+        if nonzero::base(inner).is_some() {
+            let ty = option_type(self.prog, inner)?;
+            return Ok(match value {
+                Some(value) => expr::cast(value, ty),
+                None => expr(loc, ty, EK::Const(0)),
+            });
+        }
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
         let value = match value {
             Some(value) => value,
@@ -185,6 +197,12 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option or Result")?;
         let (save, local) = self.save("<receiver>", x);
+        if let Some(raw) = nonzero::base(inner)
+            && nonzero::niche(self.prog, local.ty)
+        {
+            let present = self.binary("!=", expr::cast(local.clone(), raw), expr(loc, raw, EK::Const(0)))?;
+            return Ok((save, expr::cast(local, inner), present));
+        }
         let EK::Load(place) = local.kind else { unreachable!() };
         let read = |ty, offset| {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
@@ -198,6 +216,17 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let ty = option_type(self.prog, value.ty)?;
+        if nonzero::base(value.ty).is_some() {
+            // The value may initialize the receiver referenced by present.
+            let loc = value.loc;
+            let (init, word) = self.save("<optional word>", expr::cast(value, ty));
+            let encoded = expr(
+                loc,
+                ty,
+                EK::Cond(Box::new(present), Box::new(word), Box::new(expr(loc, ty, EK::Const(0)))),
+            );
+            return Ok(then(init, encoded));
+        }
         if tagged::unit(self.prog, value.ty) {
             return Ok(self.aggregate(value.loc, ty, vec![(0, then(value, present))]));
         }
@@ -259,6 +288,9 @@ impl<'a> Parser<'_, 'a> {
             ("unwrap_or", Some(fallback)) if tagged::unit(self.prog, ty) => self.resolve(fallback, ty)?,
             ("unwrap_or_default", None) if tagged::unit(self.prog, ty) => {
                 return Err("custom Rust Default implementation".into());
+            }
+            ("unwrap_or_default", None) if nonzero::base(ty).is_some() => {
+                return Err("no default value for Rust NonZero".into());
             }
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());

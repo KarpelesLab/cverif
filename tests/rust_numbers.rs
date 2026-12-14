@@ -2455,3 +2455,181 @@ fn rustc_int128_arrays_and_slices() {
     let f = unsafe_index.funcs.iter().find(|f| f.name == "safe").unwrap();
     assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
 }
+
+#[test]
+fn rustc_nonzero_words_and_optional_words() {
+    let src = r#"#![no_std]
+        use core::num::{NonZeroU32,NonZeroI32 as Nz};
+        type U = NonZeroU32;
+        #[unsafe(no_mangle)] pub fn new_u(x:u32)->Option<NonZeroU32>{NonZeroU32::new(x)}
+        #[unsafe(no_mangle)] pub fn new_i(x:i32)->Option<Nz>{Nz::new(x)}
+        #[unsafe(no_mangle)] pub fn get_u(x:NonZeroU32)->u32{x.get()}
+        #[unsafe(no_mangle)] pub fn get_i(x:Nz)->i32{x.get()}
+        #[unsafe(no_mangle)] pub fn some(x:U)->Option<U>{Some(x)}
+        #[unsafe(no_mangle)] pub fn none()->Option<U>{None}
+        #[unsafe(no_mangle)] pub fn sure(x:NonZeroU32)->bool{x.get()!=0}
+        #[unsafe(no_mangle)] pub fn test_u(x:Option<U>)->bool{x.is_some()}
+        #[unsafe(no_mangle)] pub fn test_i(x:Option<Nz>)->bool{x.is_none()}
+        #[unsafe(no_mangle)] pub fn mandatory(x:Option<Nz>,y:Nz)->Nz{x.unwrap_or(y)}
+        #[unsafe(no_mangle)] pub fn mapped(x:Option<U>)->u32{x.map_or(7,|v|v.get())}
+        #[unsafe(no_mangle)] pub fn pick(x:i32)->i32{match Nz::new(x){Some(v)=>v.get(),None=>-7}}
+        #[unsafe(no_mangle)] pub fn via_if(x:u32)->u32{if let Some(v)=U::new(x){v.get()}else{13}}
+        #[unsafe(no_mangle)] pub fn guarded(x:u32)->U{U::new(x|1).unwrap()}
+        #[unsafe(no_mangle)] pub fn try_it(x:u32)->Option<U>{let v=U::new(x)?;U::new(v.get()^3)}
+        #[unsafe(no_mangle)] pub fn stable(x:U)->U{U::new(x.get()).unwrap()}
+        #[unsafe(no_mangle)] pub fn absolute(x:core::num::NonZeroI32)->i32{core::num::NonZeroI32::get(x)}
+        #[unsafe(no_mangle)] pub fn choose(x:Option<U>,b:bool)->Option<U>{if b{x}else{None}}
+        #[unsafe(no_mangle)] pub fn falls(x:u32)->U{U::new(x).unwrap_or(U::MIN)}
+        #[unsafe(no_mangle)] pub fn maximum()->Nz{Nz::MAX}
+        #[unsafe(no_mangle)] pub fn minimum()->Nz{Nz::MIN}
+        #[unsafe(no_mangle)] pub fn compare(x:Nz,y:Nz)->bool{x<y}
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:u32,x:Option<U>,y:U)->u32{a^b^c^d^x.unwrap_or(y).get()}
+        #[unsafe(no_mangle)] pub fn borrowed(x:&U)->u32{x.get()}
+        #[unsafe(no_mangle)] pub fn borrowed_valid(x:&U)->bool{x.get()!=0}
+        #[unsafe(no_mangle)] pub fn alias(x:U)->u32{U::get(x)}
+        #[unsafe(no_mangle)] pub fn annotated(x:u32)->u32{let y:Option<U> =U::new(x);y.map_or(2,|v|v.get())}
+        #[unsafe(no_mangle)] pub fn eager(p:&mut u32)->Option<U>{U::new({let a=*p;*p=a.wrapping_add(1);a})}
+        #[unsafe(no_mangle)] pub extern "C" fn c_new_u(x:u32)->Option<U>{U::new(x)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_get_i(x:Nz)->i32{x.get()}
+        #[unsafe(no_mangle)] pub fn lt_u(x:Option<U>,y:Option<U>)->bool{x<y}
+        #[unsafe(no_mangle)] pub fn lt_i(x:Option<Nz>,y:Option<Nz>)->bool{x<y}
+        #[unsafe(no_mangle)] pub fn eq_i(x:Option<Nz>,y:Option<Nz>)->bool{x==y}
+        #[unsafe(no_mangle)] pub fn le_i(x:Option<Nz>,y:Option<Nz>)->bool{x<=y}
+        #[unsafe(no_mangle)] pub fn gt_i(x:Option<Nz>,y:Option<Nz>)->bool{x>y}
+        #[unsafe(no_mangle)] pub fn sign(x:Nz)->i64{x.get() as i64}
+        #[unsafe(no_mangle)] pub fn chain(x:Option<U>)->Option<U>{x.and_then(|v|U::new(v.get()^1))}
+        #[unsafe(no_mangle)] pub fn map(x:Option<Nz>)->Option<Nz>{x.map(|v|v)}
+        #[unsafe(no_mangle)] pub fn valid(x:u32)->bool{NonZeroU32::new(x).is_some()}
+        #[unsafe(no_mangle)] pub fn store(x:&mut U,y:U)->U{let previous=*x;*x=y;previous}
+        #[unsafe(no_mangle)] pub fn event(x:U,p:&mut u32)->U{Some(x).unwrap_or({*p=6;U::MIN})}
+        #[unsafe(no_mangle)] pub fn stack_nonzero(a:u32,b:u32,c:u32,d:u32,e:U)->bool{a^b^c^d!=0||e.get()!=0}
+        #[unsafe(no_mangle)] pub fn raw_none(x:u32)->Option<U>{U::new(x^x)}
+        #[unsafe(no_mangle)] pub fn copy(x:&U,b:bool)->Option<U>{(if b{Some(x)}else{None}).copied()}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nonzero", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let required = f.assumes.iter().any(|a| a.contains("one nonzero word"));
+            let optional = f.assumes.iter().any(|a| a.contains("zero for None"));
+            match f.name.as_str() {
+                "get_u" | "sure" | "c_get_i" | "stack_nonzero" | "borrowed_valid" => {
+                    assert!(required && !optional, "{f:?}")
+                }
+                "new_u" | "test_i" | "none" | "c_new_u" | "lt_i" => assert!(optional && !required, "{f:?}"),
+                "mandatory" | "some" | "stack" => assert!(required && optional, "{f:?}"),
+                _ => {}
+            }
+            assert!(
+                !f.assumes.iter().any(|a| a.contains("Option and Result word pairs")),
+                "{f:?}"
+            );
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("new_u", "new(x)", "new(x^1)"),
+            ("get_u", "x.get()", "x.get()^0x80000000"),
+            ("none", "None", "Some(U::MIN)"),
+            ("test_u", "is_some", "is_none"),
+            ("test_i", "is_none", "is_some"),
+            ("mandatory", "unwrap_or(y)", "unwrap_or(Nz::MIN)"),
+            ("mapped", "map_or(7", "map_or(8"),
+            ("pick", "None=>-7", "None=>-8"),
+            ("guarded", "x|1", "x|3"),
+            ("try_it", "^3", "^4"),
+            ("maximum", "Nz::MAX", "Nz::MIN"),
+            ("minimum", "Nz::MIN", "Nz::MAX"),
+            ("compare", "x<y", "x<=y"),
+            ("stack", "x.unwrap_or(y).get()", "y.get()"),
+            ("eager", "*p=a.wrapping_add(1);", ""),
+            ("c_new_u", "U::new(x)", "U::new(x^1)"),
+            ("c_get_i", "x.get()", "x.get()^1"),
+            ("lt_i", "x<y", "x<=y"),
+            ("sign", "x.get() as i64", "x.get() as u32 as i64"),
+            ("store", "*x=y;", ""),
+            ("event", "*p=6;", ""),
+            ("copy", "if b", "if !b"),
+        ] {
+            let marker = format!(" fn {name}(");
+            let (before, rest) = src.split_once(&marker).unwrap();
+            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
+            let p = cverif::rust::parse_text("nz.rs", &modified).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn nonzero_checks_bare_words_and_preserves_zero_for_none() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let one = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for (nz, raw) in [("NonZeroU32", "u32"), ("NonZeroI32", "i32")] {
+        for abi in ["", "extern \"C\""] {
+            let run = |image, body: &str| {
+                let src = format!("use core::num::{nz} as N; #[no_mangle] {abi} fn f{body}");
+                check(image, &src).funcs.remove(0).status
+            };
+            assert_eq!(run(&one, "(x:N)->bool{x.get()!=0}"), Status::Proved);
+            assert_eq!(run(&id, "(x:Option<N>)->Option<N>{x}"), Status::Proved);
+            assert_eq!(run(&zero, "()->Option<N>{None}"), Status::Proved);
+            assert!(matches!(
+                run(&one, "(x:Option<N>)->bool{x.is_some()}"),
+                Status::Mismatch(_)
+            ));
+            assert!(matches!(
+                run(&one, &format!("(x:{raw})->bool{{x!=0}}")),
+                Status::Mismatch(_)
+            ));
+            let invalid = run(&zero, "(x:N)->N{x}");
+            assert!(
+                matches!(&invalid, Status::Mismatch(reason) if reason.contains("NonZero result validity")),
+                "{invalid:?}"
+            );
+            let fallible = run(&id, &format!("(x:{raw})->N{{N::new(x).unwrap()}}"));
+            assert_ne!(fallible, Status::Proved);
+        }
+    }
+}
+
+#[test]
+fn nonzero_requires_known_types_and_unambiguous_methods() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for decl in [
+        "fn f(x:Option<Option<N>>)->Option<Option<N>>{x}",
+        "fn f(x:core::num::NonZeroU16)->core::num::NonZeroU16{x}",
+        "fn f(x:vendor::num::NonZeroU32)->vendor::num::NonZeroU32{x}",
+        "extern \"C\" fn f(x:Option<u32>)->Option<u32>{x}",
+        "fn f(x:u32)->N{unsafe{N::new_unchecked(x)}}",
+    ] {
+        let src = format!("use core::num::NonZeroU32 as N; #[no_mangle] {decl}");
+        let status = check(&id, &src).funcs.remove(0).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{decl}: {status:?}");
+    }
+    let wrapper = "use core::num::NonZeroU32 as N; #[repr(transparent)] struct Wrapper(N);
+                   #[no_mangle] fn f(x:Wrapper)->Wrapper{x}";
+    assert!(matches!(check(&id, wrapper).funcs[0].status, Status::Unsupported(_)));
+    let shadow = r#"mod core {pub mod num {
+        #[repr(transparent)] pub struct NonZeroU32(pub u32);
+        impl NonZeroU32 { pub fn get(self)->u32 {self.0^1} }
+    }}
+    #[no_mangle] fn f(x:core::num::NonZeroU32)->u32{x.get()}"#;
+    assert_ne!(check(&id, shadow).funcs[0].status, Status::Proved);
+    let load = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = "use core::num::NonZeroU32 as N; #[no_mangle] fn f(x:&N)->u32{x.get()}";
+    assert_eq!(check(&load, src).funcs[0].status, Status::Proved);
+    for prefix in [
+        "trait T { fn get(self)->u32; } impl T for &N {fn get(self)->u32{17}}",
+        "use unknown::Trait;",
+        "use unknown::Trait as _;",
+    ] {
+        let status = check(&load, &format!("{prefix} {src}")).funcs.remove(0).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{prefix}: {status:?}");
+    }
+}

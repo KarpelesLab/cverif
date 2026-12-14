@@ -351,6 +351,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   Under AAPCS-VFP, two `f32` fields return in `s0` and `s1`. Both
   `(f32, u32)` and `(u32, f32)` return their float in `s0` and their
   integer in `r0`.
+- The verifier recognizes `core::num::NonZeroU32` and `NonZeroI32`,
+  including aliases, `new`, `get`, `MIN` and `MAX`. Under both native Rust
+  and `extern "C"`, it assumes that bare arguments and values read through
+  references are nonzero and checks that a bare result is nonzero. Each
+  `Option` of these types uses one word. Zero means `None`, and every
+  other bit pattern means `Some` of that value. Comparisons order `None`
+  before every `Some`, including negative signed values. Other `NonZero`
+  widths and nested optional layouts remain unsupported.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is

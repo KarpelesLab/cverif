@@ -8393,6 +8393,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     let float = p.is_float(ret_ty);
+                    if crate::rust::nonzero::base(ret_ty).is_some() {
+                        let valid = ctx.tm.nonzero(m.regs[0]);
+                        let yes = ctx.tm.konst(1, 1);
+                        prove_eq(ctx, yes, valid, "Rust NonZero result validity")?;
+                    }
                     if w < 32 && ret_ty != crate::c::ast::BOOL && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi) {
                         let got = ctx.tm.trunc(m.regs[0], w);
                         prove_eq(ctx, v, got, "Rust narrow return value")?;
@@ -10736,6 +10741,11 @@ fn verify_attempt(
             words[0]
         };
         let v = ctx.tm.trunc(raw, w);
+        // Only a bare NonZero input excludes zero. An optional input
+        // with the same bit width uses zero to select the None branch.
+        if crate::rust::nonzero::base(ty).is_some() {
+            pre.push(ctx.tm.nonzero(v));
+        }
         if prog.is_ptr(ty) {
             // A pointer the caller passes cannot point into stack the function has yet to allocate.
             let below = ctx.tm.add_const(regs[13], (FRAME_SPAN as u64).wrapping_neg());
@@ -11558,6 +11568,16 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust str values do not start with a UTF-8 continuation byte".into());
+    }
+    if ctx.rust.nonzero_values {
+        out.report
+            .assumes
+            .push("Rust NonZeroU32 and NonZeroI32 values use one nonzero word".into());
+    }
+    if ctx.rust.nonzero_option {
+        out.report
+            .assumes
+            .push("Rust Option<NonZeroU32> and Option<NonZeroI32> use one word with zero for None".into());
     }
     if ctx.rust.char_values {
         out.report

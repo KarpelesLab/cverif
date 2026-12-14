@@ -441,6 +441,11 @@ impl<'a> Parser<'_, 'a> {
             if self.names.types.is_wide(a.ty) {
                 return self.wide_compare(s, a, b);
             }
+            if !matches!(s, "==" | "!=") && option::payload(self.prog, a.ty) == Some(RUST_NONZERO_I32) {
+                let a = self.signed_niche_rank(a)?;
+                let b = self.signed_niche_rank(b)?;
+                return self.binary(s, a, b);
+            }
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());
             }
@@ -586,7 +591,7 @@ impl<'a> Parser<'_, 'a> {
             return self.char_method(a, owner, name, args, depth);
         }
         let (a, ty) = if owner != ty {
-            if !integer(owner) && !float(owner) && !self.names.types.is_wide(owner) {
+            if !integer(owner) && !float(owner) && !self.names.types.is_wide(owner) && nonzero::base(owner).is_none() {
                 return Err(format!("unsupported reference method '{name}'"));
             }
             // A trait on &T or &mut T takes precedence over a numeric
@@ -596,6 +601,13 @@ impl<'a> Parser<'_, 'a> {
         } else {
             (a, ty)
         };
+        if let Some(raw) = nonzero::base(ty)
+            && name == "get"
+        {
+            args.done()?;
+            self.core_paths = true;
+            return Ok(cast(a, raw));
+        }
         if matches!(name, "map_or" | "map_or_else")
             && (option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty))
         {
@@ -1121,6 +1133,9 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if let Some(value) = self.nonzero_item(loc, &path, c, depth)? {
+                    return Ok(value);
+                }
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
                     && let Some(owner) = path.strip_suffix("::try_from")

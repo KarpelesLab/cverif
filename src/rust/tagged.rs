@@ -163,11 +163,14 @@ pub(super) fn signature_type(
     }
     if matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
         let name = c.ident()?;
-        if c_abi || names.may_be_pattern(module, name) || names.option_shadows.contains(&modules::join(module, name)) {
+        if names.may_be_pattern(module, name) || names.option_shadows.contains(&modules::join(module, name)) {
             return Err(format!("expected an unshadowed native Rust {name}"));
         }
         c.expect("<")?;
         let inner = payload_type(c, names, module)?;
+        if c_abi && (name != "Option" || nonzero::base(inner).is_none()) {
+            return Err("unsupported Rust variant in C calling convention".into());
+        }
         if name == "Result" {
             c.expect(",")?;
             let err = payload_type(c, names, module)?;
@@ -181,7 +184,7 @@ pub(super) fn signature_type(
         c.eat(",");
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
-        if !pair(prog, ty) && !tag_only(prog, ty) {
+        if !pair(prog, ty) && !tag_only(prog, ty) && !nonzero::niche(prog, ty) {
             return Err("unsupported Rust Option calling convention".into());
         }
         return Ok(ty);

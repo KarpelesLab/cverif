@@ -6253,6 +6253,13 @@ impl<'a> CExec<'a> {
         self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
+        if crate::rust::nonzero::base(ty).is_some() && self.rust_body() && ctx.region(addr).is_none() {
+            // Reads through Rust references must contain a valid word.
+            // Option<NonZero> has a separate type with no such restriction.
+            ctx.rust.nonzero_values = true;
+            let valid = ctx.tm.nonzero(v);
+            ctx.assume(valid)?;
+        }
         if ty == RUST_CHAR && self.rust_body() {
             ctx.rust.char_values = true;
             let valid = crate::rust::character::valid(&mut ctx.tm, v);
@@ -8956,6 +8963,7 @@ impl<'a> CExec<'a> {
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
                 || a.int128_abi
+                || a.nonzero_values
                 || a.integer_pair_abi
                 || a.float_pair_abi
                 || a.transparent_abi
@@ -9117,6 +9125,9 @@ impl<'a> CExec<'a> {
             })
         {
             return self.unsupported("out-of-line native Rust indirect or floating aggregate call", e);
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.nonzero_values) {
+            return self.unsupported("out-of-line Rust NonZero call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.transparent_abi) {
             return self.unsupported("out-of-line Rust transparent wrapper call", e);
@@ -12019,6 +12030,8 @@ impl<'a> CExec<'a> {
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
             ctx.rust.core_paths |= a.core_paths;
+            ctx.rust.nonzero_values |= a.nonzero_values;
+            ctx.rust.nonzero_option |= a.nonzero_option;
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;
             ctx.rust.integer_pair_abi |= a.integer_pair_abi;

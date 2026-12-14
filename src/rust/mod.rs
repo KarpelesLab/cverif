@@ -33,6 +33,7 @@ mod macros;
 mod memory;
 mod methods;
 mod modules;
+pub(crate) mod nonzero;
 pub(crate) mod number;
 mod option;
 mod order;
@@ -75,6 +76,8 @@ pub(crate) struct Assumptions {
     pub float_signum: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
+    pub nonzero_values: bool,
+    pub nonzero_option: bool,
     pub str_boundary: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
@@ -673,9 +676,10 @@ fn imports<'a>(
             .params
             .iter()
             .chain([&f.ty.ret])
-            .any(|t| prog.rust_transparent.contains_key(t))
+            .any(|t| prog.rust_transparent.contains_key(t) || nonzero::base(*t).is_some())
         {
-            // The opaque call model would treat the wrapper as a C record.
+            // Opaque calls do not model transparent scalar wrappers
+            // or require an imported result to be nonzero.
             continue;
         }
         let ty = f.ty.clone();
@@ -914,6 +918,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
     let mut int128_abi = false;
+    let nonzero_values = ty.params.iter().chain([&ty.ret]).any(|&t| nonzero::base(t).is_some());
+    let nonzero_option = ty.params.iter().chain([&ty.ret]).any(|&t| nonzero::niche(prog, t));
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
     if !c_abi {
@@ -938,7 +944,9 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
         id,
         Assumptions {
             unchecked: false,
-            core_paths: false,
+            core_paths: nonzero_values || nonzero_option,
+            nonzero_values,
+            nonzero_option,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
             unit_tag_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::tag_only(prog, t)),
             atomic_access: false,

@@ -295,6 +295,8 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
+| `Rust NonZeroU32 and NonZeroI32 values use one nonzero word` | [Rust NonZero integers](rust.md#function-names-and-calling-conventions) |
+| `Rust Option<NonZeroU32> and Option<NonZeroI32> use one word with zero for None` | [Rust optional NonZero integers](rust.md#function-names-and-calling-conventions) |
 | `Rust char values are Unicode scalar values` | [Rust characters](rust.md#semantics-and-limits) |
 | `Rust str values do not start with a UTF-8 continuation byte` | [Rust string boundaries](rust.md#semantics-and-limits) |
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |

@@ -232,6 +232,9 @@ impl Names {
     }
 
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
+        if let Some(ty) = self.core_path(path).and_then(super::nonzero::path) {
+            return Ok(Some(ty));
+        }
         if let Some((lib, item)) = self.dependency_item(path)? {
             // Only aliases to primitive types are portable here. User
             // records need their defining crate's layout and ABI checks.
@@ -299,6 +302,9 @@ impl Names {
                     self.core_path(&path),
                     Some(
                         "ptr"
+                            | "num"
+                            | "num::NonZeroU32"
+                            | "num::NonZeroI32"
                             | "str"
                             | "str::Utf8Error"
                             | "slice"
