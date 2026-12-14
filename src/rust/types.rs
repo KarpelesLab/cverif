@@ -117,7 +117,7 @@ pub(super) fn is_tuple(prog: &Program, ty: TypeId) -> bool {
     matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(TUPLE))
 }
 
-// This is the logical field order. Only the integer layouts accepted by
+// This is the logical field order. Only the layouts accepted by
 // tagged::signature_type can cross a native ABI boundary by value.
 pub(super) fn tuple_type(prog: &mut Program, types: Vec<TypeId>) -> Result<TypeId> {
     if let Some(&ty) = prog.rust_tuples.get(&types) {

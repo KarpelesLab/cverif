@@ -357,9 +357,10 @@ access, `sym` and `clobber_abi` remain unsupported.
   `no_mangle` alone does not specify a C ABI.
 - For native 8-bit and 16-bit integers, the verifier leaves upper bits
   of incoming register and stack words unconstrained and checks only the
-  low bits of the result. Native `bool` values use a full word containing
-  zero or one. For the C ABI, integer arguments and results smaller than
-  a word are sign- or zero-extended as AAPCS requires.
+  low bits of the result. Standalone native `bool` arguments and results use
+  a full word containing zero or one. For the C ABI, integer arguments
+  and results smaller than a word are sign- or zero-extended as AAPCS
+  requires.
 - Native `i64` and `u64` use AAPCS doubleword alignment, with the low
   word first. Native tuples and `#[repr(C)]` structs with two integer
   fields pass each field as a separate scalar argument in field order.
@@ -388,6 +389,15 @@ access, `sym` and `clobber_abi` remain unsupported.
   Under AAPCS-VFP, two `f32` fields return in `s0` and `s1`. Both
   `(f32, u32)` and `(u32, f32)` return their float in `s0` and their
   integer in `r0`.
+- In native tuples and `repr(C)` structs with two fields, a `bool` can
+  accompany another `bool`, an integer up to 64 bits or a float. Each
+  argument field follows its own scalar convention. A boolean therefore
+  arrives as a full word containing zero or one, even on the stack.
+  For a result in registers, only bit 0 of the boolean's register
+  matters. For instance, `(u32, bool)` from `overflowing_add` returns the
+  sum in `r0` and the overflow flag in bit 0 of `r1`. A 64-bit field
+  requires a private result buffer as for integer pairs. In this case
+  the verifier checks the full byte containing the boolean.
 - The verifier recognizes `core::num::NonZeroU32` and `NonZeroI32`,
   including aliases, `new`, `get`, `MIN` and `MAX`. Under both native Rust
   and `extern "C"`, it assumes that bare arguments and values read through
@@ -466,7 +476,7 @@ access, `sym` and `clobber_abi` remain unsupported.
   nested wrappers and other transparent field types remain unsupported
   by value.
 - For `repr(C)` structs passed by value under the native ABI, the
-  pair conventions above apply to two numeric fields. Structs with
+  pair conventions above apply to two numeric or boolean fields. Structs with
   one or at least three numeric fields (integers up to 64 bits, `f32`
   or `f64`) use the same storage convention as native arrays, with
   the struct's own size and alignment. This also applies to homogeneous

@@ -303,6 +303,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |
 | `Rust repr(transparent) wrappers use the ABI of their scalar field` | [Rust transparent structs](rust.md#function-names-and-calling-conventions) |
 | `Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field` | [Rust integer pairs](rust.md#function-names-and-calling-conventions) |
+| `Rust native pairs with bool pass separate scalar arguments with zero-extended booleans. A bool result uses bit 0 of its register or a full byte in a private buffer via r0 for pairs containing a 64-bit field` | [Rust boolean pairs](rust.md#function-names-and-calling-conventions) |
 | `Rust native pairs with floats pass separate scalar arguments in field order. Results use ... or an 8-byte aligned private buffer via r0 when either field is 64 bits` | [Rust floating-point pairs](rust.md#function-names-and-calling-conventions) |
 | `Rust trait references use data and vtable words, with methods in declaration order after three header words` | [Rust trait objects](rust.md#function-names-and-calling-conventions) |
 | `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |

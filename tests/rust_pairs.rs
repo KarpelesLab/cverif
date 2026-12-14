@@ -26,7 +26,7 @@ fn both_words_matter() {
             Status::Mismatch(_)
         ));
     }
-    for ty in ["u8", "i8", "u16", "i16"] {
+    for ty in ["u8", "i8", "u16", "i16", "bool"] {
         let src = src.replace("u32", ty);
         assert_eq!(check(&src).funcs[0].status, Status::Proved);
         assert!(matches!(
@@ -34,7 +34,7 @@ fn both_words_matter() {
             Status::Mismatch(_)
         ));
     }
-    for outside in [src.replace("u32", "bool"), src.replace("pub fn", "pub extern \"C\" fn")] {
+    for outside in [src.replace("u32", "char"), src.replace("pub fn", "pub extern \"C\" fn")] {
         assert!(matches!(check(&outside).funcs[0].status, Status::Unsupported(_)));
     }
 }

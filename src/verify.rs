@@ -8374,7 +8374,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         } else {
                             &mut core
                         };
-                        let got = ctx.tm.trunc(*regs.next().unwrap(), bits);
+                        let reg = *regs.next().unwrap();
+                        let got = if field.ty == crate::c::ast::BOOL {
+                            // A register pair returns an unextended i1. A Rust
+                            // caller masks bit zero. A bool in a memory result
+                            // still occupies a full byte, checked below.
+                            let bit = ctx.tm.trunc(reg, 1);
+                            ctx.tm.zext(bit, bits)
+                        } else {
+                            ctx.tm.trunc(reg, bits)
+                        };
                         prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
@@ -10532,7 +10541,7 @@ fn verify_attempt(
     // A clone can omit a parameter, leaving the others where the calling
     // convention puts them without it. The source's omitted value is free.
     let dropped = opts.dropped.map(|d| d as usize);
-    // A native numeric pair passes as two independent scalar arguments.
+    // A native scalar pair passes as two independent scalar arguments.
     // Classify each separately so a doubleword can require alignment even
     // inside a pair, and the two fields can straddle registers and stack.
     let physical =
@@ -10540,7 +10549,7 @@ fn verify_attempt(
             .iter()
             .enumerate()
             .filter(|(i, _)| Some(*i) != dropped)
-            .flat_map(|(_, &t)| match crate::rust::tagged::native_numeric_pair(prog, fid, t) {
+            .flat_map(|(_, &t)| match crate::rust::tagged::native_scalar_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
                 None => {
                     let physical = crate::rust::tagged::slice_variant(prog, t)
@@ -10718,7 +10727,7 @@ fn verify_attempt(
             continue;
         }
         let Some(mut locs) = places.next() else { break };
-        let fields = crate::rust::tagged::native_numeric_pair(prog, fid, ty);
+        let fields = crate::rust::tagged::native_scalar_pair(prog, fid, ty);
         if fields.is_some() {
             locs.extend(places.next().unwrap());
         }
@@ -10787,6 +10796,17 @@ fn verify_attempt(
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
+            if let Some([a, b]) = fields {
+                // Unlike pair results, each incoming bool is zero extended
+                // to its whole word. Check before packing narrow fields or
+                // inserting a gap next to a 64-bit field in the source.
+                for (field, word) in [(a, words[0]), (b, *words.last().unwrap())] {
+                    if field.ty == crate::c::ast::BOOL {
+                        let one = ctx.tm.konst(32, 1);
+                        pre.push(ctx.tm.ule(word, one));
+                    }
+                }
+            }
             if let Some([a, b]) = fields
                 && b.offset == 8
                 && prog.bits(a.ty) <= 32
@@ -11702,6 +11722,9 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field".into());
+    }
+    if ctx.rust.bool_pair_abi {
+        out.report.assumes.push("Rust native pairs with bool pass separate scalar arguments with zero-extended booleans. A bool result uses bit 0 of its register or a full byte in a private buffer via r0 for pairs containing a 64-bit field".into());
     }
     if ctx.rust.float_pair_abi {
         let registers = if hard {

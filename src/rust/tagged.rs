@@ -92,17 +92,21 @@ fn numeric_scalar(ty: TypeId) -> bool {
     expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)
 }
 
-/// Native tuples and repr(C) records with two numeric fields pass each
+fn pair_field(ty: TypeId) -> bool {
+    ty == BOOL || numeric_scalar(ty)
+}
+
+/// Native tuples and repr(C) records with two scalar fields pass each
 /// field separately. Private offsets describe the object the source
 /// accesses, independently of register or argument-stack locations.
-pub(super) fn numeric_fields(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
+pub(super) fn scalar_pair(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
     let Type::Record(id) = *p.ty(ty) else { return None };
     let rec = &p.records[id as usize];
     if !types::is_tuple(p, ty) && !rec.name.as_deref()?.starts_with("Rust::") {
         return None;
     }
     let pair: &[Field; 2] = rec.fields.as_slice().try_into().ok()?;
-    pair.iter().all(|f| numeric_scalar(f.ty)).then_some(pair)
+    pair.iter().all(|f| pair_field(f.ty)).then_some(pair)
 }
 
 /// Native repr(C) structs other than scalar pairs follow the same
@@ -126,7 +130,7 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
     rec.name.as_deref().is_some_and(|s| s.starts_with("Rust::"))
 }
 
-pub(crate) fn native_numeric_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
+pub(crate) fn native_scalar_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
     let abi = p.rust.get(&fid)?;
     if abi.int128_abi && wide::is_wide(p, ty) {
         // On Thumb each half starts on an even core register or an
@@ -135,16 +139,16 @@ pub(crate) fn native_numeric_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&
         let Type::Record(id) = *p.ty(ty) else { unreachable!() };
         return p.records[id as usize].fields.as_slice().try_into().ok();
     }
-    if !abi.integer_pair_abi && !abi.float_pair_abi {
+    if !abi.integer_pair_abi && !abi.float_pair_abi && !abi.bool_pair_abi {
         return None;
     }
-    numeric_fields(p, ty)
+    scalar_pair(p, ty)
 }
 
 /// Only pairs with both fields at most a word wide return in registers.
 /// A pair containing a 64-bit field uses a caller-provided result slot.
 pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
-    native_numeric_pair(p, fid, ty).filter(|fields| fields.iter().all(|f| p.bits(f.ty) <= 32))
+    native_scalar_pair(p, fid, ty).filter(|fields| fields.iter().all(|f| p.bits(f.ty) <= 32))
 }
 
 /// A private Result record can use narrower fields than the ABI pair.
@@ -173,7 +177,7 @@ pub(super) fn signature_type(
         let mut fields = Vec::new();
         while !elements.t.is_empty() {
             let field = elements.scalar_type(names, module)?;
-            if !numeric_scalar(field) {
+            if !pair_field(field) {
                 return Err("unsupported Rust tuple calling convention".into());
             }
             fields.push(field);
@@ -182,7 +186,7 @@ pub(super) fn signature_type(
             }
         }
         let ty = types::tuple_type(prog, fields)?;
-        if numeric_fields(prog, ty).is_none() && !copy_record(prog, ty) {
+        if scalar_pair(prog, ty).is_none() && !copy_record(prog, ty) {
             return Err("unsupported Rust tuple calling convention".into());
         }
         return Ok(ty);

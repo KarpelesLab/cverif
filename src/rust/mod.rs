@@ -67,6 +67,7 @@ pub(crate) struct Assumptions {
     pub unit_tag_abi: bool,
     pub integer_pair_abi: bool,
     pub float_pair_abi: bool,
+    pub bool_pair_abi: bool,
     pub transparent_abi: bool,
     pub object_abi: bool,
     pub atomic_access: bool,
@@ -124,7 +125,7 @@ pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
 
 /// These native results use the type's own alignment and field layout.
 pub(crate) fn native_result_layout(prog: &Program, fid: u32, ty: TypeId) -> bool {
-    native_copy(prog, fid, ty) || tagged::native_numeric_pair(prog, fid, ty).is_some()
+    native_copy(prog, fid, ty) || tagged::native_scalar_pair(prog, fid, ty).is_some()
 }
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
@@ -500,7 +501,7 @@ fn signature(
         }
         if !c_abi
             && names.types.is_struct(ty)
-            && tagged::numeric_fields(prog, ty).is_none()
+            && tagged::scalar_pair(prog, ty).is_none()
             && !tagged::copy_record(prog, ty)
         {
             return Err("native Rust aggregate calling convention".into());
@@ -939,16 +940,17 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
     let nonzero_option = ty.params.iter().chain([&ty.ret]).any(|&t| nonzero::niche(prog, t));
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
+    let mut bool_pair_abi = false;
     if !c_abi {
         for &t in ty.params.iter().chain([&ty.ret]) {
             if wide::is_wide(prog, t) {
                 int128_abi = true;
-            } else if let Some(pair) = tagged::numeric_fields(prog, t) {
-                if pair.iter().any(|f| prog.is_float(f.ty)) {
-                    float_pair_abi = true;
-                } else {
-                    integer_pair_abi = true;
-                }
+            } else if let Some(pair) = tagged::scalar_pair(prog, t) {
+                let has_bool = pair.iter().any(|f| f.ty == BOOL);
+                let has_float = pair.iter().any(|f| prog.is_float(f.ty));
+                bool_pair_abi |= has_bool;
+                float_pair_abi |= has_float;
+                integer_pair_abi |= !has_bool && !has_float;
             }
         }
     }
@@ -972,6 +974,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             integer_pair_abi,
             int128_abi,
             float_pair_abi,
+            bool_pair_abi,
             transparent_abi: ty
                 .params
                 .iter()

@@ -92,6 +92,22 @@ fn proved(r: Report, src: &str) {
     );
 }
 
+// Each inline function occupies one line. Restrict the change to that
+// function even when several ABI variants have the same source body.
+fn changed_function_mismatches(image: &Image, src: &str, name: &str, old: &str, replacement: &str) {
+    let marker = format!(" fn {name}(");
+    let (before, rest) = src.split_once(&marker).unwrap();
+    let (line, after) = rest.split_once('\n').unwrap();
+    assert!(line.contains(old), "{name}: {old} missing");
+    let changed = format!("{before}{marker}{}\n{after}", line.replacen(old, replacement, 1));
+    let p = cverif::rust::parse_text("numbers.rs", &changed).unwrap();
+    let mut opts = Options::default();
+    opts.only.push(name.into());
+    let r = verify(&p, image, &opts);
+    let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "{name}: {f:?}");
+}
+
 #[test]
 fn rustc_integer_methods() {
     let src = r#"#![no_std]
@@ -1786,7 +1802,7 @@ fn native_record_layout_is_not_guessed() {
         "#[repr(C)] struct R(f32,bool,f32);",
         "#[repr(C)] struct Inner(u64,u64); #[repr(C)] struct R(Inner,u64);",
         "#[repr(C)] struct R([u64;2],u64);",
-        "#[repr(C)] struct R(bool,u16);",
+        "#[repr(C)] struct R(bool,char);",
     ] {
         let src = format!("{decl} #[no_mangle] pub fn f(v:R)->R{{v}}");
         let p = cverif::rust::parse_text("records.rs", &src).unwrap();
@@ -2294,15 +2310,7 @@ fn rustc_native_float_pairs() {
             ("c_pair", "Pair(v.1,v.0)", "Pair(v.0,v.1)"),
             ("c_mix", "tag:v.tag^3", "tag:v.tag^7"),
         ] {
-            let marker = format!(" fn {name}(");
-            let (before, rest) = src.split_once(&marker).unwrap();
-            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
-            let p = cverif::rust::parse_text("pairs.rs", &modified).unwrap();
-            let mut opts = Options::default();
-            opts.only.push(name.into());
-            let r = verify(&p, &image, &opts);
-            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+            changed_function_mismatches(&image, src, name, old, replacement);
         }
         let p = cverif::rust::parse_text("pairs.rs", src).unwrap();
         let mut opts = Options::default();
@@ -2553,15 +2561,7 @@ fn rustc_nonzero_words_and_optional_words() {
             ("event", "*p=6;", ""),
             ("copy", "if b", "if !b"),
         ] {
-            let marker = format!(" fn {name}(");
-            let (before, rest) = src.split_once(&marker).unwrap();
-            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
-            let p = cverif::rust::parse_text("nz.rs", &modified).unwrap();
-            let mut opts = Options::default();
-            opts.only.push(name.into());
-            let r = verify(&p, &image, &opts);
-            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+            changed_function_mismatches(&image, src, name, old, replacement);
         }
     }
 }
@@ -2840,15 +2840,7 @@ fn rustc_native_float_aggregates() {
             ("c_quad", "v.1,-v.0", "v.1,v.0"),
             ("c_five", "v.2,-v.3", "v.2,v.3"),
         ] {
-            let marker = format!(" fn {name}(");
-            let (before, rest) = src.split_once(&marker).unwrap();
-            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
-            let p = cverif::rust::parse_text("records.rs", &modified).unwrap();
-            let mut opts = Options::default();
-            opts.only.push(name.into());
-            let r = verify(&p, &image, &opts);
-            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+            changed_function_mismatches(&image, src, name, old, replacement);
         }
 
         let p = cverif::rust::parse_text("records.rs", src).unwrap();
@@ -2938,5 +2930,198 @@ fn rustc_unsigned_carry_chains() {
     assert_eq!(r.funcs.len(), 7);
     for f in &r.funcs {
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn rustc_native_boolean_pairs() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct Word(pub u32,pub bool);
+        #[repr(C)] pub struct Reverse(pub bool,pub u32);
+        #[repr(C)] pub struct Byte(pub u8,pub bool);
+        #[repr(C)] pub struct Signed(pub bool,pub i8);
+        #[repr(C)] pub struct Wide(pub i64,pub bool);
+        #[unsafe(no_mangle)] pub fn u(x:u32,y:bool)->(u32,bool){(x,y)}
+        #[unsafe(no_mangle)] pub fn r(x:u32,y:bool)->(bool,u32){(y,x)}
+        #[unsafe(no_mangle)] pub fn narrow(x:u8,y:bool)->(bool,u8){(y,x)}
+        #[unsafe(no_mangle)] pub fn sign(x:i16,y:bool)->(i16,bool){(x,y)}
+        #[unsafe(no_mangle)] pub fn wide(x:u64,y:bool)->(u64,bool){(x,y)}
+        #[unsafe(no_mangle)] pub fn wide_r(x:u64,y:bool)->(bool,u64){(y,x)}
+        #[unsafe(no_mangle)] pub fn move_u(v:(u32,bool))->(bool,u32){(!v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn move_r(v:(bool,u32))->(u32,bool){(v.1,!v.0)}
+        #[unsafe(no_mangle)] pub fn move_n(v:(bool,i8))->(i8,bool){(v.1,!v.0)}
+        #[unsafe(no_mangle)] pub fn move_w(v:(bool,i64))->(i64,bool){(v.1,!v.0)}
+        #[unsafe(no_mangle)] pub fn read_i(v:(i16,bool))->u32{(v.0 as u32)^(v.1 as u32)}
+        #[unsafe(no_mangle)] pub fn read_u(v:(bool,u16))->u32{(v.0 as u32)^(v.1 as u32)}
+        #[unsafe(no_mangle)] pub fn read_w(v:(bool,u64))->u64{(v.0 as u64)^v.1}
+        #[unsafe(no_mangle)] pub fn read_s(v:(i64,bool))->u64{(v.1 as u64)^v.0 as u64}
+        #[unsafe(no_mangle)] pub fn pair(x:u32,y:bool)->Word{Word(x,y)}
+        #[unsafe(no_mangle)] pub fn pair_r(x:u32,y:bool)->Reverse{Reverse(y,x)}
+        #[unsafe(no_mangle)] pub fn pair_n(x:i8,y:bool)->Signed{Signed(y,x)}
+        #[unsafe(no_mangle)] pub fn pair_w(x:i64,y:bool)->Wide{Wide(x,y)}
+        #[unsafe(no_mangle)] pub fn mov(v:Word)->Reverse{Reverse(!v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn mov_n(v:Byte)->Signed{Signed(!v.1,v.0 as i8)}
+        #[unsafe(no_mangle)] pub fn mov_w(v:Wide)->Wide{Wide(v.0,!v.1)}
+        #[unsafe(no_mangle)] pub fn overflow(x:u32,y:u32)->(u32,bool){x.overflowing_add(y)}
+        #[unsafe(no_mangle)] pub fn overflow_n(x:i8,y:i8)->(i8,bool){x.overflowing_sub(y)}
+        #[unsafe(no_mangle)] pub fn overflow_w(x:u64,y:u64)->(u64,bool){x.overflowing_add(y)}
+        #[unsafe(no_mangle)] pub fn bools(x:bool,y:bool)->(bool,bool){(x,y)}
+        #[unsafe(no_mangle)] pub fn ff(x:bool,y:f32)->(bool,f32){(x,y)}
+        #[unsafe(no_mangle)] pub fn read_word(v:Word)->u32{v.0 ^ (v.1 as u32)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_pair(x:u32,y:bool)->Word{Word(x,y)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_move(v:Word)->Reverse{Reverse(!v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn raw_low(x:u32,y:u32)->(u32,bool){(x,y&1!=0)}
+        #[unsafe(no_mangle)] pub fn raw_low_r(x:u32,y:u32)->(bool,u32){(x&1!=0,y)}
+        #[unsafe(no_mangle)] pub fn raw_mask(x:u32,y:u32)->(u32,bool){(x,y&2!=0)}
+        #[unsafe(no_mangle)] pub fn raw_c(x:u32,y:u32)->Word{Word(x,y&1!=0)}
+        #[unsafe(no_mangle)] pub fn cast(x:u32,y:u8)->(u32,bool){(x,y&1!=0)}
+        #[unsafe(no_mangle)] pub fn pick(x:bool,y:u32,z:bool)->(u32,bool){(y,x||z)}
+        #[unsafe(no_mangle)] pub fn both(p:(bool,bool))->(bool,bool){(p.1,!p.0)}
+        #[unsafe(no_mangle)] pub fn f_rev(p:(f32,bool))->(bool,f32){(!p.1,-p.0)}
+        #[unsafe(no_mangle)] pub fn d_rev(p:(bool,f64))->(f64,bool){(-p.1,!p.0)}
+        #[unsafe(no_mangle)] pub fn f_wide(p:(f64,bool))->(bool,f64){(!p.1,-p.0)}
+        #[unsafe(no_mangle)] pub fn peek(a:u32,b:u32,c:u32,p:(u8,bool))->u32{a^b^c^(p.0 as u32)^(p.1 as u32)}
+        #[unsafe(no_mangle)] pub fn edge(a:u32,b:u32,c:u32,d:u32,p:(bool,u64))->u32{a^b^c^d^(p.0 as u32)^((p.1>>32)as u32)}
+        #[unsafe(no_mangle)] pub fn save(p:(u16,bool),r:&mut u16)->bool{*r=p.0;p.1}
+        #[unsafe(no_mangle)] pub fn leak(p:(u8,bool),r:&[u8;4])->u8{r[p.1 as usize]}
+        #[unsafe(no_mangle)] pub fn mask(p:(u8,bool))->u8{p.0^(p.1 as u8)}
+        #[unsafe(no_mangle)] pub fn plus(x:i32,y:i32)->(i32,bool){x.overflowing_add(y)}
+        #[unsafe(no_mangle)] pub fn mul(x:u16,y:u16)->(u16,bool){x.overflowing_mul(y)}
+        #[unsafe(no_mangle)] pub fn shl(x:u32,y:u32)->(u32,bool){x.overflowing_shl(y)}
+        #[unsafe(no_mangle)] pub fn neg(x:i32)->(i32,bool){x.overflowing_neg()}
+        #[unsafe(no_mangle)] pub fn carry(a:u32,b:u32,c:bool)->(u32,bool){a.carrying_add(b,c)}
+        #[unsafe(no_mangle)] pub fn borrow(a:u32,b:u32,c:bool)->(u32,bool){a.borrowing_sub(b,c)}
+        #[unsafe(no_mangle)] pub fn borrow8(a:u8,b:u8,c:bool)->(u8,bool){a.borrowing_sub(b,c)}
+        #[unsafe(no_mangle)] pub fn carry64(a:u64,b:u64,c:bool)->(u64,bool){a.carrying_add(b,c)}
+        #[unsafe(no_mangle)] pub fn chain(a:u32,b:u32,p:(u32,bool))->(u32,bool){a.carrying_add(b^p.0,p.1)}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("bool-pairs", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let pair = f
+                .assumes
+                .iter()
+                .any(|a| a.contains("pairs with bool") && a.contains("bit 0"));
+            assert_eq!(pair, !f.name.starts_with("c_"), "{f:?}");
+            let fp = f.assumes.iter().any(|a| a.contains("pairs with floats"));
+            assert_eq!(
+                fp,
+                matches!(f.name.as_str(), "ff" | "f_rev" | "d_rev" | "f_wide"),
+                "{f:?}"
+            );
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("u", "(x,y)", "(x,!y)"),
+            ("r", "(y,x)", "(!y,x)"),
+            ("narrow", "(y,x)", "(y,x^1)"),
+            ("wide", "(x,y)", "(x^0x100000000,y)"),
+            ("wide_r", "(y,x)", "(!y,x)"),
+            ("move_u", "!v.1", "v.1"),
+            ("move_n", "!v.0", "v.0"),
+            ("move_w", "!v.0", "v.0"),
+            ("read_s", "v.1 as u64", "(!v.1) as u64"),
+            ("mov_n", "!v.1", "v.1"),
+            ("mov_w", "!v.1", "v.1"),
+            ("overflow", "x.overflowing_add(y)", "(x.wrapping_add(y),false)"),
+            ("overflow_n", "x.overflowing_sub(y)", "(x.wrapping_sub(y),false)"),
+            ("overflow_w", "x.overflowing_add(y)", "(x.wrapping_add(y),true)"),
+            ("raw_low", "y&1", "y&2"),
+            ("raw_low_r", "x&1", "x&2"),
+            ("both", "!p.0", "p.0"),
+            ("f_rev", "!p.1", "p.1"),
+            ("d_rev", "-p.1", "p.1"),
+            ("f_wide", "!p.1", "p.1"),
+            ("peek", "p.1 as u32", "(!p.1) as u32"),
+            ("edge", "p.0 as u32", "(!p.0) as u32"),
+            ("save", "*r=p.0;", ""),
+            ("c_pair", "Word(x,y)", "Word(x,!y)"),
+            ("c_move", "!v.1", "v.1"),
+            ("carry", "b,c", "b,false"),
+            ("borrow", "b,c", "b,true"),
+            ("borrow8", "b,c", "b,!c"),
+            ("carry64", "b,c", "b,!c"),
+            ("chain", "b^p.0,p.1", "b^p.0,!p.1"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+
+        let p = cverif::rust::parse_text("pairs.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["mask", "both", "leak"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["p".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if f.name == "leak" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn boolean_pair_arguments_are_zero_extended() {
+    // Pass the full register (or stack word) straight through as u32.
+    let run = |args: &str, field: u8, code: &[u8]| {
+        let src = format!("#[no_mangle] fn f({args})->u32{{p.{field} as u32}}");
+        let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+        check(&image, &src).funcs.remove(0).status
+    };
+    let r0 = &[0x70, 0x47];
+    let r1 = &[0x08, 0x46, 0x70, 0x47];
+    let r2 = &[0x10, 0x46, 0x70, 0x47];
+    let stack = &[0, 0x98, 0x70, 0x47];
+    assert_eq!(run("p:(bool,u8)", 0, r0), Status::Proved);
+    assert_eq!(run("p:(u16,bool)", 1, r1), Status::Proved);
+    assert_eq!(run("p:(i64,bool)", 1, r2), Status::Proved);
+    assert_eq!(run("a:u32,b:u32,c:u32,p:(u16,bool)", 1, stack), Status::Proved);
+    // The other field, a narrow integer, still has arbitrary high bits.
+    assert!(matches!(run("p:(u8,bool)", 0, r0), Status::Mismatch(_)));
+    assert!(matches!(run("p:(bool,u16)", 1, r1), Status::Mismatch(_)));
+    assert!(matches!(
+        run("a:u32,b:u32,c:u32,p:(bool,u8)", 1, stack),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn boolean_pair_results_use_one_bit_in_a_register_and_one_byte_in_memory() {
+    let run = |body: &str, code: &[u8]| {
+        let src = format!("#[no_mangle] fn f{body}");
+        let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+        check(&image, &src).funcs.remove(0).status
+    };
+    // movs r0/r1, #n. Rust callers mask with AND #1 after a pair
+    // return. Changing bits 1..7 is invisible, changing bit 0 is not.
+    for (body, reg) in [
+        ("(x:u32)->(u32,bool){(x,false)}", 0x21),
+        ("(_x:u32,y:u32)->(bool,u32){(false,y)}", 0x20),
+    ] {
+        assert_eq!(run(body, &[0xfe, reg, 0x70, 0x47]), Status::Proved);
+        assert!(matches!(run(body, &[0xff, reg, 0x70, 0x47]), Status::Mismatch(_)));
+    }
+    // Direct bool results still have to be fully extended.
+    assert!(matches!(
+        run("()->bool{false}", &[2, 0x20, 0x70, 0x47]),
+        Status::Mismatch(_)
+    ));
+    // Zero both words of the integer, then strb the flag at its offset.
+    // The caller reads everything in that byte with LDRB.
+    for (body, lo, hi, flag) in [
+        ("()->(u64,bool){(0u64,false)}", 0x01, 0x41, 0x72),
+        ("()->(bool,u64){(false,0u64)}", 0x81, 0xc1, 0x70),
+    ] {
+        let store = |n| run(body, &[0, 0x21, lo, 0x60, hi, 0x60, n, 0x21, 1, flag, 0x70, 0x47]);
+        assert_eq!(store(0), Status::Proved);
+        assert!(matches!(store(1), Status::Mismatch(_)));
+        assert!(matches!(store(2), Status::Mismatch(_)));
     }
 }
