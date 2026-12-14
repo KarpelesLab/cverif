@@ -509,8 +509,10 @@ requirements.
   Subranges and `split_at` or `split_at_mut` retain the original storage.
   Copies, swaps, fills and reversals need provable bounds and small lengths.
   A call to a runtime helper also needs a model or the helper's code.
-  Methods reached through automatic borrowing can remain unsupported
-  when a trait or import might change resolution.
+  Array and iterator methods tolerate unrelated local traits with known
+  method names. A competing name anywhere in a chain or a trait whose
+  methods cannot be determined, including an unresolved import, can
+  still make the call unsupported.
 - A directly constructed local guard of a known-layout struct can have
   a `Drop` implementation. The verifier runs destructors in reverse binding
   order on scope exit, including early returns and loop exits. It saves

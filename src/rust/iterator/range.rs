@@ -58,9 +58,6 @@ impl<'a> Parser<'_, 'a> {
             let Some(inclusive) = operator(inner)? else {
                 return Ok(None);
             };
-            if !suffix.t.is_empty() {
-                self.check_memory_method("range iterator")?;
-            }
             (inner, inclusive)
         } else {
             return Ok(None);

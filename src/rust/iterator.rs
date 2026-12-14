@@ -344,6 +344,7 @@ impl<'a> Parser<'_, 'a> {
                 return Err("iterator adapter limit".into());
             }
             let name = suffix.ident()?;
+            self.check_memory_method(name)?;
             let mut args = suffix.group("(")?;
             match name {
                 "rev" => span.reversed = !span.reversed,

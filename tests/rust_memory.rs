@@ -422,12 +422,22 @@ fn user_traits_can_shadow_array_methods() {
         "use core::ptr::{read_volatile, Unknown};",
         "use external::core::ptr::read_volatile;",
         "use crate::other as core; use core::ptr::read_volatile;",
+        "trait T: AnotherTrait { fn other(&self); }",
+        "trait T { fn r#len(self) -> usize; }",
+        "trait T { fn len(self) -> usize { 99 } }",
+        "fn ignored() { trait T { fn len(self) -> usize; } }",
     ] {
         let source = format!("{prefix} {f}");
         assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{prefix}");
     }
-    let source = format!("use core::mem as m; use m::size_of; {f}");
-    assert_eq!(raw(&source, code), Status::Proved);
+    for prefix in [
+        "use core::mem as m; use m::size_of;",
+        "trait T { fn other(&self) -> usize; }",
+        "trait T<X> { fn other(&self) -> X; }",
+    ] {
+        let source = format!("{prefix} {f}");
+        assert_eq!(raw(&source, code), Status::Proved, "{prefix}");
+    }
 }
 
 #[test]
@@ -1300,12 +1310,22 @@ fn iterator_calls_check_receiver_and_adapter_trait_ambiguity() {
     let range = "#[no_mangle] fn f()->usize { (0usize..2).rev().count() }";
     let search = "#[no_mangle] fn f()->u32 { [2u32,1].iter().max().copied().unwrap_or(0) }";
     let byte = r#"#[no_mangle] fn f()->usize { "ab".bytes().filter(|&x| x != 0).count() }"#;
-    for src in [array, range, search, byte] {
+    let some = "#[no_mangle] fn f(a:&[u32;2])->usize { if a.iter().next().is_some() { 2 } else { 0 } }";
+    for (src, method) in [
+        (array, "count"),
+        (array, "r#iter"),
+        (range, "rev"),
+        (search, "max"),
+        (byte, "filter"),
+        (some, "is_some"),
+    ] {
         assert_eq!(raw(src, code), Status::Proved, "{src}");
+        let unrelated = format!("trait T {{ fn unrelated(&self) -> u32; }} {src}");
+        assert_eq!(raw(&unrelated, code), Status::Proved, "{unrelated}");
         for prefix in [
             "use crate::other::Extension as _;",
             "use crate::other::Extension;",
-            "trait Extension { fn count(self) -> usize; }",
+            &format!("trait Extension {{ fn {method}(self) -> usize; }}"),
         ] {
             let status = raw(&format!("{prefix} {src}"), code);
             assert!(matches!(status, Status::Unsupported(_)), "{prefix} {src}: {status:?}");
@@ -1323,8 +1343,30 @@ fn iterator_calls_check_receiver_and_adapter_trait_ambiguity() {
     "#
     );
     assert!(matches!(raw(&local, code), Status::Unsupported(_)));
-    // An unrelated, known free-function import remains usable.
-    assert_eq!(raw(&format!("use core::mem::size_of; {search}"), code), Status::Proved);
+    let result_shadow = format!(
+        "trait T {{ fn is_some(self) -> bool; }}
+         impl T for Option<&u32> {{ fn is_some(self) -> bool {{ false }} }} {some}"
+    );
+    assert!(matches!(raw(&result_shadow, code), Status::Unsupported(_)));
+    let other_impl = format!(
+        "struct Other;
+         impl Iterator for Other {{
+             type Item = usize;
+             fn next(&mut self) -> Option<usize> {{ None }}
+             fn count(self) -> usize {{ 0 }}
+         }} {array}"
+    );
+    assert_eq!(raw(&other_impl, code), Status::Proved);
+    let local_use = array.replace("a.iter()", "use other::Extension as _; a.iter()");
+    assert!(matches!(raw(&local_use, code), Status::Unsupported(_)));
+    // An unrelated, known free-function import remains usable, as does
+    // a method that never appears in this chain.
+    for prefix in [
+        "use core::mem::size_of as size;",
+        "trait T { fn count(self) -> usize; }",
+    ] {
+        assert_eq!(raw(&format!("{prefix} {search}"), code), Status::Proved);
+    }
 }
 
 #[test]

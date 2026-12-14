@@ -656,7 +656,15 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.builtin(format!("__builtin_rust.slice.{name}"), VOID, values))
     }
 
+    pub(super) fn check_builtin_method(&self, name: &str) -> Result<()> {
+        if self.names.builtin_shadows.contains(name) {
+            return Err(format!("possible trait method '{name}'"));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_memory_method(&mut self, name: &str) -> Result<()> {
+        self.check_builtin_method(name)?;
         if self.array_traits {
             return Err(format!("possible trait method '{name}'"));
         }

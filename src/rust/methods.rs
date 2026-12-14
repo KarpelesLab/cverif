@@ -221,7 +221,9 @@ fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result
     Ok(())
 }
 
-pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
+/// Return the number of local traits whose method names are known.
+/// Supertraits, attributes or unexpanded macros can add other candidates.
+pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<usize> {
     let mut methods = Vec::new();
     let traits = traits(&krate.decls)?;
     let mut shadowed_drop = false;
@@ -256,6 +258,12 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                         return Err("duplicate Rust Drop implementation".into());
                     }
                     methods.push(items.pop().unwrap().1);
+                }
+                if is_trait {
+                    krate
+                        .names
+                        .builtin_shadows
+                        .insert(name.strip_prefix("r#").unwrap_or(name).into());
                 }
                 krate.names.trait_methods.insert(name.into());
             }
@@ -319,8 +327,14 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
             }
         }
     }
+    let known = traits
+        .values()
+        .filter(|(d, _)| {
+            d.export.unsupported.is_none() && d.body.is_some_and(|b| !b.t.iter().any(|t| matches!(t.text, "#" | "!")))
+        })
+        .count();
     krate.decls.extend(methods);
-    Ok(())
+    Ok(known)
 }
 
 impl Names {

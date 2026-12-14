@@ -72,6 +72,7 @@ impl<'a> Parser<'_, 'a> {
             }
             suffix.next()?;
             let name = suffix.ident()?;
+            self.check_memory_method(name)?;
             let mut args = suffix.group("(")?;
             let stage = match name {
                 "map" => Transform::Map(self.callback(args, setup)?),

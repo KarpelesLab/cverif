@@ -535,6 +535,7 @@ impl<'a> Parser<'_, 'a> {
             let path = self.method_path(owner, name, &a)?;
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
+        self.check_builtin_method(name)?;
         if memory::is_str(self.prog, ty) {
             return self.str_method(a, name, args, depth);
         }

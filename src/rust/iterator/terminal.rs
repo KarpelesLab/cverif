@@ -35,7 +35,6 @@ impl<'a> Parser<'_, 'a> {
         if c.peek() != "." || range::operator(range)?.is_none() {
             return Ok(None);
         }
-        self.check_memory_method("range iterator")?;
         self.reduce(c, depth, |parser, suffix, setup| {
             let (lo, ty, hi, end) = parser.range_source(range, setup)?.ok_or("expected a range")?;
             end.done()?;
@@ -176,6 +175,7 @@ impl<'a> Parser<'_, 'a> {
         let stmt = |kind| Stmt { loc, kind };
         c.expect(".")?;
         let name = c.ident()?;
+        self.check_memory_method(name)?;
         let requested = if matches!(name, "sum" | "product") && c.eat("::") {
             c.expect("<")?;
             let ty = c.ty(self.prog, self.names, self.module)?;

@@ -937,9 +937,6 @@ pub(crate) fn parse_unit(
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
     krate.names.finish_imports()?;
-    // Array methods like `len` are reached via unsizing and autoref.
-    // A trait in scope can provide a closer match, including from a named import.
-    let array_traits = tokens.iter().flatten().any(|t| t.text == "trait") || krate.names.may_import_trait();
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
@@ -957,7 +954,11 @@ pub(crate) fn parse_unit(
     types::collect(prog, &mut krate)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
-    methods::collect(prog, &mut krate)?;
+    // A trait inside a block or an unreadable module may never reach
+    // method collection. Only use individual names for complete declarations.
+    let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
+    let known_traits = methods::collect(prog, &mut krate)?;
+    let array_traits = known_traits != trait_count || krate.names.may_import_trait();
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {
