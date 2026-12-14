@@ -43,3 +43,9 @@ pub extern "C" fn save_raw(_: u32) -> u32 {
         pop {r4, pc}
     "#, options(raw));
 }
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn jump_adjust(_: u32) -> u32 {
+    thumb!("b {go}", go = sym adjusted)
+}

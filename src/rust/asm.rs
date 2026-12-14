@@ -18,6 +18,7 @@ struct Argument<'a> {
     output: Option<Expr>,
     late: bool,
     immediate: Option<i64>,
+    symbol: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,7 +85,15 @@ impl<'a> Parser<'_, 'a> {
         place(self.asm_input(c, depth)?)
     }
 
-    fn asm_argument(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Argument<'a>> {
+    fn asm_path(&self, c: &mut Cursor<'a>) -> Result<String> {
+        let mut name = c.ident()?.to_owned();
+        while c.eat("::") {
+            name = modules::join(&name, c.ident()?);
+        }
+        self.names.resolve(self.module, &name)
+    }
+
+    fn asm_argument(&mut self, c: &mut Cursor<'a>, depth: usize, naked: bool) -> Result<Argument<'a>> {
         let mut arg = Argument::default();
         if c.t.get(1).is_some_and(|t| t.text == "=") {
             arg.name = Some(c.ident()?);
@@ -95,6 +104,26 @@ impl<'a> Parser<'_, 'a> {
             let x = self.asm_input(c, depth)?;
             let value = constant::fold(self.prog, &x).ok_or("non-constant Rust asm immediate")?;
             arg.immediate = Some(value as i64);
+            return Ok(arg);
+        }
+        if naked {
+            if kind != "sym" {
+                return Err("expected a const or sym operand in naked_asm".into());
+            }
+            let path = self.asm_path(c)?;
+            let (id, _) = self.functions.get(&path).ok_or("unknown Rust asm function symbol")?;
+            let name = &self.prog.funcs[*id as usize].name;
+            // Require the exact linker name and a single assembler
+            // identifier. A mangled path or a register would change
+            // the meaning of its substitution in a branch.
+            if self.prog.rust.get(id).is_some_and(|a| a.mangled)
+                || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || assembler::reg_of(&name.to_ascii_lowercase()).is_some()
+            {
+                return Err("unsupported Rust asm function symbol".into());
+            }
+            arg.symbol = Some(name.to_string());
             return Ok(arg);
         }
         let mut class = c.group("(")?;
@@ -135,11 +164,7 @@ impl<'a> Parser<'_, 'a> {
     // instruction is part of the text even for a function returning a value.
     pub(super) fn naked_asm(&mut self, mut body: Cursor<'a>) -> Result<Stmt> {
         let loc = body.loc();
-        let mut name = body.ident()?.to_owned();
-        while body.eat("::") {
-            name = modules::join(&name, body.ident()?);
-        }
-        let path = self.names.resolve(self.module, &name)?;
+        let path = self.asm_path(&mut body)?;
         if self.names.standard_item(&path) != Some("arch::naked_asm") {
             return Err("expected core::arch::naked_asm! in a naked function".into());
         }
@@ -176,15 +201,17 @@ impl<'a> Parser<'_, 'a> {
                 if args.len() == 32 {
                     return Err("too many Rust asm operands".into());
                 }
-                let arg = self.asm_argument(&mut c, depth)?;
-                if naked && arg.immediate.is_none() {
-                    return Err("expected a const operand in naked_asm".into());
-                }
-                args.push(arg);
+                args.push(self.asm_argument(&mut c, depth, naked)?);
             }
         }
         c.done()?;
         let asm = instantiate(&text, args, options, naked)?;
+        if naked {
+            // Like top-level assembly, a naked function can name callees
+            // that the direct-call graph cannot see. Include the resolved
+            // linker names in the caller analysis (including CT facts).
+            self.prog.file_asm.push((loc, asm.template.clone()));
+        }
         Ok(expr(loc, VOID, EK::Asm(Arc::new(asm))))
     }
 }
@@ -220,9 +247,13 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
     let mut slots = Vec::new();
     let mut named = HashMap::new();
     let (mut inputs, mut outputs, mut late) = (0u16, 0u16, 0u16);
+    let mut targets = Vec::new();
     for arg in args {
         let value = if let Some(n) = arg.immediate {
             n.to_string()
+        } else if let Some(name) = arg.symbol {
+            targets.push(name.clone());
+            name
         } else {
             let r = arg.fixed.or_else(|| free.next()).ok_or("too many Rust asm registers")?;
             let operand = |expr, constraint: &str| AsmOperand {
@@ -261,13 +292,24 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
             }
             text.to_owned()
         } else {
-            format_template(text, &slots, &named, u16::MAX)?
+            format_template(text, &slots, &named, None)?
         };
-        if !assembler::parse(&body)?
-            .iter()
-            .any(|s| matches!(s, assembler::Stmt::Insn(_)))
-        {
+        let stmts = assembler::parse(&body)?;
+        if !stmts.iter().any(|s| matches!(s, assembler::Stmt::Insn(_))) {
             return Err("expected instructions in naked_asm".into());
+        }
+        for target in targets {
+            if stmts
+                .iter()
+                .any(|s| matches!(s, assembler::Stmt::Label(l) if *l == target))
+                || !stmts.iter().any(|s| {
+                    matches!(s, assembler::Stmt::Insn(i)
+                    if matches!(i.mnem.as_str(), "b" | "bl")
+                    && matches!(&i.ops[..], [assembler::Opnd::Name(n, 0)] if *n == target))
+                })
+            {
+                return Err("expected a direct branch to a Rust asm symbol".into());
+            }
         }
         asm.template = format!(".syntax unified\n{body}");
         return Ok(asm);
@@ -281,22 +323,28 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
     if !opts.preserves_flags {
         asm.clobbers.push("cc".into());
     }
-    let body = format_template(text, &slots, &named, fixed)?;
+    let body = format_template(text, &slots, &named, Some(fixed))?;
     validate(&body, inputs, outputs, late, &opts)?;
     // rustc's integrated assembler uses unified syntax even on Thumb-1.
     asm.template = format!(".syntax unified\n{body}");
     Ok(asm)
 }
 
-fn format_template(mut text: &str, slots: &[String], named: &HashMap<&str, String>, fixed: u16) -> Result<String> {
+fn format_template(
+    mut text: &str,
+    slots: &[String],
+    named: &HashMap<&str, String>,
+    fixed: Option<u16>,
+) -> Result<String> {
     let mut next = 0usize;
     let mut out = String::new();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     loop {
         let (literal, rest) = text.split_at(text.find(['{', '}']).unwrap_or(text.len()));
-        if literal
-            .split(|c| !word(c))
-            .any(|token| assembler::reg_of(&token.to_ascii_lowercase()).is_some_and(|r| fixed & (1 << r) == 0))
+        if let Some(fixed) = fixed
+            && literal
+                .split(|c| !word(c))
+                .any(|token| assembler::reg_of(&token.to_ascii_lowercase()).is_some_and(|r| fixed & (1 << r) == 0))
         {
             return Err("undeclared explicit Rust asm register".into());
         }
@@ -322,7 +370,18 @@ fn format_template(mut text: &str, slots: &[String], named: &HashMap<&str, Strin
         } else {
             named.get(key)
         };
-        out.push_str(value.ok_or("unknown Rust asm placeholder")?);
+        let value = value.ok_or("unknown Rust asm placeholder")?;
+        // In naked templates the only non-integer operands are function
+        // symbols. Use these only as the entire operand of a direct branch.
+        if fixed.is_none() && value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            let head = out.rsplit(['\n', ';']).next().unwrap().trim().to_ascii_lowercase();
+            if !matches!(head.as_str(), "b" | "b.w" | "b.n" | "bl")
+                || !tail.split(['\n', ';']).next().unwrap().trim().is_empty()
+            {
+                return Err("expected a direct branch to a Rust asm symbol".into());
+            }
+        }
+        out.push_str(value);
         text = tail;
     }
     Ok(out)

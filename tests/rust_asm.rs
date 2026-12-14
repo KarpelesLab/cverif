@@ -7,7 +7,7 @@ mod rust_source;
 #[test]
 fn real_thumb_templates() {
     rust_source::check_fixture("rust_asm", 12);
-    rust_source::check_fixture("rust_naked", 5);
+    rust_source::check_fixture("rust_naked", 6);
 }
 
 fn raw(source: &str, code: &[u8]) -> Status {
@@ -169,4 +169,44 @@ fn naked_requires_one_standard_macro() {
         ),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn naked_symbol_branch_uses_exported_name() {
+    let source = r#"
+        use core::arch::naked_asm;
+        unsafe extern "C" {
+            #[link_name = "first"]
+            fn one();
+            fn other();
+        }
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn f() {
+            naked_asm!("b {go}", go = sym one)
+        }
+    "#;
+    let code = &[0, 0xe0, 0, 0xbf, 0x70, 0x47, 0x70, 0x47];
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n00001004 T first\n00001006 T other\n").unwrap();
+    let check = |source: &str| {
+        let p = cverif::rust::parse_text("asm.rs", source).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        r.funcs.into_iter().find(|f| f.name == "f").unwrap().status
+    };
+    assert_eq!(check(source), Status::Proved);
+    let p = cverif::rust::parse_text("asm.rs", source).unwrap();
+    assert!(p.file_asm.iter().any(|(_, text)| text.contains("b first")));
+    assert!(matches!(
+        check(&source.replace("sym one", "sym other")),
+        Status::Mismatch(_)
+    ));
+    for altered in [
+        source.replace("sym one", "sym unknown"),
+        source.replace("b {go}", "ldr r0, ={go}"),
+        source.replace("b {go}", "b {go} + 2"),
+        source.replace("b {go}", "b {go}\\nfirst: bx lr"),
+        source.replace("first", "bad-symbol"),
+    ] {
+        assert!(matches!(check(&altered), Status::Unsupported(_)), "{altered}");
+    }
 }

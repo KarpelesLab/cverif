@@ -297,12 +297,17 @@ pub extern "C" fn add_seven(_: u32) -> u32 {
 The macro accepts one or more ASCII template strings, explicit registers
 in the instructions and 32-bit integer `const` operands. Double the braces
 of register lists or use `options(raw)` on a template without operands.
+A direct `b` or `bl` can use a function operand such as
+`naked_asm!("b {go}", go = sym add_seven)`. The function must have a known
+linker name consisting of a single identifier. The verifier resolves
+`export_name` and `link_name` before checking the target.
+
 The [assembly identity check](assembly.md#functions-written-in-assembly)
 checks the encodings, including local branch targets and the return
 instruction. It reports `PROVED` with the note *by identity with the asm
 text* on a match. Callers treat the function as opaque. Identity alone
-leaves a requested constant-time check `INCONCLUSIVE`. The `sym` operand
-and functions with additional Rust statements remain unsupported.
+leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
+`sym` operands and additional Rust statements remain unsupported.
 
 ## Function names and calling conventions
 
