@@ -414,7 +414,7 @@ requirements.
   64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
   their Rust widths. Integer casts truncate or extend according to the source
   type. Comparisons produce booleans.
-- Local `u128` and `i128` values use two 64-bit halves. The verifier checks
+- Both `u128` and `i128` values use two 64-bit halves. The verifier checks
   full-width literals, integer casts, comparisons, bitwise operations, shifts,
   rotations, bit counts, bit and byte reversal, and little-endian and
   big-endian conversions. Addition, subtraction, multiplication, negation
@@ -424,8 +424,10 @@ requirements.
   Checked results can use local `Option` values. A variable divisor can
   lead to a large division loop in the binary and a bounded verdict.
   The verifier leaves unresolved runtime helper calls unsupported.
-  External layouts, wide arguments and results, and floating-point
-  conversions for these types are unsupported.
+  Native by-value arguments use two 8-byte aligned halves in low-to-high
+  order. A result uses a private, 8-byte aligned 16-byte buffer passed
+  in `r0`. This convention is an explicit assumption. External storage,
+  C signatures and floating-point conversions remain unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and
@@ -464,7 +466,7 @@ requirements.
   can produce local `Option` and tuple values. An `unwrap()` requires proof
   that the value is present. The argument to `unwrap_or` is evaluated even
   when the value is present.
-- Integers, including local `i128` and `u128`, and both floating types
+- Integers, including `i128` and `u128`, and both floating types
   support `to_le_bytes`, `to_be_bytes`, `to_ne_bytes` and the corresponding
   `from_*` functions. For example, `u32::from_be_bytes(*packet)` reads a
   `&[u8; 4]` in big-endian order. Float conversions preserve every bit,

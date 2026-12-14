@@ -11600,6 +11600,9 @@ fn verify_attempt(
             .assumes
             .push("Rust native 8-bit and 16-bit integer arguments and results use only the low bits".into());
     }
+    if ctx.rust.int128_abi {
+        out.report.assumes.push("Rust native 128-bit integers pass as two aligned 64-bit halves, low half first, and return through an 8-byte aligned buffer in r0".into());
+    }
     if ctx.rust.wide_abi {
         out.report
             .assumes

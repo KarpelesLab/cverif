@@ -1,6 +1,6 @@
-//! Local u128 and i128 expressions. Each value is a private pair of unsigned
-//! limbs. The high limb is reinterpreted as signed for signed comparisons.
-//! No ABI, external storage layout or >64-bit solver term is needed.
+//! Each u128 or i128 uses two unsigned limbs. The high limb is
+//! reinterpreted as signed for signed comparisons. Native arguments and
+//! results use these same halves without a >64-bit solver term.
 
 pub(super) mod arithmetic;
 

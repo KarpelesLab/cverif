@@ -303,6 +303,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust native pairs with floats pass separate scalar arguments in field order. Results use ... or an 8-byte aligned private buffer via r0 when either field is 64 bits` | [Rust floating-point pairs](rust.md#function-names-and-calling-conventions) |
 | `Rust trait references use data and vtable words, with methods in declaration order after three header words` | [Rust trait objects](rust.md#function-names-and-calling-conventions) |
 | `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |
+| `Rust native 128-bit integers pass as two aligned 64-bit halves, low half first, and return through an 8-byte aligned buffer in r0` | [Rust 128-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust 64-bit integers use AAPCS doubleword alignment and word order` | [Rust 64-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option and Result word pairs use a 32-bit tag followed by the payload` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust Option<()> and Result<(), ()> use a zero-extended boolean tag` | [Rust variants](rust.md#function-names-and-calling-conventions) |

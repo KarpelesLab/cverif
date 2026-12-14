@@ -101,7 +101,17 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
 }
 
 pub(crate) fn native_numeric_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
-    p.rust.get(&fid).filter(|a| a.integer_pair_abi || a.float_pair_abi)?;
+    let abi = p.rust.get(&fid)?;
+    if abi.int128_abi && wide::is_wide(p, ty) {
+        // On Thumb each half starts on an even core register or an
+        // 8-byte stack boundary. A result uses the same private buffer
+        // as two u64 fields, low half first.
+        let Type::Record(id) = *p.ty(ty) else { unreachable!() };
+        return p.records[id as usize].fields.as_slice().try_into().ok();
+    }
+    if !abi.integer_pair_abi && !abi.float_pair_abi {
+        return None;
+    }
     numeric_fields(p, ty)
 }
 

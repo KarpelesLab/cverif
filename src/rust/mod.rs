@@ -69,6 +69,7 @@ pub(crate) struct Assumptions {
     pub object_abi: bool,
     pub atomic_access: bool,
     pub wide_abi: bool,
+    pub int128_abi: bool,
     pub float_abi: bool,
     pub float_minmax: bool,
     pub float_signum: bool,
@@ -466,6 +467,11 @@ fn signature(
     for &ty in params.iter().chain([&ret]) {
         if names.destructors.contains_key(&ty) {
             return Err("Rust Drop type passed by value".into());
+        }
+        // Only a native by-value signature can expose the two private
+        // limbs directly. References and extern C still require layout.
+        if !c_abi && wide::is_wide(prog, ty) {
+            continue;
         }
         names.types.require_layout(ty)?;
         if let Some(&field) = prog.rust_transparent.get(&ty) {
@@ -909,11 +915,14 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
 fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
+    let mut int128_abi = false;
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
     if !c_abi {
         for &t in ty.params.iter().chain([&ty.ret]) {
-            if let Some(pair) = tagged::numeric_fields(prog, t) {
+            if wide::is_wide(prog, t) {
+                int128_abi = true;
+            } else if let Some(pair) = tagged::numeric_fields(prog, t) {
                 if pair.iter().any(|f| prog.is_float(f.ty)) {
                     float_pair_abi = true;
                 } else {
@@ -937,6 +946,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             atomic_access: false,
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             integer_pair_abi,
+            int128_abi,
             float_pair_abi,
             transparent_abi: ty
                 .params

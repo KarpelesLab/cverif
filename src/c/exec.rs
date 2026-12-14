@@ -8955,6 +8955,7 @@ impl<'a> CExec<'a> {
         let ret_ty = f.ty.ret;
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
+                || a.int128_abi
                 || a.integer_pair_abi
                 || a.float_pair_abi
                 || a.transparent_abi
@@ -9125,7 +9126,7 @@ impl<'a> CExec<'a> {
         }
         if p.rust
             .get(&fid)
-            .is_some_and(|a| a.pair_abi || a.integer_pair_abi || a.float_pair_abi)
+            .is_some_and(|a| a.pair_abi || a.int128_abi || a.integer_pair_abi || a.float_pair_abi)
         {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
@@ -12026,6 +12027,7 @@ impl<'a> CExec<'a> {
             ctx.rust.object_abi |= a.object_abi;
             ctx.rust.atomic_access |= a.atomic_access;
             ctx.rust.wide_abi |= a.wide_abi;
+            ctx.rust.int128_abi |= a.int128_abi;
             ctx.rust.float_abi |= a.float_abi;
             ctx.rust.narrow_abi |= a.narrow_abi;
         }

@@ -2270,3 +2270,46 @@ fn mixed_float_pairs_keep_register_banks_separate() {
         ));
     }
 }
+
+#[test]
+fn rustc_native_int128_by_value() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn widen(x:i32)->i128{x as i128}
+        #[unsafe(no_mangle)] pub fn low(x:u128)->u64{x as u64}
+        #[unsafe(no_mangle)] pub fn high(x:u128)->u64{(x>>64) as u64}
+        #[unsafe(no_mangle)] pub fn next(x:u128)->u128{x.wrapping_add(1)}
+        #[unsafe(no_mangle)] pub fn odd(x:u32,y:u128)->u64{x as u64 ^ (y>>64) as u64 ^ y as u64}
+        #[unsafe(no_mangle)] pub fn mix(x:u128,y:u128)->u128{x^y}
+        #[unsafe(no_mangle)] pub fn array(x:u128)->[u8;16]{x.to_le_bytes()}
+        #[unsafe(no_mangle)] pub fn scalar(b:[u8;16])->u128{u128::from_le_bytes(b)}
+        #[unsafe(no_mangle)] pub fn rotated(x:i128)->i128{x.rotate_right(32)}
+        #[unsafe(no_mangle)] pub fn negative(x:i128)->bool{x<0}
+        #[unsafe(no_mangle)] pub fn last(a:u32,b:u32,c:u32,d:u128,e:u32)->u32{
+            a ^ b ^ c ^ (d>>96) as u32 ^ e
+        }
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("int128-abi", src, target, false) else {
+            continue;
+        };
+        let r = check(&image, src);
+        assert_eq!(r.funcs.len(), 11);
+        for f in &r.funcs {
+            assert!(f.assumes.iter().any(|s| s.contains("128-bit")), "{f:?}");
+        }
+        proved(r, src);
+        let changed = src
+            .replace("x as i128", "x as u32 as i128")
+            .replace("x>>64", "x>>63")
+            .replace("wrapping_add(1)", "wrapping_add(2)")
+            .replace("x^y", "x^y^1")
+            .replace("le_bytes", "be_bytes")
+            .replace("d>>96", "d>>95")
+            .replace("x<0", "x<=0");
+        let r = check(&image, &changed);
+        for name in ["widen", "high", "next", "mix", "array", "scalar", "last", "negative"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
