@@ -8,16 +8,28 @@
 
 mod rules;
 
-use super::{Options, Result, Token, Tokens, cfg, cfg::cursor};
+use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, modules};
+use std::{collections::HashMap, sync::Arc};
 
-struct Definition<'s> {
+#[derive(Clone)]
+pub(super) struct Definition<'s> {
     name: &'s str,
-    body: Vec<Token<'s>>,
+    body: Arc<[Token<'s>]>,
+}
+
+pub(super) type Scope<'s> = Vec<Definition<'s>>;
+
+/// A child file inherits precisely the definitions visible at its mod
+/// declaration. Siblings may see different definitions of the same name.
+pub(super) struct Expansion<'s> {
+    pub tokens: Vec<Token<'s>>,
+    pub children: HashMap<String, Scope<'s>>,
 }
 
 struct Expander<'o, 's> {
     opts: &'o Options,
-    defs: Vec<Definition<'s>>,
+    defs: Scope<'s>,
+    children: HashMap<String, Scope<'s>>,
     remaining: usize,
     context: u32,
 }
@@ -33,29 +45,42 @@ fn invocation(c: Tokens<'_, '_>) -> bool {
         && c.peek().starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
 }
 
-pub(super) fn expand<'s>(tokens: Vec<Token<'s>>, opts: &Options) -> Result<Vec<Token<'s>>> {
-    if !tokens
-        .windows(2)
-        .any(|t| matches!(t[0].text, "macro_rules" | "cfg") && t[1].text == "!")
+pub(super) fn expand<'s>(
+    tokens: Vec<Token<'s>>,
+    opts: &Options,
+    module: &str,
+    defs: Scope<'s>,
+) -> Result<Expansion<'s>> {
+    if defs.is_empty()
+        && !tokens
+            .windows(2)
+            .any(|t| t[0].text == "macro_use" || matches!(t[0].text, "macro_rules" | "cfg") && t[1].text == "!")
     {
-        return Ok(tokens);
+        return Ok(Expansion {
+            tokens,
+            children: HashMap::new(),
+        });
     }
     let mut expander = Expander {
         opts,
-        defs: Vec::new(),
+        defs,
+        children: HashMap::new(),
         remaining: 200_000,
         context: 0,
     };
     let mut out = Vec::with_capacity(tokens.len());
-    expander.items(cursor(&tokens), &mut out, 0)?;
-    Ok(out)
+    expander.items(cursor(&tokens), &mut out, module, 0)?;
+    Ok(Expansion {
+        tokens: out,
+        children: expander.children,
+    })
 }
 
 impl<'s> Expander<'_, 's> {
     /// Process a module or item expansion. The caller of an inline module
     /// restores the old scope. In contrast, definitions produced by an
     /// invocation in this module remain visible to its following items.
-    fn items(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
+    fn items(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, module: &str, depth: usize) -> Result<()> {
         if depth > 40 {
             return Err("Rust item macro expansion limit".into());
         }
@@ -107,7 +132,7 @@ impl<'s> Expander<'_, 's> {
                 }
                 self.defs.push(Definition {
                     name,
-                    body: group.t.to_owned(),
+                    body: group.t.into(),
                 });
                 continue;
             }
@@ -128,7 +153,7 @@ impl<'s> Expander<'_, 's> {
                     .invoke(name, args, line)?
                     .ok_or_else(|| format!("unsupported Rust item macro '{name}!'"))?;
                 let generated = cfg::select(generated, self.opts)?;
-                self.items(cursor(&generated), out, depth + 1)?;
+                self.items(cursor(&generated), out, module, depth + 1)?;
                 continue;
             }
             out.extend_from_slice(attrs);
@@ -141,13 +166,28 @@ impl<'s> Expander<'_, 's> {
             if head.peek() == "use" && whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
                 return Err("a Rust import may shadow cfg!".into());
             }
-            if let Some(body) = body {
-                out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
-                if head.peek() == "mod" {
+            if attrs.iter().any(|t| t.text == "macro_use") {
+                return Err("unsupported Rust #[macro_use] import".into());
+            }
+            if head.eat("mod") {
+                let child = modules::join(module, head.ident()?);
+                if let Some(body) = body {
+                    out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
                     let mark = self.defs.len();
-                    self.items(body, out, depth + 1)?;
+                    self.items(body, out, &child, depth + 1)?;
                     self.defs.truncate(mark);
-                } else if head.t.iter().any(|t| t.text == "fn") {
+                    out.push(whole.last().unwrap().clone());
+                } else {
+                    out.extend_from_slice(whole);
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(self.defs.len())
+                        .ok_or("Rust macro scope limit")?;
+                    self.children.insert(child, self.defs.clone());
+                }
+            } else if let Some(body) = body {
+                out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
+                if head.t.iter().any(|t| t.text == "fn") {
                     self.expressions(body, out, depth + 1)?;
                 } else {
                     out.extend_from_slice(body.t);

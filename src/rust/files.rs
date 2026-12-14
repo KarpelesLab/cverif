@@ -1,7 +1,7 @@
 //! Freeze each crate's module sources before lowering bodies. C units may
 //! need several readings, each of which must see the same Rust files.
 
-use super::{Cursor, Options, Result, Token, cfg, lex, modules};
+use super::{Cursor, Options, Result, Token, cfg, lex, macros, modules};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,10 +21,24 @@ impl Source {
         }
     }
 
-    pub(super) fn tokens(&self, options: &Options) -> Result<Vec<Token<'_>>> {
+    fn expand<'s>(&'s self, options: &Options, scope: macros::Scope<'s>) -> Result<macros::Expansion<'s>> {
         let tokens = cfg::select(lex::lex(&self.text)?, options)?;
-        super::macros::expand(tokens, options)
+        macros::expand(tokens, options, &self.module, scope)
     }
+}
+
+/// The loader orders parents before children. Keep inherited definitions
+/// as tokens borrowing the original file, without synthesizing Rust text.
+pub(super) fn tokens<'s>(sources: &'s [Source], opts: &Options) -> Result<Vec<Vec<Token<'s>>>> {
+    let mut scopes = HashMap::new();
+    let mut tokens = Vec::with_capacity(sources.len());
+    for source in sources {
+        let inherited = scopes.remove(&source.module).unwrap_or_default();
+        let expansion = source.expand(opts, inherited)?;
+        tokens.push(expansion.tokens);
+        scopes.extend(expansion.children);
+    }
+    Ok(tokens)
 }
 
 pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<Vec<Source>>>>;
@@ -42,7 +56,7 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
             active: HashSet::new(),
         };
         let root = path.parent().unwrap_or(Path::new(""));
-        let result = loader.read(path, "", root, 0).map(|()| {
+        let result = loader.read(path, "", root, 0, Vec::new()).map(|()| {
             for source in loader.sources.iter().skip(1) {
                 if let Ok(file) = source.path.canonicalize() {
                     nested.insert(file);
@@ -67,12 +81,12 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    fn read(&mut self, path: &Path, module: &str, dir: &Path, depth: usize) -> Result<()> {
+    fn read(&mut self, path: &Path, module: &str, dir: &Path, depth: usize, scope: macros::Scope<'_>) -> Result<()> {
         let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
         if !self.active.insert(canonical.clone()) {
             return Err(format!("cyclic Rust module at {}", path.display()));
         }
-        if self.sources.len() >= u16::MAX as usize {
+        if self.sources.len() + self.active.len() > u16::MAX as usize {
             return Err("too many Rust module files".into());
         }
         let source = Source {
@@ -81,16 +95,26 @@ impl Loader<'_> {
             text: std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
         };
         let attrs = path.parent().unwrap_or(Path::new(""));
-        let tokens = source
-            .tokens(self.opts)
+        let mut expansion = source
+            .expand(self.opts, scope)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let mut children = Vec::new();
-        scan(Cursor::new(&tokens, 0), module, dir, attrs, depth, &mut children)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        self.sources.push(source);
+        scan(
+            Cursor::new(&expansion.tokens, 0),
+            module,
+            dir,
+            attrs,
+            depth,
+            &mut children,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        // Keep this source alive while descendants borrow its macro bodies.
+        let index = self.sources.len();
         for child in children {
-            self.read(&child.path, &child.module, &child.dir, child.depth)?;
+            let inherited = expansion.children.remove(&child.module).unwrap_or_default();
+            self.read(&child.path, &child.module, &child.dir, child.depth, inherited)?;
         }
+        self.sources.insert(index, source);
         self.active.remove(&canonical);
         Ok(())
     }

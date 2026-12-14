@@ -700,7 +700,7 @@ pub(crate) fn parse_unit(
     sources: &[files::Source],
     opts: &Options,
 ) -> Result<()> {
-    let tokens = sources.iter().map(|s| s.tokens(opts)).collect::<Result<Vec<_>>>()?;
+    let tokens = files::tokens(sources, opts)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let mut krate = Crate {
         name,

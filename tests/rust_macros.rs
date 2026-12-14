@@ -81,6 +81,7 @@ fn unhandled_macros_are_not_guessed() {
     for src in [
         "macro_rules! m { () => { m!(); } } m!();",
         "macro_rules! cfg { ($x:tt) => { true } }",
+        "#[macro_use] mod m { macro_rules! foo { () => { 0 } } }",
         "use external::flag as cfg; fn f() -> u32 { cfg!(test) as u32 }",
     ] {
         assert!(cverif::rust::parse_text("app.rs", src).is_err(), "{src}");
@@ -170,6 +171,17 @@ fn rustc_item_and_expression_macros() {
         #[unsafe(no_mangle)] pub extern "C" fn sixth(x:u32)->u32 { sum!(x, 10, 20, 30,) }
         #[unsafe(no_mangle)] pub extern "C" fn seventh(x:u32)->u32 { sum!(x) }
 
+        macro_rules! child {
+            ($name:ident) => {
+                #[unsafe(no_mangle)] pub extern "C" fn $name(x:u32)->u32 { adjust!(x) }
+            }
+        }
+        macro_rules! descend { () => { mod leaf; } }
+        macro_rules! adjust { ($x:expr) => { $x.wrapping_add(14) } }
+        mod before;
+        macro_rules! adjust { ($x:expr) => { $x.wrapping_add(15) } }
+        mod inner_files { mod after; }
+
         macro_rules! step {
             (r, [$x:expr]) => { $x.rotate_left(1) };
             (s, [$x:expr]) => { $x.rotate_right(1) };
@@ -187,6 +199,19 @@ fn rustc_item_and_expression_macros() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("app.rs");
     fs::write(&path, src).unwrap();
+    fs::create_dir_all(dir.join("before")).unwrap();
+    fs::create_dir_all(dir.join("inner_files")).unwrap();
+    fs::write(
+        dir.join("before.rs"),
+        r#"
+        child!(from_before);
+        macro_rules! adjust { ($x:expr) => { $x.wrapping_add(16) } }
+        descend!();
+    "#,
+    )
+    .unwrap();
+    fs::write(dir.join("before/leaf.rs"), "child!(from_leaf);").unwrap();
+    fs::write(dir.join("inner_files/after.rs"), "child!(from_after);").unwrap();
     let obj = dir.join("app.o");
     let output = Command::new("rustc")
         .args([
@@ -207,7 +232,7 @@ fn rustc_item_and_expression_macros() {
     let run = || {
         let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
             .arg(&obj)
-            .arg(&path)
+            .arg(&dir)
             .output()
             .unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
@@ -222,7 +247,17 @@ fn rustc_item_and_expression_macros() {
     let (status, stdout) = run();
     assert_eq!(status, Some(0), "{stdout}");
     for name in [
-        "next", "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+        "next",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "from_before",
+        "from_after",
+        "from_leaf",
     ] {
         assert!(
             stdout
@@ -234,12 +269,19 @@ fn rustc_item_and_expression_macros() {
     fs::write(
         &path,
         src.replace("rotate_right(1)", "rotate_right(2)")
-            .replace("fifth => 12", "fifth => 13"),
+            .replace("fifth => 12", "fifth => 13")
+            .replace("wrapping_add(14)", "wrapping_add(99)"),
     )
     .unwrap();
     let (status, stdout) = run();
     assert_eq!(status, Some(1), "{stdout}");
-    for name in ["first", "fifth"] {
+    for name in ["from_leaf", "from_after"] {
+        assert!(
+            stdout.lines().any(|l| l.starts_with("PROVED") && l.contains(name)),
+            "{stdout}"
+        );
+    }
+    for name in ["first", "fifth", "from_before"] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
             "{stdout}"
