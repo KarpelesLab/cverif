@@ -87,6 +87,7 @@ pub(crate) struct Assumptions {
     pub slice_return_abi: bool,
     pub slice_variant_abi: bool,
     pub fixed_borrow_extent: bool,
+    pub slice_disjoint: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -462,9 +463,10 @@ fn signature(
     c_abi: bool,
     names: &Names,
     module: &str,
-) -> Result<()> {
+) -> Result<Vec<(usize, bool)>> {
     let mut args = head.group("(")?;
     let mut params = Vec::new();
+    let mut borrows = Vec::new();
     while !args.t.is_empty() {
         let borrow = args.eat("&");
         if borrow && args.peek().starts_with('\'') {
@@ -485,7 +487,13 @@ fn signature(
                 return Err("unsupported Rust parameter pattern".into());
             }
             args.expect(":")?;
-            tagged::signature_type(&mut args, prog, names, module, c_abi)?
+            let mut spelling = args;
+            let ty = tagged::signature_type(&mut args, prog, names, module, c_abi)?;
+            spelling.t = &spelling.t[..spelling.t.len() - args.t.len()];
+            if let Some(mutable) = memory::slice_borrow(prog, names, ty, spelling) {
+                borrows.push((params.len(), mutable));
+            }
+            ty
         };
         params.push(ty);
         f.locals.push(Local { name: name.into(), ty });
@@ -557,7 +565,7 @@ fn signature(
         variadic: false,
         nonsecure: false,
     });
-    Ok(())
+    Ok(borrows)
 }
 
 /// Match the exact export spelling. Attributes that may select or rewrite the
@@ -938,12 +946,19 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             scoped = impls::bind(&krate.names, module, &bindings)?;
             &scoped
         };
-        if let Err(e) = signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|()| head.done()) {
-            f.locals.clear();
-            f.unsupported = Some(e);
-        } else {
-            f.unsupported = export.unsupported;
-        }
+        let signature =
+            signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|borrows| head.done().map(|()| borrows));
+        let borrows = match signature {
+            Ok(borrows) => {
+                f.unsupported = export.unsupported;
+                borrows
+            }
+            Err(e) => {
+                f.locals.clear();
+                f.unsupported = Some(e);
+                Vec::new()
+            }
+        };
         f.body = Some(Body::default());
         // No native helper acquires a C linkage name. Even private
         // functions are checked for every input, whatever extra callers
@@ -955,7 +970,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             prog.funcs.push(f);
             id
         };
-        register_function(prog, id, c_abi, export.symbol.is_none(), owner.is_some());
+        register_function(prog, id, c_abi, export.symbol.is_none(), owner.is_some(), borrows);
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
             bindings,
@@ -972,7 +987,17 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
     Ok(())
 }
 
-fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
+fn register_function(
+    prog: &mut Program,
+    id: u32,
+    c_abi: bool,
+    mangled: bool,
+    method: bool,
+    borrows: Vec<(usize, bool)>,
+) {
+    if borrows.len() > 1 && borrows.iter().any(|&(_, mutable)| mutable) {
+        prog.rust_slice_borrows.insert(id, borrows);
+    }
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
     let mut int128_abi = false;
@@ -1049,6 +1074,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             slice_return_abi: !c_abi
                 && (memory::slice_elem(prog, ty.ret).is_some() || tagged::slice_variant(prog, ty.ret).is_some()),
             fixed_borrow_extent: false,
+            slice_disjoint: false,
             slice_variant_abi: !c_abi
                 && ty
                     .params

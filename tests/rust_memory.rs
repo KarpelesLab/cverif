@@ -2538,3 +2538,126 @@ fn thumb_fixed_slice_variants() {
         ],
     );
 }
+
+#[test]
+fn external_mutable_slices_have_disjoint_nonempty_byte_ranges() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let image = Image::from_raw(zero, 0x1000, "00001000 T f\n").unwrap();
+    for (a, b) in [
+        ("&[u8]", "&mut [u16]"),
+        ("&mut [u32]", "&[u8]"),
+        ("&mut [u16]", "&mut [u64]"),
+        ("&str", "&mut [u8]"),
+        ("&mut [u8]", "&str"),
+        ("&[f32]", "&mut [f64]"),
+        ("&'a [u8]", "&'a mut [u128]"),
+    ] {
+        let lifetime = if a.contains("'a") { "<'a>" } else { "" };
+        for abi in ["", "extern \"C\""] {
+            let src = format!(
+                r#"
+                #[no_mangle] {abi} fn f{lifetime}(a:{a},b:{b})->bool {{
+                    let x = a.as_ptr();
+                    let y = b.as_ptr();
+                    !a.is_empty() && !b.is_empty()
+                      && (x as usize) < (y.wrapping_add(b.len()) as usize)
+                      && (y as usize) < (x.wrapping_add(a.len()) as usize)
+                }}
+            "#
+            );
+            let p = cverif::rust::parse_text("src.rs", &src).unwrap();
+            let r = verify(&p, &image, &Options::default());
+            let f = &r.funcs[0];
+            assert_eq!(f.status, Status::Proved, "{src}: {f:?}");
+            assert!(
+                f.assumes
+                    .iter()
+                    .any(|s| s.contains("disjoint byte ranges") && s.contains("mutable slice")),
+                "{f:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slice_disjointness_does_not_hide_valid_aliases() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let same = "#[no_mangle] fn f(a:&[u8], b:&mut [u8])->bool {
+        !a.is_empty() && !b.is_empty() && a.as_ptr() == b.as_ptr()
+    }";
+    assert_eq!(raw(same, zero), Status::Proved);
+    for src in [
+        same.replace("&mut [u8]", "&[u8]"),
+        same.replace("&mut [u8]", "&[u8], c:&mut [u8]"),
+        same.replace("!a.is_empty()", "a.is_empty()"),
+        same.replace("!b.is_empty()", "b.is_empty()"),
+        same.replace("!b.is_empty()", "b.len()>1")
+            .replace("!a.is_empty()", "a.is_empty()")
+            .replace("b.as_ptr()", "b.as_ptr().wrapping_add(1)"),
+        same.replace("b.as_ptr()", "b.as_ptr().wrapping_add(b.len())"),
+        format!("type Bytes = &'static mut [u8]; {}", same.replace("&mut [u8]", "Bytes")),
+        format!("type Bytes = &'static [u8]; {}", same.replace("a:&[u8]", "a:Bytes")),
+        format!("type Byte = u8; {}", same.replace("&mut [u8]", "&mut [Byte]")),
+        "#[no_mangle] fn f(a:*const u8,b:&mut [u8])->bool { !b.is_empty() && a==b.as_ptr() }".into(),
+        "#[no_mangle] fn f(a:&[u8;2],b:&mut [u8])->bool { !b.is_empty() && a.as_ptr()==b.as_ptr() }".into(),
+        "#[no_mangle] fn f(a:&[u8], b:&mut[u8], c:&[u8])->bool {
+            !a.is_empty() && !c.is_empty() && a.as_ptr()==c.as_ptr()
+        }"
+        .into(),
+        r#"
+            fn helper(a:&[u8],b:&mut [u8])->bool { a.as_ptr()==b.as_ptr() }
+            #[no_mangle] unsafe fn f(a:*const u8,b:*mut u8)->bool {
+                unsafe { helper(core::slice::from_raw_parts(a,1),core::slice::from_raw_parts_mut(b,1)) }
+            }
+        "#
+        .into(),
+    ] {
+        let status = raw(&src, zero);
+        assert!(matches!(status, Status::Mismatch(_)), "{src}: {status:?}");
+    }
+    for elem in ["core::cell::UnsafeCell<u8>", "core::sync::atomic::AtomicU8"] {
+        let src = same.replace("a:&[u8]", &format!("a:&[{elem}]"));
+        let status = raw(&src, zero);
+        assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    }
+}
+
+#[test]
+fn thumb_mutable_slice_borrows() {
+    thumb_mutants(
+        "rust_slice_borrows.rs",
+        &[
+            ("pair", "src[2], src[3]", "src[3], src[2]"),
+            ("split", "src[1] >> 8", "src[1] >> 7"),
+            ("replace", "a[0] ^ old", "a[0] | old"),
+            ("first", "dst[0] = 21", "dst[0] = 20"),
+        ],
+    );
+}
+
+#[test]
+fn cached_slice_proof_depends_on_parameter_mutability() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-borrow-cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut opts = Options::default();
+    opts.cache = Some(dir);
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = "#[no_mangle] fn f(a:&[u8], b:&mut [u8])->bool {
+        !a.is_empty() && !b.is_empty() && a.as_ptr() == b.as_ptr()
+    }";
+    let p = cverif::rust::parse_text("src.rs", src).unwrap();
+    for cached in [false, true] {
+        let r = verify(&p, &image, &opts);
+        let f = &r.funcs[0];
+        assert_eq!(f.cached, cached);
+        assert_eq!(f.status, Status::Proved);
+        assert!(f.assumes.iter().any(|s| s.contains("disjoint byte ranges")));
+    }
+    // Without the mutable borrow these arguments may point at the same element.
+    let p = cverif::rust::parse_text("src.rs", &src.replace("&mut ", "&")).unwrap();
+    let r = verify(&p, &image, &opts);
+    let f = &r.funcs[0];
+    assert!(!f.cached);
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    assert!(f.assumes.iter().all(|s| !s.contains("disjoint byte ranges")));
+}

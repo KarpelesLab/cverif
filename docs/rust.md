@@ -434,6 +434,15 @@ access, `sym` and `clobber_abi` remain unsupported.
   elements for a slice of `u32` on Thumb. These input assumptions do not
   apply to locally constructed views. C calls to Rust functions taking
   slice references and opaque calls with these arguments remain unsupported.
+- When a verified function explicitly takes a `&mut [T]` of primitive
+  elements, its byte range must be disjoint from every other explicit
+  primitive slice or `&str` argument. This assumption appears in the
+  report. Adjacent ranges are valid. Empty views can start anywhere
+  within the other range, and two shared slices may overlap. The check
+  uses the parameter types as written, including optional lifetimes.
+  Raw pointers, type aliases, wrapped slices and elements with interior
+  mutability do not imply disjointness. The check only applies on entry
+  to the verified function, including under the C ABI.
 - Native Rust `&[T]`, `&mut [T]` and `&str` results use `r0` for the
   data pointer and `r1` for the element count or string byte length,
   under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
@@ -761,8 +770,9 @@ requirements.
   Each access must satisfy the validity and alignment rules of
   the corresponding Rust operation. A raw
   dereference disables C type-based alias assumptions for the program,
-  including mixed-language calls. The same conservative alias treatment
-  applies to Rust borrows.
+  including mixed-language calls. Rust borrows also disable C type-based
+  alias assumptions. Mutable slice parameters have the separate entry
+  requirement described above.
 - Operations resolved through `core::ptr`, `core::slice` and `core::mem`
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.

@@ -12174,6 +12174,12 @@ impl<'a> CExec<'a> {
             }
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
+        if self.frames.is_empty()
+            && args.is_some()
+            && let Some(borrows) = p.rust_slice_borrows.get(&fid)
+        {
+            self.assume_slice_borrows(ctx, &locals, &f.ty.params, borrows)?;
+        }
         let mut va = None;
         if f.variadic_def && args.is_none() {
             return Err(Stop::Unsupported(

@@ -65,6 +65,54 @@ impl CExec<'_> {
         ctx.assume(nowrap)
     }
 
+    /// A direct mutable borrow of primitive elements is exclusive. A
+    /// disjoint pair may be adjacent and either empty range may start
+    /// anywhere inside the other one. Entry checks already bound each end.
+    pub(super) fn assume_slice_borrows(
+        &mut self,
+        ctx: &mut Ctx,
+        locals: &[T],
+        params: &[TypeId],
+        borrows: &[(usize, bool)],
+    ) -> R<()> {
+        let mut spans: Vec<(T, T, T, bool)> = Vec::new();
+        for &(index, mutable) in borrows {
+            let Some(stride) = params
+                .get(index)
+                .and_then(|&ty| crate::rust::slice_stride(self.prog(), ty))
+            else {
+                return Err(Stop::Unsupported("inconsistent Rust slice parameter".into()));
+            };
+            let view = locals[index];
+            let start = self.read(ctx, view, 4);
+            let address = ctx.tm.add_const(view, 4);
+            let len = self.read(ctx, address, 4);
+            let end = offset(ctx, start, len, stride);
+            let zero = ctx.tm.konst(32, 0);
+            let empty = ctx.tm.eq(len, zero);
+            for &(other, limit, other_empty, exclusive) in &spans {
+                if !mutable && !exclusive {
+                    continue;
+                }
+                let before = ctx.tm.ule(end, other);
+                let after = ctx.tm.ule(limit, start);
+                let separate = ctx.tm.or(before, after);
+                let either_empty = ctx.tm.or(empty, other_empty);
+                let valid = ctx.tm.or(separate, either_empty);
+                ctx.assume(valid)?;
+                // Expose the first-byte consequence directly for address
+                // comparisons and loads after stores through the other slice.
+                let same = ctx.tm.eq(start, other);
+                let distinct = ctx.tm.not(same);
+                let different_or_empty = ctx.tm.or(distinct, either_empty);
+                ctx.assume(different_or_empty)?;
+                ctx.rust.slice_disjoint = true;
+            }
+            spans.push((start, end, empty, mutable));
+        }
+        Ok(())
+    }
+
     /// Convert the private logical tag to the ABI's non-null data word.
     /// A missing view has no observable length.
     pub(crate) fn slice_result_words(&mut self, ctx: &mut Ctx, view: T, ty: TypeId) -> (T, T, Option<T>) {

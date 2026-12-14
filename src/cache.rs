@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 666;
+const FORMAT: u32 = 667;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -630,6 +630,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Explicit wrapping operations and plain Rust arithmetic can have the
     // same IR but require different build assumptions in the report.
     d.debug(&prog.rust);
+    d.debug(&prog.rust_slice_borrows);
     d.debug(&prog.rust_enums);
     d.debug(&prog.rust_transparent);
     d.debug(&prog.rust_statics);

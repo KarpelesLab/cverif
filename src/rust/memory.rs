@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// All inputs, including possible aliases, are checked. No type-based or
-/// exclusivity assumptions are taken from the Rust borrow checker.
+/// A thin Rust reference is distinct from a raw pointer. Neither type
+/// by itself implies that another parameter cannot alias its storage.
 pub(super) fn reference(prog: &mut Program, elem: TypeId) -> TypeId {
     if let Some(&ty) = prog.rust_refs.get(&elem) {
         return ty;
@@ -88,6 +88,25 @@ pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
         return None;
     }
     prog.pointee(record.fields[0].ty)
+}
+
+/// The slice layout erases mutability. Only use the original, complete
+/// parameter spelling and a matching primitive element type. In particular
+/// aliases, wrappers and types with interior mutability supply no evidence.
+pub(super) fn slice_borrow(prog: &Program, names: &Names, ty: TypeId, mut src: Cursor<'_>) -> Option<bool> {
+    let elem = slice_elem(prog, ty)?;
+    src.expect("&").ok()?;
+    if src.peek().starts_with('\'') {
+        src.next().ok()?;
+    }
+    let mutable = src.eat("mut");
+    if is_str(prog, ty) {
+        return (!mutable && src.eat("str") && src.t.is_empty()).then_some(false);
+    }
+    let mut slice = src.group("[").ok()?;
+    let name = slice.ident().ok()?;
+    let primitive = primitive(name).or_else(|| names.types.wide_type(name))?;
+    (slice.t.is_empty() && src.t.is_empty() && primitive == elem).then_some(mutable)
 }
 
 pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<u32> {

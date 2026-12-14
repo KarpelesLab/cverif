@@ -425,12 +425,12 @@ impl Calls<'_, '_> {
         let names = def.bind(self.names, &args)?;
         let mut head = def.signature;
         let mut f = declaration(Arc::from(name.as_str()), def.loc);
-        signature(prog, &mut f, &mut head, def.c_abi, &names, &def.module)?;
+        let borrows = signature(prog, &mut f, &mut head, def.c_abi, &names, &def.module)?;
         head.done()?;
         f.body = Some(Body::default());
         let id = prog.funcs.len() as u32;
         prog.funcs.push(f);
-        register_function(prog, id, def.c_abi, true, false);
+        register_function(prog, id, def.c_abi, true, false, borrows);
         self.instances.known.insert(name, id);
         self.instances.pending.push(Instance {
             path: path.to_owned(),
