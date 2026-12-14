@@ -8174,11 +8174,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let tag = cx.read_bytes(ctx, tag_addr, 1);
                     let tag = ctx.tm.zext(tag, 32);
                     prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
-                    // None has no value in the payload register. Compare
-                    // every bit of the payload on the Some paths only.
+                    // Both Result variants have a payload. Option only
+                    // specifies the second word on Some paths.
                     let value = cx.read_bytes(ctx, v, 4);
-                    let present = ctx.tm.nonzero(tag);
-                    let got = ctx.tm.ite(present, m.regs[1], value);
+                    let got = if p.rust_results.contains_key(&f.ty.ret) {
+                        m.regs[1]
+                    } else {
+                        let present = ctx.tm.nonzero(tag);
+                        ctx.tm.ite(present, m.regs[1], value)
+                    };
                     prove_eq(ctx, value, got, "Rust return payload")?;
                 } else if let Some(v) = ret
                     && matches!(p.ty(f.ty.ret), Type::Record(_))
@@ -11320,7 +11324,7 @@ fn verify_attempt(
     if ctx.rust.pair_abi {
         out.report
             .assumes
-            .push("Rust word-sized Option uses a 32-bit tag followed by the payload".into());
+            .push("Rust Option and Result word pairs use a 32-bit tag followed by the payload".into());
     }
     if ctx.rust.core_paths {
         out.report

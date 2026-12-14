@@ -9,8 +9,10 @@ pub(super) const INFER: TypeId = TypeId::MAX;
 pub(super) const INFER_FLOAT: TypeId = TypeId::MAX - 1;
 pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 
+const INFER_RESULT: TypeId = TypeId::MAX - 3;
+
 fn inferred(ty: TypeId) -> bool {
-    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION)
+    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT)
 }
 
 fn float(ty: TypeId) -> bool {
@@ -115,6 +117,18 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == INFER_RESULT && self.prog.rust_results.contains_key(&ty) {
+            x.ty = ty;
+            x.kind = match x.kind {
+                // These two marker nodes exist only until we know both
+                // types. No inferred node reaches symbolic execution.
+                EK::Cast(v) => return self.make_result(ty, *v, false),
+                EK::BitNot(v) => return self.make_result(ty, *v, true),
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                _ => return Err("unsupported inferred Result".into()),
+            };
+        }
         if x.ty == INFER_OPTION
             && let Some(inner) = option::payload(self.prog, ty)
         {
@@ -422,6 +436,9 @@ impl<'a> Parser<'_, 'a> {
         if float(ty) {
             return self.float_method(a, name, b);
         }
+        if self.prog.rust_results.contains_key(&ty) {
+            return self.result_method(a, name, b);
+        }
         if option::payload(self.prog, ty).is_some() {
             return self.option_method(a, name, b);
         }
@@ -663,6 +680,21 @@ impl<'a> Parser<'_, 'a> {
                     let ty = self.locals[id as usize].ty;
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
+                }
+                if c.peek() != "::" && matches!(name, "Ok" | "Err") && self.option_prelude(name) {
+                    let mut args = c.group("(")?;
+                    let value = Box::new(self.parse_expr(&mut args, 1, depth + 1)?);
+                    args.eat(",");
+                    args.done()?;
+                    return Ok(expr(
+                        loc,
+                        INFER_RESULT,
+                        if name == "Ok" {
+                            EK::Cast(value)
+                        } else {
+                            EK::BitNot(value)
+                        },
+                    ));
                 }
                 if c.peek() != "::" && matches!(name, "Some" | "None") && self.option_prelude(name) {
                     return self.option_constructor(name, loc, c, depth);

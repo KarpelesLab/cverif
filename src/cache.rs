@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 514;
+const FORMAT: u32 = 515;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -630,6 +630,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // same IR but require different build assumptions in the report.
     d.debug(&prog.rust);
     d.debug(&prog.rust_enums);
+    d.debug(&prog.rust_results);
     // In which units GCC's strict aliasing is known to hold.
     d.debug(&prog.unit_gcc_aliasing);
     // Where each coverage point is: a result carries the points it reached by number.

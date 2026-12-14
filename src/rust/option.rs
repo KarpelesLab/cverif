@@ -13,7 +13,7 @@ pub(super) fn note_declarations(names: &mut Names, module: &str, head: Cursor<'_
         for pair in src.t.windows(2) {
             let raw = pair[1].text;
             let name = raw.strip_prefix("r#").unwrap_or(raw);
-            if matches!(name, "Some" | "None" | "Option")
+            if matches!(name, "Some" | "None" | "Option" | "Ok" | "Err" | "Result")
                 && matches!(
                     pair[0].text,
                     "fn" | "type"
@@ -169,7 +169,9 @@ impl<'a> Parser<'_, 'a> {
     /// receiver itself is a conditional or has side effects.
     pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
-        let inner = payload(self.prog, x.ty).ok_or("expected a Rust Option")?;
+        let inner = payload(self.prog, x.ty)
+            .or_else(|| self.prog.rust_results.get(&x.ty).map(|&(ok, _)| ok))
+            .ok_or("expected Option or Result")?;
         let (save, local) = self.save("<receiver>", x);
         let EK::Load(place) = local.kind else { unreachable!() };
         let read = |ty, offset| {
@@ -237,6 +239,8 @@ impl<'a> Parser<'_, 'a> {
 
 enum Pattern<'a> {
     Some(&'a str, bool),
+    Ok(&'a str),
+    Err(&'a str),
     None,
     Wildcard,
 }
@@ -244,8 +248,8 @@ enum Pattern<'a> {
 impl Pattern<'_> {
     fn test(&self, flag: Expr) -> Expr {
         match self {
-            Self::Some(..) => flag,
-            Self::None => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
+            Self::Some(..) | Self::Err(..) => flag,
+            Self::None | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
             Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
         }
     }
@@ -258,7 +262,7 @@ impl<'a> Parser<'_, 'a> {
             return Err(format!("ambiguous Option variant '{name}'"));
         }
         match name {
-            "Some" => {
+            "Some" | "Ok" | "Err" => {
                 let mut inner = c.group("(")?;
                 let copy = inner.eat("&");
                 inner.eat("mut");
@@ -268,7 +272,12 @@ impl<'a> Parser<'_, 'a> {
                 if self.names.may_be_pattern(self.module, binding) || matches!(binding, "true" | "false") {
                     return Err(format!("unsupported constant pattern '{binding}'"));
                 }
-                Ok(Pattern::Some(binding, copy))
+                match name {
+                    "Some" => Ok(Pattern::Some(binding, copy)),
+                    "Ok" if !copy => Ok(Pattern::Ok(binding)),
+                    "Err" if !copy => Ok(Pattern::Err(binding)),
+                    _ => Err("unsupported reference pattern".into()),
+                }
             }
             "None" => Ok(Pattern::None),
             "_" => Ok(Pattern::Wildcard),
@@ -279,10 +288,22 @@ impl<'a> Parser<'_, 'a> {
     /// Only put the payload's binding in scope in its own arm. Assign
     /// the private payload when evaluating the condition, so an inferred
     /// arm can still get its type from the surrounding expression.
-    fn bind_option(&mut self, pat: &Pattern<'a>, save: Expr, value: Expr, flag: &Expr) -> Result<(Expr, Option<u32>)> {
-        if let Pattern::Some(name, copy) = *pat
-            && name != "_"
-        {
+    fn bind_option(
+        &mut self,
+        ty: TypeId,
+        pat: &Pattern<'a>,
+        save: Expr,
+        value: Expr,
+        flag: &Expr,
+    ) -> Result<(Expr, Option<u32>)> {
+        let (name, copy, value) = match (pat, self.prog.rust_results.get(&ty)) {
+            (Pattern::Some(n, copy), None) => (*n, *copy, value),
+            (Pattern::Ok(n), Some(_)) => (*n, false, value),
+            (Pattern::Err(n), Some(&(_, err))) => (*n, false, expr::cast(value, err)),
+            (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
+            _ => return Err("pattern and scrutinee types differ".into()),
+        };
+        if name != "_" {
             let value = if copy {
                 self.copied_payload(value, flag.clone())?
             } else {
@@ -305,13 +326,15 @@ impl<'a> Parser<'_, 'a> {
         let pat = self.option_pattern(c)?;
         c.expect("=")?;
         let x = self.parse_expr(c, 1, depth)?;
+        let ty = x.ty;
         let (save, value, flag) = self.unpack(x)?;
-        let (save, binding) = self.bind_option(&pat, save, value, &flag)?;
+        let (save, binding) = self.bind_option(ty, &pat, save, value, &flag)?;
         Ok((then(save, pat.test(flag)), binding))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = test.loc;
+        let ty = test.ty;
         let (mut save, value, flag) = self.unpack(test)?;
         let (mut some, mut none) = (false, false);
         let mut branches = Vec::new();
@@ -322,7 +345,7 @@ impl<'a> Parser<'_, 'a> {
             arms.eat("|");
             let pat = self.option_pattern(&mut arms)?;
             let binding;
-            (save, binding) = self.bind_option(&pat, save, value.clone(), &flag)?;
+            (save, binding) = self.bind_option(ty, &pat, save, value.clone(), &flag)?;
             let start = self.scope.len();
             self.scope.extend(binding);
             let mut cond = pat.test(flag.clone());
@@ -330,8 +353,8 @@ impl<'a> Parser<'_, 'a> {
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
                 cond = self.binary("&&", cond, guard)?;
             } else {
-                some |= matches!(pat, Pattern::Some(..) | Pattern::Wildcard);
-                none |= matches!(pat, Pattern::None | Pattern::Wildcard);
+                some |= matches!(pat, Pattern::Some(..) | Pattern::Err(..) | Pattern::Wildcard);
+                none |= matches!(pat, Pattern::None | Pattern::Ok(..) | Pattern::Wildcard);
             }
             arms.expect("=>")?;
             let block = arms.peek() == "{";

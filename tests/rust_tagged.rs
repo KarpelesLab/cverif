@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 6);
+    rust_source::check_fixture("rust_tagged", 12);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -29,4 +29,25 @@ fn payload_is_checked_exactly_when_present() {
         status(&absent.replace("u32", "u8"), none),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn check_both_result_variants() {
+    let src = "#[no_mangle] pub fn f(x:Result<u32,u32>)->Result<u32,u32>{ let v=x?; Ok(v) }";
+    let code = &[0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("Ok(v)", "Ok(v^1)"), code),
+        Status::Mismatch(_)
+    ));
+    // Forgetting the error code in the returned Err is a real change.
+    assert!(matches!(
+        status(
+            &src.replace("let v=x?; Ok(v)", "match x { Ok(v)=> Ok(v), Err(_)=>Err(1) }"),
+            code
+        ),
+        Status::Mismatch(_)
+    ));
+    let shadow = format!("struct Result<T,E>(T,E); {src}");
+    assert!(matches!(status(&shadow, code), Status::Unsupported(_)));
 }

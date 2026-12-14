@@ -52,7 +52,7 @@ impl<'a> Parser<'_, 'a> {
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
         let mut arms = src.group("{")?;
-        if option::payload(self.prog, ty).is_some() {
+        if option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty) {
             return self.option_match(test, arms, depth);
         }
         if !self.prog.is_integer(ty) {

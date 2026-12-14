@@ -41,3 +41,43 @@ pub fn call_small(x:u32)->u32 {
 fn small(x:u32)->Option<u32> {
     if x < 10 {Some(x)} else {None}
 }
+
+#[unsafe(no_mangle)]
+pub fn result(x:u32)->Result<u32,i32> {
+    if x < 100 { Ok(x ^ 5) } else {Err(-2)}
+}
+
+#[unsafe(no_mangle)]
+pub fn result_argument(n: Result<u32,u32>)->u32 {
+    n.unwrap_or(7)
+}
+
+#[unsafe(no_mangle)]
+pub fn result_match(n:Result<u32,i32>)->u32 {
+    match n {
+        Ok(x) if x < 100 => x,
+        Ok(_) => 100,
+        Err(code) => code as u32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn result_question(n:Result<u32,i32>, mask:u32)->Result<u32,i32> {
+    let value = n?;
+    Ok(value ^ mask)
+}
+
+#[unsafe(no_mangle)]
+pub fn error_branch(n:Result<i32,u32>)->u32 {
+    if let Err(code) = n {
+        code.wrapping_add(1)
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn local_result(x:u32)->u32 {
+    let result: Result<u32,u32> = if x != 0 { Ok(x) } else { Err(1) };
+    result.err().unwrap_or(42)
+}
