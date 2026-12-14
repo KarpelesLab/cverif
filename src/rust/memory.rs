@@ -505,9 +505,21 @@ impl<'a> Parser<'_, 'a> {
         self.wrap_option(value, present)
     }
 
+    /// A fieldless enum can have a user-written Clone implementation even
+    /// when its representation is an integer and it also implements Copy.
+    pub(super) fn check_clone(&self, ty: TypeId) -> Result<()> {
+        if self.prog.rust_enums.contains_key(&ty) || !self.prog.is_arith(ty) {
+            return Err("unsupported user-defined Clone".into());
+        }
+        Ok(())
+    }
+
     fn slice_write(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (base, len) = self.array_parts(x)?;
         let elem = self.prog.pointee(base.ty).unwrap();
+        if matches!(name, "clone_from_slice" | "fill") {
+            self.check_clone(elem)?;
+        }
         let mut values = vec![base, len.clone()];
         match name {
             "copy_from_slice" | "clone_from_slice" | "swap_with_slice" => {

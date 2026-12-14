@@ -707,3 +707,87 @@ pub unsafe fn read_address(p: usize) -> u32 {
 pub unsafe fn write_device(p: usize, v: u32) {
     unsafe { core::ptr::without_provenance_mut::<u32>(p).write_volatile(v) }
 }
+
+#[unsafe(no_mangle)]
+pub fn numbered_backwards(a: &[u32; 4]) -> u32 {
+    let mut x = 0u32;
+    for (i, &word) in a.iter().enumerate().rev() {
+        x = x.rotate_left(5) ^ word ^ (i as u32).rotate_left(1);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn backwards_numbered(a: &[u32; 4]) -> u32 {
+    let mut x = 0u32;
+    for (i, word) in a.iter().rev().cloned().enumerate() {
+        x = x.rotate_left(5) ^ word ^ (i as u32).rotate_left(1);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn backward_stores(a: &mut [u32; 5]) {
+    for (i, word) in a.iter_mut().rev().skip(1).enumerate().take(3).rev() {
+        if i == 1 { continue; }
+        *word ^= i as u32 + 7;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn window(a: &[u32; 3], first: usize, count: usize) -> u32 {
+    let mut x = 1u32;
+    for &word in a.into_iter().skip(first).take(count) {
+        x = x.rotate_left(5) ^ word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn reversed_slice(a: &[u32]) -> u32 {
+    if a.len() > 4 { return 7; }
+    let mut x = 3u32;
+    for (i, &word) in a.iter().rev().enumerate().skip(1).take(2) {
+        x = x.rotate_left(5) ^ word ^ (i as u32);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn large_counts(a: &[u32; 3]) -> u32 {
+    let mut x = 0u32;
+    for word in a.iter().copied().skip(1).take(usize::MAX) {
+        x = x.rotate_left(5) ^ word;
+    }
+    for &word in a.iter().rev().skip(usize::MAX) {
+        x ^= word;
+    }
+    x
+}
+
+fn bump_count(p: &mut usize) -> usize {
+    *p = (*p).wrapping_add(1);
+    *p
+}
+
+#[unsafe(no_mangle)]
+pub fn count_effects(a: &[u32; 4]) -> u32 {
+    let mut n = 0usize;
+    let mut x = 0u32;
+    for &word in a.iter().skip(bump_count(&mut n)).take(bump_count(&mut n)) {
+        x = x.rotate_left(5) ^ word;
+    }
+    for &word in a.iter().take(0).take(bump_count(&mut n)) {
+        x ^= word;
+    }
+    x ^ (n as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn string_bytes(a: &str) -> u32 {
+    let mut x = 0u32;
+    for byte in a.bytes().take(3).rev() {
+        x = x.rotate_left(5) ^ (byte as u32);
+    }
+    x
+}

@@ -223,6 +223,9 @@ impl<'a> Parser<'_, 'a> {
         let result = match (name, arg) {
             ("copied" | "cloned", None) => {
                 let copied = self.copied_payload(value, flag.clone())?;
+                if name == "cloned" {
+                    self.check_clone(copied.ty)?;
+                }
                 return self.wrap_option(then(save, copied), flag);
             }
             ("is_some", None) => flag,

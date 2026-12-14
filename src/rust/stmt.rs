@@ -94,46 +94,6 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
-    /// Determine how the loop obtains each item. Keep the data and length in
-    /// one hidden binding, even if the source is reassigned during a loop.
-    fn iterator(&mut self, mut src: Cursor<'a>, enumerate: bool, by_ref: bool) -> Result<(Expr, bool)> {
-        fn take_method(src: &mut Cursor<'_>, name: &str) -> bool {
-            if let [rest @ .., dot, method, open, close] = src.t
-                && (dot.text, method.text, open.text, close.text) == (".", name, "(", ")")
-            {
-                src.t = rest;
-                true
-            } else {
-                false
-            }
-        }
-
-        if enumerate && !take_method(&mut src, "enumerate") {
-            return Err("expected enumerate() for tuple loop binding".into());
-        }
-        let copied = take_method(&mut src, "copied");
-        let iter = take_method(&mut src, "iter") || take_method(&mut src, "iter_mut");
-        if iter {
-            self.check_memory_method("iter")?;
-        }
-        if !iter && (copied || enumerate) {
-            return Err("expected iter() or iter_mut()".into());
-        }
-        let mut value = self.value(&mut src, None)?;
-        src.done()?;
-        if !self.is_array(value.ty) {
-            return Err("expected an array, slice or integer range".into());
-        }
-        if iter && super::memory::fixed(self.prog, value.ty).is_some() {
-            value = self.borrow(value)?;
-        }
-        let refs = super::memory::fixed(self.prog, value.ty).is_none() && !copied;
-        if by_ref && !refs {
-            return Err("expected a reference item in Rust loop".into());
-        }
-        Ok((value, refs && !by_ref))
-    }
-
     /// For both a range and a collection, evaluate the bounds once and use
     /// a private index. Use the CFG's step edge so continue advances once.
     fn for_loop(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
@@ -190,11 +150,9 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let (value, refs) = self.iterator(src, index_name.is_some(), by_ref)?;
-            let src = read(self.locals.len() as u32, value.ty);
-            setup.push(stmt(self.binding("<iterator>", value)));
-            let (_, len) = self.array_parts(src.clone())?;
-            collection = Some((src, refs));
+            let iter = self.iterator(src, index_name.is_some(), by_ref, &mut setup)?;
+            let len = iter.len();
+            collection = Some(iter);
             (
                 Expr {
                     kind: EK::Const(0),
@@ -220,12 +178,12 @@ impl<'a> Parser<'_, 'a> {
         };
         let step = range_step(id, ty, loc, inclusive);
 
-        if let Some(index_name) = index_name {
-            body.push(stmt(self.binding(index_name, read(id, ty))));
-        }
-        let value = if let Some((src, refs)) = collection {
-            let item = self.index(src, read(id, ty))?;
-            if refs { self.borrow(item)? } else { item }
+        let value = if let Some(iter) = collection {
+            let (item, index) = iter.item(self, read(id, ty))?;
+            if let (Some(index_name), Some(index)) = (index_name, index) {
+                body.push(stmt(self.binding(index_name, index)));
+            }
+            item
         } else {
             read(id, ty)
         };

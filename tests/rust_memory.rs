@@ -116,6 +116,14 @@ fn thumb_references_and_arrays() {
             "xor_few",
             "change_few",
             "reference_loop",
+            "numbered_backwards",
+            "backwards_numbered",
+            "backward_stores",
+            "window",
+            "reversed_slice",
+            "large_counts",
+            "count_effects",
+            "string_bytes",
             "offset",
             "suffix",
             "segment",
@@ -222,8 +230,16 @@ fn thumb_references_and_arrays() {
         // Keep the object fixed. A changed item, enumeration index or store
         // must each be observable in the result.
         let altered = src
+            .replace("a.iter().enumerate().rev()", "a.iter().rev().enumerate()")
+            .replace("rev().cloned().enumerate()", "cloned().enumerate().rev()")
+            .replace("iter_mut().rev().skip(1)", "iter_mut().rev().skip(2)")
+            .replace("skip(first).take(count)", "take(count).skip(first)")
+            .replace("rev().enumerate().skip(1)", "rev().skip(1).enumerate()")
+            .replace("skip(1).take(usize::MAX)", "skip(1).take(1)")
+            .replace("take(0).take(bump_count(&mut n))", "take(0).take(1)")
+            .replace("bytes().take(3).rev()", "bytes().take(3)")
             .replace("total ^= word", "total ^= word ^ 1")
-            .replace("word ^ (i as u32)", "word ^ (i as u32 + 1)")
+            .replace("x ^= word ^ (i as u32)", "x ^= word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
             .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]")
             .replace("l[1] = (x as u16) ^ r[0]", "l[1] = (x as u16) ^ r[1]")
@@ -252,6 +268,14 @@ fn thumb_references_and_arrays() {
         let r = verify(&p, image, &Options::default());
         for name in [
             "by_value",
+            "numbered_backwards",
+            "backwards_numbered",
+            "backward_stores",
+            "window",
+            "reversed_slice",
+            "large_counts",
+            "count_effects",
+            "string_bytes",
             "xor_indices",
             "change_few",
             "chained",
@@ -702,5 +726,46 @@ fn static_linkage_across_c_and_rust() {
             assert_eq!(report.funcs[0].status, Status::Proved);
             files.reverse();
         }
+    }
+}
+
+#[test]
+fn iterator_arguments_are_evaluated_even_when_empty() {
+    let source = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f(a:&[u8;2])->usize {
+            let mut n = 0usize;
+            for _ in a.iter().take(0).skip(bump(&mut n)) { return 99; }
+            n
+        }
+    "#;
+    // movs r0, #1; bx lr
+    assert_eq!(raw(source, &[1, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(source, &[0, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn iterator_methods_require_known_implementations() {
+    let code = &[0, 0x20, 0x70, 0x47]; // movs r0, #0; bx lr
+    let source = "#[no_mangle] fn f(a:&[u8;2])->u32 { for _ in a.iter().cloned().rev().skip(1).take(1) {} 0 }";
+    assert_eq!(raw(source, code), Status::Proved);
+    let shadowed = format!("use crate::other::Trait; {source}");
+    assert!(matches!(raw(&shadowed, code), Status::Unsupported(_)));
+    let ambiguous = "#[no_mangle] fn f(a:[u8;2])->u32 { for _ in a.into_iter() {} 0 }";
+    assert!(matches!(raw(ambiguous, code), Status::Unsupported(_)));
+
+    let prefix = "#[repr(u8)] enum E { A, B } impl Clone for E { fn clone(&self) -> E { E::B } }";
+    for stmt in [
+        "for _ in a.iter().cloned() {}",
+        "let _ = a.first().cloned();",
+        "a.fill(E::A);",
+        "a.clone_from_slice(b);",
+    ] {
+        let src = format!("{prefix} #[no_mangle] fn f(a:&mut [E;2], b:&[E;2])->u32 {{ {stmt} 0 }}");
+        let status = raw(&src, code);
+        assert!(
+            matches!(&status, Status::Unsupported(reason) if reason.contains("Clone")),
+            "{stmt}: {status:?}"
+        );
     }
 }

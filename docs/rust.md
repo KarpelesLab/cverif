@@ -319,9 +319,14 @@ requirements.
   crate, use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
   A `for` loop can iterate over half-open and inclusive ranges such as
-  `0..n` and `1..=n`. Iteration over arrays and
-  borrowed slices supports `iter`, `iter_mut`, `copied` and `enumerate`.
-  The usual loop proof and unrolling limits apply.
+  `0..n` and `1..=n`. Arrays and borrowed slices support direct iteration,
+  `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
+  A string can supply bytes through `bytes()`. Method chains may use
+  `rev`, `skip`, `take`, `copied`, `cloned` and `enumerate`. For example,
+  `a.iter().enumerate().rev()` retains the original indices while
+  `a.iter().rev().enumerate()` counts from zero at the last element.
+  Cloning requires a built-in scalar type. The usual loop proof and
+  unrolling limits apply.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

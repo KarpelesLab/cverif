@@ -16,6 +16,7 @@ pub(crate) mod files;
 mod generic;
 mod impls;
 mod infer;
+mod iterator;
 mod lex;
 mod loops;
 mod macros;
