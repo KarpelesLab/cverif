@@ -1323,6 +1323,13 @@ fn early_library_proofs_preserve_timing_obligations() {
             "inconclusive"
         );
     }
+    // Focusing on particular callers still has to queue their functional
+    // and timing dependencies while keeping unrelated routines out.
+    opts.only = ["fill_secret", "copy"].map(String::from).into();
+    let focused = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+    assert_eq!(rests_on(&focused, "copy", "memcpy"), "PROVED");
+    assert_eq!(func(&focused, "memset").constant_time.as_ref().unwrap().claim, "proved");
+    assert!(focused.funcs.iter().all(|f| f.name != "__aeabi_memcpy4"));
 }
 
 /// An expired deadline also prevents a fallback proof against a memory

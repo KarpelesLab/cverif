@@ -455,9 +455,15 @@ nets on top. With `--timeout` and no `--only`, the preliminary checks for
 compiler-generated clones share the remaining time with the main queue. Each
 check gets one share, with one share reserved per batch of functions that can
 run in parallel. A clone whose preliminary check runs out of time gets another
-attempt in the main queue. Workers start linked runtime routines first, in
-order of increasing code size. This includes helpers checked against a contract,
-such as 64-bit division. With constant-time marks, workers also run the separate
+attempt in the main queue.
+
+Under `--timeout`, workers start linked runtime routines first, in order of
+increasing code size. These include helpers checked against a contract, such
+as 64-bit division. With `--only`, the early queue covers named routines
+and those reached through direct calls and tail jumps from the selected code.
+Other dependencies discovered during verification, such as indirect calls,
+are checked after the callers and can still hit the deadline.
+With constant-time marks, workers also run the separate
 timing checks that callers may need for memory and absolute-value routines.
 Only the checks requested by the marks and actual dependencies enter the report.
 Callers can then use those proofs even if the deadline cuts the run short.

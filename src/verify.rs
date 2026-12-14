@@ -9640,15 +9640,34 @@ fn verify_ct(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options
 
 const RUST_COPIES: &[&str] = &["memcpy", "__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8"];
 
+/// Direct calls and jumps in a symbol, including tail calls through linker
+/// stubs. This scan only chooses work to try. The proof uses the executed code.
+fn branch_targets(image: &Image, env: &CEnv, s: &crate::image::Symbol, mut visit: impl FnMut(u32)) {
+    use crate::thumb::decode::{Op, decode};
+    let mut a = s.addr;
+    while a < s.addr.saturating_add(s.size) {
+        let Some(bytes) = image.read(a, 4).or_else(|| image.read(a, 2)) else {
+            break;
+        };
+        let Some(insn) = decode(bytes, a, false) else {
+            a = a.saturating_add(2);
+            continue;
+        };
+        if let Op::Bl { target } | Op::B { target, .. } = insn.op {
+            let t = target & !1;
+            visit(env.veneers.get(&t).copied().unwrap_or(t));
+        }
+        a = a.saturating_add(insn.len as u32);
+    }
+}
+
 /// The library functions used for loop rewrites the binary's code for `fid` calls or
 /// jumps to.  (Only which rewriting of the source is tried depends on it, never a proof.)
 fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'static str> {
-    use crate::thumb::decode::{Op, decode};
     let Some(s) = opts.at.or(env.func_addr[fid as usize]).and_then(|a| image.func_at(a)) else {
         return Vec::new();
     };
     let named = |t: u32| -> Option<&'static str> {
-        let t = env.veneers.get(&(t & !1)).copied().unwrap_or(t & !1);
         let name = (image.externals.get(&t).or_else(|| image.externals.get(&(t | 1))))
             .map(String::as_str)
             .or_else(|| image.func_at(t).filter(|f| f.addr == t).map(|f| f.name.as_str()))?;
@@ -9659,24 +9678,13 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
             .find(|&n| n == name)
     };
     let mut out = Vec::new();
-    let mut a = s.addr;
-    while a < s.addr + s.size {
-        let Some(insn) = image
-            .read(a, 4)
-            .or_else(|| image.read(a, 2))
-            .and_then(|b| decode(b, a, false))
-        else {
-            a += 2;
-            continue;
-        };
-        if let Op::Bl { target } | Op::B { target, .. } = insn.op
-            && let Some(n) = named(target)
+    branch_targets(image, env, s, |target| {
+        if let Some(n) = named(target)
             && !out.contains(&n)
         {
             out.push(n);
         }
-        a += insn.len as u32;
-    }
+    });
     out
 }
 
@@ -13602,7 +13610,7 @@ fn library_jobs(
     // Before the callers run under --timeout, queue linked routines
     // with either reference text or a proof against a contract alone.
     // A declaration alone doesn't say whether the compiler kept a call.
-    let early = relied.is_none() && opts.only.is_empty();
+    let early = relied.is_none();
     let mut todo = Vec::new();
     let mut seen = HashSet::new();
     for (i, sym) in image.symbols.iter().enumerate() {
@@ -13652,6 +13660,56 @@ fn library_jobs(
         }
     }
     todo
+}
+
+/// With a run deadline, start the runtime proofs before the callers (#149).
+/// For `--only`, follow direct calls and tail jumps from the selected code,
+/// including its copies and the callees that may later receive secrets.
+/// The final list still comes from the callers' actual dependencies, so a
+/// missed indirect call gets its ordinary late check and unused jobs vanish.
+fn priority_library_jobs(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    selected: &[u32],
+) -> Vec<LibraryJob> {
+    if opts.deadline.is_none() {
+        return Vec::new();
+    }
+    let mut jobs = library_jobs(prog, image, env, opts, None, &BTreeSet::new());
+    if !opts.only.is_empty() {
+        let code: HashMap<_, _> = image
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymKind::Func)
+            .map(|s| (s.addr, s))
+            .collect();
+        let mut pending: Vec<_> = selected.iter().filter_map(|&fid| env.func_addr[fid as usize]).collect();
+        pending.extend(
+            env.copies
+                .iter()
+                .filter_map(|(&a, f)| selected.contains(f).then_some(a)),
+        );
+        let mut seen = HashSet::new();
+        while let Some(a) = pending.pop() {
+            if seen.insert(a)
+                && let Some(s) = code.get(&a)
+            {
+                branch_targets(image, env, s, |target| {
+                    if code.contains_key(&target) && !seen.contains(&target) {
+                        pending.push(target);
+                    }
+                });
+            }
+        }
+        jobs.retain(|j| {
+            let s = &image.symbols[j.symbol as usize];
+            seen.contains(&s.addr) || opts.only.contains(&s.name)
+        });
+    }
+    jobs.sort_by_key(|j| image.symbols[j.symbol as usize].size);
+    jobs
 }
 
 /// The verdict for the library symbol `known` (see `library_jobs`).
@@ -15577,11 +15635,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         outcome
     };
-    let mut priority = Vec::new();
-    if opts.deadline.is_some() && opts.only.is_empty() {
-        priority = library_jobs(prog, image, &env, opts, None, &BTreeSet::new());
-        priority.sort_by_key(|j| image.symbols[j.symbol as usize].size);
-    }
+    let priority = priority_library_jobs(prog, image, &env, opts, &todo);
     let ((mut outs, mut early), contracts) = std::thread::scope(|s| {
         let contracts = concurrent.then(|| {
             s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
@@ -16671,6 +16725,60 @@ mod tests {
         assert!(plain.iter().map(key).any(|k| k == ("memcpy", false)));
         assert!(!plain.iter().map(key).any(|(n, _)| relied.contains(n)));
         assert!(!early.iter().map(key).any(|k| k == ("strcmp", true)));
+    }
+
+    /// A focused run can use its entire deadline on the selected functions or
+    /// their timing checks. Queue the exact dependencies up front, including a
+    /// jump through a wrapper, a linker stub and another copy of the caller.
+    #[test]
+    fn focused_runtime_queue_follows_calls_and_tail_jumps() {
+        use super::{CEnv, Duration, Image, Instant, Options, library_jobs, priority_library_jobs};
+        let code = [
+            0xf000u16, 0xf806, // 1000 bl 1010 (memcpy)
+            0xf000, 0xf806, // 1004 bl 1014 (__aeabi_uldivmod)
+            0xe000, 0x4770, // 1008 b 100c (wrapper)
+            0xe005, 0x4770, // 100c b 101a (stub for explicit_bzero)
+            0x4770, 0x4770, 0x4770, 0x4770, 0x4770, 0x4770, 0xe7ff, 0x4770, // 101c b 101e (abs)
+        ];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(
+            &bytes,
+            0x1000,
+            "1000 T entry\n100c T wrapper\n1010 T memcpy\n1012 T bzero\n1012 T explicit_bzero\n\
+             1014 T __aeabi_uldivmod\n1016 T __aeabi_ldivmod\n1018 T strcmp\n101a T stub\n\
+             101c T copy\n101e T abs\n",
+        )
+        .unwrap();
+        let prog = crate::c::parse_text("app.c", "void entry(void) {}", &Default::default()).unwrap();
+        let mut env = CEnv::new(&prog, &image);
+        let entry = prog.funcs.iter().position(|f| &*f.name == "entry").unwrap() as u32;
+        env.copies.insert(0x101c, entry);
+        env.veneers.insert(0x101a, 0x1012);
+        let mut opts = Options::default();
+        opts.only = ["entry", "strcmp"].map(String::from).into();
+        opts.ct.funcs.push(("entry".into(), vec![]));
+        opts.ct_spec = Some(crate::ct::Spec::new(&prog, &image, &[], &opts.ct).unwrap().into());
+        assert!(priority_library_jobs(&prog, &image, &env, &opts, &[entry]).is_empty());
+        opts.deadline = Some(Instant::now() + Duration::from_secs(1));
+        let early = priority_library_jobs(&prog, &image, &env, &opts, &[entry]);
+        let relied = ["__aeabi_uldivmod", "memcpy"].map(String::from).into();
+        let timed = ["explicit_bzero", "abs"].into();
+        let late = library_jobs(&prog, &image, &env, &opts, Some(&relied), &timed);
+        assert_eq!(late.len(), 5);
+        for job in late {
+            assert!(
+                early.contains(&job),
+                "missing {}",
+                image.symbols[job.symbol as usize].name
+            );
+        }
+        let has = |name, timing| {
+            early
+                .iter()
+                .any(|j| image.symbols[j.symbol as usize].name == name && j.timing == timing)
+        };
+        assert!(has("memcpy", true));
+        assert!(!has("__aeabi_ldivmod", false));
     }
 
     #[test]
