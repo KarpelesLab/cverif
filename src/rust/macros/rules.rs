@@ -175,10 +175,13 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
 
 /// Macro-local bindings and captured arguments can have distinct syntax
 /// contexts. Check *after* substitution, including patterns introduced by a
-/// forwarded argument. For match arms, guards and nested patterns we treat
-/// any bare name in the expansion as a potential binding.
+/// forwarded argument. For match arms, guards and closures we treat any
+/// bare name in the expansion as a potential binding.
 fn check_bindings(tokens: &[Token<'_>]) -> Result<()> {
-    let arms = tokens.iter().any(|t| t.text == "match");
+    let complex_pattern = tokens.iter().enumerate().any(|(i, t)| {
+        t.text == "match"
+            || t.text == "|" && (i == 0 || matches!(tokens[i - 1].text, "=" | "(" | "," | "{" | "move" | "=>"))
+    });
     let mut pattern = false;
     let mut names = HashMap::new();
     for (i, token) in tokens.iter().enumerate() {
@@ -204,7 +207,7 @@ fn check_bindings(tokens: &[Token<'_>]) -> Result<()> {
             continue;
         }
         // A name before ':' could also be a generated function parameter.
-        let binding = pattern || arms || next == Some(":");
+        let binding = pattern || complex_pattern || next == Some(":");
         let (context, bound, mixed) = names.entry(name).or_insert((token.context, false, false));
         *bound |= binding;
         *mixed |= *context != token.context;
@@ -436,6 +439,9 @@ mod tests {
             "match 2 { x if x == 1 => $arg, _ => 3 }",
             "if let Some(x) = Some(2) { $arg } else { 3 }",
             "fn f(x:u32) -> u32 { $arg }",
+            "{let callback = |x| $arg; callback(0u32)}",
+            "{let callback = move |x| $arg; callback(0u32)}",
+            "Some(1).map(|x| $arg)",
         ] {
             let text = format!("($arg:ident) => {{ {body} }}");
             let def = lex(&text).unwrap();
@@ -446,6 +452,7 @@ mod tests {
             "{ let (y, z) = (1, 2); $arg + y }",
             "match 2 { y if $arg == 1 => y, _ => 3 }",
             "fn f($arg:u32) -> u32 { $arg }",
+            "{let callback = |y| $arg + y; callback(0u32)}",
         ] {
             let text = format!("($arg:ident) => {{ {body} }}");
             let def = lex(&text).unwrap();
