@@ -307,8 +307,12 @@ access, `sym` and `clobber_abi` remain unsupported.
   Under the native Rust ABI an array up to four bytes uses one integer
   word, even for `[f32; 1]` on a hard-float target. Larger array results
   use a private caller-provided location in `r0` with element alignment.
-  Larger native array arguments remain unsupported. These assumptions
-  appear in the report.
+  Larger by-value arguments arrive as pointers to distinct private
+  copies with element alignment. A callee may change these copies within
+  their bounds. Their final contents are discarded. Ordinary pointer
+  arguments can still alias each other. These assumptions appear in the
+  report. Opaque native calls with indirect arrays or homogeneous
+  floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
   Passing a struct by value requires `repr(C)` and a C ABI. Local field

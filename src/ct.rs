@@ -1464,9 +1464,15 @@ impl Spec {
                     leaves.push(l);
                 }
             }
-            for l in sym_leaves(ctx, a) {
-                c.names.entry(l).or_insert_with(|| name.clone());
-                leaves.push(l);
+            // A native Rust array's private address is supplied by the
+            // caller. The value consists only of the words above, including
+            // when a large argument arrives indirectly through that address.
+            let ty = f.ty.params.get(i).copied().unwrap_or(0);
+            if !crate::rust::native_array(prog, fid, ty) {
+                for l in sym_leaves(ctx, a) {
+                    c.names.entry(l).or_insert_with(|| name.clone());
+                    leaves.push(l);
+                }
             }
             leaves.sort_unstable();
             leaves.dedup();
@@ -1488,7 +1494,6 @@ impl Spec {
                 }
             }
             // What is declared public behind a pointer parameter (see `Checker::public_at`).
-            let ty = f.ty.params.get(i).copied().unwrap_or(0);
             if prog.is_ptr(ty) {
                 for &l in &leaves {
                     c.ptr_params.insert(l, i);

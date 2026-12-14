@@ -9102,13 +9102,12 @@ impl<'a> CExec<'a> {
             return self.unsupported("out-of-line native Rust narrow integer call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.native_array_abi)
-            && f.ty
-                .params
-                .iter()
-                .chain([&f.ty.ret])
-                .any(|&t| crate::rust::native_array(p, fid, t) && crate::hardfp::hfa(p, t).is_ok_and(|h| h.is_some()))
+            && f.ty.params.iter().chain([&f.ty.ret]).any(|&t| {
+                crate::rust::native_array(p, fid, t)
+                    && (p.size_of(t).is_some_and(|n| n > 4) || crate::hardfp::hfa(p, t).is_ok_and(|h| h.is_some()))
+            })
         {
-            return self.unsupported("out-of-line native Rust floating array call", e);
+            return self.unsupported("out-of-line native Rust indirect or floating array call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.tuple_abi) {
             // Opaque C calls would introduce a hidden structure return

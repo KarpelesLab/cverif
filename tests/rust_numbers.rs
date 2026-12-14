@@ -1468,3 +1468,107 @@ fn native_array_result_alignment_and_extent() {
     assert!(matches!(result("u16", 3, 2, true), Status::Mismatch(_)));
     assert!(matches!(result("u8",5,0,true), Status::Mismatch(reason) if reason.contains("outside")));
 }
+
+#[test]
+fn rustc_native_array_arguments() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn five(a:[u8;5])->u8{a[4]}
+        #[unsafe(no_mangle)] pub fn half(a:[u16;3])->u16{a[1]}
+        #[unsafe(no_mangle)] pub fn double(a:[f64;1])->f64{a[0]}
+        #[unsafe(no_mangle)] pub fn float(a:[f32;3])->f32{a[1]}
+        #[unsafe(no_mangle)] pub fn eight(a:[u8;8])->u64{u64::from_be_bytes(a)}
+        #[unsafe(no_mangle)] pub fn word(a:[u32;2])->u32{a[0]^a[1]}
+        #[unsafe(no_mangle)] pub fn add(x:u32,a:[u64;2],z:u64)->u64{a[0]^a[1]^z^(x as u64)}
+        #[unsafe(no_mangle)] pub fn floats(x:f32,a:[f32;2],z:f32)->f32{if x.is_sign_negative(){a[1]}else{z}}
+        #[unsafe(no_mangle)] pub fn two(a:[u8;8],b:[u8;8])->u64{u64::from_be_bytes(a)^u64::from_ne_bytes(b)}
+        #[unsafe(no_mangle)] pub fn index(a:[u8;8],i:usize)->u8{a[i&7]}
+        #[unsafe(no_mangle)] pub fn stack(x:u32,y:u32,z:u32,w:u32,a:[u8;8])->u32{x^y^z^w^(a[6] as u32)}
+        #[unsafe(no_mangle)] pub fn mixed(x:u32,y:u32,z:u32,a:[u8;8],b:u32)->[u32;3]{[x^y,z^b,a[4] as u32]}
+        #[unsafe(no_mangle)] pub fn wide(a:[u8;16])->u64{(u128::from_be_bytes(a)>>64) as u64}
+        #[unsafe(no_mangle)] pub fn give(a:[u8;8])->[u8;8]{a}
+        #[unsafe(no_mangle)] pub fn alter(mut a:[u8;8],x:u8)->[u8;8]{a[3]=x;a}
+        #[unsafe(no_mangle)] pub fn mutate(mut a:[u8;8],x:u8,i:usize)->u8{a[i&7]=x;a[2]}
+        #[unsafe(no_mangle)] pub fn owner(mut a:[u8;8],i:usize,out:&mut [u8;8])->[u8;8]{a[i&7]=out[0];*out=a; a}
+        #[unsafe(no_mangle)] pub fn aliases(a:[u8;8],out:&mut [u8;8],z:u8)->u8{out[0]=z;a[0]}
+        #[unsafe(no_mangle)] pub fn chooses(a:[u8;8], b:[u8;8], i:usize)->u8{if i&1==0{a[0]}else{b[0]}}
+        #[unsafe(no_mangle)] pub fn secret_index(a:[u8;8],b:&[u8;4])->u8{b[(a[7]&3) as usize]}
+        #[unsafe(no_mangle)] pub fn loop_bytes(a:[u8;8])->u8{let mut n=0u8;for x in a {n^=x;}n}
+        #[unsafe(no_mangle)] pub fn raw_alias(a:[u8;8],p:*mut u8,q:*const u8)->u8{unsafe{*p=a[5]; *q}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_array(a:[u8;8])->u64{u64::from_ne_bytes(a)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_floats(a:[f32;2])->[f32;2]{[a[1],a[0]]}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("native-array-arg", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let abi = if f.name.starts_with("c_") {
+                "AAPCS aggregate"
+            } else {
+                "argument copies by pointer"
+            };
+            assert!(f.assumes.iter().any(|a| a.contains(abi)), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("five", "[u8;5])->u8{a[4]}", "[u8;5])->u8{a[1]}"),
+            ("eight", "u64::from_be_bytes(a)", "u64::from_le_bytes(a)"),
+            ("floats", "a[1]}else{z}", "a[0]}else{z}"),
+            ("two", "u64::from_ne_bytes(b)", "u64::from_ne_bytes(a)"),
+            ("stack", "a[6] as u32", "a[5] as u32"),
+            ("mutate", "a[i&7]=x", "a[i&7]=0"),
+            ("owner", "*out=a; a", "a"),
+            ("aliases", "out[0]=z;a[0]", "out[0]=z;out[0]"),
+            // These differ only when p and q alias. Indirect arguments
+            // must not change how ordinary pointer arguments are checked.
+            ("raw_alias", "*p=a[5]; *q", "let prev=*q; *p=a[5]; prev"),
+            ("c_array", "u64::from_ne_bytes(a)", "u64::from_be_bytes(a)"),
+        ] {
+            let p = cverif::rust::parse_text("arrays.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+        let p = cverif::rust::parse_text("arrays.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["five", "eight", "secret_index"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["a".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        for name in ["five", "eight"] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+        }
+        let leak = report.funcs.iter().find(|f| f.name == "secret_index").unwrap();
+        assert!(matches!(leak.status, Status::CtViolation(_)), "{leak:?}");
+    }
+}
+
+#[test]
+fn native_array_argument_alignment_and_extent() {
+    let run = |ty: &str, len: u32, code: &[u8]| {
+        let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+        let src = format!("#[no_mangle] fn f(a:[{ty};{len}])->u32{{0}}");
+        check(&image, &src).funcs.remove(0).status
+    };
+    // Store one byte to the private copy, then return 0.
+    let store = |offset: u8| {
+        run(
+            "u8",
+            5,
+            &[1, 0x21, 1 | (offset << 6), 0x70 | (offset >> 2), 0, 0x20, 0x70, 0x47],
+        )
+    };
+    assert_eq!(store(4u8), Status::Proved);
+    assert!(matches!(store(5), Status::Mismatch(reason) if reason.contains("array argument")));
+    // Return 0 for aligned arguments and 1 if the given address bit is set.
+    let align = |ty, len, bit| run(ty, len, &[bit, 0x21, 1, 0x42, 0, 0xd1, 0, 0x21, 8, 0x46, 0x70, 0x47]);
+    assert!(matches!(align("u8", 5, 1), Status::Mismatch(_)));
+    assert_eq!(align("u16", 3, 1), Status::Proved);
+    assert!(matches!(align("u16", 3, 2), Status::Mismatch(_)));
+    assert_eq!(align("u64", 1, 4), Status::Proved);
+}

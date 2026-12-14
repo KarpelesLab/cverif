@@ -88,7 +88,7 @@ pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
 }
 
 /// Native Rust uses an integer word for small arrays, even arrays of
-/// floats under AAPCS-VFP, and a private result pointer for larger ones.
+/// floats under AAPCS-VFP, and a pointer to private storage for larger ones.
 pub(crate) fn native_array(prog: &Program, fid: u32, ty: TypeId) -> bool {
     prog.rust.get(&fid).is_some_and(|a| a.native_array_abi) && memory::fixed(prog, ty).is_some()
 }
@@ -427,13 +427,6 @@ fn signature(
         {
             return Err("unsupported Rust array size".into());
         }
-    }
-    if !c_abi
-        && params
-            .iter()
-            .any(|&ty| memory::fixed(prog, ty).is_some() && prog.size_of(ty).is_none_or(|n| n > 4))
-    {
-        return Err("unsupported indirect Rust array argument".into());
     }
     if dynamic::is_object(prog, ret) || (c_abi && params.iter().any(|&ty| dynamic::is_object(prog, ty))) {
         return Err("unsupported Rust trait object calling convention".into());

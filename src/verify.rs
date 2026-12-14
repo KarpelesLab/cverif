@@ -517,6 +517,9 @@ struct Job<'a> {
     caller_frame: u32,
     /// Structure arguments: (the C-side object, the words the caller passed).
     struct_args: Vec<(T, Vec<T>)>,
+    /// Native Rust by-value array copies shared at entry. Index in
+    /// struct_args and exact byte extent (the last word can be partial).
+    array_slots: Vec<(usize, u32)>,
     /// Caller-provided memory for a structure result.
     ret_slot: Option<T>,
     lr0: T,
@@ -1966,18 +1969,38 @@ fn rt_check(ctx: &mut Ctx, job: &Job, m: &Machine, map: &RtMap, vals: &[(u32, T)
     Ok(())
 }
 
-/// The memory the caller provides for a structure result ends with the structure: the binary
-/// must not store past it.
-fn check_result_slot(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
-    let Some(slot) = job.ret_slot else { return Ok(()) };
+fn assume_slot_alignment(ctx: &mut Ctx, pre: &mut Vec<T>, slot: T, align: u32) {
+    if align > 1 {
+        let bits = align.trailing_zeros() as u8;
+        let low = ctx.tm.extract(slot, 0, bits);
+        let zero = ctx.tm.konst(bits, 0);
+        pre.push(ctx.tm.eq(low, zero));
+    }
+}
+
+/// The binary may write caller-provided private storage only within its
+/// exact extent. A by-value argument copy is dead on return, while each
+/// value byte of a result is also compared against the source.
+fn check_caller_slots(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
+    if let Some(slot) = job.ret_slot {
+        let f = &job.prog.funcs[job.fid as usize];
+        let len = job.prog.size_of(f.ty.ret).unwrap_or(0);
+        check_slot(ctx, m, slot, len, "result")?;
+    }
+    for &(arg, len) in &job.array_slots {
+        check_slot(ctx, m, job.struct_args[arg].0, len, "array argument")?;
+    }
+    Ok(())
+}
+
+fn check_slot(ctx: &mut Ctx, m: &Machine, slot: T, len: u32, kind: &str) -> R<()> {
     let Some(log) = m.mem.private.get(&slot) else {
         return Ok(());
     };
-    let f = &job.prog.funcs[job.fid as usize];
-    let len = job.prog.size_of(f.ty.ret).unwrap_or(0) as u64;
-    let stores: Vec<(T, u8)> = log.iter().map(|w| (w.addr, w.size)).collect();
-    for (addr, size) in stores {
-        let off = ctx.tm.sub(addr, slot);
+    let len = u64::from(len);
+    for w in log {
+        let size = w.size;
+        let off = ctx.tm.sub(w.addr, slot);
         if let Some(o) = ctx.tm.as_const(off)
             && o + size as u64 <= len
         {
@@ -1996,16 +2019,16 @@ fn check_result_slot(ctx: &mut Ctx, job: &Job, m: &Machine) -> R<()> {
                 let o = ctx.tm.eval(off, &env, &mut memo) as u32 as i32;
                 return Err(Stop::Mismatch(
                     format!(
-                        "binary stores {size} byte(s) outside the {len}-byte result object (offset {o}) for {}",
+                        "binary stores {size} byte(s) outside the {len}-byte {kind} object (offset {o}) for {}",
                         witness(ctx, &env)
                     ),
                     Some(env),
                 ));
             }
             Err(None) => {
-                return Err(Stop::Inconclusive(
-                    "a store relative to the result object: prover gave up on whether it stays inside".into(),
-                ));
+                return Err(Stop::Inconclusive(format!(
+                    "a store relative to the {kind} object: prover gave up on whether it stays inside"
+                )));
             }
         }
     }
@@ -2022,6 +2045,7 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
             (b.len() == 2 && b[0] == b'r' && b[1] <= b'3')
                 || (b.first() == Some(&b's') && n[1..].parse::<u8>().is_ok_and(|i| i < 16))
                 || n.starts_with("stk")
+                || n.starts_with("array_arg")
                 || n.starts_with("ret")
         })
         .collect();
@@ -6817,6 +6841,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let a = ctx.tm.add_const(job.regs[13], off as u64);
                 ctx.mem_write(&mut m.mem, a, 4, v);
             }
+            for &(arg, len) in &job.array_slots {
+                let (base, words) = &job.struct_args[arg];
+                for (i, &word) in words.iter().enumerate() {
+                    let off = i as u32 * 4;
+                    let bytes = (len - off).min(4) as u8;
+                    let addr = ctx.tm.add_const(*base, u64::from(off));
+                    let value = ctx.tm.trunc(word, bytes * 8);
+                    ctx.mem_write(&mut m.mem, addr, bytes, value);
+                }
+            }
             m
         }
         Some(init) => {
@@ -7111,7 +7145,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 }
                 m.note_read(0xffff);
-                check_result_slot(ctx, job, &m)?;
+                check_caller_slots(ctx, job, &m)?;
                 let full = format!("asm:{name}");
                 // (an `svc` event also names the registers its handler is given and returns)
                 let Some(ev) = cx.events.get(k).filter(|ev| {
@@ -7406,7 +7440,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // which GCC uses where it folded a `printf` call to them (see `printf_copy`).
                 let dest = map.as_ref().is_some_and(|map| map.printf_copy).then_some(m.regs[0]);
                 *job.call_map.borrow_mut() = map;
-                check_result_slot(ctx, job, &m)?;
+                check_caller_slots(ctx, job, &m)?;
                 // (The library's `abs` with code in the image, called where the source computes
                 // the value: see `ct_hooks::ct_value_routine`.)
                 let mut value_routine = None;
@@ -8115,7 +8149,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     Exit::Trap => ("traps (udf)", "<trap>"),
                     _ => ("loops for ever", "<hang>"),
                 };
-                check_result_slot(ctx, job, &m)?;
+                check_caller_slots(ctx, job, &m)?;
                 // A binary's access the path holds misaligned (`Machine::align_fault`) where
                 // the source, stopped at a loop head, has not yet made the access that promises
                 // the address aligned (the binary's segment may do the work of several of the
@@ -8195,7 +8229,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 break;
             }
             Exit::Return => {
-                check_result_slot(ctx, job, &m)?;
+                check_caller_slots(ctx, job, &m)?;
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
@@ -10368,16 +10402,27 @@ fn verify_attempt(
     // The hard-float convention passes floating-point values and homogeneous aggregates of them
     // in s0-s15; variadic functions use the base convention throughout.
     let hard = image.hard_float && !f.variadic_def;
+    let indirect_array = |t| crate::rust::native_array(prog, fid, t) && prog.size_of(t).is_some_and(|n| n > 4);
+    let shape = |t| {
+        if indirect_array(t) {
+            (4, false)
+        } else {
+            (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8)
+        }
+    };
     let mut classes = Vec::new();
     for (_, &t) in (f.ty.params.iter().enumerate()).filter(|(i, _)| Some(*i) != opts.dropped.map(|d| d as usize)) {
         match crate::hardfp::hfa(prog, t) {
             Ok(Some((elem, count))) if hard && !crate::rust::native_array(prog, fid, t) => {
                 classes.push(crate::hardfp::Class::Vfp { elem, count })
             }
-            Ok(_) => classes.push(crate::hardfp::Class::Core {
-                words: prog.size_of(t).unwrap_or(4).div_ceil(4).max(1),
-                align8: prog.natural_align_of(t) == 8,
-            }),
+            Ok(_) => {
+                let (size, align8) = shape(t);
+                classes.push(crate::hardfp::Class::Core {
+                    words: size.div_ceil(4).max(1),
+                    align8,
+                });
+            }
             Err(crate::hardfp::UnionFp) if hard => {
                 out.report.status = Status::Unsupported(
                     "union with floating-point members under the hard-float calling convention".into(),
@@ -10487,12 +10532,7 @@ fn verify_attempt(
         } else {
             4
         };
-        if align > 1 {
-            let bits = align.trailing_zeros() as u8;
-            let low = ctx.tm.extract(slot, 0, bits);
-            let zero = ctx.tm.konst(bits, 0);
-            pre.push(ctx.tm.eq(low, zero));
-        }
+        assume_slot_alignment(&mut ctx, &mut pre, slot, align);
         Some(slot)
     } else {
         None
@@ -10502,11 +10542,12 @@ fn verify_attempt(
     let dropped = opts.dropped.map(|d| d as usize);
     let shapes: Vec<(u32, bool)> = (f.ty.params.iter().enumerate())
         .filter(|(i, _)| Some(*i) != dropped)
-        .map(|(_, &t)| (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8))
+        .map(|(_, &t)| shape(t))
         .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
+    let mut array_slots = Vec::new();
     // The words that carry each parameter (for the constant-time checker).
     let mut param_words: Vec<Vec<T>> = Vec::new();
     let first_reg = ret_slot.is_some() as u8;
@@ -10550,6 +10591,26 @@ fn verify_attempt(
                 }
             })
             .collect();
+        if indirect_array(ty) {
+            // The caller hands over a private copy. Its contents, not its
+            // address, are the value inputs (including for constant time).
+            let base = ctx.private_base(&format!("&arg{i}"));
+            let size = prog.size_of(ty).unwrap();
+            assume_slot_alignment(&mut ctx, &mut pre, base, prog.align_of(ty));
+            match locs.as_slice() {
+                [Word::Reg(n)] => regs[*n as usize] = base,
+                [Word::Stack(_)] => stack_args.last_mut().unwrap().1 = base,
+                _ => unreachable!(),
+            }
+            let data: Vec<_> = (0..size.div_ceil(4))
+                .map(|j| ctx.named_sym(&format!("array_arg{i}.{j}"), 32))
+                .collect();
+            param_words.push(data.clone());
+            array_slots.push((struct_args.len(), size));
+            struct_args.push((base, data));
+            args.push(base);
+            continue;
+        }
         param_words.push(words.clone());
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
@@ -10736,6 +10797,7 @@ fn verify_attempt(
         stack_args,
         caller_frame: caller_frame(opts, &f.name),
         struct_args,
+        array_slots,
         ret_slot,
         lr0,
         mmio: &opts.mmio,
@@ -11483,7 +11545,7 @@ fn verify_attempt(
             .push("Rust core paths refer to the standard core library".into());
     }
     if ctx.rust.native_array_abi {
-        out.report.assumes.push("Rust native arrays up to four bytes occupy a core word, larger results use a private pointer in r0 with element alignment".into());
+        out.report.assumes.push("Rust native arrays use a core word up to four bytes or private element-aligned buffers above four bytes (argument copies by pointer, result space in r0)".into());
     }
     if ctx.rust.array_abi {
         out.report
