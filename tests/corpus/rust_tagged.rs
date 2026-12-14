@@ -163,3 +163,40 @@ pub fn clear_error(a:Result<u32,i32>) -> Result<u32,()> {
 pub fn apply_check(a:Result<(),i32>, y:u32) -> u32 {
     a.map_or_else(|code| code.unsigned_abs(), |_| y.wrapping_add(1))
 }
+
+#[unsafe(no_mangle)]
+pub fn check_present(a:Option<()>) -> Result<(),()> {
+    match a { Some(()) => Ok(()), None => Err(()) }
+}
+
+#[unsafe(no_mangle)]
+pub fn condition_flag(a:u32) -> Option<()> {
+    (a > 3).then_some(())
+}
+
+#[unsafe(no_mangle)]
+pub fn perform(a:Result<(),()>, dst:&mut u32) -> Result<(),()> {
+    a?;
+    Ok({ *dst = 17; })
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_transform(a:Option<u32>, dst:&mut u32) -> Option<()> {
+    a.map(|v| { *dst = v; })
+}
+
+#[unsafe(no_mangle)]
+pub fn unit_to_word(a:Option<()>, x:u32) -> Option<u32> {
+    let () = a?;
+    Some(x ^ 5)
+}
+
+#[unsafe(no_mangle)]
+pub fn status_flag(a:Result<(),i32>) -> Option<()> {
+    a.ok()
+}
+
+#[unsafe(no_mangle)]
+pub fn failure_flag(a:Result<u32,()>) -> Option<()> {
+    a.err()
+}

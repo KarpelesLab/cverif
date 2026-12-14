@@ -8280,6 +8280,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
+                    && crate::rust::tagged::tag_only(p, f.ty.ret)
+                {
+                    let tag = cx.read_bytes(ctx, v, 1);
+                    let tag = ctx.tm.zext(tag, 32);
+                    prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
+                } else if let Some(v) = ret
                     && crate::rust::tagged::pair(p, f.ty.ret)
                 {
                     let tag_addr = ctx.tm.add_const(v, 4);
@@ -10630,10 +10636,13 @@ fn verify_attempt(
                 words[0] = ctx.tm.concat(hi, lo);
                 words.pop();
             }
-            if crate::rust::tagged::pair(prog, ty) {
-                // Discriminant first in the ABI, payload first in the IR.
+            let pair = crate::rust::tagged::pair(prog, ty);
+            if pair || crate::rust::tagged::tag_only(prog, ty) {
                 let one = ctx.tm.konst(32, 1);
                 pre.push(ctx.tm.ule(words[0], one));
+            }
+            if pair {
+                // Discriminant first in the ABI, payload first in the IR.
                 words.swap(0, 1);
             }
             struct_args.push((base, words));
@@ -11547,6 +11556,11 @@ fn verify_attempt(
         out.report
             .assumes
             .push(format!("Rust native f32 and f64 arguments and results use {pcs}"));
+    }
+    if ctx.rust.unit_tag_abi {
+        out.report
+            .assumes
+            .push("Rust Option<()> and Result<(), ()> use a zero-extended boolean tag".into());
     }
     if ctx.rust.pair_abi {
         out.report

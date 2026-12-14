@@ -33,8 +33,12 @@ impl<'a> Parser<'_, 'a> {
             let arg = self.parse_expr(&mut args, 1, depth + 1)?;
             args.eat(",");
             args.done()?;
-            let (init, value) = self.save("<then_some>", arg);
-            (Some(init), value)
+            if arg.ty == VOID {
+                (Some(arg), expr(loc, VOID, EK::Const(0)))
+            } else {
+                let (init, value) = self.save("<then_some>", arg);
+                (Some(init), value)
+            }
         };
         let (some, none) = if infer::untyped(value.ty) {
             (

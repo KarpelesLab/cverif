@@ -305,6 +305,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   or `Result<T, ()>`, the unit variant leaves that word unspecified,
   as does `None` in an `Option`.
   An opaque call returning this pair can remain unsupported.
+  When every variant has zero payload bytes, as in `Option<()>` and
+  `Result<(), ()>`, the entire value is a single zero-extended boolean
+  tag. The verifier checks the full register on return.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
   At the entry to a Rust function under verification, the byte length
   of a slice or string must fit in `isize::MAX`. This is at most

@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 27);
+    rust_source::check_fixture("rust_tagged", 34);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -119,5 +119,30 @@ fn unit_results_keep_effects_and_propagate_errors() {
     assert!(matches!(
         status(&src.replace("Ok({x ^= 7;})", "Err(7)"), identity),
         Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn unit_tags_use_the_whole_register_and_no_payload() {
+    let identity = &[0x70, 0x47];
+    let set_word = &[3, 0x21, 0x70, 0x47];
+    let dirty_tag = &[2, 0x30, 0x70, 0x47];
+    for ty in ["Option<()>", "Result<(),()>"] {
+        let source = format!("#[no_mangle] pub fn f(x:{ty})->{ty} {{ x }}");
+        assert_eq!(status(&source, identity), Status::Proved);
+        assert_eq!(status(&source, set_word), Status::Proved);
+        assert!(matches!(status(&source, dirty_tag), Status::Mismatch(_)));
+    }
+    let source = "#[no_mangle] pub fn f(x:Option<()>) -> u32 { if let Some(())=x { 1 } else { 0 } }";
+    assert_eq!(status(source, identity), Status::Proved);
+    assert!(matches!(
+        status(&source.replace("{ 1 }", "{ 2 }"), identity),
+        Status::Mismatch(_)
+    ));
+    let source = "#[no_mangle] pub fn f(mut x:u32) -> u32 { let a:Option<()> = Some({ x ^= 4; }); a.unwrap_or({x ^= 5;}); x ^ 1 }";
+    assert_eq!(status(source, identity), Status::Proved);
+    assert!(matches!(
+        status(&source.replace("x ^= 5", "x ^= 2"), identity),
+        Status::Mismatch(_)
     ));
 }

@@ -303,6 +303,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |
 | `Rust 64-bit integers use AAPCS doubleword alignment and word order` | [Rust 64-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option and Result word pairs use a 32-bit tag followed by the payload` | [Rust variants](rust.md#function-names-and-calling-conventions) |
+| `Rust Option<()> and Result<(), ()> use a zero-extended boolean tag` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust core paths refer to the standard core library` | [Rust core operations](rust.md#semantics-and-limits) |
 | `Rust atomic operations use the single-threaded access and barrier model` | [Rust atomics](rust.md#semantics-and-limits) |
 | `Rust native array aggregate layout uses one core word up to four bytes and distinct private element-aligned buffers above four bytes (argument copies by pointer, result space in r0)` | [Native Rust arrays](rust.md#function-names-and-calling-conventions) |

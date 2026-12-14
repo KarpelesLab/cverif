@@ -60,6 +60,7 @@ pub(crate) struct Assumptions {
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
+    pub unit_tag_abi: bool,
     pub integer_pair_abi: bool,
     pub object_abi: bool,
     pub atomic_access: bool,
@@ -869,6 +870,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             unchecked: false,
             core_paths: false,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
+            unit_tag_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::tag_only(prog, t)),
             atomic_access: false,
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             integer_pair_abi: !c_abi

@@ -48,31 +48,26 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
     let Type::Record(id) = *prog.types.get(ty as usize)? else {
         return None;
     };
-    let r = &prog.records[id as usize];
-    (r.name.as_deref() == Some(OPTION)).then(|| r.fields[0].ty)
+    record_payload(&prog.records[id as usize])
+}
+
+fn record_payload(r: &Record) -> Option<TypeId> {
+    (r.name.as_deref() == Some(OPTION)).then(|| if r.fields.len() == 1 { VOID } else { r.fields[0].ty })
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if !integer(inner)
-        && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
+        && !matches!(inner, VOID | BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
         && !memory::is_str(prog, inner)
         && !wide::is_wide(prog, inner)
     {
         return Err("unsupported Rust Option payload".into());
     }
-    if let Some(id) = prog
-        .records
-        .iter()
-        .position(|r| r.name.as_deref() == Some(OPTION) && r.fields[0].ty == inner)
-    {
+    if let Some(id) = prog.records.iter().position(|r| record_payload(r) == Some(inner)) {
         return Ok(prog.intern(Type::Record(id as u32)));
     }
-    types::layout(
-        prog,
-        OPTION.into(),
-        vec![("value".into(), inner), ("present".into(), BOOL)],
-    )
+    tagged::layout(prog, OPTION, inner, "present")
 }
 
 fn then(first: Expr, second: Expr) -> Expr {
@@ -95,13 +90,17 @@ impl<'a> Parser<'_, 'a> {
         }
         c.expect("Option")?;
         c.expect("<")?;
-        let inner = c.ty(self.prog, self.names, self.module)?;
+        let inner = if c.peek() == "(" {
+            c.group("(")?.done()?;
+            VOID
+        } else {
+            c.ty(self.prog, self.names, self.module)?
+        };
         c.expect(">")?;
         option_type(self.prog, inner)
     }
 
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
-        let ty = option_type(self.prog, inner)?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
         let value = match value {
             Some(value) => value,
@@ -109,8 +108,7 @@ impl<'a> Parser<'_, 'a> {
             None if self.names.types.is_wide(inner) => self.wide_constant(loc, inner, 0),
             None => expr(loc, inner, EK::Const(0)),
         };
-        let width = self.prog.size_of(inner).unwrap();
-        Ok(self.aggregate(loc, ty, vec![(0, value), (width, flag)]))
+        self.wrap_option(value, flag)
     }
 
     pub(super) fn option_constructor(
@@ -196,12 +194,18 @@ impl<'a> Parser<'_, 'a> {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(member)))
         };
+        if inner == VOID {
+            return Ok((save, expr(loc, VOID, EK::Const(0)), read(BOOL, 0)));
+        }
         Ok((save, read(inner, 0), read(BOOL, self.prog.size_of(inner).unwrap())))
     }
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
-        let width = self.prog.size_of(value.ty).ok_or("unsized Option value")?;
         let ty = option_type(self.prog, value.ty)?;
+        if value.ty == VOID {
+            return Ok(self.aggregate(value.loc, ty, vec![(0, then(value, present))]));
+        }
+        let width = self.prog.size_of(value.ty).ok_or("unsized Option value")?;
         Ok(self.aggregate(value.loc, ty, vec![(0, value), (width, present)]))
     }
 
@@ -255,6 +259,8 @@ impl<'a> Parser<'_, 'a> {
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
             ("unwrap", arg @ None) | ("expect", arg @ Some(_)) => self.require_variant(value, flag, arg)?,
+            ("unwrap_or_default", None) if ty == VOID => value,
+            ("unwrap_or", Some(fallback)) if ty == VOID => self.resolve(fallback, VOID)?,
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());
             }

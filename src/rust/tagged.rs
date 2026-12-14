@@ -4,6 +4,20 @@
 use super::expr::{cast, expr};
 use super::*;
 
+/// With no payload on either path, the tag is the entire value.
+pub(crate) fn tag_only(p: &Program, ty: TypeId) -> bool {
+    option::payload(p, ty) == Some(VOID) || p.rust_results.get(&ty) == Some(&(VOID, VOID))
+}
+
+pub(super) fn layout(prog: &mut Program, name: &str, slot: TypeId, tag: &str) -> Result<TypeId> {
+    let mut fields = vec![];
+    if slot != VOID {
+        fields.push(("value".into(), slot));
+    }
+    fields.push((tag.into(), BOOL));
+    types::layout(prog, name.into(), fields)
+}
+
 pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
     matches!(option::payload(p, ty), Some(UINT | INT))
         || matches!(
@@ -62,19 +76,13 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
-    if (ok == VOID && err == VOID)
-        || (ok != err && !(matches!(ok, UINT | INT | VOID) && matches!(err, UINT | INT | VOID)))
-    {
+    if ok != err && !(matches!(ok, UINT | INT | VOID) && matches!(err, UINT | INT | VOID)) {
         return Err("unsupported Rust Result payload types".into());
     }
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
         return Ok(ty);
     }
-    let ty = types::layout(
-        prog,
-        "<Rust Result>".into(),
-        vec![("value".into(), storage(ok, err)), ("error".into(), BOOL)],
-    )?;
+    let ty = layout(prog, "<Rust Result>", storage(ok, err), "error")?;
     prog.rust_results.insert(ty, (ok, err));
     Ok(ty)
 }
@@ -118,7 +126,7 @@ pub(super) fn signature_type(
         c.eat(",");
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
-        if !pair(prog, ty) {
+        if !pair(prog, ty) && !tag_only(prog, ty) {
             return Err("unsupported Rust Option calling convention".into());
         }
         return Ok(ty);
@@ -181,6 +189,9 @@ impl Parser<'_, '_> {
         let value = self.resolve(x, if error { err } else { ok })?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));
         let slot = storage(ok, err);
+        if slot == VOID {
+            return Ok(self.aggregate(loc, ty, vec![(0, block_expr::sequence(value, flag))]));
+        }
         let width = self.prog.size_of(slot).ok_or("unsized Rust Result payload")?;
         let stored = if value.ty == VOID {
             block_expr::sequence(value, expr(loc, slot, EK::Const(0)))
