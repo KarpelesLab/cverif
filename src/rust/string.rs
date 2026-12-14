@@ -125,9 +125,14 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
                 self.as_slice_value(x)
             }
-            "len" | "is_empty" | "as_ptr" | "is_ascii" | "starts_with" | "ends_with" | "eq_ignore_ascii_case" => {
-                self.array_method(x, name, args, depth)
-            }
+            "len"
+            | "is_empty"
+            | "as_ptr"
+            | "is_ascii"
+            | "split_at"
+            | "starts_with"
+            | "ends_with"
+            | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
     }

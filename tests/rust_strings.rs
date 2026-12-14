@@ -66,8 +66,12 @@ mod minilib;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
-#[test]
-fn rustc_byte_comparisons() {
+fn run(src: &str, image: &Image) -> cverif::verify::Report {
+    let prog = cverif::rust::parse_text("strings.rs", src).unwrap();
+    verify(&prog, image, &Default::default())
+}
+
+fn compare_fixture(name: &str, level: &str, expected: usize) -> Option<(String, Image)> {
     use std::{path::Path, process::Command};
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -75,10 +79,10 @@ fn rustc_byte_comparisons() {
         .output()
         .unwrap();
     if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
-        return;
+        return None;
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_comparisons.rs");
-    let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_comparisons.o");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/corpus/{name}.rs"));
+    let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{level}.o"));
     let result = Command::new("rustc")
         .args([
             "--edition=2024",
@@ -86,7 +90,8 @@ fn rustc_byte_comparisons() {
             "--emit=obj",
             "--target",
             target,
-            "-O",
+            "-C",
+            &format!("opt-level={level}"),
         ])
         .arg(&src)
         .arg("-o")
@@ -95,10 +100,6 @@ fn rustc_byte_comparisons() {
         .unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let program = std::fs::read_to_string(src).unwrap();
-    let run = |src: &str, image: &Image| {
-        let prog = cverif::rust::parse_text("rust_comparisons.rs", src).unwrap();
-        verify(&prog, image, &Default::default())
-    };
     let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
     if image.externals.values().any(|name| name == "memcmp") {
         let r = run(&program, &image);
@@ -110,19 +111,27 @@ fn rustc_byte_comparisons() {
         assert!(!r.funcs.iter().any(|f| matches!(&f.status, Status::Mismatch(_))));
         if let Some(why) = toolchain::arm_link_missing() {
             eprintln!("skipping linked memcmp test: {why}");
-            return;
+            return None;
         }
         image = Image::from_elf(&minilib::read(&obj)).unwrap();
     }
     let r = run(&program, &image);
-    let mut bytes = 0;
+    let mut functions = 0;
     for f in &r.funcs {
         assert_eq!(f.status, Status::Proved, "{f:?}");
         if f.name != "memcmp" {
-            bytes += 1;
+            functions += 1;
         }
     }
-    assert_eq!(bytes, 16);
+    assert_eq!(functions, expected);
+    Some((program, image))
+}
+
+#[test]
+fn rustc_byte_comparisons() {
+    let Some((program, image)) = compare_fixture("rust_comparisons", "3", 16) else {
+        return;
+    };
     let wrong = program
         .replace("GET", "GOT")
         .replace(".rs", ".ts")
@@ -234,4 +243,30 @@ fn optional_str_views_preserve_panics_and_none() {
         let status = zero(&src);
         assert!(matches!(status, Status::Mismatch(_)), "{body}: {status:?}");
     }
+}
+
+#[test]
+fn rustc_string_patterns_and_split_views() {
+    for level in ["2", "s"] {
+        compare_fixture("rust_str_patterns", level, 6);
+    }
+}
+
+#[test]
+fn selecting_the_left_split_also_checks_the_right_boundary() {
+    for body in [
+        r#""é".split_at(1).0.len()"#,
+        r#""é".split_at(1).1.len()"#,
+        "s.split_at(i).0.len()",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(s:&str,i:usize)->usize {{ {body} }}"#);
+        let status = zero(&src);
+        assert!(matches!(status, Status::Unsupported(_)), "{body}: {status:?}");
+    }
+    let src = r#"#[no_mangle] pub extern "C" fn f(s:&str)->u32 {
+        match s { "go" => 1, "go" | "" => 2, _ => 0 }
+    }"#;
+    assert!(matches!(zero(src), Status::Mismatch(_)));
+    let one = src.replace("=> 1,", "=> 0,").replace(" | \"\"", "");
+    assert_eq!(zero(&one), Status::Proved);
 }

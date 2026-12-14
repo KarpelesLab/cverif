@@ -429,9 +429,24 @@ impl<'a> Parser<'_, 'a> {
     /// evaluates the receiver and split point once. The second reuses both.
     fn split_at(&mut self, x: Expr, mid: Expr) -> Result<Expr> {
         let loc = x.loc;
+        let ty = x.ty;
         let (base, len) = self.array_parts(x)?;
         let (data, base) = self.save("<slice operand>", base);
         let (left_len, mid) = self.save("<slice operand>", checked(mid, len.clone(), true));
+        if is_str(self.prog, ty) {
+            self.prog.strict_aliasing_off = true;
+            // Store the checked midpoint with the left view. Building
+            // the right view must also check its character boundary.
+            let left = self.aggregate(loc, ty, vec![(0, data), (4, left_len)]);
+            let address = self.builtin(
+                "__builtin_rust.bytes.str_slice".into(),
+                base.ty,
+                vec![base, len.clone(), mid.clone(), len.clone()],
+            );
+            let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
+            let right = self.aggregate(loc, ty, vec![(0, address), (4, count)]);
+            return self.tuple(loc, vec![left, right]);
+        }
         let left = self.slice_value(data, left_len);
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;

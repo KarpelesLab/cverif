@@ -1,4 +1,4 @@
-//! Scalar matches. Save the scrutinee once, then select the first arm
+//! Scalar, string and byte string matches. Save the scrutinee once, then select the first arm
 //! whose pattern and guard both succeed. Short circuiting matters for
 //! guards that would panic outside their pattern.
 use super::expr::{INFER, expr};
@@ -16,6 +16,13 @@ impl<'a> Parser<'_, 'a> {
 
     fn test_pattern(&mut self, src: &mut Cursor<'a>, value: &Expr, exact: &mut Vec<u64>, depth: usize) -> Result<Expr> {
         let ty = value.ty;
+        if string::byte_view(self.prog, ty) {
+            if !string::is_literal(src.peek()) {
+                return Err("expected a string literal pattern".into());
+            }
+            let pattern = self.string_literal(src.loc(), src.next()?)?;
+            return self.bytes_test(value.clone(), pattern, "eq");
+        }
         let low = if matches!(src.peek(), ".." | "..=") {
             None
         } else {
@@ -58,8 +65,8 @@ impl<'a> Parser<'_, 'a> {
         if option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty) {
             return self.option_match(test, arms, depth);
         }
-        if !self.prog.is_integer(ty) {
-            return Err("expected an integer or boolean match".into());
+        if !self.prog.is_integer(ty) && !string::byte_view(self.prog, ty) {
+            return Err("expected a scalar or string match".into());
         }
         let slot = self.locals.len() as u32;
         let (save, value) = self.save("<match>", test);
