@@ -262,6 +262,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   checked for either `Result` variant and only for `Some` in an `Option`.
   An opaque call returning this pair can remain unsupported.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
+  At the entry to a Rust function under verification, the byte length
+  of a slice or string must fit in `isize::MAX`. This is at most
+  536,870,911 elements for a slice of `u32` on Thumb.
   An array passed by value uses AAPCS aggregate layout. These assumptions
   appear in the report. Only small arrays of at most four bytes are accepted
   by value under the native ABI.

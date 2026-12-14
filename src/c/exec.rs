@@ -12023,6 +12023,18 @@ impl<'a> CExec<'a> {
             if let Type::Record(_) = p.ty(ty) {
                 // Passed by value: `v` is the address of the caller's object.
                 self.copy(ctx, locals[i], v, p.size_of(ty).unwrap_or(0));
+                // Only restrict external Rust inputs. Slice construction and
+                // subslicing inside the source retain their own obligations.
+                if self.frames.is_empty()
+                    && p.rust.get(&fid).is_some_and(|a| a.slice_abi)
+                    && let Some(max) = crate::rust::slice_max_len(p, ty)
+                {
+                    let addr = ctx.tm.add_const(locals[i], 4);
+                    let len = self.read(ctx, addr, 4);
+                    let limit = ctx.tm.konst(32, u64::from(max) + 1);
+                    let fits = ctx.tm.ult(len, limit);
+                    ctx.assume(fits)?;
+                }
                 continue;
             }
             if !p.is_scalar(ty) {

@@ -70,6 +70,13 @@ pub(crate) struct Assumptions {
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Rust references to slices and str must fit in one allocation. Even a
+/// 32-bit usize length cannot describe more than isize::MAX bytes.
+pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
+    let elem = memory::slice_elem(prog, ty)?;
+    (i32::MAX as u32).checked_div(prog.size_of(elem)?)
+}
+
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
 pub fn parse_text(name: &str, src: &str) -> Result<Program> {
     crate::c::rust_text(name, src, &Default::default())

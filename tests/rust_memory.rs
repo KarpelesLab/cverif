@@ -236,7 +236,12 @@ fn thumb_references_and_arrays() {
                 assert!(f.assumes.iter().any(|s| s.contains("aggregate layout")), "{name}");
             }
             if matches!(name, "first" | "lookup" | "paired" | "nbytes" | "change") {
-                assert!(f.assumes.iter().any(|s| s.contains("slice arguments")), "{name}");
+                assert!(
+                    f.assumes
+                        .iter()
+                        .any(|s| s.contains("slice arguments") && s.contains("isize::MAX")),
+                    "{name}"
+                );
             }
         }
         // Keep the object fixed. A changed item, enumeration index or store
@@ -841,4 +846,38 @@ fn zipped_empty_inputs_and_unsupported_nested_pairs() {
         let nested = source.replace("skip(bump(&mut n))", &format!("skip(bump(&mut n)){suffix}"));
         assert!(matches!(raw(&nested, code), Status::Unsupported(_)));
     }
+}
+
+#[test]
+fn rust_slice_inputs_fit_in_a_single_allocation() {
+    let code = &[0, 0x20, 0x70, 0x47];
+    for (ty, max) in [
+        ("&[u32]", "0x1fff_ffff"),
+        ("&mut [u16]", "0x3fff_ffff"),
+        ("&[u8]", "0x7fff_ffff"),
+        ("&str", "0x7fff_ffff"),
+    ] {
+        let src = format!("#[no_mangle] fn f(a:{ty})->u32 {{ if a.len() > {max} {{ 1 }} else {{ 0 }} }}");
+        assert_eq!(raw(&src, code), Status::Proved, "{ty}");
+        let boundary = src.replace(" > ", " >= ");
+        assert!(matches!(raw(&boundary, code), Status::Mismatch(_)), "{ty}");
+    }
+}
+
+#[test]
+fn entry_slice_limit_does_not_constrain_raw_parts() {
+    let code = &[0, 0x20, 0x70, 0x47];
+    let source = "#[no_mangle] fn f(a:&[u32], p:*const u32, n:usize)->u32 { if n > 0x1fff_ffff { 1 } else { 0 } }";
+    assert!(matches!(raw(source, code), Status::Mismatch(_)));
+
+    // The caller is verified from raw inputs. Following the Rust call
+    // must not silently discard any of its input lengths.
+    let source = r#"
+        fn check(a: &[u32]) -> u32 { if a.len() > 0x1fff_ffff { 1 } else { 0 } }
+        #[no_mangle] unsafe fn f(p:*const u32, n:usize)->u32 {
+            check(unsafe { core::slice::from_raw_parts(p, n) })
+        }
+    "#;
+    let status = raw(source, code);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
 }

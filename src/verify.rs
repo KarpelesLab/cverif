@@ -11442,9 +11442,10 @@ fn verify_attempt(
             .push("Rust arrays passed by value use AAPCS aggregate layout".into());
     }
     if ctx.rust.slice_abi {
-        out.report
-            .assumes
-            .push("Rust slice arguments use a data pointer followed by a 32-bit length".into());
+        out.report.assumes.push(
+            "Rust slice arguments use a data pointer followed by a 32-bit length and span at most isize::MAX bytes"
+                .into(),
+        );
     }
     if ctx.rust.native_abi {
         out.report
