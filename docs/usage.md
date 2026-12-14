@@ -445,7 +445,11 @@ the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
-nets on top. Under `--timeout` every function is tried: one started while n functions
+nets on top. With `--timeout` and no `--only`, workers start linked library
+routines with reference implementations first, shortest code first, so callers can
+use those proofs even if the deadline cuts the run short. A caller that passes
+secrets can still require a separate timing check.
+For application functions under `--timeout`, one started while n functions
 (itself included) are still to start, on j threads, gets at most j/n of the time left
 (what it leaves unused goes to the functions after it), so a few slow functions cannot
 take the whole run. These are the only decisions that depend on the clock, so the statuses,

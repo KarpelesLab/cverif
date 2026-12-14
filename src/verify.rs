@@ -7372,7 +7372,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 // What follows may give the call the meaning of a library routine of its name
                 // (a value, a memory effect): only where the call reaches code of that routine,
-                // which is verified against the meaning (`library_routines`) and listed among
+                // which is verified against the meaning (`library_routine`) and listed among
                 // what the result rests on.  Without it (an object file), the call is one of
                 // an unknown function: where the source makes no call of it, the function is
                 // not verified.
@@ -12725,7 +12725,7 @@ fn summarize_labels(words: &[(u32, String)]) -> String {
 pub const NARROW_BITFIELD: &str = "volatile bit-field: an access to the byte or halfword of its container that holds it \
      is the access to it (GCC narrows a store whose container reaches past the bit-fields)";
 
-/// Work units spent on a library routine that was not asked for by name (see `library_routines`).
+/// Work units spent on a library routine that was not asked for by name (see `library_jobs`).
 /// (libgcc's `__popcountsi2`, the bit-parallel count, takes between 4000 and 8000 against
 /// `__builtin_popcount`; its `__clrsbdi2` for ARMv6-M, 26 paths, some 5000.)
 const LIBRARY_WORK: u64 = 10_000;
@@ -12836,7 +12836,7 @@ fn library_verified(job: &Job, name: &str) -> bool {
 
 /// May the binary's call of `name` be given the meaning of the library routine of that name?
 /// Where the call reaches code that is verified against that meaning: a routine of the image
-/// without source (`library_code`, verified by `library_routines`), or the program's own
+/// without source (`library_code`, verified by `library_routine`), or the program's own
 /// definition its callers take for the library's (`CEnv::is_library`, verified by
 /// `library_contract`, or the code its calls reach by `qualify`).
 ///
@@ -12871,8 +12871,17 @@ fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
     })
 }
 
-/// Verify the library routines of the image that results rest on (`relied`), and every other
-/// one whose meaning `library` states, against that statement.
+/// The symbol includes the name as well as its address. An ordinary
+/// functional proof cannot fill a later request to check timing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct LibraryJob {
+    symbol: u32,
+    timing: bool,
+}
+
+/// Select the library symbols that results rest on, and those with a
+/// reference implementation and no source declaration. With `relied`
+/// still unknown, include declared routines that might be needed too.
 ///
 /// What a verdict means.  PROVED: for every argument the routine's contract covers, the code
 /// returns and stores what the contract says (and calls nothing else that is observable);
@@ -12884,14 +12893,14 @@ fn library_code(image: &Image, env: &CEnv, name: &str) -> bool {
 /// A routine whose contract only fixes the sign of the result (`library::Kind::Sign`) is
 /// compared with one conforming implementation: a proof is a proof, a difference is not a
 /// defect and is reported as no verdict.
-fn library_routines(
+fn library_jobs(
     prog: &Program,
     image: &Image,
     env: &CEnv,
     opts: &Options,
-    relied: &BTreeSet<String>,
+    relied: Option<&BTreeSet<String>>,
     ct_relied: &BTreeSet<&str>,
-) -> Vec<FuncOutcome> {
+) -> Vec<LibraryJob> {
     // Only calls which actually gave a routine secrets need its timing
     // checked. Include direct marks too.
     let check_ct = |name: &str| {
@@ -12899,13 +12908,10 @@ fn library_routines(
             .as_ref()
             .is_some_and(|s| s.is_ct(name) || ct_relied.contains(name))
     };
-    let plain = Options {
-        ct_spec: None,
-        ..opts.clone()
-    };
-    // (The routines are independent of each other: verified side by side, the results kept
-    // in the order of the symbols.)
-    let mut todo: Vec<u32> = Vec::new();
+    // Before the callers run under --timeout, queue the linked routines
+    // with reference text. A declaration alone doesn't say whether the
+    // compiler kept a call. Select the actual report entries afterwards.
+    let mut todo = Vec::new();
     let mut seen = HashSet::new();
     for (i, sym) in image.symbols.iter().enumerate() {
         let name = sym.name.as_str();
@@ -12919,7 +12925,7 @@ fn library_routines(
         if !timing && image.func_at(sym.addr).is_none_or(|s| s.name != name) {
             continue;
         }
-        let selected = relied.contains(name)
+        let selected = relied.is_some_and(|names| names.contains(name))
             || ct_relied.contains(name)
             || opts.only.iter().any(|o| o == name)
             || (opts.only.is_empty() && timing);
@@ -12933,37 +12939,24 @@ fn library_routines(
                         Some(qualify::Contract::NsCall | qualify::Contract::Divide64 { .. })
                     )
             }
-            Some(_) => selected || (opts.only.is_empty() && prog.funcs.iter().all(|f| *f.name != *name)),
+            Some(_) => {
+                selected || (opts.only.is_empty() && (relied.is_none() || prog.funcs.iter().all(|f| *f.name != *name)))
+            }
         };
         if wanted && seen.insert((sym.addr, name)) {
-            todo.push(i as u32);
+            todo.push(LibraryJob {
+                symbol: i as u32,
+                timing,
+            });
         }
     }
-    let copts = crate::c::Options::for_image(image);
-    let kept = if todo.is_empty() {
-        None
-    } else {
-        qualified_store(image, opts)
-    };
-    run_jobs(&todo, opts.jobs, |i| {
-        let sym = &image.symbols[i as usize];
-        let opts = if check_ct(&sym.name) { opts } else { &plain };
-        let (mut outcome, clocked) =
-            crate::timing::clocked(|| library_routine(image, env, opts, &copts, sym, kept.as_ref()));
-        if clocked && let Some(o) = &mut outcome {
-            time_limited(&mut o.report, false);
-        }
-        outcome
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    todo
 }
 
-/// The verdict for the library symbol `known` (see `library_routines`).
+/// The verdict for the library symbol `known` (see `library_jobs`).
 fn library_routine(
     image: &Image,
-    env: &CEnv,
+    aliasing: crate::c::exec::Aliasing,
     opts: &Options,
     copts: &crate::c::Options,
     known: &crate::image::Symbol,
@@ -13033,7 +13026,7 @@ fn library_routine(
     lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
     let fid = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some())?;
     let mut lenv = CEnv::new(&lib, image);
-    lenv.aliasing = env.aliasing;
+    lenv.aliasing = aliasing;
     lenv.follow_code = true;
     lenv.set_func(fid as u32, Some(known.addr & !1));
     lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
@@ -13188,7 +13181,7 @@ fn library_routine(
 /// A result that rests on a routine of the image without source (`library_code`) rests on
 /// the meaning its call was given (a quotient, a sum of floating-point values, a copy of
 /// memory, a call into the non-secure state): that meaning is the routine's only where its
-/// code is PROVED to have it (`library_routines`).  Where it is not (no contract to prove it
+/// code is PROVED to have it (`library_routine`).  Where it is not (no contract to prove it
 /// against, or a proof that did not come through), nothing verified gives the call the
 /// meaning the comparison used, and a result PROVED on it is not a proof: it is
 /// INCONCLUSIVE, naming the routine.  (A program's function called as a call is different:
@@ -13992,23 +13985,38 @@ fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl 
         .collect()
 }
 
-/// [`run_jobs`], starting the items in decreasing order of `size` (an estimate of the work
-/// each takes; ties in their order): a long one started last would keep the others waiting
-/// for it.  The results are in the order of the items, as with `run_jobs`.
-fn run_largest_first<R: Send>(
+/// Put runtime proofs at the front of the same queue, shortest code
+/// first. A worker can start the longest application job as soon as
+/// these checks have started, without waiting for them all to finish.
+/// Keep source outcomes in their original order.
+fn run_scheduled<R: Send>(
     items: &[u32],
     jobs: usize,
     size: impl Fn(u32) -> u64,
     work: impl Fn(u32) -> R + Sync,
-) -> Vec<R> {
+    first: &[LibraryJob],
+    runtime: impl Fn(LibraryJob) -> Option<R> + Sync,
+) -> (Vec<R>, HashMap<LibraryJob, Option<R>>) {
     let mut order: Vec<u32> = (0..items.len() as u32).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(size(items[i as usize])));
-    let outs = run_jobs(&order, jobs, |i| work(items[i as usize]));
-    let mut slots: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    let queue: Vec<u32> = (0..(first.len() + items.len()) as u32).collect();
+    let mut outs = run_jobs(&queue, jobs, |i| {
+        let i = i as usize;
+        if let Some(&job) = first.get(i) {
+            runtime(job)
+        } else {
+            Some(work(items[order[i - first.len()] as usize]))
+        }
+    });
+    let early = first.iter().copied().zip(outs.drain(..first.len())).collect();
+    let mut slots: Vec<_> = items.iter().map(|_| None).collect();
     for (i, o) in order.into_iter().zip(outs) {
-        slots[i as usize] = Some(o);
+        slots[i as usize] = o;
     }
-    slots.into_iter().map(|o| o.expect("every item was run")).collect()
+    (
+        slots.into_iter().map(|o| o.expect("every item was run")).collect(),
+        early,
+    )
 }
 
 /// Size in bytes of the code the function `fid` is bound to (0 if none).
@@ -14813,11 +14821,33 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         progress.done(&o.report);
         o
     };
-    let (mut outs, contracts) = std::thread::scope(|s| {
+    let plain = Options {
+        ct_spec: None,
+        ..opts.clone()
+    };
+    let copts = crate::c::Options::for_image(image);
+    let kept = std::sync::OnceLock::new();
+    let runtime = |job: LibraryJob| {
+        let sym = &image.symbols[job.symbol as usize];
+        let store = kept.get_or_init(|| qualified_store(image, opts));
+        let opts = if job.timing { opts } else { &plain };
+        let (mut outcome, clocked) =
+            crate::timing::clocked(|| library_routine(image, library_aliasing, opts, &copts, sym, store.as_ref()));
+        if clocked && let Some(o) = &mut outcome {
+            time_limited(&mut o.report, false);
+        }
+        outcome
+    };
+    let mut priority = Vec::new();
+    if opts.deadline.is_some() && opts.only.is_empty() {
+        priority = library_jobs(prog, image, &env, opts, None, &BTreeSet::new());
+        priority.sort_by_key(|j| image.symbols[j.symbol as usize].size);
+    }
+    let ((mut outs, mut early), contracts) = std::thread::scope(|s| {
         let contracts = concurrent.then(|| {
             s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
         });
-        let outs = run_largest_first(&todo, opts.jobs, estimate, one);
+        let outs = run_scheduled(&todo, opts.jobs, estimate, one, &priority, runtime);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts.or(first))
     });
@@ -14930,7 +14960,20 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .filter_map(|f| f.constant_time.as_ref())
         .flat_map(|ct| ct.rests_on.iter().map(|(name, _)| name.as_str()))
         .collect();
-    for o in library_routines(prog, image, &env, opts, &relied, &ct_relied) {
+    // The actual dependencies may add a timing obligation or a helper
+    // qualified only on demand. Reuse only the exact jobs run earlier.
+    let routines = library_jobs(prog, image, &env, opts, Some(&relied), &ct_relied);
+    let remaining: Vec<u32> = (0..routines.len() as u32)
+        .filter(|&i| !early.contains_key(&routines[i as usize]))
+        .collect();
+    if !remaining.is_empty() {
+        let late = run_jobs(&remaining, opts.jobs, |i| runtime(routines[i as usize]));
+        early.extend(remaining.into_iter().map(|i| routines[i as usize]).zip(late));
+    }
+    for o in routines
+        .into_iter()
+        .filter_map(|j| early.remove(&j).expect("every routine was checked"))
+    {
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
@@ -15776,6 +15819,30 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_proofs_start_before_application_work() {
+        use super::{LibraryJob, run_scheduled};
+        let order = std::sync::Mutex::new(Vec::new());
+        let record = |id| {
+            order.lock().unwrap().push(id);
+            id
+        };
+        let routine = LibraryJob {
+            symbol: 1,
+            timing: false,
+        };
+        let (source, early) = run_scheduled(&[2, 4, 3], 1, u64::from, record, &[routine], |job| {
+            Some(record(job.symbol))
+        });
+        assert_eq!(order.into_inner().unwrap(), [1, 4, 3, 2]);
+        assert_eq!(source, [2, 4, 3]);
+        assert_eq!(early[&routine], Some(1));
+        assert!(!early.contains_key(&LibraryJob {
+            timing: true,
+            ..routine
+        }));
+    }
+
     #[test]
     fn division_depends_on_one_read() {
         use super::{Ctx, Limits, T, same_quotient_inputs};

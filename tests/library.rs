@@ -1274,6 +1274,57 @@ fn memory_contracts_do_not_prove_constant_time() {
     }
 }
 
+/// Under a whole-run deadline, check the linked routines early (#149).
+/// A caller discovered later may still require a timing proof (#148).
+#[test]
+fn early_library_proofs_preserve_timing_obligations() {
+    use std::time::{Duration, Instant};
+
+    let Some(elf) = link_plain(
+        "priority",
+        "cortex-m4",
+        &[
+            ("ct_contracts.c", &[]),
+            ("mini.c", &["-fno-tree-loop-distribute-patterns"]),
+            ("words.S", &[]),
+        ],
+    ) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 1;
+    opts.ct.funcs.push(("fill_secret".into(), vec!["1".into()]));
+    opts.ct.funcs.push(("copy_words".into(), vec![]));
+    opts.ct.secrets.push("src".into());
+    let baseline = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+    let claims = |r: &Report| {
+        r.funcs
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.status.label(),
+                    f.unconditional,
+                    f.constant_time.as_ref().map(|ct| ct.claim),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for jobs in [1, 3] {
+        opts.jobs = jobs;
+        opts.deadline = Some(Instant::now() + Duration::from_secs(600));
+        let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+        assert_eq!(claims(&r), claims(&baseline), "{}", describe(&r));
+        assert_eq!(rests_on(&r, "copy", "memcpy"), "PROVED");
+        assert_eq!(func(&r, "memset").constant_time.as_ref().unwrap().claim, "proved");
+        assert_eq!(
+            func(&r, "__aeabi_memcpy4").constant_time.as_ref().unwrap().claim,
+            "inconclusive"
+        );
+    }
+}
+
 /// An explicit timing request for an aligned routine cannot be discharged
 /// by proving its memory contract alone (#148).
 #[test]
