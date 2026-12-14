@@ -24,6 +24,42 @@ fn first_callback<'a>(args: &mut Cursor<'a>) -> Result<Cursor<'a>> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// Save the boolean before evaluating the argument. For then_some,
+    /// the value itself is evaluated even when the boolean is false.
+    pub(super) fn bool_option(&mut self, test: Expr, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = test.loc;
+        let (setup, test) = self.save("<condition>", test);
+        let mut captures = vec![];
+        let (eager, value) = if lazy {
+            let call = self.callback(args, &mut captures)?;
+            (None, self.invoke(call, vec![], depth)?)
+        } else {
+            let arg = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            let (init, value) = self.save("<then_some>", arg);
+            (Some(init), value)
+        };
+        let (some, none) = if infer::untyped(value.ty) {
+            (
+                expr(loc, expr::INFER_OPTION, EK::Cast(Box::new(value))),
+                expr(loc, expr::INFER_OPTION, EK::Const(0)),
+            )
+        } else {
+            let ty = value.ty;
+            (
+                self.make_option(loc, ty, Some(value))?,
+                self.make_option(loc, ty, None)?,
+            )
+        };
+        let result = self.branch(loc, test, some, none)?;
+        let result = match eager {
+            Some(init) => sequence(init, result),
+            None => Self::capture_prefix(captures, result)?,
+        };
+        Ok(sequence(setup, result))
+    }
+
     pub(super) fn map_default(&mut self, x: Expr, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = x.loc;
         let result = self.prog.rust_results.get(&x.ty).copied();

@@ -85,3 +85,24 @@ pub fn expect_error(x: Result<u32,i32>) -> i32 {
 pub fn default_result(x: Result<u32,i32>) -> u32 {
     x.unwrap_or_default()
 }
+
+#[unsafe(no_mangle)]
+pub fn conditional(x:u32) -> Option<u32> {
+    (x > 15).then_some(42)
+}
+
+#[unsafe(no_mangle)]
+pub fn conditional_lazy(x:u32, y:u32) -> Option<u32> {
+    (x != 0).then(|| y / x)
+}
+
+#[unsafe(no_mangle)]
+pub fn conditional_eager(x:u32, mut y:u32) -> u32 {
+    let v = (x != 0).then_some({ y ^= 3; x.wrapping_add(7) });
+    v.unwrap_or(y)
+}
+
+#[unsafe(no_mangle)]
+pub fn option_recovery(x:Option<u32>, y:u32) -> Option<u32> {
+    x.or_else(|| (y > 0).then(|| y.wrapping_sub(1)))
+}

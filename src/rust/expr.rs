@@ -536,6 +536,9 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
+        if ty == BOOL && matches!(name, "then" | "then_some") {
+            return self.bool_option(a, name == "then", args, depth);
+        }
         if memory::is_str(self.prog, ty) {
             return self.str_method(a, name, args, depth);
         }
@@ -564,7 +567,7 @@ impl<'a> Parser<'_, 'a> {
         if option::payload(self.prog, ty).is_some()
             && matches!(
                 name,
-                "map" | "and_then" | "unwrap_or_else" | "is_some_and" | "is_none_or"
+                "map" | "and_then" | "or_else" | "unwrap_or_else" | "is_some_and" | "is_none_or"
             )
         {
             return self.option_closure(a, name, args, depth);

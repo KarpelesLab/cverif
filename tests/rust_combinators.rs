@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_option_and_result_callbacks() {
-    rust_source::check_fixture("rust_combinators", 16);
+    rust_source::check_fixture("rust_combinators", 20);
 }
 
 fn check(body: &str) -> Status {
@@ -65,4 +65,25 @@ fn messages_run_after_the_receiver_even_on_success() {
         let division = body.replace("\"message\"", "{ x = 1 / x; \"message\" }");
         assert!(matches!(check(&division), Status::Unsupported(_)));
     }
+}
+
+#[test]
+fn boolean_options_distinguish_values_from_callbacks() {
+    assert_eq!(check("false.then(|| 1 / x).unwrap_or(x)"), Status::Proved);
+    assert!(matches!(
+        check("false.then_some(1 / x).unwrap_or(x)"),
+        Status::Unsupported(_)
+    ));
+    let body = "let a = {x ^= 3; true}.then(move || x ^ 3); a.unwrap()";
+    assert_eq!(check(body), Status::Proved);
+    assert!(matches!(check(&body.replace("x ^= 3", "x ^= 4")), Status::Mismatch(_)));
+    assert_eq!(check("Some(x).or_else(|| Some(1 / x)).unwrap()"), Status::Proved);
+    assert!(matches!(
+        check("false.then_some(x).or_else(|| Some(1 / x)).unwrap()"),
+        Status::Unsupported(_)
+    ));
+    assert_eq!(
+        check("let a:Option<u32> = false.then_some({ x ^= 1; 3 }); a.unwrap_or(x ^ 1)"),
+        Status::Proved
+    );
 }

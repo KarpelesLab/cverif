@@ -282,12 +282,18 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn option_closure(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let ty = x.ty;
         let (save, value, flag) = self.unpack(x)?;
         let loc = value.loc;
         let mut captures = vec![];
         let call = self.callback(args, &mut captures)?;
         let condition = |a: Expr, b: Expr| expr(loc, a.ty, EK::Cond(Box::new(flag.clone()), Box::new(a), Box::new(b)));
         let result = match name {
+            "or_else" => {
+                let fallback = self.invoke(call, vec![], depth)?;
+                let fallback = self.resolve(fallback, ty)?;
+                condition(self.make_option(loc, value.ty, Some(value))?, fallback)
+            }
             "unwrap_or_else" => {
                 let default = self.invoke(call, vec![], depth)?;
                 let default = self.resolve(default, value.ty)?;

@@ -461,6 +461,9 @@ requirements.
   the receiver has the required variant. It evaluates an `expect`
   message after the receiver, including on successful paths.
   Scalar results can use `unwrap_or_default`.
+  A boolean can produce an option with `then` or `then_some`.
+  The closure passed to `then` runs only on true. The argument to
+  `then_some` is evaluated for both boolean values.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`
@@ -470,7 +473,7 @@ requirements.
   its result type from the tail or the caller. When inference is
   insufficient, use an annotation such as `|| -> Option<u32> { Some(input?) }`.
   The verifier models lazy callbacks for `Option::map`,
-  `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`.
+  `and_then`, `or_else`, `unwrap_or_else`, `is_some_and` and `is_none_or`.
   For `Result`, it handles `map`, `map_err`, `and_then`, `or_else`,
   `unwrap_or_else`, `is_ok_and` and `is_err_and`. Both types support
   `map_or` and `map_or_else`. The former evaluates its default before
