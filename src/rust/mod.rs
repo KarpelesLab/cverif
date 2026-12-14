@@ -365,7 +365,7 @@ impl<'s> Tokens<'_, 's> {
         }
         let mut path = names.resolve(module, &name)?;
         if self.peek() == "<" {
-            if names.core_path(&path) == Some("num::NonZero") {
+            if names.standard_item(&path) == Some("num::NonZero") {
                 return nonzero::generic(self, names, module, 0);
             }
             path = impls::concrete_path(self, names, module, &path)?;

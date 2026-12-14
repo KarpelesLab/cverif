@@ -101,7 +101,7 @@ pub(super) fn generic(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer
 pub(super) fn word(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: usize) -> Option<TypeId> {
     let mut scan = *c;
     let path = methods::qualified(&mut scan, names, module).ok()?;
-    let ty = if names.core_path(&path) == Some("num::NonZero") {
+    let ty = if names.standard_item(&path) == Some("num::NonZero") {
         generic(&mut scan, names, module, outer).ok()?
     } else {
         let ty = names.scalar_type(&path).ok()??;
@@ -131,7 +131,7 @@ pub(super) fn optional(
         && !names.may_be_pattern(module, "Option")
         && !names.prelude_shadows.contains(&modules::join(module, "Option"));
     let path = methods::qualified(&mut scan, names, module).ok()?;
-    if !prelude && names.core_path(&path) != Some("option::Option") {
+    if !prelude && names.standard_item(&path) != Some("option::Option") {
         return None;
     }
     scan.expect("<").ok()?;
@@ -178,7 +178,7 @@ impl<'a> Parser<'_, 'a> {
                 scan.expect("::").ok()?;
                 if scan.peek() == "<" {
                     let path = self.names.resolve(self.module, &name).ok()?;
-                    if self.names.core_path(&path)? != "num::NonZero" {
+                    if self.names.standard_item(&path)? != "num::NonZero" {
                         return None;
                     }
                     let ty = generic(&mut scan, &self.names, self.module, 0).ok()?;
@@ -197,7 +197,7 @@ impl<'a> Parser<'_, 'a> {
                         return None;
                     }
                     let (owner, _) = path.rsplit_once("::")?;
-                    if self.names.core_path(owner) == Some("num::NonZero") {
+                    if self.names.standard_item(owner) == Some("num::NonZero") {
                         break (None, item);
                     }
                     let ty = self.names.scalar_type(owner).ok()??;

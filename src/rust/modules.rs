@@ -293,7 +293,7 @@ impl Names {
     }
 
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
-        if let Some(ty) = self.core_path(path).and_then(super::nonzero::path) {
+        if let Some(ty) = self.standard_item(path).and_then(super::nonzero::path) {
             return Ok(Some(ty));
         }
         if let Some((lib, item)) = self.dependency_item(path)? {
@@ -319,7 +319,7 @@ impl Names {
         self.standard_path(path, "core::")
     }
 
-    fn standard_item<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(super) fn standard_item<'a>(&self, path: &'a str) -> Option<&'a str> {
         self.core_path(path).or_else(|| {
             if self.std_shadowed {
                 None
@@ -372,10 +372,19 @@ impl Names {
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
                 if self.standard_trait(&path)
-                    || self.core_path(&path).and_then(super::nonzero::path).is_some()
+                    || self.standard_item(&path).and_then(super::nonzero::path).is_some()
                     || matches!(
                         self.standard_item(&path),
-                        Some("cmp" | "cmp::min" | "cmp::max" | "cmp::Ord" | "cmp::Ordering")
+                        Some(
+                            "cmp"
+                                | "cmp::min"
+                                | "cmp::max"
+                                | "cmp::Ord"
+                                | "cmp::Ordering"
+                                | "num"
+                                | "num::NonZero"
+                                | "option::Option"
+                        )
                     )
                 {
                     return false;
@@ -384,9 +393,6 @@ impl Names {
                     self.core_path(&path).or_else(|| self.memory_item(&path)),
                     Some(
                         "ptr"
-                            | "num"
-                            | "num::NonZero"
-                            | "option::Option"
                             | "str"
                             | "str::Utf8Error"
                             | "slice"

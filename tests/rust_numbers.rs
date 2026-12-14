@@ -3356,6 +3356,10 @@ fn rustc_generic_nonzero_layouts() {
             continue;
         };
         proved(checked(&image, src), src);
+        let std = src.replace("core::", "std::");
+        for source in [&std, &std.replace("#![no_std]", "#![no_std] extern crate core as std;")] {
+            proved(checked(&image, source), source);
+        }
         for (name, old, replacement) in [
             ("direct", "x.get()", "x.get()^3"),
             ("new_i", "new(x)", "new(x^1)"),
@@ -3377,7 +3381,7 @@ fn rustc_generic_nonzero_layouts() {
 }
 
 #[test]
-fn generic_nonzero_requires_the_exact_core_type_and_known_layout() {
+fn generic_nonzero_requires_the_exact_standard_type_and_known_layout() {
     let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     let run = |pre: &str, ty: &str| {
         let src = format!("{pre} type T = {ty}; #[no_mangle] fn f(x:T)->T{{x}}");
@@ -3442,6 +3446,10 @@ fn rustc_generic_nonzero_calls() {
             continue;
         };
         proved(checked(&image, src), src);
+        let std = src.replace("core::", "std::");
+        for source in [&std, &std.replace("#![no_std]", "#![no_std] extern crate core as std;")] {
+            proved(checked(&image, source), source);
+        }
         for (name, old, replacement) in [
             ("infer_u", "new(x)", "new(x^3)"),
             ("infer_i", "new(x)", "new(x^1)"),
@@ -3822,6 +3830,30 @@ fn nonzero_checks_use_the_declared_width() {
                 let status = run(&one, ty, abi, &body);
                 assert!(matches!(status, Status::Mismatch(_)), "{ty}: {status:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn nonzero_std_reexports_require_unshadowed_paths() {
+    let id = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for src in [
+        "#[no_mangle] fn f(x:std::num::NonZeroU16)->u16{x.get()}",
+        "#[no_mangle] fn f(x:std::num::NonZero<i64>)->i64{x.get()}",
+        "#[no_mangle] fn f(x:u32)->Option<core::num::NonZeroU32>{std::num::NonZero::new(x)}",
+        "#[no_mangle] fn f(x:u32)->std::option::Option<core::num::NonZeroU32>{core::num::NonZero::new(x)}",
+    ] {
+        let report = check(&id, src);
+        assert_eq!(report.funcs[0].status, Status::Proved, "{src}");
+        assert!(report.funcs[0].assumes.iter().any(|a| a.contains("std re-exports")));
+        for wrong in [
+            format!("mod std {{}} {src}"),
+            format!("extern crate other as std; {src}"),
+            format!("use other as std; {src}"),
+            src.replace("std::", "external::std::"),
+        ] {
+            let status = check(&id, &wrong).funcs.remove(0).status;
+            assert!(matches!(status, Status::Unsupported(_)), "{wrong}: {status:?}");
         }
     }
 }

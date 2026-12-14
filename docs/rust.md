@@ -400,9 +400,10 @@ access, `sym` and `clobber_abi` remain unsupported.
   sum in `r0` and the overflow flag in bit 0 of `r1`. A 64-bit field
   requires a private result buffer as for integer pairs. In this case
   the verifier checks the full byte containing the boolean.
-- The verifier recognizes `core::num::NonZero<T>` and named aliases such
-  as `NonZeroU8` and `NonZeroI64`. The integer can be signed or unsigned
-  with 8, 16, 32 or 64 bits. `usize` and `isize` are 32 bits on Thumb.
+- The verifier recognizes `core::num::NonZero<T>`, named aliases such as
+  `NonZeroU8` and `NonZeroI64`, and their `std::num` re-exports. The integer
+  can be signed or unsigned with 8, 16, 32 or 64 bits. `usize` and `isize`
+  are 32 bits on Thumb.
   It supports `new`, `get`, `MIN` and `MAX`. A path such as
   `NonZero::<u16>::new` fixes the integer type. Both `NonZero::new` and
   `NonZero::get` can infer it from a typed argument.
