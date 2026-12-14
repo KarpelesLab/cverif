@@ -53,7 +53,7 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
-    if !integer(inner) && !matches!(inner, BOOL | FLOAT | DOUBLE) && !memory::is_ref(prog, inner) {
+    if !integer(inner) && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE) && !memory::is_ref(prog, inner) {
         return Err("unsupported Rust Option payload".into());
     }
     if let Some(id) = prog

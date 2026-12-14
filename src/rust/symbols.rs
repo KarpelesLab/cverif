@@ -104,6 +104,7 @@ impl<'s> V0<'s> {
         let ty = match ty {
             "a" => "i8",
             "b" => "bool",
+            "c" => "char",
             "d" if !constant => "f64",
             "f" if !constant => "f32",
             "h" => "u8",

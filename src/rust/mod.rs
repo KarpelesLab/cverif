@@ -3,6 +3,7 @@
 //! front end. In particular no compiler output stands in for the source.
 
 mod cfg;
+pub(crate) mod character;
 mod closure;
 mod constant;
 pub use cfg::Options;
@@ -39,6 +40,7 @@ pub(crate) struct Assumptions {
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
+    pub char_values: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
@@ -262,6 +264,7 @@ impl Tokens<'_, '_> {
 fn primitive(name: &str) -> Option<TypeId> {
     Some(match name {
         "bool" => BOOL,
+        "char" => RUST_CHAR,
         "f32" => FLOAT,
         "f64" => DOUBLE,
         "u8" => UCHAR,
@@ -737,6 +740,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             core_paths: false,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
             enum_values: false,
+            char_values: false,
             native_abi: !c_abi,
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
             array_abi: ty

@@ -111,17 +111,23 @@ pub(super) fn byte(loc: Loc, spelling: &str) -> Result<Expr> {
         .ok_or("invalid byte")?;
     let n = match raw.as_bytes() {
         [n] if n.is_ascii() => *n,
-        [b'\\', b'x', _, _] => u8::from_str_radix(&raw[2..], 16).map_err(|_| "bad byte escape")?,
-        [b'\\', c @ (b'\\' | b'\'' | b'"')] => *c,
-        [b'\\', b'0'] => 0,
-        [b'\\', b'r'] => 13,
-        [b'\\', b'n'] => 10,
-        [b'\\', b't'] => 9,
-        _ => return Err("unsupported byte literal".into()),
+        _ => escape(raw)?,
     };
     Ok(Expr {
         loc,
         ty: UCHAR,
         kind: EK::Const(n.into()),
+    })
+}
+
+pub(super) fn escape(raw: &str) -> Result<u8> {
+    Ok(match raw.as_bytes() {
+        [b'\\', b'x', _, _] => u8::from_str_radix(&raw[2..], 16).map_err(|_| "bad character escape")?,
+        [b'\\', c @ (b'\\' | b'\'' | b'"')] => *c,
+        [b'\\', b'0'] => 0,
+        [b'\\', b'r'] => 13,
+        [b'\\', b'n'] => 10,
+        [b'\\', b't'] => 9,
+        _ => return Err("unsupported character escape".into()),
     })
 }

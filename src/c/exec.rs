@@ -6247,6 +6247,11 @@ impl<'a> CExec<'a> {
         self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
+        if ty == RUST_CHAR && self.rust_body() {
+            ctx.rust.char_values = true;
+            let valid = crate::rust::character::valid(&mut ctx.tm, v);
+            ctx.assume(valid)?;
+        }
         // A fieldless Rust enum may only contain one of its declared
         // discriminants. Use the source declaration even for sparse tags.
         if let Some(tags) = self.prog().rust_enums.get(&ty) {

@@ -285,8 +285,8 @@ impl<'a> Parser<'_, 'a> {
         c.expect(if inclusive { "..=" } else { ".." })?;
         let hi = self.parse_expr(c, 1, 0)?;
         let (lo, hi) = self.unify(lo, hi, INFER)?;
-        if !integer(lo.ty) && lo.ty != INFER {
-            return Err("expected integer range bounds".into());
+        if !integer(lo.ty) && !matches!(lo.ty, INFER | RUST_CHAR) {
+            return Err("expected integer or character range bounds".into());
         }
         Ok((lo, hi))
     }
@@ -649,10 +649,14 @@ impl<'a> Parser<'_, 'a> {
                 }
             }
             s if s.starts_with("b'") => constant::byte(loc, c.next()?),
+            s if s.starts_with('\'') => character::literal(loc, c.next()?),
             s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),
             _ => {
                 let name = c.ident()?;
                 if primitive(name).is_some() && c.eat("::") {
+                    if name == "char" {
+                        return self.char_item(loc, c, depth);
+                    }
                     if let Some(ty) = primitive(name).filter(|&t| float(t)) {
                         return self.float_item(loc, ty, c, depth);
                     }
@@ -775,7 +779,8 @@ impl<'a> Parser<'_, 'a> {
                         && (integer(x.ty)
                             || float(x.ty)
                             || ((x.ty == BOOL || self.prog.rust_enums.contains_key(&x.ty)) && integer(to)));
-                    if !numeric && !self.pointer_cast(x.ty, to) {
+                    let character = (x.ty == UCHAR && to == RUST_CHAR) || (x.ty == RUST_CHAR && integer(to));
+                    if !numeric && !character && !self.pointer_cast(x.ty, to) {
                         return Err("unsupported Rust cast".into());
                     }
                     cast(x, to)

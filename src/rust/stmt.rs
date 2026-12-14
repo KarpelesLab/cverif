@@ -19,6 +19,13 @@ pub(super) fn range_step(id: u32, ty: TypeId, loc: Loc, inclusive: bool) -> Expr
     let prev = expr(loc, ty, EK::Prev);
     let one = expr(loc, ty, EK::Const(1));
     let mut next = expr(loc, ty, EK::Bin(BinOp::Add, Box::new(prev.clone()), Box::new(one)));
+    if ty == RUST_CHAR {
+        // Rust Step for char skips the UTF-16 surrogate interval.
+        let before = expr(loc, ty, EK::Const(0xd7ff));
+        let after = expr(loc, ty, EK::Const(0xe000));
+        let skip = Parser::boolean(loc, EK::Bin(BinOp::Eq, Box::new(prev.clone()), Box::new(before)));
+        next = expr(loc, ty, EK::Cond(Box::new(skip), Box::new(after), Box::new(next)));
+    }
     if inclusive {
         let end = expr(loc, ty, EK::Local(id + 1));
         let end = expr(loc, ty, EK::Load(Box::new(end)));

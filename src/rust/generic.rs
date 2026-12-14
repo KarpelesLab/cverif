@@ -259,6 +259,7 @@ fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
     } else {
         match ty {
             BOOL => "bool",
+            RUST_CHAR => "char",
             UCHAR => "u8",
             SCHAR => "i8",
             USHORT => "u16",

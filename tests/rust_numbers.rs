@@ -592,3 +592,89 @@ fn rustc_inclusive_ranges() {
     let once = r.funcs.iter().find(|f| f.name == "once").unwrap();
     assert!(matches!(once.status, Status::Mismatch(_)), "{once:?}");
 }
+
+#[test]
+fn rustc_unicode_scalar_values() {
+    let src = r#"#![no_std]
+        const CRAB: char = '\u{1_f980_}';
+        #[unsafe(no_mangle)] pub extern "C" fn byte(c:u8) -> char { c as char }
+        #[unsafe(no_mangle)] pub extern "C" fn narrow(c:char) -> i8 { c as i8 }
+        #[unsafe(no_mangle)] pub extern "C" fn wide(c:char) -> u64 { c as u64 }
+        #[unsafe(no_mangle)] pub extern "C" fn classify(c:char) -> u32 {
+            match c { '\n' | '\r' | '\t' => 1, '\0' => 2, 'a'..='\x7a' => 3, '\'' | '\\' | '\"' => 4, _ => 0 }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn crab() -> bool { CRAB == '🦀' }
+        #[unsafe(no_mangle)] pub extern "C" fn max() -> char { char::MAX }
+        #[unsafe(no_mangle)] pub extern "C" fn decode(n:u32) -> char { char::from_u32(n).unwrap_or(char::REPLACEMENT_CHARACTER) }
+        #[unsafe(no_mangle)] pub extern "C" fn scalar(n:u32) -> bool { char::from_u32(n).is_some() }
+        #[unsafe(no_mangle)] pub extern "C" fn crosses_gap() -> u32 {
+            let mut sum = 0u32;
+            for c in '\u{d7fe}'..='\u{e001}' { sum = sum.wrapping_add(c as u32); }
+            sum
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn at_max() -> u32 {
+            let mut sum = 0u32;
+            for c in '\u{10fffe}'..=char::MAX { sum = sum.wrapping_add(c as u32); }
+            sum
+        }
+    "#;
+    let Some(image) = compile("unicode", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let r = checked(&image, &src.replace("char::REPLACEMENT_CHARACTER", "'?'"));
+    let f = r.funcs.iter().find(|f| f.name == "decode").unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn char_restrictions_do_not_apply_to_u32_or_c_unsigned() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for n in [0, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x10ffff, 0x110000, u32::MAX] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:char) -> u32 {{ (x as u32 == {n}u32) as u32 }}"#);
+        let f = check(&zero, &src).funcs.remove(0);
+        if char::from_u32(n).is_none() {
+            assert_eq!(f.status, Status::Proved);
+        } else {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{n:#x}: {f:?}");
+        }
+        assert!(f.assumes.iter().any(|a| a.contains("Unicode scalar")));
+        let all = src.replace("x:char", "x:u32");
+        let plain = format!("unsigned f(unsigned x) {{ return x == {n}u; }}");
+        let c = cverif::c::parse_text("unsigned.c", &plain, &Default::default()).unwrap();
+        for r in [check(&zero, &all), verify(&c, &zero, &Default::default())] {
+            assert!(
+                matches!(r.funcs[0].status, Status::Mismatch(_)),
+                "{n:#x}: {:?}",
+                r.funcs[0]
+            );
+            assert!(!r.funcs[0].assumes.iter().any(|a| a.contains("Unicode scalar")));
+        }
+    }
+    let src = r#"#[no_mangle] pub extern "C" fn f(x:u32) -> u32 {
+        let c: Option<char> = char::from_u32(x);
+        if let Some(ch) = c { 0 } else { 1 }
+    }"#;
+    assert!(matches!(check(&zero, src).funcs[0].status, Status::Mismatch(_)));
+}
+
+#[test]
+fn invalid_characters_and_conversions_are_rejected() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for value in [
+        r"'\u{d800}'",
+        r"'\u{110000}'",
+        r"'\u{0000000}'",
+        r"'\u{_1}'",
+        r"'\x80'",
+        "'A'u32",
+        "x as char",
+        "'a' + 'b'",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:u32) -> char {{ {value} }}"#);
+        assert!(
+            matches!(check(&zero, &src).funcs[0].status, Status::Unsupported(_)),
+            "{src}"
+        );
+    }
+}

@@ -56,6 +56,8 @@ pub const FLOAT: TypeId = 10;
 pub const DOUBLE: TypeId = 11;
 pub const LONG: TypeId = 12;
 pub const ULONG: TypeId = 13;
+/// Rust char has u32's representation and a distinct set of valid values.
+pub(crate) const RUST_CHAR: TypeId = 14;
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -1109,6 +1111,9 @@ impl Program {
         for t in base {
             p.intern(t);
         }
+        // Keep UINT as the canonical id returned by interning this structure.
+        let rust_char = p.distinct_copy(UINT);
+        debug_assert_eq!(rust_char, RUST_CHAR);
         p
     }
 
@@ -1485,5 +1490,27 @@ impl Program {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_char_keeps_c_builtin_ids_and_canonical_unsigned_int() {
+        let mut p = Program::new();
+        let c = [
+            VOID, BOOL, UCHAR, SCHAR, SHORT, USHORT, INT, UINT, LLONG, ULLONG, FLOAT, DOUBLE, LONG, ULONG,
+        ];
+        for (index, ty) in c.into_iter().enumerate() {
+            assert_eq!(ty as usize, index);
+            assert_eq!(p.intern(p.ty(ty).clone()), ty);
+        }
+        assert!(!c.contains(&RUST_CHAR));
+        assert_eq!(p.ty(RUST_CHAR), p.ty(UINT));
+        assert_eq!(p.intern(p.ty(RUST_CHAR).clone()), UINT);
+        assert_eq!(p.size_of(RUST_CHAR), Some(4));
+        assert!(!p.is_signed(RUST_CHAR));
     }
 }
