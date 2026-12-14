@@ -268,7 +268,7 @@ gives it: the parameters whose values depend on the secrets there, the pointers 
 memory, and every byte of memory when the caller left secrets where the helper can read them (a
 public object, a local object whose address the helper can know) or an earlier call may have.
 Even then, a pointer argument is a public value when the caller computes it from public values,
-and the bytes it points to (as many as the parameter's type covers, up to 256) that hold public
+and the bytes it points to (as many as the parameter's type covers, up to 512) that hold public
 values in the caller's memory at the call stay public for the helper, word by word: a pointer to
 a hash context beside a padded key, or to a buffer next to secret bytes, gives the helper secret
 only the words the caller holds as secret.  Those words stay public for the helper after its

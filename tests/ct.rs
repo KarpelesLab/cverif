@@ -1791,7 +1791,13 @@ fn nested_initializer_in_marked_wrapper() {
         if !cc.available() {
             continue;
         }
-        for defs in [&[][..], &["SECRET_COUNT"][..]] {
+        for defs in [
+            &[][..],
+            &["SECRET_COUNT"][..],
+            &["WIDE_CONTEXT"][..],
+            &["WIDE_CONTEXT", "SECRET_COUNT"][..],
+            &["WIDE_CONTEXT", "OVERWRITE_COUNT"][..],
+        ] {
             let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
             let mut opts = options();
             opts.ct.funcs.extend([
@@ -1800,18 +1806,18 @@ fn nested_initializer_in_marked_wrapper() {
                 ("entry".into(), vec!["*0".into(), "*1".into()]),
             ]);
             let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
-            if defs.is_empty() {
+            if !defs.contains(&"SECRET_COUNT") && !defs.contains(&"OVERWRITE_COUNT") {
                 for name in ["entry", "start", "end", "update", "init", "finish", "wipe"] {
                     let f = func(&r, name);
-                    assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
-                    assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+                    assert_eq!(f.status, Status::Proved, "{} {defs:?} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {defs:?} {name}", cc.name);
                 }
             } else {
                 for name in ["entry", "update"] {
                     let status = &func(&r, name).status;
                     assert!(
                         matches!(status, Status::CtViolation(_)),
-                        "{} {name}: {status:?}",
+                        "{} {defs:?} {name}: {status:?}",
                         cc.name
                     );
                 }

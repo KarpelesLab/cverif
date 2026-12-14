@@ -212,9 +212,15 @@ pub struct Mark {
     /// `4j` to `4j + 3`), as the caller's memory shows them at the call (see
     /// [`Checker::public_words`]).
     pub public_words: u64,
+    // The next 64 words, tracked internally for large contexts (#74).
+    pub(crate) public_high: u64,
 }
 
 impl Mark {
+    fn public_mask(self) -> StoreMask {
+        (self.public_high as StoreMask) << PUBLIC_WORDS | self.public_words as StoreMask
+    }
+
     fn covers(self, o: Mark) -> bool {
         (self.value || !o.value) && (self.pointee || !o.pointee)
     }
@@ -307,12 +313,12 @@ pub(crate) fn add_need(slot: Option<&mut Need>, need: &Need) -> Option<Need> {
 impl Need {
     /// The words public behind parameter `i` (see [`Mark::public_words`]): all of them where
     /// memory is not secret.
-    fn public_words(&self, i: usize) -> u64 {
+    fn public_words(&self, i: usize) -> StoreMask {
         let mark = self.marks.get(i).copied().unwrap_or_default();
         if self.memory || !self.places.is_empty() || mark.pointee {
-            mark.public_words
+            mark.public_mask()
         } else {
-            u64::MAX
+            StoreMask::MAX
         }
     }
 
@@ -339,7 +345,8 @@ impl Need {
             let m = &mut self.marks[i];
             m.value |= n.value;
             m.pointee |= n.pointee;
-            m.public_words = public;
+            m.public_words = public as u64;
+            m.public_high = (public >> PUBLIC_WORDS) as u64;
         }
         self.memory = memory;
         self.places = places;
@@ -408,9 +415,9 @@ pub const PUBLIC_WORDS: u32 = 64;
 /// tracks, word by word: below this many bytes.
 pub const EXTENT_BYTES: u32 = 4 * PUBLIC_WORDS;
 
-// A nested buffer can start near byte 256 and continue beyond it (#74).
-// The public 64-bit mask stays conservative on overflow. Internally keep
-// an extra 64 words so a store there needn't taint the whole object.
+// A nested buffer and the count after it can both lie beyond byte 256
+// (#74). Track the same range for public words, possible secret stores,
+// and guaranteed writes. Keep the 64-bit public interfaces conservative.
 pub(crate) type StoreMask = u128;
 const STORE_BYTES: u32 = 4 * StoreMask::BITS;
 
@@ -423,10 +430,10 @@ const MAX_WRITTEN: usize = 4096;
 /// checked independently and assumes nothing about its parameters.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Writes {
-    pub direct: BTreeMap<usize, (u64, bool)>,
+    pub direct: BTreeMap<usize, (StoreMask, bool)>,
     /// (Parameter, byte offset that must give a non-null address) to
     /// a mask of words, relative to the parameter itself.
-    pub guarded: BTreeMap<(usize, u32), u64>,
+    pub guarded: BTreeMap<(usize, u32), StoreMask>,
 }
 
 impl Writes {
@@ -445,7 +452,7 @@ impl Writes {
     }
 }
 
-fn intersect_guards(words: &mut BTreeMap<(usize, u32), u64>, other: &BTreeMap<(usize, u32), u64>) {
+fn intersect_guards(words: &mut BTreeMap<(usize, u32), StoreMask>, other: &BTreeMap<(usize, u32), StoreMask>) {
     words.retain(|k, mask| {
         *mask &= other.get(k).copied().unwrap_or(0);
         *mask != 0
@@ -1270,7 +1277,7 @@ impl Spec {
         self.written
             .get(name)
             .and_then(|w| w.direct.get(&i))
-            .copied()
+            .map(|&(mask, nonnull)| (mask as u64, nonnull))
             .unwrap_or((0, false))
     }
 
@@ -1287,7 +1294,7 @@ impl Spec {
                 (
                     n.clone(),
                     Writes {
-                        direct: w.clone(),
+                        direct: w.iter().map(|(&i, &(m, z))| (i, (m.into(), z))).collect(),
                         guarded: BTreeMap::new(),
                     },
                 )
@@ -1462,6 +1469,7 @@ impl Spec {
             store_masks: BTreeMap::new(),
             written: Vec::new(),
             written_words: BTreeMap::new(),
+            written_masks: BTreeMap::new(),
             path_guards: BTreeMap::new(),
             guarded_words: None,
             assumed_written: BTreeSet::new(),
@@ -1546,9 +1554,9 @@ impl Spec {
             }
             // The caller may have written public fields in a secret
             // context or beside secrets at fixed addresses (#74).
-            if mark.public_words != 0 {
+            if mark.public_mask() != 0 {
                 for &l in &leaves {
-                    c.entry_public.insert(l, mark.public_words);
+                    c.entry_public.insert(l, mark.public_mask());
                 }
             }
             // The value of a slice includes the count, but only its
@@ -1991,10 +1999,11 @@ pub struct Checker {
     /// it to know which bytes of a local object a call gave a value to (see
     /// `verify::ct_hooks::local_secret_bytes`).
     pub written_words: BTreeMap<usize, (Option<u64>, bool)>,
+    pub(crate) written_masks: BTreeMap<usize, (Option<StoreMask>, bool)>,
     // The conditional writes on this path and their intersection over
     // all returning paths. None until the first return.
-    path_guards: BTreeMap<(usize, u32), u64>,
-    pub(crate) guarded_words: Option<BTreeMap<(usize, u32), u64>>,
+    path_guards: BTreeMap<(usize, u32), StoreMask>,
+    pub(crate) guarded_words: Option<BTreeMap<(usize, u32), StoreMask>>,
     /// Callees whose [`Checker::written_words`] the result took (see [`Spec::written_words`]):
     /// it rests on their checks saying so.
     pub assumed_written: BTreeSet<String>,
@@ -2054,7 +2063,7 @@ pub struct Checker {
     /// The words of memory at entry that all callers show to be public,
     /// by the symbol of the pointer parameter they follow (see
     /// [`Checker::public_words`]).
-    entry_public: HashMap<T, u64>,
+    entry_public: HashMap<T, StoreMask>,
     /// Places of memory that hold secrets in every snapshot from the first one on: (snapshot,
     /// address, size).  Secret values this function stored before a call, which the call
     /// leaves where they are (see [`Checker::keep_secret_stores`]).
@@ -3547,6 +3556,23 @@ impl Checker {
         regs: u64,
         facts: Option<Facts>,
     ) -> bool {
+        self.call_body_masks(ctx, at, callee, args, nparams, memory, public, places, regs, facts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_body_masks<M: Copy + Into<StoreMask>>(
+        &mut self,
+        ctx: &mut Ctx,
+        at: u32,
+        callee: &str,
+        args: &[T],
+        nparams: usize,
+        memory: bool,
+        public: &[M],
+        places: &BTreeSet<u32>,
+        regs: u64,
+        facts: Option<Facts>,
+    ) -> bool {
         let memory = memory || places.len() > PLACE_WORDS as usize;
         let places = if memory { BTreeSet::new() } else { places.clone() };
         let words = memory || !places.is_empty();
@@ -3569,14 +3595,16 @@ impl Checker {
                 continue;
             }
             let pointee = !declared.contains(&i) && self.points_secret(ctx, v);
+            let mask = if words || pointee {
+                public.get(i).copied().map(Into::into).unwrap_or(0)
+            } else {
+                0
+            };
             need.marks[i] = Mark {
                 value: !self.independent(ctx, v),
                 pointee,
-                public_words: if words || pointee {
-                    public.get(i).copied().unwrap_or(0)
-                } else {
-                    0
-                },
+                public_words: mask as u64,
+                public_high: (mask >> PUBLIC_WORDS) as u64,
             };
         }
         self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
@@ -3623,10 +3651,20 @@ impl Checker {
     /// keep their classification.  `v` itself must be public: a pointer
     /// whose value depends on the secrets would put the words elsewhere in the two runs.
     pub fn public_words(&mut self, ctx: &mut Ctx, v: T, n: u32, read: &mut dyn FnMut(&mut Ctx, T) -> T) -> u64 {
+        self.public_mask(ctx, v, n.min(EXTENT_BYTES), read) as u64
+    }
+
+    pub(crate) fn public_mask(
+        &mut self,
+        ctx: &mut Ctx,
+        v: T,
+        n: u32,
+        read: &mut dyn FnMut(&mut Ctx, T) -> T,
+    ) -> StoreMask {
         if n == 0 || self.mentions(ctx, v) {
             return 0;
         }
-        let words = n.div_ceil(4).min(PUBLIC_WORDS);
+        let words = n.div_ceil(4).min(StoreMask::BITS);
         // The places of `footprint` the path condition here keeps apart from all the words
         // (beyond those the addresses alone tell apart, see `Checker::apart`): asked once
         // for each run of places with the same symbolic address.
@@ -3667,7 +3705,7 @@ impl Checker {
                 apart.extend(members);
             }
         }
-        let mut mask = 0u64;
+        let mut mask: StoreMask = 0;
         for j in 0..words {
             let a = ctx.tm.add_const(v, 4 * j as u64);
             let w = read(ctx, a);
@@ -3710,7 +3748,7 @@ impl Checker {
             return false;
         };
         let k = k as u32 as i32 as i64;
-        k >= 0 && (k..k + size as i64).all(|b| b / 4 < PUBLIC_WORDS as i64 && mask & (1 << (b / 4)) != 0)
+        k >= 0 && (k..k + size as i64).all(|b| b / 4 < StoreMask::BITS as i64 && mask & (1 << (b / 4)) != 0)
     }
 
     /// May a callee find secrets in memory: every byte of memory is secret after a call that
@@ -3869,7 +3907,7 @@ impl Checker {
     pub fn wrote_callee(&mut self, ctx: &mut Ctx, callee: &str, args: &[T]) {
         for (i, &v) in args.iter().enumerate() {
             let w = self.writes_at(ctx, callee, i, v, true);
-            for (off, n) in word_runs_of(w) {
+            for (off, n) in store_runs(w) {
                 let a = ctx.tm.add_const(v, off as u64);
                 self.wrote(ctx, a, n);
             }
@@ -3884,10 +3922,10 @@ impl Checker {
     /// not null and the path condition (with what the function's callers show, see
     /// [`Checker::implied_here`]) does not show `v` is not.
     pub fn written_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T) -> u64 {
-        self.writes_at(ctx, callee, i, v, false)
+        self.writes_at(ctx, callee, i, v, false) as u64
     }
 
-    fn writes_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T, record: bool) -> u64 {
+    pub(crate) fn writes_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T, record: bool) -> StoreMask {
         if ctx.tm.width(v) != 32 {
             return 0;
         }
@@ -3895,7 +3933,7 @@ impl Checker {
         let Some(writes) = spec.written.get(callee) else {
             return 0;
         };
-        let (mask, nonnull) = spec.written_words(callee, i);
+        let (mask, nonnull) = writes.direct.get(&i).copied().unwrap_or_default();
         let mut known = if nonnull { 0 } else { mask };
         let direct = (nonnull && mask != 0).then_some((0, mask));
         let nested = writes
@@ -3917,7 +3955,7 @@ impl Checker {
                 let [(l, 1)] = terms[..] else { continue };
                 let Some(&p) = self.ptr_params.get(&l) else { continue };
                 let k = k as u32;
-                if k < EXTENT_BYTES && k.is_multiple_of(4) && (w << (k / 4)) != 0 {
+                if k < STORE_BYTES && k.is_multiple_of(4) && (w << (k / 4)) != 0 {
                     *self.path_guards.entry((p, k.wrapping_add(off))).or_default() |= w << (k / 4);
                 }
             }
@@ -3979,14 +4017,14 @@ impl Checker {
             Some(previous) => intersect_guards(previous, &self.path_guards),
             None => self.guarded_words = Some(self.path_guards.clone()),
         }
-        let mut bytes: BTreeMap<usize, [bool; EXTENT_BYTES as usize]> = BTreeMap::new();
+        let mut bytes: BTreeMap<usize, [bool; STORE_BYTES as usize]> = BTreeMap::new();
         for &(a, n) in &self.written {
             let (terms, k) = ctx.tm.linear(a);
             let [(l, 1)] = terms[..] else { continue };
             let Some(&i) = self.ptr_params.get(&l) else { continue };
             let k = k as u32 as i32 as i64;
-            let b = bytes.entry(i).or_insert([false; EXTENT_BYTES as usize]);
-            for o in k.max(0)..(k + n as i64).min(EXTENT_BYTES as i64) {
+            let b = bytes.entry(i).or_insert([false; STORE_BYTES as usize]);
+            for o in k.max(0)..(k + n as i64).min(STORE_BYTES as i64) {
                 b[o as usize] = true;
             }
         }
@@ -4005,17 +4043,18 @@ impl Checker {
                 let eq = ctx.tm.eq(l, zero);
                 ctx.tm.is_true(eq) || ctx.implied_briefly(eq)
             });
-            let e = self.written_words.entry(i).or_insert((None, false));
+            let e = self.written_masks.entry(i).or_insert((None, false));
             if null {
                 e.1 = true;
-                continue;
+            } else {
+                let here = bytes.get(&i).map_or(0, |b| {
+                    (0..StoreMask::BITS as usize)
+                        .filter(|&j| b[4 * j..4 * j + 4].iter().all(|&x| x))
+                        .fold(0 as StoreMask, |m, j| m | (1 << j))
+                });
+                e.0 = Some(e.0.map_or(here, |w| w & here));
             }
-            let here = bytes.get(&i).map_or(0u64, |b| {
-                (0..PUBLIC_WORDS as usize)
-                    .filter(|&j| b[4 * j..4 * j + 4].iter().all(|&x| x))
-                    .fold(0u64, |m, j| m | (1 << j))
-            });
-            e.0 = Some(e.0.map_or(here, |w| w & here));
+            self.written_words.insert(i, (e.0.map(|m| m as u64), e.1));
         }
     }
 
@@ -4504,7 +4543,7 @@ impl Checker {
             for &(t, c) in &terms {
                 if c == 1
                     && self.invariant(ctx, t)
-                    && let Some((lo, hi)) = enclose(ctx, a, t, size, EXTENT_BYTES as u64)
+                    && let Some((lo, hi)) = enclose(ctx, a, t, size, STORE_BYTES as u64)
                 {
                     let b = ctx.tm.add_const(t, lo);
                     self.footprint.push((epoch, b, (hi - lo) as u32));
@@ -4729,7 +4768,7 @@ impl Checker {
             for &(t, c) in &terms {
                 if c == 1
                     && self.invariant(ctx, t)
-                    && let Some((lo, hi)) = enclose(ctx, a, t, size, EXTENT_BYTES as u64)
+                    && let Some((lo, hi)) = enclose(ctx, a, t, size, STORE_BYTES as u64)
                 {
                     return Some((ctx.tm.add_const(t, lo), (hi - lo) as u32));
                 }
@@ -5046,7 +5085,7 @@ pub struct Outcome {
     /// [`Checker::written_words`]), by position, and whether only for an argument that is
     /// not null.
     pub written: Vec<(usize, u64, bool)>,
-    pub(crate) guarded_words: BTreeMap<(usize, u32), u64>,
+    pub(crate) writes: Writes,
     /// Callees whose written words the result took (see [`Checker::assumed_written`]).
     pub assumed_written: Vec<String>,
     /// Callees whose written words would make bytes of a local object public (see

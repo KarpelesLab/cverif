@@ -346,7 +346,7 @@ pub(super) fn ct_event(
                     .and_then(|t| job.prog.size_of(t))
                     .filter(|_| ctx.tm.width(v) == 32)
                     .unwrap_or(0);
-                public.push(ct.public_words(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
+                public.push(ct.public_mask(ctx, v, n, &mut |ctx, a| m.peek32(ctx, job.image, a)));
             }
         }
         // (Whether a register that carries none of the callee's parameters holds a secret
@@ -390,7 +390,7 @@ pub(super) fn ct_event(
             None => Vec::new(),
         };
         let facts = call_facts(ctx, ct, ev, &vals, &pointers);
-        if !ct.call_body_facts(
+        if !ct.call_body_masks(
             ctx,
             m.at,
             name,
@@ -561,10 +561,10 @@ pub(super) fn ct_event(
         }
     }
     // (By argument: the words behind it the callee writes on every path that returns.)
-    let written: Vec<u64> = (0..vals.len())
+    let written: Vec<crate::ct::StoreMask> = (0..vals.len())
         .map(|i| {
             if body.is_some() {
-                ct.written_at(ctx, name, i, vals[i])
+                ct.writes_at(ctx, name, i, vals[i], false)
             } else {
                 0
             }
@@ -677,13 +677,13 @@ pub(super) fn ct_event(
                 }
                 let w = if behind.contains(&i) {
                     match spec.store_mask(name, i) {
-                        Some(e) => w & !(e as u64),
+                        Some(e) => w & !e,
                         None => 0,
                     }
                 } else {
                     w
                 };
-                for (off, n) in crate::ct::word_runs_of(w) {
+                for (off, n) in crate::ct::store_runs(w) {
                     fresh.push((ctx.tm.add_const(vals[i], off as u64), n));
                 }
             }
@@ -787,7 +787,7 @@ fn local_secret_bytes(
     behind: &[usize],
     pointees: &[bool],
     extents: &[(usize, Option<crate::ct::StoreMask>, bool)],
-    written: &[u64],
+    written: &[crate::ct::StoreMask],
 ) -> Option<BTreeSet<u32>> {
     if obj.dynamic.is_some() {
         return None;
@@ -826,7 +826,7 @@ fn local_secret_bytes(
             continue;
         }
         let Ok(Some(k)) = offset(ctx, i) else { continue };
-        for (off, n) in crate::ct::word_runs_of(w) {
+        for (off, n) in crate::ct::store_runs(w) {
             given.extend((0..n).map(|b| k.wrapping_add(off + b)));
         }
     }
@@ -957,7 +957,14 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         written: (c.written_words.iter())
             .filter_map(|(&i, &(w, nonnull))| w.filter(|&w| w != 0).map(|w| (i, w, nonnull)))
             .collect(),
-        guarded_words: c.guarded_words.clone().unwrap_or_default(),
+        writes: crate::ct::Writes {
+            direct: c
+                .written_masks
+                .iter()
+                .filter_map(|(&i, &(w, z))| w.filter(|&w| w != 0).map(|w| (i, (w, z))))
+                .collect(),
+            guarded: c.guarded_words.clone().unwrap_or_default(),
+        },
         assumed_written: c.assumed_written.iter().cloned().collect(),
         wants_written: c.wants_written.iter().cloned().collect(),
         fatal: c.fatal.iter().cloned().collect(),
@@ -1246,8 +1253,7 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
         || check.dirty
         || !check.dirty_params.is_empty()
         || !check.fixed_stores.is_empty()
-        || check.written != c.written
-        || check.guarded_words != c.guarded_words
+        || check.writes != c.writes
         || (c.public_return && !check.public_return)
         || check.fatal.iter().any(|n| !c.fatal.contains(n))
         || check.assumed_public.iter().any(|n| !c.assumed_public.contains(n))
@@ -1783,10 +1789,7 @@ pub(super) fn ct_auto(
             match o.report.constant_time.as_ref() {
                 None => {}
                 Some(c) if c.claim == "proved" && !no_wr.contains(n) => {
-                    let w = crate::ct::Writes {
-                        direct: c.written.iter().map(|&(i, m, z)| (i, (m, z))).collect(),
-                        guarded: c.guarded_words.clone(),
-                    };
+                    let w = c.writes.clone();
                     match more_wr.get_mut(n) {
                         None => {
                             more_wr.insert(n.to_string(), w);
