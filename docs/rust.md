@@ -346,12 +346,17 @@ requirements.
   and shifts likewise require proof when enabled. Panic paths and unwinding
   remain unsupported.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
-  `to_le`, `to_be`, bit counts, `reverse_bits`, signed absolute values,
+  `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
   The target is little-endian. Checked and overflowing integer operations
   can produce local `Option` and tuple values. An `unwrap()` requires proof
   that the value is present. The argument to `unwrap_or` is evaluated even
   when the value is present.
+- Integers, including local `i128` and `u128`, and both floating types
+  support `to_le_bytes`, `to_be_bytes`, `to_ne_bytes` and the corresponding
+  `from_*` functions. For example, `u32::from_be_bytes(*packet)` reads a
+  `&[u8; 4]` in big-endian order. Float conversions preserve every bit,
+  including NaN payloads.
 - `f32` and `f64` support arithmetic, comparisons, conversions, bit
   reinterpretation and classification methods. Rust float-to-integer casts
   saturate and map NaN to zero. Floating-point calculations share the

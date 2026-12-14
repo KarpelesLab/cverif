@@ -563,6 +563,10 @@ impl<'a> Parser<'_, 'a> {
                 return self.pointer_transfer(a, elem, name, args, depth);
             }
         }
+        if self.byte_number(ty) && matches!(name, "to_le_bytes" | "to_be_bytes" | "to_ne_bytes") {
+            args.done()?;
+            return self.encode_bytes(a, name == "to_be_bytes");
+        }
         if float(ty) && name == "clamp" {
             let lo = self.parse_expr(&mut args, 1, depth + 1)?;
             let lo = self.resolve(lo, ty)?;
@@ -918,19 +922,26 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => {
                 let name = c.ident()?;
-                if let Some(ty) = self.names.types.wide_type(name)
+                if let Some(ty) = primitive(name).or_else(|| self.names.types.wide_type(name))
                     && c.eat("::")
                 {
-                    return self.wide_item(loc, ty, c.next()?);
-                }
-                if primitive(name).is_some() && c.eat("::") {
-                    if name == "char" {
+                    if self.byte_number(ty)
+                        && let Some(value) = self.byte_item(ty, c, depth)?
+                    {
+                        return Ok(value);
+                    }
+                    if self.names.types.is_wide(ty) {
+                        return self.wide_item(loc, ty, c.next()?);
+                    }
+                    if ty == RUST_CHAR {
                         return self.char_item(loc, c, depth);
                     }
-                    if let Some(ty) = primitive(name).filter(|&t| float(t)) {
+                    if float(ty) {
                         return self.float_item(loc, ty, c, depth);
                     }
-                    let ty = primitive(name).filter(|&t| integer(t)).ok_or("unknown Rust path")?;
+                    if !integer(ty) {
+                        return Err("unknown Rust path".into());
+                    }
                     let w = self.prog.bits(ty);
                     let n = match c.next()? {
                         "MAX" => u64::MAX >> (64 - w + u8::from(self.prog.is_signed(ty))),

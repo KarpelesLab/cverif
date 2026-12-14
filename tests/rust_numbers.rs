@@ -1280,3 +1280,73 @@ fn invalid_clamp_bounds_are_never_discarded() {
         );
     }
 }
+
+#[test]
+fn rustc_numeric_bytes() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn read_le(a:&[u8;4])->u32{u32::from_le_bytes(*a)}
+        #[unsafe(no_mangle)] pub fn read_be(a:&[u8;8])->i64{i64::from_be_bytes(*a)}
+        #[unsafe(no_mangle)] pub fn read_ne(a:&[u8;2])->i16{i16::from_ne_bytes(*a)}
+        #[unsafe(no_mangle)] pub fn write_le(a:&mut [u8;4],v:i32){*a=v.to_le_bytes()}
+        #[unsafe(no_mangle)] pub fn write_be(a:&mut [u8;8],v:f64){*a=v.to_be_bytes()}
+        #[unsafe(no_mangle)] pub fn write_ne(a:&mut [u8;2],v:u16){*a=u16::to_ne_bytes(v)}
+        #[unsafe(no_mangle)] pub fn literal(a:u8)->u32{u32::from_be_bytes([1,2,3,a])}
+        #[unsafe(no_mangle)] pub fn lit()->u32{u32::from_le_bytes([0x34,0x56,0x78,0x9a])}
+        #[unsafe(no_mangle)] pub fn repeated()->u32{u32::from_be_bytes([0x7e;4])}
+        #[unsafe(no_mangle)] pub fn narrow(a:i8)->u8{a.to_le_bytes()[0]}
+        #[unsafe(no_mangle)] pub fn index(a:isize,i:usize)->u8{a.to_be_bytes()[i&3]}
+        #[unsafe(no_mangle)] pub fn rotate(a:u32)->i32{let v=a.to_le_bytes(); i32::from_be_bytes([v[2],v[3],v[0],v[1]])}
+        #[unsafe(no_mangle)] pub fn edit(a:u64,b:u8)->i64{let mut v=a.to_be_bytes(); v[1]=b; i64::from_le_bytes(v)}
+        #[unsafe(no_mangle)] pub fn float(a:f32)->u32{u32::from_le_bytes(a.to_be_bytes())}
+        #[unsafe(no_mangle)] pub fn double(a:u64)->f64{f64::from_ne_bytes(a.to_be_bytes())}
+        #[unsafe(no_mangle)] pub fn f32load(a:&[u8;4])->f32{f32::from_be_bytes(*a)}
+        #[unsafe(no_mangle)] pub fn high(a:u64,b:u64)->u8{let v=(a as u128) << 64 | b as u128; v.to_be_bytes()[6]}
+        #[unsafe(no_mangle)] pub fn wide_read(a:&[u8;16])->i64{(i128::from_be_bytes(*a)>>64) as i64}
+        #[unsafe(no_mangle)] pub fn wide_flip(a:u64,b:u64)->u64{let v=(a as i128) << 64 | b as i128; u128::from_ne_bytes(v.to_be_bytes()) as u64}
+        #[unsafe(no_mangle)] pub fn twice(mut a:u32)->u32{let v={a=a.wrapping_add(1);a}.to_be_bytes(); u32::from_le_bytes(v)^a}
+        #[unsafe(no_mangle)] pub fn borrow(a:u16)->u8 {let v=&a.to_be_bytes(); v[1]}
+        #[unsafe(no_mangle)] pub fn order(a:u32)->u32 {u32::from_be(a)}
+        #[unsafe(no_mangle)] pub fn order_signed(a:i16)->i16 {i16::from_le(a)}
+        #[unsafe(no_mangle)] pub fn string()->u32 {u32::from_be_bytes(*b"ABCD")}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("numeric-bytes", src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, src), src);
+        for (name, old, replacement) in [
+            ("read_le", "u32::from_le_bytes(*a)", "u32::from_be_bytes(*a)"),
+            ("read_be", "i64::from_be_bytes(*a)", "i64::from_ne_bytes(*a)"),
+            ("write_be", "*a=v.to_be_bytes()", "*a=v.to_le_bytes()"),
+            ("rotate", "v[2],v[3]", "v[3],v[2]"),
+            ("edit", "v[1]=b", "v[4]=b"),
+            ("double", "f64::from_ne_bytes", "f64::from_be_bytes"),
+            ("high", "v.to_be_bytes()[6]", "v.to_be_bytes()[10]"),
+            ("wide_read", "i128::from_be_bytes", "i128::from_le_bytes"),
+        ] {
+            let p = cverif::rust::parse_text("bytes.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn numeric_byte_arrays_require_the_exact_type() {
+    for invalid in [
+        "u32::from_le_bytes([1, 2, 3])",
+        "u32::from_ne_bytes([0i8; 4])",
+        "u32::from_be_bytes(&[0u8; 4])",
+        "u32::from_le_bytes([0; 4], [1; 4])",
+        "u32::from_be_bytes(a.to_be_bytes(0))",
+        "u32::from_be_bytes(true.to_be_bytes())",
+        "u32::from_be_bytes(f64::to_be_bytes(0.0))",
+    ] {
+        let src = format!("#[no_mangle] pub fn f(a:u32)->u32{{{invalid}}}");
+        let p = cverif::rust::parse_text("bytes.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{invalid}");
+    }
+}

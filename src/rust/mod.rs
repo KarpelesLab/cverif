@@ -7,6 +7,7 @@ mod associated;
 mod atomic;
 mod block_expr;
 mod bounds;
+mod bytes;
 mod callback;
 mod cfg;
 pub(crate) mod character;
