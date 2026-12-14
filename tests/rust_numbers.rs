@@ -1349,6 +1349,76 @@ fn rustc_numeric_bytes() {
 }
 
 #[test]
+fn rustc_numeric_transmutes_preserve_every_bit() {
+    let source = r#"#![no_std]
+        use core::mem::{transmute as bits,transmute_copy};
+        type Pair = [u16;2];
+        #[unsafe(no_mangle)] pub fn integer(x:f32)->u32 { unsafe { bits(x) } }
+        #[unsafe(no_mangle)] pub fn float(x:u64)->f64 { unsafe { bits::<_,f64>(x) } }
+        #[unsafe(no_mangle)] pub fn byte(x:u32)->u8 {
+            let b:[u8;4] = unsafe { bits::<u32,_>(x) };
+            b[2]
+        }
+        #[unsafe(no_mangle)] pub fn half(x:[u8;4])->u16 {
+            let p:Pair = unsafe { core::mem::transmute(x) };
+            p[0]
+        }
+        #[unsafe(no_mangle)] pub fn packed(a:u16,b:u16)->u32 { unsafe { bits::<Pair,u32>([a,b]) } }
+        #[unsafe(no_mangle)] pub fn copied(x:&[u8;4])->u32 { unsafe { transmute_copy(x) } }
+        #[unsafe(no_mangle)] pub fn high(x:[u8;16])->u64 {
+            let word:u128 = unsafe { bits(x) };
+            (word >> 64) as u64
+        }
+        #[unsafe(no_mangle)] pub fn roundtrip(x:u32)->u32 {
+            let v:f32 = unsafe { transmute_copy::<u32,_>(&x) };
+            v.to_bits()
+        }
+        #[unsafe(no_mangle)] pub fn once(mut x:u32)->u32 {
+            let v:f32 = unsafe { x=x.wrapping_add(2); bits(x) };
+            v.to_bits().rotate_left(3)
+        }
+    "#;
+    let Some(image) = compile("transmute", source, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, source), source);
+    let wrong = source
+        .replace("b[2]", "b[3]")
+        .replace("p[0]", "p[1]")
+        .replace("[a,b]", "[b,a]")
+        .replace("word >> 64", "word >> 32")
+        .replace("v.to_bits()", "v.abs().to_bits()");
+    let report = check(&image, &wrong);
+    for name in ["byte", "half", "packed", "high", "roundtrip", "once"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn numeric_transmutes_reject_invalid_layouts_and_unresolved_paths() {
+    for body in [
+        "core::mem::transmute::<u8,bool>(x as u8) as u32",
+        "core::mem::transmute::<u32,char>(x) as u32",
+        "core::mem::transmute::<u32,*const u32>(x) as u32",
+        "core::mem::transmute::<u32,[bool;4]>(x)[0] as u32",
+        "core::mem::transmute::<u32,u64>(x) as u32",
+        "core::mem::transmute_copy::<u32,u8>(&x) as u32",
+        "core::mem::transmute_copy::<u32,u64>(&x) as u32",
+        "core::mem::transmute_copy(x)",
+        "core::mem::transmute(&x)",
+        "external::core::mem::transmute(x)",
+    ] {
+        let src = format!("#[no_mangle] fn f(x:u32)->u32 {{ unsafe {{ {body} }} }}");
+        let p = cverif::rust::parse_text("bits.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{body}");
+    }
+    let src = "mod core {} #[no_mangle] fn f(x:u32)->f32 { unsafe {core::mem::transmute(x)} }";
+    let p = cverif::rust::parse_text("bits.rs", src).unwrap();
+    assert!(p.funcs[0].unsupported.is_some());
+}
+
+#[test]
 fn numeric_byte_arrays_require_the_exact_type() {
     for invalid in [
         "u32::from_le_bytes([1, 2, 3])",

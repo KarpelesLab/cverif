@@ -318,6 +318,8 @@ impl Names {
                             | "mem::size_of_val"
                             | "mem::align_of"
                             | "mem::align_of_val"
+                            | "mem::transmute"
+                            | "mem::transmute_copy"
                             | "mem::swap"
                             | "mem::replace"
                             | "slice::from_raw_parts"

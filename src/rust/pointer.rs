@@ -265,14 +265,20 @@ impl<'a> Parser<'_, 'a> {
 
     /// The ordinary resolver has already followed imports and checked for
     /// source definitions. Keep the standard-library assumption explicit.
-    pub(super) fn core_memory_call(
-        &mut self,
-        path: &str,
-        expected: Option<TypeId>,
-        mut args: Cursor<'a>,
-        depth: usize,
-    ) -> Result<Expr> {
+    pub(super) fn core_memory_call(&mut self, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.core_paths = true;
+        if matches!(path, "mem::transmute" | "mem::transmute_copy") {
+            return self.transmute_call(c, path == "mem::transmute_copy", depth);
+        }
+        let expected = if c.eat("<") {
+            let ty = c.ty(self.prog, &self.names, self.module)?;
+            c.eat(",");
+            c.expect(">")?;
+            Some(ty)
+        } else {
+            None
+        };
+        let mut args = c.group("(")?;
         if matches!(path, "mem::size_of" | "mem::align_of") {
             args.done()?;
             let ty = expected.ok_or("expected an explicit Rust type for layout query")?;

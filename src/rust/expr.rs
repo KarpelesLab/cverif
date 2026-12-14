@@ -13,11 +13,12 @@ pub(super) const INFER_RESULT: TypeId = TypeId::MAX - 3;
 pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
 pub(super) const NEVER: TypeId = TypeId::MAX - 5;
 pub(super) const INFER_ARRAY: TypeId = TypeId::MAX - 6;
+pub(super) const INFER_TRANSMUTE: TypeId = TypeId::MAX - 7;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
         ty,
-        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER | INFER_ARRAY
+        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER | INFER_ARRAY | INFER_TRANSMUTE
     )
 }
 
@@ -153,6 +154,18 @@ impl<'a> Parser<'_, 'a> {
                 _ => return Err("unsupported Rust diverging expression".into()),
             };
             return Ok(x);
+        }
+        if x.ty == INFER_TRANSMUTE {
+            return match x.kind {
+                EK::Cast(value) => self.transmute_value(*value, ty),
+                EK::Comma(prefix, value) => Ok(block_expr::sequence(*prefix, self.resolve(*value, ty)?)),
+                EK::Cond(test, a, b) => {
+                    let a = self.resolve(*a, ty)?;
+                    let b = self.resolve(*b, ty)?;
+                    Ok(expr(x.loc, ty, EK::Cond(test, Box::new(a), Box::new(b))))
+                }
+                _ => Err("unsupported inferred Rust transmute".into()),
+            };
         }
         if x.ty == INFER_TUPLE && types::is_tuple(self.prog, ty) {
             x.ty = ty;
@@ -522,7 +535,7 @@ impl<'a> Parser<'_, 'a> {
         self.call(loc, id, self.prog.funcs[id as usize].ty.clone(), args)
     }
 
-    fn load_pointee(&mut self, loc: Loc, ty: TypeId, ptr: Expr) -> Expr {
+    pub(super) fn load_pointee(&mut self, loc: Loc, ty: TypeId, ptr: Expr) -> Expr {
         // Rust raw memory has no C effective-type restriction. The program
         // may follow this body from another unit.
         self.prog.strict_aliasing_off = true;
@@ -1163,11 +1176,7 @@ impl<'a> Parser<'_, 'a> {
                             if !self.functions.contains_key(&path)
                                 && let Some(item) = self.names.core_memory_path(&path)
                             {
-                                c.expect("<")?;
-                                let ty = c.ty(self.prog, &self.names, self.module)?;
-                                c.eat(",");
-                                c.expect(">")?;
-                                return self.core_memory_call(item, Some(ty), c.group("(")?, depth);
+                                return self.core_memory_call(item, c, depth);
                             }
                             return Err(format!("unknown generic function '{name}'"));
                         }
@@ -1233,7 +1242,7 @@ impl<'a> Parser<'_, 'a> {
                 if !self.functions.contains_key(&path)
                     && let Some(item) = self.names.core_memory_path(&path)
                 {
-                    return self.core_memory_call(item, None, c.group("(")?, depth);
+                    return self.core_memory_call(item, c, depth);
                 }
                 if c.peek() != "(" {
                     return self.function_item(loc, &path);

@@ -756,6 +756,11 @@ requirements.
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.
   Size and alignment queries require known layouts.
+  `core::mem::transmute` and `transmute_copy` can reinterpret equal-sized
+  integers, floats and fixed numeric arrays. The destination type can
+  come from the call, a type annotation or a return type. Both layouts
+  must have no padding and accept every bit pattern. Pointers, booleans,
+  characters and conversions that change the size remain unsupported.
 - The verifier recognizes `AtomicBool` and integer atomics from
   `core::sync::atomic` through borrows and in statics initialized by
   `new`. An atomic static can change even without `static mut`.
