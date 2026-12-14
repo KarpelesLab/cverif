@@ -1521,10 +1521,7 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
             } else if weakest == 2 && o.claim == "proved" {
                 o.claim = "bounded";
                 if f.status == Status::Proved {
-                    f.status = Status::Bounded(format!(
-                        "equivalence proved; constant time provided {} is",
-                        open.join(", ")
-                    ));
+                    f.status = Status::Bounded("equivalence proved, timing depends on bounded callees".into());
                 }
                 changed = true;
             } else if weakest == 3 && matches!(o.claim, "proved" | "bounded") {

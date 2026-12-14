@@ -1212,7 +1212,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
                 .map(|c| format!("{}: {}", c.0, c.1))
                 .collect();
             if !open.is_empty() {
-                line.push_str(&format!(", provided {} is", open.join(", ")));
+                line.push_str(&format!(", depends on {}", open.join(", ")));
             }
             line.push(']');
         }
