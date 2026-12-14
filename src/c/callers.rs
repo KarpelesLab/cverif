@@ -92,6 +92,11 @@ pub struct Callers {
     /// any, otherwise).  (A global symbol of the image at its address does not count: code
     /// that is not the source's may call it, which is not one of these functions.)
     pub called_directly: Vec<bool>,
+    /// Eligible for the pointer facts recorded at checked direct calls. The
+    /// source never takes the address or marks a hidden entry, and assembly
+    /// and unread bodies do not name the function. Unlike `called_directly`,
+    /// this does not rule out other callers outside the checked code.
+    pub(crate) direct_in_read: Vec<bool>,
     /// A `private` function none of whose calls uses the result: every call is an
     /// expression statement.  The compiler need not compute the result at all (clang
     /// removes it), so it is not compared, and the binary's callers are verified with an
@@ -613,6 +618,19 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // them, and none can be entered from outside the unit or from what was read.
     // (Taken by the source, or entered from code it does not show: see `called_directly`.)
     let by_source = scan.taken.clone();
+    // Unrelated skipped functions need not erase the facts of checked
+    // calls (#74). Keep the restriction for symbols a skipped body or
+    // assembly names. Split assembler words as in parse::unread_names,
+    // including the parts of names such as foo.isra.0 and .text.foo.
+    let assembly: HashSet<&str> = prog
+        .funcs
+        .iter()
+        .filter_map(|f| f.asm.as_deref())
+        .chain(prog.funcs.iter().flat_map(|f| f.asm_blocks.iter().map(|b| &*b.text)))
+        .chain(prog.file_asm.iter().map(|(_, text)| text.as_str()))
+        .flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')))
+        .filter(|word| !word.is_empty())
+        .collect();
     for (i, t) in scan.taken.iter_mut().enumerate() {
         *t |= exported.get(i).copied().unwrap_or(false);
     }
@@ -843,6 +861,12 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             .collect(),
         private: eligible,
         callers,
+        direct_in_read: prog
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| !by_source[i] && !prog.unread_names.contains(&f.name) && !assembly.contains(&*f.name))
+            .collect(),
         called_directly: (0..n)
             .map(|i| {
                 !by_source[i]

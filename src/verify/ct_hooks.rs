@@ -1325,10 +1325,8 @@ fn body_of(prog: &Program, env: &CEnv, name: &str) -> Option<u32> {
 
 /// Whether function `n`, given secrets, is checked assuming what the calls that give them
 /// show of its arguments (see `ct::Need::facts`): it is not marked (a marked function is
-/// checked for any caller), its address is never taken and no function the front end could
-/// not read may call it (`c::callers::Callers::called_directly`: whatever such a call
-/// passes is not known), and its name is that of one function (needs and checks are by
-/// name).
+/// checked for any caller), its uses in the source are direct calls, no assembly or
+/// skipped body names it, and its name is unique (needs and checks are by name).
 ///
 /// Soundness.  The facts are those every call that gave the function secrets showed (see
 /// `ct::Need::union`): one that showed nothing leaves none.  Its results (what it writes,
@@ -1338,8 +1336,10 @@ fn body_of(prog: &Program, env: &CEnv, name: &str) -> Option<u32> {
 /// then the same whatever its check assumed.  A call from a function that is not checked
 /// here is one that gives it nothing secret in any run of a marked function (a function
 /// given secrets in such a run is checked, its calls recorded), or one no such run makes:
-/// either way it bears on no claim.  Calls of the binary that are not the source's give it
-/// no facts (`ct::Checker::call_regs`).
+/// either way it bears on no claim. This includes callers the front end could not read:
+/// their bodies cannot supply a checked call that relies on this result. Therefore an
+/// unrelated unread body need not erase the facts of all external helpers (#74). Calls
+/// of the binary that are not the source's give it no facts (`ct::Checker::call_regs`).
 fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> bool {
     if spec.is_ct(n) {
         return false;
@@ -1353,7 +1353,7 @@ fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> b
     let c = &env.callers;
     (prog.funcs.iter().enumerate())
         .filter(|(_, f)| *f.name == *n)
-        .all(|(i, _)| c.called_directly.get(i).copied().unwrap_or(false))
+        .all(|(i, _)| c.direct_in_read.get(i).copied().unwrap_or(false))
 }
 
 /// Functions with code in the image that constant-time functions give secrets to are checked
@@ -1433,7 +1433,7 @@ pub(super) fn ct_auto(
         let checked = |n: &str| (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some());
         // The facts each function is to be checked assuming (see `ct::Need::facts`): what
         // every call that gives it secrets in the latest checks shows, for a function only
-        // direct calls of the source enter (see `facts_apply`); none otherwise.  Unlike the secrets, these are not kept
+        // checked direct calls enter (see `facts_apply`), none otherwise. These facts are not kept
         // from one round to the next: a caller checked again may show more of its arguments
         // (once its own check assumes facts of its parameters), or less.  Either way the
         // function is checked again (and the results that took its last check in turn, as

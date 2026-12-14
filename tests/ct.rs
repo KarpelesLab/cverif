@@ -1796,6 +1796,24 @@ fn facts(cc: Cc) {
     assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
 }
 
+/// Assembly referring to the helper prevents assuming that all calls to it
+/// have the known non-null argument. Other helpers still get their own facts.
+#[test]
+fn facts_assembly_reference() {
+    let src = root().join("tests/corpus/ct_facts.c");
+    let defs = ["ASM_REFERENCE"];
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile_with(&src, "cortex-m3", "-Os", &defs).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &defs, options());
+        let f = func(&r, "ct_final");
+        assert!(matches!(f.status, Status::CtViolation(_)), "{} {:?}", cc.name, f.status);
+        assert_eq!(func(&r, "ct_final_direct").status, Status::Proved, "{}", cc.name);
+    }
+}
+
 #[test]
 fn facts_gcc() {
     facts(GCC);

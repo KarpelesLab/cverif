@@ -339,9 +339,12 @@ parameter, as the function's own store there).  A helper's check also records th
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
 returns without writing for a null pointer, only for an argument the path condition shows is
-not null).  A helper whose address is never taken, that is not marked itself and that no
-function cverif could not read may call is checked assuming what every call that gives it
-secrets shows of its pointer arguments: that none of a run of addresses from each is 0.  A call passing the address of a
+not null).  For an unmarked helper called only directly in the source cverif read, each
+checked call that gives it secrets contributes what it can show about its pointer arguments.
+The helper assumes only what all such calls show. If the helper is named in a body cverif
+skipped or in assembly text, cverif discards these facts. An unrelated skipped body leaves
+them intact. Each fact says that none of a run of addresses from a pointer argument is 0.
+A call passing the address of a
 local object (plus a constant) shows it for the object's bytes, one passing a nonzero constant
 for every address that does not wrap round to 0, one passing a value the path shows is not 0
 for that address, and one passing a parameter of a helper checked assuming such a run passes

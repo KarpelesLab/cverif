@@ -213,3 +213,14 @@ CT void leak_final_mixed(ctx_t *c, uint8_t *out, const uint8_t *SECRET key)
 {
     h_final_m(c, out, key);
 }
+
+/* A body with no C semantics elsewhere in the program does not call the
+ * helpers above. It must not erase the facts of their checked callers. */
+__attribute__((naked)) void unrelated_assembly(void)
+{
+#ifdef ASM_REFERENCE
+    __asm__("bx lr\n.balign 4\n.word h_final");
+#else
+    __asm__("bx lr");
+#endif
+}
