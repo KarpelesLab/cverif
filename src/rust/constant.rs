@@ -61,14 +61,48 @@ pub(super) fn fold(p: &Program, e: &Expr) -> Option<u64> {
     Some(narrow(p, e.ty, n))
 }
 
-pub(super) fn evaluate<'a>(
+// Assert macros go through normal macro and path resolution. Only accept
+// calls to the internal assertion primitive, and require the actual
+// condition to hold at compile time. Never drop an unevaluated initializer.
+fn check_unit(prog: &Program, value: &Expr) -> Result<()> {
+    if value.ty == VOID {
+        match &value.kind {
+            EK::Const(0) => return Ok(()),
+            EK::Comma(a, b) => {
+                check_unit(prog, a)?;
+                return check_unit(prog, b);
+            }
+            EK::Cond(c, a, b) => {
+                let test = fold(prog, c).ok_or("unresolved Rust constant condition")?;
+                return check_unit(prog, if test != 0 { a } else { b });
+            }
+            EK::Call(callee, args) => {
+                if let EK::Addr(target) = &callee.kind
+                    && let EK::Func(id) = target.kind
+                    && &*prog.funcs[id as usize].name == "__builtin_rust.assert"
+                    && let [test] = args.as_slice()
+                {
+                    return match fold(prog, test) {
+                        Some(1) => Ok(()),
+                        Some(_) => Err("Rust constant assertion failed".into()),
+                        None => Err("unresolved Rust constant assertion".into()),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unsupported Rust unit constant".into())
+}
+
+fn evaluated<'a>(
     prog: &mut Program,
     names: &Names,
     module: &'a str,
     ty: TypeId,
     src: &mut Cursor<'a>,
-) -> Result<u64> {
-    if !prog.is_integer(ty) && ty != BOOL {
+) -> Result<(u64, bool)> {
+    if !prog.is_integer(ty) && !matches!(ty, BOOL | VOID) {
         return Err("expected integer constant".into());
     }
     let mut parser = Parser {
@@ -89,21 +123,52 @@ pub(super) fn evaluate<'a>(
         prog,
     };
     let expr = parser.value(src, Some(ty))?;
-    fold(prog, &expr).ok_or_else(|| "unsupported Rust constant expression".into())
+    let n = if ty == VOID {
+        check_unit(parser.prog, &expr)?;
+        0
+    } else {
+        fold(parser.prog, &expr).ok_or("unsupported Rust constant expression")?
+    };
+    Ok((n, parser.core_paths))
+}
+
+pub(super) fn evaluate<'a>(
+    prog: &mut Program,
+    names: &Names,
+    module: &'a str,
+    ty: TypeId,
+    src: &mut Cursor<'a>,
+) -> Result<u64> {
+    evaluated(prog, names, module, ty, src).map(|(n, _)| n)
+}
+
+fn read_definition<'a>(
+    prog: &mut Program,
+    names: &Names,
+    module: &'a str,
+    mut src: Cursor<'a>,
+    anonymous: bool,
+) -> Result<((TypeId, u64), bool)> {
+    src.expect(":")?;
+    let ty = if anonymous && src.peek() == "(" {
+        src.group("(")?.done()?;
+        VOID
+    } else {
+        src.scalar_type(names, module)?
+    };
+    src.expect("=")?;
+    let (v, paths) = evaluated(prog, names, module, ty, &mut src)?;
+    src.done()?;
+    Ok(((ty, v), paths))
 }
 
 pub(super) fn definition<'a>(
     prog: &mut Program,
     names: &Names,
     module: &'a str,
-    mut src: Cursor<'a>,
+    src: Cursor<'a>,
 ) -> Result<(TypeId, u64)> {
-    src.expect(":")?;
-    let ty = src.scalar_type(names, module)?;
-    src.expect("=")?;
-    let v = evaluate(prog, names, module, ty, &mut src)?;
-    src.done()?;
-    Ok((ty, v))
+    read_definition(prog, names, module, src, false).map(|(value, _)| value)
 }
 
 pub(super) fn byte(loc: Loc, spelling: &str) -> Result<Expr> {
@@ -173,13 +238,22 @@ impl<'a> Parser<'_, 'a> {
             return Ok(outer);
         }
         let mut pending = Vec::new();
+        let mut anonymous = Vec::new();
         while !scan.t.is_empty() {
             if matches!(scan.peek(), "(" | "[" | "{") {
                 scan.group(scan.peek())?;
             } else if let Some((name, src)) = block_item(&mut scan)? {
-                if self.generics.is_none()
-                    || name == "_"
-                    || primitive_name(name)
+                if pending.len() + anonymous.len() >= 256 {
+                    return Err("too many Rust block constants".into());
+                }
+                if self.generics.is_none() {
+                    return Err("nested Rust block constants".into());
+                }
+                if name == "_" {
+                    anonymous.push(src);
+                    continue;
+                }
+                if primitive_name(name)
                     || pending.iter().any(|(n, _)| *n == name)
                     || self
                         .scope
@@ -187,9 +261,6 @@ impl<'a> Parser<'_, 'a> {
                         .any(|&id| macros::spelling(&self.locals[id as usize].name) == name)
                 {
                     return Err(format!("ambiguous Rust block constant '{name}'"));
-                }
-                if pending.len() >= 256 {
-                    return Err("too many Rust block constants".into());
                 }
                 Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), None);
                 pending.push((name, src));
@@ -200,13 +271,20 @@ impl<'a> Parser<'_, 'a> {
         for _ in 0..64 {
             let before = pending.len();
             pending.retain(|&(name, src)| {
-                let Ok(value) = definition(self.prog, &self.names, self.module, src) else {
+                let Ok((value, paths)) = read_definition(self.prog, &self.names, self.module, src, false) else {
                     return true;
                 };
+                self.core_paths |= paths;
                 Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), Some(value));
                 false
             });
             if pending.is_empty() {
+                // Underscore items bind no name, so all of them can use
+                // named constants from anywhere in the enclosing block.
+                for src in anonymous {
+                    let (_, paths) = read_definition(self.prog, &self.names, self.module, src, true)?;
+                    self.core_paths |= paths;
+                }
                 return Ok(outer);
             }
             if before == pending.len() {

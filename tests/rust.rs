@@ -432,3 +432,51 @@ fn block_constants_follow_lexical_scope_and_keep_their_type() {
         assert!(matches!(raw(&src, code).funcs[0].status, Status::Unsupported(_)));
     }
 }
+
+#[test]
+fn anonymous_block_constants_check_each_assertion() {
+    let src = r#"
+        use core::mem::align_of;
+        const N:usize = 8;
+        #[no_mangle] fn f(x:u32)->u32 {
+            const _: () = assert!(align_of::<u32>() <= align_of::<f32>());
+            const _: () = { assert!(N == 4); assert!(N < crate::N); };
+            const _: usize = N;
+            const N:usize = 4;
+            x.wrapping_add(N as u32)
+        }
+    "#;
+    let code = &[4, 0x30, 0x70, 0x47];
+    let report = raw(src, code);
+    assert_eq!(report.funcs[0].status, Status::Proved);
+    assert!(report.funcs[0].assumes.iter().any(|a| a.contains("Rust core paths")));
+    assert!(matches!(
+        raw(src, &[5, 0x30, 0x70, 0x47]).funcs[0].status,
+        Status::Mismatch(_)
+    ));
+    for invalid in [
+        src.replace("<= align_of", "> align_of"),
+        src.replace("N == 4", "N == 8"),
+        src.replace("N < crate::N", "N > crate::N"),
+    ] {
+        let r = raw(&invalid, code);
+        assert!(
+            matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("constant assertion failed")),
+            "{invalid}: {:?}",
+            r.funcs
+        );
+    }
+    for invalid in [
+        src.replace("N == 4", "x == 4"),
+        src.replace("N == 4", "UNKNOWN"),
+        src.replace("const _: usize = N;", "const _: () = panic!();"),
+        src.replace("const _: usize = N;", "const _: usize = 1 / 0;"),
+        format!("use external::assert; {src}"),
+        format!("mod core {{}} {src}"),
+    ] {
+        assert!(
+            matches!(raw(&invalid, code).funcs[0].status, Status::Unsupported(_)),
+            "{invalid}"
+        );
+    }
+}

@@ -62,5 +62,5 @@ fn unsupported_calling_attributes_still_identify_native_symbols() {
 
 #[test]
 fn rustc_block_scoped_constants() {
-    rust_source::check_fixture("rust_constants", 5);
+    rust_source::check_fixture("rust_constants", 6);
 }

@@ -270,6 +270,10 @@ access, `sym` and `clobber_abi` remain unsupported.
   lengths, patterns and nested closures. Closures use the constants
   in scope at the definition. A block constant can shadow a module
   constant, which remains accessible by its qualified path.
+  Anonymous block constants can check compile-time conditions, as in
+  `const _: () = assert!(core::mem::size_of::<u32>() == 4);`.
+  Each assertion must evaluate to true. A failed or unresolved assertion
+  leaves the function unsupported.
   Local generic traits can take primitive type arguments. For example,
   `<H as Get<u32>>::get(h)` and `Get::<usize>::get(h)` may select different
   methods even though both results have the same width on Thumb.

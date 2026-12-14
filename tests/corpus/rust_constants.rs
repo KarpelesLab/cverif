@@ -48,3 +48,15 @@ pub fn constant_array(x: u8) -> usize {
     let a: [u8; N] = [x; N];
     a[N - 1] as usize ^ a.len()
 }
+
+#[unsafe(no_mangle)]
+pub fn layout_assertions(x: usize) -> usize {
+    const _: () = assert!(core::mem::align_of::<u32>() <= core::mem::align_of::<f32>());
+    const _: () = {
+        assert!(N == 4);
+        assert!(core::mem::size_of::<[u32; 2]>() == 8);
+    };
+    const _: usize = N;
+    const N: usize = core::mem::size_of::<u32>();
+    x ^ N
+}
