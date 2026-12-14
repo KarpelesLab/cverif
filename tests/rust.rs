@@ -183,6 +183,8 @@ fn rustc_thumb_objects_and_cli() {
                 "--json",
             ])
             .arg(dir.join("report.json"))
+            .arg("--lcov")
+            .arg(dir.join("report.lcov"))
             .output()
             .unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
@@ -218,6 +220,9 @@ fn rustc_thumb_objects_and_cli() {
         assert!(!stdout.contains("strict-aliasing"), "{stdout}");
         let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
         assert!(json.contains("\"source_read_as\": \"Rust") && json.contains("mix"));
+        let lcov = std::fs::read_to_string(dir.join("report.lcov")).unwrap();
+        assert!(lcov.lines().any(|l| l.starts_with("SF:") && l.ends_with("thumb.rs")));
+        assert!(lcov.contains("FNDA:1,thumb::fold_word"));
     }
     let changed = dir.join("changed.rs");
     std::fs::write(
@@ -338,5 +343,38 @@ fn rust_imports_link_to_c_in_either_order() {
         let p = cverif::rust::parse_text("client.rs", &changed).unwrap();
         assert_eq!(p.funcs.len(), 1);
         assert!(p.funcs[0].unsupported.is_some());
+    }
+}
+
+#[test]
+fn cached_proofs_retain_their_rust_assumptions() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-assumptions");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut opts = Options::default();
+    opts.cache = Some(dir);
+    let image = Image::from_raw(&[1, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    // These functions have identical machine code and lower to the same addition.
+    // Changing either build assumption must invalidate the old proof.
+    for (abi, body, expected) in [
+        ("extern \"C\"", "x.wrapping_add(1)", vec![]),
+        ("extern \"C\"", "x + 1", vec!["Rust -C overflow-checks=off"]),
+        (
+            "",
+            "x + 1",
+            vec![
+                "Rust -C overflow-checks=off",
+                "Rust word arguments and results use AAPCS",
+            ],
+        ),
+    ] {
+        let src = format!("#[no_mangle] pub {abi} fn f(x: i32) -> i32 {{ {body} }}");
+        let p = cverif::rust::parse_text("input.rs", &src).unwrap();
+        for cached in [false, true] {
+            let r = verify(&p, &image, &opts);
+            let f = &r.funcs[0];
+            assert_eq!(f.status, Status::Proved);
+            assert_eq!(f.cached, cached, "{src}");
+            assert_eq!(f.assumes, expected, "{src}");
+        }
     }
 }
