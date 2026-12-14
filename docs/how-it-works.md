@@ -257,7 +257,12 @@ default, in two tiers:
    structures of a type coincide or do not overlap, which is why
    `g.b = p->v; g.c = p->v;` reads `p->v` once) is tried last, never
    on a path where the source provably accesses one object with both
-   types. It is not ISO C, but it is GCC's rule: in code of units GCC built
+   types. For a nested structure, a scalar load and store of the same
+   non-character class can overlap only where their byte ranges intersect
+   at a compatible member's offset. This allows an exact alias at any
+   matching member while excluding pointers shifted one field into it.
+   An array, union or unknown offset along the path keeps the type-only
+   check. These rules depend on GCC's interpretation of ISO C. In units GCC built
    with strict aliasing, as the unit's own producer (`DW_AT_producer`)
    records (`-O2`, `-O3` or `-Os` as the last `-O`, or `-fstrict-aliasing`,
    with no later `-fno-strict-aliasing`), it is a fact of the build and is

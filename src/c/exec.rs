@@ -3688,14 +3688,37 @@ fn record_of(p: &Program, t: TypeId) -> Option<u32> {
     }
 }
 
-/// Does record `a` contain an object of record type `b` (or is it `b`)?
-fn record_contains_record(p: &Program, a: u32, b: u32, depth: u32) -> bool {
-    // At the recursion limit an unexamined subobject can still alias.
-    p.records_may_match(a, b)
-        || p.records[a as usize]
-            .fields
-            .iter()
-            .any(|f| record_of(p, f.ty).is_some_and(|r| depth >= 16 || record_contains_record(p, r, b, depth + 1)))
+/// Could the access `y` through record `b` overlap `x` through `a` if
+/// `b` is a subobject of `a`? Check every compatible member, including
+/// records from other translation units. A nested structure starts at its
+/// member offset, so matching types alone do not permit a one-field shift
+/// (#137). Keep the type-only test for arrays, unions and unknown offsets.
+fn record_access_may_overlap(p: &Program, (a, x): (u32, &Access), (b, y): (u32, &Access), at: Option<u32>) -> bool {
+    let overlaps = |start: Option<u32>| {
+        let (Some(start), Some(ox), Some(oy)) = (start, x.off, y.off) else {
+            return true;
+        };
+        let (lo, other) = (u64::from(ox), u64::from(start) + u64::from(oy));
+        lo < other + u64::from(y.size) && other < lo + u64::from(x.size)
+    };
+    fn walk(p: &Program, a: u32, b: u32, at: Option<u32>, depth: u32, overlaps: &impl Fn(Option<u32>) -> bool) -> bool {
+        let r = &p.records[a as usize];
+        if p.records_may_match(a, b) {
+            return depth == 0 || r.is_union || !r.complete || !p.records[b as usize].complete || overlaps(at);
+        }
+        r.fields.iter().any(|f| {
+            let Some(inner) = record_of(p, f.ty) else { return false };
+            // At the recursion limit an unexamined subobject can still alias.
+            if depth >= 16 {
+                return true;
+            }
+            let start = at
+                .filter(|_| !r.is_union && matches!(p.ty(p.unqual(f.ty)), Type::Record(_)))
+                .and_then(|o| o.checked_add(f.offset));
+            walk(p, inner, b, start, depth + 1, overlaps)
+        })
+    }
+    walk(p, a, b, at, 0, &overlaps)
 }
 
 /// Does record `r` contain a scalar of class `c` (or a character, which stands for anything)?
@@ -3721,11 +3744,16 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
     // Members of two structure types neither of which is part of the other: GCC tells them
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
     // member included).
-    if let (Some(a), Some(b)) = (record_of(p, x.base), record_of(p, y.base))
-        && !record_contains_record(p, a, b, 0)
-        && !record_contains_record(p, b, a, 0)
-    {
-        return false;
+    if let (Some(a), Some(b)) = (record_of(p, x.base), record_of(p, y.base)) {
+        if a == b {
+            return true;
+        }
+        // Refine only a scalar load against a store of the same class.
+        // Character and aggregate accesses keep their original alias sets.
+        let plain = |v: &Access| matches!(p.ty(p.unqual(v.base)), Type::Record(_)) && v.size > 0;
+        let at = (x.store != y.store && rx == ry && !matches!(rx, Class::Char | Class::Other) && plain(x) && plain(y))
+            .then_some(0);
+        return record_access_may_overlap(p, (a, x), (b, y), at) || record_access_may_overlap(p, (b, y), (a, x), at);
     }
     if rx == Class::Other || ry == Class::Other {
         return true;
@@ -3759,10 +3787,8 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
         return true;
     }
     match (record_of(p, x.base), record_of(p, y.base)) {
-        // Members of two structure types: only if one type is part of the other.
-        (Some(a), Some(b)) => record_contains_record(p, a, b, 0) || record_contains_record(p, b, a, 0),
-        (Some(a), None) => rx == ry && record_contains_class(p, a, ry, 0),
-        (None, Some(b)) => rx == ry && record_contains_class(p, b, rx, 0),
+        (Some(a), _) => rx == ry && record_contains_class(p, a, ry, 0),
+        (_, Some(b)) => rx == ry && record_contains_class(p, b, rx, 0),
         (None, None) => rx == ry,
     }
 }

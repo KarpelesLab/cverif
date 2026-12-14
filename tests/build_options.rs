@@ -795,3 +795,57 @@ fn a_store_reaches_a_declared_object_at_its_members_only() {
     let r = check(&bad, &src, None).unwrap();
     expect(&r, &["f"], false, "places, mutant");
 }
+
+/// Two anonymous records can have identical names and offsets for every
+/// field. Even if they are compatible, a pointer into the nested record
+/// cannot be one field off (#137). Force the load order so the test also
+/// exercises this rule on compilers that do not reorder these loads.
+#[test]
+fn gcc_nested_record_access_requires_matching_offsets() {
+    let src = write(
+        "nested137.c",
+        r#"
+typedef struct { float x, y, z; } Output;
+typedef struct { float x, y, z; } State;
+struct Driver { _Bool active; State state; State spare; int n; } g;
+int get_state(Output *out) {
+    if (!g.active || !out) return 1;
+    out->x = g.state.x;
+#ifdef PRELOAD
+    float z = g.state.z;
+    out->y = g.state.y;
+    out->z = z;
+#else
+    out->y = g.state.y;
+    out->z = g.state.z;
+#endif
+    return 0;
+}
+float replace(State *out) {
+    float y = g.spare.y;
+    out->y = 1;
+#ifdef PRELOAD
+    return y;
+#else
+    return g.spare.y;
+#endif
+}
+"#,
+    );
+    let Some(obj) = compile(&src, "strict", &["-g", "-Os", "-DPRELOAD"]) else {
+        return;
+    };
+    let r = check(&obj, &src, None).unwrap();
+    expect(&r, &["get_state"], true, "GCC strict aliasing");
+    assert!(
+        func(&r, "get_state")
+            .assumes
+            .iter()
+            .any(|a| a == cverif::verify::GCC_ALIASING)
+    );
+    // The second compatible member, &g.spare, still exposes the stale read.
+    expect(&r, &["replace"], false, "exact overlap");
+    let off = with_producers(load(&obj), |p| format!("{p} -fno-strict-aliasing"));
+    let r = check_as(off, &src, |_| {}).unwrap().0;
+    expect(&r, &["get_state"], false, "strict aliasing disabled");
+}
