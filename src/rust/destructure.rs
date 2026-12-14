@@ -1,0 +1,238 @@
+//! Irrefutable patterns in let declarations. Parse the initializer in
+//! the enclosing scope and project fields from a single saved operand.
+
+use super::expr::expr;
+use super::*;
+use std::collections::HashSet;
+
+pub(super) fn starts(mut c: Cursor<'_>) -> bool {
+    if matches!(c.peek(), "(" | "[" | "&" | "ref") {
+        return true;
+    }
+    if c.ident().is_err() {
+        return false;
+    }
+    while c.eat("::") {
+        if c.ident().is_err() {
+            return false;
+        }
+    }
+    matches!(c.peek(), "{" | "(")
+}
+
+/// Keep nested field lists intact. Neither a comma inside a pattern
+/// nor a field rename separates the outer pattern from its initializer.
+fn take_pattern<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<Cursor<'a>> {
+    let mut pattern = *c;
+    while !matches!(c.peek(), "" | "," | "=") && !(outer && c.peek() == ":") {
+        if matches!(c.peek(), "(" | "[" | "{") {
+            c.group(c.peek())?;
+        } else {
+            c.next()?;
+        }
+    }
+    let n = pattern.t.len() - c.t.len();
+    if n == 0 {
+        return Err("missing Rust binding pattern".into());
+    }
+    pattern.t = &pattern.t[..n];
+    Ok(pattern)
+}
+
+fn fields(mut c: Cursor<'_>) -> Result<Vec<Cursor<'_>>> {
+    let mut fields = Vec::new();
+    while !c.t.is_empty() {
+        fields.push(take_pattern(&mut c, false)?);
+        if !c.eat(",") {
+            c.done()?;
+        }
+    }
+    Ok(fields)
+}
+
+fn rest(pat: &Cursor<'_>) -> bool {
+    pat.peek() == ".." && pat.t.len() == 1
+}
+
+fn deref(p: &mut Parser<'_, '_>, x: Expr) -> Result<Expr> {
+    if !memory::is_ref(p.prog, x.ty) {
+        return Err("expected a reference for Rust binding pattern".into());
+    }
+    let (loc, ty) = (x.loc, p.prog.pointee(x.ty).unwrap());
+    p.prog.strict_aliasing_off = true;
+    let place = expr(loc, ty, EK::Deref(Box::new(x)));
+    Ok(expr(loc, ty, EK::Load(Box::new(place))))
+}
+
+#[derive(Default)]
+struct Bindings<'a> {
+    names: HashSet<&'a str>,
+    statements: Vec<Stmt>,
+}
+
+impl<'a> Bindings<'a> {
+    fn bind(
+        &mut self,
+        p: &mut Parser<'_, 'a>,
+        mut pat: Cursor<'a>,
+        mut value: Expr,
+        mut borrowed: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= 32 {
+            return Err("Rust binding pattern nesting limit".into());
+        }
+        if p.names.destructors.contains_key(&value.ty) {
+            return Err("unsupported Rust Drop pattern".into());
+        }
+        if pat.eat("&") {
+            if borrowed {
+                return Err("edition-dependent Rust reference pattern".into());
+            }
+            pat.eat("mut");
+            let inner = deref(p, value)?;
+            return self.bind(p, pat, inner, false, depth + 1);
+        }
+        if !starts(pat) || pat.peek() == "ref" {
+            if pat.eat("_") {
+                return pat.done();
+            }
+            let explicit = pat.eat("ref");
+            let mutable = pat.eat("mut");
+            let name = pat.binding_name()?;
+            pat.done()?;
+            if borrowed && (explicit || mutable) {
+                return Err("edition-dependent Rust binding mode".into());
+            }
+            if matches!(macros::spelling(name), "true" | "false" | "None")
+                || p.names.may_be_pattern(p.module, name)
+                || !self.names.insert(name)
+            {
+                return Err("expected a distinct irrefutable Rust binding".into());
+            }
+            let binding = if explicit || borrowed { p.borrow(value)? } else { value };
+            self.statements.push(Stmt {
+                loc: binding.loc,
+                kind: p.binding(name, binding),
+            });
+            return Ok(());
+        }
+
+        // A non-reference pattern applied to a reference automatically
+        // borrows the projected fields, including in nested patterns.
+        if memory::is_ref(p.prog, value.ty) {
+            value = deref(p, value)?;
+            borrowed = true;
+        }
+        let ty = value.ty;
+        if borrowed || pat.t.iter().any(|t| t.text == "ref") {
+            p.names.types.require_layout(ty)?;
+            if types::is_tuple(p.prog, ty) {
+                return Err("borrowing a tuple pattern needs a known layout".into());
+            }
+        }
+        let array = memory::fixed(p.prog, ty);
+        let opener = match pat.peek() {
+            "(" if types::is_tuple(p.prog, ty) => "(",
+            "[" if array.is_some() => "[",
+            "(" | "[" => return Err("Rust binding pattern type mismatch".into()),
+            _ => {
+                let target = pat.scalar_type(p.names, p.module)?;
+                if target != ty || !p.names.types.is_struct(ty) {
+                    return Err("expected a matching Rust struct pattern".into());
+                }
+                if pat.peek() == "{" { "{" } else { "(" }
+            }
+        };
+        let parts = fields(pat.group(opener)?)?;
+        pat.done()?;
+        let Type::Record(id) = *p.prog.ty(ty) else {
+            return Err("expected Rust pattern fields".into());
+        };
+        let record = &p.prog.records[id as usize];
+        let len = array.map_or(record.fields.len(), |(_, n)| n as usize);
+        if opener == "{" {
+            let mut seen = HashSet::new();
+            let mut omitted = false;
+            for mut part in parts {
+                if omitted {
+                    return Err("expected a trailing Rust record rest".into());
+                }
+                if rest(&part) {
+                    omitted = true;
+                    continue;
+                }
+                let mut scan = part;
+                scan.eat("ref");
+                scan.eat("mut");
+                let field = scan.ident()?;
+                if !seen.insert(field) {
+                    return Err("duplicate Rust record pattern field".into());
+                }
+                if scan.eat(":") {
+                    part = scan;
+                }
+                let item = p.field(value.clone(), field)?;
+                self.bind(p, part, item, borrowed, depth + 1)?;
+            }
+            if !omitted && seen.len() != len {
+                return Err("incomplete Rust record pattern".into());
+            }
+            return Ok(());
+        }
+        if opener == "(" && record.fields.first().is_none_or(|f| &*f.name != "0") {
+            return Err("expected a positional Rust record".into());
+        }
+        let skipped = parts.iter().filter(|field| rest(field)).count();
+        let used = parts.len() - skipped;
+        if skipped > 1 || used > len || skipped == 0 && used != len {
+            return Err("Rust binding pattern has different arity".into());
+        }
+        let mut i = 0;
+        for part in parts {
+            if rest(&part) {
+                i += len - used;
+                continue;
+            }
+            let item = if array.is_some() {
+                p.index(value.clone(), expr(part.loc(), UINT, EK::Const(i as u64)))?
+            } else {
+                p.field(value.clone(), &i.to_string())?
+            };
+            self.bind(p, part, item, borrowed, depth + 1)?;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn destructure(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
+        let pat = take_pattern(c, true)?;
+        let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
+        c.expect("=")?;
+        let unit = pat.peek() == "(" && pat.t.len() == 2;
+        if unit && ty.is_some_and(|ty| ty != VOID) {
+            return Err("expected Rust unit binding".into());
+        }
+        let value = self.value(c, if unit { Some(VOID) } else { ty })?;
+        c.expect(";")?;
+        if unit {
+            return Ok(SK::Expr(value));
+        }
+        // An explicit ref to an existing place must retain its identity.
+        // Saving the address also evaluates an effectful base only once.
+        let place = pat.t.iter().any(|t| t.text == "ref") && matches!(value.kind, EK::Load(_));
+        let value = if place { self.borrow(value)? } else { value };
+        let loc = value.loc;
+        let (save, value) = self.save("<pattern>", value);
+        let value = if place { deref(self, value)? } else { value };
+        let mut bindings = Bindings::default();
+        bindings.statements.push(Stmt {
+            loc,
+            kind: SK::Expr(save),
+        });
+        bindings.bind(self, pat, value, false, 0)?;
+        Ok(SK::Block(bindings.statements))
+    }
+}

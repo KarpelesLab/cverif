@@ -523,6 +523,13 @@ requirements.
   `filter(|&(i, &x)| x > i as u32)`. Nested pairs, callbacks on either
   input before `zip` and lookups returning an optional pair remain
   unsupported.
+- A `let` declaration can destructure nested tuples, fixed arrays and
+  named or tuple structs, including `_`, `..`, field renames and `mut`.
+  For example, `let [first, .., last] = a;` borrows both elements if
+  `a` is a reference to an array. With a known layout, `ref` and `ref mut`
+  bind the original place, including an indexed place. The initializer
+  runs once before any binding shadows a name. Borrowing tuple fields
+  through a pattern and edition-dependent binding modes are unsupported.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

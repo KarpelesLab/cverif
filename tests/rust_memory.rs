@@ -1702,3 +1702,81 @@ fn empty_try_fold_evaluates_the_initializer_and_preserves_unit() {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
     }
 }
+
+#[test]
+fn thumb_irrefutable_let_patterns() {
+    thumb_mutants(
+        "rust_destructure.rs",
+        &[
+            ("borrowed_packet", "bytes: [_, b, ..]", "bytes: [b, _, ..]"),
+            ("copied_triple", "Triple(x, y, ..)", "Triple(x, .., y)"),
+            ("update_packet", "*last ^= x", "*last += x"),
+            ("borrowed_array", "*tail ^ k", "*tail + k"),
+            ("nested_values", "b.rotate_left(5)", "b.rotate_left(6)"),
+            ("local_array", "*a += b", "*a -= b"),
+            ("tuple_rest", "b.rotate_left(7)", "b.rotate_left(8)"),
+            ("rename_member", "Triple(_, b, _)", "Triple(b, _, _)"),
+            ("typed_array", "[17, 255]", "[18, 255]"),
+            ("rhs_order", "x += 19", "x += 20"),
+            ("explicit_borrow", "*alias ^= 23", "*alias ^= 24"),
+        ],
+    );
+}
+
+#[test]
+fn let_patterns_evaluate_effectful_places_and_ignored_fields_once() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n += 1; *n - 1 }
+        #[no_mangle] fn f(x:u32)->u32 {
+            let mut n = 0usize;
+            let mut a = [x, 7];
+            let ref mut field = a[bump(&mut n)];
+            *field ^= n as u32;
+            a[0] ^ 1
+        }
+    "#;
+    let code = &[0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace("a[0]", "a[1]"), code), Status::Mismatch(_)));
+    let ignored = r#"
+        fn values(n:&mut u32) -> [u32; 2] { *n += 1; [*n, *n] }
+        #[no_mangle] fn f(mut x:u32)->u32 {
+            let [_, ..] = values(&mut x);
+            let (a, _, c) = (x, { x += 3; x }, x);
+            a ^ c ^ x
+        }
+    "#;
+    let one = &[1, 0x30, 0x70, 0x47];
+    assert_eq!(raw(ignored, one), Status::Proved);
+    let changed = ignored.replace("values(&mut x);", "[x, x];");
+    assert!(matches!(raw(&changed, one), Status::Mismatch(_)));
+    let annotated = "#[no_mangle] fn f(x:u32)->u32 { let (x, y): (u32,u32) = (x,0); x ^ y }";
+    assert_eq!(raw(annotated, code), Status::Proved);
+}
+
+#[test]
+fn invalid_or_ambiguous_let_patterns_are_rejected() {
+    for statement in [
+        "let (a, .., ..) = (x, x, x);",
+        "let (x, x) = (x, x);",
+        "let (a, b) = [x, x];",
+        "let [a, b] = [x, x, x];",
+        "let [a, b, .., c] = [x, x];",
+        "let [0, ..] = [x, x];",
+        "let [KEY, ..] = [x, x];",
+        "let Bad { a, .. } = p;",
+        "let P { a } = p;",
+        "let P { a, a: b, .. } = p;",
+        "let P { .., b } = p;",
+        "let P { ref a, .. } = p;",
+        "let (ref a, _) = (x, x);",
+        "let [mut y, _] = &[x, x];",
+    ] {
+        let src = format!(
+            "const KEY:u32=0; struct P {{ a:u32, b:u32 }} struct Bad {{a:u32}}
+             #[no_mangle] fn f(x:u32)->u32 {{ let p = P {{ a:x, b:x }}; {statement} x }}"
+        );
+        let status = raw(&src, &[0x70, 0x47]);
+        assert!(matches!(status, Status::Unsupported(_)), "{statement}: {status:?}");
+    }
+}

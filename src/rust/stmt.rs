@@ -206,67 +206,6 @@ impl<'a> Parser<'_, 'a> {
         Ok(SK::Block(setup))
     }
 
-    fn tuple_binding(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
-        let loc = c.loc();
-        let mut names = c.group("(")?;
-        if names.t.is_empty() {
-            if c.eat(":") {
-                c.group("(")?.done()?;
-            }
-            c.expect("=")?;
-            let effect = self.value(c, Some(VOID))?;
-            c.expect(";")?;
-            return Ok(SK::Expr(effect));
-        }
-        let mut bindings = Vec::new();
-        while !names.t.is_empty() {
-            names.eat("mut");
-            bindings.push(names.binding_name()?);
-            if !names.eat(",") {
-                names.done()?;
-            }
-        }
-        c.expect("=")?;
-        let value = self.value(c, None)?;
-        c.expect(";")?;
-        if !types::is_tuple(self.prog, value.ty) {
-            return Err("expected Rust tuple".into());
-        }
-        let ty = value.ty;
-        let Type::Record(id) = *self.prog.ty(ty) else {
-            unreachable!()
-        };
-        if self.prog.records[id as usize].fields.len() != bindings.len() {
-            return Err("tuple pattern has different arity".into());
-        }
-        // Evaluate the RHS once, before any bindings shadow existing names.
-        let var = self.locals.len() as u32;
-        let mut stmts = vec![Stmt {
-            loc,
-            kind: self.binding("<tuple>", value),
-        }];
-        for (i, name) in bindings.into_iter().enumerate() {
-            if name != "_" {
-                let place = Expr {
-                    loc,
-                    ty,
-                    kind: EK::Local(var),
-                };
-                let value = Expr {
-                    loc,
-                    ty,
-                    kind: EK::Load(Box::new(place)),
-                };
-                let field = self.field(value, &i.to_string())?;
-                stmts.push(Stmt {
-                    loc,
-                    kind: self.binding(name, field),
-                });
-            }
-        }
-        Ok(SK::Block(stmts))
-    }
-
     pub(super) fn local_type(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
         if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
             self.option_annotation(c)
@@ -333,8 +272,8 @@ impl<'a> Parser<'_, 'a> {
             return Ok(SK::If(missing, Box::new(failure), None));
         }
         if c.eat("let") {
-            if c.peek() == "(" {
-                return self.tuple_binding(c);
+            if destructure::starts(*c) {
+                return self.destructure(c);
             }
             c.eat("mut");
             let name = c.binding_name()?;
