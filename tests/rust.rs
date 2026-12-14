@@ -193,6 +193,18 @@ fn rustc_thumb_objects_and_cli() {
             "{stdout}\n{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(stdout.contains("-C overflow-checks=off"), "{stdout}");
+        let checked = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&source)
+            .args(["--only", "mix", "--rust-overflow-checks"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(checked.stdout).unwrap();
+        assert!(
+            checked.status.success() && text.contains("-C overflow-checks=on") && !text.contains("overflow-checks=off"),
+            "{text}"
+        );
         for name in [
             "mix",
             "choose",

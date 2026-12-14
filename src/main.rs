@@ -975,7 +975,8 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         copts.target_read_as().describe()
     } else {
         let mut description = if copts.rust_targets.is_empty() {
-            "Rust (32-bit Thumb, -C overflow-checks=off for ordinary arithmetic)".to_string()
+            let checks = if copts.rust.overflow_checks { "on" } else { "off" };
+            format!("Rust (32-bit Thumb, -C overflow-checks={checks} for ordinary arithmetic)")
         } else {
             "Rust (32-bit Thumb, per-crate Cargo settings)".to_string()
         };
