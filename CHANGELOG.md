@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/KarpelesLab/cverif/compare/v0.1.18...v0.1.19) - 2026-12-14
+
+### Fixed
+
+- *(verify)* honor deadlines through fallback library checks ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(verify)* prioritize linked runtime proofs under the run deadline ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(c)* account for nested member offsets under strict aliasing ([#137](https://github.com/KarpelesLab/cverif/pull/137))
+- *(verify)* derive pointer alignment from all private call sites ([#151](https://github.com/KarpelesLab/cverif/pull/151))
+- *(verify)* separate live stack slots from defined static objects ([#152](https://github.com/KarpelesLab/cverif/pull/152))
+- *(c)* define the ARM GCC test-and-set value per translation unit ([#136](https://github.com/KarpelesLab/cverif/pull/136))
+- *(verify)* match nested guard failures at the correct return ([#153](https://github.com/KarpelesLab/cverif/pull/153))
+- *(verify)* retry a reversed pair of operand calls before inlining ([#150](https://github.com/KarpelesLab/cverif/pull/150))
+- *(c)* use known GCC dialect defaults for floating-point contraction ([#154](https://github.com/KarpelesLab/cverif/pull/154))
+- *(verify)* reject a missing local address store with a null witness
+
 ## [0.1.18](https://github.com/KarpelesLab/cverif/compare/v0.1.17...v0.1.18) - 2026-12-13
 
 ### Added
