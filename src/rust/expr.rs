@@ -984,6 +984,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        c.skip_lints()?;
         let loc = c.loc();
         if let Some(item) = self.nonzero_member(c) {
             return self.nonzero_item(loc, item, c, depth);

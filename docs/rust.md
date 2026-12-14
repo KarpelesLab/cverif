@@ -193,8 +193,11 @@ when an intermediate crate renamed the macro. Competing imports and
 external macros needed to discover source modules remain unsupported.
 
 Expansion handles item and expression invocations, common captures and
-nested repetitions. A `meta` capture can carry an attribute path, delimited
-arguments or a literal name-value pair. Generated items use the same `cfg`
+nested repetitions. An expression capture can include explicit type
+arguments such as `read::<u32, u8>(x)`. Lint attributes on statements,
+expressions and match arms leave evaluation unchanged. A `meta` capture
+can carry an attribute path, delimited arguments or a literal name-value
+pair. Generated items use the same `cfg`
 selection as ordinary source items. Local variables and labels introduced
 in an expansion have their own scope. Captured
 tokens keep the caller's scope, including when forwarded to another

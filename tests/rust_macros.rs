@@ -24,6 +24,62 @@ fn expression_capture_and_invocation_are_each_one_operand() {
 }
 
 #[test]
+fn captures_keep_explicit_type_arguments_together() {
+    let src = r#"
+        macro_rules! apply {($call:expr,$extra:expr) => { $call.wrapping_add($extra) }}
+        #[no_mangle] fn f(x:u32)->u32 { apply!(unsafe {core::mem::transmute::<u32,u32>(x)},3) }
+    "#;
+    let plain = src.replace("unsafe {core::mem::transmute::<u32,u32>(x)}", "select::<u32,u8>(x,4)");
+    let plain = format!("fn select<T,U>(a:T,b:U)->T{{a}} {plain}");
+    let code = &[3, 0x30, 0x70, 0x47];
+    assert_eq!(status(&plain, code), Status::Proved);
+    assert_eq!(status(src, code), Status::Proved);
+    let nested = src.replace(
+        "unsafe {core::mem::transmute::<u32,u32>(x)}",
+        "size_of::<Option<core::num::NonZero<u32>>>()",
+    );
+    assert_eq!(status(&nested, &[7, 0x20, 0x70, 0x47]), Status::Proved);
+    let erased = "macro_rules! discard {($v:expr)=>{3u32}} #[no_mangle] fn f()->u32 {discard!(EXPR)}";
+    for invalid in ["x < y", "foo::<T(x)", "foo::<u32>>x", "a << b"] {
+        let src = erased.replace("EXPR", invalid);
+        assert!(matches!(status(&src, code), Status::Unsupported(_)), "{src}");
+    }
+}
+
+#[test]
+fn lint_attributes_preserve_evaluation_and_reject_custom_paths() {
+    let code = &[3, 0x30, 0x70, 0x47];
+    let src = r#"#[no_mangle] fn f(x:u32)->u32 {
+        #[allow(unused_mut)] #[warn(clippy::all)] let mut y=x;
+        #[forbid(unsafe_code)] y = y.wrapping_add(3);
+        #[deny(unreachable_code)] match Some(y) {
+            #[allow(unused_variables)] Some(z) => z,
+            None=>0,
+        }
+    }"#;
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(status(src, &[0x70, 0x47]), Status::Mismatch(_)));
+    for attr in [
+        "cfg(hidden)",
+        "derive(Clone)",
+        "outer::allow(foo)",
+        "allow::outer(foo)",
+        "allow=foo",
+        "inline",
+    ] {
+        for original in [
+            "allow(unused_mut)",
+            "forbid(unsafe_code)",
+            "deny(unreachable_code)",
+            "allow(unused_variables)",
+        ] {
+            let wrong = src.replace(original, attr);
+            assert!(matches!(status(&wrong, code), Status::Unsupported(_)), "{wrong}");
+        }
+    }
+}
+
+#[test]
 fn fragment_forwarding_and_rule_order() {
     let src = r#"
         macro_rules! inner { (1) => { 12 }; ($x:expr) => { 4 }; }
@@ -260,6 +316,19 @@ fn rustc_item_and_expression_macros() {
     let src = r#"#![no_std]
         fn helper()->u32 {3}
         macro_rules! read { () => { helper() } }
+        fn select<T,U>(x:T,_unused:U)->T {x}
+        macro_rules! block {
+            ($call:expr) => {
+                loop {
+                    #[allow(unreachable_patterns)]
+                    match $call {
+                        0 => { #[allow(unreachable_code)] break 0u32 }
+                        #[allow(unused_variables)] n => break n,
+                    }
+                }
+            }
+        }
+        #[unsafe(no_mangle)] pub fn poll_once(x:u32)->u32 { block!(select::<u32,u8>(x,4)) }
         macro_rules! add { ($expr:expr) => {{ let x=7u32; $expr + x }} }
         macro_rules! guarded { ($n:expr) => { match 11u32 { x if $n < x => $n+1, _ => $n } } }
         #[unsafe(no_mangle)] pub extern "C" fn item()->u32 { let helper = || 9u32; read!() }
@@ -411,6 +480,7 @@ fn rustc_item_and_expression_macros() {
     assert_eq!(status, Some(0), "{stdout}");
     for name in [
         "item",
+        "poll_once",
         "escape_out",
         "collision",
         "guard",
@@ -445,6 +515,7 @@ fn rustc_item_and_expression_macros() {
         &path,
         src.replace("fn helper()->u32 {3}", "fn helper()->u32 {4}")
             .replace("break 'label 3u32", "break 'label 5u32")
+            .replace("break 0u32", "break 8u32")
             .replace("let x=7u32", "let x=9u32")
             .replace("match 11u32", "match 12u32")
             .replace("rotate_right(1)", "rotate_right(2)")
@@ -469,6 +540,7 @@ fn rustc_item_and_expression_macros() {
         "from_tools",
         "checked",
         "item",
+        "poll_once",
         "collision",
         "guard",
         "escape_out",

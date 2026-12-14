@@ -86,6 +86,7 @@ fn jumps(stmt: &Stmt) -> bool {
 /// after the last semicolon, leave the last value-producing block (and
 /// its postfix operators) to the expression parser.
 fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
+    scan.skip_lints()?;
     if labels::starts(scan) {
         scan.next()?;
         scan.expect(":")?;

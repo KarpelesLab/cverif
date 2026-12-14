@@ -268,6 +268,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
+        c.skip_lints()?;
         if c.eat(";") {
             return Ok(SK::Empty);
         }

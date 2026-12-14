@@ -233,6 +233,34 @@ fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
+/// After ::< the comma in a type argument list belongs to this
+/// expression. A plain < could still be a comparison. Keep that case
+/// unsupported, as well as a joined >> that spans two different uses.
+fn turbofish(input: &mut Tokens<'_, '_>) -> Result<()> {
+    input.expect("::")?;
+    input.expect("<")?;
+    let mut depth = 1;
+    while depth > 0 {
+        match input.peek() {
+            "<" if depth < 64 => {
+                input.next()?;
+                depth += 1;
+            }
+            ">" => {
+                input.next()?;
+                depth -= 1;
+            }
+            ">>" if depth >= 2 => {
+                input.next()?;
+                depth -= 2;
+            }
+            "<" | "<<" | ">>" | ">>=" | ">=" | "" => return Err("ambiguous Rust macro type argument boundary".into()),
+            _ => tree(input)?,
+        }
+    }
+    Ok(())
+}
+
 fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Option<Vec<Token<'s>>>> {
     let before = input.t;
     if before.is_empty() {
@@ -297,6 +325,10 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
                 return Err("ambiguous Rust macro fragment".into());
             }
             while !matches!(input.peek(), "," | ";" | "=>" | "") {
+                if input.peek() == "::" && input.t.get(1).is_some_and(|t| t.text == "<") {
+                    turbofish(input)?;
+                    continue;
+                }
                 if matches!(input.peek(), "|" | "||" | "<" | "<<") {
                     return Err("ambiguous Rust macro fragment boundary".into());
                 }

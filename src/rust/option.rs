@@ -453,6 +453,7 @@ impl<'a> Parser<'_, 'a> {
             if branches.len() + depth > 64 || arms.t.is_empty() {
                 return Err("expected an exhaustive Option match within nesting limit".into());
             }
+            arms.skip_lints()?;
             arms.eat("|");
             let pat = self.option_pattern(&mut arms)?;
             let binding;

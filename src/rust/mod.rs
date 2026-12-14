@@ -201,6 +201,27 @@ impl<'s> Tokens<'_, 's> {
         }
     }
 
+    /// Outer lint attributes only affect diagnostics. Do not consume
+    /// conditional compilation, tool paths or custom attributes here.
+    fn skip_lints(&mut self) -> Result<()> {
+        while self.peek() == "#" {
+            let mut scan = *self;
+            scan.next()?;
+            if scan.peek() != "[" {
+                break;
+            }
+            let mut attr = scan.group("[")?;
+            if !matches!(attr.peek(), "allow" | "warn" | "deny" | "forbid" | "expect") {
+                break;
+            }
+            attr.next()?;
+            attr.group("(")?;
+            attr.done()?;
+            *self = scan;
+        }
+        Ok(())
+    }
+
     fn ident(&mut self) -> Result<&'s str> {
         let name = self.next()?;
         // Only a macro transcribed from another crate can produce this

@@ -76,6 +76,7 @@ impl<'a> Parser<'_, 'a> {
             if branches.len() + depth > 64 || arms.t.is_empty() {
                 return Err("expected an exhaustive Rust match within nesting limit".into());
             }
+            arms.skip_lints()?;
             let start = self.scope.len();
             arms.eat("|");
             let local = arms.local_name();
