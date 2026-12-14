@@ -1602,6 +1602,8 @@ fn rustc_native_integer_pairs() {
         #[unsafe(no_mangle)] pub fn adjust(mut a:E,d:u16)->E{a.b=a.b.wrapping_add(d);a}
         #[unsafe(no_mangle)] pub fn alias(v:C,p:&mut C)->C{let x=p.x;p.y=v.y;C{x:v.x^x,y:v.y}}
         #[unsafe(no_mangle)] pub fn borrow(v:&E)->E{E{a:v.a^0x9e,b:v.b^0xbeef}}
+        #[unsafe(no_mangle)] pub fn e_copy(v:E)->E{E{a:v.a^5,b:v.b^9}}
+        #[unsafe(no_mangle)] pub extern "C" fn packed_c_gap(v:E)->E{E{a:v.a^5,b:v.b^9}}
         #[unsafe(no_mangle)] pub extern "C" fn packed_c(v:A)->A{A(v.1,v.0)}
         #[unsafe(no_mangle)] pub extern "C" fn packed_c32(v:C)->C{C{x:v.y as u32,y:v.x as i32}}
     "#;
@@ -1626,6 +1628,9 @@ fn rustc_native_integer_pairs() {
             ("combine", "x.0^y.a", "x.1^y.a"),
             ("signed", "a.0 as i16", "a.0 as u8 as i16"),
             ("alias", "p.y=v.y", "p.y=v.y^1"),
+            ("e_copy", "a:v.a^5", "a:v.a^7"),
+            ("packed_c_gap", "a:v.a^5", "a:v.a^7"),
+            ("packed_c_gap", "b:v.b^9", "b:v.b^8"),
             ("packed_c", "A(v.1,v.0)", "A(v.0,v.1)"),
         ] {
             let p = cverif::rust::parse_text("pairs.rs", &src.replace(old, replacement)).unwrap();
@@ -1835,4 +1840,27 @@ fn native_doubleword_pair_result_alignment_and_extent() {
     assert_eq!(run(4, false), Status::Proved);
     assert!(matches!(run(8, false), Status::Mismatch(_)));
     assert!(matches!(run(4, true), Status::Mismatch(reason) if reason.contains("outside")));
+}
+
+#[test]
+fn rust_struct_padding_is_unspecified_on_input_and_ignored_on_return() {
+    for abi in ["", "extern \"C\""] {
+        let run = |body: &str, code: &[u8]| {
+            let src = format!("#[repr(C)] struct R(u8,u16); #[no_mangle] {abi} fn f(x:R)->{body}");
+            let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+            check(&image, &src).funcs.remove(0).status
+        };
+        // Byte 1 of r0 is padding under the C ABI and unused upper bits
+        // of the first field under the native ABI. uxth would expose it.
+        assert_eq!(run("u32{x.0 as u32}", &[0xc0, 0xb2, 0x70, 0x47]), Status::Proved);
+        assert!(matches!(
+            run("u32{x.0 as u32}", &[0x80, 0xb2, 0x70, 0x47]),
+            Status::Mismatch(_)
+        ));
+        // Return the input with one bit toggled. Only a changed field
+        // value can make the two executions disagree.
+        let flip = |bit: u8| run("R{x}", &[1, 0x22, 0x12 | (bit << 6), bit >> 2, 0x50, 0x40, 0x70, 0x47]);
+        assert_eq!(flip(8u8), Status::Proved);
+        assert!(matches!(flip(1), Status::Mismatch(_)));
+    }
 }

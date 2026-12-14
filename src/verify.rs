@@ -8312,8 +8312,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let mut off = 0;
                     while off < size {
                         let mut n = (size - off).min(4);
-                        if native_layout {
-                            // Avoid reading uninitialized padding along with
+                        if p.rust.contains_key(&job.fid) {
+                            // Under both Rust and C calling conventions,
+                            // avoid reading uninitialized padding along with
                             // a field. An altered field must give a concrete
                             // mismatch even when the enclosing word has a gap.
                             if mask[off as usize] == 0 {
