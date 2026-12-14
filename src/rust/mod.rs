@@ -47,6 +47,7 @@ pub(crate) struct Assumptions {
     pub core_paths: bool,
     pub pair_abi: bool,
     pub char_values: bool,
+    pub str_boundary: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
@@ -770,6 +771,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
             enum_values: false,
             char_values: false,
+            str_boundary: false,
             native_abi: !c_abi,
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
             array_abi: ty

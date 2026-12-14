@@ -100,8 +100,22 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(loc, ty, vec![(0, data), (4, count)]))
     }
 
-    pub(super) fn str_method(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn str_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         match name {
+            "is_char_boundary" => {
+                self.check_memory_method(name)?;
+                let index = self.parse_expr(&mut args, 1, depth + 1)?;
+                args.eat(",");
+                args.done()?;
+                let index = self.resolve(index, UINT)?;
+                let (data, len) = self.array_parts(x)?;
+                self.prog.strict_aliasing_off = true;
+                Ok(self.builtin(
+                    "__builtin_rust.bytes.is_char_boundary".into(),
+                    BOOL,
+                    vec![data, len, index],
+                ))
+            }
             "as_bytes" => {
                 self.check_memory_method(name)?;
                 args.done()?;

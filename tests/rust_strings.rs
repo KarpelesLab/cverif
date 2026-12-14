@@ -145,3 +145,64 @@ fn unbounded_comparisons_must_not_assume_short_inputs() {
         assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }
+
+#[test]
+fn rustc_str_slicing_and_boundaries() {
+    rust_source::check_fixture("rust_str_slices", 9);
+}
+
+#[test]
+fn slicing_through_utf8_characters_is_a_panic_obligation() {
+    for body in [
+        r#"let _ = &"é"[1..];"#,
+        r#"let _ = &"é"[..=0];"#,
+        r#"let _ = &"é"[1..1];"#,
+        r#"let _ = &"x🦀!"[2..4];"#,
+        "if s.len() >= 2 { let _ = &s[..2]; }",
+        "if s.len() >= 2 { let _ = &s[2..]; }",
+        "if s.len() >= 2 { let _ = &s[2..2]; }",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(s:&str)->usize {{ {body} 0 }}"#);
+        let result = zero(&src);
+        assert!(
+            matches!(&result, Status::Unsupported(why) if why.contains("UTF-8")),
+            "{body}: {result:?}"
+        );
+    }
+    for body in [
+        r#""é".is_char_boundary(1)"#,
+        r#""é".is_char_boundary(3)"#,
+        "s.is_char_boundary(s.len()) == false",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(s:&str)->bool {{ {body} }}"#);
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+}
+
+#[test]
+fn beginning_of_str_assumption_is_local_to_slicing() {
+    let src = r#"#[no_mangle] pub extern "C" fn f(s:&str)->bool {
+        let _ = &s[..0];
+        !s.is_empty() && (s.as_bytes()[0] & 0xc0) == 0x80
+    }"#;
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |src: &str| {
+        let prog = cverif::rust::parse_text("first.rs", src).unwrap();
+        verify(&prog, &image, &Default::default()).funcs.remove(0)
+    };
+    let f = run(src);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|s| s.contains("continuation byte")));
+    for body in [
+        src.replace("let _ = &s[..0];", ""),
+        src.replace("&str", "&[u8]").replace(".as_bytes()", ""),
+    ] {
+        let f = run(&body);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        assert!(!f.assumes.iter().any(|s| s.contains("continuation byte")));
+    }
+    assert!(matches!(
+        run(&src.replace("== 0x80", "== 0x40")).status,
+        Status::Mismatch(_)
+    ));
+}

@@ -161,6 +161,32 @@ impl CExec<'_> {
 }
 
 impl CExec<'_> {
+    /// On a valid UTF-8 string, only an interior continuation byte
+    /// (10xxxxxx) is not a boundary. In particular, do not dereference
+    /// an empty string or a one-past-the-end index.
+    fn rust_char_boundary(&mut self, ctx: &mut Ctx, base: T, len: T, index: T) -> R<T> {
+        let zero = ctx.tm.konst(32, 0);
+        let first = ctx.tm.eq(index, zero);
+        let last = ctx.tm.eq(index, len);
+        let endpoint = ctx.tm.or(first, last);
+        if ctx.branch(endpoint)? {
+            return Ok(ctx.tm.tru());
+        }
+        let inside = ctx.tm.ult(index, len);
+        if !ctx.branch(inside)? {
+            return Ok(ctx.tm.fals());
+        }
+        let address = ctx.tm.add(base, index);
+        Ok(self.utf8_boundary_byte(ctx, address))
+    }
+
+    fn utf8_boundary_byte(&mut self, ctx: &mut Ctx, address: T) -> T {
+        let byte = self.read(ctx, address, 1);
+        let top = ctx.tm.extract(byte, 6, 2);
+        let continuation = ctx.tm.konst(2, 2);
+        ctx.tm.ne(top, continuation)
+    }
+
     /// Rust strings and byte slices compare their contents. Branch on the
     /// lengths first: neither a short prefix match nor an unequal-length
     /// equality test may read past the end of the shorter view.
@@ -169,6 +195,36 @@ impl CExec<'_> {
             return self.unsupported("invalid Rust byte sequence", e);
         };
         let (other, count) = match (method, rest) {
+            ("is_char_boundary", &[(index, _)]) => {
+                let ok = self.rust_char_boundary(ctx, base, len, index)?;
+                return Ok(ctx.tm.zext(ok, 8));
+            }
+            ("str_slice", &[(lo, _), (hi, _)]) => {
+                // The ordinary range operators checked lo <= hi <= len.
+                // Rust additionally requires boundaries at both ends,
+                // even for an empty slice or a discarded result.
+                for index in [lo, hi] {
+                    let ok = self.rust_char_boundary(ctx, base, len, index)?;
+                    if !ctx.implied(ok) {
+                        return self.unsupported("Rust string slice may split a UTF-8 character", e);
+                    }
+                }
+                // A slice ending at zero can still have its end
+                // checked by reading the first byte. It is necessarily
+                // a leading byte on every nonempty Rust string.
+                let zero = ctx.tm.konst(32, 0);
+                let at_start = ctx.tm.eq(hi, zero);
+                let nonempty = ctx.tm.nonzero(len);
+                let has_first = ctx.tm.and(at_start, nonempty);
+                if ctx.branch(has_first)? {
+                    let valid = self.utf8_boundary_byte(ctx, base);
+                    if !ctx.implied(valid) {
+                        ctx.rust.str_boundary = true;
+                        ctx.assume(valid)?;
+                    }
+                }
+                return Ok(ctx.tm.add(base, lo));
+            }
             ("is_ascii", []) => (None, len),
             ("eq" | "ne" | "eq_ignore_ascii_case" | "starts_with" | "ends_with", &[(other, _), (n, _)]) => {
                 let fits = if matches!(method, "starts_with" | "ends_with") {

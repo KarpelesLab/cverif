@@ -356,9 +356,7 @@ impl<'a> Parser<'_, 'a> {
     /// A range denotes a slice place. Its representation already includes
     /// the reference, so a surrounding & or &mut must not borrow it twice.
     pub(super) fn subscript(&mut self, x: Expr, mut sub: Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
-        if is_str(self.prog, x.ty) {
-            return Err("str slicing needs UTF-8 boundary checks".into());
-        }
+        let string = is_str(self.prog, x.ty);
         let loc = sub.loc();
         let range = |s: &str| matches!(s, ".." | "..=");
         let start = if range(sub.peek()) {
@@ -372,7 +370,7 @@ impl<'a> Parser<'_, 'a> {
             self.resolve(value, UINT)?
         };
         let (base, len) = self.array_parts(x)?;
-        let end = self.range_end(&mut sub, len, depth)?;
+        let end = self.range_end(&mut sub, len.clone(), depth)?;
         sub.done()?;
 
         // The pointer field evaluates and saves both bounds once, in
@@ -382,6 +380,17 @@ impl<'a> Parser<'_, 'a> {
         let index = checked(start.clone(), end.clone(), true);
         let index = expr(loc, UINT, EK::Comma(Box::new(hi), Box::new(index)));
         let index = expr(loc, UINT, EK::Comma(Box::new(lo), Box::new(index)));
+        if string {
+            self.prog.strict_aliasing_off = true;
+            let data = self.builtin(
+                "__builtin_rust.bytes.str_slice".into(),
+                base.ty,
+                vec![base, len, index, end.clone()],
+            );
+            let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(end), Box::new(start)));
+            let ty = str_type(self.prog);
+            return Ok((self.aggregate(loc, ty, vec![(0, data), (4, count)]), true));
+        }
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
         let data = self.offset(loc, base, index, stride);

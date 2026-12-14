@@ -11370,6 +11370,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.str_boundary {
+        out.report
+            .assumes
+            .push("Rust str values do not start with a UTF-8 continuation byte".into());
+    }
     if ctx.rust.char_values {
         out.report
             .assumes
