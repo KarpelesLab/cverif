@@ -296,9 +296,12 @@ access, `sym` and `clobber_abi` remain unsupported.
   At the entry to a Rust function under verification, the byte length
   of a slice or string must fit in `isize::MAX`. This is at most
   536,870,911 elements for a slice of `u32` on Thumb.
-  An array passed by value uses AAPCS aggregate layout. These assumptions
-  appear in the report. Only small arrays of at most four bytes are accepted
-  by value under the native ABI.
+  An array passed by value under the C ABI uses AAPCS aggregate layout.
+  Under the native Rust ABI an array up to four bytes uses one integer
+  word, even for `[f32; 1]` on a hard-float target. Larger array results
+  use a private caller-provided location in `r0` with element alignment.
+  Larger native array arguments remain unsupported. These assumptions
+  appear in the report.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
   Passing a struct by value requires `repr(C)` and a C ABI. Local field

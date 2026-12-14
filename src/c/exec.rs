@@ -9101,6 +9101,15 @@ impl<'a> CExec<'a> {
             // The opaque event ABI would constrain unspecified upper bits.
             return self.unsupported("out-of-line native Rust narrow integer call", e);
         }
+        if p.rust.get(&fid).is_some_and(|a| a.native_array_abi)
+            && f.ty
+                .params
+                .iter()
+                .chain([&f.ty.ret])
+                .any(|&t| crate::rust::native_array(p, fid, t) && crate::hardfp::hfa(p, t).is_ok_and(|h| h.is_some()))
+        {
+            return self.unsupported("out-of-line native Rust floating array call", e);
+        }
         if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.tuple_abi) {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
@@ -11990,6 +11999,7 @@ impl<'a> CExec<'a> {
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.slice_abi |= a.slice_abi;
             ctx.rust.array_abi |= a.array_abi;
+            ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.tuple_abi |= a.tuple_abi;

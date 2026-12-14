@@ -8280,7 +8280,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                                 ctx.mem_read(&m.mem, a, n as u8, &mut init)
                             }
                             // A homogeneous floating-point aggregate comes back in s0-s3 / d0-d3.
-                            None if job.hard && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) => {
+                            None if job.hard
+                                && !crate::rust::native_array(p, job.fid, f.ty.ret)
+                                && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) =>
+                            {
                                 ctx.tm.trunc(m.fregs[(off / 4) as usize], n as u8 * 8)
                             }
                             None => ctx.tm.trunc(m.regs[0], n as u8 * 8),
@@ -10368,7 +10371,9 @@ fn verify_attempt(
     let mut classes = Vec::new();
     for (_, &t) in (f.ty.params.iter().enumerate()).filter(|(i, _)| Some(*i) != opts.dropped.map(|d| d as usize)) {
         match crate::hardfp::hfa(prog, t) {
-            Ok(Some((elem, count))) if hard => classes.push(crate::hardfp::Class::Vfp { elem, count }),
+            Ok(Some((elem, count))) if hard && !crate::rust::native_array(prog, fid, t) => {
+                classes.push(crate::hardfp::Class::Vfp { elem, count })
+            }
             Ok(_) => classes.push(crate::hardfp::Class::Core {
                 words: prog.size_of(t).unwrap_or(4).div_ceil(4).max(1),
                 align8: prog.natural_align_of(t) == 8,
@@ -10382,8 +10387,9 @@ fn verify_attempt(
             Err(crate::hardfp::UnionFp) => {}
         }
     }
+    let native_array_result = crate::rust::native_array(prog, fid, f.ty.ret);
     let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
-        Ok(r) => r.filter(|_| hard),
+        Ok(r) => r.filter(|_| hard && !native_array_result),
         Err(crate::hardfp::UnionFp) if hard => {
             out.report.status =
                 Status::Unsupported("union with floating-point members under the hard-float calling convention".into());
@@ -10474,9 +10480,19 @@ fn verify_attempt(
     {
         let slot = ctx.private_base("RET0");
         regs[0] = slot;
-        let low = ctx.tm.extract(slot, 0, 2);
-        let z2 = ctx.tm.konst(2, 0);
-        pre.push(ctx.tm.eq(low, z2));
+        // Native Rust guarantees only element alignment for the result
+        // location. In particular a byte array can begin at any address.
+        let align = if native_array_result {
+            prog.align_of(f.ty.ret)
+        } else {
+            4
+        };
+        if align > 1 {
+            let bits = align.trailing_zeros() as u8;
+            let low = ctx.tm.extract(slot, 0, bits);
+            let zero = ctx.tm.konst(bits, 0);
+            pre.push(ctx.tm.eq(low, zero));
+        }
         Some(slot)
     } else {
         None
@@ -11465,6 +11481,9 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust core paths refer to the standard core library".into());
+    }
+    if ctx.rust.native_array_abi {
+        out.report.assumes.push("Rust native arrays up to four bytes occupy a core word, larger results use a private pointer in r0 with element alignment".into());
     }
     if ctx.rust.array_abi {
         out.report

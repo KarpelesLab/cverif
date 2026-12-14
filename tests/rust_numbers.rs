@@ -1401,3 +1401,70 @@ fn rustc_inferred_local_arrays() {
         assert!(p.funcs[0].unsupported.is_some(), "{invalid}");
     }
 }
+
+#[test]
+fn rustc_native_array_returns() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn single_a(a:[f32;1])->f32{a[0]}
+        #[unsafe(no_mangle)] pub fn single_b(a:f32)->[f32;1]{[a]}
+        #[unsafe(no_mangle)] pub fn float_arr(a:f32,b:f32)->[f32;2]{[b,a]}
+        #[unsafe(no_mangle)] pub fn doubles(a:f64,b:f64)->[f64;3]{[a,b,a]}
+        #[unsafe(no_mangle)] pub fn bytes(a:f64)->[u8;8]{a.to_be_bytes()}
+        #[unsafe(no_mangle)] pub fn wide(a:u64,b:u64)->[u8;16]{((a as u128)<<64 | b as u128).to_le_bytes()}
+        #[unsafe(no_mangle)] pub fn half(a:u16,b:u16)->[u16;3]{[b,a,b]}
+        #[unsafe(no_mangle)] pub fn unaligned(a:u8,b:u8)->[u8;5]{[a,b,a,b,a]}
+        #[unsafe(no_mangle)] pub fn mixed(a:u32,b:u32,c:u32,d:u32,e:u32)->[u32;5]{[e,d,c,b,a]}
+        #[unsafe(no_mangle)] pub fn alias(a:&mut [u8;8], b:u8)->[u8;8]{let result=*a;a[0]=b;result}
+        #[unsafe(no_mangle)] pub fn old(a:&mut [u8;8], b:u8)->[u8;8]{let mut result=*a;result[0]=b;*a=result;result}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("native-array-ret", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            assert!(f.assumes.iter().any(|a| a.contains("Rust native array")), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("single_b", "[f32;1]{[a]}", "[f32;1]{[-a]}"),
+            ("float_arr", "[b,a]", "[a,b]"),
+            ("doubles", "[a,b,a]", "[a,b,b]"),
+            ("bytes", "a.to_be_bytes()", "a.to_le_bytes()"),
+            ("wide", "b as u128", "a as u128"),
+            ("mixed", "[e,d,c,b,a]", "[a,d,c,b,e]"),
+            ("alias", "a[0]=b;result", "a[1]=b;result"),
+            ("old", "*a=result;result", "result"),
+        ] {
+            let p = cverif::rust::parse_text("arrays.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn native_array_result_alignment_and_extent() {
+    // Write four zero bytes, then (result address & mask) to byte 4.
+    // Optionally also clear byte 5. Each access is a single byte.
+    let result = |ty: &str, len: u32, mask: u8, extra: bool| {
+        let mut code = vec![
+            0, 0x21, 1, 0x70, 0x41, 0x70, 0x81, 0x70, 0xc1, 0x70, mask, 0x22, 2, 0x42, 0, 0xd1, 0, 0x22, 2, 0x71,
+        ];
+        if extra {
+            code.extend([0x41, 0x71]);
+        }
+        code.extend([0x70, 0x47]);
+        let image = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+        let src = format!("#[no_mangle] fn f()->[{ty};{len}]{{[0;{len}]}}");
+        check(&image, &src).funcs.remove(0).status
+    };
+    assert_eq!(result("u8", 5, 0, false), Status::Proved);
+    assert!(matches!(result("u8", 5, 1, false), Status::Mismatch(_)));
+    assert_eq!(result("u16", 3, 1, true), Status::Proved);
+    assert!(matches!(result("u16", 3, 2, true), Status::Mismatch(_)));
+    assert!(matches!(result("u8",5,0,true), Status::Mismatch(reason) if reason.contains("outside")));
+}

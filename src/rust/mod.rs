@@ -73,6 +73,7 @@ pub(crate) struct Assumptions {
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
+    pub native_array_abi: bool,
     pub mangled: bool,
     pub method: bool,
 }
@@ -84,6 +85,12 @@ type Result<T> = std::result::Result<T, String>;
 pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
     let elem = memory::slice_elem(prog, ty)?;
     (i32::MAX as u32).checked_div(prog.size_of(elem)?)
+}
+
+/// Native Rust uses an integer word for small arrays, even arrays of
+/// floats under AAPCS-VFP, and a private result pointer for larger ones.
+pub(crate) fn native_array(prog: &Program, fid: u32, ty: TypeId) -> bool {
+    prog.rust.get(&fid).is_some_and(|a| a.native_array_abi) && memory::fixed(prog, ty).is_some()
 }
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
@@ -416,10 +423,17 @@ fn signature(
     };
     for &ty in params.iter().chain([&ret]) {
         if let Some((_, count)) = memory::fixed(prog, ty)
-            && (count == 0 || count > memory::MAX_ELEMENTS || (!c_abi && prog.size_of(ty).is_none_or(|n| n > 4)))
+            && (count == 0 || count > memory::MAX_ELEMENTS)
         {
-            return Err("unsupported Rust array calling convention or size".into());
+            return Err("unsupported Rust array size".into());
         }
+    }
+    if !c_abi
+        && params
+            .iter()
+            .any(|&ty| memory::fixed(prog, ty).is_some() && prog.size_of(ty).is_none_or(|n| n > 4))
+    {
+        return Err("unsupported indirect Rust array argument".into());
     }
     if dynamic::is_object(prog, ret) || (c_abi && params.iter().any(|&ty| dynamic::is_object(prog, ty))) {
         return Err("unsupported Rust trait object calling convention".into());
@@ -843,6 +857,11 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
 
 fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
     let ty = &prog.funcs[id as usize].ty;
+    let arrays = ty
+        .params
+        .iter()
+        .chain([&ty.ret])
+        .any(|&t| memory::fixed(prog, t).is_some());
     prog.rust.insert(
         id,
         Assumptions {
@@ -867,11 +886,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .chain([&ty.ret])
                     .any(|&t| t != BOOL && prog.bits(t) < 32),
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
-            array_abi: ty
-                .params
-                .iter()
-                .chain([&ty.ret])
-                .any(|&t| memory::fixed(prog, t).is_some()),
+            array_abi: c_abi && arrays,
+            native_array_abi: !c_abi && arrays,
             mangled,
             method,
         },
