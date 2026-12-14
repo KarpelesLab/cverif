@@ -2745,3 +2745,100 @@ fn cached_slice_proof_depends_on_parameter_mutability() {
     assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     assert!(f.assumes.iter().all(|s| !s.contains("disjoint byte ranges")));
 }
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+#[test]
+fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
+    thumb_fixture("rust_slice_copy.rs", |level, src, _, report| {
+        let names = ["octets", "words", "trunc", "slide", "by_pointer", "mark"];
+        for name in names {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(&f.status, Status::Unsupported(why) if why.contains("mem")),
+                "{level}: {f:?}"
+            );
+        }
+        if let Some(why) = toolchain::arm_link_missing() {
+            eprintln!("skipping linked Rust copy test: {why}");
+            return;
+        }
+        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_slice_copy.o");
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+        let check = |src: &str, image: &Image| {
+            let p = cverif::rust::parse_text("copies.rs", src).unwrap();
+            verify(&p, image, &Options::default())
+        };
+        let r = check(src, &image);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
+        }
+        assert!(r.funcs.iter().any(|f| f.name.contains("memcpy")));
+        for name in names {
+            assert!(r.funcs.iter().any(|f| f.name == name));
+        }
+        let altered = src
+            .replace(
+                "dst.copy_from_slice(&src[..dst.len()]);",
+                "let n = dst.len() - 1; dst[..n].copy_from_slice(&src[..n]);",
+            )
+            .replace("copy_within(1.., 0)", "copy_within(2.., 0)")
+            .replace("dst[0] = 0x5a", "dst[0] = 0x5b");
+        let wrong = check(&altered, &image);
+        for name in ["trunc", "slide", "mark"] {
+            let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
+        }
+        // Keep the routine's name and return immediately instead of copying.
+        let mut broken = image.clone();
+        let addr = broken
+            .func("__aeabi_memcpy")
+            .or_else(|| broken.func("memcpy"))
+            .unwrap()
+            .addr;
+        let seg = broken
+            .segments
+            .iter_mut()
+            .find(|s| s.addr <= addr && (addr - s.addr) < s.data.len() as u32)
+            .unwrap();
+        let i = (addr - seg.addr) as usize;
+        seg.data[i..i + 2].copy_from_slice(&[0x70, 0x47]);
+        let r = check(src, &broken);
+        let f = r.funcs.iter().find(|f| f.name == "octets").unwrap();
+        assert_ne!(f.status, Status::Proved, "{level}: {f:?}");
+    });
+}
+
+#[test]
+fn rust_dynamic_copies_require_representable_and_disjoint_byte_ranges() {
+    let ret = &[0x70, 0x47];
+    let src = "#[no_mangle] unsafe fn f(src:*const u32,dst:*mut u32,n:usize){
+        unsafe {core::ptr::copy_nonoverlapping(src,dst,n);}
+    }";
+    let status = raw(src, ret);
+    assert!(
+        matches!(&status, Status::Unsupported(why) if why.contains("wrap")),
+        "{status:?}"
+    );
+    let src = "type Bytes=&'static [u8]; #[no_mangle] fn f(a: Bytes, b:&mut [u8]){
+        if a.len()==b.len() { b.copy_from_slice(a); }
+    }";
+    let status = raw(src, ret);
+    assert!(
+        matches!(&status, Status::Unsupported(why) if why.contains("overlap")),
+        "{status:?}"
+    );
+    let src = src.replace("a: Bytes", "a: &[u8]");
+    let status = raw(&src, ret);
+    assert!(
+        matches!(&status, Status::Unsupported(why) if why.contains("helper")),
+        "{status:?}"
+    );
+    let no_op = "#[no_mangle] fn f(b:&mut [u8]) { b.copy_within(..,0); }";
+    assert_eq!(raw(no_op, ret), Status::Proved);
+}

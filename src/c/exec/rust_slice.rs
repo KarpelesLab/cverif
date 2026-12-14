@@ -4,10 +4,15 @@
 use super::*;
 
 fn byte_count(ctx: &mut Ctx, count: T, stride: u32) -> R<u32> {
+    inline_bytes(ctx, count, stride)?
+        .ok_or_else(|| Stop::Unsupported("Rust slice operation requires a small bounded length".into()))
+}
+
+fn inline_bytes(ctx: &mut Ctx, count: T, stride: u32) -> R<Option<u32>> {
     let count = ctx.settle(count)?;
     let limit = MAX_MEM_INLINE / u64::from(stride);
     if let Some(n) = ctx.unique_value(count).filter(|&n| n <= limit) {
-        return Ok(n as u32 * stride);
+        return Ok(Some(n as u32 * stride));
     }
 
     // For a short dynamic range, explore each feasible size. Prove the
@@ -16,9 +21,7 @@ fn byte_count(ctx: &mut Ctx, count: T, stride: u32) -> R<u32> {
     let upper = ctx.tm.konst(32, hi);
     let bounded = ctx.tm.ule(count, upper);
     if !ctx.implied(bounded) {
-        return Err(Stop::Unsupported(
-            "Rust slice operation requires a small bounded length".into(),
-        ));
+        return Ok(None);
     }
     while lo < hi {
         let mid = (lo + hi) / 2;
@@ -31,7 +34,7 @@ fn byte_count(ctx: &mut Ctx, count: T, stride: u32) -> R<u32> {
             lo = mid + 1;
         }
     }
-    Ok(lo as u32 * stride)
+    Ok(Some(lo as u32 * stride))
 }
 
 fn offset(ctx: &mut Ctx, addr: T, index: T, stride: u32) -> T {
@@ -175,6 +178,60 @@ impl CExec<'_> {
         ctx.mem_write(&mut self.mem, b, size, va);
     }
 
+    /// A variable-size copy can be checked as a call instead of enumerating
+    /// its bytes. Only the code of a verified memory routine gives this event
+    /// its meaning. Unknown calls and inlined loops cannot discharge it.
+    fn rust_copy_event(&mut self, ctx: &mut Ctx, dst: T, src: T, count: T, stride: u32, allow_overlap: bool) -> R<()> {
+        let limit = ctx.tm.konst(32, u64::from(i32::MAX as u32 / stride));
+        let fits = ctx.tm.ule(count, limit);
+        let n = ctx.tm.scale(count, u64::from(stride));
+        let src_end = ctx.tm.add(src, n);
+        let dst_end = ctx.tm.add(dst, n);
+        let reads = ctx.tm.ule(src, src_end);
+        let writes = ctx.tm.ule(dst, dst_end);
+        if !ctx.implied(fits) || !ctx.implied(reads) || !ctx.implied(writes) {
+            return Err(Stop::Unsupported("Rust copy byte range may wrap".into()));
+        }
+        let zero = ctx.tm.konst(32, 0);
+        let empty = ctx.tm.eq(n, zero);
+        if !allow_overlap {
+            // A memcpy contract is only available for disjoint ranges.
+            // Require the input and path facts to establish this even
+            // when the method came from an unsafe pointer operation.
+            let before = ctx.tm.ule(src_end, dst);
+            let after = ctx.tm.ule(dst_end, src);
+            let separate = ctx.tm.or(before, after);
+            let valid = ctx.tm.or(empty, separate);
+            if !ctx.implied(valid) {
+                return Err(Stop::Unsupported("Rust copy ranges may overlap".into()));
+            }
+        }
+        self.range_in_object(ctx, dst, n)?;
+        self.range_in_object(ctx, src, n)?;
+        // The compiler can elide an empty copy. Keep timing checks on the
+        // original path so a branch on the length remains observable.
+        if self.search_split && ctx.branch(empty)? {
+            return Ok(());
+        }
+        let routine = if allow_overlap { "memmove" } else { "memcpy" };
+        self.pending_library = true;
+        self.pending_fp = Default::default();
+        self.pending_fp.groups = vec![(1, None); 3];
+        self.pending_masks.clear();
+        if ctx.region(dst).is_some() {
+            self.pending_range = Some((dst, Some(n)));
+        } else {
+            self.pending_world = Some((dst, n));
+        }
+        self.event(ctx, routine, vec![(dst, false), (src, false), (n, false)], None, false);
+        let ev = self.events.last_mut().expect("Rust copy event");
+        if ev.name != routine {
+            return Err(Stop::Unsupported("aliased Rust copy helper".into()));
+        }
+        ev.rust_copy = true;
+        Ok(())
+    }
+
     pub(super) fn rust_slice_write(
         &mut self,
         ctx: &mut Ctx,
@@ -212,7 +269,15 @@ impl CExec<'_> {
                 if !self.rust_guard(ctx, equal)? {
                     return self.unsupported("Rust slice lengths may differ", e);
                 }
-                let bytes = byte_count(ctx, len, stride)?;
+                let swap = matches!(method, "swap_with_slice" | "swap_nonoverlapping");
+                let bytes = if swap {
+                    byte_count(ctx, len, stride)?
+                } else if let Some(bytes) = inline_bytes(ctx, len, stride)? {
+                    bytes
+                } else {
+                    self.rust_copy_event(ctx, base, other, len, stride, method == "move")?;
+                    return Ok(ctx.tm.konst(32, 0));
+                };
                 let count = ctx.tm.konst(32, u64::from(bytes));
                 self.range_in_object(ctx, base, count)?;
                 self.range_in_object(ctx, other, count)?;
@@ -222,7 +287,7 @@ impl CExec<'_> {
                 if matches!(method, "copy_nonoverlapping" | "swap_nonoverlapping") {
                     no_partial_overlap(ctx, base, other, bytes);
                 }
-                if matches!(method, "swap_with_slice" | "swap_nonoverlapping") {
+                if swap {
                     for i in (0..bytes).step_by(stride as usize) {
                         let a = ctx.tm.add_const(base, u64::from(i));
                         let b = ctx.tm.add_const(other, u64::from(i));
@@ -246,9 +311,15 @@ impl CExec<'_> {
                 if !ctx.implied(ok) {
                     return self.unsupported("Rust copy_within may be out of bounds", e);
                 }
-                let bytes = byte_count(ctx, n, stride)?;
                 let dst = offset(ctx, base, to, stride);
                 let src = offset(ctx, base, start, stride);
+                if dst == src {
+                    return Ok(ctx.tm.konst(32, 0));
+                }
+                let Some(bytes) = inline_bytes(ctx, n, stride)? else {
+                    self.rust_copy_event(ctx, dst, src, n, stride, true)?;
+                    return Ok(ctx.tm.konst(32, 0));
+                };
                 let count = ctx.tm.konst(32, u64::from(bytes));
                 self.range_in_object(ctx, dst, count)?;
                 self.range_in_object(ctx, src, count)?;

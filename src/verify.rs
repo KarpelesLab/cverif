@@ -7857,6 +7857,18 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         None,
                     ));
                 }
+                // A Rust intrinsic is a memory effect. Even a matching
+                // plain memcpy/memmove call needs an actual contract.
+                if ev.rust_copy {
+                    if !library_verified(job, &entry) {
+                        return Err(no_code(&entry));
+                    }
+                    // The alignment belongs to the actual Arm entry point,
+                    // even when the arguments match a plain C library call.
+                    if name != entry {
+                        note_call_align(ctx, job, &m, &entry);
+                    }
+                }
                 // Which code the proof rests on, where the name stands for several addresses.
                 if let Some(&fid) = job.opaque_names.get(name.as_str()) {
                     let has_copies = job.env.copies.values().any(|&c| c == fid);
@@ -8314,6 +8326,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 if let Some(ev) = cx.events.get(k) {
                     bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
+                    if ev.rust_copy {
+                        return Err(Stop::Unsupported("Rust copy needs a matching memory helper".into()));
+                    }
                     return Err(Stop::Mismatch(format!("binary returns without {}", doing(ev)), None));
                 }
                 if halted {
