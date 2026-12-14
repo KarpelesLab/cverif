@@ -266,6 +266,22 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    pub(super) fn return_statement(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
+        let loc = c.loc();
+        let expected = self.return_type();
+        let value = if matches!(c.peek(), "" | ";" | ",") {
+            if expected.is_some_and(|ty| ty != VOID) {
+                return Err("missing Rust return value".into());
+            }
+            None
+        } else if let Some(ty) = expected {
+            Some(self.value_at(c, Some(ty), depth)?)
+        } else {
+            Some(self.parse_expr(c, 1, depth)?)
+        };
+        self.return_to_caller(loc, value)
+    }
+
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         if c.eat(";") {
             return Ok(SK::Empty);
@@ -328,22 +344,11 @@ impl<'a> Parser<'_, 'a> {
             return self.for_loop(c, depth);
         }
         if c.eat("return") {
-            let loc = c.loc();
-            let expected = self.return_type();
-            let x = if c.t.is_empty() || c.peek() == ";" {
-                if expected.is_some_and(|ty| ty != VOID) {
-                    return Err("missing Rust return value".into());
-                }
-                None
-            } else if let Some(ty) = expected {
-                Some(self.value(c, Some(ty))?)
-            } else {
-                Some(self.parse_expr(c, 1, 0)?)
-            };
+            let kind = self.return_statement(c, 0)?;
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
-            return self.return_to_caller(loc, x);
+            return Ok(kind);
         }
         if c.peek() == "if" {
             let mut arms = Vec::new();
@@ -404,7 +409,11 @@ impl<'a> Parser<'_, 'a> {
             return Ok(SK::While(test, Box::new(body)));
         }
         if c.eat("break") {
-            return self.loop_break(c);
+            let kind = self.loop_break(c, 0)?;
+            if !c.t.is_empty() {
+                c.expect(";")?;
+            }
+            return Ok(kind);
         }
         if c.eat("continue") {
             if !c.t.is_empty() {
@@ -497,6 +506,9 @@ impl<'a> Parser<'_, 'a> {
         }
         if !c.t.is_empty() {
             c.expect(";")?;
+        }
+        if left.ty == expr::NEVER {
+            return Ok(SK::Expr(self.resolve(left, VOID)?));
         }
         if left.ty == VOID {
             return Ok(SK::Expr(left));

@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_loop_values_and_control() {
-    rust_source::check_fixture("rust_loops", 12);
+    rust_source::check_fixture("rust_loops", 18);
 }
 
 fn check(body: &str) -> Status {
@@ -42,4 +42,18 @@ fn embedded_control_flow_stays_in_its_operand() {
     ));
     let scoped = "let y = { let mut n = 0u32; while n < 2 { x ^= n; n += 1; } x }; y";
     assert!(matches!(check(scoped), Status::Mismatch(_)));
+}
+
+#[test]
+fn diverging_arms_do_not_supply_a_fallback_value() {
+    for body in [
+        "let v = match x { 1 => return 1, _ => x }; v",
+        "let v = if x == 1 { return 1; } else { x }; v",
+        "let v = loop { let a = match x { 1 => break 1, _ => x }; break a }; v",
+        "let f = || match x { 1 => return 1, _ => x }; f()",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+        let changed = body.replace("return 1", "return 2").replace("break 1", "break 2");
+        assert!(matches!(check(&changed), Status::Mismatch(_)), "{changed}");
+    }
 }

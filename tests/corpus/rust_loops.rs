@@ -131,3 +131,54 @@ pub fn transfer(mut x:u32) -> u32 {
     }
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn leave_match(x:u32) -> u32 {
+    let a = match x {
+        0 => return 100,
+        1 | 2 => 7,
+        _ => 3,
+    };
+    a ^ x
+}
+
+#[unsafe(no_mangle)]
+pub fn leave_if(x:u32, y:u32) -> u32 {
+    let v = if y == 0 { return 5; } else { x / y };
+    v ^ 11
+}
+
+#[unsafe(no_mangle)]
+pub fn leave_option(x:Option<u32>) -> u32 {
+    let v = match x {
+        Some(v) => v,
+        None => return 7,
+    };
+    v.rotate_left(3)
+}
+
+#[unsafe(no_mangle)]
+pub fn leave_sum(x:u32) -> u32 {
+    let mut sum = 0u32;
+    for n in 0..4u32 {
+        let v = match (x >> n) & 3 {
+            0 => break,
+            1 => continue,
+            k => k,
+        };
+        sum += v;
+    }
+    sum
+}
+
+#[unsafe(no_mangle)]
+pub fn closure_branch(x:u32) -> u32 {
+    let callback = |n:u32| if n > 1 { n ^ 5 } else { return 42 };
+    callback(x).wrapping_add(3)
+}
+
+#[unsafe(no_mangle)]
+pub fn leave_result(x:u32) -> Result<u32,u32> {
+    let v:Result<u32,u32> = if x == 0 { return Err(2) } else { Ok(x) };
+    Ok(v? ^ 1)
+}

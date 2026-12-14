@@ -11,9 +11,13 @@ pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 
 const INFER_RESULT: TypeId = TypeId::MAX - 3;
 pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
+pub(super) const NEVER: TypeId = TypeId::MAX - 5;
 
 fn inferred(ty: TypeId) -> bool {
-    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE)
+    matches!(
+        ty,
+        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER
+    )
 }
 
 fn float(ty: TypeId) -> bool {
@@ -123,6 +127,29 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == NEVER {
+            if inferred(ty) {
+                return Err("unresolved type after a Rust control transfer".into());
+            }
+            // Every leaf follows an unconditional jump. It has no runtime
+            // value, but the containing operator still needs a concrete type.
+            x.ty = ty;
+            x.kind = match x.kind {
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                EK::Const(0) if ty == VOID || self.prog.is_scalar(ty) => EK::Const(0),
+                EK::Const(0) => {
+                    let id = self.locals.len() as u32;
+                    self.locals.push(Local {
+                        name: "<unreachable>".into(),
+                        ty,
+                    });
+                    EK::Load(Box::new(expr(x.loc, ty, EK::Local(id))))
+                }
+                _ => return Err("unsupported Rust diverging expression".into()),
+            };
+            return Ok(x);
+        }
         if x.ty == INFER_TUPLE && types::is_tuple(self.prog, ty) {
             x.ty = ty;
             x.kind = match x.kind {
@@ -236,6 +263,29 @@ impl<'a> Parser<'_, 'a> {
             Some(ty) => Ok((self.resolve(a, ty)?, self.resolve(b, ty)?)),
             None => Ok((a, b)),
         }
+    }
+
+    /// An arm ending in a jump coerces to the other arm's type.
+    /// When that arm still needs inference, resolve both together later.
+    pub(super) fn branch(&mut self, loc: Loc, test: Expr, mut yes: Expr, mut no: Expr) -> Result<Expr> {
+        let ty = if yes.ty == NEVER || no.ty == NEVER {
+            let ty = if yes.ty == NEVER { no.ty } else { yes.ty };
+            if !inferred(ty) {
+                if yes.ty == NEVER {
+                    yes = self.resolve(yes, ty)?;
+                }
+                if no.ty == NEVER {
+                    no = self.resolve(no, ty)?;
+                }
+            }
+            ty
+        } else if yes.ty == VOID && no.ty == VOID {
+            VOID
+        } else {
+            (yes, no) = self.unify(yes, no, INFER)?;
+            yes.ty
+        };
+        Ok(expr(loc, ty, EK::Cond(Box::new(test), Box::new(yes), Box::new(no))))
     }
 
     // The shared executor returns an int for C comparisons and logical
@@ -648,6 +698,14 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
+            "return" | "break" | "continue" => {
+                let kind = match c.next()? {
+                    "return" => self.return_statement(c, depth + 1)?,
+                    "break" => self.loop_break(c, depth + 1)?,
+                    _ => SK::Continue,
+                };
+                Ok(self.control_value(vec![Stmt { loc, kind }], expr(loc, NEVER, EK::Const(0))))
+            }
             "loop" => {
                 c.next()?;
                 let (stmt, value) = self.loop_body(c.group("{")?, depth)?;
@@ -690,8 +748,7 @@ impl<'a> Parser<'_, 'a> {
                 } else {
                     self.value_block(c.group("{")?, depth + 1)?
                 };
-                let (a, b) = self.unify(a, b, INFER)?;
-                Ok(expr(loc, a.ty, EK::Cond(Box::new(cond), Box::new(a), Box::new(b))))
+                self.branch(loc, cond, a, b)
             }
             "true" | "false" => Ok(expr(loc, BOOL, EK::Const(u64::from(c.next()? == "true")))),
             "&" => {

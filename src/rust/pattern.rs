@@ -1,7 +1,7 @@
 //! Scalar, string and byte string matches. Save the scrutinee once, then select the first arm
 //! whose pattern and guard both succeed. Short circuiting matters for
 //! guards that would panic outside their pattern.
-use super::expr::{INFER, expr};
+use super::expr::expr;
 use super::*;
 use std::collections::HashSet;
 
@@ -149,8 +149,7 @@ impl<'a> Parser<'_, 'a> {
         mut result: Expr,
     ) -> Result<Expr> {
         for (test, yes) in branches.into_iter().rev() {
-            let (yes, no) = self.unify(yes, result, INFER)?;
-            result = expr(loc, yes.ty, EK::Cond(Box::new(test), Box::new(yes), Box::new(no)));
+            result = self.branch(loc, test, yes, result)?;
         }
         Ok(expr(loc, result.ty, EK::Comma(Box::new(save), Box::new(result))))
     }

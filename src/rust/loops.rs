@@ -37,9 +37,9 @@ impl<'a> Parser<'_, 'a> {
         Ok((stmt, result))
     }
 
-    pub(super) fn loop_break(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
+    pub(super) fn loop_break(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
         let loc = c.loc();
-        if c.t.is_empty() || c.eat(";") {
+        if matches!(c.peek(), "" | ";" | ",") {
             match self.control.target {
                 Some(Target::Value(_)) => return Err("missing Rust loop result".into()),
                 Some(_) => self.control.target = Some(Target::Unit),
@@ -47,10 +47,7 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(SK::Break);
         }
-        let value = self.parse_expr(c, 1, 0)?;
-        if !c.t.is_empty() {
-            c.expect(";")?;
-        }
+        let value = self.parse_expr(c, 1, depth)?;
         let mut target = self.control.target.take().ok_or("unexpected Rust break value")?;
         let init = target.write(self, value)?;
         self.control.target = Some(target);

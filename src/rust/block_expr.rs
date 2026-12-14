@@ -70,6 +70,15 @@ fn needs_control(stmt: &Stmt) -> bool {
     }
 }
 
+fn jumps(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        SK::Return(_) | SK::Break | SK::Continue | SK::Goto(_) => true,
+        SK::Block(stmts) => stmts.last().is_some_and(jumps),
+        SK::If(_, yes, Some(no)) => jumps(yes) && jumps(no),
+        _ => false,
+    }
+}
+
 /// A block-like statement may omit its semicolon. In the final stretch
 /// after the last semicolon, leave the last value-producing block (and
 /// its postfix operators) to the expression parser.
@@ -154,7 +163,9 @@ impl<'a> Parser<'_, 'a> {
             let kind = self.statement(&mut body, false, depth + 1)?;
             prefix.push(Stmt { kind, loc });
         }
-        let tail = if body.t.is_empty() {
+        let tail = if body.t.is_empty() && prefix.last().is_some_and(jumps) {
+            expr(loc, expr::NEVER, EK::Const(0))
+        } else if body.t.is_empty() {
             unit(loc)
         } else {
             let value = self.parse_expr(&mut body, 1, depth + 1)?;

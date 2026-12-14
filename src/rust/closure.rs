@@ -195,15 +195,17 @@ impl<'a> Parser<'_, 'a> {
         let mut result = parsed?;
         body.done()?;
         let loc = result.loc;
-        if result.ty != VOID
+        let diverges = result.ty == expr::NEVER;
+        if diverges {
+            result = self.resolve(result, VOID)?;
+        } else if result.ty != VOID
             && let Some(ty) = call.ret
         {
             result = self.resolve(result, ty)?;
         }
         if !matches!(exit.target, loops::Target::Pending) {
-            // The tail also reaches this invocation's label. A unit tail
-            // after an unconditional return has no value to store.
-            let store = if result.ty == VOID {
+            // An unconditional transfer has no tail value to store.
+            let store = if diverges {
                 SK::Expr(result)
             } else {
                 exit.target.write(self, result)?
