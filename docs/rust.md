@@ -467,6 +467,14 @@ requirements.
   type of a local array, including in `let mut a = [0; 4]; a[2] = x;`
   followed by `u32::from_le_bytes(a)`. An earlier read of an element
   can still require an annotation such as `[0u8; 4]`.
+- A slice of scalar elements can supply an array or an array reference
+  when the expected type fixes the length. For example,
+  `u32::from_be_bytes(buf[..4].try_into().unwrap())` requires a proof
+  that `buf` has at least four bytes. Converting `buf` directly with
+  `try_into().unwrap()` requires exactly four bytes. The verifier also
+  handles `expect(message)`, `unwrap_or(default)` and `ok()?` in this
+  position. It copies an owned array before evaluating an eager argument
+  and preserves the original storage for borrowed arrays.
 - `f32` and `f64` support arithmetic, comparisons, conversions, bit
   reinterpretation and classification methods. Rust float-to-integer casts
   saturate and map NaN to zero. Floating-point calculations share the

@@ -921,7 +921,7 @@ impl<'a> Parser<'_, 'a> {
                     return Ok(expr(loc, self.prog.ptr_to(x.ty), EK::Addr(place)));
                 }
                 c.eat("mut");
-                self.expression(c, 11, depth + 1, true)
+                self.expression(c, 11, depth + 1, true, None)
             }
             "-" | "!" | "*" => {
                 let op = c.next()?;
@@ -1147,10 +1147,17 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn parse_expr(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {
-        self.expression(c, min, depth, false)
+        self.expression(c, min, depth, false, None)
     }
 
-    fn expression(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize, borrowing: bool) -> Result<Expr> {
+    pub(super) fn expression(
+        &mut self,
+        c: &mut Cursor<'a>,
+        min: u8,
+        depth: usize,
+        borrowing: bool,
+        want: Option<TypeId>,
+    ) -> Result<Expr> {
         check_depth(depth)?;
         let mut x = self.atom(c, depth)?;
         let mut nesting = depth;
@@ -1209,7 +1216,12 @@ impl<'a> Parser<'_, 'a> {
                 }
                 "." => {
                     let name = c.next()?;
-                    if name == "cast" && c.eat("::") {
+                    if name == "try_into"
+                        && self.is_array(x.ty)
+                        && let Some(target) = want
+                    {
+                        self.try_array_conversion(x, c, target, nesting)?
+                    } else if name == "cast" && c.eat("::") {
                         c.expect("<")?;
                         let to = c.ty(self.prog, self.names, self.module)?;
                         c.expect(">")?;
@@ -1245,7 +1257,7 @@ impl<'a> Parser<'_, 'a> {
         {
             value
         } else {
-            self.parse_expr(c, 1, depth)?
+            self.expression(c, 1, depth, false, want)?
         };
         let ty = want.unwrap_or(x.ty);
         self.resolve(x, ty)

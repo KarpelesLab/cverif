@@ -14,6 +14,7 @@ pub(crate) mod character;
 mod closure;
 mod combinator;
 mod constant;
+mod conversion;
 mod destructure;
 mod drops;
 mod dynamic;

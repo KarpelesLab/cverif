@@ -1,0 +1,91 @@
+//! Standard slice conversions whose fixed-size target is known at the call.
+
+use super::block_expr::sequence;
+use super::expr::{cast, expr};
+use super::*;
+
+impl<'a> Parser<'_, 'a> {
+    /// Keep the Result private to this chain. The successful array or
+    /// reference is never stored in the scalar Result representation.
+    pub(super) fn try_array_conversion(
+        &mut self,
+        source: Expr,
+        c: &mut Cursor<'a>,
+        target: TypeId,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.check_memory_method("try_into")?;
+        c.group("(")?.done()?;
+        c.expect(".")?;
+        let method = c.next()?;
+        self.check_memory_method(method)?;
+        let mut args = c.group("(")?;
+        let propagate = method == "ok" && c.eat("?");
+        if expr::precedence(c.peek()) != 0 {
+            return Err("unknown target of Rust array conversion".into());
+        }
+
+        let borrowed = memory::is_ref(self.prog, target);
+        let array = if borrowed {
+            self.prog.pointee(target).unwrap()
+        } else {
+            target
+        };
+        let (elem, n) = memory::fixed(self.prog, array).ok_or("expected fixed Rust array target")?;
+        if !self.prog.is_arith(elem) || !borrowed && n > memory::MAX_ELEMENTS {
+            return Err("unsupported Rust array conversion".into());
+        }
+
+        let loc = source.loc;
+        let (save, input) = self.save("<conversion source>", source);
+        let (valid, value) = if input.ty == target {
+            // The blanket identity conversion is infallible.
+            (expr(loc, BOOL, EK::Const(1)), input)
+        } else if memory::slice_elem(self.prog, input.ty) == Some(elem) && !memory::is_str(self.prog, input.ty) {
+            let (data, len) = self.array_parts(input)?;
+            let valid = self.binary("==", len, expr(loc, UINT, EK::Const(n.into())))?;
+            self.prog.strict_aliasing_off = true;
+            let pointer = cast(data, memory::reference(self.prog, array));
+            let value = if borrowed {
+                pointer
+            } else {
+                let place = expr(loc, array, EK::Deref(Box::new(pointer)));
+                expr(loc, array, EK::Load(Box::new(place)))
+            };
+            (valid, value)
+        } else {
+            return Err("expected a slice with matching elements".into());
+        };
+
+        // Only an exact length permits a copy. Snapshot the successful
+        // result before any eager fallback or message can change the input.
+        let (snapshot, converted) = self.save("<converted array>", value);
+        let stmt = |kind| Stmt { loc, kind };
+        let mut setup = vec![
+            stmt(SK::Expr(save)),
+            stmt(SK::If(valid.clone(), Box::new(stmt(SK::Expr(snapshot))), None)),
+        ];
+        let result = match method {
+            "unwrap" => self.require_variant(converted, valid, None)?,
+            "expect" => {
+                let msg = self.parse_expr(&mut args, 1, depth + 1)?;
+                args.eat(",");
+                self.require_variant(converted, valid, Some(msg))?
+            }
+            "unwrap_or" => {
+                let fallback = self.value_at(&mut args, Some(target), depth + 1)?;
+                args.eat(",");
+                let (save, read) = self.save("<conversion fallback>", fallback);
+                setup.push(stmt(SK::Expr(save)));
+                self.branch(loc, valid, converted, read)?
+            }
+            "ok" if propagate => {
+                let success = self.wrap_option(expr(loc, VOID, EK::Const(0)), valid)?;
+                sequence(self.propagate(success)?, converted)
+            }
+            _ => return Err("unsupported Rust array conversion method".into()),
+        };
+        args.done()?;
+        Ok(self.control_value(setup, result))
+    }
+}

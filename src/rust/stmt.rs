@@ -405,7 +405,7 @@ impl<'a> Parser<'_, 'a> {
         } else if tail && let Some(record) = self.contextual_record(c, self.ret, 0, true)? {
             record
         } else {
-            self.parse_expr(c, 1, 0)?
+            self.expression(c, 1, 0, false, tail.then_some(self.ret))?
         };
         if matches!(
             c.peek(),

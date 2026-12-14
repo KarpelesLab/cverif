@@ -1853,3 +1853,107 @@ fn named_array_rest_requires_one_known_length() {
         assert!(matches!(raw(&bad, code), Status::Unsupported(_)), "{bad}");
     }
 }
+
+#[test]
+fn thumb_slice_conversions() {
+    thumb_mutants(
+        "rust_slice_conversion.rs",
+        &[
+            ("packet", "a[1..5]", "a[2..6]"),
+            ("guarded", "a.len() < 4", "a.len() <= 4"),
+            ("exactly_four", "        9", "        8"),
+            ("words", "pair[1].rotate_left(1)", "pair[1].rotate_left(3)"),
+            ("borrowed", "&a[2..]", "&a[..2]"),
+            ("change", "pair[1] = x", "pair[0] = x"),
+            ("fallback", "unwrap_or([0; 4])", "unwrap_or([1; 4])"),
+            ("optional", "from_be_bytes(data)", "from_le_bytes(data)"),
+            ("array_tail", "a[1..].try_into()", "a[..4].try_into()"),
+            ("eager", "a[1] = 8", "a[1] = 7"),
+        ],
+    );
+}
+
+#[test]
+fn slice_conversion_requires_exact_length_even_if_unused() {
+    let code = &[0x70, 0x47];
+    let exact = "#[no_mangle] fn f(x:u32, a:&[u8])->u32 {
+        if a.len() == 4 { let _: [u8;4] = a.try_into().unwrap(); }
+        x
+    }";
+    assert_eq!(raw(exact, code), Status::Proved);
+    for condition in ["a.len() >= 4", "a.len() < 4", "true"] {
+        let status = raw(&exact.replace("a.len() == 4", condition), code);
+        assert!(matches!(status, Status::Unsupported(_)), "{condition}: {status:?}");
+    }
+    let short = "#[no_mangle] fn f(x:u32,a:&[u8;3])->u32 {
+        let _: [u8;4] = a[..].try_into().expect(\"four\");
+        x
+    }";
+    assert!(matches!(raw(short, code), Status::Unsupported(_)));
+    let unchecked = short.replace("a:&[u8;3]", "a:&[u8]").replace("a[..]", "a[..4]");
+    assert!(matches!(raw(&unchecked, code), Status::Unsupported(_)));
+    let recover = short.replace("expect(\"four\")", "unwrap_or([0;4])");
+    assert_eq!(raw(&recover, code), Status::Proved);
+}
+
+#[test]
+fn slice_conversion_checks_method_resolution_and_types() {
+    let code = &[0x70, 0x47];
+    let f = "#[no_mangle] fn f(x:u32)->u32 {
+        let a = [x];
+        let b: [u32;1] = a[..].try_into().unwrap();
+        b[0]
+    }";
+    for prefix in [
+        "",
+        "use core::convert::TryInto;",
+        "use std::convert::TryInto as Convert;",
+    ] {
+        assert_eq!(raw(&format!("{prefix} {f}"), code), Status::Proved, "{prefix}");
+    }
+    for prefix in [
+        "trait T { fn try_into(self) -> u32; }",
+        "trait T { fn r#try_into(self) -> u32; }",
+        "trait T { fn unwrap(self) -> u32; }",
+        "use other::TryInto;",
+        "use other::TryInto as _;",
+        "use other as core; use core::convert::TryInto;",
+        "use other as std; use std::convert::TryInto;",
+    ] {
+        let status = raw(&format!("{prefix} {f}"), code);
+        assert!(matches!(status, Status::Unsupported(_)), "{prefix}: {status:?}");
+    }
+    for change in [
+        f.replace("a[..]", "(&a)"),
+        f.replace("a[..]", "\"abcd\""),
+        f.replace("[u32;1]", "[u8;1]"),
+        f.replace("try_into()", "try_into(1)"),
+        f.replace("unwrap()", "unwrap(1)"),
+        f.replace("unwrap()", "expect(123u32)"),
+        f.replace("unwrap()", "ok()?"),
+    ] {
+        let status = raw(&change, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{change}: {status:?}");
+    }
+    assert_eq!(raw(&f.replace("a[..]", "a"), code), Status::Proved);
+    let borrowed = f.replace("[u32;1]", "&[u32;1]").replace("a[..]", "(&a)");
+    assert_eq!(raw(&borrowed, code), Status::Proved);
+}
+
+#[test]
+fn slice_conversion_saves_input_once_before_eager_arguments() {
+    let f = r#"
+        #[no_mangle] fn f(x:u32)->u32 {
+            let mut a = [x, 0];
+            let mut count = 0u32;
+            let b: [u32;1] = a[..{count += 1; 1usize}].try_into().expect({
+                a[0] = 7;
+                "one"
+            });
+            b[0] ^ a[0] ^ count
+        }
+    "#;
+    let identity = &[0x70, 0x47];
+    assert_eq!(raw(&f.replace("= 7", "= 1"), identity), Status::Proved);
+    assert!(matches!(raw(f, identity), Status::Mismatch(_)));
+}
