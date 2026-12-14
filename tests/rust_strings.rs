@@ -206,3 +206,32 @@ fn beginning_of_str_assumption_is_local_to_slicing() {
         Status::Mismatch(_)
     ));
 }
+
+#[test]
+fn rustc_optional_str_views() {
+    rust_source::check_fixture("rust_str_get", 15);
+}
+
+#[test]
+fn optional_str_views_preserve_panics_and_none() {
+    for body in [
+        r#""é".get(..1).unwrap().len()"#,
+        "s.get(i..).unwrap().len()",
+        r#"s.get(..).unwrap_or(&"é"[1..]).len()"#,
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(s:&str,i:usize)->usize {{ {body} }}"#);
+        let status = zero(&src);
+        assert!(matches!(status, Status::Unsupported(_)), "{body}: {status:?}");
+    }
+    for body in [
+        r#""é".get(..1).is_none()"#,
+        r#""é".get(1..1).is_none()"#,
+        r#""é".get(2..2).is_some()"#,
+        "s.get(..=usize::MAX).is_none()",
+        "s.get(i..).is_some()",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(s:&str,i:usize)->bool {{ {body} }}"#);
+        let status = zero(&src);
+        assert!(matches!(status, Status::Mismatch(_)), "{body}: {status:?}");
+    }
+}

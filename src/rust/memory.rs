@@ -296,7 +296,14 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         if let Some(elem) = slice_elem(self.prog, x.ty) {
             let EK::Load(place) = x.kind else {
-                return Err("expected a slice place".into());
+                // A choice of string views or an unwrapped Option has
+                // no single place. Save it before selecting both words.
+                if !is_str(self.prog, x.ty) {
+                    return Err("expected a slice place".into());
+                }
+                let (save, read) = self.save("<str view>", x);
+                let (data, len) = self.array_parts(read)?;
+                return Ok((block_expr::sequence(save, data), len));
             };
             // The data pointer is always evaluated first. For a temporary
             // slice, this initializes both fields exactly once.

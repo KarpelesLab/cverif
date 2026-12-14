@@ -53,7 +53,11 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
-    if !integer(inner) && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE) && !memory::is_ref(prog, inner) {
+    if !integer(inner)
+        && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
+        && !memory::is_ref(prog, inner)
+        && !memory::is_str(prog, inner)
+    {
         return Err("unsupported Rust Option payload".into());
     }
     if let Some(id) = prog
@@ -95,7 +99,11 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
         let ty = option_type(self.prog, inner)?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
-        let value = value.unwrap_or_else(|| expr(loc, inner, EK::Const(0)));
+        let value = match value {
+            Some(value) => value,
+            None if memory::is_str(self.prog, inner) => self.string_data(loc, vec![], false)?,
+            None => expr(loc, inner, EK::Const(0)),
+        };
         let width = self.prog.size_of(inner).unwrap();
         Ok(self.aggregate(loc, ty, vec![(0, value), (width, flag)]))
     }
@@ -219,6 +227,10 @@ impl<'a> Parser<'_, 'a> {
             }
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
+            ("unwrap", None) if memory::is_str(self.prog, ty) => {
+                let checked = self.builtin("__builtin_rust.unwrap".into(), BOOL, vec![flag.clone(), flag]);
+                then(checked, value)
+            }
             ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ty, vec![value, flag]),
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());
@@ -227,9 +239,16 @@ impl<'a> Parser<'_, 'a> {
                 // Rust evaluates the default even for Some.
                 let fallback = match arg {
                     Some(v) => self.resolve(v, ty)?,
+                    None if memory::is_str(self.prog, ty) => self.string_data(loc, vec![], false)?,
                     None => expr(loc, ty, EK::Const(0)),
                 };
-                self.builtin("__builtin_rust.unwrap_or".into(), ty, vec![value, flag, fallback])
+                if memory::is_str(self.prog, ty) {
+                    let (init, fallback) = self.save("<fallback>", fallback);
+                    let choice = expr(loc, ty, EK::Cond(Box::new(flag), Box::new(value), Box::new(fallback)));
+                    then(init, choice)
+                } else {
+                    self.builtin("__builtin_rust.unwrap_or".into(), ty, vec![value, flag, fallback])
+                }
             }
             _ => return Err(format!("unsupported Option method '{name}'")),
         };
