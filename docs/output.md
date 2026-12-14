@@ -268,6 +268,10 @@ Explanations keep at most 4000 nodes; what is cut off is a `sym` named `…`.
 
 ## Assumptions a result may name
 
+The CLI's `source read as` line and the JSON field `source_read_as`
+identify the language and build settings used to interpret the source.
+For mixed inputs, preprocessing options apply to the C units.
+
 A verdict says what it rests on. Besides the conditions for defined behaviour of the
 source (`assuming:` in `--explain`), a result may carry one of these notes; each is
 explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptions`).
@@ -289,6 +293,8 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(assuming caller frame of 724 bytes for f)` (`--caller-frame`, the mark `caller-frame=N`) | [usage.md](usage.md#functions-that-run-in-their-callers-frame---caller-frame) |
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
+| `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
+| `Rust word arguments and results use AAPCS` | [Rust calling conventions](rust.md#function-names-and-calling-conventions) |
 | `compiler`, `options` (`--compiler`, `--options`: how the source was preprocessed; in the JSON `assumptions` without a `functions` list, as they apply to every function) | [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |
 | `not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero: ...` (a function whose source depends on what only the compiler knows, read under each answer) | [usage.md](usage.md#not-sure-what-only-the-compiler-knows) |
 | `sp-aligned`, `ret32`, `caller-stack`, `void-r0`, `ext-arity` (`--compare`) | [compare.md](compare.md) |

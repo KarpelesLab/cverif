@@ -331,6 +331,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         r.veneers
     );
     let _ = writeln!(o, "  \"build\": {},", crate::detect::detect(image).json());
+    if let Some(source) = &r.source_read_as {
+        let _ = writeln!(o, "  \"source_read_as\": {},", json_str(source));
+    }
     let _ = writeln!(o, "  \"aliasing\": {},", json_str(r.aliasing));
     // Assumptions in force beyond the model's own, and the functions they were applied in.
     o.push_str("  \"assumptions\": [");

@@ -215,8 +215,9 @@ fn rustc_thumb_objects_and_cli() {
             );
         }
         assert!(stdout.matches("[constant time]").count() >= 2, "{stdout}");
+        assert!(!stdout.contains("strict-aliasing"), "{stdout}");
         let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
-        assert!(json.contains("Rust") && json.contains("mix"));
+        assert!(json.contains("\"source_read_as\": \"Rust") && json.contains("mix"));
     }
     let changed = dir.join("changed.rs");
     std::fs::write(
@@ -235,6 +236,14 @@ fn rustc_thumb_objects_and_cli() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("MISMATCH") && stdout.contains("mix"), "{stdout}");
+    std::fs::write(&changed, "mod inner { pub fn mix(x: u32) -> u32 { x } }").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&obj)
+        .arg(&changed)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no Rust function definitions"));
 }
 
 #[test]

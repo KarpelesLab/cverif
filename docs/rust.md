@@ -117,6 +117,8 @@ requirements.
   instantiation or Cargo feature selection. Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
-  be rejected. The CLI reports skipped files. Unmatched code remains outside
+  be rejected. The CLI reports skipped files. When only Rust sources are
+  supplied and none defines a readable crate-root function, the CLI exits
+  with an input error. Unmatched code remains outside
   proved binary coverage. Check `-v` and both coverage figures, especially for
   a source tree with generated code or nested modules.

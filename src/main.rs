@@ -827,6 +827,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if skipped.len() == files.len() && a.opts.asm_sources.is_empty() {
         return Err("none of the C or Rust source files could be parsed".into());
     }
+    let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
+    let rust_only = rust_units > 0 && rust_units == prog.units.len();
+    if rust_only && a.opts.asm_sources.is_empty() && !prog.funcs.iter().any(|f| f.body.is_some()) {
+        return Err("no Rust function definitions found at the crate root (see docs/rust.md)".into());
+    }
     // The marks of the symbol table mean what the same --constant-time, --secret and --public
     // mean.
     let tagged = cverif::inputs::tag_options(&image.tags);
@@ -889,15 +894,16 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .iter()
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
-    report.source_assumptions = a.copts.assumptions(&image);
+    if !rust_only {
+        report.source_assumptions = a.copts.assumptions(&image);
+    }
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)
-    let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
     let mut read_as = if rust_units == 0 {
         copts.target_read_as().describe()
     } else {
-        let mut description = "Rust (32-bit Thumb)".to_string();
-        if rust_units < prog.units.len() {
+        let mut description = "Rust (32-bit Thumb, -C overflow-checks=off for ordinary arithmetic)".to_string();
+        if !rust_only {
             description.push_str(", C as ");
             description.push_str(&copts.target_read_as().describe());
         }
@@ -914,7 +920,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             .push(("records taken over the command line".to_string(), note));
     }
     cverif::timing::mark("report: start");
-    print_report(&report, &image, a.verbose, a.explain_flags);
+    print_report(&report, &image, a.verbose, a.explain_flags, rust_only);
     cverif::timing::mark("report: text");
     if let Some(d) = &discovery {
         // A name that discovery chose is a hypothesis unless a symbol table gave it.
@@ -1050,7 +1056,7 @@ fn list_unsupported(r: &Report) {
     }
 }
 
-fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
+fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, rust_only: bool) {
     let width = r.funcs.iter().map(|f| f.name.len()).max().unwrap_or(8);
     for f in &r.funcs {
         let mut line = format!(
@@ -1382,7 +1388,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
         .source_read_as
         .clone()
         .unwrap_or_else(|| cverif::c::target::Target::for_image(image).describe());
-    if source.starts_with("Rust ") {
+    if rust_only {
         println!("source read as:  {source}");
     } else {
         println!("source read as:  {source} (taken from the image's records; -D and -U override)");
@@ -1390,18 +1396,20 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool) {
     for (name, meaning) in &r.source_assumptions {
         println!("assumptions:     {name} ({meaning})");
     }
-    println!(
-        "aliasing:        {}",
-        match r.aliasing {
-            "standard" => "ISO C effective types only (--standard-aliasing)",
-            "off" => "no type-based assumption (-fno-strict-aliasing)",
-            _ =>
-                "type-based (default): GCC's rule, beyond ISO C's effective types, where GCC built the code \
+    if !rust_only {
+        println!(
+            "aliasing:        {}",
+            match r.aliasing {
+                "standard" => "ISO C effective types only (--standard-aliasing)",
+                "off" => "no type-based assumption (-fno-strict-aliasing)",
+                _ =>
+                    "type-based (default): GCC's rule, beyond ISO C's effective types, where GCC built the code \
                   with strict aliasing (-O2, -O3, -Os or -fstrict-aliasing, as recorded or given); elsewhere a proof \
                   that needs it is verified again under ISO C's rules alone, and where the options are not known, \
                   also with none; none at all where a unit was built with -fno-strict-aliasing",
-        }
-    );
+            }
+        );
+    }
     if r.veneers > 0 {
         println!(
             "linker stubs:    {} (each proved to be a jump to its target; a call to one is a call to the target)",
