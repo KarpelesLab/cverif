@@ -3197,6 +3197,61 @@ fn boolean_pair_results_use_one_bit_in_a_register_and_one_byte_in_memory() {
 }
 
 #[test]
+fn rustc_rounded_division_and_midpoints() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn euclid(x:i32)->i32{x.div_euclid(-8)}
+        #[unsafe(no_mangle)] pub fn rem(x:i16)->i16{x.rem_euclid(16)}
+        #[unsafe(no_mangle)] pub fn exact(x:i32,y:i32)->i32{x.checked_div_euclid(y).unwrap_or(33)}
+        #[unsafe(no_mangle)] pub fn residue(x:i32,y:i32)->i32{x.checked_rem_euclid(y).unwrap_or(12)}
+        #[unsafe(no_mangle)] pub fn wrapped(x:i32,y:i32)->i32{x.wrapping_div_euclid(y|1)}
+        #[unsafe(no_mangle)] pub fn flag(x:i32,y:i32)->(i32,bool){x.overflowing_rem_euclid(y|1)}
+        #[unsafe(no_mangle)] pub fn ceil(x:u32)->u32{x.div_ceil(16)}
+        #[unsafe(no_mangle)] pub fn sat(x:i32)->i32{x.saturating_div(-1)}
+        #[unsafe(no_mangle)] pub fn avg(x:i8,y:i8)->i8{x.midpoint(y)}
+        #[unsafe(no_mangle)] pub fn word(x:u32,y:u32)->u32{x.midpoint(y)}
+        #[unsafe(no_mangle)] pub fn long(x:i64,y:i64)->i64{x.midpoint(y)}
+    "#;
+    let Some(image) = compile("round_div", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let changed = src
+        .replace("x.div_euclid(-8)", "x / -8")
+        .replace("x.rem_euclid(16)", "x % 16")
+        .replace("_euclid", "")
+        .replace("div_ceil(16)", "div_ceil(8)")
+        .replace("saturating_div", "wrapping_div")
+        .replace("midpoint(y)", "midpoint(y ^ 2)");
+    let r = checked(&image, &changed);
+    assert_eq!(r.funcs.len(), 11);
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn rounded_division_keeps_exceptional_inputs() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for (ty, body) in [
+        ("u32", "x.div_ceil(y)"),
+        ("i32", "x.saturating_div(y)"),
+        ("i32", "x.wrapping_div_euclid(y)"),
+        ("i32", "x.overflowing_rem_euclid(y).0"),
+        ("i32", "x.div_euclid(-1)"),
+        ("i32", "x.rem_euclid(-1)"),
+    ] {
+        let src = format!("#[no_mangle] fn f(x:{ty},y:{ty})->{ty}{{{body}}}");
+        for r in [check(&image, &src), checked(&image, &src)] {
+            assert!(
+                matches!(&r.funcs[0].status,Status::Unsupported(s) if s.contains("division")),
+                "{body}: {:?}",
+                r.funcs
+            );
+        }
+    }
+}
+
+#[test]
 fn rustc_scalar_ord_methods() {
     let src = r#"#![no_std]
         use core::cmp::{self,min as smaller};

@@ -198,7 +198,9 @@ impl<'a> Parser<'_, 'a> {
         let checked = kind == "checked";
         let mut args = vec![a];
         match (op, b) {
-            ("add" | "sub" | "mul" | "div" | "rem", Some(b)) => args.push(self.resolve(b, ty)?),
+            ("add" | "sub" | "mul" | "div" | "rem" | "div_euclid" | "rem_euclid", Some(b)) => {
+                args.push(self.resolve(b, ty)?)
+            }
             ("shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
             ("neg", None) => {}
             ("abs", None) if self.prog.is_signed(ty) => {}

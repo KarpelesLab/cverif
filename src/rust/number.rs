@@ -154,6 +154,81 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
     multiply(tm, x, y, signed).saturate(tm)
 }
 
+// Return the total bit-vector value and the condition for a non-panicking
+// ordinary operation. Wrapping and overflowing division still check zero.
+fn divide(tm: &mut Terms, op: &str, x: T, y: T, signed: bool) -> (T, T) {
+    let w = tm.width(x);
+    let nz = tm.nonzero(y);
+    if !signed {
+        let value = match op {
+            "rem" | "rem_euclid" => tm.urem(x, y),
+            "div_ceil" => {
+                let quotient = tm.udiv(x, y);
+                let remainder = tm.urem(x, y);
+                let round = tm.nonzero(remainder);
+                let increment = tm.zext(round, w);
+                tm.add(quotient, increment)
+            }
+            _ => tm.udiv(x, y),
+        };
+        return (value, nz);
+    }
+    let min = tm.konst(w, 1 << (w - 1));
+    let minus_one = tm.konst(w, mask(w));
+    let (a, b) = (tm.eq(x, min), tm.eq(y, minus_one));
+    let overflow = tm.and(a, b);
+    let fits = tm.not(overflow);
+    let valid = tm.and(nz, fits);
+    let value = match op {
+        "saturating_div" => {
+            let max = tm.konst(w, mask(w - 1));
+            let quotient = tm.sdiv(x, y);
+            return (tm.ite(overflow, max, quotient), nz);
+        }
+        "div_euclid" | "rem_euclid" => {
+            // Truncating division gives a negative remainder for a
+            // negative dividend that isn't an exact multiple. Adding
+            // |y| (even for MIN) changes the quotient by -sign(y).
+            let rem = tm.srem(x, y);
+            let negative = tm.extract(rem, w - 1, 1);
+            if op == "rem_euclid" {
+                let mag = abs(tm, y);
+                let positive = tm.add(rem, mag);
+                tm.ite(negative, positive, rem)
+            } else {
+                let q = tm.sdiv(x, y);
+                let sign = tm.extract(y, w - 1, 1);
+                let one = tm.konst(w, 1);
+                let correction = tm.ite(sign, one, minus_one);
+                let rounded = tm.add(q, correction);
+                tm.ite(negative, rounded, q)
+            }
+        }
+        "rem" => tm.srem(x, y),
+        _ => tm.sdiv(x, y),
+    };
+    (value, valid)
+}
+
+fn midpoint(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
+    // Separate the common bits to avoid overflowing x+y. Arithmetic
+    // shift rounds down, so a negative odd sum needs a correction.
+    let common = tm.and(x, y);
+    let different = tm.xor(x, y);
+    if !signed {
+        let half = tm.lshr_c(different, 1);
+        return tm.add(common, half);
+    }
+    let half = tm.ashr_c(different, 1);
+    let floor = tm.add(common, half);
+    let w = tm.width(x);
+    let negative = tm.extract(floor, w - 1, 1);
+    let odd = tm.trunc(different, 1);
+    let adjust = tm.and(negative, odd);
+    let adjust = tm.zext(adjust, w);
+    tm.add(floor, adjust)
+}
+
 /// A checked operation's value and the condition for returning it. Width
 /// and signedness are those of the Rust expression, without C promotions.
 pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
@@ -180,26 +255,8 @@ pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T
             };
             return Some((value, ok));
         }
-        "div" | "rem" => {
-            let y = args.get(1)?.0;
-            let mut ok = tm.nonzero(y);
-            if signed {
-                let min = tm.konst(w, 1 << (w - 1));
-                let neg_one = tm.konst(w, mask(w));
-                let (a, b) = (tm.ne(x, min), tm.ne(y, neg_one));
-                let fits = tm.or(a, b);
-                ok = tm.and(ok, fits);
-            }
-            // These are total bit-vector operations. checked_* returns
-            // None on a zero divisor. overflowing_* still panics and the
-            // executor checks that case before evaluating the result.
-            let value = match (op, signed) {
-                ("div", true) => tm.sdiv(x, y),
-                ("div", false) => tm.udiv(x, y),
-                (_, true) => tm.srem(x, y),
-                (_, false) => tm.urem(x, y),
-            };
-            return Some((value, ok));
+        "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div" => {
+            return Some(divide(tm, op, x, args.get(1)?.0, signed));
         }
         "add" | "sub" => sum(tm, x, args.get(1)?.0, signed, op == "sub"),
         "mul" => multiply(tm, x, args.get(1)?.0, signed),
@@ -371,6 +428,7 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
             tm.ite(negative, neg, x)
         }
         "saturating_mul" => sat_mul(tm, x, args.get(1)?.0, signed),
+        "midpoint" => midpoint(tm, x, args.get(1)?.0, signed),
         "abs_diff" => {
             let y = args.get(1)?.0;
             let lt = if signed { tm.slt(x, y) } else { tm.ult(x, y) };
@@ -408,6 +466,41 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_division_and_midpoint_boundaries() {
+        let mut tm = Terms::new();
+        for w in [8, 16, 32, 64] {
+            let max = mask(w);
+            let cases = [0, 1, 2, 3, max / 2, max / 2 + 1, max / 2 + 2, max - 2, max - 1, max];
+            for x in cases {
+                for y in cases {
+                    let (a, b) = (tm.konst(w, x), tm.konst(w, y));
+                    let signed = |u: u64| ((u << (64 - w)) as i64) >> (64 - w);
+                    let (sx, sy) = (signed(x), signed(y));
+                    for (sign, expected) in [(false, x.midpoint(y)), (true, sx.midpoint(sy) as u64)] {
+                        let value = midpoint(&mut tm, a, b, sign);
+                        assert_eq!(tm.as_const(value), Some(expected & max));
+                    }
+                    if y == 0 {
+                        continue;
+                    }
+                    let ceil = divide(&mut tm, "div_ceil", a, b, false).0;
+                    assert_eq!(tm.as_const(ceil), Some(x.div_ceil(y)));
+                    let overflow = x == 1 << (w - 1) && sy == -1;
+                    for (op, expected) in [
+                        ("div_euclid", sx.wrapping_div_euclid(sy)),
+                        ("rem_euclid", sx.wrapping_rem_euclid(sy)),
+                        ("saturating_div", if overflow { (max / 2) as i64 } else { sx / sy }),
+                    ] {
+                        let (q, valid) = divide(&mut tm, op, a, b, true);
+                        assert_eq!(tm.as_const(q), Some(expected as u64 & max));
+                        assert_eq!(tm.as_const(valid), Some((!overflow || op == "saturating_div").into()));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn carry_bits_match_full_width_arithmetic() {

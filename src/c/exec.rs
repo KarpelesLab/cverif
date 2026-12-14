@@ -9225,6 +9225,19 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("slice.") {
                     return self.rust_slice_write(ctx, e, op, args, &vals);
                 }
+                if let Some((field, "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div")) =
+                    method.split_once('.')
+                    && matches!(field, "value" | "wrapped" | "checked")
+                    && vals.len() == 2
+                {
+                    self.divides |= division_kind(ctx.tm.width(vals[0].0), vals[0].1);
+                    if field == "wrapped" {
+                        let nz = ctx.tm.nonzero(vals[1].0);
+                        if !self.rust_guard(ctx, nz)? {
+                            return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
+                        }
+                    }
+                }
                 if let Some(op) = method.strip_prefix("checked.")
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
@@ -9235,7 +9248,10 @@ impl<'a> CExec<'a> {
                             ));
                         }
                         let op = op.strip_prefix("wide.lo.").unwrap_or(op);
-                        if matches!(op, "div" | "rem") {
+                        if matches!(op, "div_ceil" | "saturating_div") {
+                            return Err(Stop::Unsupported("Rust division by zero may panic".into()));
+                        }
+                        if matches!(op, "div" | "rem" | "div_euclid" | "rem_euclid") {
                             return Err(Stop::Unsupported(
                                 "Rust division or remainder may panic on zero or signed MIN and -1".into(),
                             ));
@@ -9280,15 +9296,6 @@ impl<'a> CExec<'a> {
                         return Err(Stop::Unsupported("Rust unwrap or expect may panic".into()));
                     }
                     return Ok(void);
-                }
-                if matches!(method, "value.div" | "value.rem" | "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
-                    self.divides |= division_kind(ctx.tm.width(vals[0].0), vals[0].1);
-                }
-                if matches!(method, "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
-                    let nz = ctx.tm.nonzero(vals[1].0);
-                    if !self.rust_guard(ctx, nz)? {
-                        return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
-                    }
                 }
                 if let Some(name) = method.strip_prefix("char.")
                     && let Some(ok) = crate::rust::character::radix_valid(&mut ctx.tm, name, &vals)

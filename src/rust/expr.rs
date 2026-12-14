@@ -764,7 +764,17 @@ impl<'a> Parser<'_, 'a> {
             ("wrapping_add", Some(b)) => self.arithmetic_mode(BinOp::Add, a, b, true),
             ("wrapping_sub", Some(b)) => self.arithmetic_mode(BinOp::Sub, a, b, true),
             ("wrapping_mul", Some(b)) => self.arithmetic_mode(BinOp::Mul, a, b, true),
-            ("wrapping_div" | "wrapping_rem", Some(b)) => {
+            ("midpoint", Some(b)) => {
+                let b = self.resolve(b, ty)?;
+                Ok(self.builtin("__builtin_rust.midpoint".into(), ty, vec![a, b]))
+            }
+            ("saturating_div" | "div_euclid" | "rem_euclid" | "div_ceil", Some(b))
+                if name != "div_ceil" || !self.prog.is_signed(ty) =>
+            {
+                let b = self.resolve(b, ty)?;
+                Ok(self.builtin(format!("__builtin_rust.checked.{name}"), ty, vec![a, b]))
+            }
+            ("wrapping_div" | "wrapping_rem" | "wrapping_div_euclid" | "wrapping_rem_euclid", Some(b)) => {
                 let b = self.resolve(b, ty)?;
                 let op = &name["wrapping_".len()..];
                 Ok(self.builtin(format!("__builtin_rust.wrapped.{op}"), ty, vec![a, b]))
