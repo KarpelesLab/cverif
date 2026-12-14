@@ -2690,3 +2690,38 @@ fn registers_beyond_the_parameters() {
         "{out}"
     );
 }
+
+/// Two independent callers of the same helper leave secrets in
+/// different words of a context. Only one writes the count (#74).
+#[test]
+fn shared_helper_with_distinct_public_fields() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for core in ["cortex-m33", "cortex-m4"] {
+            let obj = cc.try_compile(&src, core, "-Os").unwrap();
+            let mut opts = options();
+            for name in ["clear", "entry", "secret_count", "mixed_fields"] {
+                opts.ct.funcs.push((name.into(), vec!["*0".into()]));
+            }
+            let r = check_source(&obj, &src, core, &[], &[], opts);
+            for name in ["secret_count", "mixed_fields", "update"] {
+                let f = func(&r, name);
+                assert!(
+                    matches!(f.status, Status::CtViolation(_)),
+                    "{} {name}: {:?}",
+                    cc.name,
+                    f.status
+                );
+            }
+            let caller = func(&r, "entry");
+            assert_eq!(caller.status, Status::Proved, "{} entry", cc.name);
+            assert_eq!(claim(caller), "proved");
+            let check = caller.constant_time.as_ref().unwrap();
+            assert!(check.note.contains("update checked separately"));
+            assert!(check.callee_violations.is_empty());
+        }
+    }
+}

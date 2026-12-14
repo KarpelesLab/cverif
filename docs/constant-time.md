@@ -315,8 +315,13 @@ produce false alarms when only one caller supplies a particular secret.
 For example, a wiping helper may receive a secret-dependent pointer in one call
 and a public pointer to secret bytes in another. If the combined check fails,
 cverif can check the helper separately for the callers that always pass public
-argument values. The separate check still covers those callers' secret bytes
-and registers. It applies to helpers with a single body that leave no new secrets
+argument values. Where callers supply secrets in different fields of the
+same structure, cverif can also check up to eight groups with distinct
+memory marks. For example, one caller may write secret data to a state
+array and another to a count used in a branch. A separate proof can
+establish the first caller's claim while the second retains its violation.
+All paths of a single caller stay together. Each separate check covers
+the group's secret bytes and registers. It applies to helpers with a single body that leave no new secrets
 in memory and depend only on checked library routines. The caller's timing note
 records the separate check. The helper keeps its combined verdict, as do callers
 that may pass a secret argument value.

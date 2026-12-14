@@ -1066,10 +1066,12 @@ pub(super) fn ct_library_requests(report: &mut Report, spec: &crate::ct::Spec) {
     }
 }
 
-/// A helper can see a secret pointer in one call, and a public pointer
-/// to secret bytes in another (#74). If the combined check fails, try
-/// one more check for all calls with public argument values. Keep the
-/// combined verdict for the helper itself and for every other caller.
+type CallerChecks = Vec<HashMap<String, (String, Option<String>)>>;
+
+/// A helper can receive a public pointer to different secret words, or
+/// even a secret pointer, depending on the caller (#74). Preserve the
+/// combined verdict on the helper, but try a separate check for callers
+/// with public argument values and compatible memory obligations.
 ///
 /// Only a complete proof can discharge the narrower obligation. It must
 /// cover the union of these callers' memory and register secrets without
@@ -1083,22 +1085,28 @@ fn public_argument_checks(
     env: &CEnv,
     opts: &Options,
     report: &mut Report,
-) -> HashMap<String, (String, Option<String>)> {
-    let mut checks = HashMap::new();
+) -> CallerChecks {
+    let mut checks = vec![HashMap::new(); report.funcs.len()];
     let Some(spec) = &opts.ct_spec else { return checks };
-    let mut public = HashMap::new();
-    let mut secret = HashSet::new();
-    for (name, need) in report
+    let mut calls: HashMap<String, BTreeMap<usize, crate::ct::Need>> = report
         .funcs
         .iter()
-        .filter_map(|f| f.constant_time.as_ref())
-        .flat_map(|c| &c.needs)
-    {
-        if need.marks.iter().any(|m| m.value) {
-            secret.insert(name.clone());
-        } else if let Some(mut d) = crate::ct::add_need(public.get_mut(name), need) {
-            d.facts = None;
-            public.insert(name.clone(), d);
+        .filter(|f| matches!(f.status, Status::CtViolation(_)))
+        .map(|f| (f.name.clone(), BTreeMap::new()))
+        .collect();
+    if calls.is_empty() {
+        return checks;
+    }
+    for (caller, f) in report.funcs.iter().enumerate() {
+        let Some(c) = &f.constant_time else { continue };
+        // Never split paths of one caller. An address that is secret on
+        // even one path keeps the original obligation for this caller.
+        for (name, need) in &c.needs {
+            let Some(by_caller) = calls.get_mut(name) else { continue };
+            if let Some(mut d) = crate::ct::add_need(by_caller.get_mut(&caller), need) {
+                d.facts = None;
+                by_caller.insert(caller, d);
+            }
         }
     }
     for i in 0..report.funcs.len() {
@@ -1106,7 +1114,6 @@ fn public_argument_checks(
         let Some(c) = &f.constant_time else { continue };
         let name = &f.name;
         if !matches!(f.status, Status::CtViolation(_))
-            || !secret.contains(name)
             || !c.needs.is_empty()
             || c.dirty
             || !c.fixed_stores.is_empty()
@@ -1114,7 +1121,10 @@ fn public_argument_checks(
         {
             continue;
         }
-        let Some(need) = public.get(name) else { continue };
+        let Some(callers) = calls.get(name) else { continue };
+        if callers.len() < 2 {
+            continue;
+        }
         let Some(fid) = body_of(prog, env, name) else { continue };
         // No alternate body or source reading for which this proof
         // would also have to be made.
@@ -1129,21 +1139,71 @@ fn public_argument_checks(
         {
             continue;
         }
-        let spec = spec.with_callees(&HashMap::from([(name.clone(), need.clone())]));
-        let with = Options {
-            ct_spec: Some(std::sync::Arc::new(spec)),
-            ..opts.clone()
+        let name = name.clone();
+        let mut retry = |need: &crate::ct::Need| {
+            if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            let spec = spec.with_callees(&HashMap::from([(name.clone(), need.clone())]));
+            let with = Options {
+                ct_spec: Some(std::sync::Arc::new(spec)),
+                ..opts.clone()
+            };
+            let leaf = verify_function(prog, image, env, fid, &with).report;
+            let f = &report.funcs[i];
+            let claim = leaf_claim(&leaf, f, f.constant_time.as_ref().unwrap(), report);
+            let f = &mut report.funcs[i];
+            f.millis += leaf.millis;
+            f.sat_calls += leaf.sat_calls;
+            f.conflicts += leaf.conflicts;
+            f.work += leaf.work;
+            f.cert.add(&leaf.cert);
+            claim
         };
-        let leaf = verify_function(prog, image, env, fid, &with).report;
-        if let Some(claim) = leaf_claim(&leaf, f, c, report) {
-            checks.insert(name.clone(), (claim.to_string(), None));
+        let public: Vec<_> = callers
+            .iter()
+            .filter(|(_, d)| d.marks.iter().all(|m| !m.value))
+            .collect();
+        let Some(&(_, first)) = public.first() else { continue };
+        // First try one proof for all public arguments, as for a shared
+        // wiping helper. Without secret arguments the original check
+        // already covered that union.
+        let mut combined = first.clone();
+        for &(_, need) in &public[1..] {
+            combined.union(need);
         }
-        let f = &mut report.funcs[i];
-        f.millis += leaf.millis;
-        f.sat_calls += leaf.sat_calls;
-        f.conflicts += leaf.conflicts;
-        f.work += leaf.work;
-        f.cert.add(&leaf.cert);
+        if public.len() < callers.len()
+            && let Some(claim) = retry(&combined)
+        {
+            for (&caller, _) in public {
+                checks[caller].insert(name.clone(), (claim.to_string(), None));
+            }
+            continue;
+        }
+        // Keep retries bounded even for a helper with many callers.
+        // Different possible secrets in spare registers are safe to
+        // combine. Group only identical pointer and memory marks.
+        let mut groups: Vec<(crate::ct::Need, Vec<usize>)> = Vec::new();
+        for (&caller, need) in public {
+            if let Some((d, members)) = groups
+                .iter_mut()
+                .find(|(d, _)| d.memory == need.memory && d.places == need.places && d.marks == need.marks)
+            {
+                d.union(need);
+                members.push(caller);
+            } else if groups.len() < 8 {
+                groups.push((need.clone(), vec![caller]));
+            }
+        }
+        for (need, members) in groups {
+            if need != combined
+                && let Some(claim) = retry(&need)
+            {
+                for caller in members {
+                    checks[caller].insert(name.clone(), (claim.to_string(), None));
+                }
+            }
+        }
     }
     checks
 }
@@ -1277,21 +1337,12 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
             }
         }
         let mut changed = false;
-        for f in &mut report.funcs {
+        for (f, checks) in report.funcs.iter_mut().zip(&public) {
             let Some(o) = &mut f.constant_time else { continue };
             if matches!(f.status, Status::Mismatch(_)) {
                 continue;
             }
-            let result = |name: &str| {
-                if let Some(check) = public.get(name)
-                    && o.needs
-                        .iter()
-                        .any(|(n, d)| n == name && d.marks.iter().all(|m| !m.value))
-                {
-                    return Some(check);
-                }
-                verdict.get(name)
-            };
+            let result = |name: &str| checks.get(name).or_else(|| verdict.get(name));
             // (Every callee given secrets that is not constant time is reported, the first
             // one the verdict's where the function's own code has no violation.)
             let bad_callees: Vec<(String, String)> = (o.rests_on.iter())
@@ -1361,12 +1412,13 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
             break;
         }
     }
-    for f in &mut report.funcs {
+    for (f, checks) in report.funcs.iter_mut().zip(&public) {
         let Some(c) = &mut f.constant_time else { continue };
-        for (name, d) in &c.needs {
-            if public.contains_key(name) && d.marks.iter().all(|m| !m.value) {
-                c.note
-                    .push_str(&format!(", {name} checked separately for public argument values"));
+        for (name, _) in &c.needs {
+            if checks.contains_key(name) {
+                c.note.push_str(&format!(
+                    ", {name} checked separately for public argument values and this caller's memory"
+                ));
             }
         }
     }

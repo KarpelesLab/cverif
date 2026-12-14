@@ -215,3 +215,16 @@ void mixed(byte *key, unsigned choose)
     else
         clear(key, 16);
 }
+
+/* Distinct calls of update within a single caller must still be
+ * checked together. The count is secret on the second path. */
+void mixed_fields(const byte *key, unsigned choose)
+{
+    if (choose) {
+        record.state[0] = *key;
+        update(&record);
+    } else {
+        record.count = *key;
+        update(&record);
+    }
+}
