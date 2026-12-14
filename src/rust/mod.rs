@@ -49,6 +49,7 @@ pub(crate) struct Assumptions {
     pub pair_abi: bool,
     pub tuple_abi: bool,
     pub wide_abi: bool,
+    pub narrow_abi: bool,
     pub char_values: bool,
     pub str_boundary: bool,
     pub native_abi: bool,
@@ -383,16 +384,15 @@ fn signature(
             return Err("native Rust aggregate calling convention".into());
         }
     }
-    // rustc's native ABI need not extend narrow arguments or results to a
-    // register, unlike AAPCS. An i64/u64 uses an aligned register
-    // pair or stack slot, with the least-significant word first.
+    // Native integer arguments and results narrower than a word
+    // carry only their low bits. The verifier handles bool separately.
     if !c_abi
         && params
             .iter()
             .chain([&ret])
-            .any(|&t| !matches!(t, VOID | LLONG | ULLONG) && prog.bits(t) != 32)
+            .any(|&t| t != VOID && !prog.is_integer(t) && prog.bits(t) != 32)
     {
-        return Err("Rust ABI with non-word scalars (use extern \"C\")".into());
+        return Err("unsupported native Rust scalar calling convention".into());
     }
     f.nparams = params.len();
     f.ty = Arc::new(FuncType {
@@ -784,6 +784,12 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             char_values: false,
             str_boundary: false,
             native_abi: !c_abi,
+            narrow_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .any(|&t| t != BOOL && prog.bits(t) < 32),
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
             array_abi: ty
                 .params

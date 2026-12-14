@@ -299,6 +299,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust str values do not start with a UTF-8 continuation byte` | [Rust string boundaries](rust.md#semantics-and-limits) |
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |
 | `Rust two-word integer tuples use two argument or result words in field order` | [Rust tuples](rust.md#function-names-and-calling-conventions) |
+| `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |
 | `Rust 64-bit integers use AAPCS doubleword alignment and word order` | [Rust 64-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option and Result word pairs use a 32-bit tag followed by the payload` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust core paths refer to the standard core library` | [Rust core operations](rust.md#semantics-and-limits) |

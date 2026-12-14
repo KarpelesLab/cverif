@@ -229,6 +229,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
   `no_mangle` alone does not specify a C ABI.
+- For native 8-bit and 16-bit integers, the verifier leaves upper bits
+  of incoming register and stack words unconstrained and checks only the
+  low bits of the result. Native `bool` values use a full word containing
+  zero or one. For the C ABI, integer arguments and results smaller than
+  a word are sign- or zero-extended as AAPCS requires.
 - Native `i64` and `u64` use AAPCS doubleword alignment, with the low
   word first. For a native tuple of two 32-bit integers, the verifier
   assumes two consecutive argument or result words in field order.

@@ -8953,6 +8953,16 @@ impl<'a> CExec<'a> {
         let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
+        if p.rust
+            .get(&fid)
+            .is_some_and(|a| a.narrow_abi || a.tuple_abi || a.pair_abi)
+            && self
+                .frames
+                .last()
+                .is_some_and(|caller| !p.rust.contains_key(&caller.func))
+        {
+            return self.unsupported("C call with an incompatible native Rust ABI", e);
+        }
         let void = ctx.tm.konst(32, 0);
         if let Some((g, model)) = self.machine_model.clone()
             && g == fid
@@ -9086,6 +9096,10 @@ impl<'a> CExec<'a> {
                 Some(r) => self.through_abi(ctx, r, ret_ty, e.ty, f, "result"),
                 None => Ok(void),
             };
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.narrow_abi) {
+            // The opaque event ABI would constrain unspecified upper bits.
+            return self.unsupported("out-of-line native Rust narrow integer call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.tuple_abi) {
             // Opaque C calls would introduce a hidden structure return
@@ -11962,6 +11976,7 @@ impl<'a> CExec<'a> {
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.tuple_abi |= a.tuple_abi;
             ctx.rust.wide_abi |= a.wide_abi;
+            ctx.rust.narrow_abi |= a.narrow_abi;
         }
         self.activations += 1;
         // An activation whose call stack is that of a cut point (or leads to one) names its

@@ -8299,7 +8299,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     let float = p.is_float(f.ty.ret);
-                    if w == 64 {
+                    if w < 32 && f.ty.ret != crate::c::ast::BOOL && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi) {
+                        let got = ctx.tm.trunc(m.regs[0], w);
+                        prove_eq(ctx, v, got, "Rust narrow return value")?;
+                    } else if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
                         prove_eq_as(ctx, v, got, "return value", float)?;
                     } else {
@@ -10538,6 +10541,12 @@ fn verify_attempt(
             words[0]
         };
         let w = prog.bits(ty);
+        if w < 32 && ty != crate::c::ast::BOOL && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi) {
+            // The native Rust caller need not sign- or zero-extend the
+            // argument. Keep the rest of the register or stack word free.
+            args.push(ctx.tm.trunc(raw, w));
+            continue;
+        }
         if w < 32 && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
             // The caller passes narrow arguments already extended to a full register: the
             // word *is* the extension of a narrow value (a fact the terms can then use, which
@@ -11398,6 +11407,11 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust two-word integer tuples use two argument or result words in field order".into());
+    }
+    if ctx.rust.narrow_abi {
+        out.report
+            .assumes
+            .push("Rust native 8-bit and 16-bit integer arguments and results use only the low bits".into());
     }
     if ctx.rust.wide_abi {
         out.report

@@ -84,7 +84,7 @@ fn unsupported_constructs_are_local_and_never_proved() {
     }
     for src in [
         "#[cfg(test)] #[no_mangle] pub extern \"C\" fn f(x:u32)->u32{x}",
-        "#[no_mangle] pub fn f(x:u8)->u8{x}",
+        "#[no_mangle] pub fn f(x:u128)->u128{x}",
         "#[no_mangle] pub extern \"C\" fn f(x:&[u32])->u32{x[0]}",
     ] {
         assert!(
