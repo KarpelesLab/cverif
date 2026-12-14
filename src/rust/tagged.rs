@@ -63,7 +63,7 @@ fn payload_type(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeI
     }
 }
 
-fn pair_scalar(ty: TypeId) -> bool {
+fn numeric_scalar(ty: TypeId) -> bool {
     expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)
 }
 
@@ -77,19 +77,20 @@ pub(super) fn numeric_fields(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
         return None;
     }
     let pair: &[Field; 2] = rec.fields.as_slice().try_into().ok()?;
-    pair.iter().all(|f| pair_scalar(f.ty)).then_some(pair)
+    pair.iter().all(|f| numeric_scalar(f.ty)).then_some(pair)
 }
 
 /// Native repr(C) structs other than scalar pairs follow the same
-/// word-or-indirect rule as arrays. Tuple field order is unspecified,
-/// so only assume declaration order for three or more uniform widths.
+/// word-or-indirect rule as arrays, even for homogeneous floats under
+/// AAPCS-VFP. Tuple field order is unspecified, so only assume
+/// declaration order for three or more uniform widths.
 pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
     let Type::Record(id) = *p.ty(ty) else { return false };
     let rec = &p.records[id as usize];
     let fields = &rec.fields;
     if p.rust_transparent.contains_key(&ty)
         || matches!(fields.len(), 0 | 2)
-        || !fields.iter().all(|f| expr::integer(f.ty))
+        || !fields.iter().all(|f| numeric_scalar(f.ty))
     {
         return false;
     }
@@ -147,7 +148,7 @@ pub(super) fn signature_type(
         let mut fields = Vec::new();
         while !elements.t.is_empty() {
             let field = elements.scalar_type(names, module)?;
-            if !pair_scalar(field) {
+            if !numeric_scalar(field) {
                 return Err("unsupported Rust tuple calling convention".into());
             }
             fields.push(field);

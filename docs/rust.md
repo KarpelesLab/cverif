@@ -426,10 +426,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   by value.
 - For `repr(C)` structs passed by value under the native ABI, the
   pair conventions above apply to two numeric fields. Structs with
-  one or at least three integer fields use the same storage convention
-  as native arrays, with the struct's own size and alignment. Returns
-  compare every field and ignore padding. Native tuples of at least three
-  equal-width integers use that convention under an explicit assumption
+  one or at least three numeric fields (integers up to 64 bits, `f32`
+  or `f64`) use the same storage convention as native arrays, with
+  the struct's own size and alignment. This also applies to homogeneous
+  floats on hard-float targets. For example, a `repr(C)` struct of three
+  `f32` fields uses private buffers under native Rust and three VFP
+  registers under `extern "C"` with AAPCS-VFP. Returns compare every field
+  and ignore padding. Native tuples of at least three equal-width numeric
+  fields use the same native convention under an explicit assumption
   of declaration order. Larger mixed-width tuples remain unsupported.
   Local field operations can use the default layout when offsets stay private.
   Fields can be read directly from temporary values such as `pair(x).1`

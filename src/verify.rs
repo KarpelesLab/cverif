@@ -11688,7 +11688,7 @@ fn verify_attempt(
     }
     if ctx.rust.native_record_abi {
         out.report.assumes.push(
-            "Rust native integer aggregates with one or at least three fields use declaration order, one core word up to four bytes \
+            "Rust native numeric aggregates with one or at least three fields use declaration order, one core word up to four bytes \
              and distinct private aligned buffers above four bytes (argument copies by pointer, result space in r0)"
                 .into(),
         );

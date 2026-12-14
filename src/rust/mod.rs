@@ -113,7 +113,7 @@ pub(crate) fn unwrap_transparent(prog: &Program, ty: TypeId) -> TypeId {
 }
 
 /// Native Rust passes these aggregates in one integer word up to four
-/// bytes (even float arrays under AAPCS-VFP) or by private pointer above.
+/// bytes (even for floats under AAPCS-VFP) or by private pointer above.
 pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
     prog.rust.get(&fid).is_some_and(|a| {
         a.native_array_abi && memory::fixed(prog, ty).is_some() || a.native_record_abi && tagged::copy_record(prog, ty)

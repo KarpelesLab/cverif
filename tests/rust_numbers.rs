@@ -1749,7 +1749,7 @@ fn rustc_native_integer_aggregates() {
         };
         let report = checked(&image, src);
         for f in &report.funcs {
-            let records = f.assumes.iter().any(|a| a.contains("native integer aggregates"));
+            let records = f.assumes.iter().any(|a| a.contains("native numeric aggregates"));
             assert_eq!(records, f.name != "regular", "{f:?}");
         }
         proved(report, src);
@@ -1782,7 +1782,8 @@ fn native_record_layout_is_not_guessed() {
     for decl in [
         "struct R(u8,u8,u8);",
         "#[repr(packed)] struct R(u8,u8,u8);",
-        "#[repr(C)] struct R(u8,u32,f32);",
+        "#[repr(C)] struct R(u8,u128,f32);",
+        "#[repr(C)] struct R(f32,bool,f32);",
         "#[repr(C)] struct Inner(u64,u64); #[repr(C)] struct R(Inner,u64);",
         "#[repr(C)] struct R([u64;2],u64);",
         "#[repr(C)] struct R(bool,u16);",
@@ -1981,7 +1982,7 @@ fn rustc_transparent_integer_wrappers() {
         let report = checked(&image, src);
         for f in &report.funcs {
             assert!(f.assumes.iter().any(|a| a.contains("repr(transparent)")), "{f:?}");
-            let indirect = f.assumes.iter().any(|a| a.contains("native integer aggregates"));
+            let indirect = f.assumes.iter().any(|a| a.contains("native numeric aggregates"));
             assert_eq!(
                 indirect,
                 matches!(f.name.as_str(), "from_packet" | "to_packet"),
@@ -2752,6 +2753,145 @@ fn nonzero_callbacks_require_a_known_owner_and_matching_argument() {
     ] {
         let status = check(&id, &changed).funcs.remove(0).status;
         assert!(matches!(status, Status::Unsupported(_)), "{changed}: {status:?}");
+    }
+}
+
+#[test]
+fn rustc_native_float_aggregates() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct Single(pub f32);
+        #[repr(C)] pub struct Double(pub f64);
+        #[repr(C)] pub struct Vec3(pub f32,pub f32,pub f32);
+        #[repr(C)] pub struct Dots(pub f64,pub f64,pub f64);
+        #[repr(C)] pub struct Stats{ pub count:u8,pub x:f64,pub y:f32 }
+        #[unsafe(no_mangle)] pub fn single(v:Single)->Single{Single(-v.0)}
+        #[unsafe(no_mangle)] pub fn double(v:Double)->Double{Double(-v.0)}
+        #[unsafe(no_mangle)] pub fn coords(v:Vec3)->Vec3{Vec3(v.2,-v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn doubles(v:Dots)->Dots{Dots(v.1,v.2,-v.0)}
+        #[unsafe(no_mangle)] pub fn stats(v:Stats)->Stats{Stats{count:v.count^3,x:v.x,y:-v.y}}
+        #[unsafe(no_mangle)] pub fn tuple_f(v:(f32,f32,f32))->(f32,f32,f32){(v.1,v.2,v.0)}
+        #[unsafe(no_mangle)] pub fn tuple_d(v:(f64,f64,f64))->(f64,f64,f64){(v.2,v.0,v.1)}
+        #[unsafe(no_mangle)] pub fn tuple_m(v:(u32,i32,f32))->(i32,f32,u32){(v.1,v.2,v.0)}
+        #[unsafe(no_mangle)] pub fn tuple_m2(v:(i64,f64,u64))->(u64,i64,f64){(v.2,v.0,v.1)}
+        #[repr(C)] pub struct Tiny(pub u8,pub u32,pub f32);
+        #[repr(C)] pub struct Quad(pub f32,pub f32,pub f32,pub f32);
+        #[repr(C)] pub struct Vec5(pub f32,pub f32,pub f32,pub f32,pub f32);
+        #[repr(transparent)] pub struct Transparent(pub f32);
+        #[unsafe(no_mangle)] pub fn tiny(v:Tiny)->Tiny{Tiny(v.0^3,v.1^9,-v.2)}
+        #[unsafe(no_mangle)] pub fn quad(v:Quad)->Quad{Quad(v.3,v.2,v.1,-v.0)}
+        #[unsafe(no_mangle)] pub fn five(v:Vec5)->Vec5{Vec5(v.4,v.0,v.1,v.2,-v.3)}
+        #[unsafe(no_mangle)] pub fn single_f(v:Single,f:f32)->(f32,u32){(f,v.0.to_bits())}
+        #[unsafe(no_mangle)] pub fn as_transparent(v:Single)->Transparent{Transparent(v.0)}
+        #[unsafe(no_mangle)] pub fn from_transparent(v:Transparent)->Single{Single(v.0)}
+        #[unsafe(no_mangle)] pub fn pair(v:Vec3,p:(f32,f32))->Vec3{Vec3(p.0,v.1,p.1)}
+        #[unsafe(no_mangle)] pub fn mutate(mut v:Stats,y:f32)->Stats{v.y=y;v}
+        #[unsafe(no_mangle)] pub fn alias(v:Vec3,t:&mut Vec3)->Vec3{t.1=v.2;v}
+        #[unsafe(no_mangle)] pub fn spill(a:u32,b:u32,c:u32,d:u32,x:Double,y:Vec3)->u32{a^b^c^d^(x.0.to_bits() as u32)^y.2.to_bits()}
+        #[unsafe(no_mangle)] pub fn aligned(a:Vec3,b:u128,c:Double)->u32{a.0.to_bits()^((b>>96)as u32)^((c.0.to_bits()>>32)as u32)}
+        #[unsafe(no_mangle)] pub fn wide(a:u32,b:Vec3,c:u128)->u128{c^(a as u128)^((b.2.to_bits() as u128)<<96)}
+        #[unsafe(no_mangle)] pub fn narrow(a:Vec3,b:i128)->Vec3{Vec3(a.2,f32::from_bits((b>>96) as u32),a.1)}
+        #[unsafe(no_mangle)] pub fn leak(v:Vec3,p:&[u8;4])->u8{p[(v.0.to_bits()&3)as usize]}
+        #[unsafe(no_mangle)] pub extern "C" fn c_single(v:Single)->Single{Single(-v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_double(v:Double)->Double{Double(-v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_coords(v:Vec3)->Vec3{Vec3(v.2,-v.1,v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_doubles(v:Dots)->Dots{Dots(v.1,v.2,-v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_stats(v:Stats)->Stats{Stats{count:v.count^3,x:v.x,y:-v.y}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_quad(v:Quad)->Quad{Quad(v.3,v.2,v.1,-v.0)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_five(v:Vec5)->Vec5{Vec5(v.4,v.0,v.1,v.2,-v.3)}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("float-aggregates", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let native = f.assumes.iter().any(|a| a.contains("native numeric aggregates"));
+            assert_eq!(native, !f.name.starts_with("c_"), "{f:?}");
+            let wide = f.assumes.iter().any(|a| a.contains("native 128-bit integers"));
+            assert_eq!(wide, matches!(f.name.as_str(), "aligned" | "narrow" | "wide"), "{f:?}");
+            let paired = f.assumes.iter().any(|a| a.contains("pairs with floats"));
+            assert_eq!(paired, matches!(f.name.as_str(), "pair" | "single_f"), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("single", "Single(-v.0)", "Single(v.0)"),
+            ("double", "Double(-v.0)", "Double(v.0)"),
+            ("coords", "v.2,-v.1,v.0", "v.0,-v.1,v.2"),
+            ("doubles", "v.1,v.2,-v.0", "v.2,v.1,-v.0"),
+            ("stats", "count:v.count^3", "count:v.count^4"),
+            ("tiny", "Tiny(v.0^3", "Tiny(v.0^5"),
+            ("tuple_f", "(v.1,v.2,v.0)", "(v.2,v.1,v.0)"),
+            ("tuple_m", "(v.1,v.2,v.0)", "(v.1,-v.2,v.0)"),
+            ("tuple_m2", "(v.2,v.0,v.1)", "(v.2^0x100000000,v.0,v.1)"),
+            ("as_transparent", "Transparent(v.0)", "Transparent(-v.0)"),
+            ("from_transparent", "Single(v.0)", "Single(-v.0)"),
+            ("pair", "p.0,v.1,p.1", "p.1,v.1,p.0"),
+            ("alias", "t.1=v.2;", ""),
+            ("mutate", "v.y=y", "v.y=-y"),
+            ("spill", "y.2.to_bits()", "y.0.to_bits()"),
+            ("aligned", "b>>96", "b>>64"),
+            ("wide", "<<96", "<<64"),
+            ("narrow", "b>>96", "b>>64"),
+            ("c_single", "Single(-v.0)", "Single(v.0)"),
+            ("c_double", "Double(-v.0)", "Double(v.0)"),
+            ("c_coords", "v.2,-v.1,v.0", "v.0,-v.1,v.2"),
+            ("c_doubles", "v.1,v.2,-v.0", "v.2,v.1,-v.0"),
+            ("c_stats", "count:v.count^3", "count:v.count^4"),
+            ("c_quad", "v.1,-v.0", "v.1,v.0"),
+            ("c_five", "v.2,-v.3", "v.2,v.3"),
+        ] {
+            let marker = format!(" fn {name}(");
+            let (before, rest) = src.split_once(&marker).unwrap();
+            let modified = format!("{before}{marker}{}", rest.replacen(old, replacement, 1));
+            let p = cverif::rust::parse_text("records.rs", &modified).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+
+        let p = cverif::rust::parse_text("records.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["leak", "single", "coords"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["v".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if f.name == "leak" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_float_aggregates_use_core_words_even_under_hard_float() {
+    // With bx lr the single word argument in r0 becomes the return value.
+    // Only the C ABI passes the homogeneous struct in s0 under AAPCS-VFP.
+    let mut image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let decl = "#[repr(C)] struct Scalar(f32); #[no_mangle]";
+    for body in [
+        "fn f(x:Scalar)->u32{x.0.to_bits()}",
+        "fn f(x:u32)->Scalar{Scalar(f32::from_bits(x))}",
+    ] {
+        for hard in [false, true] {
+            image.hard_float = hard;
+            assert_eq!(check(&image, &format!("{decl} {body}")).funcs[0].status, Status::Proved);
+            let status = check(&image, &format!("{decl} extern \"C\" {body}"))
+                .funcs
+                .remove(0)
+                .status;
+            if hard {
+                assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+            } else {
+                assert_eq!(status, Status::Proved);
+            }
+        }
     }
 }
 
