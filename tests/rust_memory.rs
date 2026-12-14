@@ -140,6 +140,15 @@ fn thumb_references_and_arrays() {
             "stepped_stores",
             "stepped_slice",
             "stepped_large",
+            "chunk_tails",
+            "reverse_chunks",
+            "exact_groups",
+            "chunk_updates",
+            "reverse_chunk_updates",
+            "exact_updates",
+            "windows_of_three",
+            "windows_slice",
+            "wide_groups",
             "inferred_table",
             "offset",
             "suffix",
@@ -277,6 +286,15 @@ fn thumb_references_and_arrays() {
             .replace("iter_mut().enumerate().step_by(2)", "iter_mut().enumerate().step_by(3)")
             .replace("copied().step_by(2).take(3)", "copied().step_by(3).take(3)")
             .replace("a.iter().step_by(usize::MAX)", "a.iter().rev().step_by(usize::MAX)")
+            .replace("a.chunks(2)", "a.chunks(3)")
+            .replace("rchunks(2).enumerate().rev()", "chunks(2).enumerate()")
+            .replace("x.rotate_left(5) ^ left[1]", "x.rotate_left(5) ^ left[0]")
+            .replace("chunk[0] ^= v", "chunk[0] ^= !v")
+            .replace("a.rchunks_mut(3)", "a.chunks_mut(3)")
+            .replace("chunk.swap(0, 1)", "chunk.swap(0, 0)")
+            .replace("a.windows(3).rev()", "a.windows(3)")
+            .replace("a.windows(2).take(3)", "a.windows(2).take(2)")
+            .replace("a.windows(usize::MAX)", "a.windows(3)")
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("x ^= word ^ (i as u32)", "x ^= word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
@@ -333,6 +351,15 @@ fn thumb_references_and_arrays() {
             "stepped_stores",
             "stepped_slice",
             "stepped_large",
+            "chunk_tails",
+            "reverse_chunks",
+            "exact_groups",
+            "chunk_updates",
+            "reverse_chunk_updates",
+            "exact_updates",
+            "windows_of_three",
+            "windows_slice",
+            "wide_groups",
             "xor_indices",
             "change_few",
             "chained",
@@ -916,4 +943,71 @@ fn entry_slice_limit_does_not_constrain_raw_parts() {
     "#;
     let status = raw(source, code);
     assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+}
+
+#[test]
+fn group_width_and_partial_chunk_bounds_are_obligations() {
+    let code = &[0, 0x20, 0x70, 0x47];
+    for method in [
+        "chunks",
+        "chunks_mut",
+        "chunks_exact",
+        "chunks_exact_mut",
+        "rchunks",
+        "rchunks_mut",
+        "rchunks_exact",
+        "rchunks_exact_mut",
+        "windows",
+    ] {
+        let source =
+            format!("#[no_mangle] fn f(a:&mut [u8;3], n:usize)->u32 {{ for _ in a.{method}(n).take(0) {{}} 0 }}");
+        assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{method}");
+        let guarded = source.replace("for _", "if n == 0 { return 0; } for _");
+        assert_eq!(raw(&guarded, code), Status::Proved, "{method}");
+        let source =
+            format!("#[no_mangle] fn f(a:&mut [u8;3])->u32 {{ for c in a.{method}(2) {{ let _ = c[1]; }} 0 }}");
+        let status = raw(&source, code);
+        if method == "windows" || method.contains("exact") {
+            assert_eq!(status, Status::Proved, "{method}");
+        } else {
+            assert!(matches!(status, Status::Unsupported(_)), "{method}: {status:?}");
+        }
+    }
+}
+
+#[test]
+fn group_width_evaluates_once_before_adapters() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f(a:&[u8;4])->usize {
+            let mut n = 0usize;
+            let mut x = 0usize;
+            for chunk in a.chunks(bump(&mut n)).take(bump(&mut n)) {
+                x += chunk.len();
+            }
+            x + n
+        }
+    "#;
+    let code = &[4, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace("x + n", "x"), code), Status::Mismatch(_)));
+    let shadowed = format!("use crate::other::Trait; {src}");
+    assert!(matches!(raw(&shadowed, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn zip_exact_chunks_drops_the_remainder_at_opposite_ends() {
+    let src = r#"
+        #[no_mangle] fn f(a: &[u32; 5]) -> u32 {
+            for (left, right) in a.chunks_exact(2).zip(a.rchunks_exact(2)) {
+                return left[1] ^ right[0];
+            }
+            0
+        }
+    "#;
+    // ldr r1, [r0, #4]; ldr r0, [r0, #12]; eors r0, r1; bx lr
+    let code = &[0x41, 0x68, 0xc0, 0x68, 0x48, 0x40, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let altered = src.replace("rchunks_exact(2)", "chunks_exact(2).rev()");
+    assert!(matches!(raw(&altered, code), Status::Mismatch(_)));
 }

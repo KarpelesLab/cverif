@@ -921,3 +921,87 @@ pub fn stepped_large(a: &[u32; 4]) -> u32 {
     }
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn chunk_tails(a: &[u32; 5]) -> u32 {
+    let mut x = 0u32;
+    for chunk in a.chunks(2) {
+        x = x.rotate_left(5) ^ chunk[chunk.len() - 1];
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn reverse_chunks(a: &[u32; 5]) -> u32 {
+    let mut x = 0u32;
+    for (i, chunk) in a.rchunks(2).enumerate().rev() {
+        x = x.rotate_left(5) ^ chunk[0] ^ i as u32;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn exact_groups(a: &[u32; 5]) -> u32 {
+    let mut x = 3u32;
+    for left in a.chunks_exact(2) {
+        x = x.rotate_left(5) ^ left[1];
+    }
+    for right in a.rchunks_exact(2) {
+        x = x.rotate_left(5) ^ right[0];
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn chunk_updates(a: &mut [u32; 5], v: u32) {
+    for chunk in a.chunks_mut(2) {
+        chunk[0] ^= v;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn reverse_chunk_updates(a: &mut [u32; 5]) {
+    for chunk in a.rchunks_mut(3) {
+        chunk[0] = chunk.len() as u32;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn exact_updates(a: &mut [u32; 5]) {
+    for chunk in a.chunks_exact_mut(2) {
+        chunk.swap(0, 1);
+    }
+    for chunk in a.rchunks_exact_mut(2) {
+        chunk[1] ^= chunk[0];
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn windows_of_three(a: &[u32; 6]) -> u32 {
+    let mut x = 7u32;
+    for group in a.windows(3).rev() {
+        x = x.rotate_left(5) ^ group[0] ^ group[2];
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn windows_slice(a: &[u32]) -> u32 {
+    let mut x = 3u32;
+    for group in a.windows(2).take(3) {
+        x = x.rotate_left(5) ^ group[0] ^ group[1];
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn wide_groups(a: &[u32; 4]) -> u32 {
+    let mut x = 9u32;
+    for chunk in a.chunks(usize::MAX) {
+        x ^= chunk[chunk.len() - 1];
+    }
+    for window in a.windows(usize::MAX) {
+        x ^= window[0];
+    }
+    x
+}

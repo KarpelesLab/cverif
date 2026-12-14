@@ -1,5 +1,7 @@
 //! Array and slice iteration in for loops.
 
+mod groups;
+
 use super::expr::expr;
 use super::*;
 
@@ -60,9 +62,15 @@ impl Span {
 
 pub(super) struct Collection {
     source: Expr,
-    refs: bool,
+    item: Item,
     span: Span,
     pair: Option<Pair>,
+}
+
+enum Item {
+    Value,
+    Reference,
+    Slice(groups::Kind, Expr),
 }
 
 // Both adapters fix their mapping before a subsequent skip, take or rev.
@@ -77,11 +85,14 @@ impl Collection {
     }
 
     fn element(&self, parser: &mut Parser<'_, '_>, index: Expr, by_ref: bool) -> Result<Expr> {
-        if by_ref && !self.refs {
+        if by_ref && !matches!(self.item, Item::Reference) {
             return Err("expected a reference item in Rust loop".into());
         }
+        if let Item::Slice(kind, width) = &self.item {
+            return kind.view(parser, self.source.clone(), index, width.clone());
+        }
         let item = parser.index(self.source.clone(), index)?;
-        if self.refs && !by_ref {
+        if matches!(self.item, Item::Reference) && !by_ref {
             parser.borrow(item)
         } else {
             Ok(item)
@@ -145,10 +156,9 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
-    fn step_span(&mut self, span: Span, stride: Expr, setup: &mut Vec<Stmt>) -> Result<Span> {
+    fn nonzero(&mut self, stride: &Expr, setup: &mut Vec<Stmt>) -> Result<()> {
         let loc = stride.loc;
         let zero = expr(loc, UINT, EK::Const(0));
-        let one = expr(loc, UINT, EK::Const(1));
         // Rust checks this during construction, including for empty inputs.
         let nonzero = self.binary("!=", stride.clone(), zero.clone())?;
         let guard = self.builtin("__builtin_rust.assert".into(), VOID, vec![nonzero]);
@@ -156,17 +166,30 @@ impl<'a> Parser<'_, 'a> {
             loc,
             kind: SK::Expr(guard),
         });
+        Ok(())
+    }
+
+    fn step_count(&mut self, len: Expr, stride: Expr) -> Result<Expr> {
+        let loc = stride.loc;
+        let zero = expr(loc, UINT, EK::Const(0));
+        let one = expr(loc, UINT, EK::Const(1));
         // For a nonempty input the last ordinal is (len - 1) / stride.
         // This avoids overflowing len + stride - 1 near usize::MAX.
-        let empty = self.binary("==", span.len(), zero.clone())?;
-        let last = offset(span.len(), BinOp::Sub, one.clone());
-        let last = offset(last, BinOp::Div, stride.clone());
+        let empty = self.binary("==", len.clone(), zero.clone())?;
+        let last = offset(len, BinOp::Sub, one.clone());
+        let last = offset(last, BinOp::Div, stride);
         let count = offset(last, BinOp::Add, one);
-        let len = expr(
+        Ok(expr(
             loc,
             UINT,
-            EK::Cond(Box::new(empty), Box::new(zero.clone()), Box::new(count)),
-        );
+            EK::Cond(Box::new(empty), Box::new(zero), Box::new(count)),
+        ))
+    }
+
+    fn step_span(&mut self, span: Span, stride: Expr, setup: &mut Vec<Stmt>) -> Result<Span> {
+        self.nonzero(&stride, setup)?;
+        let zero = expr(stride.loc, UINT, EK::Const(0));
+        let len = self.step_count(span.len(), stride.clone())?;
         let hi = self.iter_binding(setup, "<step count>", len);
         Ok(Span {
             lo: zero,
@@ -189,7 +212,8 @@ impl<'a> Parser<'_, 'a> {
             if let [dot, name, open, ..] = suffix.t
                 && dot.text == "."
                 && open.text == "("
-                && matches!(name.text, "iter" | "iter_mut" | "into_iter" | "bytes")
+                && (matches!(name.text, "iter" | "iter_mut" | "into_iter" | "bytes")
+                    || groups::Kind::parse(name.text).is_some())
             {
                 break;
             }
@@ -206,30 +230,53 @@ impl<'a> Parser<'_, 'a> {
         let mut value = self.value(&mut src, None)?;
         src.done()?;
         let mut refs = memory::fixed(self.prog, value.ty).is_none();
+        let mut groups = None;
         if suffix.eat(".") {
             let name = suffix.ident()?;
             self.check_memory_method(name)?;
-            suffix.group("(")?.done()?;
-            match name {
-                "bytes" if memory::is_str(self.prog, value.ty) => {
-                    value = self.as_slice_value(value)?;
-                    refs = false;
-                }
-                "iter" | "iter_mut" if !refs => {
+            let args = suffix.group("(")?;
+            if let Some(kind) = groups::Kind::parse(name) {
+                groups = Some((kind, args));
+                if !refs {
                     value = self.borrow(value)?;
-                    refs = true;
                 }
-                "iter" | "iter_mut" | "into_iter" if refs => {}
-                // Array method syntax changed meaning in the 2021 edition.
-                "into_iter" => return Err("edition-dependent array into_iter()".into()),
-                _ => return Err(format!("unsupported iterator source '{name}'")),
+            } else {
+                args.done()?;
+                match name {
+                    "bytes" if memory::is_str(self.prog, value.ty) => {
+                        value = self.as_slice_value(value)?;
+                        refs = false;
+                    }
+                    "iter" | "iter_mut" if !refs => {
+                        value = self.borrow(value)?;
+                        refs = true;
+                    }
+                    "iter" | "iter_mut" | "into_iter" if refs => {}
+                    // Array method syntax changed meaning in the 2021 edition.
+                    "into_iter" => return Err("edition-dependent array into_iter()".into()),
+                    _ => return Err(format!("unsupported iterator source '{name}'")),
+                }
             }
         }
         if !self.is_array(value.ty) {
             return Err("expected an array, slice or integer range".into());
         }
         let source = self.iter_binding(setup, "<iterator>", value);
-        let (base, hi) = self.array_parts(source.clone())?;
+        let (base, mut hi) = self.array_parts(source.clone())?;
+        let mut item = if let Some((kind, mut args)) = groups {
+            let width = self.value(&mut args, Some(UINT))?;
+            args.eat(",");
+            args.done()?;
+            let width = self.iter_binding(setup, "<group width>", width);
+            self.nonzero(&width, setup)?;
+            let n = kind.count(self, hi, width.clone())?;
+            hi = self.iter_binding(setup, "<group count>", n);
+            Item::Slice(kind, width)
+        } else if refs {
+            Item::Reference
+        } else {
+            Item::Value
+        };
         let lo = expr(source.loc, UINT, EK::Const(0));
         let mut span = Span {
             lo,
@@ -261,11 +308,11 @@ impl<'a> Parser<'_, 'a> {
                     pair = Some(Pair::Zip(before, Box::new(other)));
                     continue;
                 }
-                "copied" | "cloned" if refs && pair.is_none() => {
+                "copied" | "cloned" if matches!(item, Item::Reference) && pair.is_none() => {
                     if name == "cloned" {
                         self.check_clone(self.prog.pointee(base.ty).unwrap())?;
                     }
-                    refs = false;
+                    item = Item::Value;
                 }
                 "skip" | "take" | "step_by" => {
                     let n = self.value(&mut args, Some(UINT))?;
@@ -284,7 +331,7 @@ impl<'a> Parser<'_, 'a> {
         suffix.done()?;
         Ok(Collection {
             source,
-            refs,
+            item,
             span,
             pair,
         })

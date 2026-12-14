@@ -340,6 +340,10 @@ requirements.
   A `for` loop can iterate over half-open and inclusive ranges such as
   `0..n` and `1..=n`. Arrays and borrowed slices support direct iteration,
   `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
+  `windows` yields overlapping slices. `chunks` and `rchunks` divide a
+  slice from either end, including the final partial group. Their
+  `_exact` forms omit a partial group. All four support `_mut` forms.
+  Each group width must be provably nonzero.
   A string can supply bytes through `bytes()`. Method chains may use
   `rev`, `skip`, `take`, `step_by`, `copied`, `cloned` and a single
   `enumerate` or `zip`. A step must be provably nonzero, even for an

@@ -148,7 +148,7 @@ fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
 
-fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
+pub(super) fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
     expr(
         index.loc,
         UINT,
