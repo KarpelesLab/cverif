@@ -9642,7 +9642,7 @@ const RUST_COPIES: &[&str] = &["memcpy", "__aeabi_memcpy", "__aeabi_memcpy4", "_
 
 /// Direct calls and jumps in a symbol, including tail calls through linker
 /// stubs. This scan only chooses work to try. The proof uses the executed code.
-fn branch_targets(image: &Image, env: &CEnv, s: &crate::image::Symbol, mut visit: impl FnMut(u32)) {
+fn branch_targets(image: &Image, s: &crate::image::Symbol, mut visit: impl FnMut(u32)) {
     use crate::thumb::decode::{Op, decode};
     let mut a = s.addr;
     while a < s.addr.saturating_add(s.size) {
@@ -9654,8 +9654,7 @@ fn branch_targets(image: &Image, env: &CEnv, s: &crate::image::Symbol, mut visit
             continue;
         };
         if let Op::Bl { target } | Op::B { target, .. } = insn.op {
-            let t = target & !1;
-            visit(env.veneers.get(&t).copied().unwrap_or(t));
+            visit(target & !1);
         }
         a = a.saturating_add(insn.len as u32);
     }
@@ -9668,6 +9667,7 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
         return Vec::new();
     };
     let named = |t: u32| -> Option<&'static str> {
+        let t = env.veneers.get(&t).copied().unwrap_or(t);
         let name = (image.externals.get(&t).or_else(|| image.externals.get(&(t | 1))))
             .map(String::as_str)
             .or_else(|| image.func_at(t).filter(|f| f.addr == t).map(|f| f.name.as_str()))?;
@@ -9678,7 +9678,7 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
             .find(|&n| n == name)
     };
     let mut out = Vec::new();
-    branch_targets(image, env, s, |target| {
+    branch_targets(image, s, |target| {
         if let Some(n) = named(target)
             && !out.contains(&n)
         {
@@ -13693,10 +13693,14 @@ fn priority_library_jobs(
         );
         let mut seen = HashSet::new();
         while let Some(a) = pending.pop() {
-            if seen.insert(a)
-                && let Some(s) = code.get(&a)
-            {
-                branch_targets(image, env, s, |target| {
+            if !seen.insert(a) {
+                continue;
+            }
+            // A global stub can be called under its own contract or
+            // its target's (explicit_bzero -> bzero, see stub_name).
+            pending.extend(env.veneers.get(&a));
+            if let Some(s) = code.get(&a) {
+                branch_targets(image, s, |target| {
                     if code.contains_key(&target) && !seen.contains(&target) {
                         pending.push(target);
                     }
@@ -16744,8 +16748,8 @@ mod tests {
         let image = Image::from_raw(
             &bytes,
             0x1000,
-            "1000 T entry\n100c T wrapper\n1010 T memcpy\n1012 T bzero\n1012 T explicit_bzero\n\
-             1014 T __aeabi_uldivmod\n1016 T __aeabi_ldivmod\n1018 T strcmp\n101a T stub\n\
+            "1000 T entry\n100c T wrapper\n1010 T memcpy\n1012 T bzero\n\
+             1014 T __aeabi_uldivmod\n1016 T __aeabi_ldivmod\n1018 T strcmp\n101a T explicit_bzero\n\
              101c T copy\n101e T abs\n",
         )
         .unwrap();
@@ -16764,9 +16768,9 @@ mod tests {
         opts.deadline = Some(Instant::now() + Duration::from_secs(1));
         let early = priority_library_jobs(&prog, &image, &env, &opts, &[entry]);
         let relied = ["__aeabi_uldivmod", "memcpy"].map(String::from).into();
-        let timed = ["explicit_bzero", "abs"].into();
+        let timed = ["explicit_bzero", "bzero", "abs"].into();
         let late = library_jobs(&prog, &image, &env, &opts, Some(&relied), &timed);
-        assert_eq!(late.len(), 5);
+        assert_eq!(late.len(), 6);
         for job in late {
             assert!(
                 early.contains(&job),
