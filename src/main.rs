@@ -874,7 +874,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
     let rust_only = rust_units > 0 && rust_units == prog.units.len();
     if rust_only && a.opts.asm_sources.is_empty() && !prog.funcs.iter().any(|f| f.body.is_some()) {
-        return Err("no Rust function definitions found at the crate root (see docs/rust.md)".into());
+        return Err("no Rust function definitions found (see docs/rust.md)".into());
     }
     // The marks of the symbol table mean what the same --constant-time, --secret and --public
     // mean.

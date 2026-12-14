@@ -364,7 +364,7 @@ impl<'a> Parser<'_, 'a> {
             s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),
             _ => {
                 let name = c.ident()?;
-                if c.eat("::") {
+                if primitive(name).is_some() && c.eat("::") {
                     let ty = primitive(name).filter(|&t| integer(t)).ok_or("unknown Rust path")?;
                     let w = self.prog.bits(ty);
                     let n = match c.next()? {
@@ -376,19 +376,26 @@ impl<'a> Parser<'_, 'a> {
                     };
                     return Ok(expr(loc, ty, EK::Const(n)));
                 }
-                if let Some(&id) = self
-                    .scope
-                    .iter()
-                    .rev()
-                    .find(|&&i| &*self.locals[i as usize].name == name)
+                if c.peek() != "::"
+                    && let Some(&id) = self
+                        .scope
+                        .iter()
+                        .rev()
+                        .find(|&&i| &*self.locals[i as usize].name == name)
                 {
                     let ty = self.locals[id as usize].ty;
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
                 }
+                let mut name = name.to_owned();
+                while c.eat("::") {
+                    name.push_str("::");
+                    name.push_str(c.ident()?);
+                }
+                let path = self.names.resolve(self.module, &name)?;
                 let &(id, ref ft) = self
                     .functions
-                    .get(name)
+                    .get(&path)
                     .ok_or_else(|| format!("unknown Rust name '{name}'"))?;
                 let f = &self.prog.funcs[id as usize];
                 if f.unsupported.is_some() || f.name.starts_with("__builtin_") {

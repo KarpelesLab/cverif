@@ -6,12 +6,14 @@ mod cfg;
 pub use cfg::Options;
 mod expr;
 mod lex;
+mod modules;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;
+use modules::Names;
 use std::{collections::HashMap, sync::Arc};
 
 /// Build choices needed by a proof of a Rust function, including callers
@@ -156,6 +158,7 @@ fn primitive(name: &str) -> Option<TypeId> {
 }
 
 struct Item<'a> {
+    module: String,
     name: &'a str,
     id: u32,
     // Use the declaration visible in this file at each call site, even
@@ -283,6 +286,7 @@ impl<'a> Export<'a> {
 fn imports<'a>(
     prog: &mut Program,
     externs: &mut Externs,
+    module: &str,
     mut block: Cursor<'a>,
     out: &mut Vec<Item<'a>>,
 ) -> Result<()> {
@@ -314,6 +318,7 @@ fn imports<'a>(
         let ty = f.ty.clone();
         let id = externs.function(prog, f)?;
         out.push(Item {
+            module: module.to_owned(),
             name,
             id,
             ty,
@@ -323,14 +328,32 @@ fn imports<'a>(
     Ok(())
 }
 
-fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opts: &Options) -> Result<Vec<Item<'a>>> {
-    let mut out = Vec::new();
-    let mut krate = opts.crate_id(&prog.files[src.file as usize])?;
+struct Crate<'a> {
+    name: String,
+    names: Names,
+    items: Vec<Item<'a>>,
+}
+
+fn items<'a>(
+    prog: &mut Program,
+    externs: &mut Externs,
+    krate: &mut Crate<'a>,
+    module: &str,
+    mut src: Cursor<'a>,
+    depth: usize,
+) -> Result<()> {
+    if depth > 48 {
+        return Err("Rust module nesting limit".into());
+    }
     while !src.t.is_empty() {
         let mut export = Export::default();
         while src.eat("#") {
             let inner = src.eat("!");
-            export.attribute(src.group("[")?, inner, &mut krate)?;
+            let attr = src.group("[")?;
+            if inner && !module.is_empty() && attr.peek() == "crate_name" {
+                return Err("crate name inside a module".into());
+            }
+            export.attribute(attr, inner, &mut krate.name)?;
         }
         if src.t.is_empty() {
             break;
@@ -338,6 +361,13 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
         let loc = src.loc();
         if src.eat("pub") && src.peek() == "(" {
             src.group("(")?;
+        }
+        if src.eat("use") {
+            if export.unsupported.is_some() || export.symbol.is_some() {
+                return Err(format!("unsupported attribute on use statement on line {}", loc.line));
+            }
+            krate.names.import(module, &mut src)?;
+            continue;
         }
         let before = src;
         // Skip an entire balanced item, including unsupported impls, macro
@@ -380,11 +410,6 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
             "type" | "struct" | "enum" | "union" | "mod" | "trait" => {
                 head.t.get(1).is_some_and(|t| shadows_type(t.text))
             }
-            "use" => head
-                .t
-                .iter()
-                .chain(body.into_iter().flat_map(|b| b.t))
-                .any(|t| shadows_type(t.text) || t.text == "*"),
             "extern" if head.t.get(1).is_some_and(|t| t.text == "crate") => head.t.iter().any(|t| shadows_type(t.text)),
             _ => false,
         };
@@ -393,6 +418,20 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
                 "a declaration on line {} may shadow a primitive type",
                 loc.line
             ));
+        }
+        if head.eat("mod") {
+            let name = head.ident()?;
+            head.done()?;
+            if export.unsupported.is_none() && export.symbol.is_none() {
+                let path = modules::join(module, name);
+                krate.names.add_module(&path)?;
+                if let Some(body) = body {
+                    items(prog, externs, krate, &path, body, depth + 1)?;
+                } else {
+                    return Err(format!("external module '{path}' needs a source file"));
+                }
+            }
+            continue;
         }
         head.eat("const");
         head.eat("unsafe");
@@ -403,7 +442,7 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
                 && let Some(block) = body
             {
                 if export.unsupported.is_none() && export.symbol.is_none() {
-                    imports(prog, externs, block, &mut out)?;
+                    imports(prog, externs, module, block, &mut krate.items)?;
                 }
                 continue;
             }
@@ -422,7 +461,7 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
         let sym: Arc<str> = match export.symbol {
             Some("") => name.into(),
             Some(s) => s.into(),
-            None => format!("{krate}::{name}").into(),
+            None => format!("{}::{}", krate.name, modules::join(module, name)).into(),
         };
         let mut f = declaration(sym, loc);
         if let Err(e) = signature(prog, &mut f, &mut head, c_abi).and_then(|()| head.done()) {
@@ -452,19 +491,22 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>, opt
         );
         prog.func_def_unit.resize(prog.funcs.len(), None);
         prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
-        out.push(Item {
+        krate.items.push(Item {
+            module: module.to_owned(),
             name,
             id,
             ty: prog.funcs[id as usize].ty.clone(),
             body: Some(body),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 struct Parser<'p, 'a> {
     prog: &'p mut Program,
-    functions: &'p HashMap<&'a str, (u32, Arc<FuncType>)>,
+    module: &'a str,
+    names: &'p Names,
+    functions: &'p HashMap<String, (u32, Arc<FuncType>)>,
     locals: Vec<Local>,
     scope: Vec<u32>,
     ret: TypeId,
@@ -484,20 +526,29 @@ pub(crate) fn parse_unit(
         file,
         end: tokens.last().map_or(1, |t| t.line),
     };
-    let items = items(prog, externs, cursor, opts)?;
+    let name = opts.crate_id(&prog.files[file as usize])?;
+    let mut krate = Crate {
+        name,
+        names: Names::default(),
+        items: Vec::new(),
+    };
+    items(prog, externs, &mut krate, "", cursor, 0)?;
     let mut functions = HashMap::new();
-    for i in &items {
-        if functions.insert(i.name, (i.id, i.ty.clone())).is_some() {
+    for i in &krate.items {
+        let path = modules::join(&i.module, i.name);
+        if krate.names.is_imported(&path) || functions.insert(path, (i.id, i.ty.clone())).is_some() {
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }
     }
-    for Item { id, body, .. } in items {
+    for Item { module, id, body, .. } in krate.items {
         let Some(body) = body else { continue };
         let f = &prog.funcs[id as usize];
         let parsed = if let Some(why) = &f.unsupported {
             Err(why.clone())
         } else {
             let mut parser = Parser {
+                module: &module,
+                names: &krate.names,
                 functions: &functions,
                 locals: f.locals.clone(),
                 scope: (0..f.nparams as u32).collect(),
@@ -520,7 +571,10 @@ pub(crate) fn parse_unit(
         match parsed {
             Ok(cfg) => f.body = Some(cfg),
             Err(why) => {
-                f.unsupported = Some(format!("Rust: {why} ({}:{})", prog.files[file as usize], f.loc.line));
+                f.unsupported = Some(format!(
+                    "Rust: {why} ({}:{})",
+                    prog.files[f.loc.file as usize], f.loc.line
+                ));
                 prog.unread_names.extend(
                     body.t
                         .iter()

@@ -1,0 +1,147 @@
+//! Crate-local paths in the source. An exported function keeps its Rust
+//! identity for calls even if its linker symbol is different.
+
+use super::{Cursor, Result, primitive};
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn join(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.into()
+    } else {
+        format!("{module}::{name}")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Names {
+    modules: HashSet<String>,
+    // Both sides are relative to the crate root. An alias can itself name
+    // another alias, even one declared later in the file.
+    aliases: HashMap<String, String>,
+}
+
+/// Resolve only the initial crate, self or super segments. A bare first
+/// segment starts in this module, as in Rust 2018 and later.
+fn absolute(module: &str, path: &str) -> Result<String> {
+    let mut parts = path.split("::").peekable();
+    let mut base = module;
+    match parts.peek() {
+        Some(&"crate") => {
+            parts.next();
+            base = "";
+        }
+        Some(&"self") => {
+            parts.next();
+        }
+        _ => {
+            while parts.peek() == Some(&"super") {
+                parts.next();
+                if base.is_empty() {
+                    return Err("super beyond the crate root".into());
+                }
+                base = base.rsplit_once("::").map_or("", |(parent, _)| parent);
+            }
+        }
+    }
+    let mut result = base.to_owned();
+    for segment in parts {
+        if !result.is_empty() {
+            result.push_str("::");
+        }
+        result.push_str(segment);
+    }
+    Ok(result)
+}
+
+impl Names {
+    pub(super) fn add_module(&mut self, path: &str) -> Result<()> {
+        if self.aliases.contains_key(path) || !self.modules.insert(path.into()) {
+            return Err(format!("ambiguous Rust module '{path}'"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_imported(&self, path: &str) -> bool {
+        self.aliases.contains_key(path)
+    }
+
+    /// Substitute aliases one segment at a time. Re-exports work across
+    /// modules without granting a name visibility in every module.
+    pub(super) fn resolve(&self, module: &str, path: &str) -> Result<String> {
+        let mut full = absolute(module, path)?;
+        let mut followed = HashSet::new();
+        loop {
+            let mut prefix = String::new();
+            let mut next = None;
+            for segment in full.split("::") {
+                if !prefix.is_empty() {
+                    prefix.push_str("::");
+                }
+                prefix.push_str(segment);
+                if let Some(alias) = self.aliases.get(&prefix) {
+                    if !followed.insert(prefix.clone()) {
+                        return Err(format!("cyclic Rust import of '{prefix}'"));
+                    }
+                    next = Some(match full[prefix.len()..].strip_prefix("::") {
+                        Some(rest) => join(alias, rest),
+                        None => alias.clone(),
+                    });
+                    break;
+                }
+            }
+            match next {
+                Some(name) => full = name,
+                None => return Ok(full),
+            }
+        }
+    }
+
+    /// Parse a use tree including nested groups, self and renaming.
+    /// Never ignore a glob that might introduce a shadowing type.
+    pub(super) fn import(&mut self, module: &str, c: &mut Cursor<'_>) -> Result<()> {
+        self.use_tree(module, c, "", 0)?;
+        c.expect(";")
+    }
+
+    fn use_tree(&mut self, module: &str, c: &mut Cursor<'_>, start: &str, depth: usize) -> Result<()> {
+        if depth > 48 {
+            return Err("Rust use nesting limit".into());
+        }
+        let mut path = start.to_owned();
+        let leaf = loop {
+            if c.peek() == "{" {
+                let mut group = c.group("{")?;
+                while !group.t.is_empty() {
+                    self.use_tree(module, &mut group, &path, depth + 1)?;
+                    if !group.eat(",") {
+                        group.done()?;
+                    }
+                }
+                return Ok(());
+            }
+            if c.eat("*") {
+                return Err("a glob import may shadow a primitive type".into());
+            }
+            let next = c.ident()?;
+            if next == "self" && !path.is_empty() {
+                break path.rsplit("::").next().unwrap();
+            }
+            path = join(&path, next);
+            if !c.eat("::") {
+                break next;
+            }
+        };
+        let local = if c.eat("as") { c.ident()? } else { leaf };
+        if local == "_" {
+            return Ok(());
+        }
+        if primitive(local).is_some() {
+            return Err(format!("import may shadow the primitive type '{local}'"));
+        }
+        let key = join(module, local);
+        if self.modules.contains(&key) || self.aliases.insert(key.clone(), absolute(module, &path)?).is_some() {
+            return Err(format!("ambiguous Rust import '{key}'"));
+        }
+        Ok(())
+    }
+}

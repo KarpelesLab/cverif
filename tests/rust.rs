@@ -241,7 +241,7 @@ fn rustc_thumb_objects_and_cli() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("MISMATCH") && stdout.contains("mix"), "{stdout}");
-    std::fs::write(&changed, "mod inner { pub fn mix(x: u32) -> u32 { x } }").unwrap();
+    std::fs::write(&changed, "mod inner {}").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
         .arg(&obj)
         .arg(&changed)
