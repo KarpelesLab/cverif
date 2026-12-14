@@ -181,7 +181,11 @@ impl<'s> V0<'s> {
             return None;
         }
         if implementation || default {
-            let interface = self.namespace()?;
+            let generic_interface = self.eat("I");
+            let mut interface = self.namespace()?;
+            if generic_interface {
+                interface.push_str(&self.arguments(false)?);
+            }
             let root = self.root.as_deref()?;
             let owner = name.strip_prefix(root)?.strip_prefix("::")?;
             let interface = interface.strip_prefix(root)?.strip_prefix("::")?;
@@ -329,6 +333,14 @@ mod tests {
     #[test]
     fn generic_method_owners_are_part_of_the_path() {
         for (symbol, path) in [
+            (
+                "_RNvXCs61uZ5YyNc35_6gtraitNtB2_5ValueINtB2_3GetmE3get",
+                "gtrait::<Value as Get<u32>>::get",
+            ),
+            (
+                "_RNvYNtCs61uZ5YyNc35_6gtrait5ValueINtB4_3GetmE7forwardB4_",
+                "gtrait::<Value as Get<u32>>::forward",
+            ),
             (
                 "_RNvMNtCsb3cNN2TPojU_8wrappers8countersINtB2_7CounterjE4readB4_",
                 "wrappers::counters::Counter<usize>::read",

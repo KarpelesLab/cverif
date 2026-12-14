@@ -156,6 +156,21 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         return;
     }
     let src = r#"#![no_std]
+        #[repr(C)] pub struct Sample(pub u32);
+        #[repr(C)] pub struct Pair<T>(pub T,pub T);
+        pub trait Get<T> {
+            fn get(&self)->T;
+            #[inline(never)] fn forward(&self)->T { self.get() }
+        }
+        impl Get<u32> for Sample { #[inline(never)] fn get(&self)->u32 { self.0.wrapping_add(1) } }
+        impl Get<usize> for Sample { #[inline(never)] fn get(&self)->usize { (self.0 as usize).wrapping_add(2) } }
+        impl<T:Copy> Get<T> for Pair<T> { #[inline(never)] fn get(&self)->T { self.1 } }
+        #[inline(never)] pub fn named<T:Get<usize>>(p:&T)->usize { p.get() ^ 7 }
+        #[unsafe(no_mangle)] pub extern "C" fn word(v:&Sample)->u32 { <Sample as Get<u32>>::get(v) }
+        #[unsafe(no_mangle)] pub extern "C" fn index(v:&Sample)->usize { Get::<usize>::get(v) }
+        #[unsafe(no_mangle)] pub extern "C" fn bound(v:&Sample)->usize { named(v) }
+        #[unsafe(no_mangle)] pub extern "C" fn pair(v:&Pair<u32>)->u32 { v.get() }
+        #[unsafe(no_mangle)] pub extern "C" fn by_default(v:&Sample)->u32 { <Sample as Get<u32>>::forward(v) }
         #[repr(C)] pub struct Value { pub n:u32 }
         pub trait Step {
             type Word;
@@ -188,6 +203,8 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
             target,
             "-C",
             "opt-level=2",
+            "-C",
+            "symbol-mangling-version=v0",
         ])
         .arg(&path)
         .arg("-o")
@@ -195,7 +212,11 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    for (source, expected) in [(src.to_owned(), 0), (src.replace("N:u32=3", "N:u32=5"), 1)] {
+    let changed = src
+        .replace("N:u32=3", "N:u32=5")
+        .replace("wrapping_add(2)", "wrapping_add(4)")
+        .replace("self.1", "self.0");
+    for (source, expected) in [(src.to_owned(), 0), (changed, 1)] {
         fs::write(&path, source).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
             .arg(&obj)
@@ -209,6 +230,42 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
             "{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if expected == 0 {
+            for name in [
+                "word",
+                "index",
+                "bound",
+                "pair",
+                "by_default",
+                "basic::<Sample as Get<u32>>::forward",
+                "basic::<Sample as Get<u32>>::get",
+                "basic::<Sample as Get<usize>>::get",
+                "basic::<Pair<u32> as Get<u32>>::get",
+                "basic::named::<Sample>",
+            ] {
+                assert!(
+                    stdout
+                        .lines()
+                        .any(|l| l.starts_with("PROVED") && l[6..].trim_start().starts_with(name)),
+                    "{name}: {stdout}"
+                );
+            }
+        } else {
+            for name in [
+                "basic::<Sample as Get<usize>>::get",
+                "basic::<Pair<u32> as Get<u32>>::get",
+            ] {
+                assert!(
+                    stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
+                    "{name}: {stdout}"
+                );
+            }
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with("PROVED") && l.contains("basic::<Sample as Get<u32>>::get"))
+            );
+        }
         for name in ["default_value", "impl_value", "inherent", "qualified"] {
             let status = if expected == 1 && matches!(name, "default_value" | "qualified") {
                 "MISMATCH"
@@ -222,5 +279,67 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "{name}: {stdout}"
             );
         }
+    }
+}
+
+#[test]
+fn generic_trait_specializations_preserve_defaults_and_associated_items() {
+    let src = r#"
+        mod model {
+            #[repr(C)] pub struct Sample(pub u32);
+            pub trait Read<T> {
+                type Word;
+                const STEP:T;
+                fn read(&self) -> T;
+                fn default_value(&self) -> T { self.read() }
+            }
+            impl Read<u32> for Sample {
+                type Word = u32;
+                const STEP:u32 = 3;
+                fn read(&self)->u32 { self.0 }
+            }
+            impl Read<usize> for Sample {
+                type Word = usize;
+                const STEP:usize = 4;
+                fn read(&self)->usize { self.0 as usize + 1 }
+            }
+        }
+        use model::{Read as Access,Sample as Value};
+        type Size = usize;
+        type Word = <Value as Access<u32>>::Word;
+        #[no_mangle] pub extern "C" fn f(x:&Value)->Word {
+            <Value as Access<u32>>::default_value(x) + <Value as Access<u32>>::STEP
+        }
+    "#;
+    let code = &[0, 0x68, 3, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let other = src.replace("Access<u32>", "Access<Size>");
+    assert!(matches!(check(&other, code), Status::Mismatch(_)));
+    let missing = src.replace("Access<u32>", "Access<u16>");
+    assert!(matches!(check(&missing, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn implicit_receiver_never_picks_a_competing_trait_argument() {
+    let base = r#"
+        #[repr(C)] struct Value(u32);
+        trait Read<T> { fn read(&self) -> T; }
+        impl Read<u32> for Value { fn read(&self)->u32 { self.0 } }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { x.read() }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(base, code), Status::Proved);
+    assert_eq!(check(&base.replace("x.read()", "Read::read(x)"), code), Status::Proved);
+    for competing in [
+        "impl Read<usize> for Value { fn read(&self)->usize { self.0 as usize + 1 } }",
+        "impl Read<Unknown> for Value { fn read(&self)->Unknown { UNKNOWN } }",
+        "#[cfg(maybe)] impl Read<usize> for Value { fn read(&self)->usize { self.0 as usize + 1 } }",
+    ] {
+        let src = format!("{base}\n{competing}");
+        assert!(matches!(check(&src, code), Status::Unsupported(_)), "{src}");
+        assert_eq!(
+            check(&src.replace("x.read()", "Read::<u32>::read(x)"), code),
+            Status::Proved
+        );
     }
 }

@@ -21,10 +21,16 @@ pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
     Ok(params)
 }
 
-fn arguments(src: &mut Tokens<'_, '_>) -> Result<Vec<String>> {
+pub(super) fn arguments(src: &mut Tokens<'_, '_>, outer: bool) -> Result<Vec<String>> {
     let mut args = Vec::new();
     src.expect("<")?;
-    while !src.eat(">") {
+    loop {
+        if outer && src.eat(">>") {
+            return Ok(args);
+        }
+        if src.eat(">") {
+            break;
+        }
         let arg = if src.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
             src.next()?.to_owned()
         } else {
@@ -36,14 +42,20 @@ fn arguments(src: &mut Tokens<'_, '_>) -> Result<Vec<String>> {
         };
         args.push(arg);
         if !src.eat(",") {
+            if outer && src.eat(">>") {
+                return Ok(args);
+            }
             src.expect(">")?;
             break;
         }
     }
+    if outer {
+        src.expect(">")?;
+    }
     Ok(args)
 }
 
-fn concrete(names: &Names, module: &str, arg: &str, length: bool) -> Option<Argument> {
+pub(super) fn concrete(names: &Names, module: &str, arg: &str, length: bool) -> Option<Argument> {
     if length {
         let tokens = lex::lex(arg).ok()?;
         let mut src = cfg::cursor(&tokens);
@@ -56,13 +68,13 @@ fn concrete(names: &Names, module: &str, arg: &str, length: bool) -> Option<Argu
     }
 }
 
-fn path(base: &str, args: &[Argument]) -> String {
+pub(super) fn path(base: &str, args: &[Argument]) -> String {
     let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
     format!("{base}<{display}>")
 }
 
 pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &str, base: &str) -> Result<String> {
-    let args = arguments(src)?;
+    let args = arguments(src, false)?;
     let Some((example, _)) = names.types.instances.get(base).and_then(|v| v.first()) else {
         return Err(format!("unknown generic Rust record '{base}'"));
     };
@@ -146,7 +158,7 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
                 let Some(&(decl, head, ref params)) = records.get(&base) else {
                     continue;
                 };
-                let Ok(args) = arguments(&mut Cursor::new(&src.t[i..], src.file)) else {
+                let Ok(args) = arguments(&mut Cursor::new(&src.t[i..], src.file), false) else {
                     continue;
                 };
                 if args.len() != params.len() || !seen.insert((&d.module, base.clone(), args.clone())) {
@@ -191,7 +203,7 @@ pub(super) fn owners<'a>(
         base = modules::join(&base, head.ident()?);
     }
     let base = names.resolve(module, &base)?;
-    let args = arguments(&mut head)?;
+    let args = arguments(&mut head, false)?;
     if head.peek() != "where" {
         head.done()?;
     }

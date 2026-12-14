@@ -317,6 +317,7 @@ impl Names {
         fn parent(s: &str) -> &str {
             s.rsplit_once("::").map_or("", |(m, _)| m)
         }
+        let definition = super::methods::base(definition);
         parent(definition) == module
             || self
                 .aliases

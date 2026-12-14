@@ -1009,6 +1009,18 @@ impl<'a> Parser<'_, 'a> {
                 while c.eat("::") {
                     if c.peek() == "<" {
                         let path = self.names.resolve(self.module, &name)?;
+                        if self
+                            .names
+                            .interfaces
+                            .values()
+                            .flatten()
+                            .any(|t| methods::base(t) == path)
+                        {
+                            let interface = methods::application(c, self.names, self.module, path, false)?;
+                            c.expect("::")?;
+                            let callee = modules::join(&interface, c.ident()?);
+                            return self.direct_call(loc, &callee, None, c.group("(")?, depth);
+                        }
                         if self.names.types.instances.contains_key(&path) {
                             let owner = impls::concrete_path(c, self.names, self.module, &path)?;
                             if c.eat("::") {

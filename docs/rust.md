@@ -224,6 +224,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   in signatures and type aliases. Integer and boolean constants can come
   from an inherent impl, a trait impl or a trait default. A default body
   resolves `Self::N` through the trait, even when `H::N` is inherent.
+  Local generic traits can take primitive type arguments. For example,
+  `<H as Get<u32>>::get(h)` and `Get::<usize>::get(h)` may select different
+  methods even though both results have the same width on Thumb.
   Ambiguous lookup and unresolved overrides can leave a body unsupported.
 - A native function can receive `&dyn Trait` or `&mut dyn Trait` for a
   simple local trait. cverif assumes a data pointer followed by a vtable

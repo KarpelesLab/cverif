@@ -60,6 +60,7 @@ pub(super) fn interfaces(
                 c.next()?;
             } else {
                 let path = methods::qualified(c, names, module)?;
+                let path = methods::application(c, names, module, path, false)?;
                 if !names.interfaces.get(&owner).is_some_and(|v| v.contains(&path)) {
                     return Err(format!("unresolved Rust bound '{parameter}: {path}'"));
                 }

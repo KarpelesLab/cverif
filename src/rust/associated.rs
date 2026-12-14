@@ -102,11 +102,12 @@ impl Tokens<'_, '_> {
             return Err("unsupported trait receiver".into());
         }
         let interface = if self.eat("as") {
-            Some(methods::qualified(self, names, module)?)
+            let path = methods::qualified(self, names, module)?;
+            Some(methods::application(self, names, module, path, true)?)
         } else {
+            self.expect(">")?;
             None
         };
-        self.expect(">")?;
         self.expect("::")?;
         let path = names.item_path(Some(owner), interface.as_deref(), module, self.ident()?);
         if interface.is_some() {
@@ -183,33 +184,21 @@ pub(super) fn collect<'a>(
     decls: &[Decl<'a>],
     seen: &mut HashSet<(usize, TypeId)>,
 ) -> Result<Vec<Pending<'a>>> {
-    let mut traits = HashMap::new();
-    for d in decls {
-        let mut head = d.head;
-        head.eat("unsafe");
-        if head.eat("trait") {
-            let name = head.ident()?;
-            if head.t.is_empty() {
-                let path = modules::join(&d.module, name);
-                if traits.insert(path.clone(), d).is_some() {
-                    return Err(format!("ambiguous Rust trait '{path}'"));
-                }
-            }
-        }
-    }
+    let traits = methods::traits(decls)?;
     let mut pending = Vec::new();
     for (index, d) in decls.iter().enumerate() {
-        let Some((interface, owners)) = methods::implementation(d, names) else {
+        let Some(items) = methods::implementations(d, names, &traits) else {
             continue;
         };
-        let default = match &interface {
-            Some(path) => {
-                let Some(&declaration) = traits.get(path) else { continue };
-                Some(declaration)
-            }
-            None => None,
-        };
-        for (owner, bindings) in owners {
+        for methods::Implementation {
+            owner,
+            bindings,
+            interface,
+            declaration: default,
+            trait_bindings,
+            unresolved,
+        } in items
+        {
             if !seen.insert((index, owner)) {
                 continue;
             }
@@ -237,7 +226,8 @@ pub(super) fn collect<'a>(
                     if def.kind == Kind::Value {
                         names.const_names.insert(path.clone());
                     }
-                    if !def.supported
+                    if unresolved
+                        || !def.supported
                         || d.export.unsupported.is_some()
                         || default.is_some_and(|t| t.export.unsupported.is_some())
                     {
@@ -250,7 +240,11 @@ pub(super) fn collect<'a>(
                         module: decl.module.clone(),
                         path,
                         default: from_trait,
-                        bindings: if from_trait { Vec::new() } else { bindings.clone() },
+                        bindings: if from_trait {
+                            trait_bindings.clone()
+                        } else {
+                            bindings.clone()
+                        },
                     });
                 }
             }

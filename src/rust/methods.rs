@@ -55,9 +55,89 @@ fn members<'a>(
     Ok(result)
 }
 
-type Implementation<'a> = (Option<String>, Vec<(TypeId, impls::Bindings<'a>)>);
+pub(super) type Traits<'d, 'a> = HashMap<String, (&'d Decl<'a>, Vec<generic::Param<'a>>)>;
 
-pub(super) fn implementation<'a>(d: &Decl<'a>, names: &Names) -> Option<Implementation<'a>> {
+pub(super) fn traits<'d, 'a>(decls: &'d [Decl<'a>]) -> Result<Traits<'d, 'a>> {
+    let mut traits = HashMap::new();
+    for d in decls {
+        let mut head = d.head;
+        head.eat("unsafe");
+        if !head.eat("trait") {
+            continue;
+        }
+        let path = modules::join(&d.module, head.ident()?);
+        let params = if head.peek() == "<" {
+            let Ok(params) = generic::parameters(&mut head) else {
+                continue;
+            };
+            if params.iter().any(|p| p.constant.is_some()) {
+                continue;
+            }
+            params
+        } else {
+            Vec::new()
+        };
+        if head.t.is_empty() && traits.insert(path.clone(), (d, params)).is_some() {
+            return Err(format!("ambiguous Rust trait '{path}'"));
+        }
+    }
+    Ok(traits)
+}
+
+pub(super) fn base(path: &str) -> &str {
+    path.split_once('<').map_or(path, |(prefix, _)| prefix)
+}
+
+fn trait_args(
+    names: &Names,
+    module: &str,
+    args: &[String],
+    bindings: &[(&str, generic::Argument)],
+) -> Option<Vec<generic::Argument>> {
+    args.iter()
+        .map(|arg| {
+            if let Some((_, item)) = bindings.iter().find(|(name, _)| name == arg) {
+                return item.value.is_none().then(|| item.clone());
+            }
+            impls::concrete(names, module, arg, false)
+        })
+        .collect()
+}
+
+pub(super) fn application(
+    c: &mut Tokens<'_, '_>,
+    names: &Names,
+    module: &str,
+    path: String,
+    outer: bool,
+) -> Result<String> {
+    // Leave Trait<Word = u32> to the associated equality checker.
+    if c.peek() == "<" && !c.t.get(2).is_some_and(|t| t.text == "=") {
+        let raw = impls::arguments(c, outer)?;
+        let args = trait_args(names, module, &raw, &[]).ok_or("unsupported Rust trait argument")?;
+        Ok(impls::path(&path, &args))
+    } else {
+        if outer {
+            c.expect(">")?;
+        }
+        Ok(path)
+    }
+}
+
+pub(super) struct Implementation<'d, 'a> {
+    pub owner: TypeId,
+    pub bindings: impls::Bindings<'a>,
+    pub interface: Option<String>,
+    pub declaration: Option<&'d Decl<'a>>,
+    pub trait_bindings: impls::Bindings<'a>,
+    pub unresolved: bool,
+}
+
+pub(super) fn implementations<'d, 'a>(
+    d: &Decl<'a>,
+    names: &Names,
+    traits: &Traits<'d, 'a>,
+) -> Option<Vec<Implementation<'d, 'a>>> {
     let mut head = d.head;
     head.eat("unsafe");
     if !head.eat("impl") {
@@ -70,18 +150,80 @@ pub(super) fn implementation<'a>(d: &Decl<'a>, names: &Names) -> Option<Implemen
     };
     let interface = if head.t.iter().any(|t| t.text == "for") {
         let path = qualified(&mut head, names, &d.module).ok()?;
+        let (decl, params) = traits.get(&path)?;
+        let raw = if head.peek() == "<" {
+            impls::arguments(&mut head, false).ok()?
+        } else {
+            Vec::new()
+        };
         head.expect("for").ok()?;
-        Some(path)
+        if params.len() != raw.len() {
+            return None;
+        }
+        Some((path, *decl, params, raw))
     } else {
         None
     };
     let owners = impls::owners(head, names, &d.module, params.as_deref()).ok()?;
-    Some((interface, owners))
+    let mut result = Vec::new();
+    for (owner, bindings) in owners {
+        let mut item = Implementation {
+            owner,
+            bindings,
+            interface: None,
+            declaration: None,
+            trait_bindings: Vec::new(),
+            unresolved: false,
+        };
+        if let Some((path, decl, params, raw)) = &interface {
+            item.declaration = Some(*decl);
+            let Some(args) = trait_args(names, &d.module, raw, &item.bindings) else {
+                // An unresolved argument can hide a competing impl.
+                // Reserve its candidates without installing any bodies.
+                item.interface = Some(format!("{path}<?{}>", raw.join(",")));
+                item.unresolved = true;
+                result.push(item);
+                continue;
+            };
+            item.interface = Some(if args.is_empty() {
+                path.clone()
+            } else {
+                impls::path(path, &args)
+            });
+            item.trait_bindings = params.iter().zip(args).map(|(p, a)| (p.name, a)).collect();
+        }
+        result.push(item);
+    }
+    Some(result)
+}
+
+fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result<()> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    if item.export.symbol.is_some() {
+        return Err("exported method in a generic Rust impl".into());
+    }
+    // A call on a type parameter may select a trait instead of an
+    // inherent method. Keep the declaration to block any fallback.
+    if bindings.iter().any(|(_, arg)| arg.value.is_none())
+        && item.body.is_some_and(|body| {
+            body.t.iter().enumerate().any(|(i, t)| {
+                t.text == "."
+                    && body.t.get(i + 2).is_some_and(|t| t.text == "(")
+                    && !(item.trait_default && i > 0 && body.t[i - 1].text == "self")
+            })
+        })
+    {
+        item.export.unsupported = Some("method lookup in a generic Rust impl".into());
+    }
+    item.bindings = bindings.clone();
+    Ok(())
 }
 
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
     let mut methods = Vec::new();
-    let mut traits = HashMap::new();
+    let traits = traits(&krate.decls)?;
     let mut shadowed_drop = false;
     for d in &krate.decls {
         let mut head = d.head;
@@ -118,28 +260,26 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                 krate.names.trait_methods.insert(name.into());
             }
         }
-        if is_trait {
-            let name = head.ident()?;
-            if head.t.is_empty() {
-                traits.insert(modules::join(&d.module, name), d);
-            }
-        }
     }
     if !krate.names.destructors.is_empty() && shadowed_drop {
         return Err("ambiguous Rust Drop trait".into());
     }
     for d in &krate.decls {
-        let Some((interface, owners)) = implementation(d, &krate.names) else {
+        let Some(items) = implementations(d, &krate.names, &traits) else {
             continue;
         };
-        if interface.as_ref().is_some_and(|path| !traits.contains_key(path)) {
-            continue;
-        }
-        for (owner, bindings) in owners {
+        for Implementation {
+            owner,
+            bindings,
+            interface,
+            declaration: interface_decl,
+            trait_bindings,
+            unresolved,
+        } in items
+        {
             // A method with an unresolved cfg, attribute or signature
             // can still win method lookup. Never fall back to a different
             // trait just because that implementation is readable.
-            let interface_decl = interface.as_ref().map(|path| traits[path]);
             if let Some(path) = &interface {
                 krate.names.interfaces.entry(owner).or_default().push(path.clone());
             }
@@ -155,37 +295,26 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                     }
                 }
             }
-            if d.export.unsupported.is_some() || interface_decl.is_some_and(|t| t.export.unsupported.is_some()) {
+            if unresolved
+                || d.export.unsupported.is_some()
+                || interface_decl.is_some_and(|t| t.export.unsupported.is_some())
+            {
                 continue;
             }
             let concrete = members(d, owner, interface.as_deref(), &mut krate.name)?;
-            if let Some(path) = &interface {
+            if let (Some(path), Some(decl)) = (&interface, interface_decl) {
                 // Specialize default methods in their declaring module. An
                 // unreadable override still shadows the trait's default body.
                 let overrides: HashSet<_> = concrete.iter().map(|(name, _)| *name).collect();
-                for (name, item) in members(traits[path], owner, Some(path), &mut krate.name)? {
+                for (name, mut item) in members(decl, owner, Some(path), &mut krate.name)? {
                     if !overrides.contains(name) && item.body.is_some() {
+                        specialize(&mut item, &trait_bindings)?;
                         methods.push(item);
                     }
                 }
             }
             for (_, mut item) in concrete {
-                if !bindings.is_empty() {
-                    if item.export.symbol.is_some() {
-                        return Err("exported method in a generic Rust impl".into());
-                    }
-                    // A method on a type parameter may select a trait
-                    // instead of the concrete type's inherent method.
-                    // Keep the declaration to prevent a competing fallback.
-                    if bindings.iter().any(|(_, arg)| arg.value.is_none())
-                        && item
-                            .body
-                            .is_some_and(|body| body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "("))
-                    {
-                        item.export.unsupported = Some("method lookup in a generic Rust impl".into());
-                    }
-                    item.bindings = bindings.clone();
-                }
+                specialize(&mut item, &bindings)?;
                 methods.push(item);
             }
         }
@@ -216,6 +345,14 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn method_path(&self, owner: TypeId, name: &str, receiver: &Expr) -> Result<String> {
         let inherent = self.names.item_path(Some(owner), None, self.module, name);
+        if let Some((path, true)) = &self.names.associated.context
+            && self.names.current_impl == Some(owner)
+            && let EK::Load(lv) = &receiver.kind
+            && matches!(lv.kind, EK::Local(0))
+            && self.locals.first().is_some_and(|l| &*l.name == "self")
+        {
+            return Ok(self.names.item_path(Some(owner), Some(path), self.module, name));
+        }
         if !self.names.associated.bounds.is_empty() {
             let param = self
                 .generics
@@ -269,7 +406,12 @@ impl<'a> Parser<'_, 'a> {
             && !self.functions.contains_key(path)
             && let Some((interface, name)) = path.rsplit_once("::")
             && self.names.trait_methods.contains(name)
-            && self.names.interfaces.values().flatten().any(|t| t == interface)
+            && self
+                .names
+                .interfaces
+                .values()
+                .flatten()
+                .any(|t| t == interface || base(t) == interface)
         {
             let x = self.parse_expr(&mut args, 1, depth + 1)?;
             if !args.eat(",") {
@@ -280,15 +422,20 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 x.ty
             };
-            if !self
+            let mut candidates = self
                 .names
                 .interfaces
                 .get(&owner)
-                .is_some_and(|v| v.iter().any(|t| t == interface))
-            {
+                .into_iter()
+                .flatten()
+                .filter(|t| *t == interface || base(t) == interface);
+            let Some(selected) = candidates.next() else {
                 return Err(format!("unresolved Rust trait receiver for '{path}'"));
+            };
+            if candidates.next().is_some() {
+                return Err(format!("ambiguous Rust trait receiver for '{path}'"));
             }
-            let method = self.names.item_path(Some(owner), Some(interface), self.module, name);
+            let method = self.names.item_path(Some(owner), Some(selected), self.module, name);
             if self.functions.get(&method).and_then(|(_, ft)| ft.params.first()) != Some(&x.ty) {
                 return Err(format!("expected explicit Rust receiver for '{path}'"));
             }
