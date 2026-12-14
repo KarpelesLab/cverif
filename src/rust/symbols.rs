@@ -197,12 +197,10 @@ impl<'s> V0<'s> {
             name.push_str("::");
             name.push_str(&self.arguments(true)?);
         }
-        // A monomorphized method may have a trailing instantiating crate.
-        // The same owner can also have a non-generic concrete impl.
-        if (default || generic || generic_owner)
-            && !self.rest.is_empty()
-            && self.namespace()? != self.root.as_deref()?
-        {
+        // rustc may append the instantiating crate even for an inline
+        // non-generic function. Require a backreference to this crate's
+        // root, never a nested module or a second crate.
+        if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
             return None;
         }
         self.rest.is_empty().then_some((name, Some(method)))
@@ -292,6 +290,18 @@ mod tests {
 
     fn path(s: &str) -> Option<String> {
         decode(s).map(|(path, _)| path)
+    }
+
+    #[test]
+    fn inline_functions_can_name_the_instantiating_crate() {
+        let symbol = "_RNvNtCsaE6iXzQerSj_8arrayvec4char11encode_utf8";
+        assert_eq!(
+            path(&format!("{symbol}B3_")).as_deref(),
+            Some("arrayvec::char::encode_utf8")
+        );
+        for suffix in ["B1_", "B3_B3_", "C8arrayvec", "C5other"] {
+            assert_eq!(path(&format!("{symbol}{suffix}")), None);
+        }
     }
 
     #[test]
