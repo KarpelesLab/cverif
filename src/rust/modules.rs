@@ -14,6 +14,8 @@ pub(super) fn join(module: &str, name: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Names {
+    pub constants: HashMap<String, (super::TypeId, u64)>,
+    pub const_names: HashSet<String>,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name
@@ -60,6 +62,13 @@ impl Names {
             return Err(format!("ambiguous Rust module '{path}'"));
         }
         Ok(())
+    }
+
+    // A binding in a refutable pattern may instead designate a constant.
+    // Keep names even when we could not evaluate the definition.
+    pub(super) fn may_be_pattern(&self, module: &str, name: &str) -> bool {
+        let path = join(module, name);
+        self.is_imported(&path) || self.const_names.contains(&path)
     }
 
     pub(super) fn is_imported(&self, path: &str) -> bool {

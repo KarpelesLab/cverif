@@ -75,7 +75,18 @@ pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
     prog.pointee(record.fields[0].ty)
 }
 
-pub(super) fn length(c: &mut Tokens<'_, '_>) -> Result<u32> {
+pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<u32> {
+    if !c.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
+        let mut name = c.ident()?.to_owned();
+        while c.eat("::") {
+            name = modules::join(&name, c.ident()?);
+        }
+        let path = names.resolve(module, &name)?;
+        let Some(&(UINT, n)) = names.constants.get(&path) else {
+            return Err("expected usize constant".into());
+        };
+        return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
+    }
     let n = super::expr::literal(c.loc(), c.next()?)?;
     let EK::Const(v) = n.kind else {
         return Err("expected array length".into());
@@ -131,7 +142,7 @@ impl<'a> Parser<'_, 'a> {
         while !list.t.is_empty() {
             values.push(self.parse_expr(&mut list, 1, depth + 1)?);
             if values.len() == 1 && list.eat(";") {
-                repeat = Some(length(&mut list)?);
+                repeat = Some(length(&mut list, self.names, self.module)?);
                 list.done()?;
                 break;
             }

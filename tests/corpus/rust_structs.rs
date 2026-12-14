@@ -63,3 +63,21 @@ pub extern "C" fn select_tuple(x: u16, y: u32) -> u32 {
     pair.0 ^= 7;
     (pair.0 as u32).wrapping_add(pair.1)
 }
+
+const MASK: u32 = (1 << settings::BITS) - 1;
+mod settings {
+    pub const BITS: usize = N * 2;
+    pub const N: usize = 2;
+}
+use settings::N as COUNT;
+const SIGNED: i8 = -3;
+
+#[unsafe(no_mangle)]
+pub fn constant_bits(x: u32) -> u32 {
+    (x & MASK) ^ (SIGNED as u32) ^ (b'\x31' as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn fixed_length(pair: &[u32; COUNT]) -> u32 {
+    pair[COUNT - 1]
+}

@@ -562,6 +562,7 @@ impl<'a> Parser<'_, 'a> {
                     _ => Err(format!("unsupported unary '{op}'")),
                 }
             }
+            s if s.starts_with("b'") => constant::byte(loc, c.next()?),
             s if s.starts_with(|c: char| c.is_ascii_digit()) => literal(loc, c.next()?),
             _ => {
                 let name = c.ident()?;
@@ -597,6 +598,9 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if let Some(&(ty, v)) = self.names.constants.get(&path) {
+                    return Ok(expr(loc, ty, EK::Const(v)));
+                }
                 if let Some(&ty) = self.names.types.named.get(&path)
                     && self.names.types.is_struct(ty)
                 {

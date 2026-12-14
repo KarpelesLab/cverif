@@ -3,6 +3,7 @@
 //! front end. In particular no compiler output stands in for the source.
 
 mod cfg;
+mod constant;
 pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
@@ -155,7 +156,7 @@ impl<'s> Tokens<'_, 's> {
                 return Ok(memory::slice_type(prog, elem));
             }
             array.expect(";")?;
-            let len = memory::length(&mut array)?;
+            let len = memory::length(&mut array, names, module)?;
             array.done()?;
             memory::array_type(prog, elem, len)?
         } else {

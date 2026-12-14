@@ -149,6 +149,21 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let mut claimed = HashSet::new();
     for d in &krate.decls {
         let mut head = d.head;
+        if head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":") {
+            head.next()?;
+            let name = head.ident()?;
+            let path = modules::join(&d.module, name);
+            if name != "_" {
+                if names.may_be_pattern(&d.module, name) {
+                    return Err(format!("ambiguous Rust constant '{path}'"));
+                }
+                names.const_names.insert(path.clone());
+                if d.body.is_none() && d.export.unsupported.is_none() {
+                    unresolved.push((d, "const", path, head));
+                }
+            }
+            continue;
+        }
         if !matches!(head.peek(), "type" | "struct") || d.export.unsupported.is_some() {
             continue;
         }
@@ -167,6 +182,13 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         let before = unresolved.len();
         unresolved.retain(|(d, kind, path, initial)| {
             let mut head = *initial;
+            if *kind == "const" {
+                let Ok(value) = constant::definition(prog, names, &d.module, head) else {
+                    return true;
+                };
+                names.constants.insert(path.clone(), value);
+                return false;
+            }
             let ty = if *kind == "type" {
                 let result = head.expect("=").and_then(|_| head.ty(prog, names, &d.module));
                 let Ok(ty) = result else { return true };
