@@ -76,6 +76,7 @@ impl<'a> Parser<'_, 'a> {
             if self.ret != VOID && !returns(&tree) {
                 return Err("expected a Rust return value on every path".into());
             }
+            self.elaborate_drops(&mut tree)?;
         }
         Ok(tree)
     }

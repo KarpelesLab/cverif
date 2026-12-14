@@ -9,6 +9,7 @@ mod cfg;
 pub(crate) mod character;
 mod closure;
 mod constant;
+mod drops;
 mod dynamic;
 pub use cfg::Options;
 mod expr;
@@ -398,6 +399,9 @@ fn signature(
         return Err("returning a Rust slice".into());
     }
     for &ty in params.iter().chain([&ret]) {
+        if names.destructors.contains_key(&ty) {
+            return Err("Rust Drop type passed by value".into());
+        }
         names.types.require_abi(ty)?;
         if !c_abi && names.types.is_struct(ty) {
             return Err("native Rust aggregate calling convention".into());
@@ -887,7 +891,7 @@ pub(crate) fn parse_unit(
     types::collect(prog, &mut krate)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
-    methods::collect(&mut krate)?;
+    methods::collect(prog, &mut krate)?;
     functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {

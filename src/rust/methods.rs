@@ -54,22 +54,41 @@ fn members<'a>(
     Ok(result)
 }
 
-pub(super) fn collect(krate: &mut Crate<'_>) -> Result<()> {
+pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
     let mut methods = Vec::new();
     let mut traits = HashMap::new();
+    let mut shadowed_drop = false;
     for d in &krate.decls {
         let mut head = d.head;
         let Some(body) = d.body else { continue };
         head.eat("unsafe");
         let is_trait = head.eat("trait");
+        shadowed_drop |= is_trait && head.peek() == "Drop";
         if !is_trait && !(head.eat("impl") && head.t.iter().any(|t| t.text == "for")) {
             continue;
+        }
+        if !is_trait
+            && head.t.iter().any(|t| t.text == "Drop")
+            && !body.t.windows(2).any(|t| t[0].text == "fn" && t[1].text == "drop")
+        {
+            return Err("unresolved Rust destructor body".into());
         }
         for pair in body.t.windows(2) {
             if pair[0].text == "fn" {
                 let name = pair[1].text;
                 if name == "drop" && !is_trait {
-                    return Err("Rust destructor requires drop elaboration".into());
+                    let owner = drops::owner(prog, &krate.names, d)?;
+                    let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
+                    if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
+                        return Err("unsupported Rust Drop body".into());
+                    }
+                    let path = krate
+                        .names
+                        .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
+                    if krate.names.destructors.insert(owner, path).is_some() {
+                        return Err("duplicate Rust Drop implementation".into());
+                    }
+                    methods.push(items.pop().unwrap().1);
                 }
                 krate.names.trait_methods.insert(name.into());
             }
@@ -80,6 +99,9 @@ pub(super) fn collect(krate: &mut Crate<'_>) -> Result<()> {
                 traits.insert(modules::join(&d.module, name), d);
             }
         }
+    }
+    if !krate.names.destructors.is_empty() && shadowed_drop {
+        return Err("ambiguous Rust Drop trait".into());
     }
     for d in &krate.decls {
         let mut head = d.head;

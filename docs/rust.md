@@ -367,11 +367,14 @@ requirements.
   A call to a runtime helper also needs a model or the helper's code.
   Methods reached through automatic borrowing can remain unsupported
   when a trait or import might change resolution.
-- General generic instantiation, arbitrary enum
-  layouts, procedural macros, automatic destruction, async functions,
-  naked Rust assembly and atomics remain outside this subset.
-  Unsupported bodies with known
-  symbols get `UNSUPPORTED`. When an item may change the interpretation of
+- A directly constructed local guard of a known-layout struct can have
+  a `Drop` implementation. The verifier runs destructors in reverse binding
+  order on scope exit, including early returns and loop exits. It saves
+  the return value before running these destructors. Moves, overwrites,
+  nested owners and unwinding remain unsupported.
+- General generic instantiation, arbitrary enum layouts, procedural macros,
+  async functions, naked Rust assembly and atomics remain outside this subset.
+  Unsupported bodies with known symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are
   supplied and none defines a readable function, the CLI exits

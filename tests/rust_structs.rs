@@ -66,7 +66,11 @@ fn trait_competition_and_drop_are_not_ignored() {
         Status::Unsupported(_)
     ));
     let drop = format!("{src} impl Drop for S {{ fn drop(&mut self) {{self.x = 0;}} }}");
-    assert!(cverif::rust::parse_text("s.rs", &drop).is_err());
+    // A borrow never transfers ownership to the reader.
+    let p = cverif::rust::parse_text("s.rs", &drop).unwrap();
+    assert_eq!(verify(&p, &code, &Default::default()).funcs[0].status, Status::Proved);
+    let nested = format!("{drop} #[repr(C)] struct Parent {{ inner: S }}");
+    assert!(cverif::rust::parse_text("s.rs", &nested).is_err());
 }
 
 #[test]
