@@ -1,6 +1,6 @@
-//! Recognize only non-generic crate-root functions. Consuming the whole path
-//! prevents an unrelated method, closure, instantiation or nested module with
-//! the same last identifier from standing in for the source.
+//! Recognize module paths of non-generic free functions. Consume the whole
+//! path, including every module, so a method, closure, instantiation or
+//! function in another module cannot stand in for the source.
 
 use crate::c::ast::Program;
 use crate::image::{Image, SymKind};
@@ -22,10 +22,16 @@ fn ident(s: &str, v0: bool) -> Option<(&str, &str)> {
     Some((name, suffix))
 }
 
-fn path(s: &str) -> Option<(&str, &str)> {
-    if let Some(s) = s.strip_prefix("_RNvC") {
-        // v0: value in a crate. The base-62 disambiguator belongs to
-        // the crate, never to the length-prefixed identifier after it.
+fn path(s: &str) -> Option<String> {
+    if let Some(mut s) = s.strip_prefix("_RNv") {
+        // v0 encodes a value inside zero or more type namespaces.
+        // Count them before reading the crate and length-prefixed names.
+        let mut depth = 0;
+        while let Some(rest) = s.strip_prefix("Nt") {
+            depth += 1;
+            s = rest;
+        }
+        let s = s.strip_prefix('C')?;
         let s = if let Some(s) = s.strip_prefix('s') {
             let (id, rest) = s.split_once('_')?;
             if !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
@@ -35,15 +41,31 @@ fn path(s: &str) -> Option<(&str, &str)> {
         } else {
             s
         };
-        let (krate, s) = ident(s, true)?;
-        let (name, tail) = ident(s, true)?;
-        return tail.is_empty().then_some((krate, name));
+        let (krate, mut s) = ident(s, true)?;
+        let mut name = krate.to_owned();
+        for _ in 0..=depth {
+            let (segment, tail) = ident(s, true)?;
+            name.push_str("::");
+            name.push_str(segment);
+            s = tail;
+        }
+        return s.is_empty().then_some(name);
     }
-    // Legacy: _ZN <crate> <function> 17h <16 hex digits> E.
-    let (krate, s) = ident(s.strip_prefix("_ZN")?, false)?;
-    let (name, s) = ident(s, false)?;
-    let hash = s.strip_prefix("17h")?.strip_suffix('E')?;
-    (hash.len() == 16 && hash.bytes().all(|c| c.is_ascii_hexdigit())).then_some((krate, name))
+    // Legacy: _ZN <crate> [<module> ...] <function> 17h <16 hex digits> E.
+    let (krate, mut s) = ident(s.strip_prefix("_ZN")?, false)?;
+    let mut name = krate.to_owned();
+    loop {
+        let (segment, tail) = ident(s, false)?;
+        name.push_str("::");
+        name.push_str(segment);
+        if let Some(hash) = tail.strip_prefix("17h").and_then(|h| h.strip_suffix('E'))
+            && hash.len() == 16
+            && hash.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(name);
+        }
+        s = tail;
+    }
 }
 
 /// More than one code address for a path (e.g. two crate versions) is
@@ -54,7 +76,7 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32
     for (&id, a) in &prog.rust {
         let name = &*prog.funcs[id as usize].name;
         if a.mangled && !names.insert(name) {
-            // Two source files claim the same crate-root function.
+            // Two source files claim the same module path.
             map.insert(name.to_string(), None);
         }
     }
@@ -63,9 +85,8 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32
     }
     for s in &image.symbols {
         if s.kind == SymKind::Func
-            && let Some((krate, name)) = path(&s.name)
+            && let Some(name) = path(&s.name)
         {
-            let name = format!("{krate}::{name}");
             if !names.contains(name.as_str()) {
                 continue;
             }
@@ -86,15 +107,20 @@ mod tests {
     fn only_complete_function_paths_match() {
         assert_eq!(
             path("_RNvCs7Qppup66qGf_9cv_native6mult_2"),
-            Some(("cv_native", "mult_2"))
+            Some("cv_native::mult_2".into())
         );
-        assert_eq!(path("_RNvC3app4__add"), Some(("app", "_add")));
-        assert_eq!(path("_ZN3app3add17h0123456789abcdefE"), Some(("app", "add")));
+        assert_eq!(path("_RNvC3app4__add"), Some("app::_add".into()));
+        assert_eq!(path("_ZN3app3add17h0123456789abcdefE"), Some("app::add".into()));
+        for s in ["_RNvNtNtC3app3foo3bar3add", "_ZN3app3foo3bar3add17h0123456789abcdefE"] {
+            assert_eq!(path(s).as_deref(), Some("app::foo::bar::add"));
+        }
         for s in [
-            "_RNvNtC3app3mod3add",
+            "_RNvNtC3app3add",
+            "_RNvNtC3app3foo3bar3add",
+            "_RNvNvC3app3foo3add",
             "_RNvC3app3addextra",
             "_RNvC3app3add.llvm.34",
-            "_ZN3app3mod3add17h0123456789abcdefE",
+            "_ZN3app3foo3add",
             "_ZN3app3add17h123E",
             "_RNvC3app9999999999999999999999add",
         ] {
