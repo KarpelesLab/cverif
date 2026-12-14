@@ -581,9 +581,10 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
 pub struct Externs(HashMap<Rc<str>, Sym>);
 
 impl Externs {
-    /// Link a definition from another front end with any C declaration already read.
-    pub(crate) fn define(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
+    /// Link a function from another front end with the C declarations already read.
+    pub(crate) fn function(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
         match self.0.get(&f.name) {
+            Some(Sym::Func(id)) if f.body.is_none() => Ok(*id),
             Some(Sym::Func(id)) if prog.funcs[*id as usize].body.is_none() => {
                 prog.funcs[*id as usize] = f;
                 Ok(*id)

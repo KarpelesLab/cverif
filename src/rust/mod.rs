@@ -153,10 +153,24 @@ fn primitive(name: &str) -> Option<TypeId> {
 struct Item<'a> {
     name: &'a str,
     id: u32,
-    body: Cursor<'a>,
+    // Use the declaration visible in this file at each call site, even
+    // when a different file supplied a definition first.
+    ty: Arc<FuncType>,
+    body: Option<Cursor<'a>>,
 }
 
-fn signature(prog: &mut Program, f: &mut Func, mut head: Cursor<'_>, c_abi: bool) -> Result<()> {
+fn declaration(name: Arc<str>, loc: Loc) -> Func {
+    let empty = FuncType {
+        ret: VOID,
+        params: vec![],
+        proto: true,
+        variadic: false,
+        nonsecure: false,
+    };
+    Func::declaration(name, Arc::new(empty), false, false, loc)
+}
+
+fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: bool) -> Result<()> {
     let mut args = head.group("(")?;
     let mut params = Vec::new();
     while !args.t.is_empty() {
@@ -180,7 +194,6 @@ fn signature(prog: &mut Program, f: &mut Func, mut head: Cursor<'_>, c_abi: bool
     } else {
         VOID
     };
-    head.done()?;
     // rustc's native ABI need not extend narrow arguments or results to a
     // register, unlike AAPCS. Limit it to single register scalars.
     if !c_abi && params.iter().chain([&ret]).any(|&t| t != VOID && prog.bits(t) != 32) {
@@ -205,6 +218,15 @@ struct Export<'a> {
     unsupported: Option<String>,
 }
 
+fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
+    attr.expect("=")?;
+    attr.next()?
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b)))
+        .ok_or_else(|| "unsupported Rust symbol name".into())
+}
+
 impl<'a> Export<'a> {
     fn attribute(&mut self, mut attr: Cursor<'a>, inner: bool, krate: &mut String) -> Result<()> {
         if attr.eat("unsafe") {
@@ -224,14 +246,7 @@ impl<'a> Export<'a> {
                 self.symbol = Some(if key == "no_mangle" {
                     ""
                 } else {
-                    attr.expect("=")?;
-                    attr.next()?
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .filter(|s| {
-                            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
-                        })
-                        .ok_or("unsupported Rust export name")?
+                    symbol_name(&mut attr)?
                 });
                 attr.done()?;
             }
@@ -256,6 +271,51 @@ impl<'a> Export<'a> {
         }
         Ok(())
     }
+}
+
+/// Read direct C imports. Stop at an unfamiliar declaration instead of
+/// searching for more names inside it. Calls to unread names stay unsupported.
+fn imports<'a>(
+    prog: &mut Program,
+    externs: &mut Externs,
+    mut block: Cursor<'a>,
+    out: &mut Vec<Item<'a>>,
+) -> Result<()> {
+    while !block.t.is_empty() {
+        let mut link = None;
+        if block.eat("#") {
+            let mut attr = block.group("[")?;
+            if !attr.eat("link_name") {
+                break;
+            }
+            link = Some(symbol_name(&mut attr)?);
+            attr.done()?;
+        }
+        if block.eat("pub") && block.peek() == "(" {
+            block.group("(")?;
+        }
+        if !block.eat("safe") {
+            block.eat("unsafe");
+        }
+        let loc = block.loc();
+        if !block.eat("fn") {
+            break;
+        }
+        let name = block.ident()?;
+        let mut f = declaration(link.unwrap_or(name).into(), loc);
+        if signature(prog, &mut f, &mut block, true).is_err() || !block.eat(";") {
+            break;
+        }
+        let ty = f.ty.clone();
+        let id = externs.function(prog, f)?;
+        out.push(Item {
+            name,
+            id,
+            ty,
+            body: None,
+        });
+    }
+    Ok(())
 }
 
 fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> Result<Vec<Item<'a>>> {
@@ -338,6 +398,14 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
         let c_abi = head.eat("extern");
         if c_abi {
             head.eat("\"C\"");
+            if head.t.is_empty()
+                && let Some(block) = body
+            {
+                if export.unsupported.is_none() && export.symbol.is_none() {
+                    imports(prog, externs, block, &mut out)?;
+                }
+                continue;
+            }
         }
         if !head.eat("fn") {
             if export.symbol.is_none() || head.peek() == "static" {
@@ -355,15 +423,8 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
             Some(s) => s.into(),
             None => format!("{krate}::{name}").into(),
         };
-        let empty = FuncType {
-            ret: VOID,
-            params: vec![],
-            proto: true,
-            variadic: false,
-            nonsecure: false,
-        };
-        let mut f = Func::declaration(sym, Arc::new(empty), false, false, loc);
-        if let Err(e) = signature(prog, &mut f, head, c_abi) {
+        let mut f = declaration(sym, loc);
+        if let Err(e) = signature(prog, &mut f, &mut head, c_abi).and_then(|()| head.done()) {
             f.locals.clear();
             f.unsupported = Some(e);
         } else {
@@ -374,7 +435,7 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
         // functions are checked for every input, whatever extra callers
         // other modules or macro expansions may contain.
         let id = if export.symbol.is_some() {
-            externs.define(prog, f)?
+            externs.function(prog, f)?
         } else {
             let id = prog.funcs.len() as u32;
             prog.funcs.push(f);
@@ -390,14 +451,19 @@ fn items<'a>(prog: &mut Program, externs: &mut Externs, mut src: Cursor<'a>) -> 
         );
         prog.func_def_unit.resize(prog.funcs.len(), None);
         prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
-        out.push(Item { name, id, body });
+        out.push(Item {
+            name,
+            id,
+            ty: prog.funcs[id as usize].ty.clone(),
+            body: Some(body),
+        });
     }
     Ok(out)
 }
 
 struct Parser<'p, 'a> {
     prog: &'p mut Program,
-    functions: &'p HashMap<&'a str, u32>,
+    functions: &'p HashMap<&'a str, (u32, Arc<FuncType>)>,
     locals: Vec<Local>,
     scope: Vec<u32>,
     ret: TypeId,
@@ -414,11 +480,12 @@ pub(crate) fn parse_unit(prog: &mut Program, externs: &mut Externs, file: u16, s
     let items = items(prog, externs, cursor)?;
     let mut functions = HashMap::new();
     for i in &items {
-        if functions.insert(i.name, i.id).is_some() {
+        if functions.insert(i.name, (i.id, i.ty.clone())).is_some() {
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }
     }
     for Item { id, body, .. } in items {
+        let Some(body) = body else { continue };
         let f = &prog.funcs[id as usize];
         let parsed = if let Some(why) = &f.unsupported {
             Err(why.clone())

@@ -289,3 +289,45 @@ fn range_end_is_evaluated_once() {
     assert_eq!(raw(src, &[4, 0x30, 0x70, 0x47]).funcs[0].status, Status::Proved);
     assert!(matches!(raw(src, &[0x70, 0x47]).funcs[0].status, Status::Mismatch(_)));
 }
+
+#[test]
+fn rust_imports_link_to_c_in_either_order() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-imports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = [dir.join("api.c"), dir.join("client.rs")];
+    std::fs::write(&files[0], "unsigned increment(unsigned x) {return x+1;}").unwrap();
+    let src = r#"
+        unsafe extern "C" {
+            pub fn increment(x: u32) -> u32;
+            #[link_name = "increment"] fn bump(x: u32) -> u32;
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn client(x:u32) -> u32 {
+            let once = unsafe { increment(x) };
+            unsafe { bump(once) }
+        }
+    "#;
+    std::fs::write(&files[1], src).unwrap();
+    let image = Image::from_raw(
+        &[1, 0x30, 0x70, 0x47, 2, 0x30, 0x70, 0x47],
+        0x1000,
+        "00001000 T increment\n00001004 T client\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let p = cverif::c::parse_files(&files, &Default::default()).unwrap();
+        assert_eq!(p.funcs.len(), 2);
+        let r = verify(&p, &image, &Options::default());
+        assert_eq!(r.funcs.len(), 2);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{}", f.name);
+        }
+        files.reverse();
+    }
+    for ignored in ["#[cfg(test)] unsafe extern \"C\"", "unsafe extern \"Rust\""] {
+        let changed = src.replace("unsafe extern \"C\"", ignored);
+        let p = cverif::rust::parse_text("client.rs", &changed).unwrap();
+        assert_eq!(p.funcs.len(), 1);
+        assert!(p.funcs[0].unsupported.is_some());
+    }
+}

@@ -33,9 +33,9 @@ rotation in the source to 8 and checking the original object gives a
 `MISMATCH` with an input demonstrating the difference. The
 [constant-time check](constant-time.md) is optional.
 
-For a linked firmware, list Rust and C files together. A C prototype and the
-Rust definition of the exported symbol refer to one function, in either file
-order. Directories are searched recursively for both extensions.
+For a linked firmware, list Rust and C files together. A prototype in one
+language and the definition in the other refer to one function, in either
+file order. Directories are searched recursively for both extensions.
 
 ```sh
 cverif firmware.elf app.c mix.rs -I include --json report.json
@@ -45,6 +45,21 @@ cverif firmware.elf --compile-commands build/compile_commands.json mix.rs
 C preprocessor flags and compilation database entries apply to C. Supply the
 Rust files as source arguments. Use the same files as the build, with the
 relevant configuration already selected.
+
+Rust can call functions declared in an `extern "C"` block. For example,
+this declaration lets Rust call the C function `unsigned increment(unsigned)`
+as `unsafe { bump(x) }`.
+
+```rust
+unsafe extern "C" {
+    #[link_name = "increment"]
+    fn bump(x: u32) -> u32;
+}
+```
+
+Without `link_name`, the declaration uses the Rust identifier as the
+symbol. Use simple function declarations with named parameters. Reading
+an import block stops at the first unsupported declaration.
 
 ## Function names and calling conventions
 

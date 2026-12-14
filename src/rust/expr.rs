@@ -202,8 +202,7 @@ impl<'a> Parser<'_, 'a> {
         self.arithmetic(op, a, b)
     }
 
-    fn call(&mut self, loc: Loc, id: u32, args: Vec<Expr>) -> Expr {
-        let ft = self.prog.funcs[id as usize].ty.clone();
+    fn call(&mut self, loc: Loc, id: u32, ft: Arc<FuncType>, args: Vec<Expr>) -> Expr {
         let ret = ft.ret;
         let ty = self.prog.intern(Type::Func(ft));
         let f = expr(loc, ty, EK::Func(id));
@@ -238,7 +237,7 @@ impl<'a> Parser<'_, 'a> {
                 id
             }
         };
-        self.call(loc, id, args)
+        self.call(loc, id, self.prog.funcs[id as usize].ty.clone(), args)
     }
 
     fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -387,7 +386,7 @@ impl<'a> Parser<'_, 'a> {
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
                 }
-                let &id = self
+                let &(id, ref ft) = self
                     .functions
                     .get(name)
                     .ok_or_else(|| format!("unknown Rust name '{name}'"))?;
@@ -395,7 +394,7 @@ impl<'a> Parser<'_, 'a> {
                 if f.unsupported.is_some() || f.name.starts_with("__builtin_") {
                     return Err(format!("unsupported Rust callee '{name}'"));
                 }
-                let ft = f.ty.clone();
+                let ft = ft.clone();
                 let mut args = c.group("(")?;
                 let mut vs = Vec::new();
                 for &ty in &ft.params {
@@ -407,7 +406,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 args.eat(",");
                 args.done()?;
-                Ok(self.call(loc, id, vs))
+                Ok(self.call(loc, id, ft, vs))
             }
         }
     }
