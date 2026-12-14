@@ -167,7 +167,7 @@ impl<'a> Parser<'_, 'a> {
 
     /// Save the receiver before reading both fields, even when the
     /// receiver itself is a conditional or has side effects.
-    fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
+    pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
         let inner = payload(self.prog, x.ty).ok_or("expected a Rust Option")?;
         let (save, local) = self.save("<receiver>", x);

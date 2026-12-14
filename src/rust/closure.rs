@@ -1,0 +1,194 @@
+//! Local, nonescaping closures. A call uses the scope from the definition
+//! and evaluates the caller's operands exactly once, before the body.
+//! No closure object or environment layout is assumed in the binary.
+
+use super::expr::expr;
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Closure<'a> {
+    scope: Vec<u32>,
+    params: Vec<(&'a str, Option<TypeId>)>,
+    ret: Option<TypeId>,
+    body: Cursor<'a>,
+}
+
+fn sequence(a: Expr, b: Expr) -> Expr {
+    expr(a.loc, b.ty, EK::Comma(Box::new(a), Box::new(b)))
+}
+
+pub(super) fn starts(c: Cursor<'_>) -> bool {
+    matches!(c.peek(), "|" | "||" | "move")
+}
+
+impl<'a> Parser<'_, 'a> {
+    fn closure(&mut self, mut c: Cursor<'a>) -> Result<Closure<'a>> {
+        let mut params = vec![];
+        if !c.eat("||") {
+            c.expect("|")?;
+            while !c.eat("|") {
+                c.eat("mut");
+                let name = c.ident()?;
+                let ty = if c.eat(":") {
+                    Some(c.ty(self.prog, self.names, self.module)?)
+                } else {
+                    None
+                };
+                params.push((name, ty));
+                if !c.eat(",") {
+                    c.expect("|")?;
+                    break;
+                }
+            }
+        }
+        let ret = if c.eat("->") {
+            Some(c.ty(self.prog, self.names, self.module)?)
+        } else {
+            None
+        };
+        if c.t.is_empty() {
+            return Err("missing Rust closure body".into());
+        }
+        Ok(Closure {
+            scope: self.scope.clone(),
+            params,
+            ret,
+            body: c,
+        })
+    }
+
+    pub(super) fn bind_closure(&mut self, name: &str, c: &mut Cursor<'a>) -> Result<SK> {
+        let loc = c.loc();
+        let moved = c.eat("move");
+        let mut source = *c;
+        while c.peek() != ";" {
+            if matches!(c.peek(), "(" | "[" | "{") {
+                c.group(c.peek())?;
+            } else {
+                c.next()?;
+            }
+        }
+        source.t = &source.t[..source.t.len() - c.t.len()];
+        c.expect(";")?;
+        let mut closure = self.closure(source)?;
+        let mut captures = vec![];
+        if moved {
+            // Move closures snapshot captured scalar values at definition,
+            // even if a Copy variable is assigned again before the call.
+            let mut seen = std::collections::HashSet::new();
+            for slot in closure.scope.iter_mut().rev() {
+                let local = self.locals[*slot as usize].clone();
+                let captured = &*local.name;
+                if !seen.insert(local.name.clone())
+                    || closure.params.iter().any(|(n, _)| *n == captured)
+                    || !closure.body.t.iter().any(|t| t.text == captured)
+                {
+                    continue;
+                }
+                if self.closures.contains_key(slot) || self.prog.types.get(local.ty as usize).is_none() {
+                    return Err("unsupported Rust move capture".into());
+                }
+                let place = expr(loc, local.ty, EK::Local(*slot));
+                let value = expr(loc, local.ty, EK::Load(Box::new(place)));
+                *slot = self.locals.len() as u32;
+                self.locals.push(local);
+                captures.push(Stmt {
+                    loc,
+                    kind: SK::Init {
+                        var: *slot,
+                        zero: false,
+                        items: vec![(0, value)],
+                    },
+                });
+            }
+        }
+        // The scope entry identifies code only. It is never read as a value.
+        let id = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: name.into(),
+            ty: UCHAR,
+        });
+        self.scope.push(id);
+        self.closures.insert(id, closure);
+        Ok(SK::Block(captures))
+    }
+
+    fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
+        if args.len() != call.params.len() || self.locals.len() > 16384 {
+            return Err("Rust closure arity or expansion limit".into());
+        }
+        let mut nested = call.scope;
+        let mut before = vec![];
+        for ((name, ty), arg) in call.params.into_iter().zip(args) {
+            let ty = ty.unwrap_or(arg.ty);
+            let arg = self.resolve(arg, ty)?;
+            nested.push(self.locals.len() as u32);
+            before.push(self.save(name, arg).0);
+        }
+        let previous = std::mem::replace(&mut self.scope, nested);
+        let mut body = call.body;
+        let parsed = self.parse_expr(&mut body, 1, depth + 1);
+        self.scope = previous;
+        let mut result = parsed?;
+        body.done()?;
+        if let Some(ty) = call.ret {
+            result = self.resolve(result, ty)?;
+        }
+        for save in before.into_iter().rev() {
+            result = sequence(save, result);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn call_closure(&mut self, id: u32, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let call = self.closures[&id].clone();
+        let mut values = Vec::new();
+        while !args.t.is_empty() {
+            values.push(self.parse_expr(&mut args, 1, depth + 1)?);
+            if !args.eat(",") {
+                args.done()?;
+            }
+        }
+        self.invoke(call, values, depth)
+    }
+
+    pub(super) fn option_closure(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (save, value, flag) = self.unpack(x)?;
+        let loc = value.loc;
+        if args.t.last().is_some_and(|t| t.text == ",") {
+            args.t = &args.t[..args.t.len() - 1];
+        }
+        // The immediate closure is created after evaluating the receiver.
+        // Its body executes only in the selected branch.
+        args.eat("move");
+        let call = self.closure(args)?;
+        let condition = |a: Expr, b: Expr| expr(loc, a.ty, EK::Cond(Box::new(flag.clone()), Box::new(a), Box::new(b)));
+        let result = match name {
+            "unwrap_or_else" => {
+                let default = self.invoke(call, vec![], depth)?;
+                let default = self.resolve(default, value.ty)?;
+                condition(value, default)
+            }
+            "is_some_and" | "is_none_or" => {
+                let test = self.invoke(call, vec![value], depth)?;
+                condition(
+                    self.resolve(test, BOOL)?,
+                    expr(loc, BOOL, EK::Const(u64::from(name == "is_none_or"))),
+                )
+            }
+            "map" => {
+                let out = self.invoke(call, vec![value], depth)?;
+                let some = self.make_option(loc, out.ty, Some(out))?;
+                let inner = option::payload(self.prog, some.ty).ok_or("unsupported Option mapping")?;
+                condition(some, self.make_option(loc, inner, None)?)
+            }
+            "and_then" => {
+                let some = self.invoke(call, vec![value], depth)?;
+                let inner = option::payload(self.prog, some.ty).ok_or("expected an Option result")?;
+                condition(some, self.make_option(loc, inner, None)?)
+            }
+            _ => return Err(format!("unsupported Rust closure method '{name}'")),
+        };
+        Ok(sequence(save, result))
+    }
+}

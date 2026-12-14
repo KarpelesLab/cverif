@@ -384,6 +384,9 @@ impl<'a> Parser<'_, 'a> {
         if super::memory::is_ref(self.prog, ty) {
             return Err(format!("unsupported reference method '{name}'"));
         }
+        if option::payload(self.prog, ty).is_some() && closure::starts(args) {
+            return self.option_closure(a, name, args, depth);
+        }
         let b = if args.t.is_empty() {
             None
         } else {
@@ -633,6 +636,9 @@ impl<'a> Parser<'_, 'a> {
                         .rev()
                         .find(|&&i| &*self.locals[i as usize].name == name)
                 {
+                    if self.closures.contains_key(&id) {
+                        return self.call_closure(id, c.group("(")?, depth);
+                    }
                     let ty = self.locals[id as usize].ty;
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));

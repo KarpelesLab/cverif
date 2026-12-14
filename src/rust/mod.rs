@@ -3,6 +3,7 @@
 //! front end. In particular no compiler output stands in for the source.
 
 mod cfg;
+mod closure;
 mod constant;
 pub use cfg::Options;
 mod expr;
@@ -739,6 +740,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
 }
 
 struct Parser<'p, 'a> {
+    closures: HashMap<u32, closure::Closure<'a>>,
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
     module: &'a str,
@@ -822,6 +824,7 @@ pub(crate) fn parse_unit(
             Err(why.clone())
         } else {
             let mut parser = Parser {
+                closures: HashMap::new(),
                 module: &module,
                 names,
                 generics: Some(generic::Calls {

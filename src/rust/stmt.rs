@@ -361,6 +361,9 @@ impl<'a> Parser<'_, 'a> {
                 None
             };
             c.expect("=")?;
+            if ty.is_none() && closure::starts(*c) {
+                return self.bind_closure(name, c);
+            }
             let value = if ty.is_some() {
                 self.value(c, ty)?
             } else {

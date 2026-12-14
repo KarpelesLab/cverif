@@ -1,6 +1,7 @@
 use cverif::image::Image;
 use cverif::verify::{Status, verify};
-use std::{path::Path, process::Command};
+#[path = "support/rust_source.rs"]
+mod rust_source;
 
 #[test]
 fn layout_must_be_known_at_external_boundaries() {
@@ -22,45 +23,7 @@ fn layout_must_be_known_at_external_boundaries() {
 
 #[test]
 fn rustc_record_layout_and_values() {
-    let target = "thumbv7em-none-eabi";
-    let libdir = Command::new("rustc")
-        .args(["--target", target, "--print", "target-libdir"])
-        .output()
-        .unwrap();
-    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
-        return;
-    }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_structs.rs");
-    let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_structs.o");
-    let p = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
-    for level in ["opt-level=2", "opt-level=s"] {
-        let result = Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "--crate-type=lib",
-                "--emit=obj",
-                "--target",
-                target,
-                "-C",
-                level,
-            ])
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        let i = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
-        let r = verify(&p, &i, &Default::default());
-        assert_eq!(r.funcs.len(), 23, "{:?}", r.absent);
-        let bad: Vec<_> = r
-            .funcs
-            .iter()
-            .filter(|f| f.status != Status::Proved)
-            .map(|f| (&f.name, &f.status))
-            .collect();
-        assert!(bad.is_empty(), "{level}: {bad:?}");
-    }
+    rust_source::check_fixture("rust_structs", 23);
 }
 
 #[test]
