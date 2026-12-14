@@ -944,18 +944,21 @@ fn code_key(prog: &Program, fid: u32) -> Option<String> {
     let _ = write!(key, "{:?};{};{};{locals:?};{flags:?};", f.ty, f.nparams, f.variadic_def);
     // (Locations and coverage points name where the code is written; a string literal is
     // given by its contents, which is all a pointer to it is compared by.)
+    // Scan for the three markers together. Searching the whole suffix
+    // again for a rare or absent Str( at every location made this step
+    // quadratic in large function bodies, delaying the first runtime job.
     let mut rest = raw.as_str();
-    while !rest.is_empty() {
-        let next = ["Loc { ", "cov: ", "Str("]
-            .iter()
-            .filter_map(|p| rest.find(p).map(|i| (i, *p)))
-            .min();
-        let Some((i, pat)) = next else {
-            key.push_str(rest);
-            break;
+    for (at, _) in raw.match_indices(['L', 'c', 'S']) {
+        let consumed = raw.len() - rest.len();
+        if at < consumed {
+            continue;
+        }
+        let tail = &raw[at..];
+        let Some(pat) = ["Loc { ", "cov: ", "Str("].into_iter().find(|p| tail.starts_with(p)) else {
+            continue;
         };
-        key.push_str(&rest[..i]);
-        rest = &rest[i + pat.len()..];
+        key.push_str(&rest[..at - consumed]);
+        rest = &tail[pat.len()..];
         match pat {
             "Loc { " => {
                 key.push_str("Loc");
@@ -977,6 +980,7 @@ fn code_key(prog: &Program, fid: u32) -> Option<String> {
             }
         }
     }
+    key.push_str(rest);
     Some(key)
 }
 
@@ -15280,6 +15284,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         env.same_code = same_definitions(prog, &env.callable);
     }
     env.aliasing = opts.aliasing;
+    crate::timing::mark("same definitions");
     // A function with internal linkage that another, global symbol names as well (an alias)
     // can be called from anywhere.
     let exported: Vec<bool> = (env.func_addr.iter().enumerate())
@@ -15294,6 +15299,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         })
         .collect();
     env.callers = crate::c::callers::callers_except(prog, &exported);
+    crate::timing::mark("caller facts");
     bind_clones(prog, image, &mut env);
     // A clone that is the function under no interface tried stays what it was before:
     // code its callers follow, with no verdict of its own.
