@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::HashSet;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Types {
     pub paths: HashMap<TypeId, String>,
     pub named: HashMap<String, TypeId>,

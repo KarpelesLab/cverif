@@ -7,6 +7,7 @@ mod constant;
 pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
+mod generic;
 mod infer;
 mod lex;
 mod macros;
@@ -539,6 +540,7 @@ struct Decl<'a> {
 }
 
 struct Crate<'a> {
+    templates: generic::Templates<'a>,
     decls: Vec<Decl<'a>>,
     name: String,
     names: Names,
@@ -656,6 +658,15 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             return Err(format!("unsupported Rust export on line {}", loc.line));
         }
         let name = head.ident()?;
+        if head.peek() == "<"
+            && owner.is_none()
+            && export.symbol.is_none()
+            && export.unsupported.is_none()
+            && let Some(body) = body
+        {
+            krate.templates.register(module, name, head, body, loc, c_abi)?;
+            continue;
+        }
         if export.symbol.is_none() && (head.peek() != "(" || export.unsupported.is_some()) {
             continue;
         }
@@ -671,6 +682,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             .into(),
         };
         let mut f = declaration(sym, loc);
+        let original = head;
         if let Err(e) = signature(prog, &mut f, &mut head, c_abi, &krate.names, module).and_then(|()| head.done()) {
             f.locals.clear();
             f.unsupported = Some(e);
@@ -688,25 +700,8 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             prog.funcs.push(f);
             id
         };
-        let ty = &prog.funcs[id as usize].ty;
-        prog.rust.insert(
-            id,
-            Assumptions {
-                unchecked: false,
-                enum_values: false,
-                native_abi: !c_abi,
-                slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
-                array_abi: ty
-                    .params
-                    .iter()
-                    .chain([&ty.ret])
-                    .any(|&t| memory::fixed(prog, t).is_some()),
-                mangled: export.symbol.is_none(),
-                method: owner.is_some(),
-            },
-        );
-        prog.func_def_unit.resize(prog.funcs.len(), None);
-        prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
+        register_function(prog, id, c_abi, export.symbol.is_none(), owner.is_some());
+        krate.templates.record_parameters(id, original);
         krate.items.push(Item {
             owner,
             interface,
@@ -720,7 +715,30 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
     Ok(())
 }
 
+fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
+    let ty = &prog.funcs[id as usize].ty;
+    prog.rust.insert(
+        id,
+        Assumptions {
+            unchecked: false,
+            enum_values: false,
+            native_abi: !c_abi,
+            slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
+            array_abi: ty
+                .params
+                .iter()
+                .chain([&ty.ret])
+                .any(|&t| memory::fixed(prog, t).is_some()),
+            mangled,
+            method,
+        },
+    );
+    prog.func_def_unit.resize(prog.funcs.len(), None);
+    prog.func_def_unit[id as usize] = Some(prog.units.len() as u16);
+}
+
 struct Parser<'p, 'a> {
+    generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
     module: &'a str,
     names: &'p Names,
@@ -743,6 +761,7 @@ pub(crate) fn parse_unit(
     let tokens = files::tokens(sources, opts)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let mut krate = Crate {
+        templates: generic::Templates::default(),
         name,
         names: Names::default(),
         decls: Vec::new(),
@@ -769,27 +788,48 @@ pub(crate) fn parse_unit(
         let path = krate
             .names
             .item_path(i.owner, i.interface.as_deref(), &i.module, i.name);
-        if krate.names.is_imported(&path) || functions.insert(path, (i.id, i.ty.clone())).is_some() {
+        if krate.templates.contains(&path)
+            || krate.names.is_imported(&path)
+            || functions.insert(path, (i.id, i.ty.clone())).is_some()
+        {
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }
     }
-    for Item {
-        owner,
-        module,
-        id,
-        body,
-        ..
-    } in krate.items
-    {
-        krate.names.current_impl = owner;
-        let Some(body) = body else { continue };
+    let mut instances = generic::Instances::default();
+    let mut items = krate.items.into_iter();
+    loop {
+        let scoped;
+        let (module, id, body, names) = if let Some(Item {
+            owner,
+            module,
+            id,
+            body,
+            ..
+        }) = items.next()
+        {
+            krate.names.current_impl = owner;
+            let Some(body) = body else { continue };
+            (module, id, body, &krate.names)
+        } else if let Some((module, id, body, bindings)) = krate.templates.next(&mut instances, &krate.names)? {
+            scoped = bindings;
+            (module, id, body, &scoped)
+        } else {
+            break;
+        };
         let f = &prog.funcs[id as usize];
         let parsed = if let Some(why) = &f.unsupported {
             Err(why.clone())
         } else {
             let mut parser = Parser {
                 module: &module,
-                names: &krate.names,
+                names,
+                generics: Some(generic::Calls {
+                    templates: &krate.templates,
+                    names: &krate.names,
+                    instances: &mut instances,
+                    krate: &krate.name,
+                    caller: id,
+                }),
                 functions: &functions,
                 locals: f.locals.clone(),
                 scope: (0..f.nparams as u32).collect(),

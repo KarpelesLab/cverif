@@ -1,0 +1,199 @@
+//! Generic specializations are derived from source calls. Symbol matching
+//! must independently agree with all type and const arguments.
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+use std::{fs, path::Path, process::Command};
+
+fn check(src: &str, code: &[u8]) -> Status {
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &image, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn generic_callees_use_declaring_scope_and_concrete_types() {
+    let src = r#"
+        mod ops {
+            const BASE:u32=3;
+            pub fn increment<const N:u32>(x:u32)->u32 { x.wrapping_add(N + BASE) }
+            pub fn sum<T>(x:T,y:T)->T where T: core::ops::Add<Output=T> { x + y }
+        }
+        use crate::ops::{increment as add, sum};
+        const BASE:u32=4;
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 {
+            let a=add::<1>(x);
+            let b=add::<{BASE+1}>(a);
+            sum::<u32>(b, 1)
+        }
+    "#;
+    // x + (1 + 3) + ((4+1) + 3) + 1
+    assert_eq!(check(src, &[13, 0x30, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(check(src, &[15, 0x30, 0x70, 0x47]), Status::Mismatch(_)));
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in [
+        "app::ops::sum::<u32>",
+        "app::ops::increment::<1u32>",
+        "app::ops::increment::<5u32>",
+    ] {
+        assert!(p.funcs.iter().any(|f| &*f.name == name), "{name}");
+    }
+}
+
+#[test]
+fn typed_instances_are_distinct_and_reused() {
+    let src = r#"
+        fn combine<T: core::ops::BitXor<Output=T>>(a:T,b:T)->T { a ^ b }
+        #[no_mangle] pub extern "C" fn f(x:u32,y:u32)->u32 {
+            let a=combine(x,y);
+            combine::<u32>(a,x)
+        }
+        #[no_mangle] pub extern "C" fn g(x:usize,y:usize)->usize { combine(x,y) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in ["app::combine::<u32>", "app::combine::<usize>"] {
+        assert_eq!(p.funcs.iter().filter(|f| &*f.name == name).count(), 1);
+    }
+    let code = [0x48, 0x40, 0x70, 0x47];
+    for (ty, other) in [('m', "usize"), ('j', "u32")] {
+        let symbol = format!("00001000 T _RINvC3app7combine{ty}EB2_\n");
+        let img = Image::from_raw(&code, 0x1000, &symbol).unwrap();
+        let result = verify(&p, &img, &Default::default());
+        assert_eq!(result.funcs.len(), 1, "{symbol}");
+        assert!(!result.funcs[0].name.contains(other));
+        assert_eq!(result.funcs[0].status, Status::Proved);
+    }
+}
+
+#[test]
+fn nested_instances_propagate_the_type_and_const_arguments() {
+    let src = r#"
+        fn sum<T:core::ops::Add<Output=T>>(x:T,y:T)->T{x+y}
+        fn twice<T:Copy+core::ops::Add<Output=T>>(x:T)->T{sum::<T>(x,x)}
+        fn triple<T:Copy+core::ops::Add<Output=T>>(x:T)->T{let y=twice(x); sum(x,y)}
+        fn add<const K:u32>(x:usize)->usize{x + K as usize}
+        fn outer<const N:u32>(x:usize)->usize{let y=triple(x); add::<N>(y)}
+        #[no_mangle] pub extern "C" fn f(x:usize)->usize{outer::<4>(x)}
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in [
+        "app::outer::<4u32>",
+        "app::add::<4u32>",
+        "app::twice::<usize>",
+        "app::triple::<usize>",
+        "app::sum::<usize>",
+    ] {
+        assert_eq!(
+            p.funcs
+                .iter()
+                .filter(|f| &*f.name == name && f.unsupported.is_none())
+                .count(),
+            1,
+            "{name}"
+        );
+    }
+    assert!(!p.funcs.iter().any(|f| f.name.contains('|')));
+    // lsls r1,r0,#1; adds r0,r1,r0; adds r0,#4; bx lr
+    assert_eq!(check(src, &[0x41, 0, 0x08, 0x18, 4, 0x30, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn unresolved_types_and_trait_calls_are_not_guessed() {
+    for (definition, call) in [
+        ("fn pick<T>(x:T)->T{x}", "pick(7)"),
+        ("fn pick<T>(x:T)->T{x}", "pick::<u32,u32>(7)"),
+        ("fn pick<T: Custom>(x:T)->T{x.swap_bytes()}", "pick::<u32>(x)"),
+        (
+            "fn pick<const N:u32>(x:u32)->u32{x.wrapping_add(N)}",
+            "pick::<UNKNOWN>(x)",
+        ),
+        ("fn pick<T: Copy>(x:&T)->T{*x}", "pick(7)"),
+    ] {
+        let src = format!(r#"{definition} #[no_mangle] pub extern "C" fn f(x:u32)->u32 {{ {call} }}"#);
+        assert!(matches!(check(&src, &[0x70, 0x47]), Status::Unsupported(_)), "{src}");
+    }
+}
+
+#[test]
+fn rustc_v0_instantiations_and_changed_source() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping rustc generics: install the {target} target");
+        return;
+    }
+    let src = r#"#![no_std]
+        pub mod lib {
+            #[inline(never)] pub fn combine<T: core::ops::Add<Output=T>>(x:T,y:T)->T { x+y }
+            #[inline(never)] pub fn increment<const K: u32>(x:u32)->u32 { x.wrapping_add(K) }
+            #[inline(never)] pub fn first<T: Copy, const N: usize>(x:&[T;N])->T { x[0] }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn add(x:u32,y:u32)->u32{ lib::combine(x,y) }
+        #[unsafe(no_mangle)] pub extern "C" fn incr(x:u32)->u32{ lib::increment::<5>(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn array(x:&[u32;4])->u32{ lib::first(x) }
+    "#;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-generics");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("basic.rs");
+    fs::write(&path, src).unwrap();
+    let obj = dir.join("basic.o");
+    let out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            target,
+            "-C",
+            "opt-level=2",
+            "-C",
+            "symbol-mangling-version=v0",
+        ])
+        .arg(&path)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = |expected| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+    let stdout = run(0);
+    for name in [
+        "add",
+        "incr",
+        "array",
+        "basic::lib::combine::<u32>",
+        "basic::lib::increment::<5u32>",
+        "basic::lib::first::<u32,4usize>",
+    ] {
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.starts_with("PROVED") && l.split_whitespace().nth(1) == Some(name)),
+            "{name}: {stdout}"
+        );
+    }
+    fs::write(&path, src.replace("wrapping_add(K)", "wrapping_sub(K)")).unwrap();
+    let stdout = run(1);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("MISMATCH") && l.contains("basic::lib::increment::<5u32>")),
+        "{stdout}"
+    );
+}

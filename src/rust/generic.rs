@@ -1,0 +1,431 @@
+//! Instantiate source-level free functions at their call sites. The
+//! generic body stays in its declaring module. A specialization gets its
+//! own type/constant bindings and is queued once, before body lowering.
+//! No instantiation or parameter value is inferred from the object file.
+
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Templates<'a> {
+    by_path: HashMap<String, Template<'a>>,
+    // Rust usize/u32 and isize/i32 have equal layouts on this target.
+    // Keep a direct parameter's declared spelling for symbol matching.
+    spellings: HashMap<u32, Vec<&'a str>>,
+}
+
+struct Template<'a> {
+    signature: Cursor<'a>,
+    body: Cursor<'a>,
+    module: String,
+    loc: Loc,
+    c_abi: bool,
+    params: Vec<Param<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Param<'a> {
+    name: &'a str,
+    constant: Option<&'a str>,
+}
+
+#[derive(Clone)]
+struct Argument {
+    text: String,
+    ty: TypeId,
+    value: Option<u64>,
+}
+
+struct Instance {
+    path: String,
+    id: u32,
+    args: Vec<Argument>,
+}
+
+#[derive(Default)]
+pub(super) struct Instances {
+    known: HashMap<String, u32>,
+    pending: Vec<Instance>,
+}
+
+pub(super) struct Calls<'p, 'a> {
+    pub templates: &'p Templates<'a>,
+    pub instances: &'p mut Instances,
+    pub names: &'p Names,
+    pub krate: &'p str,
+    pub caller: u32,
+}
+
+fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
+    head.expect("<")?;
+    let mut params = Vec::new();
+    while !head.eat(">") {
+        if head.peek().starts_with('\'') {
+            head.next()?;
+        } else {
+            let constant = head.eat("const");
+            let name = head.ident()?;
+            if primitive(name).is_some() || params.iter().any(|p: &Param| p.name == name) {
+                return Err("ambiguous generic Rust parameter".into());
+            }
+            let constant = if constant {
+                head.expect(":")?;
+                let ty = head.ident()?;
+                primitive(ty).ok_or("unsupported const parameter type")?;
+                Some(ty)
+            } else {
+                None
+            };
+            params.push(Param { name, constant });
+        }
+        // Skip the bounds, respecting commas inside associated-type
+        // equalities and the joint closing token in Add<Output=T>>.
+        let mut nested = 0usize;
+        loop {
+            match head.peek() {
+                "," if nested == 0 => {
+                    head.next()?;
+                    break;
+                }
+                ">" if nested == 0 => {
+                    head.next()?;
+                    return Ok(params);
+                }
+                ">>" if nested == 1 => {
+                    head.next()?;
+                    return Ok(params);
+                }
+                ">" => nested -= 1,
+                ">>" => nested = nested.checked_sub(2).ok_or("unbalanced Rust generic bounds")?,
+                "<" => nested += 1,
+                "(" | "[" => {
+                    head.group(head.peek())?;
+                    continue;
+                }
+                "=" if nested == 0 => return Err("generic parameter default".into()),
+                _ => {}
+            }
+            head.next()?;
+        }
+    }
+    Ok(params)
+}
+
+impl<'a> Templates<'a> {
+    pub fn register(
+        &mut self,
+        module: &str,
+        name: &str,
+        mut head: Cursor<'a>,
+        body: Cursor<'a>,
+        loc: Loc,
+        c_abi: bool,
+    ) -> Result<()> {
+        let Ok(params) = parameters(&mut head) else {
+            return Ok(());
+        };
+        if let Some(i) = head.t.iter().position(|t| t.text == "where") {
+            head.t = &head.t[..i];
+        }
+        // Calling a trait method in generic code can select a different
+        // implementation than looking up an inherent method on the concrete
+        // type. Primitive operators themselves retain their Rust semantics.
+        if params.iter().any(|p| p.constant.is_none())
+            && body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "(")
+        {
+            return Ok(());
+        }
+        let path = modules::join(module, name);
+        let def = Template {
+            signature: head,
+            body,
+            module: module.to_owned(),
+            loc,
+            c_abi,
+            params,
+        };
+        if self.by_path.insert(path, def).is_some() {
+            return Err(format!("ambiguous generic Rust function '{name}'"));
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.by_path.contains_key(path)
+    }
+
+    pub fn record_parameters(&mut self, id: u32, mut head: Cursor<'a>) {
+        let Ok(mut args) = head.group("(") else { return };
+        let mut spellings = Vec::new();
+        while !args.t.is_empty() {
+            // Only a type after the colon carries this information. A
+            // parameter name is allowed to coincide with a primitive.
+            let mut ty = "";
+            while !matches!(args.peek(), "," | "" | ":") {
+                if args.next().is_err() {
+                    return;
+                }
+            }
+            if args.eat(":") {
+                if args.eat("&") {
+                    if args.peek().starts_with('\'') && args.next().is_err() {
+                        return;
+                    }
+                    args.eat("mut");
+                }
+                args.eat("[");
+                ty = args.peek();
+                while !matches!(args.peek(), "," | "") {
+                    if args.next().is_err() {
+                        return;
+                    }
+                }
+            }
+            spellings.push(ty);
+            args.eat(",");
+        }
+        self.spellings.insert(id, spellings);
+    }
+
+    pub fn next(
+        &mut self,
+        instances: &mut Instances,
+        root: &Names,
+    ) -> Result<Option<(String, u32, Cursor<'a>, Names)>> {
+        let Some(instance) = instances.pending.pop() else {
+            return Ok(None);
+        };
+        let def = &self.by_path[&instance.path];
+        let names = def.bind(root, &instance.args)?;
+        let result = (def.module.clone(), instance.id, def.body, names);
+        self.record_parameters(instance.id, def.signature);
+        Ok(Some(result))
+    }
+}
+
+impl Template<'_> {
+    fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
+        let mut names = root.clone();
+        names.current_impl = None;
+        for (param, arg) in self.params.iter().zip(args) {
+            let path = modules::join(&self.module, param.name);
+            if names.is_imported(&path) || names.const_names.contains(&path) || names.types.named.contains_key(&path) {
+                return Err(format!("ambiguous Rust generic binding '{}'", param.name));
+            }
+            if let Some(n) = arg.value {
+                names.const_names.insert(path.clone());
+                names.constants.insert(path, (arg.ty, n));
+            } else {
+                names.types.named.insert(path, arg.ty);
+                names.generic_types.insert(param.name.to_owned(), arg.text.clone());
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
+    let text = if primitive(spelling) == Some(ty) {
+        spelling
+    } else {
+        match ty {
+            BOOL => "bool",
+            UCHAR => "u8",
+            SCHAR => "i8",
+            USHORT => "u16",
+            SHORT => "i16",
+            // An unknown spelling is deliberately distinct from every
+            // linker symbol even though the IR can evaluate this instance.
+            UINT => "u32|usize",
+            INT => "i32|isize",
+            ULLONG => "u64",
+            LLONG => "i64",
+            FLOAT => "f32",
+            DOUBLE => "f64",
+            _ => return Err("non-primitive Rust generic type".into()),
+        }
+    };
+    Ok(Argument {
+        text: text.into(),
+        ty,
+        value: None,
+    })
+}
+
+fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
+    let text = match (ty, n) {
+        ("bool", 0) => "false".into(),
+        ("bool", 1) => "true".into(),
+        ("bool", _) => return Err("invalid bool const argument".into()),
+        _ => format!("{n}{ty}"),
+    };
+    Ok(Argument {
+        text,
+        ty: primitive(ty).ok_or("unsupported const parameter type")?,
+        value: Some(n),
+    })
+}
+
+impl Template<'_> {
+    /// Unify only direct scalar and borrowed array arguments. The typed
+    /// signature is checked again after substitution. In particular, an
+    /// untyped literal never determines a type on its own.
+    fn infer(&self, prog: &Program, values: &[(Expr, &str)], args: &mut [Option<Argument>]) -> Result<()> {
+        let mut sig = self.signature;
+        let mut params = sig.group("(")?;
+        for (value, spelling) in values {
+            params.eat("mut");
+            params.ident()?;
+            params.expect(":")?;
+            let mut ty = value.ty;
+            if params.eat("&") {
+                if params.peek().starts_with('\'') {
+                    params.next()?;
+                }
+                params.eat("mut");
+                if !memory::is_ref(prog, ty) {
+                    return Err("expected borrowed generic argument".into());
+                }
+                ty = prog.pointee(ty).ok_or("expected borrowed generic argument")?;
+            }
+            let name = if params.peek() == "[" {
+                let mut arr = params.group("[")?;
+                let (elem, n) = memory::fixed(prog, ty).ok_or("cannot infer generic array length")?;
+                ty = elem;
+                let name = arr.ident()?;
+                if arr.eat(";") {
+                    let len = arr.next()?;
+                    if let Some(i) = self
+                        .params
+                        .iter()
+                        .position(|p| p.name == len && p.constant == Some("usize"))
+                    {
+                        args[i].get_or_insert(constant_arg("usize", u64::from(n))?);
+                    }
+                }
+                arr.done()?;
+                name
+            } else {
+                params.ident()?
+            };
+            if let Some(i) = self.params.iter().position(|p| p.name == name && p.constant.is_none())
+                && args[i].is_none()
+                && (ty as usize) < prog.types.len()
+            {
+                args[i] = Some(inferred_type(ty, spelling)?);
+            }
+            if !params.eat(",") {
+                params.done()?;
+            }
+        }
+        params.done()
+    }
+}
+
+impl Calls<'_, '_> {
+    fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
+        let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
+        let name = format!("{}::{path}::<{display}>", self.krate);
+        if let Some(&id) = self.instances.known.get(&name) {
+            return Ok(id);
+        }
+        if self.instances.known.len() >= 4096 {
+            return Err("Rust generic instantiation limit".into());
+        }
+        let def = &self.templates.by_path[path];
+        let names = def.bind(self.names, &args)?;
+        let mut head = def.signature;
+        let mut f = declaration(Arc::from(name.as_str()), def.loc);
+        signature(prog, &mut f, &mut head, def.c_abi, &names, &def.module)?;
+        head.done()?;
+        f.body = Some(Body::default());
+        let id = prog.funcs.len() as u32;
+        prog.funcs.push(f);
+        register_function(prog, id, def.c_abi, true, false);
+        self.instances.known.insert(name, id);
+        self.instances.pending.push(Instance {
+            path: path.to_owned(),
+            id,
+            args,
+        });
+        Ok(id)
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn generic_call(&mut self, loc: Loc, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
+        let def = &calls.templates.by_path[path];
+        let mut args = vec![None; def.params.len()];
+        if c.eat("<") {
+            let mut i = 0;
+            while !c.eat(">") {
+                let param = def.params.get(i).ok_or("too many Rust generic arguments")?;
+                if !c.eat("_") {
+                    args[i] = Some(if let Some(ty) = param.constant {
+                        let before = c.t;
+                        if c.peek() == "{" {
+                            c.group("{")?;
+                        } else {
+                            c.next()?;
+                        }
+                        let mut value = Cursor::new(&before[..before.len() - c.t.len()], c.file);
+                        let id = primitive(ty).ok_or("unsupported const parameter type")?;
+                        let n = constant::evaluate(self.prog, self.names, self.module, id, &mut value)?;
+                        value.done()?;
+                        constant_arg(ty, n)?
+                    } else {
+                        let name = c.peek();
+                        let ty = c.scalar_type(self.names, self.module)?;
+                        let spelling = self.names.generic_types.get(name).map(String::as_str).unwrap_or(name);
+                        inferred_type(ty, spelling)?
+                    });
+                }
+                i += 1;
+                if !c.eat(",") {
+                    c.expect(">")?;
+                    break;
+                }
+            }
+        }
+        let decl = calls.templates.spellings.get(&calls.caller);
+        let mut src = c.group("(")?;
+        let mut values = Vec::new();
+        while !src.t.is_empty() {
+            let value = self.parse_expr(&mut src, 1, depth + 1)?;
+            let spelling = if let EK::Load(lv) = &value.kind
+                && let EK::Local(id) = lv.kind
+            {
+                decl.and_then(|names| names.get(id as usize)).copied().unwrap_or("")
+            } else {
+                ""
+            };
+            let spelling = self
+                .names
+                .generic_types
+                .get(spelling)
+                .map(String::as_str)
+                .unwrap_or(spelling);
+            values.push((value, spelling));
+            if !src.eat(",") {
+                src.done()?;
+            }
+        }
+        if args.iter().any(Option::is_none) {
+            def.infer(self.prog, &values, &mut args)?;
+        }
+        let args = args
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or("unresolved Rust generic arguments")?;
+        let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
+        let ft = self.prog.funcs[id as usize].ty.clone();
+        if ft.params.len() != values.len() {
+            return Err("generic argument count mismatch".into());
+        }
+        let mut resolved = Vec::new();
+        for ((value, _), ty) in values.into_iter().zip(&ft.params) {
+            resolved.push(self.resolve(value, *ty)?);
+        }
+        Ok(self.call(loc, id, ft, resolved))
+    }
+}

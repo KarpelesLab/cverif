@@ -646,10 +646,20 @@ impl<'a> Parser<'_, 'a> {
                 }
                 let mut name = name.to_owned();
                 while c.eat("::") {
+                    if c.peek() == "<" {
+                        let path = self.names.resolve(self.module, &name)?;
+                        if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
+                            return Err(format!("unknown generic function '{name}'"));
+                        }
+                        return self.generic_call(loc, &path, c, depth);
+                    }
                     name.push_str("::");
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
+                    return self.generic_call(loc, &path, c, depth);
+                }
                 if let Some(&(ty, v)) = self.names.constants.get(&path) {
                     return Ok(expr(loc, ty, EK::Const(v)));
                 }

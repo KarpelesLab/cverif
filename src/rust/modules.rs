@@ -12,12 +12,13 @@ pub(super) fn join(module: &str, name: &str) -> String {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, (super::TypeId, u64)>,
     pub const_names: HashSet<String>,
     pub current_impl: Option<super::TypeId>,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
+    pub generic_types: HashMap<String, String>,
     pub trait_methods: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.

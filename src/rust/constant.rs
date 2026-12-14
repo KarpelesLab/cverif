@@ -70,6 +70,7 @@ pub(super) fn evaluate<'a>(
         return Err("expected integer constant".into());
     }
     let mut parser = Parser {
+        generics: None,
         module,
         names,
         functions: &HashMap::new(),
