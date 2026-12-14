@@ -124,10 +124,10 @@ types, calling conventions, overflow assumptions and source constructs.
   side is concerned, until the next external call even if its scope has ended.
 - `malloc` and friends are ordinary external functions: the freshness of the
   memory they return is not known.
-- 64-bit division routines are proved by their code only where they are built
-  as Rust's compiler_builtins builds them (unsigned and signed); libgcc's
-  `__aeabi_uldivmod` / `__aeabi_ldivmod` are not proved, and what rests on them is
-  `INCONCLUSIVE`.
+- The 64-bit division proof covers Rust's compiler_builtins (unsigned and
+  signed) and libgcc's normalized unsigned long division on ARMv7-M
+  (`__aeabi_uldivmod`). Libgcc's signed routine and its ARMv6-M forms
+  remain unproved. A caller relying on an unproved routine is `INCONCLUSIVE`.
 - Some compiler arithmetic is beyond the prover. 64-bit division and
   remainder by a constant are compared when they go through
   `__aeabi_uldivmod` / `__aeabi_ldivmod` (any divisor), and when expanded

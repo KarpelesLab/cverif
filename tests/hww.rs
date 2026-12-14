@@ -2875,8 +2875,8 @@ fn volatile_64_bit() {
                 if split.contains(&&*f.name) {
                     assert!(matches!(f.status, Status::Unsupported(_)), "{what}\n{}", describe(&r));
                 } else {
-                    // (`systick_us` divides a 64-bit value: `__aeabi_uldivmod`, which nothing
-                    // proves, where the core has no long divide.)
+                    // `systick_us` divides a 64-bit value. The proof of `__aeabi_uldivmod`
+                    // depends on the implementation linked for this core.
                     assert!(
                         f.status == Status::Proved || (f.name == "systick_us" && on_unproved_routine(f)),
                         "{what}\n{}",
@@ -3300,10 +3300,9 @@ fn cmse_feature_macro() {
 
 /// A result that rests on a run-time routine with no contract its code is proved against
 /// (soft-float arithmetic and conversions, the run-time ABI's floating-point comparisons where
-/// the program passes floating-point values in their registers), or on libgcc's 64-bit division
-/// whose code is not proved against its contract (`div64` proves compiler_builtins' loops, not
-/// libgcc's estimate-and-correct steps and shift-and-subtract with the quotient in the
-/// remainder's register): not PROVED, and it says so.
+/// the program passes floating-point values in their registers), or on an unproved form of
+/// libgcc's 64-bit division (the signed routine or ARMv6-M shift-and-subtract loop), is
+/// INCONCLUSIVE and names the routine.
 fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
     matches!(&f.status, Status::Inconclusive(m)
     if m.starts_with("rests on what the run-time routine")

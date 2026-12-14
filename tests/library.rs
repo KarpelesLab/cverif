@@ -1863,8 +1863,10 @@ fn rust_64bit_division_is_proved_by_its_code() {
 
 /// libgcc's 64-bit division from the installed toolchain (#135), for ARMv6-M, ARMv7-M and
 /// ARMv7E-M: the callers dividing `uint64_t` and `int64_t` values are PROVED exactly where
-/// the routine they call is, and never different.  The same routine linked at another address
-/// (more code before it) has the same verdict in the same process, where a failure is kept
+/// the routine they call is, and never different.  The unsigned routine for ARMv7-M and
+/// ARMv7E-M must be proved by its normalized long division (#149), including when the same
+/// code is linked at two addresses.  Every routine keeps its verdict across a change of
+/// address in the same process, where a failure is kept
 /// (see `div64::FAILED`).  Wrappers of libgcc's `__udivmoddi4` with a remainder one too large,
 /// a remainder left positive for a negative dividend, and a store outside the frame are not
 /// proved, nor is what rests on them; and a routine that was not proved keeps no other routine
@@ -1902,6 +1904,14 @@ fn libgcc_64bit_division_has_one_verdict_per_code() {
             };
             let r = check_only(&elf);
             consistent(&r, &format!("{cpu} {pad:?}"));
+            if cpu != "cortex-m0" {
+                assert_eq!(
+                    func(&r, "__aeabi_uldivmod").status,
+                    Status::Proved,
+                    "{cpu} {pad:?}:\n{}",
+                    describe(&r)
+                );
+            }
             verdicts.push(["__aeabi_uldivmod", "__aeabi_ldivmod"].map(|n| format!("{:?}", func(&r, n).status)));
         }
         assert_eq!(verdicts[0], verdicts[1], "{cpu}: the same routine at another address");

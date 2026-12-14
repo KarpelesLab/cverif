@@ -36,6 +36,12 @@
 //! path is proved to be in the frame or in a read-only segment, and the relation above is
 //! proved.
 //!
+//! **Normalized long division.** At a direct return from the unsigned entry, `digits`
+//! can prove the relation by constructing the quotient and remainder one digit at a
+//! time using the exact divide instructions. This check uses path literals to justify
+//! each correction and requires term equality for all four result words. Other returns
+//! use the general proof below.
+//!
 //! **Views.**  Every state carries a *view* of the division so far: terms Q and X (and a
 //! scale `S = 2^s`) such that `n S = Q d + X` as integers on every execution that reaches the
 //! state.  At the entry `S = 1, Q = 0, X = n`.  A path from a state with view V1 to a state (or
@@ -80,6 +86,8 @@
 //!
 //! Every rule above is sufficient, not necessary: what is not proved (another shape of loop,
 //! a residual the solver does not prove, a budget) leaves the routine unproved.
+
+mod digits;
 
 use super::poly::{Conv, Fail, Poly};
 use crate::image::Image;
@@ -211,6 +219,8 @@ enum Item {
 }
 
 struct End {
+    /// The normalized unsigned digit proof discharged the arithmetic on this return.
+    digits: bool,
     ret: bool,
     at: u32,
     regs: [T; 16],
@@ -716,6 +726,18 @@ impl E<'_> {
         let r = self.explore_paths(st);
         let tab = self.ctx.opaque_div.take().unwrap_or_default();
         let mut ends = r?;
+        if !self.signed && st.pc.is_none() && !tab.is_empty() {
+            for e in ends.iter_mut().filter(|e| e.ret) {
+                e.digits = digits::matches(&mut self.ctx.tm, &self.regs0, &tab, &e.pc, &e.regs);
+            }
+            if debug() {
+                eprintln!(
+                    "digit: matched {} of {}",
+                    ends.iter().filter(|e| e.digits).count(),
+                    ends.len()
+                );
+            }
+        }
         let mut map: HashMap<T, T> = HashMap::new();
         for &(q, a, b) in &tab {
             let mut memo = HashMap::new();
@@ -824,6 +846,7 @@ impl E<'_> {
                 return Err("a state the proof does not follow".into());
             }
             out.push(End {
+                digits: false,
                 ret,
                 at: cut,
                 regs: m.regs,
@@ -888,6 +911,7 @@ impl E<'_> {
                 return false;
             }
             ends.push(End {
+                digits: false,
                 ret: true,
                 at: 0,
                 regs: m.regs,
@@ -1093,6 +1117,9 @@ impl E<'_> {
                     return Err(format!("{what} is not kept"));
                 }
             }
+        }
+        if e.digits {
+            return Ok(());
         }
         let q = self.ctx.tm.concat(e.regs[1], e.regs[0]);
         let r = self.ctx.tm.concat(e.regs[3], e.regs[2]);

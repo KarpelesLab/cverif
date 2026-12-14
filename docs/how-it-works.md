@@ -1792,12 +1792,12 @@ the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq
 the image uses the base calling standard: their texts are C's comparisons, which the model
 gives exactly for every input, NaNs included), library functions written as loops over bytes
 (the size-optimised C libraries), memory routines whose loops do not pair with a loop over
-bytes (below), the 32-bit division routines (below), 64-bit division routines built as Rust's
-compiler_builtins builds them (below) and the routine through which GCC calls
+bytes (below), the 32-bit division routines (below), 64-bit division in Rust's
+compiler_builtins and unsigned long division in libgcc (below), and the routine through which GCC calls
 into the non-secure state ([below](#calls-into-the-non-secure-state-cmse_nonsecure_call)).  Not proved: soft-float arithmetic and conversions (the
 model keeps their IEEE rounding as functions it knows nothing of, so no code can be proved to
-compute them), libgcc's 64-bit division, and 64-bit multiplication on cores without a long
-multiply.
+compute them), libgcc's signed 64-bit division, and 64-bit multiplication on cores without
+a long multiply.
 `strcmp`, `strncmp` and `memcmp` promise only the sign of their result: they are compared
 with one conforming implementation, so they can be proved but are never reported as
 different on the returned value alone.
@@ -1854,17 +1854,28 @@ identity of polynomials (the products a quotient digit makes with the divisor ar
 on both sides, so no multiplier circuit is needed).  Loops are proved by induction over
 invariants guessed from one iteration: the divisor shifted right with a one-bit mask
 (compiler_builtins' `u64_div_rem`), or the dividend shifted left with the quotient bits in
-the same registers (libgcc without a divide instruction).  At every return the solver proves
+the same registers (libgcc without a divide instruction).  On such paths the solver proves
 the remainder below the divisor.  Signed division is proved case by case of the signs, on the
 magnitudes (a negative dividend is two cases: `INT64_MIN`, whose magnitude is 2^63, and the
 others), each case with a budget of its own.
 
-Proved today: Rust's compiler_builtins as rustc builds it for thumbv7em (both routines; the
-Trezor Safe 3 bootloader).  The signed one takes some two million work units (a minute and a
-half), once per image.  Not yet: libgcc's routines (for ARMv7-M they estimate each 16-bit
-quotient digit and correct it, whose bound is Knuth's theorem; for ARMv6-M the
-shift-and-subtract loop is reached by many paths through `__clzdi2`).  A caller of a routine not proved is `INCONCLUSIVE`, naming
-it.  A routine not proved is not tried again in the same run, nor in the same process for
+For libgcc's unsigned long division on ARMv7-M, cverif can also prove a path directly
+from entry to return by reconstructing each 16-bit quotient digit.  The routine shifts
+both operands until the leading word of the divisor has its top bit set.  Dividing by
+the top half of that word gives a digit estimate that needs at most two corrections.
+For a two-word divisor the product with its low word can require one further correction
+to the quotient.  The arithmetic bounds are in `src/verify/div64/digits.rs`.  Each
+correction must follow from the path conditions, and the resulting quotient and
+remainder must match all four words returned by the code.  The frame and register
+checks still apply.
+
+This proves the unsigned libgcc routine in the OneKey Classic 1S 3.21.0 image as well
+as the corresponding routine built with GCC 16.  Both routines in Rust's compiler_builtins
+for thumbv7em are proved (the Trezor Safe 3 bootloader).  The signed one takes some two
+million work units, once per image.  Libgcc's signed routine and the ARMv6-M
+shift-and-subtract loop reached by many paths through `__clzdi2` remain unproved.
+A caller of a routine that remains unproved is `INCONCLUSIVE`, naming it.  A routine
+not proved is not tried again in the same run, nor in the same process for
 another image where the same code (every instruction reached, and the bytes around them where
 constants are read, the same relative to the entry) is linked at another address: a failure is
 kept, never a proof.  The attempt is bounded by a budget of work (some three times what the
