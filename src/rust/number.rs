@@ -1,4 +1,4 @@
-//! Integer methods that need Rust semantics. The front end emits synthetic
+//! Numeric methods that need Rust semantics. The front end emits synthetic
 //! builtins, so an operand (including a call or load) is evaluated just once.
 //! The executor only recognizes these in bodies read by the Rust front end.
 
@@ -112,6 +112,74 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
     tm.ite(overflow, limit, product)
 }
 
+/// Rust casts truncate towards zero, saturate at the destination's
+/// bounds, and map NaN to zero. The shared ARM conversion has those
+/// semantics. C's extra in-range precondition must never be added here.
+pub(crate) fn float_to_int(tm: &mut Terms, v: T, signed: bool, w: u8) -> T {
+    use crate::fp::{self, FpOp};
+    if let Some(bits) = tm.as_const(v) {
+        let op = if signed { FpOp::FToS } else { FpOp::FToU };
+        return tm.konst(w, fp::apply(op, w, tm.width(v), bits, bits));
+    }
+    if w >= 32 {
+        return fp::to_int(tm, v, signed, w);
+    }
+    // Every integer bound of these narrower types is exactly representable
+    // in both f32 and f64. Clamp before conversion, handling NaN separately
+    // because maxNum/minNum select the numeric operand for a quiet NaN.
+    let fw = tm.width(v);
+    let fmt = fp::Fmt::of(fw);
+    let (lo, hi) = if signed {
+        (fmt.from_int(true, 1 << (w - 1)), fmt.from_int(false, mask(w - 1)))
+    } else {
+        (0, fmt.from_int(false, mask(w)))
+    };
+    let (lo, hi) = (tm.konst(fw, lo), tm.konst(fw, hi));
+    let clamped = fp::max_min(tm, true, v, lo);
+    let clamped = fp::max_min(tm, false, clamped, hi);
+    let wide = fp::to_int(tm, clamped, signed, 32);
+    let nan = fp::is_nan(tm, v);
+    let zero = tm.konst(w, 0);
+    let narrow = tm.trunc(wide, w);
+    tm.ite(nan, zero, narrow)
+}
+
+fn classify(tm: &mut Terms, name: &str, x: T) -> Option<T> {
+    use crate::fp;
+    let w = tm.width(x);
+    let fmt = fp::Fmt::of(w);
+    let mag = fp::fabs(tm, x);
+    let inf = tm.konst(w, fmt.inf());
+    let c = match name {
+        "is_nan" => tm.ult(inf, mag),
+        "is_infinite" => tm.eq(mag, inf),
+        "is_finite" => tm.ult(mag, inf),
+        "is_sign_positive" | "is_sign_negative" => {
+            let s = tm.extract(x, w - 1, 1);
+            if name == "is_sign_positive" { tm.not(s) } else { s }
+        }
+        "is_normal" | "is_subnormal" => {
+            let min = if w == 32 {
+                u64::from(f32::MIN_POSITIVE.to_bits())
+            } else {
+                f64::MIN_POSITIVE.to_bits()
+            };
+            let threshold = tm.konst(w, min);
+            let small = tm.ult(mag, threshold);
+            if name == "is_normal" {
+                let ordinary = tm.not(small);
+                let finite = tm.ult(mag, inf);
+                tm.and(ordinary, finite)
+            } else {
+                let nz = tm.nonzero(mag);
+                tm.and(small, nz)
+            }
+        }
+        _ => return None,
+    };
+    Some(tm.zext(c, 8))
+}
+
 pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> {
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
@@ -119,6 +187,10 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
     Some(match name {
         "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros" => count(tm, name, x),
         "reverse_bits" => reverse_bits(tm, x),
+        "from_bits" | "to_bits" => x,
+        name if name.starts_with("is_") && !matches!(name, "is_positive" | "is_negative" | "is_power_of_two") => {
+            return classify(tm, name, x);
+        }
         "saturating_add" | "saturating_sub" => sat_sum(tm, x, args.get(1)?.0, signed, name == "saturating_sub"),
         "saturating_neg" => sat_sum(tm, zero, x, true, true),
         "saturating_abs" => {

@@ -2135,15 +2135,15 @@ fn same_quotient_inputs(ctx: &mut Ctx, c: T, b: T) -> bool {
 }
 
 /// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
-/// floating-point type (`float`) they are when the bits are the same or both are NaN: which NaN
-/// an operation returns is left open.  The relaxed equality is the prover's goal, so a
-/// counterexample is one for which it is false under exact arithmetic.
+/// C floating-point type (`float`) they are when the bits are the same or both are NaN.
+/// After entering Rust, compare the results of the shared arithmetic model bit for bit.
+/// In particular, Rust bit conversions preserve a NaN's sign and payload.
 fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     // (a path run only to see where it goes, see `Ctx::no_compare`)
     if c == b || ctx.no_compare {
         return Ok(());
     }
-    let float = float && matches!(ctx.tm.width(c), 32 | 64) && ctx.tm.width(c) == ctx.tm.width(b);
+    let float = float && !ctx.rust_seen && matches!(ctx.tm.width(c), 32 | 64) && ctx.tm.width(c) == ctx.tm.width(b);
     let e = if float {
         crate::fp::same_value(&mut ctx.tm, c, b)
     } else {

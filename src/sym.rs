@@ -434,6 +434,9 @@ pub struct Ctx {
     pub(crate) overflow_guessed: bool,
     /// Assumptions of the Rust bodies this check has entered.
     pub(crate) rust: crate::rust::Assumptions,
+    /// This execution entered Rust source, where moving a float preserves
+    /// the bits even for NaNs. Require bit-exact comparisons in that case.
+    pub(crate) rust_seen: bool,
     /// Address of `__stack_chk_guard` in an image built with a stack protector (see
     /// `verify::Protector`).  Its bytes are memory like any other, on both sides.
     pub stack_guard: Option<u32>,
@@ -750,6 +753,7 @@ impl Ctx {
             hang_dropped: false,
             overflow_guessed: false,
             rust: Default::default(),
+            rust_seen: false,
             stack_guard: None,
             exposed_accesses: 0,
             guard_kept: false,

@@ -8346,6 +8346,9 @@ impl<'a> CExec<'a> {
                 if !p.is_integer(e.ty) {
                     return self.unsupported("conversion of a floating-point value to a pointer", e);
                 }
+                if self.frames.last().is_some_and(|fr| p.rust.contains_key(&fr.func)) {
+                    return Ok(crate::rust::number::float_to_int(&mut ctx.tm, v, p.is_signed(e.ty), w));
+                }
                 // Undefined unless the truncated value fits the destination type.  Types narrower
                 // than int are converted through int, which then holds the value.
                 let signed = p.is_signed(e.ty);
@@ -8396,6 +8399,11 @@ impl<'a> CExec<'a> {
             return None;
         }
         let fid = self.frames.last()?.func;
+        // A Rust body can implement a C prototype seen in an earlier unit.
+        // Its ordinary arithmetic still has a rounding at each operator.
+        if p.rust.contains_key(&fid) {
+            return None;
+        }
         let unit = *p.func_unit.get(fid as usize)? as usize;
         let mode = p.unit_fp_contract.get(unit).copied()?;
         // (Nothing records whether the unit's expressions may be contracted: read as allowed,
@@ -11804,6 +11812,7 @@ impl<'a> CExec<'a> {
             return Err(Stop::Truncated("call depth limit".into()));
         }
         if let Some(a) = p.rust.get(&fid) {
+            ctx.rust_seen = true;
             ctx.rust.unchecked |= a.unchecked;
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.slice_abi |= a.slice_abi;

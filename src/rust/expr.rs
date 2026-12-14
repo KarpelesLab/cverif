@@ -1,11 +1,43 @@
-//! Integer expressions. Inference is local: a literal can take its type from
+//! Numeric expressions. Inference is local: a literal can take its type from
 //! the other operand or an enclosing annotation, assignment, call or return.
 //! Never guess the width of a binding from how the binary computes it.
 
 use super::*;
 
-// Only literal subtrees can have this type, and only during parsing.
+// Only literal subtrees can have these types, and only during parsing.
 const INFER: TypeId = TypeId::MAX;
+const INFER_FLOAT: TypeId = TypeId::MAX - 1;
+
+fn inferred(ty: TypeId) -> bool {
+    matches!(ty, INFER | INFER_FLOAT)
+}
+
+fn float(ty: TypeId) -> bool {
+    matches!(ty, FLOAT | DOUBLE | INFER_FLOAT)
+}
+
+fn float_bits(ty: TypeId) -> TypeId {
+    if ty == FLOAT { UINT } else { ULLONG }
+}
+
+fn decimal(loc: Loc, spelling: &str) -> Result<Expr> {
+    let s = spelling.replace('_', "");
+    let invalid = || format!("invalid floating literal '{spelling}'");
+    let (ty, bits) = if let Some(v) = s.strip_suffix("f32") {
+        (FLOAT, u64::from(v.parse::<f32>().map_err(|_| invalid())?.to_bits()))
+    } else if let Some(v) = s.strip_suffix("f64") {
+        (DOUBLE, v.parse::<f64>().map_err(|_| invalid())?.to_bits())
+    } else {
+        let n = s.parse::<f64>().map_err(|_| invalid())?;
+        // Retain an untyped decimal as its f64 encoding only when
+        // selecting f32 later could not introduce double rounding.
+        if (n as f32).to_bits() != s.parse::<f32>().map_err(|_| invalid())?.to_bits() {
+            return Err("floating literal needs an explicit f32 or f64 suffix".into());
+        }
+        (INFER_FLOAT, n.to_bits())
+    };
+    Ok(expr(loc, ty, EK::Const(bits)))
+}
 
 fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
@@ -39,6 +71,9 @@ pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
         .find(|c: char| c != '_' && !c.is_digit(base))
         .unwrap_or(digits.len());
     let (digits, suffix) = digits.split_at(cut);
+    if base == 10 && (suffix.starts_with(['.', 'e', 'E']) || matches!(suffix, "f32" | "f64")) {
+        return decimal(loc, spelling);
+    }
     let ty = if suffix.is_empty() {
         INFER
     } else {
@@ -79,18 +114,19 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
-        if x.ty == INFER && integer(ty) {
+        if (x.ty == INFER && integer(ty)) || (x.ty == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE)) {
             x.ty = ty;
             x.kind = match x.kind {
+                EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),
                 EK::Const(n) => EK::Const(n),
-                EK::Neg(v) if self.prog.is_signed(ty) => EK::Neg(Box::new(self.resolve(*v, ty)?)),
+                EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => EK::Neg(Box::new(self.resolve(*v, ty)?)),
                 EK::BitNot(v) => EK::BitNot(Box::new(self.resolve(*v, ty)?)),
                 EK::Bin(op, a, b) => {
                     let a = self.resolve(*a, ty)?;
                     return self.arithmetic(op, a, *b);
                 }
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
-                _ => return Err("invalid inferred integer expression".into()),
+                _ => return Err("invalid inferred numeric expression".into()),
             };
         }
         if super::memory::slice_elem(self.prog, ty).is_some()
@@ -102,14 +138,22 @@ impl<'a> Parser<'_, 'a> {
         if matches!(self.prog.types.get(x.ty as usize), Some(Type::Array(..))) {
             return Err("Rust array used as a value".into());
         }
-        if ty == INFER || ty == VOID || ty != x.ty {
+        if inferred(ty) || ty == VOID || ty != x.ty {
             return Err("unknown or incompatible Rust operand type (try a suffix or type annotation)".into());
         }
         Ok(x)
     }
 
     fn unify(&mut self, a: Expr, b: Expr, default: TypeId) -> Result<(Expr, Expr)> {
-        let ty = [a.ty, b.ty, default].into_iter().find(|&t| t != INFER);
+        if inferred(a.ty) && inferred(b.ty) && a.ty != b.ty {
+            return Err("mixed integer and floating literals".into());
+        }
+        let default = if default == INT && a.ty == INFER_FLOAT {
+            DOUBLE
+        } else {
+            default
+        };
+        let ty = [a.ty, b.ty, default].into_iter().find(|&t| !inferred(t));
         match ty {
             Some(ty) => Ok((self.resolve(a, ty)?, self.resolve(b, ty)?)),
             None => Ok((a, b)),
@@ -127,7 +171,11 @@ impl<'a> Parser<'_, 'a> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let (a, mut b) = if shift { (a, b) } else { self.unify(a, b, INFER)? };
         let ty = a.ty;
-        if ty != INFER {
+        if float(ty) {
+            if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                return Err("unsupported floating-point operator".into());
+            }
+        } else if ty != INFER {
             if !integer(ty) && !(ty == BOOL && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)) {
                 return Err("invalid Rust arithmetic operands".into());
             }
@@ -207,7 +255,7 @@ impl<'a> Parser<'_, 'a> {
             ">>" => Shr,
             _ => return Err(format!("unsupported operator '{s}'")),
         };
-        self.unchecked |= matches!(op, Add | Sub | Mul | Shl | Shr);
+        self.unchecked |= !float(a.ty) && matches!(op, Add | Sub | Mul | Shl | Shr);
         self.arithmetic(op, a, b)
     }
 
@@ -251,8 +299,8 @@ impl<'a> Parser<'_, 'a> {
 
     fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
-        if ty == INFER {
-            return Err("method on an integer of unknown type".into());
+        if inferred(ty) {
+            return Err("method on a number of unknown type".into());
         }
         if self.is_array(ty) {
             args.done()?;
@@ -279,8 +327,11 @@ impl<'a> Parser<'_, 'a> {
                 _ => Err(format!("unsupported pointer method '{name}'")),
             };
         }
+        if float(ty) {
+            return self.float_method(a, name, b);
+        }
         if !integer(ty) {
-            return Err("expected an integer method receiver".into());
+            return Err("expected a numeric method receiver".into());
         }
         let w = self.prog.bits(ty);
         let unsigned = match w {
@@ -351,6 +402,54 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    fn float_method(&mut self, x: Expr, name: &str, y: Option<Expr>) -> Result<Expr> {
+        let ty = x.ty;
+        let suffix = if ty == FLOAT { "f" } else { "" };
+        match (name, y) {
+            ("to_bits", None) => Ok(self.builtin("__builtin_rust.to_bits".into(), float_bits(ty), vec![x])),
+            (
+                "is_nan" | "is_sign_negative" | "is_sign_positive" | "is_normal" | "is_subnormal" | "is_finite"
+                | "is_infinite",
+                None,
+            ) => Ok(self.builtin(format!("__builtin_rust.{name}"), BOOL, vec![x])),
+            ("abs", None) => Ok(self.builtin(format!("__builtin_fabs{suffix}"), ty, vec![x])),
+            ("copysign", Some(sign)) => {
+                let sign = self.resolve(sign, ty)?;
+                Ok(self.builtin(format!("__builtin_copysign{suffix}"), ty, vec![x, sign]))
+            }
+            ("recip", None) => {
+                let one = crate::fp::Fmt::of(self.prog.bits(ty)).one();
+                self.arithmetic(BinOp::Div, expr(x.loc, ty, EK::Const(one)), x)
+            }
+            _ => Err(format!("unsupported Rust float method '{name}'")),
+        }
+    }
+
+    fn float_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let fmt = crate::fp::Fmt::of(self.prog.bits(ty));
+        let n = match c.next()? {
+            "from_bits" => {
+                let mut args = c.group("(")?;
+                let raw = self.parse_expr(&mut args, 1, depth + 1)?;
+                let raw = self.resolve(raw, float_bits(ty))?;
+                args.eat(",");
+                args.done()?;
+                return Ok(self.builtin("__builtin_rust.from_bits".into(), ty, vec![raw]));
+            }
+            "INFINITY" => fmt.inf(),
+            "NEG_INFINITY" => fmt.inf() | fmt.sign_bit(),
+            "MAX" => fmt.inf() - 1,
+            "MIN" => (fmt.inf() - 1) | fmt.sign_bit(),
+            "MIN_POSITIVE" if ty == FLOAT => u64::from(f32::MIN_POSITIVE.to_bits()),
+            "MIN_POSITIVE" => f64::MIN_POSITIVE.to_bits(),
+            "EPSILON" if ty == FLOAT => u64::from(f32::EPSILON.to_bits()),
+            "EPSILON" => f64::EPSILON.to_bits(),
+            // f32::NAN and f64::NAN have no specified payload or sign.
+            _ => return Err("unsupported Rust float associated item".into()),
+        };
+        Ok(expr(loc, ty, EK::Const(n)))
+    }
+
     fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
@@ -389,7 +488,7 @@ impl<'a> Parser<'_, 'a> {
                 let x = self.parse_expr(c, 11, depth + 1)?;
                 match op {
                     "*" => {
-                        if x.ty == INFER {
+                        if inferred(x.ty) {
                             return Err("expected a pointer".into());
                         }
                         let ty = self.prog.pointee(x.ty).ok_or("expected a pointer")?;
@@ -401,6 +500,7 @@ impl<'a> Parser<'_, 'a> {
                     }
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
                     "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
+                    "-" if float(x.ty) => Ok(expr(loc, x.ty, EK::Neg(Box::new(x)))),
                     "-" if x.ty == INFER || self.prog.is_signed(x.ty) => {
                         self.unchecked = true;
                         Ok(expr(loc, x.ty, EK::Neg(Box::new(x))))
@@ -412,6 +512,9 @@ impl<'a> Parser<'_, 'a> {
             _ => {
                 let name = c.ident()?;
                 if primitive(name).is_some() && c.eat("::") {
+                    if let Some(ty) = primitive(name).filter(|&t| float(t)) {
+                        return self.float_item(loc, ty, c, depth);
+                    }
                     let ty = primitive(name).filter(|&t| integer(t)).ok_or("unknown Rust path")?;
                     let w = self.prog.bits(ty);
                     let n = match c.next()? {
@@ -491,7 +594,10 @@ impl<'a> Parser<'_, 'a> {
                     if x.ty == INFER {
                         x = self.resolve(x, INT)?;
                     }
-                    if !integer(to) || !(integer(x.ty) || x.ty == BOOL) {
+                    if x.ty == INFER_FLOAT {
+                        x = self.resolve(x, DOUBLE)?;
+                    }
+                    if !(integer(to) || float(to)) || !(integer(x.ty) || float(x.ty) || (x.ty == BOOL && integer(to))) {
                         return Err("unsupported Rust cast".into());
                     }
                     cast(x, to)

@@ -1346,6 +1346,26 @@ impl Prover {
         if matches!(op, FpOp::FToS | FpOp::FToU) {
             let f = crate::fp::Fmt::of(a.len() as u8);
             let n = a.len() - 1;
+            // An in-range conversion to a byte or halfword by VCVT
+            // already produces an extended result. These bounds are
+            // exact in binary32 and binary64, including the extra unit
+            // on the negative side for a signed truncation toward zero.
+            for k in [8, 16] {
+                if w <= k {
+                    continue;
+                }
+                let signed = op == FpOp::FToS;
+                let limit = 1 << (k - usize::from(signed));
+                let pos = self.const_bits(f.from_int(false, limit), n);
+                let neg = self.const_bits(f.from_int(false, if signed { limit + 1 } else { 1 }), n);
+                let bound = self.mux_vec(a[n], &neg, &pos);
+                let fits = self.ult(&a[..n], &bound);
+                let top = if signed { val[k - 1] } else { !self.tt };
+                for &bit in &val[k..] {
+                    let different = self.xor(top, bit);
+                    self.sat.add_clause(&[!fits, !different]);
+                }
+            }
             let bits = |s: &Self, v: u64| -> Vec<Lit> { (0..n).map(|i| s.konst(v >> i & 1 == 1)).collect() };
             let (below_one, below_half) = (bits(self, f.one()), bits(self, f.pow2(w as u32 - 1)));
             let bound = self.mux_vec(a[n], &below_one, &below_half);

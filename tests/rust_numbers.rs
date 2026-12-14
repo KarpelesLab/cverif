@@ -23,7 +23,11 @@ fn compile(tag: &str, src: &str, target: &str) -> Option<Image> {
     let path = dir.join("numbers.rs");
     let obj = dir.join("numbers.o");
     std::fs::write(&path, src).unwrap();
-    let out = Command::new("rustc")
+    let mut compiler = Command::new("rustc");
+    if target.ends_with("-eabihf") {
+        compiler.args(["-C", "target-cpu=cortex-m7"]);
+    }
+    let out = compiler
         .args([
             "--edition=2024",
             "--crate-type=lib",
@@ -114,4 +118,88 @@ fn zero_and_full_width_counts_are_defined() {
             );
         }
     }
+}
+
+#[test]
+fn rustc_floating_point() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn multiply(a:f32, b:f32) -> f32 { a*b }
+        #[unsafe(no_mangle)] pub extern "C" fn divide(a:f32, b:f32) -> f32 { a/b }
+        #[unsafe(no_mangle)] pub extern "C" fn mul_then_add(a:f32, b:f32,c:f32) -> f32 { a*b+c }
+        #[unsafe(no_mangle)] pub extern "C" fn scale(a:f32) -> f32 { -a * 1.5 - 3.25 }
+        #[unsafe(no_mangle)] pub extern "C" fn add_f64(a:f64,b:f64) -> f64 { a + b }
+        #[unsafe(no_mangle)] pub extern "C" fn order(a:f64,b:f64) -> bool { a > b }
+        #[unsafe(no_mangle)] pub extern "C" fn lt(a:f32,b:f32) -> bool { a < b }
+        #[unsafe(no_mangle)] pub extern "C" fn ne(a:f32,b:f32) -> bool { a != b }
+        #[unsafe(no_mangle)] pub extern "C" fn negative(a:f32) -> f32 { -a }
+        #[unsafe(no_mangle)] pub extern "C" fn abs(a:f32) -> f32 { a.abs() }
+        #[unsafe(no_mangle)] pub extern "C" fn copy(a:f32,b:f32) -> f32 { a.copysign(b) }
+        #[unsafe(no_mangle)] pub extern "C" fn recip(a:f32) -> f32 { a.recip() }
+        #[unsafe(no_mangle)] pub extern "C" fn finite(a:f32) -> bool { a.is_finite() }
+        #[unsafe(no_mangle)] pub extern "C" fn inf(a:f32) -> bool { a.is_infinite() }
+        #[unsafe(no_mangle)] pub extern "C" fn nan(a:f32) -> bool { a.is_nan() }
+        #[unsafe(no_mangle)] pub extern "C" fn sign(a:f32) -> bool { a.is_sign_negative() }
+        #[unsafe(no_mangle)] pub extern "C" fn normal(a:f32) -> bool { a.is_normal() }
+        #[unsafe(no_mangle)] pub extern "C" fn subnormal(a:f32) -> bool { a.is_subnormal() }
+        #[unsafe(no_mangle)] pub extern "C" fn pack(a:f32) -> u32 { a.to_bits() }
+        #[unsafe(no_mangle)] pub extern "C" fn unpack(a:u32) -> f32 { f32::from_bits(a) }
+        #[unsafe(no_mangle)] pub extern "C" fn toint(a:f32) -> i32 { a as i32 }
+        #[unsafe(no_mangle)] pub extern "C" fn touint(a:f32) -> u32 { a as u32 }
+        #[unsafe(no_mangle)] pub extern "C" fn toi8(a:f32) -> i8 { a as i8 }
+        #[unsafe(no_mangle)] pub extern "C" fn tou16(a:f32) -> u16 { a as u16 }
+        #[unsafe(no_mangle)] pub extern "C" fn fromint(a:i32) -> f32 { a as f32 }
+        #[unsafe(no_mangle)] pub extern "C" fn cast(a:f32) -> f64 { a as f64 }
+        #[unsafe(no_mangle)] pub extern "C" fn dcast(a:f64) -> f32 { a as f32 }
+        #[unsafe(no_mangle)] pub extern "C" fn fraction() -> f32 { -(1.25 + 2.5) / 1.5 }
+        #[unsafe(no_mangle)] pub extern "C" fn bits() -> u64 { 1.75e-3f64.to_bits() }
+    "#;
+    let Some(image) = compile("float", src, "thumbv7em-none-eabihf") else {
+        return;
+    };
+    proved(&image, src);
+    for (name, original, wrong) in [
+        ("lt", "a < b", "a <= b"),
+        ("nan", "a.is_nan()", "a.is_infinite()"),
+        ("tou16", "a as u16", "(a as u32) as u16"),
+        ("pack", "a.to_bits()", "a.abs().to_bits()"),
+    ] {
+        let p = cverif::rust::parse_text("numbers.rs", &src.replace(original, wrong)).unwrap();
+        let mut opts = Options::default();
+        opts.only.push(name.into());
+        let r = verify(&p, &image, &opts);
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn float_casts_are_defined_for_nan_and_out_of_range_inputs() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for test in [
+        "(f32::from_bits(0x7fc00000) as i32) == 0",
+        "(f64::from_bits(0xfff0000000000001) as u64) == 0",
+        "(f32::INFINITY as u8) == u8::MAX",
+        "(f64::NEG_INFINITY as i16) == i16::MIN",
+        "(f32::MIN as u32) == 0",
+        "(f64::MAX as i64) == i64::MAX",
+        "(-1.95f32 as i8) == -1",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f() -> u32 {{ if {test} {{ 1 }} else {{ 0 }} }}"#);
+        let r = check(&zero, &src);
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{test}: {:?}",
+            r.funcs[0]
+        );
+    }
+}
+
+#[test]
+fn bit_moves_preserve_nan_payloads() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = r#"#[no_mangle] pub extern "C" fn f(x:u32) -> f32 {
+        f32::from_bits(if x == 0x7fc00000 { 0x7fc00001 } else { x })
+    }"#;
+    let r = check(&identity, src);
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
 }

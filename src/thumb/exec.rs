@@ -2921,7 +2921,7 @@ impl Machine {
             self.vol_pos += 1;
             if want != val {
                 // A floating-point object: which NaN is written is left open.
-                let e = if float {
+                let e = if float && !ctx.rust_seen {
                     crate::fp::same_value(&mut ctx.tm, want, val)
                 } else {
                     ctx.tm.eq(want, val)

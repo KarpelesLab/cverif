@@ -244,6 +244,8 @@ impl<'a> Cursor<'a> {
 fn primitive(name: &str) -> Option<TypeId> {
     Some(match name {
         "bool" => BOOL,
+        "f32" => FLOAT,
+        "f64" => DOUBLE,
         "u8" => UCHAR,
         "i8" => SCHAR,
         "u16" => USHORT,
