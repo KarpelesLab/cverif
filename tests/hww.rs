@@ -6991,3 +6991,32 @@ fn stack_protector_record_member_and_word() {
         }
     }
 }
+
+/// After an earlier call exposed a local, a check before the last observable
+/// call still matches if the followed body cannot reach the local (#110).
+/// A pointer read from memory may now reach it, directly or as an argument.
+#[test]
+fn stack_protector_sibling_after_exposure() {
+    for cc in [&GCC_M3, &GCC_M4] {
+        if !have(cc) {
+            continue;
+        }
+        let src = corpus("protector_exposed_tail.c");
+        let flags = ["-Os", "-fstack-protector-strong", "-g"];
+        let cases = ["run", "run_saved", "run_arg"];
+        let original = check(&build(cc, &src, &flags), &src);
+        for name in cases {
+            assert_eq!(func(&original, name).status, Status::Proved, "{}", describe(&original));
+        }
+        let image = build_edited(cc, &src, &flags, |text| {
+            cases.iter().fold(text.to_string(), |t, name| {
+                in_function(&t, name, |f| check_moved(f, "\tbl\texpose", false))
+            })
+        });
+        let r = check(&image, &src);
+        assert_eq!(func(&r, "run").status, Status::Proved, "{}", describe(&r));
+        for name in ["run_saved", "run_arg"] {
+            assert!(matches!(func(&r, name).status, Status::Mismatch(_)), "{}", describe(&r));
+        }
+    }
+}

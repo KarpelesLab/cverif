@@ -435,6 +435,9 @@ pub struct Ctx {
     /// Address of `__stack_chk_guard` in an image built with a stack protector (see
     /// `verify::Protector`).  Its bytes are memory like any other, on both sides.
     pub stack_guard: Option<u32>,
+    /// Monotone count of memory accesses which may reach an exposed object.
+    /// Used to rule out releasing a frame before a followed call (#110).
+    pub(crate) exposed_accesses: u64,
     /// Never set: nothing is assumed of the stack protector's guard any more (see
     /// `verify::Protector`).
     #[deprecated(
@@ -745,6 +748,7 @@ impl Ctx {
             hang_dropped: false,
             overflow_guessed: false,
             stack_guard: None,
+            exposed_accesses: 0,
             guard_kept: false,
             exclusive_kept: false,
             nonsecure_helper: false,
@@ -2909,7 +2913,12 @@ impl Ctx {
         );
         let region = self.region(addr);
         match region {
-            Some(r) => *mem.private_stores.entry(r).or_default() += 1,
+            Some(r) => {
+                if mem.exposed.iter().any(|e| e.base == r) {
+                    self.exposed_accesses += 1;
+                }
+                *mem.private_stores.entry(r).or_default() += 1;
+            }
             None => mem.stores += 1,
         }
         if region.is_none() {
@@ -2919,6 +2928,7 @@ impl Ctx {
                 if !self.may_point_into(addr, &e) {
                     continue;
                 }
+                self.exposed_accesses += 1;
                 if let Some(r) = self.region(e.base) {
                     *mem.private_stores.entry(r).or_default() += 1;
                     mem.private.entry(r).or_default().push(Write {
@@ -3315,6 +3325,7 @@ impl Ctx {
                 if !self.may_point_into(addr, e) {
                     continue;
                 }
+                self.exposed_accesses += 1;
                 let Some(r) = self.region(e.base) else { continue };
                 for i in 0..self.stack_facts.len() {
                     let f = self.stack_facts[i];
@@ -3393,6 +3404,9 @@ impl Ctx {
             }
             return v;
         };
+        if mem.exposed.iter().any(|e| e.base == r) {
+            self.exposed_accesses += 1;
+        }
         let log = mem.private.get(&r).unwrap_or(&EMPTY);
         self.read_log(log, log.len(), addr, size, init)
     }

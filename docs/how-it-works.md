@@ -798,16 +798,21 @@ and make it a sibling call (`b memset`, `bx r3`), checking the guard first: the 
 then reaches its exit point at the branch, and the callee runs after it. So the binary's
 call of `__stack_chk_fail` is also accepted just before the source's last call, where the
 function verified made that call itself (not a function it follows), the call returned,
-the callee can reach no object of the frame (none given to it or to an earlier call, no
-argument pointing into one: only such a call can be made once the frame is gone),
-and nothing observable was done after it (no call, volatile access, store to memory the
-caller can reach or to an object whose address was given away), with every call and
+the callee can reach no object of the frame, and nothing observable was done after it
+(no call, volatile access, store to memory the caller can reach or to an object whose
+address was given away), with every call and
 volatile access of the source before it made and none after, the memory the handler sees
 the same as the source's just before the call, and the guard's bytes changed before the
 call (a change the callee makes is seen only by a check after it, which the first rule
 covers). The callee's effects are then made by neither side. A check before a call followed
 by anything observable, the handler called where the guard may be intact, and part of the
 callee's work done before the check are still differences.
+
+An earlier call may have saved a pointer to a local. The outermost function can still
+end in a sibling call whose body the source follows if no argument or memory access
+could reach that local, including through a pointer loaded from memory, and the body
+makes no calls out or volatile accesses. A following empty inline call with the same
+properties leaves the last observable call in place.
 
 The same holds of a function the source follows rather than compares as a call, such as
 `sha256_Init` where the image has only GCC's piece of it, `sha256_Init.part.0`, which

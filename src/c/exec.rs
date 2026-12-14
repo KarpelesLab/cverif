@@ -4654,9 +4654,12 @@ pub(crate) struct TailCall {
     /// may reach an object of the function's frame (`reach`, or a call it made that was
     /// given one: `Event::escaped`), which the frame cannot be released before.
     pub(crate) after: Option<Observed>,
-    /// An argument points into an object of the function's frame, or the callee is followed
-    /// where the address of one was given away.
+    /// An argument may point into an object of the frame, or a nested call is
+    /// followed where the address of one was given away.
     reach: bool,
+    /// Access count on entry when a followed call must be checked for
+    /// access to earlier escaped frame objects.
+    exposed_accesses: Option<u64>,
     /// `CExec::call_nest` and `CExec::tail_seq` when it was made.
     nest: u32,
     seq: u64,
@@ -7452,9 +7455,16 @@ impl<'a> CExec<'a> {
             self.inner_seq
         };
         // (Any object of any frame: the function's own, and its callers', conservatively.)
-        let reach = args.iter().any(|&v| ctx.mentions_private(v)) || (followed && !self.mem.exposed.is_empty());
+        let exposed = followed && !self.mem.exposed.is_empty();
+        let reach = args.iter().any(|&v| ctx.mentions_private(v))
+            || (exposed
+                && (depth != 1
+                    || args
+                        .iter()
+                        .any(|&v| self.mem.exposed.iter().any(|e| ctx.may_point_into(v, e)))));
         let t = TailCall {
             reach,
+            exposed_accesses: exposed.then_some(ctx.exposed_accesses),
             event: self.events.len(),
             volatile: self.volatile.len(),
             writes: self.mem.world.clone(),
@@ -8669,6 +8679,13 @@ impl<'a> CExec<'a> {
         // (Where this call is one the outermost function makes, what has been done once it
         // returns: see `TailCall`.)
         let (seq, inner_seq, events) = (self.tail_seq, self.inner_seq, self.events.len());
+        // An empty inline wrapper following a call need not displace
+        // the last observable call in the candidate sibling position.
+        let previous = if self.frames.len() == 1 {
+            self.tail_call.take_if(|t| t.after.is_some())
+        } else {
+            None
+        };
         self.call_nest += 1;
         let r = self.call_inner(ctx, e, callee, args);
         self.call_nest -= 1;
@@ -8689,6 +8706,15 @@ impl<'a> CExec<'a> {
         // (The entry this call made, not one a call in its arguments made.)
         let mine = (self.tail_call.as_ref())
             .filter(|t| t.seq > seq && t.nest == self.call_nest + 1 && !t.reach)
+            // An earlier call may have kept a pointer to a local. A
+            // followed call is still eligible if its whole execution
+            // had no accesses through such a pointer, calls out or
+            // volatile accesses.
+            .filter(|t| {
+                t.exposed_accesses.is_none_or(|before| {
+                    before == ctx.exposed_accesses && self.events.len() == t.event && self.volatile.len() == t.volatile
+                })
+            })
             .map(|t| t.event.max(events).min(self.events.len()));
         if let Some(from) = mine
             && !(self.events[from..].iter()).any(|ev| ev.returns_twice || !ev.escaped.is_empty())
@@ -8697,6 +8723,11 @@ impl<'a> CExec<'a> {
             if let Some(t) = &mut self.tail_call {
                 t.after = Some(after);
             }
+        }
+        if let Some(t) = previous
+            && (self.tail_seq == seq || self.tail_call.as_ref().is_some_and(|last| last.after == t.after))
+        {
+            self.tail_call = Some(t);
         }
         Ok(v)
     }

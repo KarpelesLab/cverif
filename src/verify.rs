@@ -12016,9 +12016,10 @@ fn guard_changed(
 ///   itself, not one a function it follows made, and it returned (not a call that does not
 ///   return, nor one that may return twice), one that can be made after the frame is
 ///   released: no argument points into an object of the frame, no call it makes is given
-///   one (`Event::escaped`), and a callee the source follows is not one where the address of
-///   such an object was given away before; with nothing observable done after it on the
-///   path, which then returned (`ended`): the same calls, volatile accesses, stores to world
+///   one (`Event::escaped`). Where a local's address escaped earlier, a callee the source
+///   follows must have no argument or access that might reach it, no calls out and no
+///   volatile accesses. Nothing observable was done after the call on the path, which
+///   then returned (`ended`): the same calls, volatile accesses, stores to world
 ///   memory and to exposed objects, and exposed objects, at the return as just after the call
 ///   (`CExec::observed`: a merged region whose arms made a call leaves no last call);
 /// - where the binary has made every call of the source before that one and none after
