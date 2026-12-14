@@ -268,7 +268,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   Local generic traits can take primitive type arguments. For example,
   `<H as Get<u32>>::get(h)` and `Get::<usize>::get(h)` may select different
   methods even though both results have the same width on Thumb.
-  Ambiguous lookup and unresolved overrides can leave a body unsupported.
+  A non-generic trait can have simple supertraits, as in
+  `trait Codec: Copy + hidden::Sealed`. Only the trait's own declarations
+  are collected. Inherited lookup through a bound remains unsupported.
+  An empty enum such as `enum BigEndian {}` can own static methods and
+  associated items. This allows `BigEndian::read(x)` and
+  `<BigEndian as Codec>::read(x)` without assuming any values or layout
+  for the empty enum. Ambiguous lookup and unresolved overrides can leave
+  a body unsupported.
 - A native function can receive `&dyn Trait` or `&mut dyn Trait` for a
   simple local trait. cverif assumes a data pointer followed by a vtable
   pointer. It checks the indirect target at the method's declared position

@@ -156,6 +156,18 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         return;
     }
     let src = r#"#![no_std]
+        mod hidden { pub trait Sealed {} }
+        pub trait Codec: Copy + hidden::Sealed {
+            fn read(x:u32) -> u32;
+            #[inline(never)] fn read_next(x:u32)->u32 { Self::read(x).wrapping_add(1) }
+        }
+        #[derive(Clone, Copy)] pub enum Big {}
+        impl hidden::Sealed for Big {}
+        impl Codec for Big {
+            #[inline(never)] fn read(x:u32)->u32 { x ^ 85 }
+        }
+        type BE = Big;
+        #[unsafe(no_mangle)] pub extern "C" fn check_big(x:u32)->u32 { BE::read_next(x) }
         #[repr(C)] pub struct Sample(pub u32);
         #[repr(C)] pub struct Pair<T>(pub T,pub T);
         pub trait Get<T> {
@@ -213,6 +225,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let changed = src
+        .replace("x ^ 85", "x ^ 84")
         .replace("N:u32=3", "N:u32=5")
         .replace("wrapping_add(2)", "wrapping_add(4)")
         .replace("self.1", "self.0");
@@ -237,26 +250,32 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "bound",
                 "pair",
                 "by_default",
+                "check_big",
+                "basic::<Big as Codec>::read",
+                "basic::<Big as Codec>::read_next",
                 "basic::<Sample as Get<u32>>::forward",
                 "basic::<Sample as Get<u32>>::get",
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
                 "basic::named::<Sample>",
             ] {
+                let symbol = format!("{name} ");
                 assert!(
                     stdout
                         .lines()
-                        .any(|l| l.starts_with("PROVED") && l[6..].trim_start().starts_with(name)),
+                        .any(|l| l.starts_with("PROVED") && l[6..].trim_start().starts_with(&symbol)),
                     "{name}: {stdout}"
                 );
             }
         } else {
             for name in [
+                "basic::<Big as Codec>::read",
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
             ] {
+                let symbol = format!("{name} ");
                 assert!(
-                    stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(name)),
+                    stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(&symbol)),
                     "{name}: {stdout}"
                 );
             }
@@ -342,4 +361,82 @@ fn implicit_receiver_never_picks_a_competing_trait_argument() {
             Status::Proved
         );
     }
+}
+
+#[test]
+fn empty_enums_are_distinct_static_namespaces_only() {
+    let src = r#"
+        mod hidden { pub trait Sealed {} }
+        trait Codec: Clone + Copy + hidden::Sealed {
+            const N:u32;
+            fn read(x:u32)->u32 { x.wrapping_add(Self::N) }
+        }
+        #[derive(Clone,Copy)] enum Big {}
+        #[derive(Clone,Copy)] enum Little {}
+        impl hidden::Sealed for Big {}
+        impl hidden::Sealed for Little {}
+        impl Codec for Big { const N:u32 = 3; }
+        impl Codec for Little { const N:u32 = 4; }
+        impl Big { fn step(x:u32)->u32 { Self::read(x) } }
+        type BE = Big;
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 { BE::step(x) }
+    "#;
+    let code = &[3, 0x30, 0x70, 0x47];
+    for access in ["BE::step(x)", "BE::read(x)", "<BE as Codec>::read(x)", "<BE>::read(x)"] {
+        let selected = src.replace("BE::step(x)", access);
+        assert_eq!(check(&selected, code), Status::Proved, "{access}");
+        assert!(matches!(
+            check(&selected.replace("= 3;", "= 5;"), code),
+            Status::Mismatch(_)
+        ));
+    }
+    assert!(matches!(
+        check(&src.replace("BE::step(x)", "Little::read(x)"), code),
+        Status::Mismatch(_)
+    ));
+    for expr in [
+        "core::mem::size_of::<BE>() as u32",
+        "core::mem::align_of::<Big>() as u32",
+    ] {
+        assert!(matches!(
+            check(&src.replace("BE::step(x)", expr), code),
+            Status::Unsupported(_)
+        ));
+    }
+    for ty in ["Big", "BE", "&Big", "*const Big"] {
+        let changed = src
+            .replace("fn f(x:u32)", &format!("fn f(x:{ty})"))
+            .replace("BE::step(x)", "3");
+        assert!(matches!(check(&changed, code), Status::Unsupported(_)), "{ty}");
+    }
+    for receiver in ["self", "&self", "&mut self"] {
+        let src = format!(r#"enum Never {{}} impl Never {{ #[no_mangle] pub fn f({receiver})->u32 {{ 3 }} }}"#);
+        assert!(matches!(check(&src, code), Status::Unsupported(_)), "{receiver}");
+    }
+}
+
+#[test]
+fn marker_dispatch_rejects_unresolved_and_competing_supertrait_impls() {
+    let src = r#"
+        #[derive(Clone,Copy)] enum Big {}
+        trait Read: Copy { fn read()->u32 { 3 } }
+        impl Read for Big {}
+        #[no_mangle] pub extern "C" fn f()->u32 { Big::read() }
+    "#;
+    let code = &[3, 0x20, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for other in [
+        "trait Other: Clone { fn read()->u32 { 4 } } impl Other for Big {}",
+        "trait Other: Clone { fn read()->u32 { 4 } } #[cfg(maybe)] impl Other for Big {}",
+        "trait Base<T> {} impl Base<u32> for Big {} trait Other: Base<u32> { fn read()->u32 { 4 } } impl Other for Big {}",
+    ] {
+        let src = format!("{src}\n{other}");
+        assert!(matches!(check(&src, code), Status::Unsupported(_)), "{other}");
+        assert_eq!(
+            check(&src.replace("Big::read()", "<Big as Read>::read()"), code),
+            Status::Proved
+        );
+    }
+    let unknown = src.replace("Read: Copy", "Read: Copy + 'static");
+    assert!(matches!(check(&unknown, code), Status::Unsupported(_)));
 }

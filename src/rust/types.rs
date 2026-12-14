@@ -9,6 +9,9 @@ pub(super) struct Types {
     pub variants: HashMap<String, variant::Variant>,
     pub variant_count: HashMap<TypeId, usize>,
     pub named: HashMap<String, TypeId>,
+    // Empty enums serve as namespaces. They are deliberately absent
+    // from ordinary type lookup: there is no value of such a type.
+    pub markers: HashMap<String, TypeId>,
     pub instances: HashMap<String, Vec<(Vec<generic::Argument>, TypeId)>>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
@@ -48,6 +51,9 @@ impl Types {
             return Err("only local Rust 128-bit integers are supported".into());
         }
         if self.local_only.contains(&ty) {
+            if self.paths.get(&ty).is_some_and(|path| self.markers.contains_key(path)) {
+                return Err("uninhabited Rust enum used as a value".into());
+            }
             Err("externally visible Rust struct needs an explicit representation".into())
         } else {
             Ok(())
@@ -239,7 +245,14 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         if !claimed.insert(path.clone()) || names.is_imported(&path) {
             return Err(format!("ambiguous Rust type '{path}'"));
         }
-        if !matches!(head.peek(), "<" | "where") {
+        if kind == "enum" && head.t.is_empty() && d.body.is_some_and(|body| body.t.is_empty()) {
+            // Reserve a unique identity for impl lookup only. Layout queries
+            // (including an implicit self parameter) must always fail.
+            let ty = prog.distinct_copy(VOID);
+            names.types.local_only.insert(ty);
+            names.types.paths.insert(ty, path.clone());
+            names.types.markers.insert(path, ty);
+        } else if !matches!(head.peek(), "<" | "where") {
             unresolved.push((d, kind, path, head));
         }
     }
@@ -296,6 +309,13 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             } else if *kind == "type" {
                 if !head.eat("=") {
                     return true;
+                }
+                let mut marker = head;
+                if let Some(ty) = marker.marker_type(names, &d.module)
+                    && marker.t.is_empty()
+                {
+                    names.types.markers.insert(path.clone(), ty);
+                    return false;
                 }
                 let target = head;
                 let Ok(ty) = head.ty(prog, names, &d.module) else {

@@ -190,7 +190,7 @@ pub(super) fn owners<'a>(
     params: Option<&[Param<'a>]>,
 ) -> Result<Vec<(TypeId, Bindings<'a>)>> {
     let Some(params) = params else {
-        let owner = head.scalar_type(names, module)?;
+        let owner = head.owner_type(names, module)?;
         head.done()?;
         return Ok(if names.types.paths.contains_key(&owner) {
             vec![(owner, vec![])]

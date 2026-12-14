@@ -12,6 +12,41 @@ pub(super) fn qualified(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> 
     names.resolve(module, &path)
 }
 
+impl Tokens<'_, '_> {
+    pub(super) fn marker_type(&mut self, names: &Names, module: &str) -> Option<TypeId> {
+        if names.types.markers.is_empty() {
+            return None;
+        }
+        let mut head = *self;
+        let path = qualified(&mut head, names, module).ok()?;
+        let ty = *names.types.markers.get(&path)?;
+        *self = head;
+        Some(ty)
+    }
+
+    pub(super) fn owner_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
+        match self.marker_type(names, module) {
+            Some(ty) => Ok(ty),
+            None => self.scalar_type(names, module),
+        }
+    }
+}
+
+// Only the trait's own items are collected. Supertraits with arguments,
+// lifetime bounds or where clauses require additional substitutions.
+fn simple_supertraits(mut head: Cursor<'_>) -> Result<()> {
+    head.expect(":")?;
+    loop {
+        head.ident()?;
+        while head.eat("::") {
+            head.ident()?;
+        }
+        if !head.eat("+") || head.t.is_empty() {
+            return head.done();
+        }
+    }
+}
+
 fn members<'a>(
     d: &Decl<'a>,
     owner: TypeId,
@@ -55,7 +90,13 @@ fn members<'a>(
     Ok(result)
 }
 
-pub(super) type Traits<'d, 'a> = HashMap<String, (&'d Decl<'a>, Vec<generic::Param<'a>>)>;
+pub(super) struct Trait<'d, 'a> {
+    declaration: &'d Decl<'a>,
+    params: Vec<generic::Param<'a>>,
+    unresolved: bool,
+}
+
+pub(super) type Traits<'d, 'a> = HashMap<String, Trait<'d, 'a>>;
 
 pub(super) fn traits<'d, 'a>(decls: &'d [Decl<'a>]) -> Result<Traits<'d, 'a>> {
     let mut traits = HashMap::new();
@@ -77,7 +118,14 @@ pub(super) fn traits<'d, 'a>(decls: &'d [Decl<'a>]) -> Result<Traits<'d, 'a>> {
         } else {
             Vec::new()
         };
-        if head.t.is_empty() && traits.insert(path.clone(), (d, params)).is_some() {
+        // Even a trait with unsupported bounds can contribute a competing
+        // method or associated item. Keep its names and omit its definitions.
+        let item = Trait {
+            declaration: d,
+            unresolved: !head.t.is_empty() && (!params.is_empty() || simple_supertraits(head).is_err()),
+            params,
+        };
+        if traits.insert(path.clone(), item).is_some() {
             return Err(format!("ambiguous Rust trait '{path}'"));
         }
     }
@@ -150,17 +198,17 @@ pub(super) fn implementations<'d, 'a>(
     };
     let interface = if head.t.iter().any(|t| t.text == "for") {
         let path = qualified(&mut head, names, &d.module).ok()?;
-        let (decl, params) = traits.get(&path)?;
+        let item = traits.get(&path)?;
         let raw = if head.peek() == "<" {
             impls::arguments(&mut head, false).ok()?
         } else {
             Vec::new()
         };
         head.expect("for").ok()?;
-        if params.len() != raw.len() {
+        if item.params.len() != raw.len() {
             return None;
         }
-        Some((path, *decl, params, raw))
+        Some((path, item, raw))
     } else {
         None
     };
@@ -175,8 +223,9 @@ pub(super) fn implementations<'d, 'a>(
             trait_bindings: Vec::new(),
             unresolved: false,
         };
-        if let Some((path, decl, params, raw)) = &interface {
-            item.declaration = Some(*decl);
+        if let Some((path, source, raw)) = &interface {
+            item.declaration = Some(source.declaration);
+            item.unresolved = source.unresolved;
             let Some(args) = trait_args(names, &d.module, raw, &item.bindings) else {
                 // An unresolved argument can hide a competing impl.
                 // Reserve its candidates without installing any bodies.
@@ -190,7 +239,7 @@ pub(super) fn implementations<'d, 'a>(
             } else {
                 impls::path(path, &args)
             });
-            item.trait_bindings = params.iter().zip(args).map(|(p, a)| (p.name, a)).collect();
+            item.trait_bindings = source.params.iter().zip(args).map(|(p, a)| (p.name, a)).collect();
         }
         result.push(item);
     }
@@ -237,7 +286,8 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if is_trait {
             declared += 1;
             let path = modules::join(&d.module, head.peek());
-            if !traits.contains_key(&path)
+            if traits.get(&path).is_none_or(|item| item.unresolved)
+                || d.head.t.iter().any(|t| t.text == ":")
                 || d.export.unsupported.is_some()
                 || body.t.iter().any(|t| matches!(t.text, "#" | "!"))
             {

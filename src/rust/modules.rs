@@ -412,7 +412,7 @@ impl Names {
                 Some(name) => full = name,
                 None => {
                     if let Some((base, name)) = full.rsplit_once("::")
-                        && let Some(ty) = self.types.named.get(base)
+                        && let Some(ty) = self.types.named.get(base).or_else(|| self.types.markers.get(base))
                         && let Some(original) = self.types.paths.get(ty)
                     {
                         return Ok(join(original, name));

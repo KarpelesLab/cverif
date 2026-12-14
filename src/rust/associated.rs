@@ -97,7 +97,7 @@ impl Tokens<'_, '_> {
         if self.peek() == "<" {
             return Err("nested associated type projection".into());
         }
-        let owner = self.scalar_type(names, module)?;
+        let owner = self.owner_type(names, module)?;
         if !names.types.paths.contains_key(&owner) {
             return Err("unsupported trait receiver".into());
         }
