@@ -138,6 +138,14 @@ impl<'s> V0<'s> {
         })
     }
 
+    fn arguments(&mut self) -> Option<String> {
+        let mut args = vec![self.argument()?];
+        while !self.eat("E") {
+            args.push(self.argument()?);
+        }
+        Some(format!("<{}>", args.join(",")))
+    }
+
     fn function(mut self) -> Option<(String, Option<bool>)> {
         let generic = self.eat("I");
         if !self.eat("Nv") {
@@ -153,7 +161,11 @@ impl<'s> V0<'s> {
             // The impl's lexical module can differ from the type's module.
             self.namespace()?;
         }
+        let generic_owner = method && self.eat("I");
         let mut name = self.namespace()?;
+        if generic_owner {
+            name.push_str(&self.arguments()?);
+        }
         if method && !name.contains("::") {
             return None;
         }
@@ -166,20 +178,17 @@ impl<'s> V0<'s> {
         }
         name.push_str("::");
         name.push_str(self.ident()?);
-        if default && !generic && !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
-            return None;
-        }
         if generic {
-            let mut args = vec![self.argument()?];
-            while !self.eat("E") {
-                args.push(self.argument()?);
-            }
-            if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
-                return None;
-            }
-            name.push_str("::<");
-            name.push_str(&args.join(","));
-            name.push('>');
+            name.push_str("::");
+            name.push_str(&self.arguments()?);
+        }
+        // A monomorphized method may have a trailing instantiating crate.
+        // The same owner can also have a non-generic concrete impl.
+        if (default || generic || generic_owner)
+            && !self.rest.is_empty()
+            && self.namespace()? != self.root.as_deref()?
+        {
+            return None;
         }
         self.rest.is_empty().then_some((name, Some(method)))
     }
@@ -303,6 +312,30 @@ mod tests {
             "_RNvXs1_CsdVvHiGTuO1W_6ownersNtB5_4RootNtB5_1A12trait_method.more",
         ] {
             assert_eq!(decode(sym), None);
+        }
+    }
+
+    #[test]
+    fn generic_method_owners_are_part_of_the_path() {
+        for (symbol, path) in [
+            (
+                "_RNvMNtCsb3cNN2TPojU_8wrappers8countersINtB2_7CounterjE4readB4_",
+                "wrappers::counters::Counter<usize>::read",
+            ),
+            (
+                "_RNvMs_NtCsb3cNN2TPojU_8wrappers8countersINtB4_7CountermE8increase",
+                "wrappers::counters::Counter<u32>::increase",
+            ),
+            ("_RNvMC3appINtB2_4PairlmE3getB2_", "app::Pair<i32,u32>::get"),
+        ] {
+            assert_eq!(decode(symbol), Some((path.into(), Some(true))));
+        }
+        for bad in [
+            "_RNvMC3appINtB2_4PairE3getB2_",
+            "_RNvMC3appINtB2_4Pairlm3getB2_",
+            "_RNvMC3appINtB2_4PairlmE3getB1_",
+        ] {
+            assert_eq!(decode(bad), None);
         }
     }
 
