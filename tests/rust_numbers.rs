@@ -1711,16 +1711,128 @@ fn native_record_layout_is_not_guessed() {
         "struct R(u8,u8,u8);",
         "#[repr(packed)] struct R(u8,u8,u8);",
         "#[repr(C)] struct R(u8,u32,f32);",
-        "#[repr(C)] struct R(u64,u8);",
+        "#[repr(C)] struct Inner(u64,u64); #[repr(C)] struct R(Inner,u64);",
+        "#[repr(C)] struct R([u64;2],u64);",
         "#[repr(C)] struct R(bool,u16);",
     ] {
         let src = format!("{decl} #[no_mangle] pub fn f(v:R)->R{{v}}");
         let p = cverif::rust::parse_text("records.rs", &src).unwrap();
         assert!(p.funcs[0].unsupported.is_some(), "{decl}");
     }
-    for ty in ["(u16,u8,u32)", "(u8,f32,u8)", "(bool,u16,u16)"] {
+    for ty in [
+        "(u16,u8,u32)",
+        "(u8,f32,u8)",
+        "(bool,u16,u16)",
+        "((u64,u64),u64)",
+        "([u64;2],u64)",
+    ] {
         let src = format!("#[no_mangle] pub fn f(v:{ty})->{ty}{{v}}");
         let p = cverif::rust::parse_text("records.rs", &src).unwrap();
         assert!(p.funcs[0].unsupported.is_some(), "{ty}");
     }
+}
+
+#[test]
+fn rustc_native_doubleword_pairs() {
+    let src = r#"#![no_std]
+        #[repr(C)] pub struct Amount(pub u64,pub i64);
+        #[repr(C)] pub struct Position { pub x:i64, pub y:i64 }
+        #[unsafe(no_mangle)] pub fn lo(v:(u64,u64))->u64{v.0}
+        #[unsafe(no_mangle)] pub fn hi(v:(u64,u64))->u64{v.1}
+        #[unsafe(no_mangle)] pub fn bits(v:(u64,i64))->u64{v.0 ^ (v.1 as u64)}
+        #[unsafe(no_mangle)] pub fn signed(a:(i64,u64))->i64{a.0.wrapping_add(a.1 as i64)}
+        #[unsafe(no_mangle)] pub fn collect(a:u64,b:i64)->(i64,u64){(b,a)}
+        #[unsafe(no_mangle)] pub fn copy(a:(u64,u64))->(u64,u64){a}
+        #[unsafe(no_mangle)] pub fn rotate(a:(u64,i64))->(i64,u64){(a.1^4,a.0^7)}
+        #[unsafe(no_mangle)] pub fn skip(x:u32,a:(u64,u64),b:u32)->u64{a.0^a.1^(x as u64)^(b as u64)}
+        #[unsafe(no_mangle)] pub fn split(x:u64,a:(u64,u64))->u64{x^a.0^a.1}
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:(u64,u64),e:u32)->u64{d.0^d.1^((a^b^c^e) as u64)}
+        #[unsafe(no_mangle)] pub fn aligned(a:u32,b:u32,c:u32,d:u32,e:u32,f:(u64,u64))->u64{f.0^f.1^((a^b^c^d^e) as u64)}
+        #[unsafe(no_mangle)] pub fn pairs(a:(u64,u64),b:(u64,u64))->(u64,u64){(a.0^b.0,a.1^b.1)}
+        #[unsafe(no_mangle)] pub fn calculate(v:Amount)->u64{v.0 ^ v.1 as u64}
+        #[unsafe(no_mangle)] pub fn move_by(a:Position,b:i64)->Position{Position{x:a.y,y:a.x.wrapping_add(b)}}
+        #[unsafe(no_mangle)] pub fn write(v:Amount,p:&mut Amount)->Amount{p.0=v.0; Amount(v.0^5,v.1)}
+        #[unsafe(no_mangle)] pub fn combo(x:f64,w:(u64,u64),v:f32)->u64{x.to_bits() ^ w.0 ^ w.1 ^ (v.to_bits() as u64)}
+        #[unsafe(no_mangle)] pub fn mixed(a:(u8,u16),b:(i64,i64))->(i64,i64){(b.0^(a.0 as i64),b.1^(a.1 as i64))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_copy(a:Position)->Position{Position{x:a.x^2,y:a.y^3}}
+        #[repr(C)] pub struct Mixed(pub i8,pub u64);
+        #[unsafe(no_mangle)] pub fn padded(v:Mixed)->Mixed{Mixed(v.0^3,v.1^4)}
+        #[unsafe(no_mangle)] pub fn before(v:(u8,u64))->u64{v.1^(v.0 as u64)}
+        #[unsafe(no_mangle)] pub fn after(v:(u64,u16))->u64{v.0^(v.1 as u64)}
+        #[unsafe(no_mangle)] pub fn flip(v:(u64,i8))->(i8,u64){(v.1,v.0)}
+        #[unsafe(no_mangle)] pub fn stack_mix(a:u32,b:u32,c:u32,d:(u16,u64),e:u32)->u64{d.1^((a^b^c^e^(d.0 as u32))as u64)}
+        #[unsafe(no_mangle)] pub fn flip_big(v:(u32,u64))->(u64,u32){(v.1,v.0)}
+        // Exhaust VFP registers. The first pair field still fits in core
+        // registers after q goes to the stack. The second one spills.
+        #[unsafe(no_mangle)] pub fn wide_spill(
+            _a:f32,_b:f32,_c:f32,_d:f32,_e:f32,_f:f32,_g:f32,_h:f32,
+            _i:f32,_j:f32,_k:f32,_l:f32,_m:f32,_n:f32,_o:f32,_p:f32,
+            q:f32,x:u32,y:u32,v:(u64,u64)
+        )->u64{v.1^v.0^((x^y^q.to_bits())as u64)}
+        #[unsafe(no_mangle)] pub fn narrow_spill(
+            _a:f32,_b:f32,_c:f32,_d:f32,_e:f32,_f:f32,_g:f32,_h:f32,
+            _i:f32,_j:f32,_k:f32,_l:f32,_m:f32,_n:f32,_o:f32,_p:f32,
+            q:f32,x:u32,y:u32,z:u32,v:(u8,u16)
+        )->u32{(v.1 as u32)^(v.0 as u32)^x^y^z^q.to_bits()}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("doubleword-pair", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let pairs = f.assumes.iter().any(|a| a.contains("integer pairs"));
+            assert_eq!(pairs, f.name != "c_copy", "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("lo", "u64{v.0}", "u64{v.1}"),
+            ("hi", "u64{v.1}", "u64{v.1^0x100000000}"),
+            ("collect", "(b,a)", "(b^1,a)"),
+            ("copy", "u64){a}", "u64){(a.1,a.0)}"),
+            ("rotate", "a.0^7", "a.0^0x100000007"),
+            ("stack", "a^b^c^e)", "a^b^c)"),
+            ("aligned", "f.0^f.1", "f.0^f.0"),
+            ("pairs", "a.1^b.1", "a.1^b.0"),
+            ("move_by", "x:a.y", "x:a.x"),
+            ("write", "p.0=v.0", "p.0=v.0^1"),
+            ("mixed", "a.1 as i64", "a.0 as i64"),
+            ("padded", "v.0^3,v.1^4", "v.0^2,v.1^4"),
+            ("padded", "v.0^3,v.1^4", "v.0^3,v.1^0x100000004"),
+            ("flip", "(v.1,v.0)", "(v.1,v.0^1)"),
+            ("flip_big", "(v.1,v.0)", "(v.1,v.0^1)"),
+            ("wide_spill", "v.1^v.0", "v.1^v.1"),
+            ("narrow_spill", "v.0 as u32)^x", "v.1 as u32)^x"),
+            ("c_copy", "y:a.y^3", "y:a.y^7"),
+        ] {
+            let p = cverif::rust::parse_text("pairs.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn native_doubleword_pair_result_alignment_and_extent() {
+    // Store zero when r0 is aligned, or the tested bit in every word.
+    let run = |mask: u8, extra: bool| {
+        let mut code = vec![
+            mask, 0x21, 1, 0x42, 0, 0xd1, 0, 0x21, 1, 0x60, 0x41, 0x60, 0x81, 0x60, 0xc1, 0x60,
+        ];
+        if extra {
+            code.extend([1, 0x61]); // str r1, [r0, #16]
+        }
+        code.extend([0x70, 0x47]);
+        let image = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+        check(&image, "#[no_mangle] fn f()->(u64,u64){(0,0)}")
+            .funcs
+            .remove(0)
+            .status
+    };
+    assert_eq!(run(4, false), Status::Proved);
+    assert!(matches!(run(8, false), Status::Mismatch(_)));
+    assert!(matches!(run(4, true), Status::Mismatch(reason) if reason.contains("outside")));
 }

@@ -1,4 +1,4 @@
-//! Native Rust word-pair arguments and results. Only accept the concrete
+//! Native Rust pair arguments and results. Only accept the concrete
 //! scalar layouts modeled here. The execution IR keeps its own logical
 //! fields (payload, tag) independently of the register order (tag, payload).
 use super::expr::{cast, expr};
@@ -51,21 +51,17 @@ fn payload_type(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeI
     }
 }
 
-fn word_integer(ty: TypeId) -> bool {
-    matches!(ty, UINT | INT | USHORT | SHORT | UCHAR | SCHAR)
-}
-
-/// A native tuple or repr(C) record with two integer fields carries one
-/// word per field. Offsets describe the private value used for field
-/// access, independently of its register or argument-stack locations.
-pub(super) fn word_fields(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
+/// Native tuples and repr(C) records with two integer fields pass each
+/// field separately. Private offsets describe the object the source
+/// accesses, independently of register or argument-stack locations.
+pub(super) fn integer_fields(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
     let Type::Record(id) = *p.ty(ty) else { return None };
     let rec = &p.records[id as usize];
     if !types::is_tuple(p, ty) && !rec.name.as_deref()?.starts_with("Rust::") {
         return None;
     }
     let pair: &[Field; 2] = rec.fields.as_slice().try_into().ok()?;
-    pair.iter().all(|f| word_integer(f.ty)).then_some(pair)
+    pair.iter().all(|f| expr::integer(f.ty)).then_some(pair)
 }
 
 /// Native repr(C) structs other than scalar pairs follow the same
@@ -85,9 +81,15 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
     rec.name.as_deref().is_some_and(|s| s.starts_with("Rust::"))
 }
 
-pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
+pub(crate) fn native_integer_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
     p.rust.get(&fid).filter(|a| a.integer_pair_abi)?;
-    word_fields(p, ty)
+    integer_fields(p, ty)
+}
+
+/// Only pairs with both fields at most a word wide return in r0/r1.
+/// A pair containing a 64-bit field uses a caller-provided result slot.
+pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
+    native_integer_pair(p, fid, ty).filter(|fields| fields.iter().all(|f| p.bits(f.ty) <= 32))
 }
 
 /// A private Result record can use narrower fields than the ABI pair.
@@ -125,7 +127,7 @@ pub(super) fn signature_type(
             }
         }
         let ty = types::tuple_type(prog, fields)?;
-        if word_fields(prog, ty).is_none() && !copy_record(prog, ty) {
+        if integer_fields(prog, ty).is_none() && !copy_record(prog, ty) {
             return Err("unsupported Rust tuple calling convention".into());
         }
         return Ok(ty);

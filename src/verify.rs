@@ -8308,11 +8308,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // (padding is unspecified) with r0, or with the memory the caller provided.
                     let size = p.size_of(f.ty.ret).unwrap_or(0);
                     let mask = p.value_mask(f.ty.ret);
-                    let native_copy = crate::rust::native_copy(p, job.fid, f.ty.ret);
+                    let native_layout = crate::rust::native_result_layout(p, job.fid, f.ty.ret);
                     let mut off = 0;
                     while off < size {
                         let mut n = (size - off).min(4);
-                        if native_copy {
+                        if native_layout {
                             // Avoid reading uninitialized padding along with
                             // a field. An altered field must give a concrete
                             // mismatch even when the enclosing word has a gap.
@@ -8333,7 +8333,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             }
                             // A homogeneous floating-point aggregate comes back in s0-s3 / d0-d3.
                             None if job.hard
-                                && !crate::rust::native_copy(p, job.fid, f.ty.ret)
+                                && !native_layout
                                 && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) =>
                             {
                                 ctx.tm.trunc(m.fregs[(off / 4) as usize], n as u8 * 8)
@@ -10421,23 +10421,36 @@ fn verify_attempt(
     // in s0-s15; variadic functions use the base convention throughout.
     let hard = image.hard_float && !f.variadic_def;
     let indirect_copy = |t| crate::rust::native_copy(prog, fid, t) && prog.size_of(t).is_some_and(|n| n > 4);
-    let shape = |t| {
-        if indirect_copy(t) {
+    // A clone can omit a parameter, leaving the others where the calling
+    // convention puts them without it. The source's omitted value is free.
+    let dropped = opts.dropped.map(|d| d as usize);
+    // A native integer pair passes as two independent scalar arguments.
+    // Classify each separately so a doubleword can require alignment even
+    // inside a pair, and the two fields can straddle registers and stack.
+    let physical =
+        f.ty.params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != dropped)
+            .flat_map(|(_, &t)| match crate::rust::tagged::native_integer_pair(prog, fid, t) {
+                Some([a, b]) => [Some(a.ty), Some(b.ty)],
+                None => [Some(t), None],
+            })
+            .flatten();
+    let mut classes = Vec::new();
+    let mut shapes = Vec::new();
+    for t in physical {
+        let (size, align8) = if indirect_copy(t) {
             (4, false)
-        } else if crate::rust::tagged::native_word_pair(prog, fid, t).is_some() {
-            (8, false)
         } else {
             (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8)
-        }
-    };
-    let mut classes = Vec::new();
-    for (_, &t) in (f.ty.params.iter().enumerate()).filter(|(i, _)| Some(*i) != opts.dropped.map(|d| d as usize)) {
+        };
+        shapes.push((size, align8));
         match crate::hardfp::hfa(prog, t) {
             Ok(Some((elem, count))) if hard && !crate::rust::native_copy(prog, fid, t) => {
                 classes.push(crate::hardfp::Class::Vfp { elem, count })
             }
             Ok(_) => {
-                let (size, align8) = shape(t);
                 classes.push(crate::hardfp::Class::Core {
                     words: size.div_ceil(4).max(1),
                     align8,
@@ -10452,9 +10465,9 @@ fn verify_attempt(
             Err(crate::hardfp::UnionFp) => {}
         }
     }
-    let native_copy_result = crate::rust::native_copy(prog, fid, f.ty.ret);
+    let native_result_layout = crate::rust::native_result_layout(prog, fid, f.ty.ret);
     let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
-        Ok(r) => r.filter(|_| hard && !native_copy_result),
+        Ok(r) => r.filter(|_| hard && !native_result_layout),
         Err(crate::hardfp::UnionFp) if hard => {
             out.report.status =
                 Status::Unsupported("union with floating-point members under the hard-float calling convention".into());
@@ -10547,19 +10560,16 @@ fn verify_attempt(
         regs[0] = slot;
         // Native Rust guarantees the type's alignment for the result
         // location. In particular a byte array can begin at any address.
-        let align = if native_copy_result { prog.align_of(f.ty.ret) } else { 4 };
+        let align = if native_result_layout {
+            prog.align_of(f.ty.ret)
+        } else {
+            4
+        };
         assume_slot_alignment(&mut ctx, &mut pre, slot, align);
         Some(slot)
     } else {
         None
     };
-    // (A clone that is not handed one of the parameters: the others are where the calling
-    // convention puts them without it, and the source's parameter is any value.)
-    let dropped = opts.dropped.map(|d| d as usize);
-    let shapes: Vec<(u32, bool)> = (f.ty.params.iter().enumerate())
-        .filter(|(i, _)| Some(*i) != dropped)
-        .map(|(_, &t)| shape(t))
-        .collect();
     let mut args = Vec::new();
     let mut stack_args = Vec::new();
     let mut struct_args = Vec::new();
@@ -10593,7 +10603,11 @@ fn verify_attempt(
             args.push(ctx.tm.resize(narrow, w, false));
             continue;
         }
-        let Some(locs) = places.next() else { break };
+        let Some(mut locs) = places.next() else { break };
+        let fields = crate::rust::tagged::native_integer_pair(prog, fid, ty);
+        if fields.is_some() {
+            locs.extend(places.next().unwrap());
+        }
         let words: Vec<T> = locs
             .iter()
             .map(|loc| match *loc {
@@ -10632,12 +10646,19 @@ fn verify_attempt(
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
             let mut words = words;
-            if let Some(fields) = crate::rust::tagged::native_word_pair(prog, fid, ty)
-                && fields[1].offset < 4
+            if let Some([a, b]) = fields
+                && b.offset == 8
+                && prog.bits(a.ty) <= 32
+            {
+                // A small field followed by a doubleword has a gap in
+                // the source object, even when passed without a gap.
+                words.insert(1, ctx.named_sym(&format!("padding_arg{i}"), 32));
+            } else if let Some([_, b]) = fields
+                && b.offset < 4
             {
                 // Two small fields can share a word in the source object.
                 // Only their low bits carry values, padding is unspecified.
-                let split = (fields[1].offset * 8) as u8;
+                let split = (b.offset * 8) as u8;
                 let lo = ctx.tm.trunc(words[0], split);
                 let hi = ctx.tm.trunc(words[1], 32 - split);
                 words[0] = ctx.tm.concat(hi, lo);
@@ -11536,7 +11557,7 @@ fn verify_attempt(
     if ctx.rust.integer_pair_abi {
         out.report
             .assumes
-            .push("Rust native integer pairs use the low bits of two consecutive words in field order".into());
+            .push("Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field".into());
     }
     if ctx.rust.narrow_abi {
         out.report

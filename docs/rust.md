@@ -294,10 +294,15 @@ access, `sym` and `clobber_abi` remain unsupported.
   a word are sign- or zero-extended as AAPCS requires.
 - Native `i64` and `u64` use AAPCS doubleword alignment, with the low
   word first. Native tuples and `#[repr(C)]` structs with two integer
-  fields up to 32 bits use two consecutive words in field order. Only the
-  low bits of each word carry the field value. For example, `(u8, i16)`
-  returns the first field in the low byte of `r0` and the second in the
-  low halfword of `r1`. The report lists the relevant assumptions.
+  fields pass each field as a separate scalar argument in field order.
+  A 64-bit field starts at an even register or an 8-byte stack boundary.
+  When both fields are at most 32 bits wide, results use the low bits
+  of `r0` and `r1`. For example, `(u8, i16)` returns the first field in
+  the low byte of `r0` and the second in the low halfword of `r1`.
+  If either field is 64 bits, `r0` points to a private 16-byte result
+  buffer aligned to 8 bytes. The fields begin at offsets 0 and 8.
+  The verifier ignores padding and checks every value byte. The report
+  lists the relevant assumptions.
 - Native `f32` and `f64` follow the floating-point calling convention
   recorded in the image. Base AAPCS uses core registers and the stack,
   with doubleword alignment for `f64`. AAPCS-VFP allocates floating-point

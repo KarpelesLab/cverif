@@ -34,7 +34,7 @@ fn both_words_matter() {
             Status::Mismatch(_)
         ));
     }
-    for outside in [src.replace("u32", "u64"), src.replace("pub fn", "pub extern \"C\" fn")] {
+    for outside in [src.replace("u32", "bool"), src.replace("pub fn", "pub extern \"C\" fn")] {
         assert!(matches!(check(&outside).funcs[0].status, Status::Unsupported(_)));
     }
 }
