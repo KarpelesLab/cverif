@@ -137,7 +137,7 @@ impl H {
     pub fn set(&mut self, value: Word) {
         self.total = Self::trim(value);
     }
-    #[inline(always)]
+    #[inline(never)]
     pub fn trim(x: Word) -> Word { x & 0x7fff }
 
     #[unsafe(no_mangle)]

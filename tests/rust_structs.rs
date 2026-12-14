@@ -52,7 +52,7 @@ fn rustc_record_layout_and_values() {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let i = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         let r = verify(&p, &i, &Default::default());
-        assert_eq!(r.funcs.len(), 18, "{:?}", r.absent);
+        assert_eq!(r.funcs.len(), 19, "{:?}", r.absent);
         let bad: Vec<_> = r
             .funcs
             .iter()
