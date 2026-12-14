@@ -198,6 +198,7 @@ impl Names {
                 }
                 for (name, (target, scope)) in selected {
                     self.core_shadowed |= name == "core";
+                    self.std_shadowed |= name == "std";
                     let path = if target.starts_with('@') {
                         target
                     } else {
@@ -210,6 +211,14 @@ impl Names {
                     self.aliases.insert(join(&module, &name), alias);
                     members.entry(module.clone()).or_default().insert(name, scope);
                 }
+            }
+        }
+        for (key, alias) in &self.aliases {
+            if key.rsplit("::").next() == Some("str")
+                && ((alias.path == "core::str" && self.core_shadowed)
+                    || (alias.path == "std::str" && self.std_shadowed))
+            {
+                return Err(format!("ambiguous Rust string module '{}'", alias.path));
             }
         }
         Ok(())

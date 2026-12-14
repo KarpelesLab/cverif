@@ -52,6 +52,7 @@ pub(super) struct Names {
     // A name there can still shadow a standard prelude item.
     pub option_shadows: HashSet<String>,
     pub core_shadowed: bool,
+    std_shadowed: bool,
     anonymous_import: bool,
     pub objects: super::dynamic::Objects,
     pub destructors: HashMap<super::TypeId, String>,
@@ -105,6 +106,7 @@ impl Names {
                 return Err(format!("Cargo dependency may shadow the primitive type '{name}'"));
             }
             self.core_shadowed |= name == "core";
+            self.std_shadowed |= name == "std";
             self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
         }
         Ok(())
@@ -118,6 +120,23 @@ impl Names {
         body: Option<Cursor<'_>>,
     ) -> Result<()> {
         self.globs.note(module, visible, head, body);
+        // no_std crates can import core as std. Any other local binding
+        // of std might supply a type named str instead of a module.
+        if head
+            .t
+            .iter()
+            .map(|t| t.text)
+            .eq(["extern", "crate", "core", "as", "std"])
+        {
+            self.std_shadowed |= self.dependencies.contains_key("core");
+        } else {
+            self.std_shadowed |= head.t.windows(2).any(|pair| {
+                matches!(
+                    pair[0].text,
+                    "mod" | "as" | "enum" | "trait" | "struct" | "union" | "type"
+                ) && matches!(pair[1].text, "std" | "r#std")
+            });
+        }
         if self.dependencies.is_empty() {
             return Ok(());
         }
@@ -247,12 +266,17 @@ impl Names {
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
     pub(super) fn may_import_trait(&self) -> bool {
         self.anonymous_import
-            || self.aliases.keys().any(|name| {
+            || self.aliases.iter().any(|(name, alias)| {
+                if alias.path == "std::str" && !self.std_shadowed {
+                    return false;
+                }
                 let Ok(path) = self.resolve("", name) else { return true };
                 !matches!(
                     self.core_path(&path),
                     Some(
                         "ptr"
+                            | "str"
+                            | "str::Utf8Error"
                             | "slice"
                             | "mem"
                             | "arch"
@@ -315,6 +339,10 @@ impl Names {
             return Err(format!("ambiguous Rust module '{path}'"));
         }
         Ok(())
+    }
+
+    pub(super) fn is_module(&self, module: &str, name: &str) -> bool {
+        self.modules.contains(&join(module, name))
     }
 
     // A binding in a refutable pattern may instead designate a constant.
@@ -432,10 +460,13 @@ impl Names {
             self.anonymous_import = true;
             return Ok(());
         }
-        if primitive_name(local) {
+        // The str module and primitive coexist. Check the root after
+        // collecting all declarations, including later aliases and globs.
+        if primitive_name(local) && !(local == "str" && matches!(path.as_str(), "core::str" | "std::str")) {
             return Err(format!("import may shadow the primitive type '{local}'"));
         }
         self.core_shadowed |= local == "core";
+        self.std_shadowed |= local == "std";
         let key = join(module, local);
         self.globs.declare(module, local, visible);
         // Check invalid super paths even if the import is never used.

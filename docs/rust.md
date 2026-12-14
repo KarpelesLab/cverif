@@ -153,6 +153,10 @@ Use the crate root when a Rust file declares external modules. For example,
 `cverif image.elf src/lib.rs` follows `mod packet;` into `src/packet.rs`
 or `src/packet/mod.rs`. A literal `#[path]` can select another file.
 Each file retains its own source locations in the coverage report.
+The standard `core::str` and `std::str` modules can be imported alongside
+the primitive string type. If a local module shares a primitive's name,
+an item path such as `char::MAX` resolves through that module. An import
+that could redefine a primitive type still prevents reading the crate.
 
 Module-level globs such as `use crate::ops::*` and `use super::*` can
 import visible items from known local modules. `use Kind::*` brings the

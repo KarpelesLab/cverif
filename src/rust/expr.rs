@@ -959,6 +959,7 @@ impl<'a> Parser<'_, 'a> {
                 let local = c.local_name();
                 let name = c.ident()?;
                 if let Some(ty) = primitive(name).or_else(|| self.names.types.wide_type(name))
+                    && !self.names.is_module(self.module, name)
                     && c.eat("::")
                 {
                     if self.byte_number(ty)

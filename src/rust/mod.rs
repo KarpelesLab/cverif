@@ -732,6 +732,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
                     .map_or(body.is_some(), |n| matches!(n.text, "(" | "["))
         });
         let shadows = match head.peek() {
+            "mod" if export.unsupported.is_none() && export.symbol.is_none() => false,
             "type" | "struct" | "enum" | "union" | "mod" | "trait" => {
                 head.t.get(1).is_some_and(|t| shadows_type(t.text))
             }

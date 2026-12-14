@@ -515,3 +515,42 @@ fn local_globs_apply_restricted_visibility_to_each_member() {
             .all(|f| f.unsupported.is_some())
     );
 }
+
+#[test]
+fn rustc_primitive_modules_and_type_names() {
+    #[path = "support/rust_source.rs"]
+    mod rust_source;
+    rust_source::check_fixture("rust_primitive_modules", 3);
+}
+
+#[test]
+fn primitive_module_paths_preserve_shadowing() {
+    let src = "mod u32 { pub const MAX:u32 = 0; } #[no_mangle] pub fn f(x:u32)->u32 { x ^ u32::MAX }";
+    let check = |source: &str| {
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let p = cverif::rust::parse_text("names.rs", source).unwrap();
+        let mut report = verify(&p, &image, &Default::default());
+        assert_eq!(report.funcs.len(), 1, "{source} {:?}", report.absent);
+        report.funcs.remove(0).status
+    };
+    assert_eq!(check(src), Status::Proved);
+    assert!(matches!(check(&src.replace("= 0", "= 1")), Status::Mismatch(_)));
+    for prefix in [
+        "use core::str;",
+        "use core::{str::{self, Utf8Error}};",
+        "extern crate core as std; use std::str;",
+    ] {
+        let s = format!("{prefix} #[no_mangle] fn f(x:u32)->u32 {{ x ^ \"a\".len() as u32 ^ 1 }}");
+        assert_eq!(check(&s), Status::Proved);
+    }
+    for prefix in [
+        "use other::str;",
+        "use core::str; mod core { pub mod str {} }",
+        "use std::str; use other as std;",
+        "extern crate custom as std; use std::str;",
+        "use core::str as u32;",
+    ] {
+        let src = format!("{prefix} #[no_mangle] fn f(x:&str)->usize {{x.len()}}");
+        assert!(cverif::rust::parse_text("names.rs", &src).is_err(), "{prefix}");
+    }
+}
