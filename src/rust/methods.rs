@@ -256,12 +256,7 @@ impl<'a> Parser<'_, 'a> {
             if i > 0 {
                 args.expect(",")?;
             }
-            let x = if let Some(value) = self.contextual_record(&mut args, ty, depth + 1)? {
-                value
-            } else {
-                self.parse_expr(&mut args, 1, depth + 1)?
-            };
-            values.push(self.resolve(x, ty)?);
+            values.push(self.value_at(&mut args, Some(ty), depth + 1)?);
         }
         args.eat(",");
         args.done()?;

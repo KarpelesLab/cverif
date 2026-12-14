@@ -352,6 +352,9 @@ requirements.
   `and_then`, `unwrap_or_else`, `is_some_and` and `is_none_or`. Escaping
   closures and the layout of a closure environment remain unsupported.
 - Literal types can come from later uses of a local or range variable.
+  An annotation, parameter, return type or slice copy can also supply
+  the element type of an array literal, including a borrowed literal
+  such as `let words: &[u16] = &[1, 2];`.
   If inference fails, give a suffix or annotation such as `let mut n = 0u32;`.
   Operands and call arguments are evaluated left to right. Built-in
   assignments evaluate the right side before the destination.

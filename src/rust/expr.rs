@@ -948,16 +948,21 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn value(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {
-        let x = if c.peek() == "["
-            && let Some((elem, _)) = want.and_then(|t| super::memory::fixed(self.prog, t))
+        self.value_at(c, want, 0)
+    }
+
+    pub(super) fn value_at(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>, depth: usize) -> Result<Expr> {
+        check_depth(depth)?;
+        let x = if let Some(ty) = want
+            && let Some(literal) = self.expected_array(c, ty, depth, false)?
         {
-            self.array_literal(c, Some(elem), 0)?
+            literal
         } else if let Some(ty) = want
-            && let Some(value) = self.contextual_record(c, ty, 0)?
+            && let Some(value) = self.contextual_record(c, ty, depth)?
         {
             value
         } else {
-            self.parse_expr(c, 1, 0)?
+            self.parse_expr(c, 1, depth)?
         };
         let ty = want.unwrap_or(x.ty);
         if ty == VOID && x.ty == VOID {

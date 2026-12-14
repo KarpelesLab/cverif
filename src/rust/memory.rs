@@ -157,6 +157,64 @@ fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// Supply the expected element type only when the entire expression
+    /// is an array literal or a borrow of one. An index, method or cast
+    /// applied to the literal can have an unrelated result type.
+    pub(super) fn expected_array(
+        &mut self,
+        c: &mut Cursor<'a>,
+        ty: TypeId,
+        mut depth: usize,
+        tail: bool,
+    ) -> Result<Option<Expr>> {
+        let (elem, borrowed) = if let Some((elem, _)) = fixed(self.prog, ty) {
+            (elem, false)
+        } else if let Some(elem) = slice_elem(self.prog, ty).filter(|_| !is_str(self.prog, ty)) {
+            (elem, true)
+        } else if is_ref(self.prog, ty)
+            && let Some((elem, _)) = fixed(self.prog, self.prog.pointee(ty).unwrap())
+        {
+            (elem, true)
+        } else {
+            return Ok(None);
+        };
+        let mut scan = *c;
+        let mut parens = 0;
+        let mut borrow = false;
+        loop {
+            if scan.eat("(") {
+                parens += 1;
+            } else if !borrow && scan.eat("&") {
+                scan.eat("mut");
+                borrow = true;
+            } else {
+                break;
+            }
+            depth += 1;
+            if depth > 64 {
+                return Err("expression nesting limit".into());
+            }
+        }
+        if borrow != borrowed || scan.peek() != "[" {
+            return Ok(None);
+        }
+        let mut end = scan;
+        end.group("[")?;
+        if !(0..parens).all(|_| end.eat(")")) || expr::precedence(end.peek()) != 0 || tail && !end.t.is_empty() {
+            return Ok(None);
+        }
+        let array = self.array_literal(&mut scan, Some(elem), depth)?;
+        *c = end;
+        Ok(Some(if !borrow {
+            array
+        } else if let EK::Comma(before, value) = array.kind {
+            // A zero-length repetition still evaluates its operand once.
+            block_expr::sequence(*before, self.borrow(*value)?)
+        } else {
+            self.borrow(array)?
+        }))
+    }
+
     pub(super) fn array_literal(&mut self, c: &mut Cursor<'a>, expected: Option<TypeId>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         let mut list = c.group("[")?;
@@ -523,9 +581,8 @@ impl<'a> Parser<'_, 'a> {
         let mut values = vec![base, len.clone()];
         match name {
             "copy_from_slice" | "clone_from_slice" | "swap_with_slice" => {
-                let src = self.parse_expr(&mut args, 1, depth)?;
                 let ty = slice_type(self.prog, elem);
-                let src = self.resolve(src, ty)?;
+                let src = self.value_at(&mut args, Some(ty), depth)?;
                 let (src, n) = self.array_parts(src)?;
                 values.extend([src, n]);
             }

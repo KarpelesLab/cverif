@@ -413,7 +413,11 @@ impl<'a> Parser<'_, 'a> {
         }
         // Only a final expression without a semicolon returns from the function.
         let saved = *c;
-        let left = self.parse_expr(c, 1, 0)?;
+        let left = if tail && let Some(literal) = self.expected_array(c, self.ret, 0, true)? {
+            literal
+        } else {
+            self.parse_expr(c, 1, 0)?
+        };
         if matches!(
             c.peek(),
             "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "|=" | "&=" | "<<=" | ">>="

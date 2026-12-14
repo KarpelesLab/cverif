@@ -124,6 +124,13 @@ fn thumb_references_and_arrays() {
             "large_counts",
             "count_effects",
             "string_bytes",
+            "inferred_slice",
+            "inferred_mutable",
+            "inferred_arguments",
+            "inferred_copy",
+            "inferred_empty",
+            "inferred_return",
+            "inferred_table",
             "offset",
             "suffix",
             "segment",
@@ -238,6 +245,13 @@ fn thumb_references_and_arrays() {
             .replace("skip(1).take(usize::MAX)", "skip(1).take(1)")
             .replace("take(0).take(bump_count(&mut n))", "take(0).take(1)")
             .replace("bytes().take(3).rev()", "bytes().take(3)")
+            .replace("i >= words.len()", "i > words.len()")
+            .replace("9, 42, 123", "9, 41, 123")
+            .replace("&mut [0xff; 3]", "&mut [0xfe; 3]")
+            .replace("weighted(&[1, 11, 21, 31])", "weighted(&[1, 11, 21, 30])")
+            .replace("120, 125, 130", "120, 125, 131")
+            .replace("&[bump(&mut x); 0]", "&[0; 0]")
+            .replace("41, 42, 43, 44", "41, 42, 43, 45")
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("x ^= word ^ (i as u32)", "x ^= word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
@@ -266,6 +280,8 @@ fn thumb_references_and_arrays() {
             .replace("core::ptr::copy(p, p.add(1), 2)", "core::ptr::copy(p, p.add(1), 1)");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, image, &Options::default());
+        let table = r.funcs.iter().find(|f| f.name == "inferred_table").unwrap();
+        assert!(matches!(table.status, Status::Unsupported(_)), "{table:?}");
         for name in [
             "by_value",
             "numbered_backwards",
@@ -276,6 +292,12 @@ fn thumb_references_and_arrays() {
             "large_counts",
             "count_effects",
             "string_bytes",
+            "inferred_slice",
+            "inferred_mutable",
+            "inferred_arguments",
+            "inferred_copy",
+            "inferred_empty",
+            "inferred_return",
             "xor_indices",
             "change_few",
             "chained",
@@ -768,4 +790,20 @@ fn iterator_methods_require_known_implementations() {
             "{stmt}: {status:?}"
         );
     }
+}
+
+#[test]
+fn typed_array_literals_respect_grouping_and_bounds() {
+    // movs r0, #3; bx lr
+    let code = &[3, 0x20, 0x70, 0x47];
+    for expr in ["(&[1, 2, 3])", "&(([1, 2, 3]))", "&[1u8, 2, 3][1..]"] {
+        let src = format!("#[no_mangle] fn f()->u32 {{ let a: &[u8] = {expr}; a[a.len()-1] as u32 }}");
+        assert_eq!(raw(&src, code), Status::Proved, "{expr}");
+    }
+    for expr in ["&[1, 2, 3, 4]", "&[1u32, 2, 3]", "&[1; 0xFFFF_FFFF]"] {
+        let src = format!("#[no_mangle] fn f()->u32 {{ let a: &[u8; 3] = {expr}; a[2] as u32 }}");
+        assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{expr}");
+    }
+    let source = "#[no_mangle] fn f(out: &mut [u8; 3])->u32 { out.copy_from_slice(&[1, 2]); 3 }";
+    assert!(matches!(raw(source, code), Status::Unsupported(_)));
 }

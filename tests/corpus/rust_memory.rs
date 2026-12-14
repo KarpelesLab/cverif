@@ -791,3 +791,45 @@ pub fn string_bytes(a: &str) -> u32 {
     }
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn inferred_slice() -> u32 {
+    let words: &[u16] = &[9, 42, 123];
+    words[1] as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_mutable(x: u32) -> u32 {
+    let words: &mut [u16; 3] = &mut [0xff; 3];
+    words[1] ^= x as u16;
+    words[1] as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_arguments() -> u32 {
+    weighted(&[1, 11, 21, 31]) ^ packed([2, 12, 22, 32]) ^ first(&[77, 78]) ^ first(&[])
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_copy(out: &mut [u16; 3]) {
+    out.copy_from_slice(&[120, 125, 130]);
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_empty(mut x: u32) -> u32 {
+    let words: &[u32] = &[bump(&mut x); 0];
+    x ^ (words.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn inferred_return() -> [u8; 4] {
+    [41, 42, 43, 44]
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_table(i: usize) -> u32 {
+    let words: &[u16] = &[19, 72, 137];
+    if i >= words.len() { return 17; }
+    words[i] as u32
+}
