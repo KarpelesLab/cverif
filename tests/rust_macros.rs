@@ -81,6 +81,7 @@ fn unhandled_macros_are_not_guessed() {
     for src in [
         "macro_rules! m { () => { m!(); } } m!();",
         "macro_rules! cfg { ($x:tt) => { true } }",
+        "mod m { #[macro_export] macro_rules! assert { ($x:tt) => { 1 } } }",
         "#[macro_use] mod m { macro_rules! foo { () => { 0 } } }",
         "use external::flag as cfg; fn f() -> u32 { cfg!(test) as u32 }",
     ] {
@@ -123,6 +124,7 @@ fn invalid_repetitions_and_hygiene_collisions_are_rejected() {
         ("($arg:expr) => { { let (x, y) = (42u32, 0u32); $arg } }", "x"),
         ("($arg:expr) => { match 42u32 { x if x != 0 => $arg, _ => 0 } }", "x"),
         ("($arg:expr) => { match 42u32 { x if $arg != 0 => 1, _ => 0 } }", "x"),
+        ("($arg:expr) => { matches!(42u32, x if $arg != 0) as u32 }", "x"),
         (
             "($arg:expr) => { if let Some(x) = Some(42u32) { $arg } else { 0 } }",
             "x",

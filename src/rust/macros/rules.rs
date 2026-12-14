@@ -180,6 +180,7 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
 fn check_bindings(tokens: &[Token<'_>]) -> Result<()> {
     let complex_pattern = tokens.iter().enumerate().any(|(i, t)| {
         t.text == "match"
+            || t.text == "matches" && tokens.get(i + 1).is_some_and(|n| n.text == "!")
             || t.text == "|" && (i == 0 || matches!(tokens[i - 1].text, "=" | "(" | "," | "{" | "move" | "=>"))
     });
     let mut pattern = false;

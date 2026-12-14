@@ -123,6 +123,15 @@ impl<'s> Expander<'_, 's> {
                 if name == "cfg" {
                     return Err("a macro definition shadows cfg!".into());
                 }
+                // Exported macros can be visible at the crate root
+                // outside their textual scope, even from a child file.
+                if builtin::standard(name)
+                    && start[..start.len() - src.t.len()]
+                        .iter()
+                        .any(|t| t.text == "macro_export")
+                {
+                    return Err(format!("an exported macro may shadow {name}!"));
+                }
                 let open = src.peek();
                 if !opening(open) {
                     return Err("invalid macro_rules definition".into());
