@@ -44,7 +44,7 @@ pub(super) fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
 
-fn cast(x: Expr, ty: TypeId) -> Expr {
+pub(super) fn cast(x: Expr, ty: TypeId) -> Expr {
     if x.ty == ty {
         x
     } else {
@@ -390,14 +390,7 @@ impl<'a> Parser<'_, 'a> {
             Some(v)
         };
         if let Some(elem) = self.prog.pointee(ty) {
-            return match (name, b) {
-                ("add", Some(i)) => {
-                    let i = self.resolve(i, UINT)?;
-                    let size = self.prog.size_of(elem).ok_or("unknown pointer element size")?;
-                    Ok(expr(loc, ty, EK::PtrAdd(Box::new(a), Box::new(i), size)))
-                }
-                _ => Err(format!("unsupported pointer method '{name}'")),
-            };
+            return self.pointer_method(a, elem, name, b);
         }
         if float(ty) {
             return self.float_method(a, name, b);
@@ -702,18 +695,24 @@ impl<'a> Parser<'_, 'a> {
                     if x.ty == INFER_FLOAT {
                         x = self.resolve(x, DOUBLE)?;
                     }
-                    if !(integer(to) || float(to))
-                        || !(integer(x.ty)
+                    let numeric = (integer(to) || float(to))
+                        && (integer(x.ty)
                             || float(x.ty)
-                            || ((x.ty == BOOL || self.prog.rust_enums.contains_key(&x.ty)) && integer(to)))
-                    {
+                            || ((x.ty == BOOL || self.prog.rust_enums.contains_key(&x.ty)) && integer(to)));
+                    if !numeric && !self.pointer_cast(x.ty, to) {
                         return Err("unsupported Rust cast".into());
                     }
                     cast(x, to)
                 }
                 "." => {
                     let name = c.next()?;
-                    if c.peek() == "(" {
+                    if name == "cast" && c.eat("::") {
+                        c.expect("<")?;
+                        let to = c.ty(self.prog, self.names, self.module)?;
+                        c.expect(">")?;
+                        c.group("(")?.done()?;
+                        self.cast_pointee(x, to)?
+                    } else if c.peek() == "(" {
                         self.method(x, name, c.group("(")?, nesting)?
                     } else {
                         self.field(x, name)?

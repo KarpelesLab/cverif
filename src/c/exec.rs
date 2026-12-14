@@ -7096,6 +7096,16 @@ impl<'a> CExec<'a> {
                     Some((base, size)) => Some((ctx.settle(base)?, size)),
                     None => None,
                 };
+                // Rust volatile operations may address a device register
+                // outside any allocation, including at address zero. Do
+                // not apply the ordinary C null-dereference rule to them.
+                if p.is_volatile(e.ty) && self.rust_body() {
+                    if ctx.region(a).is_some() {
+                        return self.unsupported("volatile Rust access to private storage", e);
+                    }
+                    typed_alignment(ctx, a, p.align_of(e.ty));
+                    return Ok((a, bounds));
+                }
                 // A pointer of unknown origin does not point into an object whose address the
                 // program never takes, nor partly into an object.
                 let holder = root_local(ptr).map(|l| (self.frames.last().map_or(0, |f| f.func), l));

@@ -17,6 +17,7 @@ mod modules;
 pub(crate) mod number;
 mod option;
 mod pattern;
+mod pointer;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;

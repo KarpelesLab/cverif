@@ -493,3 +493,87 @@ pub fn presence(a: &[u32], i: usize) -> u32 {
 pub fn no_item(a: &[u32; 3]) -> u32 {
     a.get(usize::MAX).copied().unwrap_or(37)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_read(p: *const u32, i:usize) -> u32 {
+    unsafe { p.add(i).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_write(p: *mut u32, val:u32) {
+    unsafe { p.write(val) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn signed_offset(p: *const u16, i:isize) -> u32 {
+    unsafe { p.offset(i).read() as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn backward(p: *const u32) -> u32 {
+    unsafe { p.sub(2).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn cast_read(p: *const u8) -> u32 {
+    unsafe { p.cast::<u32>().read_unaligned() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn cast_write(p: *mut u8, val:u32) {
+    unsafe { (p as *mut u32).write_unaligned(val) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn null_read(p: *const u32) -> u32 {
+    if p.is_null() { 41 } else { unsafe { p.read() } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn read_register(p: *const u32) -> u32 {
+    unsafe { p.read_volatile() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn write_register(p: *mut u32, v:u32) {
+    unsafe { p.write_volatile(v) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn read_twice(p: *const u32) -> u32 {
+    let a = unsafe { p.read_volatile() };
+    let b = unsafe { p.read_volatile() };
+    a ^ b
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn write_twice(p: *mut u16, v: u32) {
+    unsafe {
+        p.write_volatile(v as u16);
+        p.write_volatile((v >> 16) as u16);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn update_register(p: *mut u32) {
+    unsafe {
+        let v = p.read_volatile();
+        p.write_volatile(v ^ 1);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn fixed_read() -> u32 {
+    let p = 0x4000_1000usize as *const u32;
+    unsafe { p.read_volatile() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn byte_extract(p: *const u32) -> u32 {
+    unsafe { p.byte_add(3).cast::<u8>().read() as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_address(p: *const u32) -> usize {
+    p.addr()
+}

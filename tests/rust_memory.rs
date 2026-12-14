@@ -156,6 +156,21 @@ fn thumb_references_and_arrays() {
             "item_or_other",
             "presence",
             "no_item",
+            "raw_read",
+            "raw_write",
+            "signed_offset",
+            "backward",
+            "cast_read",
+            "cast_write",
+            "null_read",
+            "read_register",
+            "write_register",
+            "read_twice",
+            "write_twice",
+            "update_register",
+            "fixed_read",
+            "byte_extract",
+            "raw_address",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -190,7 +205,13 @@ fn thumb_references_and_arrays() {
             .replace("a[..2].copy_from_slice(&b[1..3])", "a[..2].copy_from_slice(&b[0..2])")
             .replace("a.get(i).copied().unwrap_or(7)", "a.get(i).copied().unwrap_or(6)")
             .replace("a.first_mut()", "a.last_mut()")
-            .replace("a.last().cloned()", "a.first().cloned()");
+            .replace("a.last().cloned()", "a.first().cloned()")
+            .replace("p.sub(2).read()", "p.sub(1).read()")
+            .replace(
+                "p.cast::<u32>().read_unaligned()",
+                "p.cast::<u16>().read_unaligned() as u32",
+            )
+            .replace("p.write_volatile(v ^ 1)", "p.write_volatile(v ^ 2)");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, &image, &Options::default());
         for name in [
@@ -206,6 +227,9 @@ fn thumb_references_and_arrays() {
             "get_word",
             "head_mut",
             "tail",
+            "backward",
+            "cast_read",
+            "update_register",
         ] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
@@ -344,4 +368,26 @@ fn absence_is_a_value_until_unwrapped() {
     // The load agrees on every nonempty slice. The empty case can still panic.
     let status = raw(panic, &[0x00, 0x68, 0x70, 0x47]);
     assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+}
+
+#[test]
+fn volatile_accesses_are_observable() {
+    let load = &[0, 0x68, 0x70, 0x47]; // ldr r0, [r0]; bx lr
+    let store = &[1, 0x60, 0x70, 0x47]; // str r1, [r0]; bx lr
+    let read = "#[no_mangle] unsafe fn f(p:*const u32)->u32 { p.read_volatile() }";
+    let write = "#[no_mangle] unsafe fn f(p:*mut u32,x:u32) { p.write_volatile(x); }";
+    assert_eq!(raw(read, load), Status::Proved);
+    assert_eq!(raw(write, store), Status::Proved);
+    let missing_read = read.replace("p.read_volatile()", "let _ = p.read_volatile(); p.read_volatile()");
+    let missing_write = write.replace("p.write_volatile(x)", "p.write_volatile(0); p.write_volatile(x)");
+    for status in [raw(&missing_read, load), raw(&missing_write, store)] {
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+    let order = read.replace("p.read_volatile()", "p.read_volatile() ^ p.read_volatile()");
+    assert!(matches!(raw(&order, load), Status::Unsupported(_)));
+    let local = "#[no_mangle] unsafe fn f(x:u32)->u32 { let p = &x as *const u32; p.read_volatile() }";
+    assert!(matches!(raw(local, &[0x70, 0x47]), Status::Unsupported(_)));
+    let zero = "#[no_mangle] unsafe fn f(x:u32) { let p = 0usize as *mut u32; p.write_volatile(x); }";
+    assert_eq!(raw(zero, &[0, 0x21, 0x08, 0x60, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(zero, &[0x70, 0x47]), Status::Mismatch(_)));
 }

@@ -60,6 +60,8 @@ fn check_order(prog: &Program, tree: &Stmt) -> Result<()> {
 
     fn effects(prog: &Program, borrowed: &HashSet<u32>, e: &Expr, reads: &mut bool, calls: &mut u32) {
         match &e.kind {
+            // Volatile operations have a prescribed order like calls.
+            EK::Deref(_) if prog.is_volatile(e.ty) => *calls += 1,
             EK::Deref(_) => *reads = true,
             EK::Load(lv) | EK::AssignOp(lv, ..) if local(lv).is_some_and(|i| borrowed.contains(&i)) => *reads = true,
             EK::Func(i) if !prog.funcs[*i as usize].name.starts_with("__builtin_") => *calls += 1,
