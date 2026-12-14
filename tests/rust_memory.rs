@@ -1130,6 +1130,13 @@ fn thumb_iterator_consumers() {
             ("skip_after_filter", "x != 107", "x != 108"),
             ("map_skip_take", "n << 9", "n << 10"),
             ("filtered_indices", "v != 111", "v != 110"),
+            ("stepped_map", "x ^ 114 }).step_by(2)", "x ^ 114 }).step_by(3)"),
+            ("stepped_filter", "x != 115", "x != 114"),
+            (
+                "stepped_indices",
+                "x + 116).enumerate().step_by(2)",
+                "x + 116).step_by(2).enumerate()",
+            ),
             (
                 "mapped_indices",
                 "rotate_left(13)).enumerate().rev()",
@@ -1441,4 +1448,37 @@ fn enumerate_counts_accepted_items_at_its_position_in_the_chain() {
     ] {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
     }
+}
+
+#[test]
+fn strides_count_only_items_that_reach_them() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n += 1; *n }
+        #[no_mangle] fn f()->usize {
+            let mut calls = 0usize;
+            let mut stride = 1usize;
+            let mut hits = 0usize;
+            let sum = [2usize, 3, 7, 8, 9].iter()
+                .filter(|&&x| { calls += 1; x != 7 })
+                .step_by(bump(&mut stride))
+                .map(|&x| { hits += 1; x })
+                .sum::<usize>();
+            sum + calls * 10 + hits + stride
+        }
+    "#;
+    // The filter sees all five values, the mapper sees 2 and 8.
+    let code = &[64, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let short = src.replace(".sum::<usize>()", ".take(1).sum::<usize>()");
+    assert_eq!(raw(&short, &[15, 0x20, 0x70, 0x47]), Status::Proved);
+    let stride_one = src.replace("1usize", "0usize");
+    assert_eq!(raw(&stride_one, &[77, 0x20, 0x70, 0x47]), Status::Proved);
+    let repeated = src.replace(".map(", ".step_by(usize::MAX).map(");
+    assert_eq!(raw(&repeated, &[55, 0x20, 0x70, 0x47]), Status::Proved);
+    let empty = src.replace(".step_by(bump(&mut stride))", ".take(0).step_by(0)");
+    assert!(matches!(raw(&empty, code), Status::Unsupported(_)));
+    let shadow = format!("trait T {{ fn step_by(self, n: usize); }} {src}");
+    assert!(matches!(raw(&shadow, code), Status::Unsupported(_)));
+    let reversed = src.replace(".map(", ".rev().map(");
+    assert!(matches!(raw(&reversed, code), Status::Unsupported(_)));
 }

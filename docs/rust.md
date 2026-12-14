@@ -452,8 +452,10 @@ requirements.
   closures. A rejected item skips all following callbacks. For example,
   `a.iter().filter(|&&x| x != 0).copied().sum::<u32>()` sums the nonzero
   words. Forward traversal also supports `take_while`, `skip_while`,
-  `map_while` and applying `take` or `skip` after a callback. An exhausted
-  `take` prevents any earlier callback from running again.
+  `map_while` and applying `take`, `skip` or `step_by` after a callback.
+  The verifier models `step_by` by pulling one item, then skipping
+  `step - 1` items before pulling each following item. Earlier callbacks
+  also run on skipped items. An exhausted `take` stops further pulls.
   A `for` loop can apply `enumerate` after those callbacks. A filter
   discards items before numbering, while a later `skip` preserves the
   numbers of the remaining items. Reversing an enumerated, mapped

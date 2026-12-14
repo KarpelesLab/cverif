@@ -316,3 +316,31 @@ pub fn reversed_indices(a: &[u32; 3]) -> u32 {
     }
     n
 }
+
+#[unsafe(no_mangle)]
+pub fn stepped_map(a: &[u32; 4]) -> u32 {
+    let mut calls = 0u32;
+    let mut n = 0u32;
+    for word in a.iter().map(|&x| { calls += 1; x ^ 114 }).step_by(2) {
+        n = n.rotate_left(3) ^ word;
+    }
+    n + calls
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_filter(a: &[u32; 3]) -> u32 {
+    let mut n = 0u32;
+    for &word in a.iter().filter(|&&x| x != 115).step_by(2) {
+        n += word;
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_indices(a: &[u32; 4]) -> u32 {
+    let mut n = 0u32;
+    for (i, word) in a.iter().map(|&x| x + 116).enumerate().step_by(2) {
+        n ^= word + (i as u32);
+    }
+    n
+}

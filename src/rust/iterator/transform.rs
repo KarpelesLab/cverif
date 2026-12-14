@@ -9,7 +9,9 @@ pub(super) enum Transform<'a> {
     MapWhile(closure::Closure<'a>),
     Predicate(Predicate, closure::Closure<'a>),
     Copy(bool),
-    Skip(Expr),
+    // A step_by starts with no skipped items. Each yielded item
+    // resets the counter to stride - 1.
+    Skip { remaining: Expr, repeat: Option<Expr> },
     Take(Expr),
     Advance(Expr),
 }
@@ -32,7 +34,7 @@ impl Transform<'_> {
     pub(super) fn forward_only(&self) -> bool {
         matches!(
             self,
-            Self::Skip(_)
+            Self::Skip { .. }
                 | Self::Take(_)
                 | Self::Advance(_)
                 | Self::MapWhile(_)
@@ -67,6 +69,7 @@ impl<'a> Parser<'_, 'a> {
                         | "skip_while"
                         | "take_while"
                         | "skip"
+                        | "step_by"
                         | "take"
                 )
             {
@@ -79,7 +82,7 @@ impl<'a> Parser<'_, 'a> {
             let name = suffix.ident()?;
             self.check_memory_method(name)?;
             let mut args = suffix.group("(")?;
-            if pair.is_some() && !matches!(name, "rev" | "take" | "skip") {
+            if pair.is_some() && !matches!(name, "rev" | "take" | "skip" | "step_by") {
                 return Err("unsupported iterator callback on a pair".into());
             }
             let stage = match name {
@@ -118,15 +121,26 @@ impl<'a> Parser<'_, 'a> {
                     };
                     Transform::Predicate(behavior, self.callback(args, setup)?)
                 }
-                "skip" | "take" => {
+                "skip" | "take" | "step_by" => {
                     let n = self.value(&mut args, Some(UINT))?;
                     args.eat(",");
                     args.done()?;
-                    let n = self.iter_binding(setup, "<remaining items>", n);
-                    if name == "skip" {
-                        Transform::Skip(n)
-                    } else {
-                        Transform::Take(n)
+                    let n = self.iter_binding(setup, "<iterator count>", n);
+                    match name {
+                        "step_by" => {
+                            self.nonzero(&n, setup)?;
+                            let zero = expr(n.loc, UINT, EK::Const(0));
+                            let one = expr(n.loc, UINT, EK::Const(1));
+                            Transform::Skip {
+                                remaining: self.iter_binding(setup, "<remaining items>", zero),
+                                repeat: Some(offset(n, BinOp::Sub, one)),
+                            }
+                        }
+                        "skip" => Transform::Skip {
+                            remaining: n,
+                            repeat: None,
+                        },
+                        _ => Transform::Take(n),
                     }
                 }
                 "rev" => {
@@ -237,10 +251,13 @@ impl<'a> Parser<'_, 'a> {
                     let next = offset(n.clone(), BinOp::Add, expr(loc, UINT, EK::Const(1)));
                     body.push(stmt(SK::Expr(assign(&n, next))));
                 }
-                Transform::Skip(n) => {
-                    let skip = self.binary("!=", n.clone(), expr(loc, UINT, EK::Const(0)))?;
-                    let next = stmt(SK::Block(vec![decrement(&n), stmt(SK::Continue)]));
+                Transform::Skip { remaining, repeat } => {
+                    let skip = self.binary("!=", remaining.clone(), expr(loc, UINT, EK::Const(0)))?;
+                    let next = stmt(SK::Block(vec![decrement(&remaining), stmt(SK::Continue)]));
                     body.push(stmt(SK::If(skip, Box::new(next), None)));
+                    if let Some(n) = repeat {
+                        body.push(stmt(SK::Expr(assign(&remaining, n))));
+                    }
                 }
             }
         }
