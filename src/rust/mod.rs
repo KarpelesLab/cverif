@@ -12,6 +12,7 @@ mod macros;
 mod memory;
 mod modules;
 pub(crate) mod number;
+mod option;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;

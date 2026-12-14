@@ -1,0 +1,115 @@
+//! Option-valued and overflowing integer methods. Evaluate each operand
+//! once, then compute both fields of the result from private locals.
+
+use super::expr::expr;
+use super::*;
+
+const INT_OPTION: &str = "<Rust integer Option>";
+
+/// A private logical record. This layout is never exposed through the
+/// ABI, borrowed, or used to read input memory.
+pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
+    let Type::Record(id) = *prog.types.get(ty as usize)? else {
+        return None;
+    };
+    let r = &prog.records[id as usize];
+    (r.name.as_deref() == Some(INT_OPTION)).then(|| r.fields[0].ty)
+}
+
+fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
+    if let Some(id) = prog
+        .records
+        .iter()
+        .position(|r| r.name.as_deref() == Some(INT_OPTION) && r.fields[0].ty == inner)
+    {
+        return Ok(prog.intern(Type::Record(id as u32)));
+    }
+    types::layout(
+        prog,
+        INT_OPTION.into(),
+        vec![("value".into(), inner), ("present".into(), BOOL)],
+    )
+}
+
+fn then(first: Expr, second: Expr) -> Expr {
+    expr(first.loc, second.ty, EK::Comma(Box::new(first), Box::new(second)))
+}
+
+impl<'a> Parser<'_, 'a> {
+    fn save(&mut self, name: &str, value: Expr) -> (Expr, Expr) {
+        let id = self.locals.len() as u32;
+        let (ty, loc) = (value.ty, value.loc);
+        self.locals.push(Local { name: name.into(), ty });
+        let local = expr(loc, ty, EK::Local(id));
+        (
+            expr(loc, ty, EK::Assign(Box::new(local.clone()), Box::new(value))),
+            expr(loc, ty, EK::Load(Box::new(local))),
+        )
+    }
+
+    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>) -> Result<Expr> {
+        let (ty, loc) = (a.ty, a.loc);
+        let (kind, op) = method.split_once('_').ok_or("expected an integer method")?;
+        let checked = kind == "checked";
+        let mut args = vec![a];
+        match (op, b) {
+            ("add" | "sub" | "mul" | "div" | "rem", Some(b)) => args.push(self.resolve(b, ty)?),
+            ("shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
+            ("neg", None) => {}
+            ("abs", None) if self.prog.is_signed(ty) => {}
+            _ => return Err(format!("unsupported Rust method '{method}'")),
+        }
+        let (saves, reads): (Vec<_>, Vec<_>) = args.into_iter().map(|x| self.save("<operand>", x)).unzip();
+        let (v, f) = if checked {
+            ("value", "present")
+        } else {
+            ("wrapped", "overflow")
+        };
+        let mut value = self.builtin(format!("__builtin_rust.{v}.{op}"), ty, reads.clone());
+        let flag = self.builtin(format!("__builtin_rust.{f}.{op}"), BOOL, reads);
+        // Compound initializers evaluate their items in source order.
+        for save in saves.into_iter().rev() {
+            value = then(save, value);
+        }
+        if !checked {
+            return self.tuple(loc, vec![value, flag]);
+        }
+        let width = self.prog.size_of(ty).unwrap();
+        let option = option_type(self.prog, ty)?;
+        Ok(self.aggregate(loc, option, vec![(0, value), (width, flag)]))
+    }
+
+    /// Save the receiver before reading both fields, even when the
+    /// receiver itself is a conditional or has side effects.
+    fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
+        let loc = x.loc;
+        let inner = payload(self.prog, x.ty).ok_or("expected an integer Option")?;
+        let (save, local) = self.save("<receiver>", x);
+        let EK::Load(place) = local.kind else { unreachable!() };
+        let read = |ty, offset| {
+            let member = expr(loc, ty, EK::Member(place.clone(), offset));
+            expr(loc, ty, EK::Load(Box::new(member)))
+        };
+        Ok((save, read(inner, 0), read(BOOL, self.prog.size_of(inner).unwrap())))
+    }
+
+    pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
+        let (save, value, flag) = self.unpack(x)?;
+        let (ty, loc) = (value.ty, value.loc);
+        let result = match (name, arg) {
+            ("is_some", None) => flag,
+            ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
+            ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ty, vec![value, flag]),
+            ("unwrap_or_default", arg @ None) | ("unwrap_or", arg @ Some(_)) => {
+                // Rust evaluates the default even for Some.
+                let fallback = match arg {
+                    Some(v) => self.resolve(v, ty)?,
+                    None => expr(loc, ty, EK::Const(0)),
+                };
+                self.builtin("__builtin_rust.unwrap_or".into(), ty, vec![value, flag, fallback])
+            }
+            _ => return Err(format!("unsupported Option method '{name}'")),
+        };
+        Ok(then(save, result))
+    }
+}

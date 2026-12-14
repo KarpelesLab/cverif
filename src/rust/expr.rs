@@ -39,7 +39,7 @@ fn decimal(loc: Loc, spelling: &str) -> Result<Expr> {
     Ok(expr(loc, ty, EK::Const(bits)))
 }
 
-fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
+pub(super) fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
 
@@ -166,7 +166,7 @@ impl<'a> Parser<'_, 'a> {
 
     // The shared executor returns an int for C comparisons and logical
     // operations. Narrow the result to Rust bool even in larger expressions.
-    fn boolean(loc: Loc, k: EK) -> Expr {
+    pub(super) fn boolean(loc: Loc, k: EK) -> Expr {
         cast(expr(loc, INT, k), BOOL)
     }
 
@@ -308,7 +308,7 @@ impl<'a> Parser<'_, 'a> {
 
     /// Use the executor's bit-vector primitives. Only these internal names
     /// are constructed here, never an arbitrary source method name.
-    fn builtin(&mut self, name: String, ret: TypeId, args: Vec<Expr>) -> Expr {
+    pub(super) fn builtin(&mut self, name: String, ret: TypeId, args: Vec<Expr>) -> Expr {
         let loc = args[0].loc;
         let params = args.iter().map(|x| x.ty).collect();
         let ft = FuncType {
@@ -369,8 +369,14 @@ impl<'a> Parser<'_, 'a> {
         if float(ty) {
             return self.float_method(a, name, b);
         }
+        if option::payload(self.prog, ty).is_some() {
+            return self.option_method(a, name, b);
+        }
         if !integer(ty) {
             return Err("expected a numeric method receiver".into());
+        }
+        if name.starts_with("checked_") || name.starts_with("overflowing_") {
+            return self.paired(a, name, b);
         }
         let w = self.prog.bits(ty);
         let unsigned = match w {
@@ -411,6 +417,11 @@ impl<'a> Parser<'_, 'a> {
             ("wrapping_add", Some(b)) => self.arithmetic_mode(BinOp::Add, a, b, true),
             ("wrapping_sub", Some(b)) => self.arithmetic_mode(BinOp::Sub, a, b, true),
             ("wrapping_mul", Some(b)) => self.arithmetic_mode(BinOp::Mul, a, b, true),
+            ("wrapping_div" | "wrapping_rem", Some(b)) => {
+                let b = self.resolve(b, ty)?;
+                let op = &name["wrapping_".len()..];
+                Ok(self.builtin(format!("__builtin_rust.wrapped.{op}"), ty, vec![a, b]))
+            }
             ("wrapping_neg", None) => Ok(expr(loc, ty, EK::Neg(Box::new(a)))),
             ("wrapping_shl" | "wrapping_shr", Some(b)) => {
                 let b = self.resolve(b, UINT)?;

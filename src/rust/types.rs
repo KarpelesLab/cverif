@@ -108,7 +108,7 @@ pub(super) fn tuple_type(prog: &mut Program, types: Vec<TypeId>) -> Result<TypeI
     Ok(ty)
 }
 
-fn layout(prog: &mut Program, name: String, members: Vec<(String, TypeId)>) -> Result<TypeId> {
+pub(super) fn layout(prog: &mut Program, name: String, members: Vec<(String, TypeId)>) -> Result<TypeId> {
     let (mut size, mut alignment) = (0u32, 1u32);
     let mut fields = Vec::new();
     for (name, ty) in members {
@@ -268,7 +268,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(loc, ty, items))
     }
 
-    fn aggregate(&mut self, loc: Loc, ty: TypeId, items: Vec<(u32, Expr)>) -> Expr {
+    pub(super) fn aggregate(&mut self, loc: Loc, ty: TypeId, items: Vec<(u32, Expr)>) -> Expr {
         // Preserve Rust's evaluation order even with fields out of layout order.
         let var = self.locals.len() as u32;
         self.locals.push(Local {

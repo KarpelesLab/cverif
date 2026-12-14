@@ -280,3 +280,79 @@ fn panic_paths_are_never_discarded() {
         }
     }
 }
+
+#[test]
+fn rustc_checked_and_overflowing_methods() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn checked(x:u32,y:u32) -> u32 { x.checked_add(y).unwrap_or(3) }
+        #[unsafe(no_mangle)] pub extern "C" fn minus(x:i32,y:i32) -> bool { x.checked_sub(y).is_none() }
+        #[unsafe(no_mangle)] pub extern "C" fn signed(x:i8,y:i8) -> i8 { x.checked_mul(y).unwrap_or_default() }
+        #[unsafe(no_mangle)] pub extern "C" fn left(x:u32,y:u32) -> u32 { x.checked_shl(y).unwrap_or(1) }
+        #[unsafe(no_mangle)] pub extern "C" fn right(x:i32,y:u32) -> i32 { x.checked_shr(y).unwrap_or(-1) }
+        #[unsafe(no_mangle)] pub extern "C" fn div(x:u32,y:u32) -> u32 { x.checked_div(y).unwrap_or(79) }
+        #[unsafe(no_mangle)] pub extern "C" fn rem(x:i32,y:i32) -> i32 { x.checked_rem(y).unwrap_or(19) }
+        #[unsafe(no_mangle)] pub extern "C" fn unsigned(x:u32) -> bool { x.checked_neg().is_some() }
+        #[unsafe(no_mangle)] pub extern "C" fn absolute(x:i32) -> i32 { x.checked_abs().unwrap_or(27) }
+        #[unsafe(no_mangle)] pub extern "C" fn overflow(x:i32,y:i32) -> bool { x.overflowing_add(y).1 }
+        #[unsafe(no_mangle)] pub extern "C" fn narrow(x:u8,y:u8) -> u8 { x.overflowing_mul(y).0 }
+        #[unsafe(no_mangle)] pub extern "C" fn shift(x:i32,y:u32) -> i32 { let (v, bad) = x.overflowing_shr(y); if bad { 6 } else { v } }
+        #[unsafe(no_mangle)] pub extern "C" fn tuple(x:i32) -> i32 { let p = x.overflowing_neg(); if p.1 { -1 } else { p.0 } }
+        #[unsafe(no_mangle)] pub extern "C" fn option(x:u32,y:u32) -> u32 { let v = x.checked_add(y); if v.is_some() { v.unwrap() } else { 33 } }
+        #[unsafe(no_mangle)] pub extern "C" fn wrap(x:i32) -> i32 { x.wrapping_div(-1) }
+        #[unsafe(no_mangle)] pub extern "C" fn report(x:i32) -> bool { x.overflowing_div(-1).1 }
+        #[unsafe(no_mangle)] pub extern "C" fn reportrem(x:i32) -> i32 { x.overflowing_rem(-1).0 }
+        #[unsafe(no_mangle)] pub extern "C" fn abs_overflow(x:i32) -> bool { x.overflowing_abs().1 }
+        fn bump(x: &mut u32) -> u32 { *x = (*x).wrapping_add(1); *x }
+        #[unsafe(no_mangle)] pub extern "C" fn once(mut x:u32) -> u32 { let (a,b) = bump(&mut x).overflowing_add(1); if b { 0 } else { a ^ x } }
+        #[unsafe(no_mangle)] pub extern "C" fn checked_once(mut x:u32) -> u32 { let v = 1u32.checked_sub(bump(&mut x)); v.unwrap_or(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn eager(mut x:u32) -> u32 { let y = 5u32.checked_add(0).unwrap_or(bump(&mut x)); x ^ y }
+    "#;
+    let Some(image) = compile("pairs", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let wrong = checked(&image, &src.replace(".unwrap_or(3)", ".unwrap_or(0)"));
+    let case = wrong.funcs.iter().find(|f| f.name == "checked").unwrap();
+    assert!(matches!(case.status, Status::Mismatch(_)), "{case:?}");
+}
+
+#[test]
+fn methods_preserve_panic_paths_and_none() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for body in [
+        "x.checked_add(y).unwrap()",
+        "x.checked_div(y).unwrap()",
+        "x.overflowing_div(y).0",
+        "x.overflowing_rem(y).1 as u32",
+        "x.wrapping_div(y)",
+        "x.wrapping_rem(y)",
+        // unwrap_or eagerly evaluates the fallback even for Some.
+        "x.checked_add(0).unwrap_or(1 / y)",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:u32,y:u32) -> u32 {{ {body} }}"#);
+        let r = check(&identity, &src);
+        assert!(
+            matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("panic")),
+            "{body}: {:?}",
+            r.funcs[0]
+        );
+    }
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for method in [
+        "x.checked_div(0)",
+        "x.checked_rem(0)",
+        "x.checked_shl(32)",
+        "x.checked_neg()",
+        "x.checked_abs()",
+        "x.checked_div(-1)",
+        "x.checked_rem(-1)",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:i32) -> bool {{ {method}.is_none() }}"#);
+        let r = check(&zero, &src);
+        assert!(
+            matches!(&r.funcs[0].status, Status::Mismatch(_)),
+            "{method}: {:?}",
+            r.funcs[0]
+        );
+    }
+}

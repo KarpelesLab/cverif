@@ -150,7 +150,43 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
 /// and signedness are those of the Rust expression, without C promotions.
 pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
     let &(x, signed) = args.first()?;
+    let w = tm.width(x);
     let r = match op {
+        "shl" | "shr" => {
+            let count = args.get(1)?.0;
+            let width = tm.konst(32, u64::from(w));
+            let ok = tm.ult(count, width);
+            let mask = tm.konst(32, u64::from(w - 1));
+            let amount = tm.and(count, mask);
+            let amount = tm.resize(amount, w, false);
+            let value = match (op, signed) {
+                ("shl", _) => tm.shl(x, amount),
+                (_, true) => tm.ashr(x, amount),
+                (_, false) => tm.lshr(x, amount),
+            };
+            return Some((value, ok));
+        }
+        "div" | "rem" => {
+            let y = args.get(1)?.0;
+            let mut ok = tm.nonzero(y);
+            if signed {
+                let min = tm.konst(w, 1 << (w - 1));
+                let neg_one = tm.konst(w, mask(w));
+                let (a, b) = (tm.ne(x, min), tm.ne(y, neg_one));
+                let fits = tm.or(a, b);
+                ok = tm.and(ok, fits);
+            }
+            // These are total bit-vector operations. checked_* returns
+            // None on a zero divisor. overflowing_* still panics and the
+            // executor checks that case before evaluating the result.
+            let value = match (op, signed) {
+                ("div", true) => tm.sdiv(x, y),
+                ("div", false) => tm.udiv(x, y),
+                (_, true) => tm.srem(x, y),
+                (_, false) => tm.urem(x, y),
+            };
+            return Some((value, ok));
+        }
         "add" | "sub" => sum(tm, x, args.get(1)?.0, signed, op == "sub"),
         "mul" => multiply(tm, x, args.get(1)?.0, signed),
         "neg" | "abs" => {
@@ -238,7 +274,23 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
     let zero = tm.konst(w, 0);
+    if let Some((field, op)) = name.split_once('.') {
+        let (value, valid) = checked(tm, op, args)?;
+        return Some(match field {
+            "value" | "wrapped" => value,
+            "present" => tm.zext(valid, 8),
+            "overflow" => {
+                let overflow = tm.not(valid);
+                tm.zext(overflow, 8)
+            }
+            _ => return None,
+        });
+    }
     Some(match name {
+        "unwrap_or" => {
+            let present = tm.nonzero(args.get(1)?.0);
+            tm.ite(present, x, args.get(2)?.0)
+        }
         "leading_ones" | "leading_zeros" | "trailing_ones" | "trailing_zeros" | "count_zeros" => count(tm, name, x),
         "reverse_bits" => reverse_bits(tm, x),
         "from_bits" | "to_bits" => x,

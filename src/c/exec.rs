@@ -4316,6 +4316,15 @@ pub(crate) const DIV_WIDE: u8 = 4;
 pub(crate) const DIV_WIDE_UNSIGNED: u8 = 8;
 pub(crate) const DIV_WIDE_SIGNED: u8 = 16;
 
+fn division_kind(w: u8, signed: bool) -> u8 {
+    match (w > 32, signed) {
+        (true, true) => DIV_WIDE | DIV_WIDE_SIGNED,
+        (true, false) => DIV_WIDE | DIV_WIDE_UNSIGNED,
+        (false, true) => DIV_SIGNED,
+        (false, false) => DIV_UNSIGNED,
+    }
+}
+
 #[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
@@ -8548,12 +8557,7 @@ impl<'a> CExec<'a> {
                 r
             }
             BinOp::Div | BinOp::Rem => {
-                self.divides |= match (w > 32, signed) {
-                    (true, true) => DIV_WIDE | DIV_WIDE_SIGNED,
-                    (true, false) => DIV_WIDE | DIV_WIDE_UNSIGNED,
-                    (false, true) => DIV_SIGNED,
-                    (false, false) => DIV_UNSIGNED,
-                };
+                self.divides |= division_kind(w, signed);
                 let z = tm.konst(w, 0);
                 let nz = tm.ne(b, z);
                 // Rust's / and % may panic even in a build without
@@ -9100,6 +9104,22 @@ impl<'a> CExec<'a> {
                         )));
                     }
                     return Ok(value);
+                }
+                if method == "unwrap" && vals.len() == 2 {
+                    let present = ctx.tm.nonzero(vals[1].0);
+                    if !ctx.implied(present) {
+                        return Err(Stop::Unsupported("Rust Option::unwrap may panic".into()));
+                    }
+                    return Ok(vals[0].0);
+                }
+                if matches!(method, "value.div" | "value.rem" | "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
+                    self.divides |= division_kind(ctx.tm.width(vals[0].0), vals[0].1);
+                }
+                if matches!(method, "wrapped.div" | "wrapped.rem") && vals.len() == 2 {
+                    let nz = ctx.tm.nonzero(vals[1].0);
+                    if !ctx.implied(nz) {
+                        return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
+                    }
                 }
                 if let Some(v) = crate::rust::number::eval(&mut ctx.tm, method, &vals) {
                     return Ok(v);
