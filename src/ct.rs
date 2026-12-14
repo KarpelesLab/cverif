@@ -1468,7 +1468,7 @@ impl Spec {
             // caller. The value consists only of the words above, including
             // when a large argument arrives indirectly through that address.
             let ty = f.ty.params.get(i).copied().unwrap_or(0);
-            if !crate::rust::native_copy(prog, fid, ty) {
+            if !crate::rust::native_copy(prog, fid, ty) && !prog.rust_transparent.contains_key(&ty) {
                 for l in sym_leaves(ctx, a) {
                     c.names.entry(l).or_insert_with(|| name.clone());
                     leaves.push(l);

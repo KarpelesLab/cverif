@@ -1864,3 +1864,136 @@ fn rust_struct_padding_is_unspecified_on_input_and_ignored_on_return() {
         assert!(matches!(flip(1), Status::Mismatch(_)));
     }
 }
+
+#[test]
+fn rustc_transparent_integer_wrappers() {
+    let src = r#"#![no_std]
+        #[repr(transparent)] pub struct Byte(pub u8);
+        #[repr(transparent)] pub struct Signed(pub i8);
+        #[repr(transparent)] pub struct Half(pub u16);
+        #[repr(transparent)] pub struct Small(pub i16);
+        #[repr(transparent)] pub struct Count(pub i32);
+        #[repr(transparent)] pub struct Wide(pub u64);
+        #[repr(transparent)] pub struct Huge { pub x: i64 }
+        #[unsafe(no_mangle)] pub fn b(v:Byte)->Byte{Byte(v.0.wrapping_add(1))}
+        #[unsafe(no_mangle)] pub fn s(v:Signed)->Signed{Signed(v.0^5)}
+        #[unsafe(no_mangle)] pub fn h(v:Half)->Half{Half(v.0.rotate_right(8))}
+        #[unsafe(no_mangle)] pub fn m(v:Small)->Small{Small(v.0.wrapping_neg())}
+        #[unsafe(no_mangle)] pub fn w(v:Count)->Count{Count(v.0.wrapping_mul(3))}
+        #[unsafe(no_mangle)] pub fn x(v:Wide)->Wide{Wide(v.0.swap_bytes())}
+        #[unsafe(no_mangle)] pub fn g(v:Huge)->Huge{Huge{x:v.x.wrapping_add(1)}}
+        #[unsafe(no_mangle)] pub fn u(v:Small)->i64{v.0 as i64}
+        #[unsafe(no_mangle)] pub fn q(v:Byte)->u32{v.0 as u32}
+        #[unsafe(no_mangle)] pub fn wide(a:Byte,v:Wide,b:Small)->Wide{Wide(v.0^(a.0 as u64)^(b.0 as u64))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_b(v:Byte)->Byte{Byte(v.0.wrapping_add(1))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_s(v:Signed)->Signed{Signed(v.0^5)}
+        #[unsafe(no_mangle)] pub extern "C" fn c_h(v:Half)->Half{Half(v.0.rotate_right(8))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_m(v:Small)->Small{Small(v.0.wrapping_neg())}
+        #[unsafe(no_mangle)] pub extern "C" fn c_w(v:Count)->Count{Count(v.0.wrapping_mul(3))}
+        #[unsafe(no_mangle)] pub extern "C" fn c_x(v:Wide)->Wide{Wide(v.0.swap_bytes())}
+        #[unsafe(no_mangle)] pub extern "C" fn c_g(v:Huge)->Huge{Huge{x:v.x.wrapping_add(1)}}
+        #[unsafe(no_mangle)] pub extern "C" fn c_u(v:Small)->i64{v.0 as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn c_q(v:Byte)->u32{v.0 as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn c_wide(a:Byte,v:Wide,b:Small)->Wide{Wide(v.0^(a.0 as u64)^(b.0 as u64))}
+        #[repr(C)] pub struct Packet(pub u64);
+        #[unsafe(no_mangle)] pub fn from_packet(v:Packet,w:Wide)->Wide{Wide(v.0^w.0)}
+        #[unsafe(no_mangle)] pub fn to_packet(v:Packet,w:Wide)->Packet{Packet(v.0^w.0)}
+        #[unsafe(no_mangle)] pub fn store(v:Wide,a:Byte,p:&mut Byte)->Wide{p.0=a.0; Wide(v.0^(a.0 as u64))}
+        #[unsafe(no_mangle)] pub fn floats(x:f32,b:Byte,w:Wide)->Wide{Wide((x.to_bits() as u64)^(b.0 as u64)^w.0)}
+        #[unsafe(no_mangle)] pub fn leak(v:Byte,p:&[u8;4])->u8{p[(v.0&3) as usize]}
+        #[inline(always)] fn increment(v:Byte)->Byte{Byte(v.0.wrapping_add(2))}
+        #[unsafe(no_mangle)] pub fn caller(x:u8)->u8{let y=increment(Byte(x));y.0}
+        #[repr(transparent)] pub struct Boxed<T>(pub T);
+        #[unsafe(no_mangle)] pub fn box_int(v:Boxed<u64>)->Boxed<u64>{Boxed::<u64>(v.0.wrapping_sub(5))}
+        #[unsafe(no_mangle)] pub fn use_bool(v:Byte,flip:bool)->Byte{if flip{Byte(v.0^8)}else{v}}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("transparent", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            assert!(f.assumes.iter().any(|a| a.contains("repr(transparent)")), "{f:?}");
+            let indirect = f.assumes.iter().any(|a| a.contains("native integer aggregates"));
+            assert_eq!(
+                indirect,
+                matches!(f.name.as_str(), "from_packet" | "to_packet"),
+                "{f:?}"
+            );
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("b", "v.0.wrapping_add(1)", "v.0.wrapping_add(2)"),
+            ("s", "v.0^5", "v.0^6"),
+            ("w", "v.0.wrapping_mul(3)", "v.0.wrapping_mul(2)"),
+            ("x", "v.0.swap_bytes()", "v.0"),
+            ("g", "v.x.wrapping_add(1)", "v.x.wrapping_add(0x100000001)"),
+            ("u", "v.0 as i64", "v.0 as u16 as i64"),
+            ("wide", "b.0 as u64", "b.0 as u16 as u64"),
+            ("c_wide", "a.0 as u64", "a.0 as i8 as u64"),
+            ("c_m", "v.0.wrapping_neg()", "v.0"),
+            ("c_h", "v.0.rotate_right(8)", "v.0.rotate_right(7)"),
+            ("c_g", "v.x.wrapping_add(1)", "v.x.wrapping_add(0x100000001)"),
+            ("from_packet", "v.0^w.0", "v.0^v.0"),
+            ("to_packet", "v.0^w.0", "w.0^w.0"),
+            ("store", "p.0=a.0", "p.0=a.0^1"),
+            ("caller", "v.0.wrapping_add(2)", "v.0.wrapping_add(3)"),
+            ("box_int", "v.0.wrapping_sub(5)", "v.0.wrapping_sub(4)"),
+        ] {
+            let p = cverif::rust::parse_text("transparent.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+        let p = cverif::rust::parse_text("transparent.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["leak", "c_q", "x"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["v".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if f.name == "leak" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_integers_inherit_the_fields_extension_rules() {
+    // bx lr leaves all of r0 untouched. A native caller can supply
+    // arbitrary upper bits, and a C caller expects an extended result.
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |ty: &str, abi: &str, body: &str| {
+        let src = format!("#[repr(transparent)] struct T({ty}); #[no_mangle] {abi} fn f{body}");
+        check(&image, &src).funcs.remove(0).status
+    };
+    for ty in ["u8", "i8", "u16", "i16"] {
+        let input = "(v:T)->u32{v.0 as u32}";
+        let output = format!("(v:u32)->T{{T(v as {ty})}}");
+        assert!(matches!(run(ty, "", input), Status::Mismatch(_)));
+        assert_eq!(run(ty, "extern \"C\"", input), Status::Proved);
+        assert_eq!(run(ty, "", &output), Status::Proved);
+        assert!(matches!(run(ty, "extern \"C\"", &output), Status::Mismatch(_)));
+    }
+    for abi in ["", "extern \"C\""] {
+        assert_eq!(run("u64", abi, "(x:u64)->T{T(x)}"), Status::Proved);
+        assert!(matches!(
+            run("u64", abi, "(x:u64)->T{T(x^0x100000000)}"),
+            Status::Mismatch(_)
+        ));
+        for outside in ["f32", "bool", "char", "[u8;4]", "*const u8"] {
+            assert!(matches!(run(outside, abi, "(x:T)->T{x}"), Status::Unsupported(_)));
+        }
+        let nested = format!(
+            "#[repr(transparent)] struct Inner(u32); #[repr(transparent)] struct Outer(Inner); #[no_mangle] {abi} fn f(x:Outer)->Outer{{x}}"
+        );
+        assert!(matches!(check(&image, &nested).funcs[0].status, Status::Unsupported(_)));
+    }
+}

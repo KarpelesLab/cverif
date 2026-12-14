@@ -842,7 +842,9 @@ pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine,
     // returns, see `ct::Checker::return_written`.)
     ct.return_written(ctx);
     let Some(v) = ret else { return };
-    let got = if job.result_unused || matches!(p.ty(f.ty.ret), Type::Record(_)) {
+    let got = if job.result_unused
+        || (matches!(p.ty(f.ty.ret), Type::Record(_)) && !p.rust_transparent.contains_key(&f.ty.ret))
+    {
         None
     } else if job.hard && p.is_float(f.ty.ret) {
         Some(if ctx.tm.width(v) == 64 {

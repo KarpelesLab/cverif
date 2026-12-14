@@ -15,7 +15,6 @@ pub(super) struct Types {
     // must never be exposed to code outside that function.
     local_only: HashSet<TypeId>,
     structs: HashSet<TypeId>,
-    transparent: HashSet<TypeId>,
     pub wide: [TypeId; 2],
     pub ordering: TypeId,
 }
@@ -25,24 +24,11 @@ impl Types {
         if repr.is_none() {
             self.local_only.insert(ty);
         }
-        if repr == Some("transparent") {
-            self.transparent.insert(ty);
-        }
         self.structs.insert(ty);
     }
 
     pub fn is_struct(&self, ty: TypeId) -> bool {
         self.structs.contains(&ty)
-    }
-
-    pub fn require_abi(&self, ty: TypeId) -> Result<()> {
-        self.require_layout(ty)?;
-        // A transparent wrapper follows its field's ABI. Passing the
-        // wrapper as a C record could change register extension or sret.
-        if self.transparent.contains(&ty) {
-            return Err("transparent Rust wrapper passed by value".into());
-        }
-        Ok(())
     }
 
     pub fn wide_type(&self, name: &str) -> Option<TypeId> {
@@ -114,7 +100,12 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
     if fields.is_empty() || decl.export.repr == Some("transparent") && fields.len() != 1 {
         return Err("unsupported Rust record layout".into());
     }
-    layout(prog, format!("Rust::{path}"), fields)
+    let first = fields[0].1;
+    let ty = layout(prog, format!("Rust::{path}"), fields)?;
+    if decl.export.repr == Some("transparent") {
+        prog.rust_transparent.insert(ty, first);
+    }
+    Ok(ty)
 }
 
 const TUPLE: &str = "<Rust tuple>";

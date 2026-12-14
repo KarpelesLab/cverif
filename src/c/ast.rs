@@ -835,6 +835,9 @@ pub struct Program {
     pub(crate) rust_tuples: HashMap<Vec<TypeId>, TypeId>,
     /// Success and error types of Rust Result values.
     pub(crate) rust_results: std::collections::BTreeMap<TypeId, (TypeId, TypeId)>,
+    /// The single field of each Rust repr(transparent) wrapper. Its ABI
+    /// follows that field even where a one-field C record would differ.
+    pub(crate) rust_transparent: std::collections::BTreeMap<TypeId, TypeId>,
     /// Valid discriminants for integer-representation Rust enums.
     pub(crate) rust_enums: std::collections::BTreeMap<TypeId, Vec<u64>>,
     /// Source static definitions for which the initial value could not be read.

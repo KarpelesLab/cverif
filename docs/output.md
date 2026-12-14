@@ -298,6 +298,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust char values are Unicode scalar values` | [Rust characters](rust.md#semantics-and-limits) |
 | `Rust str values do not start with a UTF-8 continuation byte` | [Rust string boundaries](rust.md#semantics-and-limits) |
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |
+| `Rust repr(transparent) integer wrappers use the ABI of their field` | [Rust transparent structs](rust.md#function-names-and-calling-conventions) |
 | `Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field` | [Rust integer pairs](rust.md#function-names-and-calling-conventions) |
 | `Rust trait references use data and vtable words, with methods in declaration order after three header words` | [Rust trait objects](rust.md#function-names-and-calling-conventions) |
 | `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |

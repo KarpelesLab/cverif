@@ -71,7 +71,10 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
     let Type::Record(id) = *p.ty(ty) else { return false };
     let rec = &p.records[id as usize];
     let fields = &rec.fields;
-    if matches!(fields.len(), 0 | 2) || !fields.iter().all(|f| expr::integer(f.ty)) {
+    if p.rust_transparent.contains_key(&ty)
+        || matches!(fields.len(), 0 | 2)
+        || !fields.iter().all(|f| expr::integer(f.ty))
+    {
         return false;
     }
     if types::is_tuple(p, ty) {

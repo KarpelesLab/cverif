@@ -346,8 +346,14 @@ access, `sym` and `clobber_abi` remain unsupported.
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
-  Passing a struct by value requires `repr(C)`. Under the native ABI,
-  the integer pair convention above applies to two fields. Structs with
+  A transparent wrapper with one integer field of 8 to 64 bits uses
+  that field's calling convention, including extension of narrow values
+  under the C ABI. For example, a transparent wrapper around `u64`
+  returns in `r0` and `r1`. Opaque calls with transparent wrappers,
+  nested wrappers and other transparent field types remain unsupported
+  by value.
+- For `repr(C)` structs passed by value under the native ABI, the
+  integer pair convention above applies to two fields. Structs with
   one or at least three integer fields use the same storage convention
   as native arrays, with the struct's own size and alignment. Returns
   compare every field and ignore padding. Native tuples of at least three

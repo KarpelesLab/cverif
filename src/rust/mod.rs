@@ -62,6 +62,7 @@ pub(crate) struct Assumptions {
     pub pair_abi: bool,
     pub unit_tag_abi: bool,
     pub integer_pair_abi: bool,
+    pub transparent_abi: bool,
     pub object_abi: bool,
     pub atomic_access: bool,
     pub wide_abi: bool,
@@ -457,7 +458,13 @@ fn signature(
         if names.destructors.contains_key(&ty) {
             return Err("Rust Drop type passed by value".into());
         }
-        names.types.require_abi(ty)?;
+        names.types.require_layout(ty)?;
+        if let Some(&field) = prog.rust_transparent.get(&ty) {
+            if !expr::integer(field) {
+                return Err("unsupported transparent Rust wrapper field".into());
+            }
+            continue;
+        }
         if !c_abi
             && names.types.is_struct(ty)
             && tagged::integer_fields(prog, ty).is_none()
@@ -643,6 +650,15 @@ fn imports<'a>(
         }
         if f.ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()) {
             // There is no portable C declaration of a Rust fat pointer.
+            continue;
+        }
+        if f.ty
+            .params
+            .iter()
+            .chain([&f.ty.ret])
+            .any(|t| prog.rust_transparent.contains_key(t))
+        {
+            // The opaque call model would treat the wrapper as a C record.
             continue;
         }
         let ty = f.ty.clone();
@@ -879,6 +895,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
 
 fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, method: bool) {
     let ty = &prog.funcs[id as usize].ty;
+    let scalar = |t: &TypeId| *prog.rust_transparent.get(t).unwrap_or(t);
     let arrays = ty
         .params
         .iter()
@@ -899,7 +916,18 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .iter()
                     .chain([&ty.ret])
                     .any(|&t| tagged::integer_fields(prog, t).is_some()),
-            wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
+            transparent_abi: ty
+                .params
+                .iter()
+                .chain([&ty.ret])
+                .any(|t| prog.rust_transparent.contains_key(t)),
+            wide_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .map(scalar)
+                    .any(|t| matches!(t, LLONG | ULLONG)),
             float_minmax: false,
             float_signum: false,
             float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| prog.is_float(t)),
@@ -912,7 +940,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                     .params
                     .iter()
                     .chain([&ty.ret])
-                    .any(|&t| t != BOOL && prog.bits(t) < 32),
+                    .map(scalar)
+                    .any(|t| t != BOOL && prog.bits(t) < 32),
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,

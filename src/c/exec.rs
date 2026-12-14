@@ -8956,6 +8956,7 @@ impl<'a> CExec<'a> {
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
                 || a.integer_pair_abi
+                || a.transparent_abi
                 || a.pair_abi
                 || a.unit_tag_abi
                 || a.native_array_abi
@@ -8965,7 +8966,7 @@ impl<'a> CExec<'a> {
             .last()
             .is_some_and(|caller| !p.rust.contains_key(&caller.func))
         {
-            return self.unsupported("C call with an incompatible native Rust ABI", e);
+            return self.unsupported("C call with an unsupported Rust calling convention", e);
         }
         let void = ctx.tm.konst(32, 0);
         if let Some((g, model)) = self.machine_model.clone()
@@ -9114,6 +9115,9 @@ impl<'a> CExec<'a> {
             })
         {
             return self.unsupported("out-of-line native Rust indirect or floating aggregate call", e);
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.transparent_abi) {
+            return self.unsupported("out-of-line Rust transparent wrapper call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.unit_tag_abi) {
             return self.unsupported("out-of-line Rust unit variant call", e);
@@ -12013,6 +12017,7 @@ impl<'a> CExec<'a> {
             ctx.rust.pair_abi |= a.pair_abi;
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;
             ctx.rust.integer_pair_abi |= a.integer_pair_abi;
+            ctx.rust.transparent_abi |= a.transparent_abi;
             ctx.rust.object_abi |= a.object_abi;
             ctx.rust.atomic_access |= a.atomic_access;
             ctx.rust.wide_abi |= a.wide_abi;

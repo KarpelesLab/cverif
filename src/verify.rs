@@ -8269,8 +8269,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctx.ub_release(k, m.vol_pos) {
                     return Err(Stop::Undefined);
                 }
+                // A transparent wrapper is a record in the source, but
+                // returns exactly as the scalar stored at offset zero.
+                let ret_ty = if let Some(&field) = p.rust_transparent.get(&f.ty.ret) {
+                    ret = ret.map(|addr| cx.read_bytes(ctx, addr, p.bits(field) / 8));
+                    field
+                } else {
+                    f.ty.ret
+                };
                 if let Some(v) = ret
-                    && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, f.ty.ret)
+                    && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, ret_ty)
                 {
                     for (i, field) in fields.iter().enumerate() {
                         let addr = ctx.tm.add_const(v, u64::from(field.offset));
@@ -8280,13 +8288,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
-                    && crate::rust::tagged::tag_only(p, f.ty.ret)
+                    && crate::rust::tagged::tag_only(p, ret_ty)
                 {
                     let tag = cx.read_bytes(ctx, v, 1);
                     let tag = ctx.tm.zext(tag, 32);
                     prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
                 } else if let Some(v) = ret
-                    && crate::rust::tagged::pair(p, f.ty.ret)
+                    && crate::rust::tagged::pair(p, ret_ty)
                 {
                     let tag_addr = ctx.tm.add_const(v, 4);
                     let tag = cx.read_bytes(ctx, tag_addr, 1);
@@ -8295,20 +8303,20 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // On a unit or None path the payload word is unspecified.
                     let value = cx.read_bytes(ctx, v, 4);
                     let present = ctx.tm.nonzero(tag);
-                    let got = match p.rust_results.get(&f.ty.ret) {
+                    let got = match p.rust_results.get(&ret_ty) {
                         Some((_, crate::c::ast::VOID)) => ctx.tm.ite(present, value, m.regs[1]),
                         None | Some((crate::c::ast::VOID, _)) => ctx.tm.ite(present, m.regs[1], value),
                         Some(_) => m.regs[1],
                     };
                     prove_eq(ctx, value, got, "Rust return payload")?;
                 } else if let Some(v) = ret
-                    && matches!(p.ty(f.ty.ret), Type::Record(_))
+                    && matches!(p.ty(ret_ty), Type::Record(_))
                 {
                     // `v` is the address of the C-side result.  Compare the bits that hold values
                     // (padding is unspecified) with r0, or with the memory the caller provided.
-                    let size = p.size_of(f.ty.ret).unwrap_or(0);
-                    let mask = p.value_mask(f.ty.ret);
-                    let native_layout = crate::rust::native_result_layout(p, job.fid, f.ty.ret);
+                    let size = p.size_of(ret_ty).unwrap_or(0);
+                    let mask = p.value_mask(ret_ty);
+                    let native_layout = crate::rust::native_result_layout(p, job.fid, ret_ty);
                     let mut off = 0;
                     while off < size {
                         let mut n = (size - off).min(4);
@@ -8335,7 +8343,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             // A homogeneous floating-point aggregate comes back in s0-s3 / d0-d3.
                             None if job.hard
                                 && !native_layout
-                                && crate::hardfp::hfa(p, f.ty.ret).is_ok_and(|h| h.is_some()) =>
+                                && crate::hardfp::hfa(p, ret_ty).is_ok_and(|h| h.is_some()) =>
                             {
                                 ctx.tm.trunc(m.fregs[(off / 4) as usize], n as u8 * 8)
                             }
@@ -8348,7 +8356,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             want,
                             got,
                             &format!("bytes {off}..{} of the returned structure", off + n),
-                            n == 4 && float_member_at(p, f.ty.ret, off),
+                            n == 4 && float_member_at(p, ret_ty, off),
                         )?;
                         off += n;
                     }
@@ -8357,7 +8365,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if let Some(v) = ret
                     && !job.result_unused
                     && job.hard
-                    && p.is_float(f.ty.ret)
+                    && p.is_float(ret_ty)
                 {
                     // Under the hard-float convention a floating-point result is in s0 / d0.
                     let got = if ctx.tm.width(v) == 64 {
@@ -8368,15 +8376,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     prove_eq_as(ctx, v, got, "return value", true)?;
                 } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
-                    let float = p.is_float(f.ty.ret);
-                    if w < 32 && f.ty.ret != crate::c::ast::BOOL && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi) {
+                    let float = p.is_float(ret_ty);
+                    if w < 32 && ret_ty != crate::c::ast::BOOL && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi) {
                         let got = ctx.tm.trunc(m.regs[0], w);
                         prove_eq(ctx, v, got, "Rust narrow return value")?;
                     } else if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
                         prove_eq_as(ctx, v, got, "return value", float)?;
                     } else {
-                        let expect = ctx.tm.resize(v, 32, p.is_signed(f.ty.ret));
+                        let expect = ctx.tm.resize(v, 32, p.is_signed(ret_ty));
                         if let Some((base, off)) = ctx.private_split(expect)
                             && let Some(&sid) = cx.str_bases.get(&base)
                             && let Some(o) = ctx.tm.as_const(off)
@@ -10435,7 +10443,7 @@ fn verify_attempt(
             .filter(|(i, _)| Some(*i) != dropped)
             .flat_map(|(_, &t)| match crate::rust::tagged::native_integer_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
-                None => [Some(t), None],
+                None => [Some(*prog.rust_transparent.get(&t).unwrap_or(&t)), None],
             })
             .flatten();
     let mut classes = Vec::new();
@@ -10552,6 +10560,7 @@ fn verify_attempt(
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
     let ret_slot = if record(f.ty.ret)
+        && !prog.rust_transparent.contains_key(&f.ty.ret)
         && !crate::rust::tagged::pair(prog, f.ty.ret)
         && crate::rust::tagged::native_word_pair(prog, fid, f.ty.ret).is_none()
         && prog.size_of(f.ty.ret).unwrap_or(0) > 4
@@ -10609,7 +10618,7 @@ fn verify_attempt(
         if fields.is_some() {
             locs.extend(places.next().unwrap());
         }
-        let words: Vec<T> = locs
+        let mut words: Vec<T> = locs
             .iter()
             .map(|loc| match *loc {
                 Word::Reg(n) => regs[n as usize],
@@ -10642,11 +10651,38 @@ fn verify_attempt(
             args.push(base);
             continue;
         }
+        // Only the low bits matter under the native Rust convention.
+        // Under the C ABI a transparent integer wrapper inherits the
+        // field's extension, unlike a record with a single field.
+        let carrier = *prog.rust_transparent.get(&ty).unwrap_or(&ty);
+        let w = prog.bits(carrier);
+        let unextended = carrier != crate::c::ast::BOOL && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi);
+        if w < 32 && !unextended && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
+            // The caller passes narrow arguments already extended to a full register: the
+            // word *is* the extension of a narrow value (a fact the terms can then use, which
+            // a side condition on a 32-bit symbol would hide from the normaliser).
+            let is_bool = carrier == crate::c::ast::BOOL;
+            let (name, vw) = match locs[0] {
+                Word::Reg(n) | Word::S(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
+                Word::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
+            };
+            let narrow = ctx.named_sym(&format!("{name}:{vw}"), vw);
+            let v = ctx.tm.resize(narrow, w, false);
+            let word = ctx.tm.resize(v, 32, prog.is_signed(carrier));
+            match locs[0] {
+                Word::Reg(n) | Word::S(n) => regs[n as usize] = word,
+                Word::Stack(off) => {
+                    if let Some(slot) = stack_args.iter_mut().rev().find(|s| s.0 == off) {
+                        slot.1 = word;
+                    }
+                }
+            }
+            words[0] = word;
+        }
         param_words.push(words.clone());
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
-            let mut words = words;
             if let Some([a, b]) = fields
                 && b.offset == 8
                 && prog.bits(a.ty) <= 32
@@ -10683,36 +10719,6 @@ fn verify_attempt(
         } else {
             words[0]
         };
-        let w = prog.bits(ty);
-        if w < 32 && ty != crate::c::ast::BOOL && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi) {
-            // The native Rust caller need not sign- or zero-extend the
-            // argument. Keep the rest of the register or stack word free.
-            args.push(ctx.tm.trunc(raw, w));
-            continue;
-        }
-        if w < 32 && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
-            // The caller passes narrow arguments already extended to a full register: the
-            // word *is* the extension of a narrow value (a fact the terms can then use, which
-            // a side condition on a 32-bit symbol would hide from the normaliser).
-            let is_bool = ty == crate::c::ast::BOOL;
-            let (name, vw) = match locs[0] {
-                Word::Reg(n) | Word::S(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
-                Word::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
-            };
-            let narrow = ctx.named_sym(&format!("{name}:{vw}"), vw);
-            let v = ctx.tm.resize(narrow, w, false);
-            let word = ctx.tm.resize(v, 32, prog.is_signed(ty));
-            match locs[0] {
-                Word::Reg(n) | Word::S(n) => regs[n as usize] = word,
-                Word::Stack(off) => {
-                    if let Some(slot) = stack_args.iter_mut().rev().find(|s| s.0 == off) {
-                        slot.1 = word;
-                    }
-                }
-            }
-            args.push(v);
-            continue;
-        }
         let v = ctx.tm.trunc(raw, w);
         if prog.is_ptr(ty) {
             // A pointer the caller passes cannot point into stack the function has yet to allocate.
@@ -11554,6 +11560,11 @@ fn verify_attempt(
     }
     if ctx.rust.object_abi {
         out.report.assumes.push("Rust trait references use data and vtable words, with methods in declaration order after three header words".into());
+    }
+    if ctx.rust.transparent_abi {
+        out.report
+            .assumes
+            .push("Rust repr(transparent) integer wrappers use the ABI of their field".into());
     }
     if ctx.rust.integer_pair_abi {
         out.report
