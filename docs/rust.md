@@ -649,7 +649,9 @@ requirements.
   nested owners and unwinding remain unsupported.
 - General generic instantiation, arbitrary enum layouts, procedural macros,
   async functions and naked Rust assembly remain outside this subset.
-  Unsupported bodies with known symbols get `UNSUPPORTED`. When an item may change the interpretation of
+  Unsupported bodies with known symbols get `UNSUPPORTED`. This includes
+  native functions marked `#[track_caller]` or `#[target_feature]` when
+  their mangled names match. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are
   supplied and none defines a readable function, the CLI exits

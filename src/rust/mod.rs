@@ -509,6 +509,9 @@ struct Export<'a> {
     repr: Option<&'a str>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
+    // Conditional items may not exist in this build. Panic handlers
+    // have a special linker identity instead of their source path.
+    skip_native: bool,
     path: Option<&'a str>,
 }
 
@@ -604,6 +607,7 @@ impl<'a> Export<'a> {
                 }
             }
             "cfg" | "target_feature" | "track_caller" | "test" | "panic_handler" | "rustfmt" => {
+                self.skip_native |= matches!(key, "cfg" | "test" | "panic_handler");
                 self.unsupported = Some(format!("unsupported attribute '{key}'"));
             }
             _ => return Err(format!("unexpanded Rust attribute '{key}'")),
@@ -843,7 +847,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             krate.templates.register(module, name, head, body, loc, c_abi)?;
             continue;
         }
-        if export.symbol.is_none() && (head.peek() != "(" || export.unsupported.is_some() && bindings.is_empty()) {
+        if export.symbol.is_none() && (head.peek() != "(" || export.skip_native && bindings.is_empty()) {
             continue;
         }
         let body = body.ok_or("missing Rust function body")?;

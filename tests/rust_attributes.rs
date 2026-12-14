@@ -45,3 +45,17 @@ fn forwarded_metadata_stays_opaque_and_active_attributes_are_checked() {
     "#;
     assert!(cverif::rust::parse_text("metadata.rs", attr).is_err());
 }
+
+#[test]
+fn unsupported_calling_attributes_still_identify_native_symbols() {
+    use cverif::image::Image;
+    use cverif::verify::{Status, verify};
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T _RNvC3app1f\n").unwrap();
+    for attr in ["track_caller", "target_feature(enable=\"dsp\")"] {
+        let source = format!("#[{attr}] pub unsafe fn f(x:u32)->u32 {{ x }}");
+        let p = cverif::rust::parse_text("app.rs", &source).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.funcs.len(), 1);
+        assert!(matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("attribute")));
+    }
+}
