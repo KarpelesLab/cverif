@@ -9164,6 +9164,11 @@ impl<'a> CExec<'a> {
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
                     if !ctx.implied(ok) {
+                        if op == "float.clamp" {
+                            return Err(Stop::Unsupported(
+                                "Rust float clamp may panic on NaN or reversed bounds".into(),
+                            ));
+                        }
                         let op = op.strip_prefix("wide.lo.").unwrap_or(op);
                         if matches!(op, "div" | "rem") {
                             return Err(Stop::Unsupported(
@@ -9230,6 +9235,8 @@ impl<'a> CExec<'a> {
                         ));
                     }
                 }
+                ctx.rust.float_minmax |= matches!(method, "float.min" | "float.max");
+                ctx.rust.float_signum |= method == "float.signum";
                 if let Some(v) = crate::rust::number::eval(&mut ctx.tm, method, &vals) {
                     return Ok(v);
                 }

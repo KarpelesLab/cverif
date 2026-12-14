@@ -157,6 +157,9 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
 /// A checked operation's value and the condition for returning it. Width
 /// and signedness are those of the Rust expression, without C promotions.
 pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
+    if op == "float.clamp" {
+        return super::float::clamp(tm, args);
+    }
     if let Some(op) = op.strip_prefix("wide.") {
         return super::wide::arithmetic::checked(tm, op, args);
     }
@@ -285,6 +288,9 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
     let zero = tm.konst(w, 0);
+    if let Some(method) = name.strip_prefix("float.") {
+        return super::float::eval(tm, method, args);
+    }
     if let Some(method) = name.strip_prefix("char.") {
         return super::character::eval(tm, method, args);
     }

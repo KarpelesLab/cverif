@@ -17,6 +17,7 @@ pub(super) struct Types {
     structs: HashSet<TypeId>,
     transparent: HashSet<TypeId>,
     pub wide: [TypeId; 2],
+    pub ordering: TypeId,
 }
 
 impl Types {
@@ -215,6 +216,11 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let names = &mut krate.names;
     names.types.wide = wide::install(prog)?;
+    // A private Ordering value preserves Less = -1, Equal = 0,
+    // Greater = 1 without allowing integer operations on the enum.
+    names.types.ordering = prog.distinct_copy(SCHAR);
+    names.types.local_only.insert(names.types.ordering);
+    prog.rust_enums.insert(names.types.ordering, vec![u64::MAX, 0, 1]);
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();
     for d in &krate.decls {

@@ -355,6 +355,17 @@ requirements.
   saturate and map NaN to zero. Floating-point calculations share the
   [target model and its limits](limits.md), including NaN handling.
   Soft-float helpers must be available to the verifier.
+- Floating-point methods include `next_up`, `next_down`, `to_degrees`,
+  `to_radians` and `total_cmp`. The latter compares signed zeros and NaN
+  payloads distinctly. Its local `Ordering` result supports predicates
+  such as `is_lt()` and integer casts. A `clamp` call requires proof that
+  its bounds are ordered and neither is a NaN.
+- The report records the assumed behavior for ambiguous bit patterns.
+  Floating-point `min` and `max` choose the second operand for a pair of
+  zeros or a pair of NaNs. A single NaN loses to the numeric operand.
+  The verifier assumes `signum` maps NaNs to the canonical positive quiet
+  NaN. Soft-float calls to `fminimum_num`, `fmaximum_num` and their
+  single-precision variants remain unsupported.
 - Bindings, shadowing, assignments, early returns, block and tail expressions,
   `if`/`else`, `while`, `loop`, `break` and `continue` are supported.
   An expression block can contain loops, early returns, `break` and

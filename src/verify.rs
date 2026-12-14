@@ -7456,6 +7456,20 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         "binary calls {name}, whose code is not in the input, for what the source does itself"
                     ))
                 };
+                // Some soft-float rustc targets lower min/max to C23
+                // helpers with different choices for signed zeros and
+                // NaNs. We have no verified contract for those calls.
+                if ctx.rust.float_minmax
+                    && matches!(
+                        name.as_str(),
+                        "fminimum_num" | "fminimum_numf" | "fmaximum_num" | "fmaximum_numf"
+                    )
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                {
+                    return Err(Stop::Unsupported(format!(
+                        "Rust floating-point helper {name} has no verified contract"
+                    )));
+                }
                 // (A routine of the atomic library the source makes no call of, whose code
                 // is not here: nothing says what the call does.)
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
@@ -11425,6 +11439,16 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust 64-bit integers use AAPCS doubleword alignment and word order".into());
+    }
+    if ctx.rust.float_minmax {
+        out.report
+            .assumes
+            .push("Rust floating-point min and max choose the second operand for tied zeros and for two NaNs".into());
+    }
+    if ctx.rust.float_signum {
+        out.report
+            .assumes
+            .push("Rust floating-point signum returns the canonical positive quiet NaN for NaNs".into());
     }
     if ctx.rust.float_abi {
         let pcs = if image.hard_float { "AAPCS-VFP" } else { "base AAPCS" };

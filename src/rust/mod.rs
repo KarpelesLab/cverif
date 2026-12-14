@@ -17,6 +17,7 @@ mod dynamic;
 pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
+mod float;
 mod generic;
 mod impls;
 mod infer;
@@ -61,6 +62,8 @@ pub(crate) struct Assumptions {
     pub atomic_access: bool,
     pub wide_abi: bool,
     pub float_abi: bool,
+    pub float_minmax: bool,
+    pub float_signum: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
     pub str_boundary: bool,
@@ -847,6 +850,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
             wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
+            float_minmax: false,
+            float_signum: false,
             float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| prog.is_float(t)),
             enum_values: false,
             char_values: false,

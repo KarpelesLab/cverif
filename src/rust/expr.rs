@@ -550,6 +550,16 @@ impl<'a> Parser<'_, 'a> {
                 return self.pointer_transfer(a, elem, name, args, depth);
             }
         }
+        if float(ty) && name == "clamp" {
+            let lo = self.parse_expr(&mut args, 1, depth + 1)?;
+            let lo = self.resolve(lo, ty)?;
+            args.expect(",")?;
+            let hi = self.parse_expr(&mut args, 1, depth + 1)?;
+            let hi = self.resolve(hi, ty)?;
+            args.eat(",");
+            args.done()?;
+            return Ok(self.builtin("__builtin_rust.checked.float.clamp".into(), ty, vec![a, lo, hi]));
+        }
         let b = if args.t.is_empty() {
             None
         } else {
@@ -563,6 +573,18 @@ impl<'a> Parser<'_, 'a> {
         }
         if float(ty) {
             return self.float_method(a, name, b);
+        }
+        if ty == self.names.types.ordering && b.is_none() {
+            let op = match name {
+                "is_lt" => "<",
+                "is_le" => "<=",
+                "is_eq" => "==",
+                "is_ne" => "!=",
+                "is_gt" => ">",
+                "is_ge" => ">=",
+                _ => return Err("unsupported Rust Ordering method".into()),
+            };
+            return self.binary(op, cast(a, SCHAR), expr(loc, SCHAR, EK::Const(0)));
         }
         if self.prog.rust_results.contains_key(&ty) {
             return self.result_method(a, name, b);
@@ -667,9 +689,37 @@ impl<'a> Parser<'_, 'a> {
                 None,
             ) => Ok(self.builtin(format!("__builtin_rust.{name}"), BOOL, vec![x])),
             ("abs", None) => Ok(self.builtin(format!("__builtin_fabs{suffix}"), ty, vec![x])),
+            ("total_cmp", Some(y)) if memory::is_ref(self.prog, y.ty) && self.prog.pointee(y.ty) == Some(ty) => {
+                let place = expr(y.loc, ty, EK::Deref(Box::new(y)));
+                let other = expr(place.loc, ty, EK::Load(Box::new(place)));
+                self.prog.strict_aliasing_off = true;
+                Ok(self.builtin(
+                    "__builtin_rust.float.total_cmp".into(),
+                    self.names.types.ordering,
+                    vec![x, other],
+                ))
+            }
             ("copysign", Some(sign)) => {
                 let sign = self.resolve(sign, ty)?;
                 Ok(self.builtin(format!("__builtin_copysign{suffix}"), ty, vec![x, sign]))
+            }
+            ("next_up" | "next_down" | "signum", None) => {
+                Ok(self.builtin(format!("__builtin_rust.float.{name}"), ty, vec![x]))
+            }
+            ("min" | "max", Some(y)) => {
+                let y = self.resolve(y, ty)?;
+                Ok(self.builtin(format!("__builtin_rust.float.{name}"), ty, vec![x, y]))
+            }
+            ("to_radians" | "to_degrees", None) => {
+                let degrees = name == "to_degrees";
+                let factor = match (ty, degrees) {
+                    (FLOAT, true) => u64::from(1.0f32.to_degrees().to_bits()),
+                    (FLOAT, false) => u64::from(1.0f32.to_radians().to_bits()),
+                    (_, true) => 1.0f64.to_degrees().to_bits(),
+                    (_, false) => 1.0f64.to_radians().to_bits(),
+                };
+                let factor = expr(x.loc, ty, EK::Const(factor));
+                self.arithmetic(BinOp::Mul, x, factor)
             }
             ("recip", None) => {
                 let one = crate::fp::Fmt::of(self.prog.bits(ty)).one();
@@ -689,6 +739,29 @@ impl<'a> Parser<'_, 'a> {
                 args.eat(",");
                 args.done()?;
                 return Ok(self.builtin("__builtin_rust.from_bits".into(), ty, vec![raw]));
+            }
+            name @ ("RADIX" | "MANTISSA_DIGITS" | "DIGITS") => {
+                let value = match (name, ty) {
+                    ("RADIX", _) => f32::RADIX,
+                    ("MANTISSA_DIGITS", FLOAT) => f32::MANTISSA_DIGITS,
+                    ("MANTISSA_DIGITS", _) => f64::MANTISSA_DIGITS,
+                    (_, FLOAT) => f32::DIGITS,
+                    _ => f64::DIGITS,
+                };
+                return Ok(expr(loc, UINT, EK::Const(value.into())));
+            }
+            name @ ("MAX_EXP" | "MIN_EXP" | "MAX_10_EXP" | "MIN_10_EXP") => {
+                let value = match (name, ty) {
+                    ("MAX_EXP", FLOAT) => f32::MAX_EXP,
+                    ("MAX_EXP", _) => f64::MAX_EXP,
+                    ("MIN_EXP", FLOAT) => f32::MIN_EXP,
+                    ("MIN_EXP", _) => f64::MIN_EXP,
+                    ("MAX_10_EXP", FLOAT) => f32::MAX_10_EXP,
+                    ("MAX_10_EXP", _) => f64::MAX_10_EXP,
+                    (_, FLOAT) => f32::MIN_10_EXP,
+                    _ => f64::MIN_10_EXP,
+                };
+                return Ok(expr(loc, INT, EK::Const(value as u64)));
             }
             "INFINITY" => fmt.inf(),
             "NEG_INFINITY" => fmt.inf() | fmt.sign_bit(),

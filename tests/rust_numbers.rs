@@ -1154,6 +1154,9 @@ fn rustc_linked_float_comparisons() {
         #[unsafe(no_mangle)] pub fn single(a:f32,b:f32)->bool{a<b}
         #[unsafe(no_mangle)] pub fn double(a:f64,b:f64)->bool{a<b}
         #[unsafe(no_mangle)] pub fn unordered(a:f64)->bool{a.is_nan()}
+        #[unsafe(no_mangle)] pub fn clamp(a:f32)->f32{a.clamp(-1.0,1.0)}
+        #[unsafe(no_mangle)] pub fn adjacent(a:f64)->f64{a.next_down()}
+        #[unsafe(no_mangle)] pub fn sign(a:f32)->f32{a.signum()}
     "#;
     let target = "thumbv7em-none-eabi";
     let Some(obj) = compile("soft-compare", src, target, false) else {
@@ -1178,6 +1181,9 @@ fn rustc_linked_float_comparisons() {
             "--entry=single",
             "-udouble",
             "-uunordered",
+            "-uclamp",
+            "-uadjacent",
+            "-usign",
             "-Ttext=0x08000000",
         ])
         .arg(dir.join("numbers.o"))
@@ -1189,7 +1195,7 @@ fn rustc_linked_float_comparisons() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let image = Image::from_elf(&std::fs::read(path).unwrap()).unwrap();
     let r = check(&image, src);
-    for name in ["single", "double", "unordered"] {
+    for name in ["single", "double", "unordered", "clamp", "adjacent", "sign"] {
         let f = r.funcs.iter().find(|f| f.name == name).unwrap();
         assert_eq!(f.status, Status::Proved, "{f:?}");
     }
@@ -1197,5 +1203,80 @@ fn rustc_linked_float_comparisons() {
     for name in ["single", "double"] {
         let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn rustc_float_methods() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn minimum(a:f32,b:f32)->f32{a.min(b)}
+        #[unsafe(no_mangle)] pub fn maximum(a:f64,b:f64)->f64{a.max(b)}
+        #[unsafe(no_mangle)] pub fn clamped(a:f32)->f32{a.clamp(-1.0,1.0)}
+        #[unsafe(no_mangle)] pub fn sign(a:f32)->f32{a.signum()}
+        #[unsafe(no_mangle)] pub fn radians(a:f32)->f32{a.to_radians()}
+        #[unsafe(no_mangle)] pub fn degrees(a:f64)->f64{a.to_degrees()}
+        #[unsafe(no_mangle)] pub fn up(a:f32)->f32{a.next_up()}
+        #[unsafe(no_mangle)] pub fn down(a:f64)->f64{a.next_down()}
+        #[unsafe(no_mangle)] pub fn ordered(a:f64,b:f64)->bool{a.total_cmp(&b).is_lt()}
+        #[unsafe(no_mangle)] pub fn order_int(a:f32,b:f32)->i8{a.total_cmp(&b) as i8}
+        #[unsafe(no_mangle)] pub fn order_alias(a:f64,b:f64)->bool{let ord=a.total_cmp(&b); ord.is_ge()}
+        #[unsafe(no_mangle)] pub fn order_ref(a:f32,b:&f32)->bool{a.total_cmp(b).is_eq()}
+        #[unsafe(no_mangle)] pub fn dynamic(x:f64,min:f64,max:f64)->f64{if min<=max {x.clamp(min,max)} else {x}}
+        #[unsafe(no_mangle)] pub fn negzero_f32(a:f32)->u32{a.next_down().to_bits()}
+        #[unsafe(no_mangle)] pub fn up64(a:f64)->f64{a.next_up()}
+        #[unsafe(no_mangle)] pub fn degrees32(a:f32)->f32{a.to_degrees()}
+        #[unsafe(no_mangle)] pub fn radians64(a:f64)->f64{a.to_radians()}
+        #[unsafe(no_mangle)] pub fn sign64(a:f64)->f64{a.signum()}
+        #[unsafe(no_mangle)] pub fn side_effect(mut x:f32)->f32 { x.clamp({x = -1.0; x}, -x) }
+        #[unsafe(no_mangle)] pub fn radix()->u32{f32::RADIX + f64::DIGITS + f32::MANTISSA_DIGITS}
+        #[unsafe(no_mangle)] pub fn exponents()->i32{f32::MIN_EXP + f64::MAX_EXP + f32::MAX_10_EXP + f64::MIN_10_EXP}
+    "#;
+    if let Some(image) = compile("float-methods", src, "thumbv7em-none-eabihf", true) {
+        let report = checked(&image, src);
+        for (name, choice) in [("minimum", "tied zeros"), ("sign", "quiet NaN")] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(f.assumes.iter().any(|a| a.contains(choice)), "{f:?}");
+        }
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("minimum", "a.min(b)", "a.max(b)"),
+            ("ordered", "a.total_cmp(&b).is_lt()", "a < b"),
+            ("up", "a.next_up()", "a.next_down()"),
+            ("dynamic", "x.clamp(min,max)", "x"),
+        ] {
+            let p = cverif::rust::parse_text("float.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    }
+    if let Some(image) = compile("float-methods", src, "thumbv7em-none-eabi", true) {
+        let report = checked(&image, src);
+        for name in ["ordered", "order_int", "order_alias", "order_ref"] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        }
+        if image.externals.values().any(|n| n == "fminimum_numf") {
+            let f = report.funcs.iter().find(|f| f.name == "minimum").unwrap();
+            assert!(
+                matches!(&f.status,Status::Unsupported(why) if why.contains("fminimum_numf")),
+                "{f:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_clamp_bounds_are_never_discarded() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for bounds in ["1.0,-1.0", "f32::from_bits(0x7fc00000),1.0", "lo,hi"] {
+        let src = format!("#[no_mangle] pub fn f(x:f32,lo:f32,hi:f32)->f32{{let _=x.clamp({bounds}); x}}");
+        let f = check(&image, &src).funcs.remove(0);
+        assert!(
+            matches!(&f.status,Status::Unsupported(why) if why.contains("clamp")),
+            "{f:?}"
+        );
     }
 }
