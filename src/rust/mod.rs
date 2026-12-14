@@ -23,6 +23,7 @@ mod pointer;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;
+pub(crate) mod tagged;
 mod types;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
@@ -37,6 +38,7 @@ pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub enum_values: bool,
     pub core_paths: bool,
+    pub pair_abi: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
     pub array_abi: bool,
@@ -327,7 +329,7 @@ fn signature(
                 return Err("unsupported Rust parameter pattern".into());
             }
             args.expect(":")?;
-            args.ty(prog, names, module)?
+            tagged::signature_type(&mut args, prog, names, module, c_abi)?
         };
         params.push(ty);
         f.locals.push(Local { name: name.into(), ty });
@@ -340,7 +342,7 @@ fn signature(
             head.group("(")?.done()?;
             VOID
         } else {
-            head.ty(prog, names, module)?
+            tagged::signature_type(head, prog, names, module, c_abi)?
         }
     } else {
         VOID
@@ -733,6 +735,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
         Assumptions {
             unchecked: false,
             core_paths: false,
+            pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
             enum_values: false,
             native_abi: !c_abi,
             slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),

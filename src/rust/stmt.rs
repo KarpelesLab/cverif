@@ -72,7 +72,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(tree)
     }
 
-    fn binding(&mut self, name: &str, value: Expr) -> SK {
+    pub(super) fn binding(&mut self, name: &str, value: Expr) -> SK {
         let var = self.locals.len() as u32;
         self.locals.push(Local {
             name: name.into(),
@@ -308,7 +308,8 @@ impl<'a> Parser<'_, 'a> {
             if ty.is_none() && closure::starts(*c) {
                 return self.bind_closure(name, c);
             }
-            let value = if ty.is_some() {
+            let propagate = c.t.iter().take_while(|t| t.text != ";").any(|t| t.text == "?");
+            let value = if ty.is_some() && !propagate {
                 self.value(c, ty)?
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
@@ -319,6 +320,10 @@ impl<'a> Parser<'_, 'a> {
                     self.resolve(value, ty)?
                 }
             };
+            if c.eat("?") {
+                c.expect(";")?;
+                return self.propagate(name, ty, value);
+            }
             c.expect(";")?;
             if name == "_" {
                 return Ok(SK::Expr(value));

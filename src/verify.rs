@@ -8168,6 +8168,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     return Err(Stop::Undefined);
                 }
                 if let Some(v) = ret
+                    && crate::rust::tagged::pair(p, f.ty.ret)
+                {
+                    let tag_addr = ctx.tm.add_const(v, 4);
+                    let tag = cx.read_bytes(ctx, tag_addr, 1);
+                    let tag = ctx.tm.zext(tag, 32);
+                    prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
+                    // None has no value in the payload register. Compare
+                    // every bit of the payload on the Some paths only.
+                    let value = cx.read_bytes(ctx, v, 4);
+                    let present = ctx.tm.nonzero(tag);
+                    let got = ctx.tm.ite(present, m.regs[1], value);
+                    prove_eq(ctx, value, got, "Rust return payload")?;
+                } else if let Some(v) = ret
                     && matches!(p.ty(f.ty.ret), Type::Record(_))
                 {
                     // `v` is the address of the C-side result.  Compare the bits that hold values
@@ -10370,7 +10383,11 @@ fn verify_attempt(
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
-    let ret_slot = if record(f.ty.ret) && prog.size_of(f.ty.ret).unwrap_or(0) > 4 && ret_fp.is_none() {
+    let ret_slot = if record(f.ty.ret)
+        && !crate::rust::tagged::pair(prog, f.ty.ret)
+        && prog.size_of(f.ty.ret).unwrap_or(0) > 4
+        && ret_fp.is_none()
+    {
         let slot = ctx.private_base("RET0");
         regs[0] = slot;
         let low = ctx.tm.extract(slot, 0, 2);
@@ -10437,6 +10454,13 @@ fn verify_attempt(
         if record(ty) {
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
+            let mut words = words;
+            if crate::rust::tagged::pair(prog, ty) {
+                // Discriminant first in the ABI, payload first in the IR.
+                let one = ctx.tm.konst(32, 1);
+                pre.push(ctx.tm.ule(words[0], one));
+                words.swap(0, 1);
+            }
             struct_args.push((base, words));
             args.push(base);
             continue;
@@ -11292,6 +11316,11 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust enum values have valid discriminants".into());
+    }
+    if ctx.rust.pair_abi {
+        out.report
+            .assumes
+            .push("Rust word-sized Option uses a 32-bit tag followed by the payload".into());
     }
     if ctx.rust.core_paths {
         out.report
