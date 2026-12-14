@@ -58,6 +58,49 @@ fn prepend(kind: SK, tail: Expr, loc: Loc, remaining: &mut usize) -> Result<Expr
     Ok(sequence(effect, tail))
 }
 
+/// A loop, return or jump needs the function's control-flow graph.
+/// Keep straight-line blocks as expressions for local type inference.
+fn needs_control(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        SK::Empty | SK::Expr(_) | SK::Init { .. } => false,
+        SK::Block(stmts) => stmts.iter().any(needs_control),
+        SK::If(_, yes, no) => needs_control(yes) || no.as_deref().is_some_and(needs_control),
+        _ => true,
+    }
+}
+
+/// A block-like statement may omit its semicolon. In the final stretch
+/// after the last semicolon, leave the last value-producing block (and
+/// its postfix operators) to the expression parser.
+fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
+    match scan.peek() {
+        "while" | "for" => return Ok(true),
+        "if" | "loop" | "unsafe" | "{" => {}
+        _ => return Ok(false),
+    }
+    loop {
+        let conditional = scan.peek() == "if";
+        while scan.peek() != "{" {
+            if matches!(scan.peek(), "(" | "[") {
+                scan.group(scan.peek())?;
+            } else {
+                scan.next()?;
+            }
+        }
+        scan.group("{")?;
+        if conditional {
+            if !scan.eat("else") {
+                return Ok(true);
+            }
+            if scan.peek() == "if" {
+                continue;
+            }
+            scan.group("{")?;
+        }
+        return Ok(!scan.t.is_empty() && expr::precedence(scan.peek()) == 0);
+    }
+}
+
 impl<'a> Parser<'_, 'a> {
     /// Reuse statement-expression lowering for a jump inside an operand.
     /// Until the function has parsed successfully the marker belongs to
@@ -105,7 +148,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let mut prefix = vec![];
         self.control.value_depth += 1;
-        while body.t.len() > tail_len {
+        while body.t.len() > tail_len || before_tail(body)? {
             let loc = body.loc();
             let kind = self.statement(&mut body, false, depth + 1)?;
             prefix.push(Stmt { kind, loc });
@@ -119,7 +162,11 @@ impl<'a> Parser<'_, 'a> {
         };
         self.control.value_depth -= 1;
         self.scope.truncate(start);
-        prepend(SK::Block(prefix), tail, loc, &mut 96)
+        if prefix.iter().any(needs_control) {
+            Ok(self.control_value(prefix, tail))
+        } else {
+            prepend(SK::Block(prefix), tail, loc, &mut 96)
+        }
     }
 
     pub(super) fn capture_prefix(stmts: Vec<Stmt>, tail: Expr) -> Result<Expr> {

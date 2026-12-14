@@ -56,5 +56,5 @@ fn expression_block_effects_are_conditional() {
         check("let _ = true && { x = 0; true }; x"),
         Status::Mismatch(_)
     ));
-    assert!(matches!(check("let _ = { return 0; x }; x"), Status::Unsupported(_)));
+    assert!(matches!(check("let _ = { return 0; x }; x"), Status::Mismatch(_)));
 }

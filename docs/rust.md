@@ -334,7 +334,8 @@ requirements.
   Soft-float helpers must be available to the verifier.
 - Bindings, shadowing, assignments, early returns, block and tail expressions,
   `if`/`else`, `while`, `loop`, `break` and `continue` are supported.
-  A `loop` can yield a value through `break expr`. For calls within a
+  An expression block can contain loops, early returns, `break` and
+  `continue`. A `loop` can yield a value through `break expr`. For calls within a
   crate, use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
   A `for` loop can iterate over half-open and inclusive ranges such as

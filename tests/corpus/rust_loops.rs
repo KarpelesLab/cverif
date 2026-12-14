@@ -73,3 +73,61 @@ pub fn iter_break(x: u32) -> u32 {
         break y
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn scoped_while(x:u32) -> u32 {
+    let y = {
+        let mut y = x;
+        let mut i = 0u32;
+        while i < 3 {
+            i += 1;
+            y = y.rotate_left(i) ^ i;
+        }
+        y
+    };
+    y ^ x
+}
+
+#[unsafe(no_mangle)]
+pub fn scoped_for(x:u32) -> u32 {
+    let f = |v:u32| {
+        let mut a = v;
+        for n in 0..4u32 {
+            if n == 1 { continue; }
+            a = a.rotate_left(n);
+        }
+        a
+    };
+    f(x) ^ f(x ^ 5)
+}
+
+#[unsafe(no_mangle)]
+pub fn early_operand(x:u32, y:u32) -> u32 {
+    let a = x ^ {
+        if y == 0 { return x; }
+        x / y
+    };
+    a.rotate_right(1)
+}
+
+#[unsafe(no_mangle)]
+pub fn skipped_return(x:u32, test:bool) -> u32 {
+    let ok = test && {
+        if x == 0 { return 100; }
+        x < 42
+    };
+    if ok { x ^ 3 } else { x }
+}
+
+#[unsafe(no_mangle)]
+pub fn transfer(mut x:u32) -> u32 {
+    for i in 0..4u32 {
+        let next = {
+            if x == 1 { break; }
+            if i == 2 { continue; }
+            x ^ i
+        };
+        x = next;
+    }
+    x
+}

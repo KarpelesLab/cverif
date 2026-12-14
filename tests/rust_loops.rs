@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_loop_values_and_control() {
-    rust_source::check_fixture("rust_loops", 7);
+    rust_source::check_fixture("rust_loops", 12);
 }
 
 fn check(body: &str) -> Status {
@@ -27,4 +27,19 @@ fn every_break_value_is_checked() {
         check("loop { if x == 0 { break; } break x }"),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn embedded_control_flow_stays_in_its_operand() {
+    let skip = "let _ = false && { if x == 3 { return 2; } x == 4 }; x";
+    assert_eq!(check(skip), Status::Proved);
+    assert!(matches!(check(&skip.replace("false", "true")), Status::Mismatch(_)));
+    let early = "let y = { if x == 2 { return 2; } x }; y";
+    assert_eq!(check(early), Status::Proved);
+    assert!(matches!(
+        check(&early.replace("return 2", "return 3")),
+        Status::Mismatch(_)
+    ));
+    let scoped = "let y = { let mut n = 0u32; while n < 2 { x ^= n; n += 1; } x }; y";
+    assert!(matches!(check(scoped), Status::Mismatch(_)));
 }
