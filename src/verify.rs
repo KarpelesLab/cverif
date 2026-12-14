@@ -11545,7 +11545,11 @@ fn verify_attempt(
             .push("Rust core paths refer to the standard core library".into());
     }
     if ctx.rust.native_array_abi {
-        out.report.assumes.push("Rust native arrays use a core word up to four bytes or private element-aligned buffers above four bytes (argument copies by pointer, result space in r0)".into());
+        out.report.assumes.push(
+            "Rust native array aggregate layout uses one core word up to four bytes and distinct private \
+             element-aligned buffers above four bytes (argument copies by pointer, result space in r0)"
+                .into(),
+        );
     }
     if ctx.rust.array_abi {
         out.report
