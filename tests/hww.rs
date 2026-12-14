@@ -6145,7 +6145,7 @@ fn stack_protector_before_a_sibling_call_followed() {
                 assert_eq!(f.status, Status::Proved, "{what}: {name}: {}\n{}", f.name, describe(&r));
                 assert!(f.assumes.is_empty(), "{what}: {name}\n{}", describe(&r));
             }
-            for c in ["delays_init", "boot", "boot_halt"] {
+            for c in ["delays_init", "boot", "boot_halt", "boot_loop"] {
                 assert!(
                     r.funcs.iter().any(|f| f.name == c),
                     "{what}: {name}: no {c}\n{}",
@@ -6199,7 +6199,7 @@ fn stack_protector_before_a_sibling_call_followed() {
         ];
         for (name, edit) in &mutants {
             let r = check(&build(&**edit), &src);
-            for victim in ["delays_init", "boot", "boot_halt"] {
+            for victim in ["delays_init", "boot", "boot_halt", "boot_loop"] {
                 assert!(
                     matches!(func(&r, victim).status, Status::Mismatch(_)),
                     "{what}: {name}: {victim}\n{}",

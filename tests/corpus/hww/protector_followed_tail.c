@@ -61,3 +61,14 @@ void __attribute__((noreturn)) boot_halt(uint32_t v)
     after(v);
     halt(v);
 }
+
+/* A loop cut in the caller is after the entire call of delays_init.
+ * Its sibling call can still be preceded by a canary check (#138). */
+void __attribute__((noreturn)) boot_loop(uint32_t v)
+{
+    delays_init();
+    do {
+        after(v);
+    } while (--v);
+    halt(0);
+}

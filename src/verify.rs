@@ -7557,7 +7557,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.known_indirect = cx.indirect.iter().map(|t| t.1).collect();
                 }
                 // The stack protector's call where the guard changed (see `protector_abort`).
-                if let Some(n) = protector_abort(ctx, job, &cx, &m, k, (c_cut.is_some(), halted), &name)? {
+                if let Some(n) = protector_abort(ctx, job, &cx, &m, k, c_cut.is_some() || halted, &name)? {
+                    // Both executions stop at this earlier return. A later
+                    // loop head on the source path is never reached.
+                    c_cut = None;
                     k = n;
                     break;
                 }
@@ -11748,8 +11751,8 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
 /// Elsewhere, the call may be that of a function the source follows (see `returned_abort`),
 /// or the check made before the source's last call, a sibling call (see `tail_abort`).
 ///
-/// Where the source's path does not return (`halted`: after the point of the binary's call
-/// it goes on into `__fatal_error`, a loop that never ends, ...), only the check that ends a
+/// Where the source has not returned (`no_return`: after the point of the binary's call
+/// it goes on into `__fatal_error`, a loop cut or a loop that never ends), only the check that ends a
 /// function the source follows can be the build's meaning there (`returned_abort`, issue
 /// #140: Trezor's `set_wipe_code`, followed inside `storage_wipe`, whose `ensure` calls
 /// `__fatal_error` where it fails): that reading asks nothing of what the source does after
@@ -11765,10 +11768,10 @@ fn protector_abort(
     cx: &CExec,
     m: &Machine,
     k: usize,
-    (cut, halted): (bool, bool),
+    no_return: bool,
     name: &str,
 ) -> R<Option<usize>> {
-    if name != crate::ct::STACK_CHK_FAIL || cut {
+    if name != crate::ct::STACK_CHK_FAIL {
         return Ok(None);
     }
     let Some(g) = ctx.stack_guard else {
@@ -11794,7 +11797,10 @@ fn protector_abort(
         })
     };
     let retry = |r: &R<Option<usize>>| matches!(r, Ok(None) | Err(Stop::Mismatch(..)));
-    if halted {
+    if no_return {
+        // A segment ending at a loop head can still have a completed
+        // call before it (#138). As on a non-returning path, only the
+        // returns of followed functions can account for the handler.
         // (The check before the last call of a function the source follows, a sibling call,
         // ends that function too: see `followed_tail_abort`.)
         let r = returned_abort(ctx, job, cx, m, k, name, &guard_in, &differs);

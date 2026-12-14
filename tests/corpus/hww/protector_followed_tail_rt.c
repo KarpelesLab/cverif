@@ -9,8 +9,10 @@ void after(uint32_t v) { (void)v; }
 void halt(uint32_t code) { (void)code; for (;;) ; }
 void boot(uint32_t v);
 void boot_halt(uint32_t v);
+void boot_loop(uint32_t v);
 void _start(void)
 {
     boot(1);
+    boot_loop(3);
     boot_halt(2);
 }
