@@ -475,7 +475,22 @@ pub(super) fn ct_event(
                 };
                 Some(m.regs[i])
             });
-            secret_copy = vals.get(dest).map(|&d| (d, len));
+            // For a variable-length copy directly through a structure's
+            // array member, treat all its bytes as possibly secret. Keep
+            // the check on the actual pointer, size and copy contract
+            // above. This says nothing about which bytes were written.
+            secret_copy = vals.get(dest).map(|&d| {
+                if meant
+                    && ev.library
+                    && let Some((base, size)) = ev.copy_member
+                    && let crate::ct::Dest::Param(i) = ct.dest_kind(ctx, base)
+                    && ct.dest_kind(ctx, d) == crate::ct::Dest::Param(i)
+                {
+                    (base, Some(ctx.tm.konst(32, size as u64)))
+                } else {
+                    (d, len)
+                }
+            });
         } else if !passed && !memory {
             return;
         }

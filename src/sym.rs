@@ -4425,6 +4425,9 @@ pub struct Event {
     /// The range of world memory such a call writes in: (start, length), the bytes
     /// [start, start + length), taken modulo 2^32 (see `CExec::string_into_world`).
     pub range: Option<(T, T)>,
+    /// A copy into a non-trailing array member (base, size). Only a
+    /// bound on possible secret stores, never a claim of initialization.
+    pub(crate) copy_member: Option<(T, u32)>,
     /// A call of the library's `memset` into memory of the world: (destination, length,
     /// byte), what the world memory after the call holds in the range it writes (see
     /// `Mem::fill`).

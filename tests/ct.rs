@@ -2908,3 +2908,50 @@ fn public_fields_after_marked_initializer() {
         }
     }
 }
+
+/// A variable-length copy through a structure's array member leaves
+/// the next word public. A copy through the record itself, a direct
+/// store there and reads of the array bytes still carry secrets (#74).
+#[test]
+fn public_fields_after_member_copy() {
+    let src = root().join("tests/corpus/ct_member_copy.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [
+            &[][..],
+            &["MOVE"][..],
+            &["WHOLE"][..],
+            &["OVERWRITE"][..],
+            &["INDEX"][..],
+            &["SECRET_LENGTH"][..],
+        ] {
+            let obj = cc
+                .try_compile_flags(&src, "cortex-m4", "-Os", defs, &["-fhosted"])
+                .unwrap();
+            let mut opts = options();
+            opts.ct.funcs.push(("entry".into(), vec!["*0".into()]));
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            let other = if defs.contains(&"SECRET_LENGTH") {
+                "append"
+            } else {
+                "finish"
+            };
+            for name in ["entry", other] {
+                let f = func(&r, name);
+                if defs.is_empty() || defs.contains(&"MOVE") {
+                    assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+                } else {
+                    assert!(
+                        matches!(f.status, Status::CtViolation(_)),
+                        "{} {defs:?} {name} {:?}",
+                        cc.name,
+                        f.status
+                    );
+                }
+            }
+        }
+    }
+}

@@ -8289,6 +8289,7 @@ impl<'a> CExec<'a> {
                         kept: Vec::new(),
                         outside: Vec::new(),
                         range: None,
+                        copy_member: None,
                         fill: None,
                         library: false,
                         rust_memory: false,
@@ -8349,6 +8350,7 @@ impl<'a> CExec<'a> {
                 kept: Vec::new(),
                 outside: Vec::new(),
                 range: None,
+                copy_member: None,
                 fill: None,
                 library: false,
                 rust_memory: false,
@@ -8885,12 +8887,22 @@ impl<'a> CExec<'a> {
         } else {
             None
         };
+        let mut dst_root = None;
         if let Some((back, at)) = args_order {
             let n = args.len();
             let mut seen = Vec::with_capacity(n + 1);
             seen.push(self.activity());
             for i in 0..n {
-                self.eval_ahead(ctx, &args[if back { n - 1 - i } else { i }])?;
+                let arg = if back { n - 1 - i } else { i };
+                if arg == 0 {
+                    self.ptr_root = None;
+                }
+                self.eval_ahead(ctx, &args[arg])?;
+                if arg == 0 {
+                    // An indexed destination's object at the point of
+                    // evaluation, before the next argument (#74).
+                    dst_root = self.ptr_root;
+                }
                 seen.push(self.activity());
             }
             // (Any two of them: one that did something observable, another that looked.)
@@ -10018,7 +10030,19 @@ impl<'a> CExec<'a> {
                     || self.pending_string.is_some()
                     || self.pending_pure && pure.is_some()
                     || (returns_dest.is_some() && !opaque && here);
+                let member = if !self.rust_body()
+                    && self.pending_world.is_some()
+                    && matches!(&*f.name, "memcpy" | "memmove")
+                    && vals.len() == 3
+                    && args.len() == 3
+                    && ctx.tm.as_const(vals[2].0).is_none()
+                {
+                    self.copy_member(ctx, &args[0], vals[0].0, dst_root)
+                } else {
+                    None
+                };
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
+                self.events.last_mut().expect("the call event").copy_member = member;
                 if opaque {
                     self.events.last_mut().expect("the call event").origin = Some((fid, e.loc));
                 }
@@ -10619,6 +10643,52 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// An array member passed directly as a copy destination, optionally
+    /// advanced by a byte offset. C11 7.24.1p1 requires a defined copy
+    /// to stay in the array. As for inner_array_size, skip unions and
+    /// trailing members. Do not recover a member from a numeric address
+    /// or from arithmetic on a pointer to the whole structure.
+    fn copy_member(&self, ctx: &mut Ctx, dst: &Expr, addr: T, root: Option<T>) -> Bounds {
+        let p = self.prog();
+        fn pointer_casts<'e>(p: &Program, mut e: &'e Expr) -> &'e Expr {
+            while let EK::Cast(x) = &e.kind
+                && p.is_ptr(e.ty)
+                && p.is_ptr(x.ty)
+            {
+                e = x;
+            }
+            e
+        }
+        let dst = pointer_casts(p, dst);
+        let (array, step) = match &dst.kind {
+            EK::PtrAdd(ptr, idx, 1) if matches!(idx.kind, EK::Load(_)) => (pointer_casts(p, ptr), true),
+            _ => (dst, false),
+        };
+        let EK::Addr(arr) = &array.kind else { return None };
+        let EK::Member(record, off) = &arr.kind else {
+            return None;
+        };
+        let EK::Deref(ptr) = &record.kind else { return None };
+        if *off == 0 || !matches!(ptr.kind, EK::Load(_)) {
+            return None;
+        }
+        let Type::Array(elem, _) = *p.ty(p.unqual(arr.ty)) else {
+            return None;
+        };
+        let size = inner_array_size(p, arr, p.size_of(elem)?)?;
+        let base = if step {
+            // Only the root captured while evaluating this argument.
+            let base = ctx.tm.add_const(root?, *off as u64);
+            if ctx.tm.const_diff(addr, base).is_some_and(|d| d >= size as u64) {
+                return None;
+            }
+            base
+        } else {
+            addr
+        };
+        Some((base, size))
+    }
+
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
     fn event_args(&mut self, ctx: &mut Ctx, args: &[Expr]) -> R<Vec<(T, bool)>> {
         let p = self.prog();
@@ -10944,6 +11014,7 @@ impl<'a> CExec<'a> {
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
             range: range.filter(|_| !keeps_world),
+            copy_member: None,
             fill: fill.filter(|_| !keeps_world),
             library: std::mem::take(&mut self.pending_library),
             rust_memory: false,
