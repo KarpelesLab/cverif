@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::HashSet;
 
-fn qualified(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<String> {
+pub(super) fn qualified(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
     let mut path = c.ident()?.to_owned();
     while c.eat("::") {
         path = modules::join(&path, c.ident()?);
@@ -40,6 +40,7 @@ fn members<'a>(
                 name,
                 Decl {
                     bindings: vec![],
+                    trait_default: d.head.t.iter().any(|t| t.text == "trait"),
                     owner: Some(owner),
                     interface: interface.map(str::to_owned),
                     module: d.module.clone(),
@@ -52,6 +53,30 @@ fn members<'a>(
         }
     }
     Ok(result)
+}
+
+type Implementation<'a> = (Option<String>, Vec<(TypeId, impls::Bindings<'a>)>);
+
+pub(super) fn implementation<'a>(d: &Decl<'a>, names: &Names) -> Option<Implementation<'a>> {
+    let mut head = d.head;
+    head.eat("unsafe");
+    if !head.eat("impl") {
+        return None;
+    }
+    let params = if head.peek() == "<" {
+        Some(impls::parameters(&mut head).ok()?)
+    } else {
+        None
+    };
+    let interface = if head.t.iter().any(|t| t.text == "for") {
+        let path = qualified(&mut head, names, &d.module).ok()?;
+        head.expect("for").ok()?;
+        Some(path)
+    } else {
+        None
+    };
+    let owners = impls::owners(head, names, &d.module, params.as_deref()).ok()?;
+    Some((interface, owners))
 }
 
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
@@ -104,33 +129,12 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
         return Err("ambiguous Rust Drop trait".into());
     }
     for d in &krate.decls {
-        let mut head = d.head;
-        head.eat("unsafe");
-        if !head.eat("impl") {
+        let Some((interface, owners)) = implementation(d, &krate.names) else {
+            continue;
+        };
+        if interface.as_ref().is_some_and(|path| !traits.contains_key(path)) {
             continue;
         }
-        let params = if head.peek() == "<" {
-            let Ok(params) = impls::parameters(&mut head) else {
-                continue;
-            };
-            Some(params)
-        } else {
-            None
-        };
-        let interface = if head.t.iter().any(|t| t.text == "for") {
-            let Ok(path) = qualified(&mut head, &krate.names, &d.module) else {
-                continue;
-            };
-            if !head.eat("for") || !traits.contains_key(&path) {
-                continue;
-            }
-            Some(path)
-        } else {
-            None
-        };
-        let Ok(owners) = impls::owners(head, &krate.names, &d.module, params.as_deref()) else {
-            continue;
-        };
         for (owner, bindings) in owners {
             // A method with an unresolved cfg, attribute or signature
             // can still win method lookup. Never fall back to a different
@@ -145,6 +149,8 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                         let path = krate
                             .names
                             .item_path(Some(owner), interface.as_deref(), &decl.module, pair[1].text);
+                        let base = krate.names.item_path(Some(owner), None, &decl.module, pair[1].text);
+                        krate.names.associated.method(base, interface.clone());
                         krate.names.method_candidates.insert(path);
                     }
                 }
@@ -201,18 +207,10 @@ impl Names {
 impl<'a> Parser<'_, 'a> {
     pub(super) fn trait_call(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
-        c.expect("<")?;
-        let owner = c.scalar_type(self.names, self.module)?;
-        if !self.names.types.paths.contains_key(&owner) {
-            return Err("unsupported trait receiver".into());
+        let path = c.qualified_item(self.names, self.module, associated::Kind::Value)?;
+        if let Some((ty, n)) = self.names.constant(&path)? {
+            return Ok(expr::expr(loc, ty, EK::Const(n)));
         }
-        c.expect("as")?;
-        let interface = qualified(c, self.names, self.module)?;
-        c.expect(">")?;
-        c.expect("::")?;
-        let path = self
-            .names
-            .item_path(Some(owner), Some(&interface), self.module, c.ident()?);
         self.direct_call(loc, &path, None, c.group("(")?, depth)
     }
 

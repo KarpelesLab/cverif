@@ -419,12 +419,9 @@ impl<'a> Parser<'_, 'a> {
                     } else {
                         let before = c.t;
                         let ty = c.scalar_type(self.names, self.module)?;
-                        let name = before[..before.len() - c.t.len()]
-                            .iter()
-                            .map(|t| t.text)
-                            .collect::<String>();
-                        let spelling = self.names.primitive_name(self.module, &name).unwrap_or("");
-                        inferred_type(ty, spelling)?
+                        let target = Cursor::new(&before[..before.len() - c.t.len()], c.file);
+                        let spelling = associated::primitive_target(self.names, self.module, target);
+                        inferred_type(ty, spelling.as_deref().unwrap_or(""))?
                     });
                 }
                 i += 1;

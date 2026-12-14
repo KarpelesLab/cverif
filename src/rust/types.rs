@@ -247,10 +247,11 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         }
     }
     let mut pending = impls::requests(&krate.decls, names)?;
+    let mut associated = None;
     // Each successful pass resolves at least one more name. Unresolved
     // dependencies remain unknown types and only fail bodies using them.
     for _ in 0..64 {
-        let before = unresolved.len() + pending.len();
+        let before = unresolved.len() + pending.len() + associated.as_ref().map_or(0, Vec::len);
         pending.retain(|request| {
             let Some((path, args, scoped)) = request.resolve(names) else {
                 return true;
@@ -294,14 +295,18 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                     return true;
                 }
             } else if *kind == "type" {
-                let result = head.expect("=").and_then(|_| head.ty(prog, names, &d.module));
-                let Ok(ty) = result else { return true };
+                if !head.eat("=") {
+                    return true;
+                }
+                let target = head;
+                let Ok(ty) = head.ty(prog, names, &d.module) else {
+                    return true;
+                };
                 if !head.t.is_empty() {
                     return true;
                 }
-                let target = initial.t[1..].iter().map(|t| t.text).collect::<String>();
-                if let Some(name) = names.primitive_name(&d.module, &target) {
-                    names.primitive_names.insert(path.clone(), name.to_owned());
+                if let Some(name) = associated::primitive_target(names, &d.module, target) {
+                    names.primitive_names.insert(path.clone(), name);
                 }
                 ty
             } else {
@@ -317,7 +322,21 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             names.types.named.insert(path.clone(), ty);
             false
         });
-        if before == unresolved.len() + pending.len() || unresolved.is_empty() && pending.is_empty() {
+        if let Some(items) = &mut associated {
+            associated::resolve(prog, names, items);
+        }
+        let remaining = unresolved.len() + pending.len() + associated.as_ref().map_or(0, Vec::len);
+        if before == remaining || remaining == 0 {
+            if associated.is_none() {
+                // Establish concrete owners before looking up their items.
+                // Declarations using an associated type or constant are
+                // retried alongside the definitions on the next pass.
+                let items = associated::collect(names, &krate.decls)?;
+                if !items.is_empty() {
+                    associated = Some(items);
+                    continue;
+                }
+            }
             break;
         }
     }

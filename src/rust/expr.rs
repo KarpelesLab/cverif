@@ -823,6 +823,12 @@ impl<'a> Parser<'_, 'a> {
                             let owner = impls::concrete_path(c, self.names, self.module, &path)?;
                             if c.eat("::") {
                                 let method = modules::join(&owner, c.ident()?);
+                                let method =
+                                    self.names
+                                        .associated_path(self.module, &name, method, associated::Kind::Value)?;
+                                if let Some((ty, n)) = self.names.constant(&method)? {
+                                    return Ok(expr(loc, ty, EK::Const(n)));
+                                }
                                 if c.peek() != "(" {
                                     return self.function_item(loc, &method);
                                 }
@@ -876,6 +882,9 @@ impl<'a> Parser<'_, 'a> {
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }
+                let path = self
+                    .names
+                    .associated_path(self.module, &name, path, associated::Kind::Value)?;
                 if let Some((ty, v)) = self.names.constant(&path)? {
                     return Ok(expr(loc, ty, EK::Const(v)));
                 }

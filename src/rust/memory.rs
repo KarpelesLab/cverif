@@ -92,11 +92,23 @@ pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
 
 pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<u32> {
     if !c.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
-        let mut name = c.ident()?.to_owned();
-        while c.eat("::") {
-            name = modules::join(&name, c.ident()?);
-        }
-        let path = names.resolve(module, &name)?;
+        let path = if c.peek() == "<" {
+            c.qualified_item(names, module, associated::Kind::Value)?
+        } else {
+            let mut name = c.ident()?.to_owned();
+            let path = loop {
+                if !c.eat("::") {
+                    break names.resolve(module, &name)?;
+                }
+                if c.peek() == "<" {
+                    let owner = impls::concrete_path(c, names, module, &names.resolve(module, &name)?)?;
+                    c.expect("::")?;
+                    break modules::join(&owner, c.ident()?);
+                }
+                name = modules::join(&name, c.ident()?);
+            };
+            names.associated_path(module, &name, path, associated::Kind::Value)?
+        };
         let Some((UINT, n)) = names.constant(&path)? else {
             return Err("expected usize constant".into());
         };

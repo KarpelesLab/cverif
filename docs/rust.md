@@ -218,7 +218,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   type alias. The v0 symbol has to identify that owner and item as a method.
 - A local trait with a concrete implementation can use static dispatch,
   including default methods and qualified calls like `<H as Read>::delta(h)`.
-  Ambiguous method lookup can leave a body unsupported.
+  Associated types such as `Self::Word` and `<H as Read>::Word` can appear
+  in signatures and type aliases. Integer and boolean constants can come
+  from an inherent impl, a trait impl or a trait default. A default body
+  resolves `Self::N` through the trait, even when `H::N` is inherent.
+  Ambiguous lookup and unresolved overrides can leave a body unsupported.
 - A native function can receive `&dyn Trait` or `&mut dyn Trait` for a
   simple local trait. cverif assumes a data pointer followed by a vtable
   pointer. It checks the indirect target at the method's declared position

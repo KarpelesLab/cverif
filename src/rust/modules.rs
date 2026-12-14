@@ -36,6 +36,7 @@ pub(super) struct Names {
     pub const_names: HashSet<String>,
     pub statics: HashMap<String, Result<u32>>,
     pub current_impl: Option<super::TypeId>,
+    pub associated: super::associated::Scope,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
     // Keep Rust spellings of primitive aliases and generic substitutions.
     // Some distinct Rust types share a TypeId on Thumb.
@@ -287,6 +288,9 @@ impl Names {
             return Some(name);
         }
         let path = self.resolve(module, name).ok()?;
+        let path = self
+            .associated_path(module, name, path, super::associated::Kind::Type)
+            .ok()?;
         if let Some((lib, item)) = self.dependency_item(&path).ok()? {
             return lib.names.primitive_names.get(&item).map(String::as_str);
         }

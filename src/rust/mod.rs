@@ -3,6 +3,7 @@
 //! front end. In particular no compiler output stands in for the source.
 
 mod asm;
+mod associated;
 mod atomic;
 mod block_expr;
 mod callback;
@@ -234,6 +235,12 @@ impl<'s> Tokens<'_, 's> {
     }
 
     fn scalar_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
+        if self.peek() == "<" {
+            let path = self.qualified_item(names, module, associated::Kind::Type)?;
+            return names
+                .scalar_type(&path)?
+                .ok_or_else(|| format!("unknown Rust associated type '{path}'"));
+        }
         let mut name = self.ident()?.to_owned();
         while self.eat("::") {
             name.push_str("::");
@@ -246,6 +253,7 @@ impl<'s> Tokens<'_, 's> {
         if self.peek() == "<" {
             path = impls::concrete_path(self, names, module, &path)?;
         }
+        let path = names.associated_path(module, &name, path, associated::Kind::Type)?;
         names
             .scalar_type(&path)?
             .ok_or_else(|| format!("unsupported Rust type '{name}'"))
@@ -327,6 +335,7 @@ fn primitive(name: &str) -> Option<TypeId> {
 
 struct Item<'a> {
     bindings: impls::Bindings<'a>,
+    trait_default: bool,
     owner: Option<TypeId>,
     interface: Option<String>,
     module: String,
@@ -594,6 +603,7 @@ fn imports<'a>(
         let id = externs.function(prog, f)?;
         out.push(Item {
             bindings: vec![],
+            trait_default: false,
             owner: None,
             interface: None,
             module: module.to_owned(),
@@ -608,6 +618,7 @@ fn imports<'a>(
 
 struct Decl<'a> {
     bindings: impls::Bindings<'a>,
+    trait_default: bool,
     owner: Option<TypeId>,
     interface: Option<String>,
     module: String,
@@ -704,6 +715,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         krate.decls.push(Decl {
             bindings: vec![],
+            trait_default: false,
             owner: None,
             interface: None,
             module: module.into(),
@@ -719,6 +731,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
 fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
     for Decl {
         bindings,
+        trait_default,
         owner,
         interface,
         module,
@@ -729,6 +742,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
     } in std::mem::take(&mut krate.decls)
     {
         krate.names.current_impl = owner;
+        krate.names.associated.context = interface.clone().map(|path| (path, trait_default));
         let module = module.as_str();
         head.eat("const");
         head.eat("unsafe");
@@ -805,6 +819,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
             bindings,
+            trait_default,
             owner,
             interface,
             module: module.to_owned(),
@@ -925,6 +940,8 @@ pub(crate) fn parse_unit(
         let scoped;
         let (module, id, body, names) = if let Some(Item {
             bindings,
+            interface,
+            trait_default,
             owner,
             module,
             id,
@@ -933,6 +950,7 @@ pub(crate) fn parse_unit(
         }) = items.next()
         {
             krate.names.current_impl = owner;
+            krate.names.associated.context = interface.map(|path| (path, trait_default));
             let Some(body) = body else { continue };
             if bindings.is_empty() {
                 (module, id, body, &krate.names)
@@ -1006,6 +1024,7 @@ pub(crate) fn parse_unit(
     }
     if opts.cargo {
         krate.names.current_impl = None;
+        krate.names.associated.context = None;
         libraries.insert(
             sources[0].path.clone(),
             Arc::new(modules::Library {
