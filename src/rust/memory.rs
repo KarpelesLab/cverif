@@ -247,13 +247,39 @@ impl<'a> Parser<'_, 'a> {
         if n > MAX_ELEMENTS {
             return Err("Rust array initializer exceeds expansion limit".into());
         }
-        let elem = expected
-            .or_else(|| {
-                values
-                    .iter()
-                    .find_map(|v| self.prog.types.get(v.ty as usize).map(|_| v.ty))
-            })
-            .ok_or("Rust array needs an element type")?;
+        let elem = expected.or_else(|| {
+            values
+                .iter()
+                .find_map(|v| self.prog.types.get(v.ty as usize).map(|_| v.ty))
+        });
+        let Some(elem) = elem else {
+            if values.is_empty() || !values.iter().all(|v| infer::untyped(v.ty)) {
+                return Err("Rust array needs an element type".into());
+            }
+            // Before a later use fixes the element type there is no stride
+            // or storage. Keep each expression once with its repetition count.
+            let items = values.into_iter().map(|x| (repeat.unwrap_or(1), x)).collect();
+            return Ok(expr(
+                loc,
+                expr::INFER_ARRAY,
+                EK::Compound {
+                    var: u32::MAX,
+                    zero: false,
+                    items,
+                },
+            ));
+        };
+        self.array_values(loc, elem, values, repeat)
+    }
+
+    pub(super) fn array_values(
+        &mut self,
+        loc: Loc,
+        elem: TypeId,
+        mut values: Vec<Expr>,
+        repeat: Option<u32>,
+    ) -> Result<Expr> {
+        let n = repeat.unwrap_or(values.len() as u32);
         if !self.prog.is_arith(elem) {
             return Err("unsupported Rust array element type".into());
         }

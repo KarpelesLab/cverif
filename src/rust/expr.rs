@@ -12,11 +12,12 @@ pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 pub(super) const INFER_RESULT: TypeId = TypeId::MAX - 3;
 pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
 pub(super) const NEVER: TypeId = TypeId::MAX - 5;
+pub(super) const INFER_ARRAY: TypeId = TypeId::MAX - 6;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
         ty,
-        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER
+        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER | INFER_ARRAY
     )
 }
 
@@ -170,6 +171,26 @@ impl<'a> Parser<'_, 'a> {
                 EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
                 _ => return Err("unsupported inferred Rust tuple".into()),
+            };
+        }
+        if x.ty == INFER_ARRAY
+            && let Some((elem, _)) = memory::fixed(self.prog, ty)
+        {
+            x.ty = ty;
+            x.kind = match x.kind {
+                EK::Load(mut place) => {
+                    self.constrain(&mut place, ty)?;
+                    EK::Load(place)
+                }
+                EK::Compound { items, .. } => {
+                    let repeat = (items.len() == 1).then(|| items[0].0);
+                    let values = items.into_iter().map(|(_, x)| x).collect();
+                    x = self.array_values(x.loc, elem, values, repeat)?;
+                    return self.resolve(x, ty);
+                }
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                _ => return Err("unsupported inferred Rust array".into()),
             };
         }
         if infer::tagged(x.ty)

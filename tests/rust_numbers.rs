@@ -1350,3 +1350,37 @@ fn numeric_byte_arrays_require_the_exact_type() {
         assert!(p.funcs[0].unsupported.is_some(), "{invalid}");
     }
 }
+
+#[test]
+fn rustc_inferred_local_arrays() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn array()->u32{let a=[1,2,3,4];u32::from_be_bytes(a)}
+        #[unsafe(no_mangle)] pub fn repeated()->u64{let a=[123;8];u64::from_le_bytes(a)}
+        #[unsafe(no_mangle)] pub fn aliases()->i16{let x=0xef;let a=[x,x-1];let b=a;i16::from_le_bytes(b)}
+        #[unsafe(no_mangle)] pub fn cond(b:bool)->u32{let a=if b{[1,2,3,4]}else{[5;4]};u32::from_ne_bytes(a)}
+        #[unsafe(no_mangle)] pub fn local()->i16{i16::from_ne_bytes({let x=[3,2];x})}
+        #[unsafe(no_mangle)] pub fn effect(mut n:u32)->u32{let x=[{n=n.wrapping_add(1);4};4];u32::from_be_bytes(x)^n}
+        #[unsafe(no_mangle)] pub fn typed()->u16{let x=[11,12,13,14];let y:[u16;4]=x; y[2]}
+        #[unsafe(no_mangle)] pub fn float()->f32{let x=[1.0,2.5];let y:[f32;2]=x; y[0]}
+        #[unsafe(no_mangle)] pub fn reused()->u32{let a=[1,2,3,4];let x=u32::from_be_bytes(a); u32::from_le_bytes(a)^x}
+        #[unsafe(no_mangle)] pub fn modify(b:u8)->u32{let mut a=[1,2,3,4];let x=u32::from_be_bytes(a); a[3]=b; u32::from_le_bytes(a)^x}
+    "#;
+    if let Some(image) = compile("inferred-array", src, "thumbv7em-none-eabi", true) {
+        proved(checked(&image, src), src);
+        let wrong = checked(&image, &src.replace("n=n.wrapping_add(1)", "n=n.wrapping_add(4)"));
+        let f = wrong.funcs.iter().find(|f| f.name == "effect").unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+    for invalid in [
+        "let a=[1,2,3];u32::from_le_bytes(a)",
+        "let a=[1;5];u32::from_le_bytes(a)",
+        "let a=[0;4];let b:[u16;4]=a;u32::from_be_bytes(a)",
+        "let a=[1.0;4];u32::from_ne_bytes(a)",
+        "let a=if b{[1,2,3,4]}else{[1,2]};u32::from_ne_bytes(a)",
+        "let x=1;let a=[x;4];let y:u16=x;u32::from_ne_bytes(a)",
+    ] {
+        let src = format!("#[no_mangle] pub fn f(b:bool)->u32{{{invalid}}}");
+        let p = cverif::rust::parse_text("bytes.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{invalid}");
+    }
+}
