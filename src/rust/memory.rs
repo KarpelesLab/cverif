@@ -528,6 +528,11 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.check_memory_method(name)?;
+        if matches!(name, "is_ascii" | "starts_with" | "ends_with" | "eq_ignore_ascii_case")
+            && string::byte_view(self.prog, x.ty)
+        {
+            return self.bytes_method(x, name, args, depth);
+        }
         if matches!(name, "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
             return self.lookup(x, name, args, depth);
         }

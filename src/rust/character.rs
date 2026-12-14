@@ -90,8 +90,8 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
     ) -> Result<Expr> {
         let ascii = name.contains("ascii");
-        if self.array_traits && (receiver.ty != owner || ascii) {
-            return Err(format!("possible trait method '{name}'"));
+        if receiver.ty != owner || ascii {
+            self.check_memory_method(name)?;
         }
         let load = |pointer: Expr| {
             let loc = pointer.loc;
@@ -174,7 +174,7 @@ fn ranges(tm: &mut Terms, x: T, ranges: &[(u64, u64)]) -> T {
     any
 }
 
-fn ascii_case(tm: &mut Terms, x: T, upper: bool) -> T {
+pub(crate) fn ascii_case(tm: &mut Terms, x: T, upper: bool) -> T {
     let convert = if upper {
         within(tm, x, 0x61, 0x7a)
     } else {

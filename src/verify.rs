@@ -4682,6 +4682,46 @@ fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
     true
 }
 
+/// Rust byte and string comparisons may call memcmp even for three
+/// bytes. Compute the comparison from the binary's arguments and memory.
+/// The library contract specifies the sign only. A fresh unspecified
+/// magnitude leaves every result of the right sign possible.
+fn rust_memcmp(ctx: &mut Ctx, job: &Job, m: &mut Machine, count: &mut usize) -> R<()> {
+    let len = ctx.settle(m.regs[2])?;
+    let Some(n) = ctx.unique_value(len).filter(|&n| n <= crate::c::exec::MAX_MEM_INLINE) else {
+        return Err(Stop::Unsupported("Rust memcmp needs a bounded byte count".into()));
+    };
+    let mut init = image_init(job.image, m.mem.epoch, None);
+    let mut equal = ctx.tm.tru();
+    let mut less = ctx.tm.fals();
+    for i in 0..n {
+        let a = ctx.tm.add_const(m.regs[0], i);
+        let b = ctx.tm.add_const(m.regs[1], i);
+        let x = ctx.mem_read(&m.mem, a, 1, &mut init);
+        let y = ctx.mem_read(&m.mem, b, 1, &mut init);
+        let smaller = ctx.tm.ult(x, y);
+        let first = ctx.tm.and(equal, smaller);
+        less = ctx.tm.or(less, first);
+        let same = ctx.tm.eq(x, y);
+        equal = ctx.tm.and(equal, same);
+    }
+    *count += 1;
+    let bits = ctx.event_sym(&format!("memcmp{count}"), 32);
+    ctx.unspecified.insert(bits);
+    let sign = ctx.tm.konst(32, 1 << 31);
+    let mask = ctx.tm.konst(32, 0x7fff_ffff);
+    let negative = ctx.tm.or(bits, sign);
+    let positive = ctx.tm.and(bits, mask);
+    let nz = ctx.tm.nonzero(positive);
+    let one = ctx.tm.konst(32, 1);
+    let positive = ctx.tm.ite(nz, positive, one);
+    let unequal = ctx.tm.ite(less, negative, positive);
+    let zero = ctx.tm.konst(32, 0);
+    let value = ctx.tm.ite(equal, zero, unequal);
+    m.finish_call(ctx, 1000 + *count, Some(value), None);
+    Ok(())
+}
+
 /// The value of the binary's call of a library string function on read-only constants (see
 /// `model_string_call`), None where it is not one.
 fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Option<T> {
@@ -7544,6 +7584,21 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     inline_taken.push(i);
                     note_meaning(job, &routine);
+                    continue;
+                }
+                if name == "memcmp"
+                    && !defined(job, &name)
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && cx
+                        .inline_mem
+                        .iter()
+                        .any(|&(event, what, _)| event == k && what == "memcmp")
+                {
+                    if !meaning {
+                        return Err(no_code(&name));
+                    }
+                    rust_memcmp(ctx, job, &mut m, &mut helper_calls)?;
+                    note_meaning(job, &name);
                     continue;
                 }
                 if folded && !meaning {

@@ -68,9 +68,22 @@ pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
     Ok((out, bytes))
 }
 
+pub(super) fn byte_view(prog: &Program, ty: TypeId) -> bool {
+    memory::slice_elem(prog, ty) == Some(UCHAR)
+        || memory::is_ref(prog, ty)
+            && prog
+                .pointee(ty)
+                .and_then(|elem| memory::fixed(prog, elem))
+                .is_some_and(|(elem, _)| elem == UCHAR)
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(super) fn string_literal(&mut self, loc: Loc, token: &str) -> Result<Expr> {
         let (data, bytes) = literal(token)?;
+        self.string_data(loc, data, bytes)
+    }
+
+    fn string_data(&mut self, loc: Loc, data: Vec<u8>, bytes: bool) -> Result<Expr> {
         let n = u32::try_from(data.len()).map_err(|_| "string is too long")?;
         let array = memory::array_type(self.prog, UCHAR, n)?;
         let id = self.prog.strings.len() as u32;
@@ -90,11 +103,47 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn str_method(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
         match name {
             "as_bytes" => {
+                self.check_memory_method(name)?;
                 args.done()?;
                 self.as_slice_value(x)
             }
-            "len" | "is_empty" | "as_ptr" => self.array_method(x, name, args, depth),
+            "len" | "is_empty" | "as_ptr" | "is_ascii" | "starts_with" | "ends_with" | "eq_ignore_ascii_case" => {
+                self.array_method(x, name, args, depth)
+            }
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
+    }
+
+    pub(super) fn bytes_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        if name == "is_ascii" {
+            args.done()?;
+            let (data, len) = self.array_parts(x)?;
+            self.prog.strict_aliasing_off = true;
+            return Ok(self.builtin("__builtin_rust.bytes.is_ascii".into(), BOOL, vec![data, len]));
+        }
+        let mut pattern = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        // A char pattern matches the corresponding UTF-8 bytes at a
+        // boundary. Construct them only for source constants.
+        if memory::is_str(self.prog, x.ty) && matches!(name, "starts_with" | "ends_with") && pattern.ty == RUST_CHAR {
+            let n = constant::fold(self.prog, &pattern).ok_or("expected constant character pattern")?;
+            let c = char::from_u32(n as u32).ok_or("invalid character pattern")?;
+            pattern = self.string_data(pattern.loc, c.to_string().into_bytes(), false)?;
+        }
+        self.bytes_test(x, pattern, name)
+    }
+
+    pub(super) fn bytes_test(&mut self, left: Expr, right: Expr, name: &str) -> Result<Expr> {
+        if !byte_view(self.prog, left.ty)
+            || !byte_view(self.prog, right.ty)
+            || memory::is_str(self.prog, left.ty) != memory::is_str(self.prog, right.ty)
+        {
+            return Err("expected two strings or two borrowed byte sequences".into());
+        }
+        let (a, len) = self.array_parts(left)?;
+        let (b, n) = self.array_parts(right)?;
+        self.prog.strict_aliasing_off = true;
+        Ok(self.builtin(format!("__builtin_rust.bytes.{name}"), BOOL, vec![a, len, b, n]))
     }
 }

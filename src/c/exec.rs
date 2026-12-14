@@ -4443,7 +4443,8 @@ pub struct CExec<'a> {
     steps: Vec<(T, T)>,
     /// Calls of `memcpy`, `memmove` and `memset` of a known length that the source made as
     /// the memory effect they are, instead of events: (number of events made before it,
-    /// name, length).  Also the objects an initialiser clears, named `ZERO_INIT` (the
+    /// name, length). Also Rust byte comparisons that may call memcmp,
+    /// and objects an initialiser clears, named `ZERO_INIT` (the
     /// stores are counted where calls are reordered, see `commute_pure`).
     pub(crate) inline_mem: Vec<(usize, &'static str, u64)>,
     /// Calls of the C library's `strlen`, `strcmp` and `memcmp` on string literals whose
@@ -9139,6 +9140,9 @@ impl<'a> CExec<'a> {
             // contain the dot, and asm labels are not Rust expressions.
             name if name.starts_with("__builtin_rust.") && self.rust_body() => {
                 let method = &name["__builtin_rust.".len()..];
+                if let Some(op) = method.strip_prefix("bytes.") {
+                    return self.rust_bytes_test(ctx, e, op, &vals);
+                }
                 if let Some(op) = method.strip_prefix("slice.") {
                     return self.rust_slice_write(ctx, e, op, args, &vals);
                 }

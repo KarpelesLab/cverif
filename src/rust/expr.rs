@@ -303,6 +303,9 @@ impl<'a> Parser<'_, 'a> {
             ));
         }
         if precedence(s) == 3 {
+            if matches!(s, "==" | "!=") && string::byte_view(self.prog, a.ty) && string::byte_view(self.prog, b.ty) {
+                return self.bytes_test(a, b, if s == "==" { "eq" } else { "ne" });
+            }
             // A comparison's result is bool, so any constraint on the
             // operands may come later, e.g. while i < 4 { a[i] ... }.
             let deferred = a.ty == b.ty

@@ -159,3 +159,66 @@ impl CExec<'_> {
         Ok(ctx.tm.konst(32, 0))
     }
 }
+
+impl CExec<'_> {
+    /// Rust strings and byte slices compare their contents. Branch on the
+    /// lengths first: neither a short prefix match nor an unequal-length
+    /// equality test may read past the end of the shorter view.
+    pub(super) fn rust_bytes_test(&mut self, ctx: &mut Ctx, e: &Expr, method: &str, values: &[(T, bool)]) -> R<T> {
+        let &[(mut base, _), (len, _), ref rest @ ..] = values else {
+            return self.unsupported("invalid Rust byte sequence", e);
+        };
+        let (other, count) = match (method, rest) {
+            ("is_ascii", []) => (None, len),
+            ("eq" | "ne" | "eq_ignore_ascii_case" | "starts_with" | "ends_with", &[(other, _), (n, _)]) => {
+                let fits = if matches!(method, "starts_with" | "ends_with") {
+                    ctx.tm.ule(n, len)
+                } else {
+                    ctx.tm.eq(n, len)
+                };
+                if !ctx.branch(fits)? {
+                    return Ok(ctx.tm.konst(8, u64::from(method == "ne")));
+                }
+                if method == "ends_with" {
+                    let offset = ctx.tm.sub(len, n);
+                    base = ctx.tm.add(base, offset);
+                }
+                if base == other {
+                    return Ok(ctx.tm.konst(8, u64::from(method != "ne")));
+                }
+                (Some(other), n)
+            }
+            _ => return self.unsupported("invalid Rust byte comparison", e),
+        };
+        let bytes = byte_count(ctx, count, 1)?;
+        if matches!(method, "eq" | "ne" | "starts_with" | "ends_with") {
+            self.inline_mem.push((self.events.len(), "memcmp", u64::from(bytes)));
+        }
+        self.range_in_object(ctx, base, count)?;
+        if let Some(other) = other {
+            self.range_in_object(ctx, other, count)?;
+        }
+        let mut all = ctx.tm.tru();
+        for i in 0..u64::from(bytes) {
+            let addr = ctx.tm.add_const(base, i);
+            let a = self.read(ctx, addr, 1);
+            let ok = if let Some(other) = other {
+                let addr = ctx.tm.add_const(other, i);
+                let b = self.read(ctx, addr, 1);
+                if method == "eq_ignore_ascii_case" {
+                    let a = crate::rust::character::ascii_case(&mut ctx.tm, a, false);
+                    let b = crate::rust::character::ascii_case(&mut ctx.tm, b, false);
+                    ctx.tm.eq(a, b)
+                } else {
+                    ctx.tm.eq(a, b)
+                }
+            } else {
+                let top = ctx.tm.extract(a, 7, 1);
+                ctx.tm.not(top)
+            };
+            all = ctx.tm.and(all, ok);
+        }
+        let result = if method == "ne" { ctx.tm.not(all) } else { all };
+        Ok(ctx.tm.zext(result, 8))
+    }
+}
