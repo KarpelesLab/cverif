@@ -11288,6 +11288,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.array_abi {
+        out.report
+            .assumes
+            .push("Rust arrays passed by value use AAPCS aggregate layout".into());
+    }
     if ctx.rust.slice_abi {
         out.report
             .assumes

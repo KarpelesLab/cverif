@@ -11816,6 +11816,7 @@ impl<'a> CExec<'a> {
             ctx.rust.unchecked |= a.unchecked;
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.slice_abi |= a.slice_abi;
+            ctx.rust.array_abi |= a.array_abi;
         }
         self.activations += 1;
         // An activation whose call stack is that of a cut point (or leads to one) names its

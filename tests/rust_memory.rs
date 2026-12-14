@@ -93,7 +93,22 @@ fn thumb_references_and_arrays() {
             "change",
             "paired",
             "pass",
+            "scratch",
+            "fill",
+            "inline_array",
+            "literals",
+            "packed",
+            "pair_words",
+            "two_words",
+            "evaluate_once",
+            "evaluate_empty",
+            "literal_slice",
         ];
+        for f in &r.funcs {
+            if f.status != Status::Proved {
+                eprintln!("{}: {:?}", f.name, f.status);
+            }
+        }
         for name in names {
             let f = r
                 .funcs
@@ -101,6 +116,9 @@ fn thumb_references_and_arrays() {
                 .find(|f| f.name == name)
                 .unwrap_or_else(|| panic!("{name}: {:?}", r.absent));
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
+            if matches!(name, "packed" | "pair_words" | "two_words") {
+                assert!(f.assumes.iter().any(|s| s.contains("aggregate layout")), "{name}");
+            }
             if matches!(name, "first" | "lookup" | "paired" | "nbytes" | "change") {
                 assert!(f.assumes.iter().any(|s| s.contains("slice arguments")), "{name}");
             }
@@ -133,4 +151,13 @@ fn user_traits_can_shadow_array_methods() {
     assert!(matches!(raw(&source, code), Status::Unsupported(_)));
     let source = format!("use crate::traits::T; {f}");
     assert!(matches!(raw(&source, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn array_copies_have_distinct_storage() {
+    let source = "#[no_mangle] fn f(x:u32)->u32 { let mut a = [x; 4]; let b = a; a[2] = 0; b[2] }";
+    assert_eq!(raw(source, &[0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(source, &[0, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+    let large = "#[no_mangle] fn f(x:u32)->u32 { let a = [x; 0xffff_ffff]; a[2] }";
+    assert!(matches!(raw(large, &[0x70, 0x47]), Status::Unsupported(_)));
 }

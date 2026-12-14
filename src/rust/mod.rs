@@ -27,6 +27,7 @@ pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub native_abi: bool,
     pub slice_abi: bool,
+    pub array_abi: bool,
     pub mangled: bool,
 }
 
@@ -310,12 +311,12 @@ fn signature(
     } else {
         VOID
     };
-    if params
-        .iter()
-        .chain([&ret])
-        .any(|&t| matches!(prog.ty(t), Type::Array(..)))
-    {
-        return Err("Rust array passed by value".into());
+    for &ty in params.iter().chain([&ret]) {
+        if let Some((_, count)) = memory::fixed(prog, ty)
+            && (count == 0 || count > memory::MAX_ELEMENTS || (!c_abi && prog.size_of(ty).is_none_or(|n| n > 4)))
+        {
+            return Err("unsupported Rust array calling convention or size".into());
+        }
     }
     if memory::slice_elem(prog, ret).is_some() {
         return Err("returning a Rust slice".into());
@@ -643,16 +644,18 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             prog.funcs.push(f);
             id
         };
+        let ty = &prog.funcs[id as usize].ty;
         prog.rust.insert(
             id,
             Assumptions {
                 unchecked: false,
                 native_abi: !c_abi,
-                slice_abi: prog.funcs[id as usize]
-                    .ty
+                slice_abi: ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()),
+                array_abi: ty
                     .params
                     .iter()
-                    .any(|&t| memory::slice_elem(prog, t).is_some()),
+                    .chain([&ty.ret])
+                    .any(|&t| memory::fixed(prog, t).is_some()),
                 mangled: export.symbol.is_none(),
             },
         );

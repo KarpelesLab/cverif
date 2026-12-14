@@ -71,3 +71,70 @@ pub fn paired(a: &[u32], b: &[u32]) -> u32 {
 pub fn pass(a: &[u32; 3]) -> u32 {
     first(a)
 }
+
+#[unsafe(no_mangle)]
+pub fn scratch(x:u32, y:u32) -> u32 {
+    let mut a = [x, y, 7, 9];
+    let b = a;
+    a[1] = 5;
+    a[1].wrapping_add(b[1]) ^ b[0]
+}
+
+#[unsafe(no_mangle)]
+pub fn fill(x:u32) -> u32 {
+    let mut a: [u32; 4] = [x.rotate_left(3);4];
+    a[2] = 0;
+    a[1] ^ a[2]
+}
+
+#[unsafe(no_mangle)]
+pub fn inline_array(x:u32, y:u32) -> u32 {
+    [x, y][(x & 1) as usize]
+}
+
+#[unsafe(no_mangle)]
+pub fn literals(x:u32) -> u32 {
+    let mut a:[u16;3] = [1,2,3];
+    a[1] = x as u16;
+    (a[1] as u32) + (a[2] as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn packed(x:[u8;4]) -> u32 {
+    (x[1] as u32) ^ (x[2] as u32)
+}
+
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn pair_words(x:[u32;2]) -> u32 {
+    x[0].wrapping_add(x[1])
+}
+
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn two_words(x:u32) -> [u32;2] {
+    [x, !x]
+}
+
+fn bump(p: &mut u32) -> u32 {
+    *p = (*p).wrapping_add(1);
+    *p
+}
+
+#[unsafe(no_mangle)]
+pub fn evaluate_once(mut x: u32) -> u32 {
+    let a = [bump(&mut x);3];
+    a[0].wrapping_add(a[2]).wrapping_add(x)
+}
+
+#[unsafe(no_mangle)]
+pub fn evaluate_empty(mut x: u32) -> u32 {
+    let a = [bump(&mut x);0];
+    x.wrapping_add(a.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn literal_slice(x:u32) -> u32 {
+    let data: &[u32] = &[x, 2, 3];
+    data[0]
+}

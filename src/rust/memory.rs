@@ -23,6 +23,34 @@ pub(super) fn is_ref(prog: &Program, ty: TypeId) -> bool {
 // copies, assignments, and parameter passing. Neither word is an input
 // inferred from the binary. The layout assumption is named on the verdict.
 const SLICE: &str = "<Rust slice>";
+const ARRAY: &str = "<Rust array>";
+
+fn field(name: &str, ty: TypeId, offset: u32) -> Field {
+    Field {
+        name: name.into(),
+        ty,
+        offset,
+        bits: None,
+        public: false,
+        pointee_public: false,
+    }
+}
+
+fn record(prog: &mut Program, name: &str, fields: Vec<Field>, size: u32, align: u32) -> TypeId {
+    let id = prog.records.len() as u32;
+    prog.records.push(Record {
+        name: Some(name.into()),
+        is_union: false,
+        fields,
+        size,
+        align,
+        complete: true,
+        zero_width: vec![],
+        bit_runs: vec![],
+        anon: vec![],
+    });
+    prog.intern(Type::Record(id))
+}
 
 pub(super) fn slice_type(prog: &mut Program, elem: TypeId) -> TypeId {
     let slice = prog.intern(Type::Array(elem, None));
@@ -30,27 +58,8 @@ pub(super) fn slice_type(prog: &mut Program, elem: TypeId) -> TypeId {
         return ty;
     }
     let ptr = prog.ptr_to(elem);
-    let field = |name: &str, ty, offset| Field {
-        name: name.into(),
-        ty,
-        offset,
-        bits: None,
-        public: false,
-        pointee_public: false,
-    };
-    let id = prog.records.len() as u32;
-    prog.records.push(Record {
-        name: Some(SLICE.into()),
-        is_union: false,
-        fields: vec![field("data", ptr, 0), field("len", UINT, 4)],
-        size: 8,
-        align: 4,
-        complete: true,
-        zero_width: vec![],
-        bit_runs: vec![],
-        anon: vec![],
-    });
-    let ty = prog.intern(Type::Record(id));
+    let fields = vec![field("data", ptr, 0), field("len", UINT, 4)];
+    let ty = record(prog, SLICE, fields, 8, 4);
     prog.rust_refs.insert(slice, ty);
     ty
 }
@@ -74,19 +83,124 @@ pub(super) fn length(c: &mut Tokens<'_, '_>) -> Result<u32> {
     u32::try_from(v).map_err(|_| "array length exceeds usize".into())
 }
 
+/// Rust arrays are ordinary values. A one-member record gives them
+/// exactly the element layout, with the existing aggregate copy rules
+/// and without C's array-to-pointer decay at assignment and call sites.
 pub(super) fn array_type(prog: &mut Program, elem: TypeId, len: u32) -> Result<TypeId> {
-    let ty = prog.intern(Type::Array(elem, Some(len)));
-    if prog.size_of(ty).is_none_or(|n| n > i32::MAX as u32) {
-        return Err("Rust array is too large".into());
+    let data = prog.intern(Type::Array(elem, Some(len)));
+    let size = prog
+        .size_of(data)
+        .filter(|&n| n <= i32::MAX as u32)
+        .ok_or("Rust array is too large")?;
+    if let Some(&t) = prog.rust_arrays.get(&data) {
+        return Ok(t);
     }
+    let ty = record(prog, ARRAY, vec![field("elements", data, 0)], size, prog.align_of(elem));
+    prog.rust_arrays.insert(data, ty);
     Ok(ty)
 }
+
+pub(super) fn fixed(prog: &Program, ty: TypeId) -> Option<(TypeId, u32)> {
+    let Type::Record(id) = *prog.types.get(ty as usize)? else {
+        return None;
+    };
+    let r = &prog.records[id as usize];
+    if r.name.as_deref() != Some(ARRAY) {
+        return None;
+    }
+    match *prog.ty(r.fields[0].ty) {
+        Type::Array(elem, Some(n)) => Some((elem, n)),
+        _ => None,
+    }
+}
+
+// A repeated initializer must not expand arbitrarily large source
+// constants into IR. Array references do not need such an expansion.
+pub(super) const MAX_ELEMENTS: u32 = 16_384;
 
 fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
 
-impl Parser<'_, '_> {
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn array_literal(&mut self, c: &mut Cursor<'a>, expected: Option<TypeId>, depth: usize) -> Result<Expr> {
+        let loc = c.loc();
+        let mut list = c.group("[")?;
+        let mut values = Vec::new();
+        let mut repeat = None;
+        while !list.t.is_empty() {
+            values.push(self.parse_expr(&mut list, 1, depth + 1)?);
+            if values.len() == 1 && list.eat(";") {
+                repeat = Some(length(&mut list)?);
+                list.done()?;
+                break;
+            }
+            if !list.eat(",") {
+                list.done()?;
+            }
+        }
+        let n = repeat.unwrap_or(values.len() as u32);
+        if n > MAX_ELEMENTS {
+            return Err("Rust array initializer exceeds expansion limit".into());
+        }
+        let elem = expected
+            .or_else(|| {
+                values
+                    .iter()
+                    .find_map(|v| self.prog.types.get(v.ty as usize).map(|_| v.ty))
+            })
+            .ok_or("Rust array needs an element type")?;
+        if !self.prog.is_arith(elem) {
+            return Err("unsupported Rust array element type".into());
+        }
+        let stride = self.prog.size_of(elem).unwrap();
+        let ty = array_type(self.prog, elem, n)?;
+        let mut items = Vec::with_capacity(n as usize);
+        let mut before = None;
+        if let Some(n) = repeat {
+            let value = self.resolve(values.pop().unwrap(), elem)?;
+            // The operand is evaluated exactly once, even for [f(); 0].
+            // Keep one copy of its expression regardless of the repetition count.
+            if n == 0 {
+                before = Some(value);
+            } else if matches!(value.kind, EK::Const(_) | EK::FConst(_)) {
+                items.extend((0..n).map(|i| (i * stride, value.clone())));
+            } else {
+                let id = self.locals.len() as u32;
+                self.locals.push(Local {
+                    name: "<repeat>".into(),
+                    ty: elem,
+                });
+                let place = || Box::new(expr(loc, elem, EK::Local(id)));
+                items.push((0, expr(loc, elem, EK::Assign(place(), Box::new(value)))));
+                items.extend((1..n).map(|i| (i * stride, expr(loc, elem, EK::Load(place())))));
+            }
+        } else {
+            for (i, v) in values.into_iter().enumerate() {
+                items.push((i as u32 * stride, self.resolve(v, elem)?));
+            }
+        }
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<array>".into(),
+            ty,
+        });
+        let place = expr(
+            loc,
+            ty,
+            EK::Compound {
+                var,
+                zero: false,
+                items,
+            },
+        );
+        let value = expr(loc, ty, EK::Load(Box::new(place)));
+        Ok(match before {
+            Some(v) => expr(loc, ty, EK::Comma(Box::new(v), Box::new(value))),
+            None => value,
+        })
+    }
+
     pub(super) fn borrow(&mut self, x: Expr) -> Result<Expr> {
         let EK::Load(place) = x.kind else {
             return Err("expected a place to borrow".into());
@@ -105,7 +219,7 @@ impl Parser<'_, '_> {
             Some(Type::Ptr(elem)) if is_ref(self.prog, ty) => *elem,
             _ => ty,
         };
-        matches!(self.prog.types.get(ty as usize), Some(Type::Array(..))) || slice_elem(self.prog, ty).is_some()
+        fixed(self.prog, ty).is_some() || slice_elem(self.prog, ty).is_some()
     }
 
     pub(super) fn as_slice_value(&mut self, array: Expr) -> Result<Expr> {
@@ -157,9 +271,7 @@ impl Parser<'_, '_> {
         } else {
             return Err("expected array place".into());
         };
-        let Type::Array(elem, Some(len)) = *self.prog.ty(array) else {
-            return Err("expected fixed-size array".into());
-        };
+        let (elem, len) = fixed(self.prog, array).ok_or("expected fixed-size array")?;
         let ptr = self.prog.ptr_to(elem);
         let data = expr(loc, ptr, EK::Cast(Box::new(base)));
         let count = expr(loc, UINT, EK::Const(u64::from(len)));

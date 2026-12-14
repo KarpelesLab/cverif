@@ -824,6 +824,8 @@ pub struct Program {
     /// Rust references use a distinct id from the raw pointer with the
     /// same layout. The key is the target type of the reference.
     pub(crate) rust_refs: HashMap<TypeId, TypeId>,
+    /// Fixed-size Rust array values by element layout.
+    pub(crate) rust_arrays: HashMap<TypeId, TypeId>,
     /// Rust functions by id, with the assumptions their proofs need.
     pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,

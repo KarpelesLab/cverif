@@ -135,8 +135,8 @@ impl<'a> Parser<'_, 'a> {
         {
             x = self.as_slice_value(x)?;
         }
-        if matches!(self.prog.types.get(x.ty as usize), Some(Type::Array(..))) {
-            return Err("Rust array used as a value".into());
+        if super::memory::fixed(self.prog, x.ty).is_some_and(|(_, n)| n > super::memory::MAX_ELEMENTS) {
+            return Err("Rust array copy exceeds expansion limit".into());
         }
         if inferred(ty) || ty == VOID || ty != x.ty {
             return Err("unknown or incompatible Rust operand type (try a suffix or type annotation)".into());
@@ -453,6 +453,7 @@ impl<'a> Parser<'_, 'a> {
     fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
+            "[" => self.array_literal(c, None, depth),
             "(" | "{" | "unsafe" => {
                 if c.eat("unsafe") && c.peek() != "{" {
                     return Err("expected an unsafe block".into());
@@ -620,7 +621,13 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn value(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {
-        let x = self.parse_expr(c, 1, 0)?;
+        let x = if c.peek() == "["
+            && let Some((elem, _)) = want.and_then(|t| super::memory::fixed(self.prog, t))
+        {
+            self.array_literal(c, Some(elem), 0)?
+        } else {
+            self.parse_expr(c, 1, 0)?
+        };
         let ty = want.unwrap_or(x.ty);
         if ty == VOID && x.ty == VOID {
             return Ok(x);
