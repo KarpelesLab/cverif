@@ -164,6 +164,10 @@ pub(super) fn fixed(prog: &Program, ty: TypeId) -> Option<(TypeId, u32)> {
 // constants into IR. Array references do not need such an expansion.
 pub(super) const MAX_ELEMENTS: u32 = 16_384;
 
+pub(super) fn slice_transfer(name: &str) -> bool {
+    matches!(name, "copy_from_slice" | "clone_from_slice" | "swap_with_slice")
+}
+
 fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
@@ -618,7 +622,49 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
-    fn slice_write(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+    /// For an array like [0; N], the argument to copy_from_slice can
+    /// determine the element type needed to build the destination range.
+    /// Parse the argument once. The emitted call evaluates the receiver
+    /// first, including any side effects in the range bounds.
+    pub(super) fn inferred_transfer(
+        &mut self,
+        array: Expr,
+        range: Option<Cursor<'a>>,
+        name: &str,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.check_memory_method(name)?;
+        let shape = self.inferred_array(&array).ok_or("unknown Rust array length")?;
+        let source = self.parse_expr(&mut args, 1, depth)?;
+        let elem = if is_ref(self.prog, source.ty) {
+            fixed(self.prog, self.prog.pointee(source.ty).unwrap()).map(|(elem, _)| elem)
+        } else {
+            slice_elem(self.prog, source.ty)
+        }
+        .ok_or("expected a borrowed Rust array or slice")?;
+        let ty = array_type(self.prog, elem, shape.len)?;
+        let array = self.resolve(array, ty)?;
+        let receiver = if let Some(bounds) = range {
+            let (view, sliced) = self.subscript(array, bounds, depth)?;
+            if !sliced {
+                return Err("expected a Rust array range".into());
+            }
+            view
+        } else {
+            array
+        };
+        self.slice_write(receiver, name, args, depth, Some(source))
+    }
+
+    fn slice_write(
+        &mut self,
+        x: Expr,
+        name: &str,
+        mut args: Cursor<'a>,
+        depth: usize,
+        source: Option<Expr>,
+    ) -> Result<Expr> {
         let (base, len) = self.array_parts(x)?;
         let elem = self.prog.pointee(base.ty).unwrap();
         if matches!(name, "clone_from_slice" | "fill") {
@@ -626,9 +672,12 @@ impl<'a> Parser<'_, 'a> {
         }
         let mut values = vec![base, len.clone()];
         match name {
-            "copy_from_slice" | "clone_from_slice" | "swap_with_slice" => {
+            name if slice_transfer(name) => {
                 let ty = slice_type(self.prog, elem);
-                let src = self.value_at(&mut args, Some(ty), depth)?;
+                let src = match source {
+                    Some(src) => self.resolve(src, ty)?,
+                    None => self.value_at(&mut args, Some(ty), depth)?,
+                };
                 let (src, n) = self.array_parts(src)?;
                 values.extend([src, n]);
             }
@@ -701,7 +750,7 @@ impl<'a> Parser<'_, 'a> {
             name,
             "len" | "is_empty" | "as_slice" | "as_mut_slice" | "as_ptr" | "as_mut_ptr"
         ) {
-            return self.slice_write(x, name, args, depth + 1);
+            return self.slice_write(x, name, args, depth + 1, None);
         }
         args.done()?;
         let loc = x.loc;

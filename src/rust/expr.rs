@@ -527,6 +527,9 @@ impl<'a> Parser<'_, 'a> {
 
     fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
+        if ty == INFER_ARRAY && memory::slice_transfer(name) {
+            return self.inferred_transfer(a, None, name, args, depth + 1);
+        }
         if matches!(name, "len" | "is_empty")
             && let Some(array) = self.inferred_array(&a)
         {
@@ -1205,6 +1208,13 @@ impl<'a> Parser<'_, 'a> {
             }
             if c.peek() == "[" {
                 let mut sub = c.group("[")?;
+                if x.ty == INFER_ARRAY && c.peek() == "." && c.t.get(1).is_some_and(|t| memory::slice_transfer(t.text))
+                {
+                    c.expect(".")?;
+                    let name = c.next()?;
+                    x = self.inferred_transfer(x, Some(sub), name, c.group("(")?, nesting + 1)?;
+                    continue;
+                }
                 if x.ty == INFER_ARRAY && c.peek() == "=" {
                     // A later use of the array can supply the stride and
                     // bound for a store. Zero marks a pending subscript.

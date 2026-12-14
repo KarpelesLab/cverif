@@ -1411,6 +1411,65 @@ fn rustc_inferred_local_arrays() {
 }
 
 #[test]
+fn rustc_inferred_slice_destinations() {
+    let source = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn big(buf:&[u8])->u32 {
+            if buf.len()<2 { return 0; }
+            let mut out=[0;4];
+            let start=out.len()-2;
+            out[start..].copy_from_slice(&buf[..2]);
+            u32::from_be_bytes(out)
+        }
+        #[unsafe(no_mangle)] pub fn little(buf:&[u8;2])->u32 {
+            let mut out=[0;4];
+            out[..2].copy_from_slice(buf);
+            u32::from_le_bytes(out)
+        }
+        #[unsafe(no_mangle)] pub fn direct(buf:&[u16;2])->u32 {
+            let mut out=[0;2];
+            out.clone_from_slice(buf);
+            out[1] as u32
+        }
+        #[unsafe(no_mangle)] pub fn swap(buf:&mut [u16;2])->u32 {
+            let mut out=[2,3];
+            out.swap_with_slice(buf);
+            out[0] as u32
+        }
+        #[unsafe(no_mangle)] pub fn order(buf:&[u8;3])->u32 {
+            let mut out=[0;2];
+            let mut i=0;
+            out[{i=1;0}..].copy_from_slice(&buf[i..]);
+            u16::from_ne_bytes(out) as u32
+        }
+    "#;
+    let Some(image) = compile("inferred-slice", source, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, source), source);
+    let wrong = source
+        .replace("out[start..]", "out[..2]")
+        .replace("out=[2,3]", "out=[2,4]")
+        .replace("out[1]", "out[0]");
+    let report = checked(&image, &wrong);
+    for name in ["big", "direct", "swap"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+    let wrong = source.replace("buf.len()<2", "buf.len()<1").replace("i=1;0", "i=0;0");
+    let report = checked(&image, &wrong);
+    for name in ["big", "order"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+    }
+    let shadowed = source.replace("#![no_std]", "trait T { fn copy_from_slice(&self, b:&[u8]); }");
+    let report = checked(&image, &shadowed);
+    for name in ["big", "little", "order"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+    }
+}
+
+#[test]
 fn rustc_native_array_returns() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub fn single_a(a:[f32;1])->f32{a[0]}
