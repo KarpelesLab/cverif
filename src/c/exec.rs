@@ -12152,6 +12152,19 @@ impl<'a> CExec<'a> {
                 )));
             }
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
+            if self.frames.is_empty()
+                && crate::rust::tagged::slice_variant(p, f.ty.ret).is_some()
+                && let Some(size) = crate::rust::fixed_borrow_size(p, ty)
+            {
+                // An optional view into this array must not acquire
+                // the null encoding even at its one-past address.
+                let nonnull = ctx.tm.nonzero(v);
+                ctx.assume(nonnull)?;
+                let end = ctx.tm.add_const(v, size.into());
+                let nowrap = ctx.tm.ule(v, end);
+                ctx.assume(nowrap)?;
+                ctx.rust.fixed_borrow_extent = true;
+            }
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
         let mut va = None;

@@ -451,7 +451,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   `Option<&mut [u32]>`, `Result<&str, ()>` and `Result<(), &[u8]>` use
   two words. A null pointer denotes the absent view. Its length word
   is unspecified and may contain any value. A present view must have a
-  non-null pointer even when empty, and its length is checked. An error
+  non-null pointer even when empty, and its length is checked. Functions
+  returning these variants also assume non-null, non-wrapping fixed
+  array references on entry. An error
   value carrying data, such as `Result<&[u8], u32>`, requires a different
   layout and remains unsupported.
 - An array passed by value under the C ABI uses AAPCS aggregate layout.

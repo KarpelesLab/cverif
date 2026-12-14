@@ -85,6 +85,7 @@ pub(crate) struct Assumptions {
     pub slice_abi: bool,
     pub slice_return_abi: bool,
     pub slice_variant_abi: bool,
+    pub fixed_borrow_extent: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -102,6 +103,16 @@ pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
 
 pub(crate) fn slice_stride(prog: &Program, ty: TypeId) -> Option<u32> {
     prog.size_of(memory::slice_elem(prog, ty)?).filter(|&stride| stride > 0)
+}
+
+/// Only actual Rust references carry this validity requirement.
+pub(crate) fn fixed_borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
+    if !memory::is_ref(prog, ty) {
+        return None;
+    }
+    let array = prog.pointee(ty)?;
+    memory::fixed(prog, array)?;
+    prog.size_of(array)
 }
 
 /// Native slice and str results pass both words in core registers.
@@ -1008,6 +1019,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
                 .any(|&t| memory::slice_elem(prog, t).is_some() || tagged::slice_variant(prog, t).is_some()),
             slice_return_abi: !c_abi
                 && (memory::slice_elem(prog, ty.ret).is_some() || tagged::slice_variant(prog, ty.ret).is_some()),
+            fixed_borrow_extent: false,
             slice_variant_abi: !c_abi
                 && ty
                     .params

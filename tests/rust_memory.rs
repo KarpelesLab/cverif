@@ -2478,3 +2478,16 @@ fn slice_range_lookup_respects_empty_bounds_and_expression_order() {
     let bad = "#[no_mangle] fn f(a:&str)->u32 {a.get(0).is_none() as u32}";
     assert!(matches!(raw(bad, zero), Status::Unsupported(_)));
 }
+
+#[test]
+fn thumb_fixed_slice_variants() {
+    thumb_mutants(
+        "rust_fixed_views.rs",
+        &[
+            ("fixed_suffix", "a.get(begin..)", "a.get(..begin)"),
+            ("fixed_change", "a.get_mut(..end)", "a.get_mut(..=end)"),
+            ("fixed_result", "Ok(&a[1..3])", "Ok(&a[2..4])"),
+            ("fixed_empty", "Some(&a[5..])", "Some(&a[4..4])"),
+        ],
+    );
+}

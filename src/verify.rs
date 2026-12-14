@@ -11803,6 +11803,11 @@ fn verify_attempt(
                 .into(),
         );
     }
+    if ctx.rust.fixed_borrow_extent {
+        out.report
+            .assumes
+            .push("Rust fixed array references are non-null and their one-past addresses do not wrap".into());
+    }
     if ctx.rust.slice_variant_abi {
         out.report.assumes.push("Rust native Option and unit Result slice or str variants use a null pointer for the absent view, with an unspecified length".into());
     }
