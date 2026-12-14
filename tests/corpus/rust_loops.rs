@@ -182,3 +182,75 @@ pub fn leave_result(x:u32) -> Result<u32,u32> {
     let v:Result<u32,u32> = if x == 0 { return Err(2) } else { Ok(x) };
     Ok(v? ^ 1)
 }
+
+#[unsafe(no_mangle)]
+pub fn label_for(mut x:u32) -> u32 {
+    'outer: for i in 0..3u32 {
+        for j in 0..2u32 {
+            if x == j { break 'outer; }
+            if x & 3 == i { continue 'outer; }
+            x ^= i + j;
+        }
+        x = x.rotate_left(1);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn label_while(mut x:u32) -> u32 {
+    let mut n = 3u32;
+    'top: while n > 0 {
+        n -= 1;
+        loop {
+            if (x & 7) == 2 { continue 'top; }
+            if (x & 1) == 0 { break 'top; }
+            break;
+        }
+        x = x.rotate_left(2);
+    }
+    x ^ n
+}
+
+#[unsafe(no_mangle)]
+pub fn label_loop(x:u32, y:u32) -> u32 {
+    let answer = 'a: loop {
+        if x == 0 { break 1; }
+        for i in 0..3u32 {
+            if y == i { break 'a x ^ i; }
+        }
+        break 'a 2;
+    };
+    answer.wrapping_add(y)
+}
+
+#[unsafe(no_mangle)]
+pub fn label_block(x:u32, y:u32) -> u32 {
+    let answer = 'found: {
+        if x == 0 { break 'found 7; }
+        for i in 0..3u32 {
+            if y == i { break 'found i + x; }
+        }
+        x.rotate_left(2)
+    };
+    answer ^ y
+}
+
+#[unsafe(no_mangle)]
+pub fn label_shadow(x:u32) -> u32 {
+    'a: {
+        let v = 'a: {
+            if x == 0 { break 'a 9; }
+            x
+        };
+        if v == 1 { break 'a 3; }
+        v ^ 7
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn labelled_char(x:u32) -> char {
+    'outer: loop {
+        if x == 0 { break 'outer 'b' }
+        break 'a'
+    }
+}

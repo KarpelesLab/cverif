@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_loop_values_and_control() {
-    rust_source::check_fixture("rust_loops", 18);
+    rust_source::check_fixture("rust_loops", 24);
 }
 
 fn check(body: &str) -> Status {
@@ -56,4 +56,22 @@ fn diverging_arms_do_not_supply_a_fallback_value() {
         let changed = body.replace("return 1", "return 2").replace("break 1", "break 2");
         assert!(matches!(check(&changed), Status::Mismatch(_)), "{changed}");
     }
+}
+
+#[test]
+fn labelled_break_and_continue_choose_the_lexical_target() {
+    let outer = "'a: for i in 0..2u32 { loop { if i == 1 { break 'a; } break; } x ^= i; } x";
+    assert_eq!(check(outer), Status::Proved);
+    assert!(matches!(
+        check(&outer.replace("break 'a", "break")),
+        Status::Mismatch(_)
+    ));
+    let step = "'a: for i in 0..2u32 { loop { if i == 0 { continue 'a; } break; } x ^= i; } x ^ 1";
+    assert_eq!(check(step), Status::Proved);
+    assert!(matches!(check(&step.replace("i == 0", "i == 1")), Status::Mismatch(_)));
+    let shadow = "'a: { let y = 'a: { break 'a x; }; break 'a y; }";
+    assert_eq!(check(shadow), Status::Proved);
+    assert!(matches!(check(&shadow.replace("'a y", "'a y^1")), Status::Mismatch(_)));
+    let outside = "'a: loop { let f = || { break 'a x; }; f(); }";
+    assert!(matches!(check(outside), Status::Unsupported(_)));
 }

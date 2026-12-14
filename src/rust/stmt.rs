@@ -340,6 +340,9 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(self.binding(name, value));
         }
+        if labels::starts(*c) && c.t.get(2).is_some_and(|t| matches!(t.text, "for" | "while")) {
+            return self.named_statement(c, depth);
+        }
         if c.eat("for") {
             return self.for_loop(c, depth);
         }
@@ -416,10 +419,11 @@ impl<'a> Parser<'_, 'a> {
             return Ok(kind);
         }
         if c.eat("continue") {
+            let kind = self.loop_continue(c)?;
             if !c.t.is_empty() {
                 c.expect(";")?;
             }
-            return Ok(SK::Continue);
+            return Ok(kind);
         }
         if c.eat("unsafe") || c.peek() == "{" {
             let group = c.group("{")?;
@@ -504,7 +508,7 @@ impl<'a> Parser<'_, 'a> {
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));
         }
-        if !c.t.is_empty() {
+        if !c.t.is_empty() && !(labels::starts(saved) && left.ty == VOID && c.peek() != ";") {
             c.expect(";")?;
         }
         if left.ty == expr::NEVER {

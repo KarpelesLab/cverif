@@ -11,6 +11,7 @@ pub(super) struct Control {
     pub target: Option<loops::Target>,
     pub closure: Option<closure::Exit>,
     pub labels: usize,
+    pub named: Vec<labels::Label>,
     pub atomic: bool,
     pub pending: Vec<(u32, StmtExpr)>,
 }
@@ -83,6 +84,10 @@ fn jumps(stmt: &Stmt) -> bool {
 /// after the last semicolon, leave the last value-producing block (and
 /// its postfix operators) to the expression parser.
 fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
+    if labels::starts(scan) {
+        scan.next()?;
+        scan.expect(":")?;
+    }
     match scan.peek() {
         "while" | "for" | "return" | "break" | "continue" => return Ok(true),
         "if" | "loop" | "unsafe" | "{" => {}

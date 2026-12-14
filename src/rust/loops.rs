@@ -8,6 +8,7 @@ pub(super) enum Target {
     Pending,
     Unit,
     Value(u32),
+    Named(usize),
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -39,6 +40,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn loop_break(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
         let loc = c.loc();
+        if let Some(jump) = self.named_break(c, depth)? {
+            return Ok(jump);
+        }
         if matches!(c.peek(), "" | ";" | ",") {
             match self.control.target {
                 Some(Target::Value(_)) => return Err("missing Rust loop result".into()),
@@ -96,7 +100,7 @@ impl Target {
                 }
                 id
             }
-            Self::Unit => return Err("unexpected Rust exit value".into()),
+            Self::Named(_) | Self::Unit => return Err("unexpected Rust exit value".into()),
         };
         Ok(SK::Init {
             var,

@@ -795,11 +795,12 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "<" => self.trait_call(c, depth),
             "match" => self.match_expr(c, depth),
+            _ if labels::starts(*c) => self.named_value(c, depth),
             "return" | "break" | "continue" => {
                 let kind = match c.next()? {
                     "return" => self.return_statement(c, depth + 1)?,
                     "break" => self.loop_break(c, depth + 1)?,
-                    _ => SK::Continue,
+                    _ => self.loop_continue(c)?,
                 };
                 Ok(self.control_value(vec![Stmt { loc, kind }], expr(loc, NEVER, EK::Const(0))))
             }

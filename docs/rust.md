@@ -373,7 +373,10 @@ requirements.
   An expression block can contain loops, early returns, `break` and
   `continue`. An `if` or `match` arm can leave the function or loop
   while another arm provides the expression's value. A `loop` can yield
-  a value through `break expr`. For calls within a
+  a value through `break expr`. Labels can select the enclosing loop
+  for `break` or `continue`, including an outer `for` or `while` loop.
+  A labelled block can also provide a value with `break 'label expr`.
+  For calls within a
   crate, use paths relative to the current module,
   `crate`, `self`, `super` or named imports including aliases and groups.
   A `for` loop can iterate over half-open and inclusive ranges such as

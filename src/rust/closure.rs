@@ -193,6 +193,7 @@ impl<'a> Parser<'_, 'a> {
         let previous = std::mem::replace(&mut self.scope, nested);
         let mut body = call.body;
         let outer = self.control.target.take();
+        let outer_labels = std::mem::take(&mut self.control.named);
         self.control.labels += 1;
         let outer_exit = self.control.closure.replace(Exit {
             expected: call.ret,
@@ -202,6 +203,7 @@ impl<'a> Parser<'_, 'a> {
         let parsed = self.parse_expr(&mut body, 1, depth + 1);
         let mut exit = std::mem::replace(&mut self.control.closure, outer_exit).unwrap();
         self.control.target = outer;
+        self.control.named = outer_labels;
         self.scope = previous;
         let mut result = parsed?;
         body.done()?;

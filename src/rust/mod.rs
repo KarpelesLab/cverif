@@ -23,6 +23,7 @@ mod generic;
 mod impls;
 mod infer;
 mod iterator;
+mod labels;
 mod lex;
 mod loops;
 mod macros;
