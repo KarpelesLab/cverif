@@ -2352,6 +2352,21 @@ fn public_fields_beside_a_fixed_secret() {
                 assert_eq!(claim(f), "proved", "{} {entry} {name}", cc.name);
             }
         }
+        let r = check("wrapped_entry", Some("wrapped"));
+        for name in ["wrapped_entry", "wrapped", "store_last", "update"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        let r = check("wrapped_secret", Some("wrapped"));
+        for name in ["wrapped_secret", "use_last"] {
+            let status = &func(&r, name).status;
+            assert!(
+                matches!(status, Status::CtViolation(_)),
+                "{} {name}: {status:?}",
+                cc.name
+            );
+        }
         let r = check("public_reset", None);
         for name in ["public_reset", "reset_and_read", "reset"] {
             let f = func(&r, name);

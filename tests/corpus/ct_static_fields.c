@@ -89,6 +89,35 @@ void secret_last(const byte *key)
     use_last(&box.nested);
 }
 
+/* A wrapper checked with the entire box secret might also be called
+ * with a public box. Only the nested byte is written in either case. */
+NI void store_last(byte *p, const byte *key)
+{
+    p[127] = *key;
+}
+
+NI void wrapped(Box *box, const byte *key)
+{
+    store_last(box->nested.data, key);
+}
+
+void wrapped_entry(const byte *key)
+{
+    Box box;
+    box.nested.count = 0;
+    wrapped(&box, key);
+    update(&box.nested);
+}
+
+void wrapped_secret(const byte *key)
+{
+    Box box;
+    box.nested.data[124] = box.nested.data[125] = 0;
+    box.nested.data[126] = box.nested.data[127] = 0;
+    wrapped(&box, key);
+    use_last(&box.nested);
+}
+
 /* Entry secrets are overwritten only where the callee gives every byte a
  * public value. A second pointer to that same word may overwrite it again. */
 NI void reset(Record *r, unsigned *out, unsigned value)

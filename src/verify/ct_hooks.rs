@@ -562,12 +562,14 @@ pub(super) fn ct_event(
         && !spec.is_dirty(name)
         && behind.iter().all(|&i| {
             let Some(&v) = vals.get(i) else { return false };
-            if pointees.get(i).copied().unwrap_or(false) {
-                return true;
-            }
             let extent = spec.store_mask(name, i);
             let kind = ct.dest_kind(ctx, v);
             extents.push((i, extent, matches!(kind, crate::ct::Dest::Param(_))));
+            // This memory is already secret here. Keep the store mask for
+            // our callers, which may pass a public object instead (#74).
+            if pointees.get(i).copied().unwrap_or(false) {
+                return true;
+            }
             let runs = |ctx: &mut Ctx| -> Vec<(T, u32)> {
                 (crate::ct::store_runs(extent.unwrap_or(0)).into_iter())
                     .map(|(off, n)| (ctx.tm.add_const(v, off as u64), n))
@@ -596,7 +598,7 @@ pub(super) fn ct_event(
             match extents.iter().find(|e| e.0 == i).and_then(|e| e.1) {
                 // (Stores of this function's own, as far as its callers are concerned: at
                 // those places.)
-                Some(w) if !pointees.get(i).copied().unwrap_or(false) => {
+                Some(w) => {
                     for (off, n) in crate::ct::store_runs(w) {
                         let a = ctx.tm.add_const(v, off as u64);
                         let size = ctx.tm.konst(32, n as u64);
