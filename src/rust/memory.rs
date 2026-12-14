@@ -133,7 +133,31 @@ fn expr(loc: Loc, ty: TypeId, kind: EK) -> Expr {
     Expr { loc, ty, kind }
 }
 
+fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
+    expr(
+        index.loc,
+        UINT,
+        EK::Bin(BinOp::CheckedIndex { allow_end }, Box::new(index), Box::new(len)),
+    )
+}
+
 impl<'a> Parser<'_, 'a> {
+    /// Store the result of a scalar expression for later use. Callers
+    /// sequence the assignment ahead of every read of the temporary.
+    fn saved(&mut self, value: Expr) -> (Expr, Expr) {
+        let (loc, ty) = (value.loc, value.ty);
+        let id = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<slice operand>".into(),
+            ty,
+        });
+        let lv = || Box::new(expr(loc, ty, EK::Local(id)));
+        (
+            expr(loc, ty, EK::Assign(lv(), Box::new(value))),
+            expr(loc, ty, EK::Load(lv())),
+        )
+    }
+
     pub(super) fn array_literal(&mut self, c: &mut Cursor<'a>, expected: Option<TypeId>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         let mut list = c.group("[")?;
@@ -274,15 +298,19 @@ impl<'a> Parser<'_, 'a> {
             };
             // The data pointer is always evaluated first. For a temporary
             // slice, this initializes both fields exactly once.
-            let var = match place.kind {
-                EK::Local(var) | EK::Compound { var, .. } => var,
-                _ => return Err("expected a slice local or parameter".into()),
-            };
+            fn stored(place: &Expr) -> Result<Box<Expr>> {
+                let kind = match &place.kind {
+                    EK::Local(var) | EK::Compound { var, .. } => EK::Local(*var),
+                    EK::Member(parent, offset) => EK::Member(stored(parent)?, *offset),
+                    _ => return Err("expected a slice local, field or parameter".into()),
+                };
+                Ok(Box::new(expr(place.loc, place.ty, kind)))
+            }
             let field = |base, ty, offset| {
                 let lv = expr(loc, ty, EK::Member(base, offset));
                 expr(loc, ty, EK::Load(Box::new(lv)))
             };
-            let stored = Box::new(expr(loc, x.ty, EK::Local(var)));
+            let stored = stored(&place)?;
             return Ok((field(place, self.prog.ptr_to(elem), 0), field(stored, UINT, 4)));
         }
         let (array, base) = if is_ref(self.prog, x.ty) {
@@ -327,38 +355,19 @@ impl<'a> Parser<'_, 'a> {
 
         // Check an inclusive endpoint *before* adding one. This also
         // rejects ..=usize::MAX without wrapping it to an empty range.
-        let check = |a: Expr, b: Expr, allow_end| {
-            expr(
-                loc,
-                UINT,
-                EK::Bin(BinOp::CheckedIndex { allow_end }, Box::new(a), Box::new(b)),
-            )
-        };
         let end = if inclusive {
-            let i = check(end, len, false);
+            let i = checked(end, len, false);
             let one = expr(loc, UINT, EK::Const(1));
             expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(i), Box::new(one)))
         } else {
-            check(end, len, true)
+            checked(end, len, true)
         };
 
         // The pointer field evaluates and saves both bounds once, in
         // source order. The length field then uses those very same values.
-        let mut save = |value| {
-            let id = self.locals.len() as u32;
-            self.locals.push(Local {
-                name: "<slice bound>".into(),
-                ty: UINT,
-            });
-            let lv = || Box::new(expr(loc, UINT, EK::Local(id)));
-            (
-                expr(loc, UINT, EK::Assign(lv(), Box::new(value))),
-                expr(loc, UINT, EK::Load(lv())),
-            )
-        };
-        let (lo, start) = save(start);
-        let (hi, end) = save(end);
-        let index = check(start.clone(), end.clone(), true);
+        let (lo, start) = self.saved(start);
+        let (hi, end) = self.saved(end);
+        let index = checked(start.clone(), end.clone(), true);
         let index = expr(loc, UINT, EK::Comma(Box::new(hi), Box::new(index)));
         let index = expr(loc, UINT, EK::Comma(Box::new(lo), Box::new(index)));
         let elem = self.prog.pointee(base.ty).unwrap();
@@ -380,11 +389,7 @@ impl<'a> Parser<'_, 'a> {
         let index = match (&index.kind, &len.kind) {
             (EK::Const(i), EK::Const(n)) if i < n => index,
             (EK::Const(_), EK::Const(_)) => return Err("array index out of bounds".into()),
-            _ => expr(
-                index.loc,
-                UINT,
-                EK::Bin(BinOp::CheckedIndex { allow_end: false }, Box::new(index), Box::new(len)),
-            ),
+            _ => checked(index, len, false),
         };
         self.prog.strict_aliasing_off = true;
         let offset = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(index), stride));
@@ -392,10 +397,34 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Load(Box::new(place))))
     }
 
-    pub(super) fn array_method(&mut self, x: Expr, name: &str) -> Result<Expr> {
+    /// Build two views over the original storage. The first tuple element
+    /// evaluates the receiver and split point once. The second reuses both.
+    fn split_at(&mut self, x: Expr, mid: Expr) -> Result<Expr> {
+        let loc = x.loc;
+        let (base, len) = self.array_parts(x)?;
+        let (data, base) = self.saved(base);
+        let (left_len, mid) = self.saved(checked(mid, len.clone(), true));
+        let left = self.slice_value(data, left_len);
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;
+        let addr = expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(mid.clone()), stride));
+        let right_len = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
+        let right = self.slice_value(addr, right_len);
+        self.tuple(loc, vec![left, right])
+    }
+
+    pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         if self.array_traits {
             return Err(format!("possible trait method '{name}'"));
         }
+        if matches!(name, "split_at" | "split_at_mut") {
+            let mid = self.parse_expr(&mut args, 1, depth + 1)?;
+            let mid = self.resolve(mid, UINT)?;
+            args.eat(",");
+            args.done()?;
+            return self.split_at(x, mid);
+        }
+        args.done()?;
         let loc = x.loc;
         if matches!(name, "as_slice" | "as_mut_slice") && slice_elem(self.prog, x.ty).is_none() {
             return self.as_slice_value(x);

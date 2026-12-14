@@ -342,8 +342,7 @@ impl<'a> Parser<'_, 'a> {
             return Err("method on a number of unknown type".into());
         }
         if self.is_array(ty) {
-            args.done()?;
-            return self.array_method(a, name);
+            return self.array_method(a, name, args, depth);
         }
         if super::memory::is_ref(self.prog, ty) {
             return Err(format!("unsupported reference method '{name}'"));

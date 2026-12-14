@@ -124,6 +124,12 @@ fn thumb_references_and_arrays() {
             "chained",
             "side_effect",
             "iterate_middle",
+            "halves",
+            "divide",
+            "partition",
+            "split_field",
+            "end_parts",
+            "side_split",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -150,10 +156,11 @@ fn thumb_references_and_arrays() {
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("word ^ (i as u32)", "word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
-            .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]");
+            .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]")
+            .replace("a.split_at_mut(3)", "a.split_at_mut(2)");
         let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
         let r = verify(&p, &image, &Options::default());
-        for name in ["by_value", "xor_indices", "change_few", "chained"] {
+        for name in ["by_value", "xor_indices", "change_few", "chained", "partition"] {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(f.status, Status::Mismatch(_)),
@@ -236,4 +243,15 @@ fn slice_bounds_must_hold_even_for_an_unused_or_empty_slice() {
     }
     let src = "#[no_mangle] fn f(a:&[u32;4])->u32 { let b=&a[1..2]; b[1] }";
     assert!(matches!(raw(src, code), Status::Unsupported(_)));
+}
+
+#[test]
+fn split_point_can_equal_the_length() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] fn f(a:&[u32],i:usize)->usize { let (_, b)=a.split_at(a.len()); b.len() }";
+    assert_eq!(raw(src, zero), Status::Proved);
+    let unchecked = src.replace("a.len()", "i");
+    assert!(matches!(raw(&unchecked, zero), Status::Unsupported(_)));
+    let read = src.replace("b.len()", "b[0] as usize");
+    assert!(matches!(raw(&read, zero), Status::Unsupported(_)));
 }

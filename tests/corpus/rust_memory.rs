@@ -299,3 +299,46 @@ pub fn iterate_middle(a: &[u32; 5]) -> u32 {
     }
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn halves(a: &[u32; 6]) -> u32 {
+    let (left, right) = a.split_at(3);
+    left[2] ^ right[0]
+}
+
+#[unsafe(no_mangle)]
+pub fn divide(a: &[u32], i: usize) -> u32 {
+    if i >= a.len() || i == 0 { return 0; }
+    let (l, r) = a.split_at(i);
+    l[i - 1] ^ r[0]
+}
+
+#[unsafe(no_mangle)]
+pub fn partition(a: &mut [u16; 6], x: u32) {
+    let (l, r) = a.split_at_mut(3);
+    l[1] = (x as u16) ^ r[0];
+    r[2] = l[1].wrapping_add(2);
+}
+
+#[unsafe(no_mangle)]
+pub fn split_field(a: &[u32; 5]) -> u32 {
+    a.split_at(2).1[2] ^ 1
+}
+
+#[unsafe(no_mangle)]
+pub fn end_parts(a: &[u32]) -> usize {
+    let (b, c) = a.split_at(a.len());
+    c.len() ^ b.len()
+}
+
+fn choose(x: &mut usize) -> usize {
+    *x ^= 1;
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn side_split(a: &[u32; 5]) -> u32 {
+    let mut i = 0usize;
+    let (l, r) = a[1..4].split_at(choose(&mut i));
+    r[1] ^ l[0] ^ (i as u32)
+}
