@@ -59,7 +59,8 @@ fn thumb_references_and_arrays() {
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_memory.rs");
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory.o");
-    let p = cverif::rust::parse_text("rust_memory.rs", &std::fs::read_to_string(&source).unwrap()).unwrap();
+    let src = std::fs::read_to_string(&source).unwrap();
+    let p = cverif::rust::parse_text("rust_memory.rs", &src).unwrap();
     for level in ["2", "s"] {
         let output = Command::new("rustc")
             .args([
@@ -103,6 +104,16 @@ fn thumb_references_and_arrays() {
             "evaluate_once",
             "evaluate_empty",
             "literal_slice",
+            "xor_four",
+            "update_items",
+            "copied",
+            "by_value",
+            "mutable_array",
+            "mutable_index",
+            "xor_indices",
+            "xor_few",
+            "change_few",
+            "reference_loop",
         ];
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -122,6 +133,22 @@ fn thumb_references_and_arrays() {
             if matches!(name, "first" | "lookup" | "paired" | "nbytes" | "change") {
                 assert!(f.assumes.iter().any(|s| s.contains("slice arguments")), "{name}");
             }
+        }
+        // Keep the object fixed. A changed item, enumeration index or store
+        // must each be observable in the result.
+        let altered = src
+            .replace("total ^= word", "total ^= word ^ 1")
+            .replace("word ^ (i as u32)", "word ^ (i as u32 + 1)")
+            .replace("*word ^= value", "*word ^= !value");
+        let p = cverif::rust::parse_text("rust_memory.rs", &altered).unwrap();
+        let r = verify(&p, &image, &Options::default());
+        for name in ["by_value", "xor_indices", "change_few"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{name} at {level}: {:?}",
+                f.status
+            );
         }
     }
 }
@@ -160,4 +187,22 @@ fn array_copies_have_distinct_storage() {
     assert!(matches!(raw(source, &[0, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
     let large = "#[no_mangle] fn f(x:u32)->u32 { let a = [x; 0xffff_ffff]; a[2] }";
     assert!(matches!(raw(large, &[0x70, 0x47]), Status::Unsupported(_)));
+}
+
+#[test]
+fn iterator_step_is_separate_from_item_binding() {
+    let source = r#"#[no_mangle] fn f(x:u32)->u32 {
+        let mut value = 0u32;
+        for (mut i, &word) in [2u32, x, 8].iter().enumerate() {
+            if i == 0 { continue; }
+            if i == 2 { break; }
+            i = 0;
+            value ^= word ^ (i as u32);
+        }
+        value
+    }"#;
+    assert_eq!(raw(source, &[0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(source, &[1, 0x30, 0x70, 0x47]), Status::Mismatch(_)));
+    let source = format!("use crate::other::Trait; {source}");
+    assert!(matches!(raw(&source, &[0x70, 0x47]), Status::Unsupported(_)));
 }

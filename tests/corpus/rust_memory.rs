@@ -138,3 +138,95 @@ pub fn literal_slice(x:u32) -> u32 {
     let data: &[u32] = &[x, 2, 3];
     data[0]
 }
+
+#[unsafe(no_mangle)]
+pub fn xor_four(a: &[u32;4]) -> u32 {
+    let mut x = 7u32;
+    for word in a.iter() {
+        x ^= *word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn update_items(a: &mut [u32;4]) {
+    for x in a {
+        *x ^= 5;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn copied(a: &[u32;3]) -> u32 {
+    let mut x = 9u32;
+    for word in a.iter().copied() {
+        x = x.wrapping_add(word);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn by_value(x: u32, y:u32) -> u32 {
+    let mut a = [x,y,8];
+    let mut total = 0u32;
+    for word in a {
+        a[1] = 0;
+        total ^= word;
+    }
+    a[1] ^ total
+}
+
+#[unsafe(no_mangle)]
+pub fn mutable_array(mut x: u32, y:u32) -> u32 {
+    let mut a = [x,y,9];
+    for word in a.iter_mut() {
+       *word = (*word).wrapping_add(y);
+    }
+    x ^= a[0] ^ a[1] ^ a[2];
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn mutable_index(x: u32) -> u32 {
+    let mut a = x;
+    for mut i in 0u32..3 {
+        i ^= x;
+        a = a.wrapping_add(i);
+    }
+    a
+}
+
+#[unsafe(no_mangle)]
+pub fn xor_indices(a: &[u32;4]) -> u32 {
+    let mut x = 0u32;
+    for (i, &word) in a.iter().enumerate() {
+        x ^= word ^ (i as u32);
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn xor_few(a: &[u32]) -> u32 {
+    if a.len() >= 5 { return 2; }
+    let mut x = 1u32;
+    for &word in a {
+        x ^= word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn change_few(a: &mut [u32], value: u32) {
+    if a.len() >= 5 { return; }
+    for word in a.iter_mut() {
+        *word ^= value;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn reference_loop(x:u32, y:u32)->u32 {
+    let mut a = [x, y];
+    for word in &mut a {
+        *word = (*word).wrapping_add(5);
+    }
+    a[0] ^ a[1]
+}

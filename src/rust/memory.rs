@@ -246,7 +246,7 @@ impl<'a> Parser<'_, 'a> {
 
     /// Get the pointer to element 0 and the length. Array expressions
     /// still name places here. Loading them as scalars would lose bytes.
-    fn array_parts(&mut self, x: Expr) -> Result<(Expr, Expr)> {
+    pub(super) fn array_parts(&mut self, x: Expr) -> Result<(Expr, Expr)> {
         let loc = x.loc;
         if let Some(elem) = slice_elem(self.prog, x.ty) {
             let EK::Load(place) = x.kind else {

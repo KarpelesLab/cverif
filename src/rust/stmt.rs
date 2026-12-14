@@ -131,36 +131,122 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
-    /// A half-open integer range evaluates both bounds once, in order,
-    /// even for an empty range. The iteration variable is immutable, and
-    /// the step cannot overflow since it starts strictly below the end.
-    fn range(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
+    /// Determine how the loop obtains each item. Keep the data and length in
+    /// one hidden binding, even if the source is reassigned during a loop.
+    fn iterator(&mut self, mut src: Cursor<'a>, enumerate: bool, by_ref: bool) -> Result<(Expr, bool)> {
+        fn take_method(src: &mut Cursor<'_>, name: &str) -> bool {
+            if let [rest @ .., dot, method, open, close] = src.t
+                && (dot.text, method.text, open.text, close.text) == (".", name, "(", ")")
+            {
+                src.t = rest;
+                true
+            } else {
+                false
+            }
+        }
+
+        if enumerate && !take_method(&mut src, "enumerate") {
+            return Err("expected enumerate() for tuple loop binding".into());
+        }
+        let copied = take_method(&mut src, "copied");
+        let iter = take_method(&mut src, "iter") || take_method(&mut src, "iter_mut");
+        if iter && self.array_traits {
+            return Err("possible trait method in Rust iterator".into());
+        }
+        if !iter && (copied || enumerate) {
+            return Err("expected iter() or iter_mut()".into());
+        }
+        let mut value = self.value(&mut src, None)?;
+        src.done()?;
+        if !self.is_array(value.ty) {
+            return Err("expected an array, slice or integer range".into());
+        }
+        if iter && super::memory::fixed(self.prog, value.ty).is_some() {
+            value = self.borrow(value)?;
+        }
+        let refs = super::memory::fixed(self.prog, value.ty).is_none() && !copied;
+        if by_ref && !refs {
+            return Err("expected a reference item in Rust loop".into());
+        }
+        Ok((value, refs && !by_ref))
+    }
+
+    /// For both a range and a collection, evaluate the bounds once and use
+    /// a private index. Use the CFG's step edge so continue advances once.
+    fn for_loop(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
         let loc = c.loc();
+        let index_name = if c.eat("(") {
+            c.eat("mut");
+            let name = c.ident()?;
+            c.expect(",")?;
+            Some(name)
+        } else {
+            None
+        };
+        let by_ref = c.eat("&");
+        c.eat("mut");
         let name = c.ident()?;
+        if index_name.is_some() {
+            c.eat(",");
+            c.expect(")")?;
+        }
         c.expect("in")?;
-        let (lo, hi) = self.bounds(c)?;
-        let ty = lo.ty;
+
         let start = self.scope.len();
-        let id = self.locals.len() as u32;
-        let a = Stmt {
-            kind: self.binding(name, lo),
-            loc,
-        };
-        let b = Stmt {
-            kind: self.binding("<range end>", hi),
-            loc,
-        };
-        let local = |i| Expr {
+        let stmt = |kind| Stmt { kind, loc };
+        let local = |i, ty| Expr {
             kind: EK::Local(i),
             loc,
             ty,
         };
-        let read = |i| Expr {
-            kind: EK::Load(Box::new(local(i))),
+        let read = |i, ty| Expr {
+            kind: EK::Load(Box::new(local(i, ty))),
             loc,
             ty,
         };
-        let test = self.binary("<", read(id), read(id + 1))?;
+        let mut setup = Vec::new();
+        let mut scan = *c;
+        while !matches!(scan.peek(), "" | "{" | "..") {
+            match scan.peek() {
+                "(" | "[" => {
+                    scan.group(scan.peek())?;
+                }
+                _ => {
+                    scan.next()?;
+                }
+            }
+        }
+        let mut collection = None;
+        let (lo, hi) = if scan.peek() == ".." {
+            if by_ref || index_name.is_some() {
+                return Err("expected a single integer range binding".into());
+            }
+            self.bounds(c)?
+        } else {
+            let mut src = *c;
+            src.t = &src.t[..src.t.len() - scan.t.len()];
+            *c = scan;
+            let (value, refs) = self.iterator(src, index_name.is_some(), by_ref)?;
+            let src = read(self.locals.len() as u32, value.ty);
+            setup.push(stmt(self.binding("<iterator>", value)));
+            let (_, len) = self.array_parts(src.clone())?;
+            collection = Some((src, refs));
+            (
+                Expr {
+                    kind: EK::Const(0),
+                    loc,
+                    ty: UINT,
+                },
+                len,
+            )
+        };
+
+        let ty = lo.ty;
+        let id = self.locals.len() as u32;
+        let mut body = Vec::new();
+        setup.push(stmt(self.binding("<range start>", lo)));
+        setup.push(stmt(self.binding("<range end>", hi)));
+        let test = self.binary("<", read(id, ty), read(id + 1, ty))?;
         let prev = Expr {
             kind: EK::Prev,
             loc,
@@ -177,17 +263,30 @@ impl<'a> Parser<'_, 'a> {
             ty,
         };
         let step = Expr {
-            kind: EK::AssignOp(Box::new(local(id)), Box::new(next), false),
+            kind: EK::AssignOp(Box::new(local(id, ty)), Box::new(next), false),
             loc,
             ty,
         };
-        let body = self.block(c.group("{")?, false, depth + 1)?;
-        self.scope.truncate(start);
-        let repeat = Stmt {
-            kind: SK::For(None, Some(test), Some(step), Box::new(body)),
-            loc,
+
+        if let Some(index_name) = index_name {
+            body.push(stmt(self.binding(index_name, read(id, ty))));
+        }
+        let value = if let Some((src, refs)) = collection {
+            let item = self.index(src, read(id, ty))?;
+            if refs { self.borrow(item)? } else { item }
+        } else {
+            read(id, ty)
         };
-        Ok(SK::Block(vec![a, b, repeat]))
+        body.push(stmt(self.binding(name, value)));
+        body.push(self.block(c.group("{")?, false, depth + 1)?);
+        self.scope.truncate(start);
+        setup.push(stmt(SK::For(
+            None,
+            Some(test),
+            Some(step),
+            Box::new(stmt(SK::Block(body))),
+        )));
+        Ok(SK::Block(setup))
     }
 
     /// An exhaustive tail match on integer literals, with a final wildcard.
@@ -276,7 +375,7 @@ impl<'a> Parser<'_, 'a> {
             return Ok(self.binding(name, value));
         }
         if c.eat("for") {
-            return self.range(c, depth);
+            return self.for_loop(c, depth);
         }
         if tail && self.ret != VOID && c.eat("match") {
             return self.tail_match(c);
