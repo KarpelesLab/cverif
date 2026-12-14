@@ -135,6 +135,11 @@ fn thumb_references_and_arrays() {
             "zipped_update",
             "zipped_slices",
             "zipped_effects",
+            "stepped_words",
+            "stepped_numbering",
+            "stepped_stores",
+            "stepped_slice",
+            "stepped_large",
             "inferred_table",
             "offset",
             "suffix",
@@ -267,6 +272,11 @@ fn thumb_references_and_arrays() {
             .replace("word.rotate_left(11)", "word.rotate_left(10)")
             .replace("zip(b.iter().copied()).take(3)", "zip(b.iter().copied()).take(2)")
             .replace("zip(b.iter().take(bump_count(&mut n)))", "zip(b.iter().take(2))")
+            .replace("step_by(2).rev()", "rev().step_by(2)")
+            .replace("enumerate().skip(1).step_by(2)", "enumerate().skip(2).step_by(2)")
+            .replace("iter_mut().enumerate().step_by(2)", "iter_mut().enumerate().step_by(3)")
+            .replace("copied().step_by(2).take(3)", "copied().step_by(3).take(3)")
+            .replace("a.iter().step_by(usize::MAX)", "a.iter().rev().step_by(usize::MAX)")
             .replace("total ^= word", "total ^= word ^ 1")
             .replace("x ^= word ^ (i as u32)", "x ^= word ^ (i as u32 + 1)")
             .replace("*word ^= value", "*word ^= !value")
@@ -318,6 +328,11 @@ fn thumb_references_and_arrays() {
             "zipped_update",
             "zipped_slices",
             "zipped_effects",
+            "stepped_words",
+            "stepped_numbering",
+            "stepped_stores",
+            "stepped_slice",
+            "stepped_large",
             "xor_indices",
             "change_few",
             "chained",
@@ -846,6 +861,27 @@ fn zipped_empty_inputs_and_unsupported_nested_pairs() {
         let nested = source.replace("skip(bump(&mut n))", &format!("skip(bump(&mut n)){suffix}"));
         assert!(matches!(raw(&nested, code), Status::Unsupported(_)));
     }
+}
+
+#[test]
+fn step_by_requires_nonzero_even_if_unused() {
+    let code = &[0, 0x20, 0x70, 0x47]; // movs r0, #0; bx lr
+    let src = "#[no_mangle] fn f(a:&[u8;2], n:usize)->u32 { for _ in a.iter().take(0).step_by(n) {} 0 }";
+    assert!(matches!(raw(src, code), Status::Unsupported(_)));
+    let zero = src.replace("step_by(n)", "step_by(0)");
+    assert!(matches!(raw(&zero, code), Status::Unsupported(_)));
+    let guarded = src.replace("for _", "if n == 0 { return 0; } for _");
+    assert_eq!(raw(&guarded, code), Status::Proved);
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n = (*n).wrapping_add(1); *n }
+        #[no_mangle] fn f(a:&[u8;2])->usize {
+            let mut n = 0usize;
+            for _ in a.iter().step_by(bump(&mut n)).take(0) {}
+            n
+        }
+    "#;
+    assert_eq!(raw(src, &[1, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(src, code), Status::Mismatch(_)));
 }
 
 #[test]

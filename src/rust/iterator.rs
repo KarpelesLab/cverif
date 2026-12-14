@@ -14,6 +14,10 @@ struct Span {
     lo: Expr,
     hi: Expr,
     reversed: bool,
+    // Each step_by starts a fresh range of ordinals. Keep the previous
+    // one so reversing or trimming either side still selects the right
+    // items, and consecutive strides need never be multiplied together.
+    prior: Option<Box<(Span, Expr)>>,
 }
 
 impl Span {
@@ -28,14 +32,24 @@ impl Span {
     }
 
     fn position(&self, step: Expr) -> Expr {
-        if self.reversed {
+        let pos = if self.reversed {
             self.reverse_index(step)
         } else {
             offset(self.lo.clone(), BinOp::Add, step)
+        };
+        if let Some((prior, stride)) = self.prior.as_deref() {
+            prior.position(offset(pos, BinOp::Mul, stride.clone()))
+        } else {
+            pos
         }
     }
 
     fn ordinal(&self, position: Expr) -> Expr {
+        let position = if let Some((prior, stride)) = self.prior.as_deref() {
+            offset(prior.ordinal(position), BinOp::Div, stride.clone())
+        } else {
+            position
+        };
         if self.reversed {
             self.reverse_index(position)
         } else {
@@ -131,6 +145,37 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
+    fn step_span(&mut self, span: Span, stride: Expr, setup: &mut Vec<Stmt>) -> Result<Span> {
+        let loc = stride.loc;
+        let zero = expr(loc, UINT, EK::Const(0));
+        let one = expr(loc, UINT, EK::Const(1));
+        // Rust checks this during construction, including for empty inputs.
+        let nonzero = self.binary("!=", stride.clone(), zero.clone())?;
+        let guard = self.builtin("__builtin_rust.assert".into(), VOID, vec![nonzero]);
+        setup.push(Stmt {
+            loc,
+            kind: SK::Expr(guard),
+        });
+        // For a nonempty input the last ordinal is (len - 1) / stride.
+        // This avoids overflowing len + stride - 1 near usize::MAX.
+        let empty = self.binary("==", span.len(), zero.clone())?;
+        let last = offset(span.len(), BinOp::Sub, one.clone());
+        let last = offset(last, BinOp::Div, stride.clone());
+        let count = offset(last, BinOp::Add, one);
+        let len = expr(
+            loc,
+            UINT,
+            EK::Cond(Box::new(empty), Box::new(zero.clone()), Box::new(count)),
+        );
+        let hi = self.iter_binding(setup, "<step count>", len);
+        Ok(Span {
+            lo: zero,
+            hi,
+            reversed: false,
+            prior: Some(Box::new((span, stride))),
+        })
+    }
+
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
     pub(super) fn iterator(
@@ -190,6 +235,7 @@ impl<'a> Parser<'_, 'a> {
             lo,
             hi,
             reversed: false,
+            prior: None,
         };
         let mut pair = None;
         let mut count = 0;
@@ -221,11 +267,15 @@ impl<'a> Parser<'_, 'a> {
                     }
                     refs = false;
                 }
-                "skip" | "take" => {
+                "skip" | "take" | "step_by" => {
                     let n = self.value(&mut args, Some(UINT))?;
                     args.eat(",");
                     let n = self.iter_binding(setup, "<iterator count>", n);
-                    self.limit_span(&mut span, n, name == "skip", setup)?;
+                    if name == "step_by" {
+                        span = self.step_span(span, n, setup)?;
+                    } else {
+                        self.limit_span(&mut span, n, name == "skip", setup)?;
+                    }
                 }
                 _ => return Err(format!("unsupported Rust iterator adapter '{name}'")),
             }

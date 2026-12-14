@@ -878,3 +878,46 @@ pub fn zipped_effects(a: &[u32; 4], b: &[u32; 4]) -> u32 {
     }
     x ^ (n as u32)
 }
+
+#[unsafe(no_mangle)]
+pub fn stepped_words(a: &[u32; 6]) -> u32 {
+    let mut x = 4u32;
+    for &word in a.iter().step_by(2).rev() {
+        x = x.rotate_left(5) ^ word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_numbering(a: &[u32; 8]) -> u32 {
+    let mut x = 4u32;
+    for (i, &word) in a.iter().rev().step_by(2).enumerate().skip(1).step_by(2) {
+        x = x.rotate_left(5) ^ word ^ i as u32;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_stores(a: &mut [u32; 5], v: u32) {
+    for (i, word) in a.iter_mut().enumerate().step_by(2) {
+        *word = v ^ i as u32;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_slice(a: &[u32]) -> u32 {
+    let mut x = 3u32;
+    for word in a.iter().copied().step_by(2).take(3) {
+        x = x.rotate_left(5) ^ word;
+    }
+    x
+}
+
+#[unsafe(no_mangle)]
+pub fn stepped_large(a: &[u32; 4]) -> u32 {
+    let mut x = 1u32;
+    for &word in a.iter().step_by(usize::MAX).step_by(2) {
+        x ^= word;
+    }
+    x
+}

@@ -332,8 +332,9 @@ requirements.
   `0..n` and `1..=n`. Arrays and borrowed slices support direct iteration,
   `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
   A string can supply bytes through `bytes()`. Method chains may use
-  `rev`, `skip`, `take`, `copied`, `cloned` and a single `enumerate` or
-  `zip`. A zipped pair stops at the shorter input, even when the pair
+  `rev`, `skip`, `take`, `step_by`, `copied`, `cloned` and a single
+  `enumerate` or `zip`. A step must be provably nonzero, even for an
+  empty iterator. A zipped pair stops at the shorter input, even when the pair
   iterator runs in reverse. Adapter order matters for numbering too.
   `a.iter().enumerate().rev()` retains the original indices while
   `a.iter().rev().enumerate()` counts from zero at the last element.
