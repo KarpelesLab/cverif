@@ -71,3 +71,45 @@ pub fn local_unit_variants(x: i32) -> i32 {
         Sign::Positive => 1
     }
 }
+
+mod choices {
+    pub enum Choice {
+        Some { key: u32, value: u32 },
+        Failed(u32),
+        None,
+    }
+
+    #[repr(u8)]
+    pub enum Status {
+        Good = 1 << 2,
+        Retry,
+        Broken = 13,
+    }
+
+    pub use Choice::*;
+}
+
+mod consumer {
+    use crate::choices::{Status as Code, *};
+    use Code::*;
+
+    #[unsafe(no_mangle)]
+    pub fn local_constructors(x: u32, y: u32) -> u32 {
+        let item = if x == 0 { None } else if y == 0 { Failed(x) } else { Some { key: x, value: y } };
+        match item {
+            None => 17,
+            Failed(value) => value ^ 23,
+            Some { key, value } => key.wrapping_add(value),
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub fn local_discriminants(x: u32) -> u32 {
+        let code = if x == 0 { Broken } else if x == 1 { Retry } else { Good };
+        match code {
+            Broken => 15,
+            Retry => 1,
+            Good => 0,
+        }
+    }
+}

@@ -155,11 +155,13 @@ or `src/packet/mod.rs`. A literal `#[path]` can select another file.
 Each file retains its own source locations in the coverage report.
 
 Module-level globs such as `use crate::ops::*` and `use super::*` can
-import visible items from known local modules. Local declarations and
-explicit imports take precedence. A child module needs its own imports.
-Public re-exports can be followed through other local modules. Ambiguous
+import visible items from known local modules. `use Kind::*` brings the
+variants of a local enum into scope for construction and pattern matching.
+Local declarations and explicit imports take precedence. A child module
+needs its own imports. Public re-exports can be followed through other
+local modules. Ambiguous
 names, cyclic glob imports and globs from unavailable modules, external
-crates or enums prevent reading the crate.
+crates or enums with unresolved variant lists prevent reading the crate.
 
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. It handles item and expression

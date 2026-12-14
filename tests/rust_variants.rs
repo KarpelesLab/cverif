@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_local_enums() {
-    rust_source::check_fixture("rust_variants", 6);
+    rust_source::check_fixture("rust_variants", 8);
 }
 
 fn check(function: &str) -> Status {
@@ -36,4 +36,41 @@ fn private_layout_cannot_cross_an_abi() {
         check("(v:u32)->u32 { core::mem::size_of::<V>() as u32 }"),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn enum_globs_respect_explicit_imports_and_variant_identity() {
+    let src = r#"
+        mod first { #[repr(u8)] pub enum State { Done = 7 } }
+        mod second { #[repr(u8)] pub enum State { Done = 4, Empty = 12 } }
+        use crate::first::State::*;
+        use crate::second::State::Done;
+        #[no_mangle] pub fn f(x:u32)->u32 { x + Done as u32 }
+    "#;
+    let image = Image::from_raw(&[4, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |s: &str| {
+        let p = cverif::rust::parse_text("variants.rs", s).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(src), Status::Proved);
+    assert!(matches!(
+        check(&src.replace("Done = 4", "Done = 5")),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check(&src.replace("use crate::second::State::Done;", "")),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn enum_globs_reject_private_ambiguous_and_unknown_variants() {
+    for src in [
+        "mod m { enum Kind { A } } use m::Kind::*;",
+        "enum A { Value } enum B { Value } use A::*; use B::*;",
+        "enum A { #[cfg(maybe)] Value, Known } use A::*;",
+        "enum A { u32 } use A::*;",
+    ] {
+        assert!(cverif::rust::parse_text("variants.rs", src).is_err(), "{src}");
+    }
 }

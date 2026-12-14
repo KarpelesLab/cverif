@@ -1,4 +1,4 @@
-//! Expand crate-local module globs after collecting named imports and
+//! Expand crate-local module and enum globs after collecting named imports and
 //! declarations. Imported names remain in the importing module, with
 //! visibility restricted by both the item and the use declaration.
 
@@ -38,6 +38,7 @@ pub(super) struct Globs {
     // too since they still take precedence over an imported item.
     members: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) pending: Vec<(String, String, String)>,
+    enums: HashSet<String>,
     opaque: HashSet<String>,
 }
 
@@ -57,6 +58,34 @@ impl Globs {
                 }
             })
             .or_insert_with(|| visibility.into());
+    }
+
+    // Imports precede type collection. Only collect variant names here, leaving
+    // discriminants and payloads to the enum parser. A variant has its enum's
+    // visibility, and a variant attribute can change which names exist.
+    fn variants(&mut self, path: &str, visible: &str, mut body: Cursor<'_>) -> Result<()> {
+        while !body.t.is_empty() {
+            self.declare(path, body.ident()?, visible);
+            if matches!(body.peek(), "(" | "{") {
+                body.group(body.peek())?;
+            }
+            if body.eat("=") {
+                while !body.t.is_empty() && body.peek() != "," {
+                    match body.peek() {
+                        group @ ("(" | "[" | "{") => {
+                            body.group(group)?;
+                        }
+                        _ => {
+                            body.next()?;
+                        }
+                    }
+                }
+            }
+            if !body.eat(",") {
+                body.done()?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn note(&mut self, module: &str, visible: &str, mut head: Cursor<'_>, body: Option<Cursor<'_>>) {
@@ -95,6 +124,7 @@ impl Globs {
                 return;
             }
         }
+        let is_enum = head.peek() == "enum";
         if head.eat("static") {
             head.eat("mut");
         } else if matches!(
@@ -107,6 +137,15 @@ impl Globs {
         }
         if let Some(name) = head.t.first() {
             self.declare(module, name.text, visible);
+            if is_enum {
+                let path = join(module, name.text);
+                if head.t.len() != 1
+                    || !self.enums.insert(path.clone())
+                    || !body.is_some_and(|b| self.variants(&path, visible, b).is_ok())
+                {
+                    self.opaque.insert(path);
+                }
+            }
         }
     }
 }
@@ -116,6 +155,7 @@ impl Names {
         let Globs {
             mut members,
             pending,
+            enums,
             opaque,
         } = std::mem::take(&mut self.globs);
         let mut imports = BTreeMap::<String, Vec<(String, String)>>::new();
@@ -132,7 +172,9 @@ impl Names {
                 }
                 parent = join(&parent, name);
             }
-            if !source.is_empty() && !self.modules.contains(&source) || opaque.contains(&source) {
+            if opaque.contains(&source)
+                || !source.is_empty() && !self.modules.contains(&source) && !enums.contains(&source)
+            {
                 return Err(format!("unresolved Rust glob import '{path}::*'"));
             }
             imports.entry(module).or_default().push((source, visible));
