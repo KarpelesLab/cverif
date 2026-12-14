@@ -289,9 +289,12 @@ requirements.
   big-endian conversions. Addition, subtraction, multiplication, negation
   and signed absolute values support overflow checks and their explicit
   wrapping, checked, overflowing and saturating methods where defined.
-  Checked results can use local `Option` values. External layouts, wide
-  arguments and results, floating-point conversions, division and remainder
-  for these types are unsupported.
+  Division and remainder support both signed and unsigned operands.
+  Checked results can use local `Option` values. A variable divisor can
+  lead to a large division loop in the binary and a bounded verdict.
+  The verifier leaves unresolved runtime helper calls unsupported.
+  External layouts, wide arguments and results, and floating-point
+  conversions for these types are unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and

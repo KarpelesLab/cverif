@@ -9164,16 +9164,27 @@ impl<'a> CExec<'a> {
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
                     if !ctx.implied(ok) {
+                        let op = op.strip_prefix("wide.lo.").unwrap_or(op);
+                        if matches!(op, "div" | "rem") {
+                            return Err(Stop::Unsupported(
+                                "Rust division or remainder may panic on zero or signed MIN and -1".into(),
+                            ));
+                        }
                         return Err(Stop::Unsupported(format!(
                             "Rust {op} may overflow with overflow checks enabled"
                         )));
                     }
                     return Ok(value);
                 }
-                if method == "assert" && vals.len() == 1 {
+                if matches!(method, "assert" | "wide.divisor") && vals.len() == 1 {
                     let holds = ctx.tm.nonzero(vals[0].0);
                     if !ctx.implied(holds) {
-                        return Err(Stop::Unsupported("Rust assertion may panic".into()));
+                        let why = if method == "wide.divisor" {
+                            "Rust division or remainder by zero may panic"
+                        } else {
+                            "Rust assertion may panic"
+                        };
+                        return Err(Stop::Unsupported(why.into()));
                     }
                     return Ok(void);
                 }

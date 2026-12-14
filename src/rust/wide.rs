@@ -119,6 +119,8 @@ impl Parser<'_, '_> {
             BinOp::Add => Some("add"),
             BinOp::Sub => Some("sub"),
             BinOp::Mul => Some("mul"),
+            BinOp::Div => Some("div"),
+            BinOp::Rem => Some("rem"),
             BinOp::Shl => Some("shl"),
             BinOp::Shr => Some("shr"),
             BinOp::And | BinOp::Or | BinOp::Xor => None,
@@ -226,8 +228,8 @@ impl Parser<'_, '_> {
                 let zero = self.wide_constant(a.loc, a.ty, 0);
                 self.wide_arithmetic(mode, "sub", zero, a)
             }
-            ("shl" | "shr", Some(_)) if mode == "saturating" => Err("unsupported Rust 128-bit method".into()),
-            ("shl" | "shr" | "add" | "sub" | "mul", Some(b)) => {
+            ("shl" | "shr" | "rem", Some(_)) if mode == "saturating" => Err("unsupported Rust 128-bit method".into()),
+            ("shl" | "shr" | "add" | "sub" | "mul" | "div" | "rem", Some(b)) => {
                 let ty = if matches!(op, "shl" | "shr") { UINT } else { a.ty };
                 let b = self.resolve(b, ty)?;
                 self.wide_arithmetic(mode, op, a, b)
@@ -255,9 +257,21 @@ impl Parser<'_, '_> {
         };
         let signed = ty == self.names.types.wide[1];
         let high_x = if signed { cast(high_x, LLONG) } else { high_x };
+        let division = matches!(op, "div" | "rem");
+        // Ordinary division and remainder always check MIN / -1.
+        // Explicit wrapping, saturating and overflowing methods only
+        // panic on zero. checked_* represents either failure as None.
+        let second = if division && !matches!(mode, "ordinary" | "checked") {
+            let divisor = self.binary("|", y.clone(), high_y.clone())?;
+            let nz = self.binary("!=", divisor, expr(loc, ULLONG, EK::Const(0)))?;
+            let guard = self.builtin("__builtin_rust.wide.divisor".into(), VOID, vec![nz]);
+            sequence(second, guard)
+        } else {
+            second
+        };
         let args = vec![x, high_x, y, high_y];
-        self.unchecked |= mode == "ordinary" && !self.overflow_checks;
-        let field = if mode == "ordinary" && self.overflow_checks {
+        self.unchecked |= mode == "ordinary" && !self.overflow_checks && !division;
+        let field = if mode == "ordinary" && (self.overflow_checks || division) {
             "checked"
         } else {
             "value"
@@ -286,7 +300,9 @@ impl Parser<'_, '_> {
             }
             "overflowing" => {
                 let overflow = self.builtin(format!("__builtin_rust.overflow.wide.lo.{op}"), BOOL, args);
-                self.tuple(loc, vec![value, overflow])?
+                // Keep the tuple itself as a place for direct .0 and .1 projections.
+                let value = sequence(first, sequence(second, value));
+                return self.tuple(loc, vec![value, overflow]);
             }
             _ => value,
         };

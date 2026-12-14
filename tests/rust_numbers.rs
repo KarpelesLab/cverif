@@ -1014,3 +1014,60 @@ fn rustc_wide_bit_methods() {
     };
     proved(checked(&image, src), src);
 }
+
+#[test]
+fn rustc_wide_division_and_remainder() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn window(x:u64,y:u64)->u64{((((x as u128)<<64)|y as u128)/(1u128<<37)) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn mask(x:u64)->u64{((x as u128)%(1u128<<42)) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn signed(x:i64)->i64{(((x as i128)<<43)/(1i128<<52)) as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn modulus(x:i32)->i32{((x as i128) % -8) as i32}
+        #[unsafe(no_mangle)] pub extern "C" fn div_u32(x:u32,y:u32)->u32{if y>0 {((x as u128)/(y as u128)) as u32} else {7}}
+        #[unsafe(no_mangle)] pub extern "C" fn rem_u32(x:u32,y:u32)->u32{(x as u128).checked_rem(y as u128).unwrap_or(19) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn wrapping(x:i64)->i64{(((x as i128)<<64).wrapping_div(-1)>>64) as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn sat(x:i64)->i64{(((x as i128)<<64).saturating_div(-1)>>64) as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn flag(x:i64)->bool{((x as i128)<<64).overflowing_rem(-1).1}
+        #[unsafe(no_mangle)] pub extern "C" fn huge(x:u64,y:u64)->u32{
+            let v=((x as u128)<<64)|y as u128;
+            (v/0x8000_0000_0000_0000_0000_0000_0000_0005u128) as u32
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn huge_rem(x:u64,y:u64)->u64{
+            let v=((x as u128)<<64)|y as u128;
+            (v%0x8000_0000_0000_0000_0000_0000_0000_0005u128) as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn third(x:u32)->u32{((x as u128)/3) as u32}
+    "#;
+    let Some(image) = compile("wide-div", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let p = cverif::rust::parse_text("wide.rs", &src.replace("0000_0005u128", "0000_0006u128")).unwrap();
+    let mut opts = Options::default();
+    opts.only.push("huge".into());
+    let r = verify(&p, &image, &opts);
+    let f = r.funcs.iter().find(|f| f.name == "huge").unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn wide_division_panics_are_checked_in_both_profiles() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for body in [
+        "i128::MIN / -1",
+        "i128::MIN % -1",
+        "7u128 / (x as u128)",
+        "7u128 % (x as u128)",
+        "(-1i128).wrapping_div(x as i128)",
+        "5u128.overflowing_rem(x as u128)",
+        "i128::MIN.saturating_div(x as i128)",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{ let _ = {body}; x }}"#);
+        for r in [checked(&identity, &src), check(&identity, &src)] {
+            assert!(
+                matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("division")),
+                "{body}: {:?}",
+                r.funcs[0]
+            );
+        }
+    }
+}

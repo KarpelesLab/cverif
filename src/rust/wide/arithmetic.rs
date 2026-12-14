@@ -2,6 +2,8 @@
 //! operations. Each source expression computes both a wrapped value and
 //! the exact predicate for a checked operation to succeed.
 
+mod division;
+
 use crate::term::{T, Terms};
 
 #[derive(Clone, Copy)]
@@ -59,9 +61,7 @@ impl Words {
 
     fn magnitude(self, tm: &mut Terms) -> Self {
         let sign = self.sign(tm);
-        let zero = Self::constant(tm, 0);
-        let (neg, _) = zero.add(tm, self, true, false);
-        Self::select(tm, sign, neg, self)
+        self.with_sign(tm, sign)
     }
 
     // A product fits in 128 bits iff the high-high product vanishes,
@@ -192,6 +192,7 @@ pub(in crate::rust) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> 
     let (v, ok) = match op {
         "add" | "sub" => a.add(tm, b, op == "sub", signed),
         "mul" => a.multiply(tm, b, signed),
+        "div" | "rem" => a.divide(tm, b, op == "rem", signed),
         "abs" if signed => {
             let zero = Words::constant(tm, 0);
             let (neg, ok) = zero.add(tm, a, true, true);
@@ -209,7 +210,7 @@ pub(in crate::rust) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> 
                 Words::constant(tm, i128::MAX as u128),
             );
             let negative = match op {
-                "mul" => {
+                "mul" | "div" => {
                     let (x, y) = (a.sign(tm), b.sign(tm));
                     tm.xor(x, y)
                 }
