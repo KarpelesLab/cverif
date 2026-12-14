@@ -166,7 +166,10 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     let main = dir.join("main.rs");
     let old = dir.join("v1.rs");
     let new = dir.join("v2.rs");
+    let bridge = dir.join("bridge.rs");
+    std::fs::write(&bridge, "pub use original::api::*; pub use original::api as layer;").unwrap();
     let stream = [
+        artifact(&bridge, "bridge", "forwarder", "lib"),
         artifact(&new, "math@2", "math_v2", "lib"),
         artifact(&main, "firmware", "sensor", "bin"),
         artifact(&old, "math@1", "math_v1", "lib"),
@@ -189,7 +192,17 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     std::fs::write(&new, library.replace("x + 1", "x + 4")).unwrap();
     let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     let check = |version: &str, imports: &str, body: &str| -> Result<Status, String> {
-        let graph = GRAPH.replace("math@1", version);
+        // The direct dependency varies, the one behind the bridge stays on v1.
+        let graph = r#"{"resolve":{"nodes":[
+            {"id":"firmware","deps":[
+                {"name":"math","pkg":"SELECTED","dep_kinds":[{"kind":null}]},
+                {"name":"via","pkg":"bridge","dep_kinds":[{"kind":null}]}
+            ]},
+            {"id":"bridge","deps":[{"name":"original","pkg":"math@1","dep_kinds":[{"kind":null}]}]},
+            {"id":"math@1","deps":[]},
+            {"id":"math@2","deps":[]}
+        ]}}"#
+            .replace("SELECTED", version);
         let mut opts = c::Options::default();
         opts.rust_targets = parse_with_metadata(&stream, Some(&graph), &opts.rust, Some("sensor"))?;
         let paths = opts
@@ -208,6 +221,7 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
         "use math::*;",
         "use math::api::*;",
         "use math::prelude::*;",
+        "use math::*; use math::prelude::*;",
         "use math as other; use other::*;",
         "extern crate math as other; use other::*;",
         "mod local { pub use math::prelude::*; } use local::*;",
@@ -217,6 +231,18 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
         assert!(
             matches!(check("math@2", imports, body), Ok(Status::Mismatch(_))),
             "{imports}"
+        );
+    }
+    for imports in [
+        "use via::*; use math::api::*;",
+        "use math::prelude::*; use via::layer::*;",
+    ] {
+        let body = "bump(x) + STEP";
+        assert_eq!(check("math@1", imports, body).unwrap(), Status::Proved);
+        assert!(
+            check("math@2", imports, body)
+                .unwrap_err()
+                .contains("ambiguous Rust glob")
         );
     }
     for name in ["PRIVATE", "RESTRICTED"] {

@@ -90,9 +90,11 @@ library with the same crate name are ambiguous and rejected.
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of
 ordinary functions, primitive type aliases, scalar constants, statics or
-modules. Private and `pub(crate)` items stay inside their crate. An
-unresolved export, a trait, or a name that might shadow primitive types
-or the standard `Option` and `Result` constructors blocks the glob.
+modules. Private and `pub(crate)` items stay inside their crate. Multiple
+globs can import the same definition through different re-exports, provided
+they reach the same library and item. An unresolved export, a trait, or
+a name that might shadow primitive types or the standard `Option` and
+`Result` constructors blocks the glob.
 
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such

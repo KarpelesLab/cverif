@@ -164,7 +164,7 @@ pub(in crate::rust) struct Exports {
 impl Names {
     fn dependency_glob(&self, path: &str) -> Result<BTreeMap<String, Visibility>> {
         let (name, rest) = path.split_once("::").unwrap_or((path, ""));
-        let lib = self
+        let mut lib = self
             .dependencies
             .get(name)
             .and_then(Option::as_deref)
@@ -180,6 +180,10 @@ impl Names {
                 return Err(format!("unresolved or private Cargo glob import '{path}::*'"));
             }
             module = lib.names.resolve("", &join("crate", &join(&module, segment)))?;
+            if let Some((owner, path)) = lib.names.dependency_item(&module)? {
+                lib = owner;
+                module = path;
+            }
         }
         let exported = lib
             .exports
@@ -210,6 +214,19 @@ impl Names {
             members.insert(item.clone(), Visibility::Public);
         }
         Ok(members)
+    }
+
+    fn same_glob_target(&self, left: &str, right: &str) -> Result<bool> {
+        if left == right {
+            return Ok(true);
+        }
+        // A transitive re-export can name the original item through a
+        // different Cargo edge. The same source path in two versions of
+        // a library still represents two distinct definitions.
+        match (self.dependency_item(left)?, self.dependency_item(right)?) {
+            (Some((a, p)), Some((b, q))) => Ok(std::ptr::eq(a, b) && p == q),
+            _ => Ok(false),
+        }
     }
 
     pub(in crate::rust) fn finish_imports(&mut self) -> Result<Exports> {
@@ -281,7 +298,7 @@ impl Names {
                         let target = self.resolve("", &join("crate", &join(&source, name)))?;
                         let restriction = scope.max(&visible);
                         if let Some((prior, old_scope)) = selected.get_mut(name) {
-                            if *prior != target {
+                            if !self.same_glob_target(prior, &target)? {
                                 return Err(format!("ambiguous Rust glob import '{}'", join(&module, name)));
                             }
                             if restriction < old_scope {
