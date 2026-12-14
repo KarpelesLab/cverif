@@ -208,3 +208,24 @@ pub fn shared_callback(mut x:u32, y:Option<u32>) -> u32 {
     let _ = y.map(f);
     x
 }
+
+#[unsafe(no_mangle)]
+pub fn tuple_operand(x: u32, y: u32) -> u32 {
+    let combine = |(mut a, b): (u32, u32), n: u32| {
+        a = a.rotate_left(n);
+        a ^ b
+    };
+    combine((x, y), 7)
+}
+
+#[unsafe(no_mangle)]
+pub fn tuple_refs(x: u32, y: u32) -> u32 {
+    let read = |(&a, &b): (&u32, &u32)| a.rotate_left(3) ^ b;
+    read((&x, &y))
+}
+
+#[unsafe(no_mangle)]
+pub fn tuple_order(mut x: u32) -> u32 {
+    let f = |(a, _), c| a ^ c;
+    f((x, { x += 1; x }), x)
+}

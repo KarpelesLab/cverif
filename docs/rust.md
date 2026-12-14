@@ -491,7 +491,9 @@ requirements.
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`
   method copies its current scalar state.
-  Parameters can copy a borrowed scalar with a pattern such as `|&v|`.
+  Parameters can copy a borrowed scalar with a pattern such as `|&v|`
+  or destructure a tuple of scalars and references with `|(i, &word)|`.
+  The verifier evaluates all arguments before binding the fields.
   Explicit returns and `?` leave only that invocation. A closure can get
   its result type from the tail or the caller. When inference is
   insufficient, use an annotation such as `|| -> Option<u32> { Some(input?) }`.

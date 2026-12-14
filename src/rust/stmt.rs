@@ -270,10 +270,29 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn local_type(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
         if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
             self.option_annotation(c)
-        } else if c.peek() == "(" && c.t.get(1).is_some_and(|t| t.text == ")") {
-            c.group("(")?;
-            Ok(VOID)
-        } else if c.peek() == "(" || c.peek() == "Result" && self.option_prelude("Result") {
+        } else if c.peek() == "(" {
+            // A local tuple needs no register layout, including when a
+            // closure destructures an annotated tuple of references.
+            let mut fields = c.group("(")?;
+            if fields.t.is_empty() {
+                return Ok(VOID);
+            }
+            let mut parts = Vec::new();
+            while !fields.t.is_empty() {
+                let ty = fields.ty(self.prog, self.names, self.module)?;
+                if !self.prog.is_scalar(ty) {
+                    return Err("expected a scalar Rust tuple field".into());
+                }
+                parts.push(ty);
+                if !fields.eat(",") {
+                    fields.done()?;
+                }
+            }
+            if parts.len() < 2 {
+                return Err("expected multiple Rust tuple fields".into());
+            }
+            types::tuple_type(self.prog, parts)
+        } else if c.peek() == "Result" && self.option_prelude("Result") {
             tagged::signature_type(c, self.prog, self.names, self.module, false)
         } else {
             c.ty(self.prog, self.names, self.module)

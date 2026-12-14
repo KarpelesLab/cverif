@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_closure_calls_and_combinators() {
-    rust_source::check_fixture("rust_closures", 26);
+    rust_source::check_fixture("rust_closures", 29);
 }
 
 fn check(body: &str) -> Status {
@@ -92,4 +92,25 @@ fn passing_a_closure_by_value_copies_move_state() {
     assert!(matches!(check(direct), Status::Mismatch(_)));
     let borrowed = "let f = |v:u32| { x ^= v; x }; let _ = Some(3u32).map(f); x";
     assert!(matches!(check(borrowed), Status::Mismatch(_)));
+}
+
+#[test]
+fn tuple_patterns_snapshot_once_before_binding_the_fields() {
+    let pair = "let f = |(a, _), c| (a ^ c) ^ 7; let y = x; f((x, { x ^= 7; x }), x) ^ y";
+    assert_eq!(check(pair), Status::Proved);
+    assert!(matches!(check(&pair.replace("x ^= 7", "x ^= 8")), Status::Mismatch(_)));
+    let copied = "let f = move |(x, &y)| x ^ y; let a = x; f((0u32, &a))";
+    assert_eq!(check(copied), Status::Proved);
+    let annotated = "let f = |(a, b): (u32, u32)| a ^ b; f((x, 0))";
+    assert_eq!(check(annotated), Status::Proved);
+    let local = "let t: (u8, &u32, bool) = (1, &x, true); let f = |(_, &a, _)| a; f(t)";
+    assert_eq!(check(local), Status::Proved);
+    for invalid in [
+        "let f = |(a,b)| a; f(x)",
+        "let f = |(a,b)| a; f((x,x,x))",
+        "let f = |(a,&b)| a; f((x,x))",
+        "let f = |&(a,b)| a; f((x,x))",
+    ] {
+        assert!(matches!(check(invalid), Status::Unsupported(_)), "{invalid}");
+    }
 }

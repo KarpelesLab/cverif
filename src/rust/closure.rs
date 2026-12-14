@@ -8,9 +8,55 @@ use super::*;
 
 #[derive(Clone)]
 struct Param<'a> {
-    name: &'a str,
+    pattern: Pattern<'a>,
     ty: Option<TypeId>,
     refs: usize,
+}
+
+#[derive(Clone)]
+enum Pattern<'a> {
+    Name(&'a str),
+    Tuple(Vec<(&'a str, usize)>),
+}
+
+impl Pattern<'_> {
+    fn binds(&self, captured: &str) -> bool {
+        match self {
+            Self::Name(name) => *name == captured,
+            Self::Tuple(fields) => fields.iter().any(|(name, _)| *name == captured),
+        }
+    }
+}
+
+fn references(c: &mut Cursor<'_>) -> usize {
+    if c.eat("&&") {
+        2
+    } else if c.eat("&") {
+        1 + usize::from(c.eat("&"))
+    } else {
+        0
+    }
+}
+
+fn pattern<'a>(c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+    if c.peek() != "(" {
+        c.eat("mut");
+        return Ok(Pattern::Name(c.binding_name()?));
+    }
+    let mut group = c.group("(")?;
+    let mut fields = Vec::new();
+    while !group.t.is_empty() {
+        let refs = references(&mut group);
+        group.eat("mut");
+        fields.push((group.binding_name()?, refs));
+        if !group.eat(",") {
+            group.done()?;
+        }
+    }
+    if fields.len() < 2 {
+        return Err("expected multiple fields in a Rust tuple pattern".into());
+    }
+    Ok(Pattern::Tuple(fields))
 }
 
 #[derive(Clone)]
@@ -68,21 +114,14 @@ impl<'a> Parser<'_, 'a> {
         if !c.eat("||") {
             c.expect("|")?;
             while !c.eat("|") {
-                let refs = if c.eat("&&") {
-                    2
-                } else if c.eat("&") {
-                    1 + usize::from(c.eat("&"))
-                } else {
-                    0
-                };
-                c.eat("mut");
-                let name = c.binding_name()?;
+                let refs = references(&mut c);
+                let pattern = pattern(&mut c)?;
                 let ty = if c.eat(":") {
                     Some(self.local_type(&mut c)?)
                 } else {
                     None
                 };
-                params.push(Param { name, ty, refs });
+                params.push(Param { pattern, ty, refs });
                 if !c.eat(",") {
                     c.expect("|")?;
                     break;
@@ -144,7 +183,7 @@ impl<'a> Parser<'_, 'a> {
                 let captured = &*local.name;
                 if !seen.insert(local.name.clone())
                     || local.ty == VOID
-                    || closure.params.iter().any(|p| p.name == captured)
+                    || closure.params.iter().any(|p| p.pattern.binds(captured))
                     || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
                     continue;
@@ -169,6 +208,26 @@ impl<'a> Parser<'_, 'a> {
         Ok(captures)
     }
 
+    fn pattern_value(&mut self, mut value: Expr, refs: usize, tuple: bool) -> Result<Expr> {
+        for _ in 0..refs {
+            if !memory::is_ref(self.prog, value.ty) {
+                return Err("expected a reference for a Rust closure pattern".into());
+            }
+            let elem = self.prog.pointee(value.ty).unwrap();
+            if self.prog.is_atomic(elem)
+                || !(self.prog.is_arith(elem)
+                    || memory::is_ref(self.prog, elem)
+                    || tuple && types::is_tuple(self.prog, elem))
+            {
+                return Err("unsupported Rust reference pattern in closure".into());
+            }
+            self.prog.strict_aliasing_off = true;
+            let place = expr(value.loc, elem, EK::Deref(Box::new(value)));
+            value = expr(place.loc, elem, EK::Load(Box::new(place)));
+        }
+        Ok(value)
+    }
+
     pub(super) fn invoke(&mut self, call: Closure<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
         if args.len() != call.params.len() || self.locals.len() > 16384 {
             return Err("Rust closure arity or expansion limit".into());
@@ -178,37 +237,51 @@ impl<'a> Parser<'_, 'a> {
         let mut patterns = vec![];
         for (param, arg) in call.params.into_iter().zip(args) {
             let ty = param.ty.unwrap_or(arg.ty);
-            if ty == VOID && param.refs == 0 && matches!(arg.ty, VOID | expr::NEVER) {
-                nested.push(self.locals.len() as u32);
-                self.locals.push(Local {
-                    name: param.name.into(),
-                    ty,
-                });
-                before.push(if arg.ty == VOID { arg } else { self.resolve(arg, VOID)? });
+            if let Pattern::Name(name) = param.pattern
+                && param.refs == 0
+            {
+                if ty == VOID && matches!(arg.ty, VOID | expr::NEVER) {
+                    nested.push(self.locals.len() as u32);
+                    self.locals.push(Local { name: name.into(), ty });
+                    before.push(if arg.ty == VOID { arg } else { self.resolve(arg, VOID)? });
+                } else {
+                    let arg = self.resolve(arg, ty)?;
+                    nested.push(self.locals.len() as u32);
+                    before.push(self.save(name, arg).0);
+                }
                 continue;
             }
+            // Snapshot each argument once. Only bind pattern fields and
+            // dereference arguments after every operand has been evaluated.
             let arg = self.resolve(arg, ty)?;
-            if param.refs > 0 {
-                // Bind the pattern once all arguments have been evaluated.
-                self.prog.strict_aliasing_off = true;
-                let (save, mut value) = self.save("<closure argument>", arg);
-                before.push(save);
-                for _ in 0..param.refs {
-                    if !memory::is_ref(self.prog, value.ty) {
-                        return Err("expected a reference for a Rust closure pattern".into());
-                    }
-                    let elem = self.prog.pointee(value.ty).unwrap();
-                    if self.prog.is_atomic(elem) || !(self.prog.is_arith(elem) || memory::is_ref(self.prog, elem)) {
-                        return Err("unsupported Rust reference pattern in closure".into());
-                    }
-                    let place = expr(value.loc, elem, EK::Deref(Box::new(value)));
-                    value = expr(place.loc, elem, EK::Load(Box::new(place)));
+            let (save, value) = self.save("<closure argument>", arg);
+            before.push(save);
+            let value = self.pattern_value(value, param.refs, matches!(param.pattern, Pattern::Tuple(_)))?;
+            match param.pattern {
+                Pattern::Name(name) => {
+                    nested.push(self.locals.len() as u32);
+                    patterns.push(self.save(name, value).0);
                 }
-                nested.push(self.locals.len() as u32);
-                patterns.push(self.save(param.name, value).0);
-            } else {
-                nested.push(self.locals.len() as u32);
-                before.push(self.save(param.name, arg).0);
+                Pattern::Tuple(fields) => {
+                    if !types::is_tuple(self.prog, value.ty) {
+                        return Err("expected a tuple for a Rust closure pattern".into());
+                    }
+                    let Type::Record(id) = *self.prog.ty(value.ty) else {
+                        unreachable!()
+                    };
+                    if self.prog.records[id as usize].fields.len() != fields.len() {
+                        return Err("Rust closure tuple pattern has different arity".into());
+                    }
+                    for (i, (name, refs)) in fields.into_iter().enumerate() {
+                        let field = self.field(value.clone(), &i.to_string())?;
+                        if !self.prog.is_scalar(field.ty) {
+                            return Err("expected a scalar Rust closure pattern field".into());
+                        }
+                        let field = self.pattern_value(field, refs, false)?;
+                        nested.push(self.locals.len() as u32);
+                        patterns.push(self.save(name, field).0);
+                    }
+                }
             }
         }
         before.extend(patterns);
