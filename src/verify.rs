@@ -11403,6 +11403,9 @@ fn verify_attempt(
             .assumes
             .push("Rust enum values have valid discriminants".into());
     }
+    if ctx.rust.object_abi {
+        out.report.assumes.push("Rust trait references use data and vtable words, with methods in declaration order after three header words".into());
+    }
     if ctx.rust.tuple_abi {
         out.report
             .assumes

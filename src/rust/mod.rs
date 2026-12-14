@@ -9,6 +9,7 @@ mod cfg;
 pub(crate) mod character;
 mod closure;
 mod constant;
+mod dynamic;
 pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
@@ -49,6 +50,7 @@ pub(crate) struct Assumptions {
     pub core_paths: bool,
     pub pair_abi: bool,
     pub tuple_abi: bool,
+    pub object_abi: bool,
     pub wide_abi: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
@@ -173,6 +175,9 @@ impl<'s> Tokens<'_, 's> {
                 self.next()?;
             }
             let mutable = self.eat("mut");
+            if self.eat("dyn") {
+                return self.dyn_type(names, module);
+            }
             if self.eat("str") {
                 if mutable {
                     return Err("mutable str reference".into());
@@ -378,6 +383,9 @@ fn signature(
         {
             return Err("unsupported Rust array calling convention or size".into());
         }
+    }
+    if dynamic::is_object(prog, ret) || (c_abi && params.iter().any(|&ty| dynamic::is_object(prog, ty))) {
+        return Err("unsupported Rust trait object calling convention".into());
     }
     if memory::slice_elem(prog, ret).is_some() {
         return Err("returning a Rust slice".into());
@@ -782,6 +790,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             unchecked: false,
             core_paths: false,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
+            object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
             wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
             enum_values: false,
@@ -857,6 +866,7 @@ pub(crate) fn parse_unit(
         return Err("configured crate name differs from #![crate_name]".into());
     }
     types::collect(prog, &mut krate)?;
+    dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
     methods::collect(&mut krate)?;
     functions(prog, externs, &mut krate)?;

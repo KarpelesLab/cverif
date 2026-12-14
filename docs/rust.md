@@ -219,6 +219,16 @@ access, `sym` and `clobber_abi` remain unsupported.
 - A local trait with a concrete implementation can use static dispatch,
   including default methods and qualified calls like `<H as Read>::delta(h)`.
   Ambiguous method lookup can leave a body unsupported.
+- A native function can receive `&dyn Trait` or `&mut dyn Trait` for a
+  simple local trait. cverif assumes a data pointer followed by a vtable
+  pointer. It checks the indirect target at the method's declared position
+  after three vtable header words, and passes the data pointer as `self`.
+  The assumption appears in the report. Supertraits, associated types,
+  generic methods and ambiguous imports can prevent this check.
+- Function pointers such as `fn(u32) -> u32` and `unsafe extern "C" fn(i32)`
+  use 32-bit integer arguments with a 32-bit integer or unit result.
+  The verifier compares both the call target and its arguments. The same
+  argument and result restrictions apply to dynamic methods after `self`.
 - Generic free functions are specialized at source call sites. The front
   end handles primitive types and scalar const arguments, with limited
   inference from typed arguments. For example, use `fold::<u32, 4>(a)`
@@ -272,11 +282,14 @@ requirements.
   string literals retain embedded zero bytes and their exact length.
   Methods include `len`, `is_empty`, `as_bytes` and `as_ptr`. Equality,
   prefix and suffix checks on strings and byte slices need a bounded
-  comparison length. If rustc introduces a `memcmp` call, the verifier
+  comparison length. A `match` can select string and byte string literals.
+  If rustc introduces a `memcmp` call, the verifier
   needs the corresponding library contract. Slicing a string requires
   proof that both endpoints are UTF-8 character boundaries. The checker
   considers arbitrary input bytes except where it records the assumption
-  that a nonempty string cannot start with a continuation byte.
+  that a nonempty string cannot start with a continuation byte. The
+  `get` method can return `None` for an invalid range. A `split_at` call
+  requires a valid character boundary even when one half goes unused.
 - **Standalone files default to `-C overflow-checks=off`.** Use
   `--rust-overflow-checks` for a checked build, or supply Cargo messages
   to use each crate's own profile. With checks off, results relying on
@@ -349,7 +362,7 @@ requirements.
   A call to a runtime helper also needs a model or the helper's code.
   Methods reached through automatic borrowing can remain unsupported
   when a trait or import might change resolution.
-- Dynamic trait dispatch, general generic instantiation, arbitrary enum
+- General generic instantiation, arbitrary enum
   layouts, procedural macros, automatic destruction, async functions,
   naked Rust assembly and atomics remain outside this subset.
   Unsupported bodies with known

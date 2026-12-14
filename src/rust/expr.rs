@@ -423,6 +423,9 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
+        if dynamic::is_object(self.prog, ty) {
+            return self.dynamic_call(a, name, args, depth);
+        }
         if self.names.types.paths.contains_key(&owner) {
             let path = self.method_path(owner, name)?;
             return self.direct_call(loc, &path, Some(a), args, depth);

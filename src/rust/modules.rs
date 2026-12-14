@@ -46,6 +46,7 @@ pub(super) struct Names {
     pub option_shadows: HashSet<String>,
     pub core_shadowed: bool,
     anonymous_import: bool,
+    pub objects: super::dynamic::Objects,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Resolve aliases after all local declarations are known. An import
