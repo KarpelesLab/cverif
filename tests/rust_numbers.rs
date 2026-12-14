@@ -788,3 +788,44 @@ fn rustc_unicode_whitespace_table() {
     let image = Image::from_elf(&std::fs::read(image).unwrap()).unwrap();
     proved(checked(&image, src), src);
 }
+
+#[test]
+fn rustc_digit_conversions() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn hex(x:char)->u32 { x.to_digit(16).unwrap_or(37) }
+        #[unsafe(no_mangle)] pub extern "C" fn digit(x:char)->bool { x.is_digit(36) }
+        #[unsafe(no_mangle)] pub extern "C" fn print(x:u32)->char { char::from_digit(x,16).unwrap_or('?') }
+        #[unsafe(no_mangle)] pub extern "C" fn guarded(x:char,r:u32)->u32 {
+            if r>=2 && r<=36 { x.to_digit(r).unwrap_or(99) } else { 100 }
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn low(x:u32,r:u32)->char {
+            if r<=36 { char::from_digit(x,r).unwrap_or('$') } else { '!' }
+        }
+    "#;
+    let Some(image) = compile("digits", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let r = checked(&image, &src.replace("to_digit(16)", "to_digit(15)"));
+    let f = r.funcs.iter().find(|f| f.name == "hex").unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn invalid_radix_panics_are_not_excluded() {
+    let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for body in [
+        "x.is_digit(r)",
+        "x.to_digit(37).is_some()",
+        "x.is_digit(1)",
+        "if r <= 36 { x.to_digit(r).is_none() } else { false }",
+        "char::from_digit(x as u32, r).is_some()",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:char,r:u32)->bool {{ {body} }}"#);
+        let f = checked(&zero, &src).funcs.remove(0);
+        assert!(
+            matches!(&f.status, Status::Unsupported(why) if why.contains("radix")),
+            "{body}: {f:?}"
+        );
+    }
+}

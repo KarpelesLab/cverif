@@ -45,20 +45,33 @@ impl<'a> Parser<'_, 'a> {
             "REPLACEMENT_CHARACTER" => Ok(expr(loc, RUST_CHAR, EK::Const(char::REPLACEMENT_CHARACTER.into()))),
             "MAX_LEN_UTF8" => Ok(expr(loc, UINT, EK::Const(4))),
             "MAX_LEN_UTF16" => Ok(expr(loc, UINT, EK::Const(2))),
-            "from_u32" => {
+            name @ ("from_u32" | "from_digit") => {
                 let mut args = c.group("(")?;
                 let value = self.parse_expr(&mut args, 1, depth + 1)?;
+                let mut values = vec![self.resolve(value, UINT)?];
+                if name == "from_digit" {
+                    args.expect(",")?;
+                    let radix = self.parse_expr(&mut args, 1, depth + 1)?;
+                    values.push(self.resolve(radix, UINT)?);
+                }
                 args.eat(",");
                 args.done()?;
-                let value = self.resolve(value, UINT)?;
-                let (save, read) = self.save("<code point>", value);
-                let value = self.builtin("__builtin_rust.char.scalar".into(), RUST_CHAR, vec![read.clone()]);
-                let present = self.builtin("__builtin_rust.char.valid".into(), BOOL, vec![read]);
-                let value = expr(loc, RUST_CHAR, EK::Comma(Box::new(save), Box::new(value)));
-                self.wrap_option(value, present)
+                self.char_conversion(name, RUST_CHAR, values)
             }
             _ => Err("unsupported Rust char associated item".into()),
         }
+    }
+
+    fn char_conversion(&mut self, name: &str, ty: TypeId, args: Vec<Expr>) -> Result<Expr> {
+        let (saves, reads): (Vec<_>, Vec<_>) = args.into_iter().map(|x| self.save("<conversion>", x)).unzip();
+        let mut value = self.builtin(format!("__builtin_rust.char.{name}.value"), ty, reads.clone());
+        let present = self.builtin(format!("__builtin_rust.char.{name}.present"), BOOL, reads);
+        // The payload is evaluated first. Save both arguments there,
+        // in order, before computing either field of the Option.
+        for save in saves.into_iter().rev() {
+            value = expr(save.loc, ty, EK::Comma(Box::new(save), Box::new(value)));
+        }
+        self.wrap_option(value, present)
     }
 
     /// A trait's by-value method can take precedence over an inherent
@@ -102,6 +115,17 @@ impl<'a> Parser<'_, 'a> {
             | "is_ascii_whitespace"
             | "is_control"
             | "is_whitespace" => BOOL,
+            "to_digit" | "is_digit" => {
+                let radix = self.parse_expr(&mut args, 1, depth + 1)?;
+                values.push(self.resolve(radix, UINT)?);
+                args.eat(",");
+                args.done()?;
+                return if name == "to_digit" {
+                    self.char_conversion(name, UINT, values)
+                } else {
+                    Ok(self.builtin("__builtin_rust.char.to_digit.present".into(), BOOL, values))
+                };
+            }
             "eq_ignore_ascii_case" => {
                 let borrow = args.eat("&");
                 let other = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -157,17 +181,61 @@ fn ascii_case(tm: &mut Terms, x: T, upper: bool) -> T {
     tm.ite(convert, changed, x)
 }
 
+/// Rust accepts 0 and 1 for char::from_digit, but to_digit (including
+/// is_digit) panics unless the radix lies between 2 and 36, inclusive.
+pub(crate) fn radix_valid(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> {
+    let minimum = match name.split_once('.')?.0 {
+        "from_digit" => 0,
+        "to_digit" => 2,
+        _ => return None,
+    };
+    Some(within(tm, args.get(1)?.0, minimum, 36))
+}
+
+fn conversion(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<(T, T)> {
+    let x = args.first()?.0;
+    let (value, present) = match name {
+        "from_u32" => (x, valid(tm, x)),
+        "from_digit" => {
+            let radix = args.get(1)?.0;
+            let decimal = within(tm, x, 0, 9);
+            let number = tm.add_const(x, '0' as u64);
+            let letter = tm.add_const(x, 'a' as u64 - 10);
+            (tm.ite(decimal, number, letter), tm.ult(x, radix))
+        }
+        "to_digit" => {
+            let radix = args.get(1)?.0;
+            let decimal = within(tm, x, 0x30, 0x39);
+            let folded = ascii_case(tm, x, false);
+            let alpha = within(tm, folded, 0x61, 0x7a);
+            let zero = tm.konst(32, '0' as u64);
+            let base = tm.konst(32, 'a' as u64 - 10);
+            let number = tm.sub(x, zero);
+            let letter = tm.sub(folded, base);
+            let value = tm.ite(decimal, number, letter);
+            let in_range = tm.ult(value, radix);
+            let digit = tm.or(decimal, alpha);
+            (value, tm.and(digit, in_range))
+        }
+        _ => return None,
+    };
+    // A None's private payload may still be loaded by unpack().
+    // Never impose char's validity on an invalid input code point.
+    let nul = tm.konst(32, 0);
+    Some((tm.ite(present, value, nul), present))
+}
+
 pub(super) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> {
     let x = args.first()?.0;
+    if let Some((conversion_name, field)) = name.split_once('.') {
+        let (value, present) = conversion(tm, conversion_name, args)?;
+        return match field {
+            "value" => Some(value),
+            "present" => Some(tm.zext(present, 8)),
+            _ => None,
+        };
+    }
     let test = match name {
-        "valid" => valid(tm, x),
-        "scalar" => {
-            // A None's private payload may still be loaded by unpack().
-            // Never impose char's validity on an invalid input code point.
-            let ok = valid(tm, x);
-            let nul = tm.konst(32, 0);
-            return Some(tm.ite(ok, x, nul));
-        }
         "to_ascii_lowercase" | "to_ascii_uppercase" => return Some(ascii_case(tm, x, name == "to_ascii_uppercase")),
         "eq_ignore_ascii_case" => {
             let a = ascii_case(tm, x, false);

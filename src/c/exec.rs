@@ -9163,6 +9163,14 @@ impl<'a> CExec<'a> {
                         return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
                     }
                 }
+                if let Some(name) = method.strip_prefix("char.")
+                    && let Some(ok) = crate::rust::character::radix_valid(&mut ctx.tm, name, &vals)
+                    && !ctx.implied(ok)
+                {
+                    return Err(Stop::Unsupported(
+                        "Rust digit conversion may panic for this radix".into(),
+                    ));
+                }
                 // The core Unicode table lives in another object. If it is
                 // still an unresolved import, an arbitrary byte at its
                 // relocation address is not evidence of a mismatch.
