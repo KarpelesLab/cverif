@@ -2,6 +2,7 @@
 
 mod groups;
 mod range;
+mod terminal;
 
 use super::expr::expr;
 use super::*;
@@ -225,8 +226,17 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         src.t = &src.t[..src.t.len() - suffix.t.len()];
-        let mut value = self.value(&mut src, None)?;
+        let value = self.value(&mut src, None)?;
         src.done()?;
+        self.array_receiver(value, suffix, setup)
+    }
+
+    fn array_receiver(
+        &mut self,
+        mut value: Expr,
+        mut suffix: Cursor<'a>,
+        setup: &mut Vec<Stmt>,
+    ) -> Result<(Expr, Item, Expr, Cursor<'a>)> {
         let mut refs = memory::fixed(self.prog, value.ty).is_none();
         let mut groups = None;
         if suffix.eat(".") {
@@ -281,10 +291,22 @@ impl<'a> Parser<'_, 'a> {
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
     pub(super) fn iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>, allow_pair: bool) -> Result<Collection> {
-        let (source, mut item, hi, mut suffix) = match self.range_source(src, setup)? {
+        let input = match self.range_source(src, setup)? {
             Some((lo, ty, hi, suffix)) => (lo, Item::Range(ty), hi, suffix),
             None => self.array_source(src, setup)?,
         };
+        let (collection, suffix) = self.adapters(input, setup, allow_pair)?;
+        suffix.done()?;
+        Ok(collection)
+    }
+
+    fn adapters(
+        &mut self,
+        input: (Expr, Item, Expr, Cursor<'a>),
+        setup: &mut Vec<Stmt>,
+        allow_pair: bool,
+    ) -> Result<(Collection, Cursor<'a>)> {
+        let (source, mut item, hi, mut suffix) = input;
         let lo = expr(source.loc, UINT, EK::Const(0));
         let mut span = Span {
             lo,
@@ -294,7 +316,15 @@ impl<'a> Parser<'_, 'a> {
         };
         let mut pair = None;
         let mut count = 0;
-        while suffix.eat(".") {
+        while suffix.peek() == "."
+            && suffix.t.get(1).is_some_and(|t| {
+                matches!(
+                    t.text,
+                    "rev" | "enumerate" | "zip" | "copied" | "cloned" | "skip" | "take" | "step_by"
+                )
+            })
+        {
+            suffix.next()?;
             count += 1;
             if count > 64 {
                 return Err("iterator adapter limit".into());
@@ -337,12 +367,14 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
-        suffix.done()?;
-        Ok(Collection {
-            source,
-            item,
-            span,
-            pair,
-        })
+        Ok((
+            Collection {
+                source,
+                item,
+                span,
+                pair,
+            },
+            suffix,
+        ))
     }
 }

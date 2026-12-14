@@ -932,6 +932,10 @@ impl<'a> Parser<'_, 'a> {
                 x = value;
                 continue;
             }
+            if self.iterator_method(x.ty, *c) {
+                x = self.iterator_terminal(x, c, nesting)?;
+                continue;
+            }
             let op = c.next()?;
             x = match op {
                 "?" => self.propagate(x)?,

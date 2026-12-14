@@ -373,6 +373,11 @@ requirements.
   `a.iter().rev().enumerate()` counts from zero at the last element.
   Cloning requires a built-in scalar type. The usual loop proof and
   unrolling limits apply.
+- Array, slice and string byte iterators can end in `count`, an integer
+  `sum` or `product`, or a closure call through `fold`, `rfold`, `any`,
+  `all` or `for_each`. A fold needs a typed scalar initializer.
+  Predicates stop at the first decisive item. The verifier checks side
+  effects on the visited items and preserves the empty-input result.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

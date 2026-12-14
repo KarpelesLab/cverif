@@ -1014,8 +1014,9 @@ fn zip_exact_chunks_drops_the_remainder_at_opposite_ends() {
 
 #[test]
 fn thumb_range_adapters() {
-    thumb_fixture("rust_range.rs", |level, src, image, r| {
-        let cases = [
+    thumb_mutants(
+        "rust_range.rs",
+        &[
             ("reverse_indices", "(0..4).rev()", "(0..3).rev()"),
             ("reverse_signed", "(-3i8..=2)", "(-3i8..=1)"),
             ("reverse_chars", r"'\u{e001}'", r"'\u{e000}'"),
@@ -1029,22 +1030,27 @@ fn thumb_range_adapters() {
                 "(low..high).rev().take(3)",
                 "(low..high).rev().take(2)",
             ),
-        ];
+        ],
+    );
+}
+
+fn thumb_mutants(file: &str, cases: &[(&str, &str, &str)]) {
+    thumb_fixture(file, |level, src, image, r| {
         let mut altered = src.to_owned();
         for f in &r.funcs {
             if f.status != Status::Proved {
                 eprintln!("{}: {:?}", f.name, f.status);
             }
         }
-        for (name, from, to) in cases {
+        for &(name, from, to) in cases {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
             assert!(altered.contains(from));
             altered = altered.replace(from, to);
         }
-        let p = cverif::rust::parse_text("rust_range.rs", &altered).unwrap();
+        let p = cverif::rust::parse_text(file, &altered).unwrap();
         let r = verify(&p, image, &Options::default());
-        for (name, _, _) in cases {
+        for &(name, _, _) in cases {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(
                 matches!(f.status, Status::Mismatch(_)),
@@ -1084,4 +1090,87 @@ fn range_adapter_bounds_are_evaluated_once_and_must_fit() {
     }
     let empty = "#[no_mangle] fn f()->u32 { for _ in (1u32..=0).rev() { return 1; } 24 }";
     assert_eq!(raw(empty, code), Status::Proved);
+}
+
+#[test]
+fn thumb_iterator_consumers() {
+    thumb_mutants(
+        "rust_iterator.rs",
+        &[
+            ("sum_words", "a.iter().sum::<u32>()", "a.iter().skip(1).sum::<u32>()"),
+            (
+                "product_words",
+                "a.iter().copied().product()",
+                "a.iter().copied().sum()",
+            ),
+            ("count_windows", "windows(3).skip(2)", "windows(3).skip(1)"),
+            ("reduce_words", "acc.rotate_left(5)", "acc.rotate_left(6)"),
+            ("reduce_backwards", "rfold(7u32", "fold(7u32"),
+            ("byte_sum", "s.bytes().take(3)", "s.bytes().take(2)"),
+            ("any_large", "v > threshold", "v >= threshold"),
+            ("all_nonzero", "v != 0", "v != 1"),
+            ("count_probes", "v == 9", "v == 10"),
+            ("visit_items", "*word ^= mask", "*word ^= !mask"),
+            ("local_predicate", "(word & mask) == 1", "(word & mask) == 2"),
+            ("sum_in_expr", "7u32.wrapping_add", "8u32.wrapping_add"),
+        ],
+    );
+}
+
+#[test]
+fn reductions_short_circuit_and_handle_empty_inputs() {
+    let code = &[1, 0x20, 0x70, 0x47];
+    let empty = r#"
+        #[no_mangle] fn f(a: &[u32; 2])->u32 {
+            let mut n = 0u32;
+            let hit = a.iter().take(0).any(|&v| { n += 1; v != 0 });
+            let all = a.iter().take(0).all(|&v| { n += 1; v == 0 });
+            let sum = a.iter().take(0).sum::<u32>();
+            let product = a.iter().take(0).product::<u32>();
+            if hit || !all { return 7; }
+            n + sum + product
+        }
+    "#;
+    assert_eq!(raw(empty, code), Status::Proved);
+    let early = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut n = 0u32;
+            let _ = [0u32, 4, 8].iter().all(|&v| { n += 1; v != 0 });
+            n
+        }
+    "#;
+    assert_eq!(raw(early, code), Status::Proved);
+    assert!(matches!(
+        raw(&early.replace("v != 0", "v == 0"), code),
+        Status::Mismatch(_)
+    ));
+    let src = "#[no_mangle] fn f(a:&[u32; 2])->u32 { a.iter().skip(1).sum() }";
+    assert_eq!(raw(src, &[0x40, 0x68, 0x70, 0x47]), Status::Proved);
+    for invalid in [
+        format!("use external::Trait; {src}"),
+        src.replace("sum()", "sum::<u8>()"),
+        src.replace("sum()", "fold(0u32, |n| n)"),
+        src.replace("sum()", "mystery()"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}
+
+#[test]
+fn reduction_overflow_follows_the_rust_profile() {
+    let code = &[0, 0x20, 0x70, 0x47];
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let mut opts = cverif::c::Options::default();
+    opts.rust.overflow_checks = true;
+    for reduction in ["[255u8, 1].iter().sum::<u8>()", "[128u8, 2].iter().product::<u8>()"] {
+        let src = format!("#[no_mangle] fn f()->u32 {{ {reduction} as u32 }}");
+        assert_eq!(raw(&src, code), Status::Proved);
+        let prog = cverif::c::parse_text("input.rs", &src, &opts).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{reduction}: {:?}",
+            r.funcs[0].status
+        );
+    }
 }
