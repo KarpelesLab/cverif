@@ -351,7 +351,11 @@ impl<'a> Parser<'_, 'a> {
             c.eat("mut");
             let name = c.ident()?;
             let ty = if c.eat(":") {
-                Some(c.ty(self.prog, self.names, self.module)?)
+                Some(if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
+                    self.option_annotation(c)?
+                } else {
+                    c.ty(self.prog, self.names, self.module)?
+                })
             } else {
                 None
             };

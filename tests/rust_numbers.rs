@@ -397,3 +397,61 @@ fn integer_option_patterns_reject_ambiguous_bindings() {
     let r = check(&identity, src);
     assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{:?}", r.funcs[0]);
 }
+
+#[test]
+fn rustc_option_constructors() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn maybe(x:u32) -> u32 { let v:Option<u32> = if x != 0 { Some(81) } else { None }; v.unwrap_or(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn choose(x:i32) -> i32 { let opt = if x < 0 { None } else { Some(x) }; opt.unwrap_or(99) }
+        #[unsafe(no_mangle)] pub extern "C" fn assign(x:u32) -> u32 { let mut opt:Option<u32> = None; if x < 20 { opt = Some(x + 7); } opt.unwrap_or(44) }
+        #[unsafe(no_mangle)] pub extern "C" fn either(x:u32) -> bool { let opt:Option<u32> = x.checked_sub(1); opt.is_some() }
+        #[unsafe(no_mangle)] pub extern "C" fn widen(x:u32) -> u64 { let v:Option<u64> = Some(1000); if x == 0 { v.unwrap() } else { 0 } }
+        #[unsafe(no_mangle)] pub extern "C" fn reference(x:&u32) -> u32 {
+            let v:Option<&u32> = Some(x);
+            *v.unwrap()
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn bit(x:bool) -> bool { let v:Option<bool> = Some(x); v.unwrap_or_default() }
+        #[unsafe(no_mangle)] pub extern "C" fn fp(x:bool) -> u32 {
+            let v:Option<f32> = if x { Some(1.25) } else { None };
+            v.unwrap_or_default().to_bits()
+        }
+    "#;
+    let Some(image) = compile("constructors", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+}
+
+#[test]
+fn option_prelude_names_may_be_shadowed() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for item in [
+        "struct Option<T>(T);",
+        "use crate::other::Option;",
+        "use crate::other::constructor as Some;",
+        "type r#Some<T> = T;",
+        "macro_rules! shadow { () => { struct Some<T>(T); } } shadow!();",
+    ] {
+        let src = format!(
+            r#"{item} #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {{
+            let v:Option<u32> = Some(x); v.unwrap()
+        }}"#
+        );
+        let Ok(prog) = cverif::rust::parse_text("numbers.rs", &src) else {
+            // Raw identifiers can also be rejected at the item boundary.
+            assert!(item.contains("r#Some"), "{item}");
+            continue;
+        };
+        let r = verify(&prog, &identity, &Options::default());
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{item}: {:?}",
+            r.funcs[0]
+        );
+    }
+    // A declaration with a parsed body keeps the meaning of that body.
+    let src = r#"fn Some(x:u32) -> u32 { x.wrapping_add(1) }
+        #[no_mangle] pub extern "C" fn f(x:u32) -> u32 { Some(x) }"#;
+    let r = check(&identity, src);
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
+}

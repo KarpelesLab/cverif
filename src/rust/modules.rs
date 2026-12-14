@@ -18,6 +18,9 @@ pub(super) struct Names {
     pub const_names: HashSet<String>,
     pub current_impl: Option<super::TypeId>,
     pub trait_methods: HashSet<String>,
+    // Also record declarations whose types or bodies we cannot parse.
+    // A name there can still shadow a standard prelude item.
+    pub option_shadows: HashSet<String>,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name

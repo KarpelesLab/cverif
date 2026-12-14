@@ -563,6 +563,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             continue;
         }
         let (mut head, body) = src.item()?;
+        option::note_declarations(&mut krate.names, module, head, body);
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.

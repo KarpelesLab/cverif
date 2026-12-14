@@ -1,10 +1,46 @@
 //! Option-valued and overflowing integer methods. Evaluate each operand
 //! once, then compute both fields of the result from private locals.
 
-use super::expr::expr;
+use super::expr::{INFER, INFER_FLOAT, INFER_OPTION, expr, integer};
 use super::*;
 
-const INT_OPTION: &str = "<Rust integer Option>";
+const OPTION: &str = "<Rust Option>";
+
+/// The token stream includes item macro expansions. Record potential
+/// shadows even on unsupported generic types and extern declarations.
+pub(super) fn note_declarations(names: &mut Names, module: &str, head: Cursor<'_>, body: Option<Cursor<'_>>) {
+    let mut note = |src: Cursor<'_>| {
+        for pair in src.t.windows(2) {
+            let raw = pair[1].text;
+            let name = raw.strip_prefix("r#").unwrap_or(raw);
+            if matches!(name, "Some" | "None" | "Option")
+                && matches!(
+                    pair[0].text,
+                    "fn" | "type"
+                        | "enum"
+                        | "union"
+                        | "struct"
+                        | "trait"
+                        | "mod"
+                        | "const"
+                        | "static"
+                        | "mut"
+                        | "as"
+                        | "crate"
+                )
+            {
+                names.option_shadows.insert(modules::join(module, name));
+            }
+        }
+    };
+    note(head);
+    if head.t.iter().any(|t| t.text == "extern")
+        && !head.t.iter().any(|t| t.text == "fn")
+        && let Some(body) = body
+    {
+        note(body);
+    }
+}
 
 /// A private logical record. This layout is never exposed through the
 /// ABI, borrowed, or used to read input memory.
@@ -13,20 +49,23 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
         return None;
     };
     let r = &prog.records[id as usize];
-    (r.name.as_deref() == Some(INT_OPTION)).then(|| r.fields[0].ty)
+    (r.name.as_deref() == Some(OPTION)).then(|| r.fields[0].ty)
 }
 
-fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
+pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
+    if !integer(inner) && !matches!(inner, BOOL | FLOAT | DOUBLE) && !memory::is_ref(prog, inner) {
+        return Err("unsupported Rust Option payload".into());
+    }
     if let Some(id) = prog
         .records
         .iter()
-        .position(|r| r.name.as_deref() == Some(INT_OPTION) && r.fields[0].ty == inner)
+        .position(|r| r.name.as_deref() == Some(OPTION) && r.fields[0].ty == inner)
     {
         return Ok(prog.intern(Type::Record(id as u32)));
     }
     types::layout(
         prog,
-        INT_OPTION.into(),
+        OPTION.into(),
         vec![("value".into(), inner), ("present".into(), BOOL)],
     )
 }
@@ -36,6 +75,53 @@ fn then(first: Expr, second: Expr) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn option_prelude(&self, name: &str) -> bool {
+        !self.names.option_shadows.contains(&modules::join(self.module, name))
+            && !self.names.may_be_pattern(self.module, name)
+            && !self.scope.iter().any(|&id| &*self.locals[id as usize].name == name)
+    }
+
+    pub(super) fn option_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+        if !self.option_prelude("Option") {
+            return Err("ambiguous Rust Option type".into());
+        }
+        c.expect("Option")?;
+        c.expect("<")?;
+        let inner = c.ty(self.prog, self.names, self.module)?;
+        c.expect(">")?;
+        option_type(self.prog, inner)
+    }
+
+    pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
+        let ty = option_type(self.prog, inner)?;
+        let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
+        let value = value.unwrap_or_else(|| expr(loc, inner, EK::Const(0)));
+        let width = self.prog.size_of(inner).unwrap();
+        Ok(self.aggregate(loc, ty, vec![(0, value), (width, flag)]))
+    }
+
+    pub(super) fn option_constructor(
+        &mut self,
+        name: &str,
+        loc: Loc,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        if name == "None" {
+            return Ok(expr(loc, INFER_OPTION, EK::Const(0)));
+        }
+        let mut args = c.group("(")?;
+        let value = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        if matches!(value.ty, INFER | INFER_FLOAT) {
+            // Keep the payload until an annotation or the other arm
+            // provides its numeric type.
+            return Ok(expr(loc, INFER_OPTION, EK::Cast(Box::new(value))));
+        }
+        self.make_option(loc, value.ty, Some(value))
+    }
+
     pub(super) fn save(&mut self, name: &str, value: Expr) -> (Expr, Expr) {
         let id = self.locals.len() as u32;
         let (ty, loc) = (value.ty, value.loc);
@@ -83,7 +169,7 @@ impl<'a> Parser<'_, 'a> {
     /// receiver itself is a conditional or has side effects.
     fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
-        let inner = payload(self.prog, x.ty).ok_or("expected an integer Option")?;
+        let inner = payload(self.prog, x.ty).ok_or("expected a Rust Option")?;
         let (save, local) = self.save("<receiver>", x);
         let EK::Load(place) = local.kind else { unreachable!() };
         let read = |ty, offset| {
@@ -100,6 +186,9 @@ impl<'a> Parser<'_, 'a> {
             ("is_some", None) => flag,
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
             ("unwrap", None) => self.builtin("__builtin_rust.unwrap".into(), ty, vec![value, flag]),
+            ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
+                return Err("unsupported default reference".into());
+            }
             ("unwrap_or_default", arg @ None) | ("unwrap_or", arg @ Some(_)) => {
                 // Rust evaluates the default even for Some.
                 let fallback = match arg {
@@ -133,7 +222,7 @@ impl Pattern<'_> {
 impl<'a> Parser<'_, 'a> {
     fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
         let name = c.next()?;
-        if self.names.may_be_pattern(self.module, name) {
+        if name != "_" && !self.option_prelude(name) {
             return Err(format!("ambiguous Option variant '{name}'"));
         }
         match name {
@@ -155,7 +244,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     /// Only put the payload's binding in scope in its own arm. Assign
-    /// this private integer when evaluating the condition, so an inferred
+    /// the private payload when evaluating the condition, so an inferred
     /// arm can still get its type from the surrounding expression.
     fn bind_option(&mut self, pat: &Pattern<'a>, save: Expr, value: Expr) -> (Expr, Option<u32>) {
         if let Pattern::Some(name) = *pat

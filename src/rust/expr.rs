@@ -4,12 +4,13 @@
 
 use super::*;
 
-// Only literal subtrees can have these types, and only during parsing.
+// Only unresolved expressions during parsing can have these types.
 pub(super) const INFER: TypeId = TypeId::MAX;
-const INFER_FLOAT: TypeId = TypeId::MAX - 1;
+pub(super) const INFER_FLOAT: TypeId = TypeId::MAX - 1;
+pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 
 fn inferred(ty: TypeId) -> bool {
-    matches!(ty, INFER | INFER_FLOAT)
+    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION)
 }
 
 fn float(ty: TypeId) -> bool {
@@ -51,7 +52,7 @@ fn cast(x: Expr, ty: TypeId) -> Expr {
     }
 }
 
-fn integer(ty: TypeId) -> bool {
+pub(super) fn integer(ty: TypeId) -> bool {
     matches!(ty, UCHAR | SCHAR | SHORT | USHORT | UINT | INT | ULLONG | LLONG)
 }
 
@@ -114,6 +115,21 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == INFER_OPTION
+            && let Some(inner) = option::payload(self.prog, ty)
+        {
+            x.ty = ty;
+            x.kind = match x.kind {
+                EK::Const(_) => return self.make_option(x.loc, inner, None),
+                EK::Cast(v) => {
+                    let v = self.resolve(*v, inner)?;
+                    return self.make_option(x.loc, inner, Some(v));
+                }
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                _ => return Err("unsupported inferred Option expression".into()),
+            }
+        }
         if (x.ty == INFER && integer(ty)) || (x.ty == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE)) {
             x.ty = ty;
             x.kind = match x.kind {
@@ -586,7 +602,9 @@ impl<'a> Parser<'_, 'a> {
                     }
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
                     "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
-                    "-" if float(x.ty) || x.ty == INFER || self.prog.is_signed(x.ty) => self.negate(loc, x, literal),
+                    "-" if float(x.ty) || x.ty == INFER || integer(x.ty) && self.prog.is_signed(x.ty) => {
+                        self.negate(loc, x, literal)
+                    }
                     _ => Err(format!("unsupported unary '{op}'")),
                 }
             }
@@ -619,6 +637,9 @@ impl<'a> Parser<'_, 'a> {
                     let ty = self.locals[id as usize].ty;
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
+                }
+                if c.peek() != "::" && matches!(name, "Some" | "None") && self.option_prelude(name) {
+                    return self.option_constructor(name, loc, c, depth);
                 }
                 let mut name = name.to_owned();
                 while c.eat("::") {
