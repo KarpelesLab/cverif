@@ -266,6 +266,7 @@ pub(super) fn bind<'a>(
             names.constants.insert(path, (arg.ty, n));
         } else {
             if !names.types.is_struct(arg.ty) {
+                names.primitive_params.insert(path.clone());
                 names.primitive_names.insert(path.clone(), arg.text.clone());
             }
             names.types.named.insert(path, arg.ty);

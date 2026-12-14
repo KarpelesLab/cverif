@@ -874,11 +874,70 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Const(n)))
     }
 
+    /// Ordinary and angle-qualified paths share the same inherent
+    /// primitive items. A type-qualified call supplies the receiver
+    /// explicitly, unlike dot syntax with automatic dereferencing.
+    fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if self.byte_number(ty)
+            && let Some(value) = self.byte_item(ty, c, depth)?
+        {
+            return Ok(value);
+        }
+        if c.t.get(1).is_some_and(|t| t.text == "(") && !matches!(c.peek(), "from_bits" | "from_u32" | "from_digit") {
+            let method = c.ident()?;
+            let mut args = c.group("(")?;
+            let value = self.value_at(&mut args, Some(ty), depth + 1)?;
+            if !args.eat(",") {
+                args.done()?;
+            }
+            return self.method(value, method, args, depth);
+        }
+        if self.names.types.is_wide(ty) {
+            return self.wide_item(loc, ty, c.next()?);
+        }
+        if ty == RUST_CHAR {
+            return self.char_item(loc, c, depth);
+        }
+        if float(ty) {
+            return self.float_item(loc, ty, c, depth);
+        }
+        if !integer(ty) {
+            return Err("unknown Rust path".into());
+        }
+        let w = self.prog.bits(ty);
+        let n = match c.next()? {
+            "MAX" => u64::MAX >> (64 - w + u8::from(self.prog.is_signed(ty))),
+            "MIN" if self.prog.is_signed(ty) => 1 << (w - 1),
+            "MIN" => 0,
+            "BITS" => return Ok(expr(loc, UINT, EK::Const(w.into()))),
+            _ => return Err("unsupported associated item".into()),
+        };
+        Ok(expr(loc, ty, EK::Const(n)))
+    }
+
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
         match c.peek() {
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
-            "<" => self.trait_call(c, depth),
+            "<" => {
+                let mut scan = *c;
+                scan.next()?;
+                if scan.t.get(1).is_some_and(|t| t.text == ">")
+                    && scan.peek() != "Self"
+                    && !self
+                        .names
+                        .primitive_params
+                        .contains(&modules::join(self.module, scan.peek()))
+                    && let Ok(ty) = scan.scalar_type(&self.names, self.module)
+                    && (self.byte_number(ty) || matches!(ty, RUST_CHAR | BOOL))
+                    && scan.eat(">")
+                    && scan.eat("::")
+                {
+                    *c = scan;
+                    return self.primitive_item(loc, ty, c, depth);
+                }
+                self.trait_call(c, depth)
+            }
             "match" => self.match_expr(c, depth),
             _ if labels::starts(*c) => self.named_value(c, depth),
             "return" | "break" | "continue" => {
@@ -1008,32 +1067,7 @@ impl<'a> Parser<'_, 'a> {
                     && !self.names.is_module(self.module, name)
                     && c.eat("::")
                 {
-                    if self.byte_number(ty)
-                        && let Some(value) = self.byte_item(ty, c, depth)?
-                    {
-                        return Ok(value);
-                    }
-                    if self.names.types.is_wide(ty) {
-                        return self.wide_item(loc, ty, c.next()?);
-                    }
-                    if ty == RUST_CHAR {
-                        return self.char_item(loc, c, depth);
-                    }
-                    if float(ty) {
-                        return self.float_item(loc, ty, c, depth);
-                    }
-                    if !integer(ty) {
-                        return Err("unknown Rust path".into());
-                    }
-                    let w = self.prog.bits(ty);
-                    let n = match c.next()? {
-                        "MAX" => u64::MAX >> (64 - w + u8::from(self.prog.is_signed(ty))),
-                        "MIN" if self.prog.is_signed(ty) => 1 << (w - 1),
-                        "MIN" => 0,
-                        "BITS" => return Ok(expr(loc, UINT, EK::Const(w.into()))),
-                        _ => return Err("unsupported associated item".into()),
-                    };
-                    return Ok(expr(loc, ty, EK::Const(n)));
+                    return self.primitive_item(loc, ty, c, depth);
                 }
                 if !matches!(c.peek(), "::" | "!")
                     && let Some(value) = self.names.block_constants.get(name)

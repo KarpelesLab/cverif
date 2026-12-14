@@ -433,7 +433,12 @@ requirements.
 - Supported scalars include `bool`, signed and unsigned 8-, 16-, 32- and
   64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
   their Rust widths. Integer casts truncate or extend according to the source
-  type. Comparisons produce booleans.
+  type. Comparisons produce booleans. Supported inherent operations
+  can use explicit primitive receivers, for example
+  `u16::wrapping_mul(5, x)` or `<u32>::from_be_bytes(bytes)`.
+  Angle-qualified paths also accept concrete primitive type aliases.
+  A generic parameter with a same-named trait item needs separate
+  resolution and does not acquire the primitive operation by substitution.
 - Both `u128` and `i128` values use two 64-bit halves. The verifier checks
   full-width literals, integer casts, comparisons, bitwise operations, shifts,
   rotations, bit counts, bit and byte reversal, and little-endian and

@@ -46,6 +46,9 @@ pub(super) struct Names {
     // Keep Rust spellings of primitive aliases and generic substitutions.
     // Some distinct Rust types share a TypeId on Thumb.
     pub primitive_names: HashMap<String, String>,
+    // A substituted parameter can select trait items even when the
+    // concrete primitive has an inherent item with the same name.
+    pub primitive_params: HashSet<String>,
     pub trait_methods: HashSet<String>,
     // A local declaration can override an auto-borrowed standard method.
     // Implementing a standard trait on an unrelated type cannot.

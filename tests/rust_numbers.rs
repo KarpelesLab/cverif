@@ -2633,3 +2633,52 @@ fn nonzero_requires_known_types_and_unambiguous_methods() {
         assert!(matches!(status, Status::Unsupported(_)), "{prefix}: {status:?}");
     }
 }
+
+#[test]
+fn rustc_qualified_primitive_operations() {
+    let src = r#"#![no_std]
+        type Word = u32;
+        mod u32 { pub fn rotate_left(x:u32, _:u32)->u32 { x^15 } }
+        #[unsafe(no_mangle)] pub fn rot(x:u32) -> u32 { <u32>::rotate_left(x, 7) }
+        #[unsafe(no_mangle)] pub fn through_alias(x:u32) -> u32 { <Word>::rotate_right(x, 9) }
+        #[unsafe(no_mangle)] pub fn mul(x:u16) -> u16 { u16::wrapping_mul(5, x) }
+        #[unsafe(no_mangle)] pub fn ext(x:u8) -> u16 { <u16>::from_be_bytes([x, 42]) }
+        #[unsafe(no_mangle)] pub fn wide(x:u128) -> u128 { u128::wrapping_add(x, 5) }
+        #[unsafe(no_mangle)] pub fn convert(x:f32) -> u32 { <f32>::to_bits(x) }
+        #[unsafe(no_mangle)] pub fn shifted(x:u64) -> u64 { <u64>::checked_shl(x, 1).unwrap_or(0) }
+        #[unsafe(no_mangle)] pub fn order(mut x:u32) -> u32 {
+            <u32>::wrapping_sub({ x ^= 1; x }, { x ^= 2; x })
+        }
+    "#;
+    let Some(image) = compile("primitive-ufcs", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    let report = check(&image, src);
+    assert_eq!(report.funcs.len(), 8);
+    for f in &report.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    let changed = src
+        .replace("rotate_left(x, 7)", "rotate_left(x, 8)")
+        .replace("from_be_bytes", "from_le_bytes")
+        .replace("rotate_right(x, 9)", "rotate_right(x, 8)")
+        .replace("x ^= 2", "x ^= 3");
+    let r = check(&image, &changed);
+    for name in ["rot", "through_alias", "ext", "order"] {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn generic_associated_values_do_not_select_a_primitive_item() {
+    let src = r#"
+        trait Bound { const MAX:u32; }
+        impl Bound for u32 { const MAX:u32 = 5; }
+        fn inner<T:Bound>(_:T)->u32 { <T>::MAX }
+        #[no_mangle] fn f(x:u32)->u32 { inner(x) }
+    "#;
+    let image = Image::from_raw(&[0x4f, 0xf0, 0xff, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let report = check(&image, src);
+    assert!(matches!(report.funcs[0].status, Status::Unsupported(_)));
+}
