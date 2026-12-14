@@ -153,10 +153,11 @@ addresses, low 16 bits; the failure code or `ok`; the work when it ended) and
 
 ## Rust source tests
 
-`cargo test --release --test rust` exercises raw Thumb fixtures, mixed C and
-Rust files, and compiler-generated objects. Install the cross target with
-`rustup target add thumbv7em-none-eabi` for the object tests. CI installs it.
-The remaining Rust tests run without it.
+Run `cargo test --release --test 'rust*'` for raw Thumb fixtures, mixed C
+and Rust files, Cargo configuration and compiler-generated objects.
+Install the targets with `rustup target add thumbv7em-none-eabi
+thumbv7em-none-eabihf` for the object tests. CI installs both.
+The remaining Rust tests run without them.
 
 ## The cache format
 

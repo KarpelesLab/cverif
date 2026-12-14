@@ -294,6 +294,8 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
+| `Rust arrays passed by value use AAPCS aggregate layout` | [Rust arrays](rust.md#function-names-and-calling-conventions) |
+| `Rust slice arguments use a data pointer followed by a 32-bit length` | [Rust slices](rust.md#function-names-and-calling-conventions) |
 | `Rust word arguments and results use AAPCS` | [Rust calling conventions](rust.md#function-names-and-calling-conventions) |
 | `compiler`, `options` (`--compiler`, `--options`: how the source was preprocessed; in the JSON `assumptions` without a `functions` list, as they apply to every function) | [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |
 | `not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero: ...` (a function whose source depends on what only the compiler knows, read under each answer) | [usage.md](usage.md#not-sure-what-only-the-compiler-knows) |

@@ -19,9 +19,9 @@ for software floating point or for the floating-point units of the Cortex-M4F, M
 (`-mfpu=fpv4-sp-d16`, `fpv5-d16`, `fpv5-sp-d16`) with either calling convention
 (`-mfloat-abi=hard` or `softfp`).
 
-Rust support targets integer functions compiled for Thumb by rustc. See
-[Checking Rust on ARM Thumb](rust.md) for the supported subset, including the
-`-C overflow-checks=off` assumption for ordinary arithmetic.
+Rust support targets Thumb code compiled by rustc. See
+[Checking Rust on ARM Thumb](rust.md) for the supported subset, including Cargo
+messages, `--cfg`, `--rust-cfg`, `--crate-name` and `--rust-overflow-checks`.
 
 ## Inputs
 

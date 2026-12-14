@@ -72,8 +72,10 @@ build/compile_commands.json`. The exit status is 0 when no difference was found,
 the binary provably differs, 2 on usage or input errors.
 
 To verify a Rust object, use `cverif mix.o mix.rs`. C and Rust files can be
-checked together, for example `cverif firmware.elf app.c mix.rs`. Ordinary Rust
-arithmetic assumes `-C overflow-checks=off`. The [Rust guide](docs/rust.md)
+checked together, for example `cverif firmware.elf app.c mix.rs`. For Cargo builds,
+`--cargo-messages build.jsonl` reads crate roots and build settings.
+Standalone files assume `-C overflow-checks=off` unless you supply
+`--rust-overflow-checks`. The [Rust guide](docs/rust.md)
 includes a runnable example and lists supported syntax and ABI limits.
 
 ## Verdicts

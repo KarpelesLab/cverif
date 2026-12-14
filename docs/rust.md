@@ -43,7 +43,12 @@ cverif firmware.elf --compile-commands build/compile_commands.json mix.rs
 ```
 
 C preprocessor flags and compilation database entries apply to C. Supply the
-Rust files as source arguments. Give the build's crate name with
+Rust crate root as a source argument. Inline modules and external modules
+declared with `mod` are read with the same configuration. Paths such as
+`modname.rs`, `modname/mod.rs` and literal `#[path = "..."]` attributes are
+resolved relative to the declaring file and module. Prefer explicit roots
+when a directory also contains other crates or generated sources.
+Give the build's crate name with
 `--crate-name` when it differs from the file stem.
 
 ## Cargo builds
@@ -62,8 +67,9 @@ profile. Select a single crate with `--cargo-crate sensor` to exclude
 other targets, such as host build dependencies. Procedural macro and
 build-script targets themselves are skipped. Supply the original files
 at the paths recorded by Cargo. The messages do not contain all rustc
-flags. Give extra conditions as described below. A profile with overflow
-checks enabled leaves potentially panicking ordinary arithmetic unsupported.
+flags. Give extra conditions as described below. With
+overflow checks enabled cverif has to prove that the operation cannot
+panic on each path reaching it.
 
 ## Conditional compilation
 
@@ -105,17 +111,25 @@ an import block stops at the first unsupported declaration.
   `#[export_name = "mix"]` or `#[unsafe(export_name = "mix")]`, use the
   exported symbol `mix` in `--only`, `--constant-time` and the other options.
   Direct calls in Rust still use the source identifier.
-- Ordinary non-generic functions at the crate root use `crate_name::function`
+- Ordinary non-generic free functions use `crate_name::module::function`
   in the report and on the command line, for example
   `--only mix::fold --constant-time mix::fold:x`. The crate name comes from
   `#![crate_name = "..."]` or the file stem with hyphens replaced by underscores.
-  Only complete root paths in Rust v0 or legacy mangling match. A nested item
+  Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
-  native ABI is unstable. For native functions cverif accepts only 32-bit
-  arguments and 32-bit or unit results, and the verdict states the assumption
-  that they use AAPCS. In particular, `no_mangle` alone does not specify a C ABI.
+  native ABI is unstable. For native functions cverif checks word-sized
+  scalars and unit results under an explicit AAPCS assumption.
+  `no_mangle` alone does not specify a C ABI.
+- A slice argument is assumed to be a pointer followed by a 32-bit length.
+  An array passed by value uses AAPCS aggregate layout. These assumptions
+  appear in the report. Only small arrays of at most four bytes are accepted
+  by value under the native ABI.
+- A named or tuple struct accessed through a reference needs a known
+  representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
+  Passing a struct by value requires `repr(C)` and a C ABI. Local field
+  operations can also use the default layout when the offsets stay private.
 
 ## Semantics and limits
 
@@ -127,19 +141,34 @@ requirements.
   64-bit integers, and 32-bit `usize` and `isize`. Integer operations keep
   their Rust widths. Integer casts truncate or extend according to the source
   type. Comparisons produce booleans.
-- **Ordinary arithmetic is read with `-C overflow-checks=off`.** A result
-  relying on that reading names it. Sums, differences, products and negations
+- **Standalone files default to `-C overflow-checks=off`.** Use
+  `--rust-overflow-checks` for a checked build, or supply Cargo messages
+  to use each crate's own profile. With checks off, results relying on
+  wrapping arithmetic name that assumption. Sums, differences, products and negations
   wrap, and shifts mask the count to the operand width. Explicit
   `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg`,
   `wrapping_shl` and `wrapping_shr` need no such assumption. Rust division
-  and remainder can panic even with checks off, so the divisor must be a
-  known positive integer constant. Panic paths and unwinding are unsupported.
+  and remainder require a proof that the divisor cannot be zero and signed
+  `MIN / -1` and `MIN % -1` cannot occur. Checks on ordinary arithmetic
+  and shifts likewise require proof when enabled. Panic paths and unwinding
+  remain unsupported.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
-  `to_le`, `to_be` and `count_ones`. The target is little-endian.
+  `to_le`, `to_be`, bit counts, `reverse_bits`, signed absolute values,
+  `abs_diff` and saturating addition, subtraction and multiplication.
+  The target is little-endian.
+- `f32` and `f64` support arithmetic, comparisons, conversions, bit
+  reinterpretation and classification methods. Rust float-to-integer casts
+  saturate and map NaN to zero. Floating-point calculations share the
+  [target model and its limits](limits.md), including NaN handling.
+  Soft-float helpers must be available to the verifier.
 - Bindings, shadowing, assignments, early returns, tail expressions,
   `if`/`else`, `while`, `break`, `continue` and calls to functions in the
-  same file are supported. A `for` loop can iterate over a half-open integer
-  range such as `0..n` when at least one bound has a known type. A final
+  same crate are supported. Use paths relative to the current module,
+  `crate`, `self`, `super` or named imports including aliases and groups.
+  A `for` loop can iterate over a half-open integer range such as `0..n`
+  when at least one bound has a known type. Iteration over arrays and
+  borrowed slices supports `iter`, `iter_mut`, `copied` and `enumerate`.
+  The usual loop proof and unrolling limits apply. A final
   `match` can return expressions for integer literals, including alternatives
   like `2 | 3`, followed by a wildcard arm.
 - Literal types come from the surrounding expression
@@ -149,14 +178,20 @@ requirements.
 - Raw pointers to integers support dereference, stores and in-bounds
   `.add(index)`. As in C the accesses must be valid and aligned. A raw
   dereference disables C type-based alias assumptions for the program,
-  including mixed-language calls. Rust references, slices, aggregates,
-  volatile operations and atomics are outside this subset.
-- There is no module loading, macro expansion, trait resolution, generic
-  instantiation. Unsupported bodies with known
+  including mixed-language calls. The same conservative alias treatment
+  applies to Rust borrows.
+- Shared and mutable references, fixed scalar arrays and borrowed scalar
+  slices support loads and stores. Safe indexing requires a proof of the
+  bounds check on every path. Array copies have independent storage.
+  Methods reached through automatic borrowing can remain unsupported
+  when a trait or import might change resolution.
+- Trait resolution, general generic instantiation, procedural macros,
+  volatile operations and atomics remain outside this subset.
+  Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are
-  supplied and none defines a readable crate-root function, the CLI exits
+  supplied and none defines a readable function, the CLI exits
   with an input error. Unmatched code remains outside
   proved binary coverage. Check `-v` and both coverage figures, especially for
   a source tree with generated code or nested modules.
