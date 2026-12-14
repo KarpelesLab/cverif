@@ -409,6 +409,31 @@ fn slices_keep_the_length_as_a_second_input() {
 }
 
 #[test]
+fn standard_trait_paths_must_be_unshadowed() {
+    let src = "#[no_mangle] fn f(a:&[u16; 4])->usize { a.len() }";
+    let code = &[4, 0x20, 0x70, 0x47];
+    for root in ["core", "std"] {
+        let imports = format!("use {root}::{{fmt::Debug, hash::Hash, convert::{{TryInto, TryFrom as T}}}};");
+        assert_eq!(raw(&format!("{imports} {src}"), code), Status::Proved);
+        assert_eq!(raw(&format!("mod nested {{ {imports} {src} }}"), code), Status::Proved);
+        for prefix in [
+            format!("mod {root} {{}}"),
+            format!("use external as {root};"),
+            format!("extern crate external as r#{root};"),
+        ] {
+            let shadowed = format!("{prefix} {imports} {src}");
+            assert!(matches!(raw(&shadowed, code), Status::Unsupported(_)), "{shadowed}");
+        }
+        for path in ["convert::Unknown", "fmt::Other", "hash::Trait"] {
+            let unknown = format!("use {root}::{path}; {src}");
+            assert!(matches!(raw(&unknown, code), Status::Unsupported(_)), "{unknown}");
+        }
+        let suffix = format!("use external::{root}::convert::TryInto; {src}");
+        assert!(matches!(raw(&suffix, code), Status::Unsupported(_)), "{suffix}");
+    }
+}
+
+#[test]
 fn user_traits_can_shadow_array_methods() {
     let f = "#[no_mangle] fn f(a:&[u16; 4])->usize { a.len() }";
     let code = &[4, 0x20, 0x70, 0x47]; // movs r0, #4; bx lr

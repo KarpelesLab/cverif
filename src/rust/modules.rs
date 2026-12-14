@@ -239,23 +239,36 @@ impl Names {
         Ok(self.types.named.get(path).copied())
     }
 
-    /// A leading core path may be relative to the current module in our
+    /// A standard path may be relative to the current module in our
     /// resolver. Only strip such a prefix when it is a known local module.
     /// Never recognize an arbitrary external path by its suffix.
+    fn standard_path<'a>(&self, path: &'a str, root: &str) -> Option<&'a str> {
+        let (prefix, item) = path.rsplit_once(root)?;
+        (prefix.is_empty() || prefix.strip_suffix("::").is_some_and(|m| self.modules.contains(m))).then_some(item)
+    }
+
     pub(super) fn core_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.core_shadowed {
             return None;
         }
-        let item = if let Some(item) = path.strip_prefix("core::") {
-            item
-        } else {
-            let (prefix, item) = path.rsplit_once("::core::")?;
-            if !self.modules.contains(prefix) {
-                return None;
+        self.standard_path(path, "core::")
+    }
+
+    // Debug and Hash define only fmt, hash, and hash_slice, none of
+    // which are built-ins here. TryFrom and TryInto name the standard
+    // conversions themselves. Other traits may supply competing methods.
+    pub(super) fn standard_trait(&self, path: &str) -> bool {
+        let item = self.core_path(path).or_else(|| {
+            if self.std_shadowed {
+                None
+            } else {
+                self.standard_path(path, "std::")
             }
-            item
-        };
-        Some(item)
+        });
+        matches!(
+            item,
+            Some("fmt::Debug" | "hash::Hash" | "convert::TryInto" | "convert::TryFrom")
+        )
     }
 
     pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
@@ -263,8 +276,8 @@ impl Names {
         (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::")).then_some(item)
     }
 
-    /// Keep the check for possible trait imports except for named modules
-    /// and functions known to be in the standard core library. In particular
+    /// Keep the check for possible trait imports except for known items
+    /// from the standard library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
     pub(super) fn may_import_trait(&self, module: &str) -> bool {
         self.anonymous_imports.contains(module)
@@ -278,6 +291,9 @@ impl Names {
                     return false;
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
+                if self.standard_trait(&path) {
+                    return false;
+                }
                 !matches!(
                     self.core_path(&path),
                     Some(
