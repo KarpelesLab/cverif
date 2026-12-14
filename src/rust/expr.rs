@@ -952,6 +952,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = c.loc();
+        if let Some(item) = self.nonzero_member(c) {
+            return self.nonzero_item(loc, item, c, depth);
+        }
         match c.peek() {
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => {
@@ -1205,9 +1208,6 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
-                if let Some(value) = self.nonzero_item(loc, &path, c, depth)? {
-                    return Ok(value);
-                }
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
                     && let Some(owner) = path.strip_suffix("::try_from")

@@ -400,7 +400,9 @@ access, `sym` and `clobber_abi` remain unsupported.
   the verifier checks the full byte containing the boolean.
 - The verifier recognizes `core::num::NonZeroU32` and `NonZeroI32`,
   including the generic spellings `NonZero<u32>` and `NonZero<i32>`,
-  `new`, `get`, `MIN` and `MAX`. Type aliases, references and layout
+  `new`, `get`, `MIN` and `MAX`. A path such as `NonZero::<u32>::new`
+  fixes the word type. Both `NonZero::new` and `NonZero::get` can also
+  infer it from a typed argument. Type aliases, references and layout
   queries can also name `Option` of these words. Under both native Rust
   and `extern "C"`, it assumes that bare arguments and values read through
   references are nonzero and checks that a bare result is nonzero. Each

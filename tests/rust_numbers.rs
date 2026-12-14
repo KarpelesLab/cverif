@@ -3408,3 +3408,83 @@ fn generic_nonzero_requires_the_exact_core_type_and_known_layout() {
         );
     }
 }
+
+#[test]
+fn rustc_generic_nonzero_calls() {
+    let src = r#"#![no_std]
+        use core::num::NonZero as N;
+        type Raw = u32;
+        type I = N<i32>;
+        type U = N<u32>;
+        #[unsafe(no_mangle)] pub fn infer_u(x:u32)->Option<U>{N::new(x)}
+        #[unsafe(no_mangle)] pub fn infer_i(x:i32)->Option<I>{N::new(x)}
+        #[unsafe(no_mangle)] pub fn infer_get(x:U)->u32{N::get(x)}
+        #[unsafe(no_mangle)] pub fn infer_q(x:i32)->Option<I>{core::num::NonZero::new(x)}
+        #[unsafe(no_mangle)] pub fn named(x:u32)->Option<U>{N::<u32>::new(x)}
+        #[unsafe(no_mangle)] pub fn named_i(x:i32)->Option<I>{N::<i32>::new(x)}
+        #[unsafe(no_mangle)] pub fn explicit(x:U)->u32{N::<u32>::get(x)}
+        #[unsafe(no_mangle)] pub fn alias(x:u32)->Option<U>{N::<Raw>::new(x)}
+        #[unsafe(no_mangle)] pub fn constant()->I{N::<i32>::MIN}
+        #[unsafe(no_mangle)] pub fn maximum()->U{<N<u32>>::MAX}
+        #[unsafe(no_mangle)] pub fn angle(x:i32)->Option<I>{<N<i32>>::new(x)}
+        #[unsafe(no_mangle)] pub fn angle_alias(x:U)->u32{<U>::get(x)}
+        #[unsafe(no_mangle)] pub fn angle_q(x:i32)->Option<I>{<core::num::NonZero<i32>>::new(x)}
+        #[unsafe(no_mangle)] pub fn limit(x:u32)->U{N::new(x).unwrap_or(N::<u32>::MIN)}
+        #[unsafe(no_mangle)] pub fn callback(x:Option<U>)->u32{x.map_or(7,N::get)}
+        #[unsafe(no_mangle)] pub fn then(x:Option<i32>)->Option<I>{x.and_then(N::new)}
+        #[unsafe(no_mangle)] pub fn both(x:Option<u32>)->u32{x.and_then(N::<Raw>::new).map_or(9,N::<Raw>::get)}
+        #[unsafe(no_mangle)] pub fn nested(x:Option<i32>)->i32{x.and_then(<I>::new).map_or(3,<N<i32>>::get)}
+        #[unsafe(no_mangle)] pub fn count(x:&[u32;3])->usize{x.iter().copied().filter_map(N::new).count()}
+        #[unsafe(no_mangle)] pub fn eager(p:&mut i32)->Option<I>{N::new({let x=*p;*p=0;x})}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("generic-nonzero-items", src, target, true) else {
+            continue;
+        };
+        proved(checked(&image, src), src);
+        for (name, old, replacement) in [
+            ("infer_u", "new(x)", "new(x^3)"),
+            ("infer_i", "new(x)", "new(x^1)"),
+            ("infer_get", "get(x)", "get(x)^1"),
+            ("named", "new(x)", "new(x|1)"),
+            ("named_i", "new(x)", "new(x^2)"),
+            ("constant", "::MIN", "::MAX"),
+            ("maximum", "::MAX", "::MIN"),
+            ("angle_q", "new(x)", "new(x^3)"),
+            ("limit", "::MIN", "::MAX"),
+            ("callback", "map_or(7", "map_or(0"),
+            ("then", "and_then(N::new)", "and_then(|v|N::new(v|1))"),
+            ("both", "map_or(9", "map_or(2"),
+            ("nested", "map_or(3", "map_or(4"),
+            ("count", "filter_map", "map_while"),
+            ("eager", "*p=0;", ""),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn generic_nonzero_methods_respect_explicit_owners() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let run = |method: &str| {
+        let src = format!("use core::num::NonZero as N; #[no_mangle] fn f(x:u32)->Option<N<u32>>{{{method}(x)}}");
+        check(&image, &src).funcs.remove(0).status
+    };
+    for method in ["N::new", "N::<u32>::new", "<N<u32>>::new"] {
+        assert_eq!(run(method), Status::Proved);
+    }
+    for method in [
+        "N::<i32>::new",
+        "N::<u8>::new",
+        "<N<i32>>::new",
+        "user::NonZero::<u32>::new",
+        "N::<u32>::get",
+    ] {
+        assert!(matches!(run(method), Status::Unsupported(_)), "{method}");
+    }
+    let local = r#"struct NonZero;
+        impl NonZero {fn new(x:u32)->u32{x^1}}
+        #[no_mangle] fn f(x:u32)->u32{NonZero::new(x)}"#;
+    assert_ne!(check(&image, local).funcs[0].status, Status::Proved);
+}

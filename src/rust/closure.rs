@@ -72,7 +72,7 @@ pub(super) struct Closure<'a> {
 pub(super) enum Callback<'a> {
     Local(Closure<'a>),
     // Function items passed directly as callbacks have no captures.
-    NonZero { from: TypeId, to: TypeId },
+    NonZero(nonzero::Item),
 }
 
 impl Callback<'_> {
@@ -254,9 +254,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn invoke(&mut self, call: Callback<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
         let call = match call {
-            Callback::NonZero { from, to } => {
+            Callback::NonZero(item) => {
                 let [arg] = args.try_into().map_err(|_| "expected one NonZero callback argument")?;
-                return Ok(expr::cast(self.resolve(arg, from)?, to));
+                return self.convert_nonzero(item, arg);
             }
             Callback::Local(call) => call,
         };
@@ -401,18 +401,9 @@ impl<'a> Parser<'_, 'a> {
         let (mut call, moved) = if starts(args) {
             let moved = args.eat("move");
             (self.closure(args)?, moved)
-        } else if args.t.get(1).is_some_and(|t| t.text == "::") {
-            let mut name = args.ident()?.to_owned();
-            while args.eat("::") {
-                name.push_str("::");
-                name.push_str(args.ident()?);
-            }
+        } else if let Some(item) = self.nonzero_member(&mut args) {
             args.done()?;
-            let path = self.names.resolve(self.module, &name)?;
-            let (from, to) = self
-                .nonzero_conversion(&path)?
-                .ok_or("unsupported Rust function callback")?;
-            return Ok(Callback::NonZero { from, to });
+            return Ok(Callback::NonZero(item));
         } else {
             let name = args.binding_name()?;
             args.done()?;

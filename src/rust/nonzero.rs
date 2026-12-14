@@ -101,60 +101,125 @@ pub(super) fn optional(
     Some(ty)
 }
 
-impl<'a> Parser<'_, 'a> {
-    /// Both conversions preserve all bits. In particular, new accepts zero
-    /// and produces None. Resolve the owner before recognizing a callback.
-    pub(super) fn nonzero_conversion(&mut self, path: &str) -> Result<Option<(TypeId, TypeId)>> {
-        let Some((owner, item @ ("new" | "get"))) = path.rsplit_once("::") else {
-            return Ok(None);
-        };
-        if self.functions.contains_key(path) {
-            return Ok(None);
+/// The owner may be inferred from a typed argument to NonZero::new or
+/// NonZero::get. A named or explicitly specialized owner fixes the type.
+#[derive(Clone, Copy)]
+pub(super) enum Item {
+    New(Option<TypeId>),
+    Get(Option<TypeId>),
+    Constant(TypeId, u64),
+}
+
+impl Item {
+    fn input(self) -> Option<TypeId> {
+        match self {
+            Self::New(ty) => ty.and_then(base),
+            Self::Get(ty) => ty,
+            Self::Constant(..) => None,
         }
-        let Some(ty) = self.names.scalar_type(owner)? else {
-            return Ok(None);
-        };
-        let Some(raw) = base(ty) else { return Ok(None) };
-        self.core_paths = true;
-        Ok(Some(if item == "new" {
-            (raw, option::option_type(self.prog, ty)?)
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    /// Handle both expression paths and callbacks. Only commit to this
+    /// parse after resolving the exact standard owner and associated item.
+    pub(super) fn nonzero_member(&mut self, c: &mut Cursor<'a>) -> Option<Item> {
+        let mut scan = *c;
+        let (owner, item) = if scan.eat("<") {
+            let ty = word(&mut scan, &self.names, self.module, 1)?;
+            scan.expect("::").ok()?;
+            (Some(ty), scan.ident().ok()?)
         } else {
-            (ty, raw)
-        }))
+            if scan.t.get(1)?.text != "::" {
+                return None;
+            }
+            let mut name = scan.ident().ok()?.to_owned();
+            loop {
+                scan.expect("::").ok()?;
+                if scan.peek() == "<" {
+                    let path = self.names.resolve(self.module, &name).ok()?;
+                    if self.names.core_path(&path)? != "num::NonZero" {
+                        return None;
+                    }
+                    let ty = generic(&mut scan, &self.names, self.module, 0).ok()?;
+                    scan.expect("::").ok()?;
+                    break (Some(ty), scan.ident().ok()?);
+                }
+                let item = scan.ident().ok()?;
+                name.push_str("::");
+                name.push_str(item);
+                if scan.peek() != "::" {
+                    if !matches!(item, "new" | "get" | "MIN" | "MAX") {
+                        return None;
+                    }
+                    let path = self.names.resolve(self.module, &name).ok()?;
+                    if self.functions.contains_key(&path) {
+                        return None;
+                    }
+                    let (owner, _) = path.rsplit_once("::")?;
+                    if self.names.core_path(owner) == Some("num::NonZero") {
+                        break (None, item);
+                    }
+                    let ty = self.names.scalar_type(owner).ok()??;
+                    base(ty)?;
+                    break (Some(ty), item);
+                }
+            }
+        };
+        let resolved = match (item, owner) {
+            ("new", _) => Item::New(owner),
+            ("get", _) => Item::Get(owner),
+            ("MIN", Some(ty)) => Item::Constant(
+                ty,
+                if ty == RUST_NONZERO_I32 {
+                    i32::MIN as u32 as u64
+                } else {
+                    1
+                },
+            ),
+            ("MAX", Some(ty)) => Item::Constant(
+                ty,
+                if ty == RUST_NONZERO_I32 {
+                    i32::MAX as u64
+                } else {
+                    u32::MAX as u64
+                },
+            ),
+            _ => return None,
+        };
+        *c = scan;
+        self.core_paths = true;
+        Some(resolved)
     }
 
-    pub(super) fn nonzero_item(
-        &mut self,
-        loc: Loc,
-        path: &str,
-        c: &mut Cursor<'a>,
-        depth: usize,
-    ) -> Result<Option<Expr>> {
-        if let Some((from, to)) = self.nonzero_conversion(path)? {
-            let mut args = c.group("(")?;
-            let value = self.value_at(&mut args, Some(from), depth + 1)?;
-            args.eat(",");
-            args.done()?;
-            return Ok(Some(cast(value, to)));
+    pub(super) fn nonzero_item(&mut self, loc: Loc, item: Item, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if let Item::Constant(ty, n) = item {
+            return Ok(expr(loc, ty, EK::Const(n)));
         }
-        let Some((owner, item @ ("MIN" | "MAX"))) = path.rsplit_once("::") else {
-            return Ok(None);
+        let mut args = c.group("(")?;
+        let value = self.value_at(&mut args, item.input(), depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        self.convert_nonzero(item, value)
+    }
+
+    /// Both conversions preserve all bits. In particular, new accepts
+    /// every raw input and maps zero directly to None.
+    pub(super) fn convert_nonzero(&mut self, item: Item, value: Expr) -> Result<Expr> {
+        let input = item.input().unwrap_or(value.ty);
+        let to = match item {
+            Item::New(_) => {
+                let ty = match input {
+                    UINT => RUST_NONZERO_U32,
+                    INT => RUST_NONZERO_I32,
+                    _ => return Err("expected a typed 32-bit NonZero input".into()),
+                };
+                option::option_type(self.prog, ty)?
+            }
+            Item::Get(_) => base(input).ok_or("expected a NonZero word")?,
+            Item::Constant(..) => return Err("NonZero constant is not callable".into()),
         };
-        if self.functions.contains_key(path) {
-            return Ok(None);
-        }
-        let Some(ty) = self.names.scalar_type(owner)? else {
-            return Ok(None);
-        };
-        let Some(raw) = base(ty) else { return Ok(None) };
-        self.core_paths = true;
-        let n = match (item, raw) {
-            ("MIN", INT) => i32::MIN as u32 as u64,
-            ("MIN", _) => 1,
-            (_, INT) => i32::MAX as u64,
-            _ => u32::MAX as u64,
-        };
-        Ok(Some(expr(loc, ty, EK::Const(n))))
+        Ok(cast(self.resolve(value, input)?, to))
     }
 
     /// Option orders None before every Some. For a signed payload zero
