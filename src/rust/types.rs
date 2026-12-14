@@ -47,9 +47,6 @@ impl Types {
     }
 
     pub fn require_layout(&self, ty: TypeId) -> Result<()> {
-        if self.is_wide(ty) {
-            return Err("only local Rust 128-bit integers are supported".into());
-        }
         if self.local_only.contains(&ty) {
             if self.paths.get(&ty).is_some_and(|path| self.markers.contains_key(path)) {
                 return Err("uninhabited Rust enum used as a value".into());

@@ -426,8 +426,11 @@ requirements.
   The verifier leaves unresolved runtime helper calls unsupported.
   Native by-value arguments use two 8-byte aligned halves in low-to-high
   order. A result uses a private, 8-byte aligned 16-byte buffer passed
-  in `r0`. This convention is an explicit assumption. External storage,
-  C signatures and floating-point conversions remain unsupported.
+  in `r0`. This convention is an explicit assumption. References and
+  aligned raw pointer reads and writes use the same 16-byte layout,
+  including in compound assignments. Passing a 128-bit integer by value
+  under the C ABI, unaligned or volatile pointer methods, and conversion
+  to or from floating point remain unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and

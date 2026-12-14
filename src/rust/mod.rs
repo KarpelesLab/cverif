@@ -260,7 +260,7 @@ impl<'s> Tokens<'_, 's> {
         }
         if borrow {
             Ok(memory::reference(prog, ty))
-        } else if ptr && ty != BOOL && (prog.is_scalar(ty) || names.types.is_struct(ty)) {
+        } else if ptr && ty != BOOL && (prog.is_scalar(ty) || names.types.is_struct(ty) || wide::is_wide(prog, ty)) {
             Ok(prog.ptr_to(ty))
         } else if ptr {
             Err("unsupported raw pointer target".into())
@@ -468,10 +468,8 @@ fn signature(
         if names.destructors.contains_key(&ty) {
             return Err("Rust Drop type passed by value".into());
         }
-        // Only a native by-value signature can expose the two private
-        // limbs directly. References and extern C still require layout.
-        if !c_abi && wide::is_wide(prog, ty) {
-            continue;
+        if c_abi && wide::is_wide(prog, ty) {
+            return Err("128-bit integer passed by value across the Rust C ABI".into());
         }
         names.types.require_layout(ty)?;
         if let Some(&field) = prog.rust_transparent.get(&ty) {

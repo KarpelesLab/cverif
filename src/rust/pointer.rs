@@ -19,7 +19,7 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
-        if !self.prog.is_arith(to)
+        if !(self.prog.is_arith(to) || wide::is_wide(self.prog, to))
             || to == BOOL
             || !matches!(self.prog.types.get(x.ty as usize), Some(Type::Ptr(_)))
             || memory::is_ref(self.prog, x.ty)
@@ -140,7 +140,7 @@ impl Parser<'_, '_> {
             }
             ("read" | "read_volatile" | "read_unaligned", arg @ None)
             | ("write" | "write_volatile" | "write_unaligned", arg @ Some(_))
-                if self.prog.is_arith(elem) =>
+                if self.prog.is_arith(elem) || wide::is_wide(self.prog, elem) && matches!(name, "read" | "write") =>
             {
                 let access = if name.ends_with("_volatile") {
                     if !integer(elem) {

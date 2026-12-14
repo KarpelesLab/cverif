@@ -449,7 +449,8 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 rhs
             };
-            let (before, rhs) = if self.effects(&rhs) || self.effects(&lv) {
+            let wide_place = op != "=" && self.names.types.is_wide(ty) && matches!(lv.kind, EK::Deref(_));
+            let (mut before, rhs) = if wide_place || self.effects(&rhs) || self.effects(&lv) {
                 let (save, read) = self.save("<rhs>", rhs);
                 (Some(save), read)
             } else {
@@ -459,9 +460,16 @@ impl<'a> Parser<'_, 'a> {
                 EK::Assign(lv, Box::new(rhs))
             } else if self.names.types.is_wide(ty) {
                 // A scalar compound assignment asks the executor to load
-                // EK::Prev as a single term. Wide locals are private records.
-                if !matches!(lv.kind, EK::Local(_)) {
-                    return Err("expected a local 128-bit assignment target".into());
+                // EK::Prev as a single term. A 128-bit value needs both
+                // limbs. Snapshot a computed address once, after the RHS.
+                match &mut lv.kind {
+                    EK::Local(_) => {}
+                    EK::Deref(ptr) => {
+                        let (save, read) = self.save("<wide destination>", *ptr.clone());
+                        before = Some(block_expr::sequence(before.unwrap(), save));
+                        **ptr = read;
+                    }
+                    _ => return Err("unsupported 128-bit assignment target".into()),
                 }
                 let prev = expr::expr(lv.loc, ty, EK::Load(lv.clone()));
                 let value = self.binary(&op[..op.len() - 1], prev, rhs)?;

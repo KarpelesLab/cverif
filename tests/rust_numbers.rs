@@ -887,12 +887,10 @@ fn wide_layouts_and_conversions_fail_closed() {
     for decl in [
         "fn f(x:u128)->u64{x as u64}",
         "fn f(x:u64)->i128{x as i128}",
-        "fn f(x:&u128)->u64{*x as u64}",
-        "fn f(x:*const i128)->i64{unsafe{*x as i64}}",
-        "fn f(x:u32)->usize{core::mem::size_of::<u128>()}",
+        "fn f(x:*const u128)->u64{unsafe{x.read_volatile() as u64}}",
+        "fn f(x:*const u128)->u64{unsafe{x.read_unaligned() as u64}}",
         "fn f(x:f32)->u64{x as i128 as u64}",
         "fn f(x:i32)->f32{x as i128 as f32}",
-        "fn f(x:u64)->u64{let v = x as u128; let p = &v; *p as u64}",
     ] {
         let src = format!("#[no_mangle] pub extern \"C\" {decl}");
         let p = cverif::rust::parse_text("wide.rs", &src).unwrap();
@@ -2311,5 +2309,42 @@ fn rustc_native_int128_by_value() {
             let f = r.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
         }
+    }
+}
+
+#[test]
+fn rustc_int128_addresses_and_layout() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn load(p:&u128)->u128{*p}
+        #[unsafe(no_mangle)] pub fn store(p:&mut i128, n:i128){*p=n;}
+        #[unsafe(no_mangle)] pub fn update(p:&mut u128){*p ^= 1u128 << 112;}
+        #[unsafe(no_mangle)] pub fn once(p:*mut u128)->u32 {
+            let mut k = 0u32;
+            unsafe { *p.add({k+=1; 0}) ^= { k+=1; k as u128 }; }
+            k
+        }
+        #[unsafe(no_mangle)] pub fn raw(p:*const i128)->i64{unsafe{(*p >> 64) as i64}}
+        #[unsafe(no_mangle)] pub fn local(x:u64)->u64{let v = x as u128; let p = &v; *p as u64}
+        #[unsafe(no_mangle)] pub fn at(p:*const u128)->u128{unsafe{p.add(2).read()}}
+        #[unsafe(no_mangle)] pub fn init(p:*mut u8, x:u128){unsafe{p.cast::<u128>().write(x);}}
+        #[unsafe(no_mangle)] pub fn size()->usize{core::mem::size_of::<u128>()}
+        #[unsafe(no_mangle)] pub fn alignment()->usize{core::mem::align_of::<i128>()}
+        #[unsafe(no_mangle)] pub extern "C" fn low(x:&u128)->u64{*x as u64}
+    "#;
+    let Some(image) = compile("int128-memory", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    let changed = src
+        .replace("*p=n;", "*p=n^1;")
+        .replace("<< 112", "<< 113")
+        .replace("p.add(2)", "p.add(1)")
+        .replace(".write(x)", ".write(x ^ 1)")
+        .replace("size_of::<u128>", "size_of::<u64>")
+        .replace("align_of::<i128>", "align_of::<u32>");
+    let r = check(&image, &changed);
+    for name in ["store", "update", "at", "init", "size", "alignment"] {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
 }
