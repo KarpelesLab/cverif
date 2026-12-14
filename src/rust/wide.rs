@@ -2,6 +2,8 @@
 //! limbs. The high limb is reinterpreted as signed for signed comparisons.
 //! No ABI, external storage layout or >64-bit solver term is needed.
 
+pub(super) mod arithmetic;
+
 use super::block_expr::sequence;
 use super::expr::{cast, expr, integer};
 use super::*;
@@ -102,15 +104,90 @@ impl Parser<'_, '_> {
         sequence(init, self.aggregate(loc, ty, vec![(0, not(lo)), (8, not(hi))]))
     }
 
-    pub(super) fn wide_binary(&mut self, op: BinOp, a: Expr, b: Expr) -> Result<Expr> {
-        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
-            return Err("unsupported Rust 128-bit operator".into());
+    pub(super) fn wide_binary(&mut self, op: BinOp, a: Expr, b: Expr, wrapping: bool) -> Result<Expr> {
+        let operation = match op {
+            BinOp::Add => Some("add"),
+            BinOp::Sub => Some("sub"),
+            BinOp::Mul => Some("mul"),
+            BinOp::Shl => Some("shl"),
+            BinOp::Shr => Some("shr"),
+            BinOp::And | BinOp::Or | BinOp::Xor => None,
+            _ => return Err("unsupported Rust 128-bit operator".into()),
+        };
+        if let Some(op) = operation {
+            return self.wide_arithmetic(if wrapping { "wrapping" } else { "ordinary" }, op, a, b);
         }
         let (loc, ty) = (a.loc, a.ty);
         let (first, x, high_x) = self.split_wide(a);
         let (second, y, high_y) = self.split_wide(b);
         let combine = |x, y| expr(loc, ULLONG, EK::Bin(op, Box::new(x), Box::new(y)));
         let result = self.aggregate(loc, ty, vec![(0, combine(x, y)), (8, combine(high_x, high_y))]);
+        Ok(sequence(first, sequence(second, result)))
+    }
+
+    pub(super) fn wide_negate(&mut self, x: Expr, literal: bool) -> Result<Expr> {
+        // The magnitude of the minimum literal is one greater than MAX.
+        // Rust permits this direct spelling even with overflow checks.
+        if literal
+            && let EK::Load(place) = &x.kind
+            && let EK::Compound { items, .. } = &place.kind
+            && matches!(items[0].1.kind, EK::Const(0))
+            && matches!(items[1].1.kind, EK::Const(n) if n == 1<<63)
+        {
+            return Ok(x);
+        }
+        let zero = self.wide_constant(x.loc, x.ty, 0);
+        self.wide_arithmetic("ordinary", "sub", zero, x)
+    }
+
+    pub(super) fn wide_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
+        let (mode, op) = name.split_once('_').ok_or("unsupported Rust 128-bit method")?;
+        if mode != "wrapping" {
+            return Err("unsupported Rust 128-bit method".into());
+        }
+        match (op, b) {
+            ("neg", None) => {
+                let zero = self.wide_constant(a.loc, a.ty, 0);
+                self.wide_arithmetic(mode, "sub", zero, a)
+            }
+            ("shl" | "shr" | "add" | "sub" | "mul", Some(b)) => {
+                let ty = if matches!(op, "shl" | "shr") { UINT } else { a.ty };
+                let b = self.resolve(b, ty)?;
+                self.wide_arithmetic(mode, op, a, b)
+            }
+            _ => Err("unsupported Rust 128-bit method".into()),
+        }
+    }
+
+    fn wide_arithmetic(&mut self, mode: &str, op: &str, a: Expr, b: Expr) -> Result<Expr> {
+        let (loc, ty) = (a.loc, a.ty);
+        let (first, x, high_x) = self.split_wide(a);
+        let (second, y, high_y) = if self.names.types.is_wide(b.ty) {
+            self.split_wide(b)
+        } else if matches!(op, "shl" | "shr") {
+            let count = if b.ty == expr::INFER { self.resolve(b, INT)? } else { b };
+            if !integer(count.ty) {
+                return Err("non-integer shift count".into());
+            }
+            // Sign-extension maps a negative count to an out-of-range
+            // u64 and retains the low bits for a wrapping shift.
+            let (save, count) = self.save("<shift count>", cast(count, ULLONG));
+            (save, count, expr(loc, ULLONG, EK::Const(0)))
+        } else {
+            return Err("expected a Rust 128-bit operand".into());
+        };
+        let signed = ty == self.names.types.wide[1];
+        let high_x = if signed { cast(high_x, LLONG) } else { high_x };
+        let args = vec![x, high_x, y, high_y];
+        self.unchecked |= mode == "ordinary" && !self.overflow_checks;
+        let field = if mode == "ordinary" && self.overflow_checks {
+            "checked"
+        } else {
+            "value"
+        };
+        let lo = self.builtin(format!("__builtin_rust.{field}.wide.lo.{op}"), ULLONG, args.clone());
+        let hi = self.builtin(format!("__builtin_rust.value.wide.hi.{op}"), ULLONG, args);
+        let result = self.aggregate(loc, ty, vec![(0, lo), (8, hi)]);
         Ok(sequence(first, sequence(second, result)))
     }
 

@@ -891,3 +891,66 @@ fn wide_layouts_and_conversions_fail_closed() {
         assert!(p.funcs[0].unsupported.is_some(), "{decl}");
     }
 }
+
+#[test]
+fn rustc_wide_arithmetic_and_shifts() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn add(x:u64,y:u64)->u64{(((x as u128) + y as u128)>>64) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn sub(x:i64,y:u64)->u64{(((x as i128) - y as i128)>>63) as u64}
+        #[unsafe(no_mangle)] pub extern "C" fn cross(x:u64,y:u64)->u64{
+            let mut n = (x as u128)<<64 | y as u128; n >>= 19; n as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn sign(x:i64)->i64{(-((x as i128)<<62)>>61) as i64}
+        #[unsafe(no_mangle)] pub extern "C" fn left(x:u32,y:u32)->u32{((x as u128).wrapping_shl(y)>>64) as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn right(x:i32,y:u32)->i32{((x as i128)<<64).wrapping_shr(y) as i32}
+        #[unsafe(no_mangle)] pub extern "C" fn neg(x:i32)->i32{(x as i128).wrapping_neg() as i32}
+        #[unsafe(no_mangle)] pub extern "C" fn min()->i64{
+            let v:i128 = -170141183460469231731687303715884105728; (v>>64) as i64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn addwrap(x:i64)->u64{
+            (i128::MAX.wrapping_add(x as i128)>>64) as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn subwrap(x:u64)->u64{
+            (0u128.wrapping_sub(x as u128)>>64) as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn prod(x:u64,y:u64)->u64{
+            (((x as u128)*(y as u128))>>64) as u64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn prod_i(x:i32,y:i32)->i64{
+            (((x as i128)*(y as i128))>>34) as i64
+        }
+        #[unsafe(no_mangle)] pub extern "C" fn wrap(x:u32)->u32{
+            ((x as u128).wrapping_mul(0x10000000000000003)>>64) as u32
+        }
+    "#;
+    let Some(image) = compile("wide-arithmetic", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    let different = checked(&image, &src.replace("n >>= 19", "n >>= 20"));
+    let f = different.funcs.iter().find(|f| f.name == "cross").unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn wide_arithmetic_keeps_panic_inputs() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for body in [
+        "u128::MAX + x as u128",
+        "i128::MIN - x as i128",
+        "i128::MAX * x as i128",
+        "-i128::MIN",
+        "(x as i128) >> y",
+        "(x as i128) << (y as u128 | (1u128 << 76))",
+        "(x as u128) >> -1",
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:u32, y:u64) -> u32 {{ let _ = {body}; x }}"#);
+        let r = checked(&identity, &src);
+        assert!(
+            matches!(&r.funcs[0].status,Status::Unsupported(why) if why.contains("overflow")),
+            "{body}: {:?}",
+            r.funcs[0]
+        );
+        proved(check(&identity, &src), &src);
+    }
+}

@@ -90,7 +90,7 @@ fn abs(tm: &mut Terms, x: T) -> T {
 
 /// Upper half of an unsigned product. For u64 accumulate the 32-bit
 /// partial products in an order in which no intermediate exceeds 64 bits.
-fn mul_hi(tm: &mut Terms, x: T, y: T) -> T {
+pub(super) fn mul_hi(tm: &mut Terms, x: T, y: T) -> T {
     let w = tm.width(x);
     if w < 64 {
         let (a, b) = (tm.zext(x, 2 * w), tm.zext(y, 2 * w));
@@ -107,11 +107,19 @@ fn mul_hi(tm: &mut Terms, x: T, y: T) -> T {
     let carry = tm.lshr_c(ll, 32);
     let lh = tm.mul(a, d);
     let lh = tm.add(lh, carry);
-    let carry = low(tm, lh);
     let hl = tm.mul(b, c);
-    let hl = tm.add(hl, carry);
-    let (p, q) = (tm.lshr_c(lh, 32), tm.lshr_c(hl, 32));
-    let carry = tm.add(p, q);
+    // Preserve the carry of the cross-product sum explicitly. Even
+    // though each product fits in 64 bits, their sum can require 65.
+    let sum = |tm: &mut Terms, start| {
+        let (x, y) = (tm.extract(lh, start, 32), tm.extract(hl, start, 32));
+        let (x, y) = (tm.zext(x, 33), tm.zext(y, 33));
+        tm.add(x, y)
+    };
+    let lower = sum(tm, 0);
+    let carry = tm.lshr_c(lower, 32);
+    let upper = sum(tm, 32);
+    let upper = tm.add(upper, carry);
+    let carry = tm.zext(upper, 64);
     let hh = tm.mul(b, d);
     tm.add(hh, carry)
 }
@@ -149,6 +157,9 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
 /// A checked operation's value and the condition for returning it. Width
 /// and signedness are those of the Rust expression, without C promotions.
 pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
+    if let Some(op) = op.strip_prefix("wide.") {
+        return super::wide::arithmetic::checked(tm, op, args);
+    }
     let &(x, signed) = args.first()?;
     let w = tm.width(x);
     let r = match op {

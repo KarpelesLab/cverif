@@ -185,8 +185,8 @@ impl<'a> Parser<'_, 'a> {
                 EK::Compound { items, .. } if wide => return Ok(self.aggregate(x.loc, ty, items)),
                 EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),
                 EK::Const(n) => EK::Const(n),
-                EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => {
-                    let literal = matches!(v.kind, EK::Const(_));
+                EK::Neg(v) if float(ty) || self.prog.is_signed(ty) || ty == self.names.types.wide[1] => {
+                    let literal = matches!(v.kind, EK::Const(_) | EK::Compound { .. });
                     let v = self.resolve(*v, ty)?;
                     return self.negate(x.loc, v, literal);
                 }
@@ -243,10 +243,13 @@ impl<'a> Parser<'_, 'a> {
 
     fn negate(&mut self, loc: Loc, x: Expr, literal: bool) -> Result<Expr> {
         let ty = x.ty;
-        if ty == INFER && self.overflow_checks && !literal && matches!(x.kind, EK::Const(_)) {
+        if ty == INFER && self.overflow_checks && !literal && matches!(x.kind, EK::Const(_) | EK::Compound { .. }) {
             // After type inference an indirect constant must not get the
             // direct-literal exception (e.g. negating a block expression).
             return Err("indirect negated constant needs a type suffix".into());
+        }
+        if ty == self.names.types.wide[1] {
+            return self.wide_negate(x, literal);
         }
         if integer(ty) {
             // Rust permits -128i8 (and analogous signed minima) even in
@@ -275,7 +278,7 @@ impl<'a> Parser<'_, 'a> {
         let (a, mut b) = if shift { (a, b) } else { self.unify(a, b, INFER)? };
         let ty = a.ty;
         if self.names.types.is_wide(ty) {
-            return self.wide_binary(op, a, b);
+            return self.wide_binary(op, a, b, wrapping);
         }
         if float(ty) {
             if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
@@ -502,6 +505,9 @@ impl<'a> Parser<'_, 'a> {
         if option::payload(self.prog, ty).is_some() {
             return self.option_method(a, name, b);
         }
+        if self.names.types.is_wide(ty) {
+            return self.wide_method(a, name, b);
+        }
         if !integer(ty) {
             return Err("expected a numeric method receiver".into());
         }
@@ -724,7 +730,11 @@ impl<'a> Parser<'_, 'a> {
                     "!" if self.names.types.is_wide(x.ty) => Ok(self.wide_not(x)),
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
                     "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
-                    "-" if float(x.ty) || x.ty == INFER || integer(x.ty) && self.prog.is_signed(x.ty) => {
+                    "-" if float(x.ty)
+                        || x.ty == INFER
+                        || x.ty == self.names.types.wide[1]
+                        || integer(x.ty) && self.prog.is_signed(x.ty) =>
+                    {
                         self.negate(loc, x, literal)
                     }
                     _ => Err(format!("unsupported unary '{op}'")),
