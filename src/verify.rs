@@ -16754,8 +16754,10 @@ mod tests {
         let entry = prog.funcs.iter().position(|f| &*f.name == "entry").unwrap() as u32;
         env.copies.insert(0x101c, entry);
         env.veneers.insert(0x101a, 0x1012);
-        let mut opts = Options::default();
-        opts.only = ["entry", "strcmp"].map(String::from).into();
+        let mut opts = Options {
+            only: ["entry", "strcmp"].map(String::from).into(),
+            ..Default::default()
+        };
         opts.ct.funcs.push(("entry".into(), vec![]));
         opts.ct_spec = Some(crate::ct::Spec::new(&prog, &image, &[], &opts.ct).unwrap().into());
         assert!(priority_library_jobs(&prog, &image, &env, &opts, &[entry]).is_empty());
