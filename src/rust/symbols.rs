@@ -32,6 +32,15 @@ struct V0<'s> {
 }
 
 impl<'s> V0<'s> {
+    fn new(rest: &'s str) -> Self {
+        Self {
+            rest,
+            size: rest.len(),
+            paths: HashMap::new(),
+            root: None,
+        }
+    }
+
     fn eat(&mut self, prefix: &str) -> bool {
         if let Some(tail) = self.rest.strip_prefix(prefix) {
             self.rest = tail;
@@ -159,6 +168,29 @@ impl<'s> V0<'s> {
         Some(format!("<{}>", args.join(",")))
     }
 
+    fn interface(&mut self, may_drop: bool) -> Option<String> {
+        // A Drop impl names core as a second crate. Parse its path in
+        // isolation so a backreference to the owner cannot supply it,
+        // and leave the original root for the instantiating crate.
+        if may_drop && self.rest.starts_with("NtNtNtC") {
+            let mut external = Self::new(self.rest);
+            if external.namespace()? != super::drops::TRAIT || ident(external.rest, true)?.0 != "drop" {
+                return None;
+            }
+            self.rest = external.rest;
+            return Some(super::drops::TRAIT.into());
+        }
+        let generic = self.eat("I");
+        let mut interface = self.namespace()?;
+        if generic {
+            interface.push_str(&self.arguments(false)?);
+        }
+        let root = self.root.as_deref()?;
+        let local = interface.strip_prefix(root)?.strip_prefix("::")?;
+        // A local module named core cannot name the external Drop trait.
+        (local != super::drops::TRAIT).then(|| local.to_owned())
+    }
+
     fn function(mut self) -> Option<(String, Option<bool>)> {
         let generic = self.eat("I");
         if !self.eat("Nv") {
@@ -183,14 +215,9 @@ impl<'s> V0<'s> {
             return None;
         }
         if implementation || default {
-            let generic_interface = self.eat("I");
-            let mut interface = self.namespace()?;
-            if generic_interface {
-                interface.push_str(&self.arguments(false)?);
-            }
+            let interface = self.interface(implementation && !generic)?;
             let root = self.root.as_deref()?;
             let owner = name.strip_prefix(root)?.strip_prefix("::")?;
-            let interface = interface.strip_prefix(root)?.strip_prefix("::")?;
             name = format!("{root}::<{owner} as {interface}>");
         }
         name.push_str("::");
@@ -211,13 +238,7 @@ impl<'s> V0<'s> {
 
 fn decode(s: &str) -> Option<(String, Option<bool>)> {
     if let Some(rest) = s.strip_prefix("_R") {
-        return V0 {
-            rest,
-            size: rest.len(),
-            paths: HashMap::new(),
-            root: None,
-        }
-        .function();
+        return V0::new(rest).function();
     }
     // Legacy: _ZN <crate> [<module> ...] <function> 17h <16 hex digits> E.
     let (krate, mut s) = ident(s.strip_prefix("_ZN")?, false)?;

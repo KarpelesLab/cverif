@@ -1058,6 +1058,9 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             id
         };
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
+        if interface.as_deref() == Some(drops::TRAIT) {
+            prog.rust.get_mut(&id).unwrap().core_paths = true;
+        }
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
             bindings,

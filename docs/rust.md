@@ -915,6 +915,8 @@ requirements.
   a `Drop` implementation. For generic guards, every concrete layout in
   the crate must have a matching destructor. This includes guards with
   primitive type parameters or `usize` const parameters.
+  When rustc emits a separate destructor, the v0 symbol must identify
+  the guard and the complete `core::ops::drop::Drop::drop` path.
   The verifier runs destructors in reverse binding
   order on scope exit, including early returns and loop exits. It saves
   the return value before running these destructors. Moves, overwrites,

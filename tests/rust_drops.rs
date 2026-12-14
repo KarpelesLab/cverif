@@ -69,3 +69,104 @@ fn generic_destructors_are_never_lost() {
     );
     assert!(cverif::rust::parse_text("alias.rs", &alias).is_err());
 }
+
+#[test]
+fn rustc_out_of_line_drop_symbols_and_calls() {
+    use std::{path::Path, process::Command};
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        return;
+    }
+    let src = r#"#![no_std]
+        #[repr(C)]
+        pub struct Added { p: *mut u32, count: u32 }
+        impl Drop for Added {
+            #[inline(never)]
+            fn drop(&mut self) { unsafe { *self.p = self.count ^ 9; } }
+        }
+        #[unsafe(no_mangle)]
+        pub fn dropper(x:&mut u32, count:u32) { let _g = Added { p:x as *mut u32, count }; }
+
+        #[repr(C)]
+        pub struct Guard<T: Copy> { p:*mut T, value:T }
+        impl<T: Copy> Drop for Guard<T> {
+            #[inline(never)]
+            fn drop(&mut self) { unsafe { *self.p = self.value; } }
+        }
+        #[unsafe(no_mangle)]
+        pub fn store(p:&mut u32, value:u32) { let _g = Guard::<u32> { p:p as *mut u32, value }; }
+    "#;
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("out_of_line.rs");
+    let obj = path.with_extension("o");
+    std::fs::write(&path, src).unwrap();
+    for level in ["opt-level=2", "opt-level=s"] {
+        let result = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "--target",
+                target,
+                "-C",
+                level,
+                "-C",
+                "symbol-mangling-version=v0",
+            ])
+            .arg(&path)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let check = |s: &str| {
+            let prog = cverif::rust::parse_text("out_of_line.rs", s).unwrap();
+            verify(&prog, &image, &Default::default())
+        };
+        let r = check(src);
+        assert_eq!(r.funcs.len(), 4, "{:?}", r.absent);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{level} {f:?}");
+            if f.name.ends_with("::drop") {
+                assert!(f.assumes.iter().any(|a| a.contains("Rust core paths")), "{f:?}");
+            }
+        }
+        let changed = check(&src.replace("count ^ 9", "count ^ 8"));
+        let drop = changed
+            .funcs
+            .iter()
+            .find(|f| f.name == "out_of_line::<Added as core::ops::drop::Drop>::drop")
+            .unwrap();
+        assert!(matches!(drop.status, Status::Mismatch(_)), "{drop:?}");
+    }
+}
+
+#[test]
+fn drop_symbols_require_the_complete_external_core_trait_path() {
+    let src = "#[repr(C)] struct Guard(u32); impl Drop for Guard { fn drop(&mut self){} }";
+    let prog = cverif::rust::parse_text("app.rs", src).unwrap();
+    let check = |name: &str| {
+        let symbols = format!("00001000 T {name}\n");
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, &symbols).unwrap();
+        verify(&prog, &image, &Default::default()).funcs
+    };
+    let name = "_RNvXC3appNtB2_5GuardNtNtNtC4core3ops4drop4Drop4dropB2_";
+    let found = check(name);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].status, Status::Proved);
+    for wrong in [
+        name.replace("C4core", "C4user"),
+        name.replace("C4core", "NtB2_4core"),
+        name.replace("3ops", "3bad"),
+        name.replace("4Drop", "4Read"),
+        name.replace("4dropB2_", "4readB2_"),
+        name.replace("4dropB2_", "4dropC4user"),
+        format!("{name}x"),
+    ] {
+        assert!(check(&wrong).is_empty(), "{wrong}");
+    }
+}
