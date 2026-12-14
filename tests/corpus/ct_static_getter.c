@@ -20,9 +20,10 @@ NI void replace(State **slot, unsigned x)
     *slot = choices + (x & 1);
 }
 
-NI State *get(const State *arg)
+NI State *get(const State *arg, unsigned *saved)
 {
     if (!arg) return 0;
+    *saved = arg->value;
     return current;
 }
 
@@ -30,6 +31,8 @@ NI unsigned consume(const State *s)
 {
     return s->value;
 }
+
+extern void alter(unsigned value);
 
 unsigned entry(unsigned secret)
 {
@@ -40,8 +43,12 @@ unsigned entry(unsigned secret)
     install(choices + (secret & 1));
 #elif defined(ALIAS)
     replace(&current, secret);
+#elif defined(OPAQUE)
+    alter(secret);
 #endif
-    return consume(get(&scratch));
+    unsigned saved;
+    State *s = get(&scratch, &saved);
+    return consume(s) ^ saved;
 }
 
 #ifdef MIXED
@@ -49,6 +56,8 @@ unsigned other(unsigned secret)
 {
     State scratch = {secret};
     install(choices + (secret & 1));
-    return consume(get(&scratch));
+    unsigned saved;
+    State *s = get(&scratch, &saved);
+    return consume(s) ^ saved;
 }
 #endif

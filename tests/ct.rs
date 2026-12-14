@@ -2972,6 +2972,7 @@ fn static_pointer_getter() {
             &["SETTER"][..],
             &["ALIAS"][..],
             &["MIXED"][..],
+            &["OPAQUE"][..],
         ] {
             let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
             let mut opts = options();

@@ -391,7 +391,14 @@ pub(super) fn ct_event(
             None => Vec::new(),
         };
         let mut facts = call_facts(ctx, ct, ev, &vals, &pointers);
+        // Past a failed obligation an opaque call may have been given
+        // a secret even though its policy accepts only public arguments.
+        // Do not use such a path to establish a public static pointer.
         if !ct.world_secret()
+            && ct.violation.is_none()
+            && ct.unknown.is_none()
+            && ct.prov_fail.is_none()
+            && ct.unsupported.is_none()
             && let Some(fid) = callee
         {
             for addr in returned_slots(job, fid) {
