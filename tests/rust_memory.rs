@@ -2842,3 +2842,57 @@ fn rust_dynamic_copies_require_representable_and_disjoint_byte_ranges() {
     let no_op = "#[no_mangle] fn f(b:&mut [u8]) { b.copy_within(..,0); }";
     assert_eq!(raw(no_op, ret), Status::Proved);
 }
+
+#[test]
+fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping linked Rust zip test: {why}");
+        return;
+    }
+    thumb_fixture("rust_zip_copy.rs", |level, src, _, report| {
+        let names = ["decode", "encode", "words"];
+        for name in names {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_ne!(f.status, Status::Proved, "{level}: {f:?}");
+        }
+        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_zip_copy.o");
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+        let check = |source: &str| {
+            let prog = cverif::rust::parse_text("zip.rs", source).unwrap();
+            verify(&prog, &image, &Options::default())
+        };
+        let r = check(src);
+        for name in names {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
+        }
+        assert!(
+            r.funcs
+                .iter()
+                .any(|f| f.name.contains("memcpy") && f.status == Status::Proved)
+        );
+        let altered = src
+            .replace("from_le_bytes", "from_be_bytes")
+            .replace("to_ne_bytes", "to_be_bytes")
+            .replace("*b = *a;", "*b = *a ^ 1;");
+        for f in &check(&altered).funcs {
+            if names.contains(&f.name.as_str()) {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
+            }
+        }
+        for (before, after) in [
+            ("chunks_exact(4)", "chunks_exact(2)"),
+            ("chunks_exact(4)", "chunks_exact(4).skip(1)"),
+            ("chunks_exact(4)", "chunks_exact(4).rev()"),
+            ("chunks_exact(4)", "chunks_exact(4).step_by(2)"),
+            ("chunks_exact(4)", "chunks_exact(4).take(1)"),
+        ] {
+            let mut opts = Options::default();
+            opts.only.push("decode".into());
+            let prog = cverif::rust::parse_text("zip.rs", &src.replace(before, after)).unwrap();
+            let r = verify(&prog, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == "decode").unwrap();
+            assert_ne!(f.status, Status::Proved, "{level}: {after} {f:?}");
+        }
+    });
+}

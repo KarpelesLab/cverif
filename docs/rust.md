@@ -669,6 +669,12 @@ requirements.
   iterator runs in reverse. Adapter order matters for numbering too.
   `a.iter().enumerate().rev()` retains the original indices while
   `a.iter().rev().enumerate()` counts from zero at the last element.
+  A forward zip that assigns `*dst = *src` between numeric slices can
+  match a linked `memcpy`. This includes conversions between single
+  numbers and `chunks_exact` or `chunks_exact_mut` of bytes with
+  native or little-endian byte order. The group width must equal the
+  numeric width. The verifier checks the shorter length, non-overlap
+  and the helper's contract. Other loop bodies keep the usual loop checks.
   Cloning requires a built-in scalar type. The usual loop proof and
   unrolling limits apply.
 - Array, slice, string byte and range iterators with single items can end

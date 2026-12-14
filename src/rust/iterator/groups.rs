@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[derive(PartialEq)]
 pub(super) enum Kind {
     Windows,
     Chunks { reverse: bool, exact: bool },

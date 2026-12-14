@@ -1,5 +1,6 @@
 //! Array and slice iteration in for loops.
 
+mod copy;
 mod groups;
 mod range;
 mod terminal;

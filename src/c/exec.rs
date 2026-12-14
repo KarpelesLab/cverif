@@ -136,6 +136,9 @@ pub struct CEnv<'a> {
     /// file not linked with them): a call of one of them is a call of an external function
     /// (see `library_here`).
     pub(crate) lib_unresolved: std::collections::BTreeSet<String>,
+    /// Try a disjoint block copy for eligible Rust zip loops in this
+    /// attempt. The ordinary loop is always available for a retry.
+    pub(crate) rust_zip_copies: bool,
     /// The calls of `lib_unresolved` are read as the library's functions on both sides, as
     /// if their code were here and verified: only to tell whether a difference found where
     /// they are read as calls stands with what the library promises (see
@@ -310,6 +313,7 @@ impl CEnv<'_> {
             hosted,
             lib_code,
             lib_unresolved,
+            rust_zip_copies,
             unlinked_as_library,
             asm_target,
             profile,
@@ -357,7 +361,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{lib_code:?};{lib_unresolved:?};{unlinked_as_library:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2717,6 +2721,7 @@ impl<'a> CEnv<'a> {
                 .cloned()
                 .collect(),
             unlinked_as_library: false,
+            rust_zip_copies: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
             dividers: Default::default(),
@@ -9223,6 +9228,26 @@ impl<'a> CExec<'a> {
                 let method = &name["__builtin_rust.".len()..];
                 if let Some(op) = method.strip_prefix("bytes.") {
                     return self.rust_bytes_test(ctx, e, op, &vals);
+                }
+                if method == "zip_copy"
+                    && let &[(n, _), (dst, _), (src, _), (stride, _), (width, _)] = vals.as_slice()
+                {
+                    if !self.env.rust_zip_copies {
+                        return Ok(n);
+                    }
+                    // Exactly n equal-sized forward steps. In particular,
+                    // an unwrap on a chunk must succeed at every step.
+                    let equal = ctx.tm.eq(stride, width);
+                    let Some(stride @ (1 | 2 | 4 | 8 | 16)) = ctx.tm.as_const(stride) else {
+                        return self.unsupported("unknown Rust zip copy stride", e);
+                    };
+                    if !ctx.implied(equal) {
+                        return self.unsupported("Rust zip chunk width may differ from the element size", e);
+                    }
+                    self.rust_copy_event(ctx, dst, src, n, stride as u32, false)?;
+                    // The loop has performed all its writes. Its index
+                    // and bounds are private to the generated loop.
+                    return Ok(ctx.tm.konst(32, 0));
                 }
                 if let Some(op) = method.strip_prefix("slice.") {
                     return self.rust_slice_write(ctx, e, op, args, &vals);

@@ -181,7 +181,15 @@ impl CExec<'_> {
     /// A variable-size copy can be checked as a call instead of enumerating
     /// its bytes. Only the code of a verified memory routine gives this event
     /// its meaning. Unknown calls and inlined loops cannot discharge it.
-    fn rust_copy_event(&mut self, ctx: &mut Ctx, dst: T, src: T, count: T, stride: u32, allow_overlap: bool) -> R<()> {
+    pub(super) fn rust_copy_event(
+        &mut self,
+        ctx: &mut Ctx,
+        dst: T,
+        src: T,
+        count: T,
+        stride: u32,
+        allow_overlap: bool,
+    ) -> R<()> {
         let limit = ctx.tm.konst(32, u64::from(i32::MAX as u32 / stride));
         let fits = ctx.tm.ule(count, limit);
         let n = ctx.tm.scale(count, u64::from(stride));

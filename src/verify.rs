@@ -9627,7 +9627,9 @@ fn verify_ct(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options
     })
 }
 
-/// The library functions of `c::idioms::IDIOM_FUNCS` the binary's code for `fid` calls or
+const RUST_COPIES: &[&str] = &["memcpy", "__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8"];
+
+/// The library functions used for loop rewrites the binary's code for `fid` calls or
 /// jumps to.  (Only which rewriting of the source is tried depends on it, never a proof.)
 fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'static str> {
     use crate::thumb::decode::{Op, decode};
@@ -9639,7 +9641,11 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
         let name = (image.externals.get(&t).or_else(|| image.externals.get(&(t | 1))))
             .map(String::as_str)
             .or_else(|| image.func_at(t).filter(|f| f.addr == t).map(|f| f.name.as_str()))?;
-        crate::c::idioms::IDIOM_FUNCS.iter().copied().find(|&n| n == name)
+        crate::c::idioms::IDIOM_FUNCS
+            .iter()
+            .chain(RUST_COPIES)
+            .copied()
+            .find(|&n| n == name)
     };
     let mut out = Vec::new();
     let mut a = s.addr;
@@ -9685,8 +9691,11 @@ fn idiom_attempt(
     let called: Vec<&'static str> = (idiom_calls(image, env, fid, opts).into_iter())
         .filter(|n| library_code(image, env, n))
         .collect();
-    let want = crate::c::idioms::rewritable(prog, &called);
-    if want.is_empty() {
+    let mut want = crate::c::idioms::rewritable(prog, &called);
+    let copy = want.iter().any(|n| RUST_COPIES.contains(n))
+        && prog.funcs.iter().any(|f| &*f.name == "__builtin_rust.zip_copy");
+    want.retain(|n| !RUST_COPIES.contains(n));
+    if !copy && want.is_empty() {
         return None;
     }
     // The function and what it may follow: the functions it calls, and theirs.
@@ -9703,6 +9712,27 @@ fn idiom_attempt(
     let mut spent = (0, 0, 0, 0);
     let mut best: Option<FuncOutcome> = None;
     let mut tried = false;
+    // A Rust zip loop with identical byte order on both sides. Its
+    // bound carries the actual arguments. Only use a successful proof,
+    // so e.g. a different loop in this function can remain inline.
+    if copy
+        && funcs
+            .iter()
+            .any(|&i| &*prog.funcs[i as usize].name == "__builtin_rust.zip_copy")
+    {
+        let mut env2 = env.clone();
+        env2.rust_zip_copies = true;
+        let attempt = verify_following(prog, image, &env2, fid, opts, &[]);
+        let r = &attempt.report;
+        if r.status == Status::Proved {
+            return Some((Some(attempt), spent));
+        }
+        spent = (r.millis, r.sat_calls, r.conflicts, r.work);
+        tried = true;
+    }
+    if want.is_empty() {
+        return tried.then_some((None, spent));
+    }
     // The call made from the loop's first byte, or from its second after the first round.
     for peel in [false, true] {
         let Some(p2) = crate::c::idioms::loops_as_calls(prog, &want, peel, &funcs) else {

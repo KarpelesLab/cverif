@@ -163,7 +163,15 @@ impl<'a> Parser<'_, 'a> {
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
             let iter = self.iterator(src, &mut setup, true)?;
-            let len = iter.len();
+            // Always parse the full body below, including all type and
+            // trait checks. This only annotates the loop's private bound.
+            let mut look = *c;
+            let body = look.group("{")?;
+            let len = match first {
+                Some((left, false)) if !by_ref => iter.copy_bound(self, left, name, body),
+                _ => None,
+            }
+            .unwrap_or_else(|| iter.len());
             collection = Some(iter);
             (
                 Expr {
