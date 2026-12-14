@@ -2430,3 +2430,51 @@ fn rejected_rust_slice_variant_layouts_and_null_payloads() {
         assert!(matches!(status, Status::Unsupported(_)), "{f}: {status:?}");
     }
 }
+
+#[test]
+fn thumb_slice_range_lookup() {
+    thumb_mutants(
+        "rust_slice_get_range.rs",
+        &[
+            ("between", "a.get(start..end)", "a.get(start..=end)"),
+            ("through", "a.get(first..=last)", "a.get(first..last)"),
+            ("remainder", "a.get(i..)", "a.get(..i)"),
+            ("update", "sub[0] = 12", "sub[0] = 13"),
+            ("read_header", "from_be_bytes(data", "from_le_bytes(data"),
+            ("fallible", "a.get(..=index)", "a.get(..index)"),
+            ("fixed", "return 99", "return 98"),
+            ("count_wide", "None => 7", "None => 8"),
+        ],
+    );
+}
+
+#[test]
+fn slice_range_lookup_respects_empty_bounds_and_expression_order() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    for expression in [
+        "a.get(1..=0).unwrap().len()",
+        "a.get(2..2).unwrap().len()",
+        "a.get(2..).unwrap().len()",
+        "a.get(..0).unwrap().len()",
+        "a.get(2..1).is_some() as usize",
+        "a.get(..=usize::MAX).is_some() as usize",
+        "a.get(usize::MAX..=usize::MAX).is_some() as usize",
+        "a.get(3..3).is_some() as usize",
+        "a.get(..).unwrap().len() - 2",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u8;2])->usize{{{expression}}}");
+        assert_eq!(raw(&src, zero), Status::Proved, "{expression}");
+    }
+    let src = "#[no_mangle] fn f(a:&[u8;2])->usize {
+        let mut n=0usize;
+        let _=a.get({n+=1;3usize}..{n*=3;2usize});
+        n
+    }";
+    assert_eq!(raw(src, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    let bad = "#[no_mangle] fn f(a:&[u8],n:usize)->usize { a.get(n..).unwrap().len() }";
+    // subs r0, r1, r2; bx lr. Correct only when the suffix exists.
+    let status = raw(bad, &[0x88, 0x1a, 0x70, 0x47]);
+    assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+    let bad = "#[no_mangle] fn f(a:&str)->u32 {a.get(0).is_none() as u32}";
+    assert!(matches!(raw(bad, zero), Status::Unsupported(_)));
+}

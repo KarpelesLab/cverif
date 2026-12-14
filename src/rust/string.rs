@@ -102,10 +102,6 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn str_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         match name {
-            "get" => {
-                self.check_memory_method(name)?;
-                self.str_get(x, args, depth)
-            }
             "is_char_boundary" => {
                 self.check_memory_method(name)?;
                 let index = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -125,7 +121,8 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
                 self.as_slice_value(x)
             }
-            "len"
+            "get"
+            | "len"
             | "is_empty"
             | "as_ptr"
             | "is_ascii"
@@ -135,72 +132,6 @@ impl<'a> Parser<'_, 'a> {
             | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
-    }
-
-    /// Unlike indexing, get returns None for a reversed or out-of-bounds
-    /// range or a cut through a code point. The endpoints are evaluated
-    /// once in order, even when an earlier endpoint is already invalid.
-    fn str_get(&mut self, x: Expr, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let (loc, ty) = (x.loc, x.ty);
-        let (base, len) = self.array_parts(x)?;
-        let (data_init, data) = self.save("<str data>", base);
-        let (len_init, len) = self.save("<str length>", len);
-        let start = if matches!(args.peek(), ".." | "..=") {
-            expr(loc, UINT, EK::Const(0))
-        } else {
-            let i = self.parse_expr(&mut args, 1, depth + 1)?;
-            self.resolve(i, UINT)?
-        };
-        let inclusive = args.eat("..=");
-        if !inclusive {
-            args.expect("..")?;
-        }
-        let end = if !inclusive && matches!(args.peek(), "" | ",") {
-            len.clone()
-        } else {
-            let i = self.parse_expr(&mut args, 1, depth + 1)?;
-            self.resolve(i, UINT)?
-        };
-        args.eat(",");
-        args.done()?;
-        let (lo_init, lo) = self.save("<str start>", start);
-        let (hi_init, hi) = self.save("<str end>", end);
-        let fits = self.binary(if inclusive { "<" } else { "<=" }, hi.clone(), len.clone())?;
-        // The inclusive end is incremented only once we know it is
-        // below the string length. In particular MAX always gives None.
-        let hi = if inclusive {
-            let one = expr(loc, UINT, EK::Const(1));
-            expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(hi), Box::new(one)))
-        } else {
-            hi
-        };
-        let ordered = self.binary("<=", lo.clone(), hi.clone())?;
-        let mut valid = self.binary("&&", fits, ordered)?;
-        for endpoint in [lo.clone(), hi.clone()] {
-            let boundary = self.builtin(
-                "__builtin_rust.bytes.is_char_boundary".into(),
-                BOOL,
-                vec![data.clone(), len.clone(), endpoint],
-            );
-            valid = self.binary("&&", valid, boundary)?;
-        }
-        self.prog.strict_aliasing_off = true;
-        // Use the same checked view as ordinary slicing on the Some
-        // branch, including the first-byte invariant for a zero end.
-        let address = self.builtin(
-            "__builtin_rust.bytes.str_slice".into(),
-            data.ty,
-            vec![data, len, lo.clone(), hi.clone()],
-        );
-        let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(hi), Box::new(lo)));
-        let view = self.aggregate(loc, ty, vec![(0, address), (4, count)]);
-        let some = self.make_option(loc, ty, Some(view))?;
-        let none = self.make_option(loc, ty, None)?;
-        let value = expr(loc, some.ty, EK::Cond(Box::new(valid), Box::new(some), Box::new(none)));
-        Ok([data_init, len_init, lo_init, hi_init]
-            .into_iter()
-            .rev()
-            .fold(value, |last, first| block_expr::sequence(first, last)))
     }
 
     pub(super) fn bytes_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {

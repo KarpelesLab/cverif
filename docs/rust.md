@@ -770,6 +770,10 @@ requirements.
   slices support loads and stores. By default safe indexing requires a
   proof of the bounds check on every path. Array copies have independent storage.
   Subranges and `split_at` or `split_at_mut` retain the original storage.
+  A range passed to `get` or `get_mut` yields an optional slice. For example,
+  `let header = buf.get(..4)?;` returns `None` if fewer than four elements
+  are available. An inclusive upper bound of `usize::MAX` also gives
+  `None`. Each endpoint is evaluated once, in source order.
   Copies, swaps, fills and reversals need provable bounds and small lengths.
   A call to a runtime helper also needs a model or the helper's code.
   Array and iterator methods tolerate unrelated local traits with known

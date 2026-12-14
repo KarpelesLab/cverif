@@ -611,10 +611,79 @@ impl<'a> Parser<'_, 'a> {
         self.tuple(loc, vec![left, right])
     }
 
+    /// The receiver is saved before both bounds, which must be evaluated
+    /// even when the start is invalid. Only construct an in-bounds view.
+    fn range_lookup(
+        &mut self,
+        data: Expr,
+        len: Expr,
+        string: bool,
+        start: Expr,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let loc = start.loc;
+        let inclusive = args.eat("..=");
+        if !inclusive {
+            args.expect("..")?;
+        }
+        let end = if !inclusive && matches!(args.peek(), "" | ",") {
+            len.clone()
+        } else {
+            self.value_at(&mut args, Some(UINT), depth + 1)?
+        };
+        args.eat(",");
+        args.done()?;
+        let (lo_init, lo) = self.save("<slice start>", start);
+        let (hi_init, hi) = self.save("<slice end>", end);
+        let fits = self.binary(if inclusive { "<" } else { "<=" }, hi.clone(), len.clone())?;
+        // Increment an inclusive end only after checking it, so
+        // usize::MAX always gives None, even for an empty range.
+        let hi = if inclusive {
+            let one = expr(loc, UINT, EK::Const(1));
+            expr(loc, UINT, EK::Bin(BinOp::Add, Box::new(hi), Box::new(one)))
+        } else {
+            hi
+        };
+        let ordered = self.binary("<=", lo.clone(), hi.clone())?;
+        let mut valid = self.binary("&&", fits, ordered)?;
+        self.prog.strict_aliasing_off = true;
+        let (address, ty) = if string {
+            for endpoint in [lo.clone(), hi.clone()] {
+                let boundary = self.builtin(
+                    "__builtin_rust.bytes.is_char_boundary".into(),
+                    BOOL,
+                    vec![data.clone(), len.clone(), endpoint],
+                );
+                valid = self.binary("&&", valid, boundary)?;
+            }
+            // Ordinary string slicing also enforces the first-byte
+            // invariant when a boundary is at the beginning.
+            let address = self.builtin(
+                "__builtin_rust.bytes.str_slice".into(),
+                data.ty,
+                vec![data, len, lo.clone(), hi.clone()],
+            );
+            (address, str_type(self.prog))
+        } else {
+            let elem = self.prog.pointee(data.ty).unwrap();
+            let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
+            let address = self.offset(loc, data, lo.clone(), stride);
+            (address, slice_type(self.prog, elem))
+        };
+        let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(hi), Box::new(lo)));
+        let view = self.aggregate(loc, ty, vec![(0, address), (4, count)]);
+        let some = self.make_option(loc, ty, Some(view))?;
+        let none = self.make_option(loc, ty, None)?;
+        let value = self.branch(loc, valid, some, none)?;
+        Ok(block_expr::sequence(lo_init, block_expr::sequence(hi_init, value)))
+    }
+
     /// Unlike indexing, an absent item is None. Build the pointer only
     /// on the in-range path, and never read an element just to form Some.
     fn lookup(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = x.loc;
+        let string = is_str(self.prog, x.ty);
         let (base, len) = self.array_parts(x)?;
         let elem = self.prog.pointee(base.ty).unwrap();
         let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
@@ -623,8 +692,21 @@ impl<'a> Parser<'_, 'a> {
         let mut init = vec![init_base, init_len];
         let (index, present) = match name {
             "get" | "get_mut" => {
-                let index = self.parse_expr(&mut args, 1, depth + 1)?;
-                let index = self.resolve(index, UINT)?;
+                let index = if matches!(args.peek(), ".." | "..=") {
+                    expr(loc, UINT, EK::Const(0))
+                } else {
+                    self.value_at(&mut args, Some(UINT), depth + 1)?
+                };
+                if matches!(args.peek(), ".." | "..=") {
+                    let value = self.range_lookup(base, len, string, index, args, depth)?;
+                    return Ok(init
+                        .into_iter()
+                        .rev()
+                        .fold(value, |last, first| block_expr::sequence(first, last)));
+                }
+                if string {
+                    return Err("expected Rust string range".into());
+                }
                 args.eat(",");
                 let (save, index) = self.save("<slice index>", index);
                 init.push(save);
