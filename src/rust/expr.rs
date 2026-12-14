@@ -101,7 +101,7 @@ pub(super) fn precedence(s: &str) -> u8 {
         "+" | "-" => 8,
         "*" | "/" | "%" => 9,
         "as" => 10,
-        "." | "[" | "?" => 12,
+        "." | "[" | "?" | "(" => 12,
         _ => 0,
     }
 }
@@ -814,6 +814,9 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.core_memory_call(item, None, c.group("(")?, depth);
                 }
+                if c.peek() != "(" {
+                    return self.function_item(loc, &path);
+                }
                 self.direct_call(loc, &path, None, c.group("(")?, depth)
             }
         }
@@ -830,6 +833,10 @@ impl<'a> Parser<'_, 'a> {
         while precedence(c.peek()) >= min {
             nesting += 1;
             check_depth(nesting)?;
+            if c.peek() == "(" {
+                x = self.call_pointer(x, c.group("(")?, nesting)?;
+                continue;
+            }
             if c.peek() == "[" {
                 let (value, slice) = self.subscript(x, c.group("[")?, nesting)?;
                 if borrowing && slice && precedence(c.peek()) < min {

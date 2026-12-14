@@ -4,6 +4,7 @@
 
 mod asm;
 mod block_expr;
+mod callback;
 mod cfg;
 pub(crate) mod character;
 mod closure;
@@ -159,6 +160,9 @@ impl<'s> Tokens<'_, 's> {
     }
 
     fn ty(&mut self, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
+        if matches!(self.peek(), "fn" | "unsafe" | "extern") {
+            return self.callback_type(prog, names, module);
+        }
         let borrow = self.eat("&");
         let ptr = self.eat("*");
         if borrow && ptr {
