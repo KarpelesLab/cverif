@@ -5946,6 +5946,33 @@ fn before_check(f: &str, text: &str) -> String {
     out.join("\n") + "\n"
 }
 
+/// The source splits on the sign. The binary masks off negative values
+/// and divides by an unsigned constant before its sibling call (#138).
+#[test]
+fn rounded_argument_of_a_sibling_call() {
+    let cc = &GCC_M4;
+    if !have(cc) {
+        return;
+    }
+    let src = corpus("callback_round.c");
+    for k in 0..=1 {
+        let flags = [
+            "-Os",
+            "-fstack-protector-all",
+            "-g",
+            "-DLOWERED",
+            &format!("-DMUTANT={k}"),
+        ];
+        let r = check(&build(cc, &src, &flags), &src);
+        let status = &func(&r, "relay").status;
+        if k == 0 {
+            assert_eq!(*status, Status::Proved, "{}", describe(&r));
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{}", describe(&r));
+        }
+    }
+}
+
 /// cverif issue #138: GCC makes the stack protector's check before a sibling call that ends
 /// the function (`b memset` in Trezor's touch_deinit, `bx r3` in ui_progress): the function's
 /// frame is released there, and the callee runs after the function's exit point.  Where a

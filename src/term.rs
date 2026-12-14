@@ -1460,7 +1460,7 @@ impl Terms {
     /// zero-extensions and the top bits of a value (`y[lo..]` is floor(y / 2^lo) when the bits
     /// above it are zero).  The flag says whether a division node was found, as opposed to a
     /// shift alone.
-    fn as_quotient(&self, t: T, depth: u32) -> Option<(T, u128, bool)> {
+    pub(crate) fn as_quotient(&self, t: T, depth: u32) -> Option<(T, u128, bool)> {
         if depth > 8 {
             return None;
         }

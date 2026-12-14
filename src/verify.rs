@@ -2053,6 +2053,33 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
 /// Most questions `Ctx::prove_eq_by_cases` asks for one comparison.
 const CASES_BUDGET: usize = 2048;
 
+/// GCC can divide a clamped signed value with an unsigned shift and
+/// divide (#138). The shift can be part of the divisor. Compare the
+/// original dividends, requiring the path to establish nonnegativity and
+/// the same positive divisor. Otherwise keep the ordinary equality check.
+fn same_nonnegative_quotient(ctx: &mut Ctx, c: T, b: T) -> bool {
+    let crate::term::Node::SDiv(x, k) = *ctx.tm.node(c) else {
+        return false;
+    };
+    let Some(d) = ctx.tm.as_const(k) else { return false };
+    let w = ctx.tm.width(x);
+    if d == 0 || d >> (w - 1) != 0 || ctx.tm.width(b) != w {
+        return false;
+    }
+    let Some((y, divisor, _)) = ctx.tm.as_quotient(b, 0) else {
+        return false;
+    };
+    if divisor != u128::from(d) || ctx.tm.width(y) != w {
+        return false;
+    }
+    let zero = ctx.tm.konst(w, 0);
+    let neg = ctx.tm.slt(x, zero);
+    let nonnegative = ctx.tm.not(neg);
+    let same = ctx.tm.eq(x, y);
+    let valid = ctx.tm.and(nonnegative, same);
+    ctx.check(valid).is_ok()
+}
+
 /// Before comparing two divisions bit by bit, try proving the one differing
 /// read equal. The replacement must make the terms identical, the reads must
 /// be the same size in the same memory, and this path must prove their
@@ -2140,7 +2167,7 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     if ctx.merge && !float && ctx.prove_eq_by_cases(c, b, &mut budget, true) {
         return Ok(());
     }
-    if !float && same_quotient_inputs(ctx, c, b) {
+    if !float && (same_nonnegative_quotient(ctx, c, b) || same_quotient_inputs(ctx, c, b)) {
         return Ok(());
     }
     match ctx.check(e) {
