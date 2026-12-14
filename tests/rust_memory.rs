@@ -3011,3 +3011,46 @@ fn zip_copy_checks_names_and_hygiene() {
     let p = cverif::rust::parse_text("zip-alias.rs", &alias).unwrap();
     assert!(p.funcs.iter().all(|f| f.name.as_ref() != "__builtin_rust.zip_copy"));
 }
+
+/// rust-lld keeps the compiler_builtins wrapper as a local function. Its
+/// branch target has a Rust name. A proof must still depend on the actual
+/// entry reached and follow its jump into the implementation.
+#[test]
+fn rust_local_memcpy_wrapper_requires_its_body() {
+    let src = "#[no_mangle] pub fn copy(dst: &mut [u8], src: &[u8]) {
+        if dst.len() == src.len() { dst.copy_from_slice(src); }
+    }";
+    let prog = cverif::rust::parse_text("copy.rs", src).unwrap();
+    let check = |store: u16, extra: &str| {
+        let code = [
+            0x4299, 0xd102, // cmp r1,r3 / bne return
+            0x4611, 0x461a, // mov r1,r2 / mov r2,r3
+            0xe000, 0x4770, // b __aeabi_memcpy / bx lr
+            0xe7ff, // __aeabi_memcpy: b body
+            0x2a00, 0xd005, // cmp r2,#0 / beq done
+            0x780b, store, // ldrb r3,[r1] / strb r3,[r0]
+            0x3101, 0x3001, 0x3a01, 0xd1f9, // advance, decrement, repeat
+            0x4770, 0x4770, // bx lr
+        ];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let symbols = format!("1000 T copy\n100c t __aeabi_memcpy\n100e t body\n{extra}");
+        let image = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+        assert!(!image.func("__aeabi_memcpy").unwrap().global);
+        let mut opts = Options::default();
+        opts.only.push("copy".into());
+        verify(&prog, &image, &opts)
+    };
+    let r = check(0x7003, "");
+    for name in ["copy", "__aeabi_memcpy"] {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        if name == "copy" {
+            assert!(f.modulo.iter().any(|(n, s)| n == "__aeabi_memcpy" && s == "PROVED"));
+        }
+    }
+    // The body stores the remaining count instead of the source byte.
+    for bad in [check(0x7002, ""), check(0x7003, "1020 t __aeabi_memcpy\n")] {
+        let f = bad.funcs.iter().find(|f| f.name == "copy").unwrap();
+        assert_ne!(f.status, Status::Proved, "{f:?}");
+    }
+}

@@ -1172,6 +1172,23 @@ fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: Stri
     if event.is_some_and(|ev| ev.name == target) {
         return target;
     }
+    // rust-lld can localize the ABI wrapper itself. Keep that entry
+    // as the dependency when the code actually calls it and the name
+    // identifies one address. Its contract must be proved through the
+    // jump into compiler_builtins, just as for a global memory routine.
+    if job.prog.rust.contains_key(&job.fid)
+        && let Some(stub) = job.image.func_at(at)
+        && !stub.global
+        && RUST_COPIES.contains(&stub.name.as_str())
+        && library_code(job.image, job.env, &stub.name)
+        && !job
+            .image
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymKind::Func && s.name == stub.name && s.addr != at)
+    {
+        return stub.name.clone();
+    }
     let mut own = (job.image.symbols.iter())
         .filter(|s| s.kind == SymKind::Func && s.global && s.addr & !1 == at && s.name != target);
     let known = |n: &str| crate::library::spec(n).is_some() || n.starts_with("__aeabi_");
