@@ -15087,7 +15087,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     if let Some(spec) = &opts.ct_spec {
         ct_hooks::ct_library_requests(&mut report, spec);
     }
-    ct_hooks::ct_callees(&mut report);
+    ct_hooks::ct_callees(prog, image, &env, opts, &mut report);
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))

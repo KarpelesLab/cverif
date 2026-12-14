@@ -308,10 +308,18 @@ CT-VIOLATION h_lookup                  14 bytes     1 paths       0 ms  the addr
 CT-VIOLATION leak_calls_lookup         12 bytes     1 paths       0 ms  gives secrets to h_lookup, which is not constant time for the secrets its callers give it: the address of a 1-byte load depends on secrets at 0x10020 <h_lookup+0x6> (source ct_callees.c:45): 0x10265 with secret i = 0x1; 0x10264 with secret i = 0x0
 ```
 
-The JSON entry of such a helper names its callers (`"checked_for"` in `"constant_time"`).  A
-helper called from several places is checked once, for everything its callers give it together
-(the union): one that leaks only for a secret one caller gives it makes every caller that gives
-it secrets a violation, a false alarm for the others but never a wrong proof.
+The JSON entry of such a helper names its callers (`"checked_for"` in `"constant_time"`).
+The helper's verdict covers the union of the secrets its callers give it. This can
+produce false alarms when only one caller supplies a particular secret.
+
+For example, a wiping helper may receive a secret-dependent pointer in one call
+and a public pointer to secret bytes in another. If the combined check fails,
+cverif can check the helper separately for the callers that always pass public
+argument values. The separate check still covers those callers' secret bytes
+and registers. It applies to helpers with a single body that leave no new secrets
+in memory and depend only on checked library routines. The caller's timing note
+records the separate check. The helper keeps its combined verdict, as do callers
+that may pass a secret argument value.
 
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;

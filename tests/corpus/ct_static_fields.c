@@ -190,3 +190,28 @@ void read_alias(const byte *key, const byte *p)
     prepare_wrapper(&record, key);
     observed[*p & 7] = 1;
 }
+
+/* A public pointer can still deliver secret bytes. A check with public
+ * argument values must keep those bytes secret. */
+NI void inspect(const byte *p)
+{
+    observed[*p & 7] = 1;
+}
+
+void pass_address(const byte *key)
+{
+    inspect(scratch + (*key & 7));
+}
+
+void pass_bytes(const byte *key)
+{
+    inspect(key);
+}
+
+void mixed(byte *key, unsigned choose)
+{
+    if (choose)
+        clear(scratch + (*key & 7), 16);
+    else
+        clear(key, 16);
+}

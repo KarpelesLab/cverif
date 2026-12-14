@@ -1066,12 +1066,149 @@ pub(super) fn ct_library_requests(report: &mut Report, spec: &crate::ct::Spec) {
     }
 }
 
+/// A helper can see a secret pointer in one call, and a public pointer
+/// to secret bytes in another (#74). If the combined check fails, try
+/// one more check for all calls with public argument values. Keep the
+/// combined verdict for the helper itself and for every other caller.
+///
+/// Only a complete proof can discharge the narrower obligation. It must
+/// cover the union of these callers' memory and register secrets without
+/// relying on caller facts, match the effects those callers used, and
+/// require no new assumptions. There is no need to repeat the fixed point
+/// for a leaf with no new effects. Its only dependencies may be library
+/// routines, whose verdicts are already available.
+fn public_argument_checks(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    report: &mut Report,
+) -> HashMap<String, (String, Option<String>)> {
+    let mut checks = HashMap::new();
+    let Some(spec) = &opts.ct_spec else { return checks };
+    let mut public = HashMap::new();
+    let mut secret = HashSet::new();
+    for (name, need) in report
+        .funcs
+        .iter()
+        .filter_map(|f| f.constant_time.as_ref())
+        .flat_map(|c| &c.needs)
+    {
+        if need.marks.iter().any(|m| m.value) {
+            secret.insert(name.clone());
+        } else if let Some(mut d) = crate::ct::add_need(public.get_mut(name), need) {
+            d.facts = None;
+            public.insert(name.clone(), d);
+        }
+    }
+    for i in 0..report.funcs.len() {
+        let f = &report.funcs[i];
+        let Some(c) = &f.constant_time else { continue };
+        let name = &f.name;
+        if !matches!(f.status, Status::CtViolation(_))
+            || !secret.contains(name)
+            || !c.needs.is_empty()
+            || c.dirty
+            || !c.fixed_stores.is_empty()
+            || !c.dirty_params.is_empty()
+        {
+            continue;
+        }
+        let Some(need) = public.get(name) else { continue };
+        let Some(fid) = body_of(prog, env, name) else { continue };
+        // No alternate body or source reading for which this proof
+        // would also have to be made.
+        if env.clones.contains_key(&fid)
+            || env.copies.values().any(|&x| x == fid)
+            || report.funcs.iter().filter(|g| g.name == *name).count() != 1
+            || prog.not_sure.iter().any(|(x, _)| *x == fid)
+            || prog
+                .readings
+                .iter()
+                .any(|r| r.funcs.iter().any(|(n, ..)| **n == **name) || r.callers.iter().any(|c| *c.name == **name))
+        {
+            continue;
+        }
+        let spec = spec.with_callees(&HashMap::from([(name.clone(), need.clone())]));
+        let with = Options {
+            ct_spec: Some(std::sync::Arc::new(spec)),
+            ..opts.clone()
+        };
+        let leaf = verify_function(prog, image, env, fid, &with).report;
+        if let Some(claim) = leaf_claim(&leaf, f, c, report) {
+            checks.insert(name.clone(), (claim.to_string(), None));
+        }
+        let f = &mut report.funcs[i];
+        f.millis += leaf.millis;
+        f.sat_calls += leaf.sat_calls;
+        f.conflicts += leaf.conflicts;
+        f.work += leaf.work;
+        f.cert.add(&leaf.cert);
+    }
+    checks
+}
+
+/// Check every dependency of the separate proof. A call to a library
+/// routine requires both its functional contract (including alignment)
+/// and, if given secrets, its timing check. A violation in either the
+/// helper or a callee leaves the original violation in force.
+fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Report) -> Option<&'static str> {
+    let check = leaf.constant_time.as_ref()?;
+    if leaf.status != Status::Proved
+        || check.claim != "proved"
+        || leaf.addr != original.addr
+        || !check.needs.is_empty()
+        || check.dirty
+        || !check.dirty_params.is_empty()
+        || !check.fixed_stores.is_empty()
+        || check.written != c.written
+        || (c.public_return && !check.public_return)
+        || check.fatal.iter().any(|n| !c.fatal.contains(n))
+        || check.assumed_public.iter().any(|n| !c.assumed_public.contains(n))
+        || leaf.given.is_some()
+        || leaf.library_pending.is_some()
+        || leaf.assumes.iter().any(|a| !original.assumes.contains(a))
+        || (leaf.no_snan && !original.no_snan)
+    {
+        return None;
+    }
+    let routine = |n: &str| {
+        let mut matches = report.funcs.iter().filter(|r| r.name == n);
+        let r = matches.next()?;
+        (matches.next().is_none() && r.library.is_some()).then_some(r)
+    };
+    let mut claim = "proved";
+    for (n, _) in &leaf.modulo {
+        let r = routine(n)?;
+        let align = leaf.call_align.iter().find(|p| p.0 == *n).map_or(1, |p| p.1);
+        if r.status != Status::Proved || r.given_align > align {
+            claim = "inconclusive";
+        }
+    }
+    for (n, _) in &check.rests_on {
+        let r = routine(n)?;
+        let timing = r.constant_time.as_ref()?;
+        if !timing.rests_on.is_empty() || !c.rests_on.iter().any(|p| p.0 == *n) {
+            return None;
+        }
+        match timing.claim {
+            "violation" => return None,
+            "proved" => {}
+            "bounded" if claim == "proved" => claim = "bounded",
+            "bounded" => {}
+            _ => claim = "inconclusive",
+        }
+    }
+    Some(claim)
+}
+
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
 /// time makes the caller a violation; one that is only bounded or not established makes the
 /// caller's claim (and its verdict, where it was PROVED) as weak; a callee that is marked but
 /// not verified here (code outside the image) is named on the claim.  Repeated until nothing
 /// changes, so that a chain of callees passes its verdict to the first caller.
-pub(super) fn ct_callees(report: &mut Report) {
+pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Options, report: &mut Report) {
+    let public = public_argument_checks(prog, image, env, opts, report);
     // (Several copies of a function, `f @ 0x...`: the weakest verdict counts.)
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
@@ -1145,10 +1282,20 @@ pub(super) fn ct_callees(report: &mut Report) {
             if matches!(f.status, Status::Mismatch(_)) {
                 continue;
             }
+            let result = |name: &str| {
+                if let Some(check) = public.get(name)
+                    && o.needs
+                        .iter()
+                        .any(|(n, d)| n == name && d.marks.iter().all(|m| !m.value))
+                {
+                    return Some(check);
+                }
+                verdict.get(name)
+            };
             // (Every callee given secrets that is not constant time is reported, the first
             // one the verdict's where the function's own code has no violation.)
             let bad_callees: Vec<(String, String)> = (o.rests_on.iter())
-                .filter_map(|(name, _)| match verdict.get(name.as_str()) {
+                .filter_map(|(name, _)| match result(name) {
                     Some((_, Some(why))) => Some((name.clone(), why.clone())),
                     _ => None,
                 })
@@ -1164,7 +1311,7 @@ pub(super) fn ct_callees(report: &mut Report) {
             let mut weakest = 0u8;
             let mut open = Vec::new();
             for (name, state) in &mut o.rests_on {
-                match verdict.get(name.as_str()) {
+                match result(name) {
                     Some((_, Some(why))) => {
                         let what = if o.needs.iter().any(|n| n.0 == *name) {
                             "which is not constant time for the secrets its callers give it"
@@ -1212,6 +1359,15 @@ pub(super) fn ct_callees(report: &mut Report) {
         }
         if !changed {
             break;
+        }
+    }
+    for f in &mut report.funcs {
+        let Some(c) = &mut f.constant_time else { continue };
+        for (name, d) in &c.needs {
+            if public.contains_key(name) && d.marks.iter().all(|m| !m.value) {
+                c.note
+                    .push_str(&format!(", {name} checked separately for public argument values"));
+            }
         }
     }
 }

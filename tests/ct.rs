@@ -2450,6 +2450,58 @@ fn static_stores_across_calls() {
     }
 }
 
+/// A caller that passes a secret pointer to a shared wrapper must not
+/// invalidate another caller's proof when the pointer and the length
+/// are public there. A secret pointer on any path still counts. So
+/// do secret bytes reached through a public pointer.
+#[test]
+fn public_pointer_at_shared_wrapper() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        let mut opts = options();
+        for name in [
+            "run_static",
+            "clear",
+            "secret_pointer",
+            "pass_address",
+            "pass_bytes",
+            "mixed",
+        ] {
+            opts.ct.funcs.push((name.into(), vec!["*0".into()]));
+        }
+        let r = check_source(&obj, &src, "cortex-m4", &[], &[], opts);
+        for name in ["run_static", "finish"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        let finish = func(&r, "finish").constant_time.as_ref().unwrap();
+        assert!(finish.note.contains("clear checked separately"));
+        assert_eq!(finish.rests_on, [("clear".to_string(), "proved".to_string())]);
+        assert!(finish.callee_violations.is_empty());
+        for name in [
+            "clear",
+            "secret_pointer",
+            "mixed",
+            "init",
+            "inspect",
+            "pass_address",
+            "pass_bytes",
+        ] {
+            let status = &func(&r, name).status;
+            assert!(
+                matches!(status, Status::CtViolation(_)),
+                "{} {name}: {status:?}",
+                cc.name
+            );
+        }
+    }
+}
+
 /// A caller that stores a secret into a global at a fixed address (`buf[40] = len`) gives its
 /// callee secrets in memory only at that word: the callee reads every other global as public
 /// (`name` on the UI language `lang`, `next` on `buf[44]`), to any depth (`mid_ok`), as for a
