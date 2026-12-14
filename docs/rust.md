@@ -447,8 +447,12 @@ requirements.
   `a.iter().filter(|&&x| x != 0).copied().sum::<u32>()` sums the nonzero
   words. Forward traversal also supports `take_while`, `skip_while`,
   `map_while` and applying `take` or `skip` after a callback. An exhausted
-  `take` prevents any earlier callback from running again. Combining
-  these callbacks with `zip` or `enumerate` is unsupported.
+  `take` prevents any earlier callback from running again.
+  A `for` loop can apply `enumerate` after those callbacks. A filter
+  discards items before numbering, while a later `skip` preserves the
+  numbers of the remaining items. Reversing an enumerated, mapped
+  sequence preserves its indices when the item count is known.
+  Callbacks on pairs and mixing callbacks with `zip` are unsupported.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

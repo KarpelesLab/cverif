@@ -1129,6 +1129,18 @@ fn thumb_iterator_consumers() {
             ("take_after_filter", "x < 106", "x <= 106"),
             ("skip_after_filter", "x != 107", "x != 108"),
             ("map_skip_take", "n << 9", "n << 10"),
+            ("filtered_indices", "v != 111", "v != 110"),
+            (
+                "mapped_indices",
+                "rotate_left(13)).enumerate().rev()",
+                "rotate_left(13)).rev().enumerate()",
+            ),
+            ("limited_indices", "checked_sub(112)", "checked_sub(111)"),
+            (
+                "reversed_indices",
+                "x ^ 113).rev().enumerate()",
+                "x ^ 113).enumerate().rev()",
+            ),
             ("matching_word", "word > 76", "word >= 76"),
             ("matching_back", "word < 79", "word <= 79"),
             ("first_valid", "word.checked_sub(83)", "word.checked_sub(84)"),
@@ -1393,4 +1405,40 @@ fn limiting_callbacks_do_not_pull_extra_items() {
     assert_eq!(raw(&take, &[3, 0x20, 0x70, 0x47]), Status::Proved);
     let rev = "#[no_mangle] fn f(a:&[u32;4])->usize { a.iter().map(|&v| v).take(2).rev().count() }";
     assert!(matches!(raw(rev, &[2, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
+}
+
+#[test]
+fn enumerate_counts_accepted_items_at_its_position_in_the_chain() {
+    let src = r#"
+        #[no_mangle] fn f()->usize {
+            let mut calls = 0usize;
+            let mut n = 0usize;
+            for (i, &v) in [2usize, 7, 8, 3, 4, 6].iter()
+                .filter(|&&x| { calls += 1; x != 7 })
+                .enumerate().skip(1).take(3)
+            {
+                if v == 3 { continue; }
+                n += i * v;
+            }
+            n + calls
+        }
+    "#;
+    // Entries (1,8), (2,3), (3,4) reach the body. The predicate has
+    // already run five times when the outer take stops polling.
+    let code = &[25, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let reordered = src.replace(".enumerate().skip(1)", ".skip(1).enumerate()");
+    assert!(matches!(raw(&reordered, code), Status::Mismatch(_)));
+    assert_eq!(raw(&reordered, &[13, 0x20, 0x70, 0x47]), Status::Proved);
+    let empty = src.replace("take(3)", "take(0)");
+    assert_eq!(raw(&empty, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    for invalid in [
+        src.replace(".enumerate()", ".enumerate().enumerate()"),
+        src.replace(".enumerate()", ".enumerate().rev()"),
+        src.replace(".enumerate()", ".enumerate().copied()"),
+        src.replace("(i, &v)", "(&i, &v)"),
+        format!("trait T {{ fn enumerate(self); }} {src}"),
+    ] {
+        assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
 }

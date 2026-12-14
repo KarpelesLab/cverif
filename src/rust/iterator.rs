@@ -78,9 +78,11 @@ enum Item {
     Slice(groups::Kind, Expr),
 }
 
-// Both adapters fix their mapping before a subsequent skip, take or rev.
+// Fix the mapping at the adapter, before a subsequent skip, take or rev.
+// When a filter can discard items, use a counter at that point instead.
 enum Pair<'a> {
     Enumerate(Span),
+    Counted(Expr),
     Zip(Span, Box<Collection<'a>>),
 }
 
@@ -117,26 +119,27 @@ impl<'a> Collection<'a> {
         depth: usize,
     ) -> Result<(Option<Expr>, Expr)> {
         let pos = self.span.position(step);
-        match (&self.pair, first) {
-            (None, None) if !self.stages.is_empty() => {
-                let item = self.element(parser, pos, false)?;
-                let item = parser.apply_transforms(self.stages, item, body, depth)?;
-                Ok((None, if last { parser.copy_item(item, false)? } else { item }))
-            }
-            (None, None) => Ok((None, self.element(parser, pos, last)?)),
-            (Some(Pair::Enumerate(before)), Some(false)) => {
-                let ordinal = before.ordinal(pos.clone());
-                Ok((Some(ordinal), self.element(parser, pos, last)?))
-            }
+        let ordinal = match (&self.pair, first) {
+            (None, None) => None,
+            (Some(Pair::Enumerate(before)), Some(false)) => Some(before.ordinal(pos.clone())),
+            (Some(Pair::Counted(index)), Some(false)) => Some(index.clone()),
             (Some(Pair::Zip(before, right)), Some(first)) => {
                 let other = right.span.position(before.ordinal(pos.clone()));
-                Ok((
+                return Ok((
                     Some(self.element(parser, pos, first)?),
                     right.element(parser, other, last)?,
-                ))
+                ));
             }
-            _ => Err("loop binding does not match Rust iterator items".into()),
-        }
+            _ => return Err("loop binding does not match Rust iterator items".into()),
+        };
+        let item = if self.stages.is_empty() {
+            self.element(parser, pos, last)?
+        } else {
+            let item = self.element(parser, pos, false)?;
+            let item = parser.apply_transforms(self.stages, item, body, depth)?;
+            if last { parser.copy_item(item, false)? } else { item }
+        };
+        Ok((ordinal, item))
     }
 }
 
@@ -385,10 +388,10 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
-        let stages = if pair.is_none() {
-            self.transforms(&mut suffix, setup, &mut span)?
+        let (stages, pair) = if pair.is_none() {
+            self.transforms(&mut suffix, setup, &mut span, allow_pair)?
         } else {
-            Vec::new()
+            (Vec::new(), pair)
         };
         Ok((
             Collection {

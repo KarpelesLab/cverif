@@ -280,3 +280,39 @@ pub fn map_skip_take(a: &[u32; 4]) -> u32 {
     let result = a.iter().map(|&x| { n += 1; x }).skip(1).take(2).fold(0u32, |acc, v| acc ^ v);
     result ^ (n << 9)
 }
+
+#[unsafe(no_mangle)]
+pub fn filtered_indices(a: &[u32; 3]) -> u32 {
+    let mut n = 0u32;
+    for (i, &word) in a.iter().filter(|&&v| v != 111).enumerate() {
+        n += word ^ (i as u32);
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub fn mapped_indices(a: &[u32; 3]) -> u32 {
+    let mut n = 0u32;
+    for (i, word) in a.iter().map(|&x| x.rotate_left(13)).enumerate().rev() {
+        n = n.rotate_left(4) ^ word ^ (i as u32);
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub fn limited_indices(a: &[u32; 3]) -> u32 {
+    let mut n = 0u32;
+    for (i, word) in a.iter().filter_map(|&x| x.checked_sub(112)).enumerate().take(2) {
+        n = word + (i as u32);
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub fn reversed_indices(a: &[u32; 3]) -> u32 {
+    let mut n = 0u32;
+    for (i, word) in a.iter().copied().map(|x| x ^ 113).rev().enumerate() {
+        n = n.rotate_left(3) ^ (word + (i as u32));
+    }
+    n
+}

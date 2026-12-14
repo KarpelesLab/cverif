@@ -11,6 +11,7 @@ pub(super) enum Transform<'a> {
     Copy(bool),
     Skip(Expr),
     Take(Expr),
+    Advance(Expr),
 }
 
 pub(super) enum Predicate {
@@ -33,6 +34,7 @@ impl Transform<'_> {
             self,
             Self::Skip(_)
                 | Self::Take(_)
+                | Self::Advance(_)
                 | Self::MapWhile(_)
                 | Self::Predicate(Predicate::TakeWhile | Predicate::SkipWhile(_), _)
         )
@@ -45,8 +47,10 @@ impl<'a> Parser<'_, 'a> {
         suffix: &mut Cursor<'a>,
         setup: &mut Vec<Stmt>,
         span: &mut Span,
-    ) -> Result<Vec<Transform<'a>>> {
+        allow_pair: bool,
+    ) -> Result<(Vec<Transform<'a>>, Option<Pair<'a>>)> {
         let mut stages = Vec::new();
+        let mut pair = None;
         while let [dot, name, ..] = suffix.t {
             if dot.text != "."
                 || !matches!(
@@ -56,6 +60,7 @@ impl<'a> Parser<'_, 'a> {
                         | "filter_map"
                         | "inspect"
                         | "rev"
+                        | "enumerate"
                         | "copied"
                         | "cloned"
                         | "map_while"
@@ -74,7 +79,30 @@ impl<'a> Parser<'_, 'a> {
             let name = suffix.ident()?;
             self.check_memory_method(name)?;
             let mut args = suffix.group("(")?;
+            if pair.is_some() && !matches!(name, "rev" | "take" | "skip") {
+                return Err("unsupported iterator callback on a pair".into());
+            }
             let stage = match name {
+                "enumerate" => {
+                    args.done()?;
+                    if !allow_pair {
+                        return Err("expected a pair binding for enumerate".into());
+                    }
+                    if !stages.iter().any(Transform::filters) {
+                        pair = Some(Pair::Enumerate(span.clone()));
+                        continue;
+                    }
+                    // Increment after the predicates but before any subsequent
+                    // skip or continue. The loop sees this item's zero-based index.
+                    let loc = args.loc();
+                    let n = self.iter_binding(setup, "<accepted count>", expr(loc, UINT, EK::Const(0)));
+                    pair = Some(Pair::Counted(offset(
+                        n.clone(),
+                        BinOp::Sub,
+                        expr(loc, UINT, EK::Const(1)),
+                    )));
+                    Transform::Advance(n)
+                }
                 "map" => Transform::Map(self.callback(args, setup)?),
                 "filter_map" => Transform::FilterMap(self.callback(args, setup)?),
                 "map_while" => Transform::MapWhile(self.callback(args, setup)?),
@@ -117,7 +145,7 @@ impl<'a> Parser<'_, 'a> {
             };
             stages.push(stage);
         }
-        Ok(stages)
+        Ok((stages, pair))
     }
 
     pub(super) fn copy_item(&mut self, item: Expr, cloned: bool) -> Result<Expr> {
@@ -205,6 +233,10 @@ impl<'a> Parser<'_, 'a> {
                 }
                 Transform::Copy(cloned) => item = self.copy_item(item, cloned)?,
                 Transform::Take(n) => body.push(decrement(&n)),
+                Transform::Advance(n) => {
+                    let next = offset(n.clone(), BinOp::Add, expr(loc, UINT, EK::Const(1)));
+                    body.push(stmt(SK::Expr(assign(&n, next))));
+                }
                 Transform::Skip(n) => {
                     let skip = self.binary("!=", n.clone(), expr(loc, UINT, EK::Const(0)))?;
                     let next = stmt(SK::Block(vec![decrement(&n), stmt(SK::Continue)]));
