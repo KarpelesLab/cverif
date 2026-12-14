@@ -89,7 +89,7 @@ pub(super) fn optional(
     let prelude = c.peek() == "Option"
         && c.t[1].text == "<"
         && !names.may_be_pattern(module, "Option")
-        && !names.option_shadows.contains(&modules::join(module, "Option"));
+        && !names.prelude_shadows.contains(&modules::join(module, "Option"));
     let path = methods::qualified(&mut scan, names, module).ok()?;
     if !prelude && names.core_path(&path) != Some("option::Option") {
         return None;

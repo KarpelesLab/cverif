@@ -236,7 +236,7 @@ impl<'a> Parser<'_, 'a> {
                 return Err("expected multiple Rust tuple fields".into());
             }
             types::tuple_type(self.prog, parts)
-        } else if c.peek() == "Result" && self.option_prelude("Result") {
+        } else if c.peek() == "Result" && self.unshadowed_prelude("Result") {
             tagged::signature_type(c, self.prog, &self.names, self.module, false)
         } else {
             c.ty(self.prog, &self.names, self.module)

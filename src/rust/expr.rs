@@ -1132,7 +1132,7 @@ impl<'a> Parser<'_, 'a> {
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
                 }
-                if c.peek() != "::" && matches!(name, "Ok" | "Err") && self.option_prelude(name) {
+                if c.peek() != "::" && matches!(name, "Ok" | "Err") && self.unshadowed_prelude(name) {
                     let mut args = c.group("(")?;
                     let value = Box::new(self.parse_expr(&mut args, 1, depth + 1)?);
                     args.eat(",");
@@ -1147,7 +1147,7 @@ impl<'a> Parser<'_, 'a> {
                         },
                     ));
                 }
-                if c.peek() != "::" && matches!(name, "Some" | "None") && self.option_prelude(name) {
+                if c.peek() != "::" && matches!(name, "Some" | "None") && self.unshadowed_prelude(name) {
                     return self.option_constructor(name, loc, c, depth);
                 }
                 let mut name = name.to_owned();
@@ -1196,7 +1196,7 @@ impl<'a> Parser<'_, 'a> {
                                 return self.cmp_item(item, c, depth);
                             }
                             if !self.functions.contains_key(&path)
-                                && let Some(item) = self.names.core_memory_path(&path)
+                                && let Some(item) = self.memory_path(&name, &path)
                             {
                                 return self.core_memory_call(item, c, depth);
                             }
@@ -1268,7 +1268,7 @@ impl<'a> Parser<'_, 'a> {
                     return self.cmp_item(item, c, depth);
                 }
                 if !self.functions.contains_key(&path)
-                    && let Some(item) = self.names.core_memory_path(&path)
+                    && let Some(item) = self.memory_path(&name, &path)
                 {
                     return self.core_memory_call(item, c, depth);
                 }

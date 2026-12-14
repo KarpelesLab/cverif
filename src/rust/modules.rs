@@ -56,7 +56,7 @@ pub(super) struct Names {
     pub method_candidates: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
-    pub option_shadows: HashSet<String>,
+    pub prelude_shadows: HashSet<String>,
     pub core_shadowed: bool,
     std_shadowed: bool,
     anonymous_imports: HashSet<String>,
@@ -105,7 +105,64 @@ fn absolute(module: &str, path: &str) -> Result<String> {
     Ok(result)
 }
 
+impl super::Parser<'_, '_> {
+    pub(super) fn unshadowed_prelude(&self, name: &str) -> bool {
+        !self.names.prelude_shadows.contains(&join(self.module, name))
+            && !self.names.may_be_pattern(self.module, name)
+            && !self
+                .scope
+                .iter()
+                .any(|&id| super::macros::spelling(&self.locals[id as usize].name) == name)
+    }
+}
+
 impl Names {
+    /// The token stream includes item macro expansions. Record potential
+    /// shadows even on unsupported generic types and extern declarations.
+    fn note_prelude_shadows(&mut self, module: &str, head: Cursor<'_>, body: Option<Cursor<'_>>) {
+        let mut note = |src: Cursor<'_>| {
+            for pair in src.t.windows(2) {
+                let raw = pair[1].text;
+                let name = raw.strip_prefix("r#").unwrap_or(raw);
+                if matches!(
+                    name,
+                    "Some"
+                        | "None"
+                        | "Option"
+                        | "Ok"
+                        | "Err"
+                        | "Result"
+                        | "size_of"
+                        | "align_of"
+                        | "size_of_val"
+                        | "align_of_val"
+                ) && matches!(
+                    pair[0].text,
+                    "fn" | "type"
+                        | "enum"
+                        | "union"
+                        | "struct"
+                        | "trait"
+                        | "mod"
+                        | "const"
+                        | "static"
+                        | "mut"
+                        | "as"
+                        | "crate"
+                ) {
+                    self.prelude_shadows.insert(join(module, name));
+                }
+            }
+        };
+        note(head);
+        if head.t.iter().any(|t| t.text == "extern")
+            && !head.t.iter().any(|t| t.text == "fn")
+            && let Some(body) = body
+        {
+            note(body);
+        }
+    }
+
     pub(super) fn attach(&mut self, opts: &super::Options, libraries: &Libraries) -> Result<()> {
         for (name, path) in &opts.dependencies {
             if primitive_name(name) {
@@ -126,6 +183,7 @@ impl Names {
         body: Option<Cursor<'_>>,
     ) -> Result<()> {
         self.globs.note(module, visible, head, body);
+        self.note_prelude_shadows(module, head, body);
         // no_std crates can import core as std. Any other local binding
         // of std might supply a type named str instead of a module.
         if head
@@ -289,11 +347,6 @@ impl Names {
             "cmp::min" | "cmp::max" | "cmp::Ord::min" | "cmp::Ord::max" | "cmp::Ord::clamp"
         )
         .then_some(item)
-    }
-
-    pub(super) fn core_memory_path<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let item = self.core_path(path)?;
-        (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::")).then_some(item)
     }
 
     /// Keep the check for possible trait imports except for known items

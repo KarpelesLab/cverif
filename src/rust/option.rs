@@ -6,42 +6,6 @@ use super::*;
 
 const OPTION: &str = "<Rust Option>";
 
-/// The token stream includes item macro expansions. Record potential
-/// shadows even on unsupported generic types and extern declarations.
-pub(super) fn note_declarations(names: &mut Names, module: &str, head: Cursor<'_>, body: Option<Cursor<'_>>) {
-    let mut note = |src: Cursor<'_>| {
-        for pair in src.t.windows(2) {
-            let raw = pair[1].text;
-            let name = raw.strip_prefix("r#").unwrap_or(raw);
-            if matches!(name, "Some" | "None" | "Option" | "Ok" | "Err" | "Result")
-                && matches!(
-                    pair[0].text,
-                    "fn" | "type"
-                        | "enum"
-                        | "union"
-                        | "struct"
-                        | "trait"
-                        | "mod"
-                        | "const"
-                        | "static"
-                        | "mut"
-                        | "as"
-                        | "crate"
-                )
-            {
-                names.option_shadows.insert(modules::join(module, name));
-            }
-        }
-    };
-    note(head);
-    if head.t.iter().any(|t| t.text == "extern")
-        && !head.t.iter().any(|t| t.text == "fn")
-        && let Some(body) = body
-    {
-        note(body);
-    }
-}
-
 /// Options usually use private logical records. A NonZero payload
 /// instead uses a single scalar with zero encoding None.
 pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
@@ -76,17 +40,8 @@ fn then(first: Expr, second: Expr) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn option_prelude(&self, name: &str) -> bool {
-        !self.names.option_shadows.contains(&modules::join(self.module, name))
-            && !self.names.may_be_pattern(self.module, name)
-            && !self
-                .scope
-                .iter()
-                .any(|&id| macros::spelling(&self.locals[id as usize].name) == name)
-    }
-
     pub(super) fn option_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
-        if !self.option_prelude("Option") {
+        if !self.unshadowed_prelude("Option") {
             return Err("ambiguous Rust Option type".into());
         }
         if let Some(ty) = nonzero::optional(c, self.prog, &self.names, self.module, 0) {
@@ -383,7 +338,7 @@ impl Pattern<'_> {
 impl<'a> Parser<'_, 'a> {
     fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
         let name = c.next()?;
-        if name != "_" && !self.option_prelude(name) {
+        if name != "_" && !self.unshadowed_prelude(name) {
             return Err(format!("ambiguous Option variant '{name}'"));
         }
         match name {

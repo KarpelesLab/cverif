@@ -682,6 +682,11 @@ fn core_memory_paths_and_aliases() {
             "object_layout",
             "bytes_in_slice",
             "element_alignment",
+            "layout_prelude",
+            "explicit_slice",
+            "explicit_string",
+            "fixed_view",
+            "layout_once",
             "offset_constant",
             "offset_nested",
             "offset_borrow",
@@ -699,6 +704,11 @@ fn core_memory_paths_and_aliases() {
             .replace("x ^ 0x12", "x ^ 0x13")
             .replace("a[i]", "a[i] ^ 1")
             .replace("a[0] = v", "a[0] = !v")
+            .replace("size_of::<()>()", "size_of::<u16>()")
+            .replace("size_of_val::<[u32]>", "align_of_val::<[u32]>")
+            .replace("size_of_val::<str>", "align_of_val::<str>")
+            .replace("size_of_val::<[u16]>", "align_of_val::<[u16]>")
+            .replace("n.wrapping_add(1)", "n.wrapping_add(2)")
             .replace("0.1.word", "0.1.byte")
             .replace("Header, 1.byte", "Header, 1.word")
             .replace("Pair, word", "Pair, byte")
@@ -711,6 +721,11 @@ fn core_memory_paths_and_aliases() {
             "via_alias",
             "via_slice",
             "via_mut_slice",
+            "layout_prelude",
+            "explicit_slice",
+            "explicit_string",
+            "fixed_view",
+            "layout_once",
             "offset_constant",
             "offset_nested",
             "offset_borrow",
@@ -791,6 +806,36 @@ fn offsets_require_known_fields_and_unshadowed_paths() {
         assert!(matches!(raw(&src, code), Status::Mismatch(_)), "{src}");
         let failed = src.replace("(Pair,b)=>", "(Pair,a)=>");
         assert!(matches!(raw(&failed, code), Status::Unsupported(_)), "{failed}");
+    }
+}
+
+#[test]
+fn prelude_layout_names_and_explicit_value_types() {
+    let code = &[4, 0x20, 0x70, 0x47];
+    let f = "#[no_mangle] fn f()->usize {size_of::<u32>()}";
+    assert_eq!(raw(f, code), Status::Proved);
+    assert_eq!(raw(&format!("mod m {{ {f} }}"), code), Status::Proved);
+    let local = format!("fn size_of<T>() -> usize {{9}} {f}");
+    assert_eq!(raw(&local, &[9, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&local, code), Status::Mismatch(_)));
+    for prefix in [
+        "use other::size_of;",
+        "use other::layout as size_of;",
+        "struct size_of;",
+        "type size_of = u32;",
+        "extern \"C\" {fn size_of();}",
+    ] {
+        let src = format!("{prefix} {f}");
+        assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{src}");
+    }
+    assert_eq!(raw(&f.replace("u32", "()"), &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    assert_eq!(
+        raw(&f.replace("size_of::<u32>", "align_of::<()>"), &[1, 0x20, 0x70, 0x47]),
+        Status::Proved
+    );
+    for arg in ["u32", "[u16]", "[u32;2]", "str"] {
+        let src = format!("#[no_mangle] fn f(a:&[u32])->usize {{ core::mem::align_of_val::<{arg}>(a) }}");
+        assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{src}");
     }
 }
 

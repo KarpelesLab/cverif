@@ -12,6 +12,21 @@ fn sequence<const N: usize>(steps: [Expr; N], mut result: Expr) -> Expr {
 }
 
 impl Parser<'_, '_> {
+    pub(super) fn memory_path<'a>(&self, spelling: &str, path: &'a str) -> Option<&'a str> {
+        if let Some(item) = self.names.core_path(path) {
+            return (item.starts_with("ptr::") || item.starts_with("slice::") || item.starts_with("mem::"))
+                .then_some(item);
+        }
+        let item = match spelling {
+            "size_of" => "mem::size_of",
+            "align_of" => "mem::align_of",
+            "size_of_val" => "mem::size_of_val",
+            "align_of_val" => "mem::align_of_val",
+            _ => return None,
+        };
+        self.unshadowed_prelude(spelling).then_some(item)
+    }
+
     pub(super) fn pointer_cast(&self, from: TypeId, to: TypeId) -> bool {
         let ptr = |ty| matches!(self.prog.types.get(ty as usize), Some(Type::Ptr(_)));
         (ptr(to) && !memory::is_ref(self.prog, to) && (integer(from) || ptr(from)))
@@ -234,7 +249,10 @@ impl<'a> Parser<'_, 'a> {
         if memory::slice_elem(self.prog, ty).is_some() || types::is_tuple(self.prog, ty) {
             return Err("unspecified Rust aggregate layout".into());
         }
-        let n = if align {
+        let n = if ty == VOID {
+            // The Rust unit type has size zero and alignment one.
+            u32::from(align)
+        } else if align {
             self.prog.align_of(ty)
         } else {
             self.prog.size_of(ty).ok_or("unknown Rust object size")?
@@ -270,16 +288,20 @@ impl<'a> Parser<'_, 'a> {
         if matches!(path, "mem::transmute" | "mem::transmute_copy") {
             return self.transmute_call(c, path == "mem::transmute_copy", depth);
         }
-        let expected = if c.peek() == "<" {
-            Some(c.type_argument(self.prog, &self.names, self.module)?)
-        } else {
-            None
-        };
+        let layout = matches!(path, "mem::size_of" | "mem::align_of");
+        let of_value = matches!(path, "mem::size_of_val" | "mem::align_of_val");
+        let expected = c.type_argument(self.prog, &self.names, self.module, of_value)?;
         let mut args = c.group("(")?;
-        if matches!(path, "mem::size_of" | "mem::align_of") {
+        if layout {
             args.done()?;
             let ty = expected.ok_or("expected an explicit Rust type for layout query")?;
             return self.layout_value(args.loc(), ty, path == "mem::align_of");
+        }
+        if of_value {
+            let value = self.value_at(&mut args, expected, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            return self.layout_of_val(value, path == "mem::align_of_val");
         }
         if matches!(path, "ptr::null" | "ptr::null_mut") {
             args.done()?;
@@ -302,11 +324,6 @@ impl<'a> Parser<'_, 'a> {
                 .filter(|&t| self.prog.is_arith(t))
                 .ok_or("expected a scalar pointer target")?;
             return Ok(cast(self.resolve(ptr, UINT)?, self.prog.ptr_to(ty)));
-        }
-        if matches!(path, "mem::size_of_val" | "mem::align_of_val") {
-            args.eat(",");
-            args.done()?;
-            return self.layout_of_val(ptr, path == "mem::align_of_val");
         }
         let elem = self
             .prog

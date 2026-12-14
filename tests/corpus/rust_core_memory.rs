@@ -130,3 +130,32 @@ pub fn offset_borrow(a: &[u8; 12]) -> u8 {
     const INDEX: usize = field!(Pair, word);
     a[INDEX]
 }
+
+#[unsafe(no_mangle)]
+pub fn layout_prelude() -> usize {
+    size_of::<Pair>() + align_of::<Pair>() + size_of::<()>() + align_of::<()>()
+}
+
+#[unsafe(no_mangle)]
+pub fn explicit_slice(a: &[u32]) -> usize {
+    size_of_val::<[u32]>(a) ^ align_of_val::<_>(a)
+}
+
+#[unsafe(no_mangle)]
+pub fn explicit_string(a: &str) -> usize {
+    core::mem::size_of_val::<str>(a)
+}
+
+#[unsafe(no_mangle)]
+pub fn fixed_view(a: &[u16; 5]) -> usize {
+    core::mem::size_of_val::<[u16]>(a)
+}
+
+#[unsafe(no_mangle)]
+pub fn layout_once(mut n: u32) -> u32 {
+    let alignment = align_of_val::<u32>({
+        n = n.wrapping_add(1);
+        &n
+    });
+    n ^ alignment as u32
+}

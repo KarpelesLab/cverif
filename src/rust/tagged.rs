@@ -196,7 +196,7 @@ pub(super) fn signature_type(
             return Ok(ty);
         }
         let name = c.ident()?;
-        if names.may_be_pattern(module, name) || names.option_shadows.contains(&modules::join(module, name)) {
+        if names.may_be_pattern(module, name) || names.prelude_shadows.contains(&modules::join(module, name)) {
             return Err(format!("expected an unshadowed native Rust {name}"));
         }
         c.expect("<")?;

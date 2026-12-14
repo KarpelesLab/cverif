@@ -243,6 +243,12 @@ impl<'s> Tokens<'_, 's> {
             return self.callback_type(prog, names, module);
         }
         let borrow = self.eat("&");
+        self.ty_with_borrow(prog, names, module, borrow)
+    }
+
+    // The T in size_of_val::<T> is the type behind an implicit reference.
+    // Parsing it as &T also permits dynamically sized [U] and str.
+    fn ty_with_borrow(&mut self, prog: &mut Program, names: &Names, module: &str, borrow: bool) -> Result<TypeId> {
         let ptr = self.eat("*");
         if borrow && ptr {
             return Err("borrow of a raw pointer".into());
@@ -305,15 +311,34 @@ impl<'s> Tokens<'_, 's> {
         }
     }
 
-    /// A single explicit type argument, including nested NonZero words.
-    fn type_argument(&mut self, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
-        self.expect("<")?;
+    /// A single optional type argument, including nested NonZero words.
+    /// For a layout query on &T, return the reference type expected at
+    /// the call site, unless T is omitted or explicitly inferred with _.
+    fn type_argument(
+        &mut self,
+        prog: &mut Program,
+        names: &Names,
+        module: &str,
+        borrow: bool,
+    ) -> Result<Option<TypeId>> {
+        if !self.eat("<") {
+            return Ok(None);
+        }
         if let Some(ty) =
             nonzero::optional(self, prog, names, module, 1).or_else(|| nonzero::word(self, names, module, 1))
         {
-            return Ok(ty);
+            return Ok(Some(if borrow { memory::reference(prog, ty) } else { ty }));
         }
-        let ty = self.ty(prog, names, module)?;
+        let ty = if borrow && self.eat("_") {
+            None
+        } else if borrow {
+            Some(self.ty_with_borrow(prog, names, module, true)?)
+        } else if self.peek() == "(" {
+            self.group("(")?.done()?;
+            Some(VOID)
+        } else {
+            Some(self.ty(prog, names, module)?)
+        };
         self.eat(",");
         self.expect(">")?;
         Ok(ty)
@@ -796,7 +821,6 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             continue;
         }
         let (mut head, body) = src.item()?;
-        option::note_declarations(&mut krate.names, module, head, body);
         if head.peek() == "extern"
             && head.t.get(1).is_some_and(|t| t.text == "crate")
             && (export.unsupported.is_some() || export.symbol.is_some())

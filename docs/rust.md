@@ -778,7 +778,10 @@ requirements.
 - Operations resolved through `core::ptr`, `core::slice` and `core::mem`
   assume those paths refer to the standard core library. These include
   constructing slices from raw parts, copies, swaps and replacements.
-  Size and alignment queries require known layouts.
+  Size and alignment queries require known layouts. The verifier
+  recognizes the unshadowed prelude names `size_of`, `align_of`,
+  `size_of_val` and `align_of_val`, including the unit type `()` in
+  type queries and explicit slice or `str` types in value queries.
   `core::mem::offset_of!` supports fields of `#[repr(C)]` and
   `#[repr(transparent)]` structs. Field paths may include nested
   named and tuple struct fields such as `header.1.word`.
