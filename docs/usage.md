@@ -449,10 +449,12 @@ nets on top. With `--timeout` and no `--only`, the preliminary checks for
 compiler-generated clones share the remaining time with the main queue. Each
 check gets one share, with one share reserved per batch of functions that can
 run in parallel. A clone whose preliminary check runs out of time gets another
-attempt in the main queue. Workers start linked library
-routines with reference implementations first, shortest code first, so callers can
-use those proofs even if the deadline cuts the run short. A caller that passes
-secrets can still require a separate timing check.
+attempt in the main queue. Workers start linked runtime routines first, in
+order of increasing code size. This includes helpers checked against a contract,
+such as 64-bit division. With constant-time marks, workers also run the separate
+timing checks that callers may need for memory and absolute-value routines.
+Only the checks requested by the marks and actual dependencies enter the report.
+Callers can then use those proofs even if the deadline cuts the run short.
 For application functions under `--timeout`, one started while n functions
 (itself included) are still to start, on j threads, gets at most j/n of the time left
 (what it leaves unused goes to the functions after it), so a few slow functions cannot
