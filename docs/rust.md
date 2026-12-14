@@ -235,13 +235,13 @@ access, `sym` and `clobber_abi` remain unsupported.
   when inference cannot determine both arguments. Type aliases preserve
   the distinction between `usize` and `u32` for symbol lookup. Lifetime
   parameters do not affect the machine calling convention.
-- Generic structs can use concrete primitive type arguments, for example
-  `Counter<u32>`. The front end specializes inherent methods and concrete
-  local trait implementations for the owners named in the source. A
-  constructor can use `Counter::<u32>(x)` or take its type from an
-  annotation or a direct call's parameter. V0 symbols identify the owner
-  and its arguments, as in `app::Counter<usize>::read`. Method calls on an
-  unconstrained type parameter and const-generic structs remain unsupported.
+- Generic structs can use primitive types and `usize` lengths, for example
+  `Counter<u32>` and `Buffer<u8, 16>`. The front end specializes inherent
+  methods and local trait implementations for the owners named in the
+  source. A constructor can use `Counter::<u32>(x)` or take its type from
+  an annotation or a direct call's parameter. V0 symbols identify the
+  owner and its arguments, as in `app::Counter<usize>::read`. Calls that
+  require resolving a method on a type parameter remain unsupported.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.

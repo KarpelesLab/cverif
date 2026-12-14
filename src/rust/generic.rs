@@ -28,11 +28,11 @@ pub(super) struct Param<'a> {
     pub constant: Option<&'a str>,
 }
 
-#[derive(Clone)]
-struct Argument {
-    text: String,
-    ty: TypeId,
-    value: Option<u64>,
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Argument {
+    pub text: String,
+    pub ty: TypeId,
+    pub value: Option<u64>,
 }
 
 struct Instance {
@@ -234,26 +234,36 @@ impl<'a> Templates<'a> {
 
 impl Template<'_> {
     fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
-        let mut names = root.clone();
+        let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
+        let mut names = bind(root, &self.module, bindings)?;
         names.current_impl = None;
-        for (param, arg) in self.params.iter().zip(args) {
-            let path = modules::join(&self.module, param.name);
-            if names.is_imported(&path) || names.const_names.contains(&path) || names.types.named.contains_key(&path) {
-                return Err(format!("ambiguous Rust generic binding '{}'", param.name));
-            }
-            if let Some(n) = arg.value {
-                names.const_names.insert(path.clone());
-                names.constants.insert(path, (arg.ty, n));
-            } else {
-                names.primitive_names.insert(path.clone(), arg.text.clone());
-                names.types.named.insert(path, arg.ty);
-            }
-        }
         Ok(names)
     }
 }
 
-fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
+pub(super) fn bind<'a>(
+    root: &Names,
+    module: &str,
+    bindings: impl Iterator<Item = (&'a str, &'a Argument)>,
+) -> Result<Names> {
+    let mut names = root.clone();
+    for (param, arg) in bindings {
+        let path = modules::join(module, param);
+        if names.is_imported(&path) || names.const_names.contains(&path) || names.types.named.contains_key(&path) {
+            return Err(format!("ambiguous Rust generic binding '{param}'"));
+        }
+        if let Some(n) = arg.value {
+            names.const_names.insert(path.clone());
+            names.constants.insert(path, (arg.ty, n));
+        } else {
+            names.primitive_names.insert(path.clone(), arg.text.clone());
+            names.types.named.insert(path, arg.ty);
+        }
+    }
+    Ok(names)
+}
+
+pub(super) fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
     let text = if primitive(spelling) == Some(ty) {
         spelling
     } else {
@@ -282,7 +292,7 @@ fn inferred_type(ty: TypeId, spelling: &str) -> Result<Argument> {
     })
 }
 
-fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
+pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
     let text = match (ty, n) {
         ("bool", 0) => "false".into(),
         ("bool", 1) => "true".into(),

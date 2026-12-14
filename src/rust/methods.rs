@@ -152,9 +152,10 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<()> {
                     // A method on a type parameter may select a trait
                     // instead of the concrete type's inherent method.
                     // Keep the declaration to prevent a competing fallback.
-                    if item
-                        .body
-                        .is_some_and(|body| body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "("))
+                    if bindings.iter().any(|(_, arg)| arg.value.is_none())
+                        && item
+                            .body
+                            .is_some_and(|body| body.t.windows(3).any(|t| t[0].text == "." && t[2].text == "("))
                     {
                         item.export.unsupported = Some("method lookup in a generic Rust impl".into());
                     }

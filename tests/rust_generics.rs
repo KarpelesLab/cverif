@@ -189,6 +189,23 @@ fn rustc_v0_instantiations_and_changed_source() {
         }
         #[unsafe(no_mangle)] pub extern "C" fn size(x:&Words<usize>)->usize { x.read() }
         #[unsafe(no_mangle)] pub extern "C" fn typed(y:u32)->u32 { Words::<u32>::identity(y) }
+
+        #[repr(C)] pub struct Buffer<const N:usize> { pub bytes:[u8;N] }
+        impl<const WIDTH:usize> Buffer<WIDTH> {
+            #[inline(never)] pub fn last(&self)->u32 { self.bytes[WIDTH - 1] as u32 }
+        }
+        #[repr(C)] pub struct Array<T,const N:usize>(pub [T;N]);
+        impl<T:Copy,const M:usize> Array<T,M> {
+            #[inline(never)] pub fn first(&self)->T { self.0[0] }
+        }
+        pub const LEN:usize = 4;
+        #[unsafe(no_mangle)] pub extern "C" fn last4(x:&Buffer<LEN>)->u32 { x.last() }
+        #[unsafe(no_mangle)] pub extern "C" fn last8(x:&Buffer<8>)->u32 { x.last() }
+        #[unsafe(no_mangle)] pub extern "C" fn head(x:&Array<u32,2>)->u32 { x.first() }
+        #[unsafe(no_mangle)] pub extern "C" fn local(x:u32)->u32 {
+            let data:Buffer<4> = Buffer { bytes: [0,1,2,x as u8] };
+            data.last()
+        }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-generics");
     fs::create_dir_all(&dir).unwrap();
@@ -238,6 +255,13 @@ fn rustc_v0_instantiations_and_changed_source() {
         "wide",
         "size",
         "typed",
+        "last4",
+        "last8",
+        "head",
+        "local",
+        "basic::Buffer<4usize>::last",
+        "basic::Buffer<8usize>::last",
+        "basic::Array<u32,2usize>::first",
         "basic::lib::Pair<u32>::read",
         "basic::lib::Pair<usize>::read",
         "basic::lib::Pair<u32>::identity",
@@ -258,11 +282,17 @@ fn rustc_v0_instantiations_and_changed_source() {
     fs::write(
         &path,
         src.replace("wrapping_add(K)", "wrapping_sub(K)")
-            .replace("{ self.n }", "{ self.spare }"),
+            .replace("{ self.n }", "{ self.spare }")
+            .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
     )
     .unwrap();
     let stdout = run(1);
-    for owner in ["Pair<usize>::read", "Pair<u32>::read"] {
+    for owner in [
+        "Pair<usize>::read",
+        "Pair<u32>::read",
+        "Buffer<4usize>::last",
+        "Buffer<8usize>::last",
+    ] {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(owner)),
             "{owner}: {stdout}"
@@ -375,4 +405,26 @@ fn annotations_and_parameters_determine_an_omitted_record_argument() {
     assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
     let unknown = src.replace("let first: Item<usize>", "let first");
     assert!(matches!(run(&unknown), Status::Unsupported(_)));
+}
+
+#[test]
+fn fixed_record_arrays_use_the_declared_length_and_count() {
+    let src = r#"
+        #[repr(C)] struct Bytes<const N: usize> { tag:u32, data:[u8;N] }
+        impl<const LEN: usize> Bytes<LEN> {
+            fn value(&self) -> u32 { self.data[LEN-1] as u32 + self.data.len() as u32 }
+        }
+        #[no_mangle] pub extern "C" fn f(b:&Bytes<0x4usize>)->u32 { b.value() }
+    "#;
+    // ldrb r0, [r0, #7]; adds r0, #4; bx lr
+    let code = &[0xc0, 0x79, 4, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let changed = src.replace("0x4usize", "8");
+    assert!(matches!(check(&changed, code), Status::Mismatch(_)));
+    for bad in ["0", "UNKNOWN", "0x1_0000_0000"] {
+        let source = src.replace("0x4usize", bad);
+        assert!(matches!(check(&source, code), Status::Unsupported(_)), "{source}");
+    }
+    let out_of_bounds = src.replace("data[LEN-1]", "data[LEN]");
+    assert!(matches!(check(&out_of_bounds, code), Status::Unsupported(_)));
 }

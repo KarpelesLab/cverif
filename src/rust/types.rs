@@ -9,7 +9,7 @@ pub(super) struct Types {
     pub variants: HashMap<String, variant::Variant>,
     pub variant_count: HashMap<TypeId, usize>,
     pub named: HashMap<String, TypeId>,
-    pub instances: HashMap<String, Vec<(Vec<String>, TypeId)>>,
+    pub instances: HashMap<String, Vec<(Vec<generic::Argument>, TypeId)>>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
     // must never be exposed to code outside that function.
@@ -98,7 +98,10 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
             n.to_owned()
         };
         let ty = src.ty(prog, names, &decl.module)?;
-        if !prog.is_scalar(ty) && !names.types.is_struct(ty) {
+        if !prog.is_scalar(ty)
+            && !names.types.is_struct(ty)
+            && !memory::fixed(prog, ty).is_some_and(|(_, n)| n > 0 && n <= memory::MAX_ELEMENTS)
+        {
             return Err("unsupported Rust struct field".into());
         }
         names.types.require_layout(ty)?;
@@ -348,8 +351,8 @@ impl<'a> Parser<'_, 'a> {
                 src.ident()?;
                 src.expect(":")?;
             }
-            let v = self.parse_expr(&mut src, 1, depth + 1)?;
-            items.push((field.offset, self.resolve(v, field.ty)?));
+            let v = self.value_at(&mut src, Some(field.ty), depth + 1)?;
+            items.push((field.offset, v));
             if !src.eat(",") {
                 src.done()?;
             }

@@ -4,47 +4,36 @@
 //! inherent methods despite occupying the same number of bytes.
 
 use super::*;
+use generic::{Argument, Param};
 use std::collections::HashSet;
 
-pub(super) type Bindings<'a> = Vec<(&'a str, String)>;
+pub(super) type Bindings<'a> = Vec<(&'a str, Argument)>;
 
 pub(super) fn bind(names: &Names, module: &str, bindings: &Bindings<'_>) -> Result<Names> {
-    let mut scoped = names.clone();
-    for (param, arg) in bindings {
-        let path = modules::join(module, param);
-        if scoped.is_imported(&path) || scoped.const_names.contains(&path) || scoped.types.named.contains_key(&path) {
-            return Err(format!("ambiguous Rust type parameter '{param}'"));
-        }
-        scoped.primitive_names.insert(path.clone(), arg.clone());
-        scoped
-            .types
-            .named
-            .insert(path, primitive(arg).ok_or("expected primitive Rust argument")?);
-    }
-    Ok(scoped)
+    generic::bind(names, module, bindings.iter().map(|(param, arg)| (*param, arg)))
 }
 
-pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<&'a str>> {
-    generic::parameters(src)?
-        .into_iter()
-        .map(|p| {
-            if p.constant.is_none() {
-                Ok(p.name)
-            } else {
-                Err("const parameter on a generic record".into())
-            }
-        })
-        .collect()
+pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
+    let params = generic::parameters(src)?;
+    if params.iter().any(|p| !matches!(p.constant, None | Some("usize"))) {
+        return Err("expected a usize const parameter on a Rust record".into());
+    }
+    Ok(params)
 }
 
 fn arguments(src: &mut Tokens<'_, '_>) -> Result<Vec<String>> {
     let mut args = Vec::new();
     src.expect("<")?;
     while !src.eat(">") {
-        let mut arg = src.ident()?.to_owned();
-        while src.eat("::") {
-            arg = modules::join(&arg, src.ident()?);
-        }
+        let arg = if src.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
+            src.next()?.to_owned()
+        } else {
+            let mut arg = src.ident()?.to_owned();
+            while src.eat("::") {
+                arg = modules::join(&arg, src.ident()?);
+            }
+            arg
+        };
         args.push(arg);
         if !src.eat(",") {
             src.expect(">")?;
@@ -54,19 +43,38 @@ fn arguments(src: &mut Tokens<'_, '_>) -> Result<Vec<String>> {
     Ok(args)
 }
 
-fn concrete(names: &Names, module: &str, arguments: &[String]) -> Option<Vec<String>> {
-    arguments
-        .iter()
-        .map(|a| names.primitive_name(module, a).map(str::to_owned))
-        .collect()
+fn concrete(names: &Names, module: &str, arg: &str, length: bool) -> Option<Argument> {
+    if length {
+        let tokens = lex::lex(arg).ok()?;
+        let mut src = cfg::cursor(&tokens);
+        let n = memory::length(&mut src, names, module).ok()?;
+        src.done().ok()?;
+        generic::constant_arg("usize", n.into()).ok()
+    } else {
+        let name = names.primitive_name(module, arg)?;
+        generic::inferred_type(primitive(name)?, name).ok()
+    }
 }
 
-pub(super) fn path(base: &str, args: &[String]) -> String {
-    format!("{base}<{}>", args.join(","))
+fn path(base: &str, args: &[Argument]) -> String {
+    let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
+    format!("{base}<{display}>")
 }
 
 pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &str, base: &str) -> Result<String> {
-    let args = concrete(names, module, &arguments(src)?).ok_or("expected primitive Rust type arguments")?;
+    let args = arguments(src)?;
+    let Some((example, _)) = names.types.instances.get(base).and_then(|v| v.first()) else {
+        return Err(format!("unknown generic Rust record '{base}'"));
+    };
+    if args.len() != example.len() {
+        return Err("wrong number of Rust record arguments".into());
+    }
+    let args = args
+        .iter()
+        .zip(example)
+        .map(|(a, shape)| concrete(names, module, a, shape.value.is_some()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("expected primitive or usize const arguments")?;
     Ok(path(base, &args))
 }
 
@@ -74,16 +82,21 @@ pub(super) struct Request<'d, 'a> {
     pub decl: &'d Decl<'a>,
     pub base: String,
     pub head: Cursor<'a>,
-    params: Vec<&'a str>,
+    params: Vec<Param<'a>>,
     module: &'d str,
     args: Vec<String>,
 }
 
 impl Request<'_, '_> {
-    pub fn resolve(&self, names: &Names) -> Option<(String, Vec<String>, Names)> {
-        let args = concrete(names, self.module, &self.args)?;
-        let bindings = self.params.iter().copied().zip(args.iter().cloned()).collect();
-        let scoped = bind(names, &self.decl.module, &bindings).ok()?;
+    pub fn resolve(&self, names: &Names) -> Option<(String, Vec<Argument>, Names)> {
+        let args = self
+            .params
+            .iter()
+            .zip(&self.args)
+            .map(|(p, a)| concrete(names, self.module, a, p.constant.is_some()))
+            .collect::<Option<Vec<_>>>()?;
+        let bindings = self.params.iter().zip(&args).map(|(p, a)| (p.name, a));
+        let scoped = generic::bind(names, &self.decl.module, bindings).ok()?;
         Some((path(&self.base, &args), args, scoped))
     }
 }
@@ -102,6 +115,9 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
         if let Ok(params) = parameters(&mut head)
             && !params.is_empty()
         {
+            if let Some(i) = head.t.iter().position(|t| t.text == "where") {
+                head.t = &head.t[..i];
+            }
             records.insert(base, (d, head, params));
         }
     }
@@ -159,7 +175,7 @@ pub(super) fn owners<'a>(
     mut head: Cursor<'a>,
     names: &Names,
     module: &str,
-    params: Option<&[&'a str]>,
+    params: Option<&[Param<'a>]>,
 ) -> Result<Vec<(TypeId, Bindings<'a>)>> {
     let Some(params) = params else {
         let owner = head.scalar_type(names, module)?;
@@ -180,20 +196,24 @@ pub(super) fn owners<'a>(
         head.done()?;
     }
     let mut owners = Vec::new();
-    for (concrete, ty) in names.types.instances.get(&base).into_iter().flatten() {
+    for (owner_args, ty) in names.types.instances.get(&base).into_iter().flatten() {
         let mut bindings = Bindings::new();
-        if args.len() != concrete.len() {
+        if args.len() != owner_args.len() {
             continue;
         }
-        let matched = args.iter().zip(concrete).all(|(arg, actual)| {
-            if let Some(&name) = params.iter().find(|&&p| p == arg) {
+        let matched = args.iter().zip(owner_args).all(|(arg, actual)| {
+            if let Some(param) = params.iter().find(|p| p.name == arg) {
+                if param.constant.is_some() != actual.value.is_some() {
+                    return false;
+                }
+                let name = param.name;
                 if let Some((_, prior)) = bindings.iter().find(|(key, _)| *key == name) {
                     return prior == actual;
                 }
                 bindings.push((name, actual.clone()));
                 true
             } else {
-                names.primitive_name(module, arg) == Some(actual)
+                concrete(names, module, arg, actual.value.is_some()).as_ref() == Some(actual)
             }
         });
         if matched && bindings.len() == params.len() {
