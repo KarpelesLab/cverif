@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20](https://github.com/KarpelesLab/cverif/compare/v0.1.19...v0.1.20) - 2026-12-14
+
+### Fixed
+
+- *(ct)* retain checked pointer spans across unrelated unread bodies ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* propagate bounded writes through marked pointer wrappers ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* preserve public fields beside fixed and nested secret stores ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* check reachable locals across followed sibling calls ([#110](https://github.com/KarpelesLab/cverif/pull/110))
+- *(verify)* keep indirect calls modular on the final retry ([#138](https://github.com/KarpelesLab/cverif/pull/138))
+- *(verify)* share the run deadline with preliminary clone trials ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(c)* honor the extent of a distinct implicit guard object ([#110](https://github.com/KarpelesLab/cverif/pull/110))
+- *(verify)* prove clamped signed and unsigned quotients equal ([#138](https://github.com/KarpelesLab/cverif/pull/138))
+- *(verify)* match completed returns before a loop cut ([#138](https://github.com/KarpelesLab/cverif/pull/138))
+- *(c)* retain record types for whole structure assignments ([#137](https://github.com/KarpelesLab/cverif/pull/137))
+
 ## [0.1.19](https://github.com/KarpelesLab/cverif/compare/v0.1.18...v0.1.19) - 2026-12-14
 
 ### Fixed
