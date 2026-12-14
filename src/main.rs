@@ -208,7 +208,9 @@ OPTIONS:
                            prefix maps the build recorded), else the name given to cverif
     --cargo-messages <FILE> Rust crate roots, features, build-script flags and profiles from
                            cargo build --message-format=json
-    --cargo-crate <NAME>   Use only the named crate from --cargo-messages
+    --cargo-metadata <FILE> Resolve library dependencies and renames from a matching
+                           cargo metadata --format-version=1 file
+    --cargo-crate <NAME>   Select this crate and its resolved library dependencies
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --rust-overflow-checks Require overflow checks for standalone Rust files
@@ -355,6 +357,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     };
     let mut mmio_given = false;
     let mut messages = None;
+    let mut metadata: Option<String> = None;
     let mut cargo_crate = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -575,6 +578,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
                 messages = Some(it.next().ok_or("--cargo-messages needs a file")?);
             }
+            "--cargo-metadata" => {
+                if metadata.is_some() {
+                    return Err("expected one --cargo-metadata file".into());
+                }
+                metadata = Some(it.next().ok_or("--cargo-metadata needs a file")?);
+            }
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
@@ -646,13 +655,20 @@ fn parse_args() -> Result<Option<Args>, String> {
             return Err("Cargo sets the crate name. Select a crate with --cargo-crate".into());
         }
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-        a.copts.rust_targets = cverif::rust::project::parse(&text, &a.copts.rust, cargo_crate.as_deref())
-            .map_err(|e| format!("{path}: {e}"))?;
+        let graph = metadata
+            .as_ref()
+            .map(|file| std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}")))
+            .transpose()?;
+        a.copts.rust_targets =
+            cverif::rust::project::parse_with_metadata(&text, graph.as_deref(), &a.copts.rust, cargo_crate.as_deref())
+                .map_err(|e| format!("{path}: {e}"))?;
         for target in &a.copts.rust_targets {
             if !pos.contains(&target.path) {
                 pos.push(target.path.clone());
             }
         }
+    } else if metadata.is_some() {
+        return Err("--cargo-metadata requires --cargo-messages".into());
     } else if cargo_crate.is_some() {
         return Err("--cargo-crate requires --cargo-messages".into());
     }
@@ -968,6 +984,12 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             format!("Cargo {name}"),
             format!("{} with cfg [{flags}], overflow-checks={checks}", target.path.display()),
         ));
+        for (dependency, path) in target.dependencies() {
+            report.source_assumptions.push((
+                format!("Cargo {name} dependency {dependency}"),
+                path.display().to_string(),
+            ));
+        }
     }
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)

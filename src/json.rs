@@ -4,6 +4,7 @@ pub(crate) enum Json {
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
     Bool(bool),
+    Null,
     Other,
 }
 
@@ -96,6 +97,7 @@ impl Reader<'_> {
                 Ok(match &self.b[start..self.p] {
                     b"true" => Json::Bool(true),
                     b"false" => Json::Bool(false),
+                    b"null" => Json::Null,
                     _ => Json::Other,
                 })
             }

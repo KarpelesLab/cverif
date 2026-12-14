@@ -67,9 +67,31 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
         inputs.insert(path.clone(), result);
     }
     let mut paths = paths.to_vec();
+    let ranks: HashMap<_, _> = opts
+        .rust_targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (&t.path, i))
+        .collect();
     if !nested.is_empty() {
-        paths
-            .retain(|path| !inputs.contains_key(path) || !path.canonicalize().is_ok_and(|file| nested.contains(&file)));
+        paths.retain(|path| {
+            ranks.contains_key(path)
+                || !inputs.contains_key(path)
+                || !path.canonicalize().is_ok_and(|file| nested.contains(&file))
+        });
+    }
+    if !ranks.is_empty() {
+        // A library must be declared before a caller can use its paths.
+        // Sort only Cargo inputs, preserving all other translation units.
+        let mut cargo = paths
+            .iter()
+            .filter(|path| ranks.contains_key(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        cargo.sort_by_key(|path| ranks[path]);
+        for (slot, path) in paths.iter_mut().filter(|p| ranks.contains_key(&**p)).zip(cargo) {
+            *slot = path;
+        }
     }
     (paths, inputs)
 }

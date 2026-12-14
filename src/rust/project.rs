@@ -1,6 +1,7 @@
 //! Cargo's line-delimited JSON build messages give us each crate root,
 //! enabled features, build-script cfgs and the profile actually used.
 //! Reading an existing build record never runs a build script.
+mod graph;
 use super::Options;
 use crate::json::Json;
 use std::collections::BTreeMap;
@@ -14,13 +15,27 @@ pub struct Target {
     pub options: Options,
 }
 
+impl Target {
+    /// External crate names visible to this target and their source roots.
+    pub fn dependencies(&self) -> impl Iterator<Item = (&str, &std::path::Path)> {
+        self.options
+            .dependencies
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+    }
+}
+
 impl Json {
     fn field(&self, key: &str) -> Result<&Self, String> {
+        self.optional(key)?.ok_or_else(|| format!("missing '{key}'"))
+    }
+
+    fn optional(&self, key: &str) -> Result<Option<&Self>, String> {
         let Self::Obj(members) = self else {
             return Err("expected a Cargo JSON object".into());
         };
         let mut matches = members.iter().filter(|(k, _)| k == key);
-        let value = &matches.next().ok_or_else(|| format!("missing '{key}'"))?.1;
+        let value = matches.next().map(|p| &p.1);
         if matches.next().is_some() {
             return Err(format!("ambiguous '{key}'"));
         }
@@ -41,11 +56,16 @@ impl Json {
         }
     }
 
-    fn strings(&self, key: &str) -> Result<Vec<String>, String> {
+    fn array(&self, key: &str) -> Result<&[Self], String> {
         let Self::Arr(a) = self.field(key)? else {
             return Err(format!("expected an array in '{key}'"));
         };
-        a.iter()
+        Ok(a)
+    }
+
+    fn strings(&self, key: &str) -> Result<Vec<String>, String> {
+        self.array(key)?
+            .iter()
             .map(|x| match x {
                 Self::Str(s) => Ok(s.clone()),
                 _ => Err(format!("expected strings in '{key}'")),
@@ -55,10 +75,21 @@ impl Json {
 }
 
 /// Parse output captured with `cargo build --message-format=json`.
-/// An optional crate filter selects a target by its rustc crate name. The
+/// An optional crate filter selects that crate and its libraries. The
 /// whole stream must be from one build. Multiple incompatible readings of
 /// the same source path are rejected.
 pub fn parse(text: &str, base: &Options, only: Option<&str>) -> Result<Vec<Target>, String> {
+    parse_with_metadata(text, None, base, only)
+}
+
+/// Use a matching `cargo metadata --format-version=1` record for the
+/// resolved package graph, including renames and workspace dependencies.
+pub fn parse_with_metadata(
+    text: &str,
+    metadata: Option<&str>,
+    base: &Options,
+    only: Option<&str>,
+) -> Result<Vec<Target>, String> {
     let mut scripts = BTreeMap::new();
     let mut targets = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -87,9 +118,6 @@ pub fn parse(text: &str, base: &Options, only: Option<&str>) -> Result<Vec<Targe
                     continue;
                 }
                 let name = target.string("name")?.replace('-', "_");
-                if only.is_some_and(|k| name != k) {
-                    continue;
-                }
                 let path = PathBuf::from(target.string("src_path")?);
                 if !path.is_absolute() || !path.extension().is_some_and(|s| s == "rs") {
                     return Err(format!("expected an absolute Rust crate root for {name}"));
@@ -107,26 +135,46 @@ pub fn parse(text: &str, base: &Options, only: Option<&str>) -> Result<Vec<Targe
                     }
                 }
                 options.overflow_checks = profile.flag("overflow_checks")?;
-                targets.push((msg.string("package_id")?.to_string(), Target { path, options }));
+                let library =
+                    !profile.flag("test")? && kinds.iter().any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib"));
+                let uses_library = kinds
+                    .iter()
+                    .any(|k| matches!(k.as_str(), "bin" | "example" | "test" | "bench"));
+                let manifest = match msg.optional("manifest_path")? {
+                    None => None,
+                    Some(Json::Str(s)) if std::path::Path::new(s).is_absolute() => Some(PathBuf::from(s)),
+                    _ => return Err("expected an absolute Cargo manifest_path".into()),
+                };
+                targets.push(graph::Artifact {
+                    package: msg.string("package_id")?.to_string(),
+                    manifest,
+                    library,
+                    uses_library,
+                    target: Target { path, options },
+                });
             }
             _ => {}
         }
     }
     let mut out = BTreeMap::new();
-    for (package, mut target) in targets {
-        if let Some(flags) = scripts.get(&package) {
+    for mut artifact in targets {
+        if let Some(flags) = scripts.get(&artifact.package) {
             for flag in flags {
-                target.options.add_cfg(flag)?;
+                artifact.target.options.add_cfg(flag)?;
             }
         }
-        if let Some(other) = out.insert(target.path.clone(), target.clone())
-            && other.options != target.options
-        {
-            return Err(format!("different Cargo configurations for {}", target.path.display()));
+        let path = artifact.target.path.clone();
+        if let Some(other) = out.insert(path.clone(), artifact) {
+            let current = &out[&path];
+            if other.target.options != current.target.options
+                || other.package != current.package
+                || other.manifest != current.manifest
+                || other.library != current.library
+                || other.uses_library != current.uses_library
+            {
+                return Err(format!("different Cargo configurations for {}", path.display()));
+            }
         }
     }
-    if out.is_empty() {
-        return Err("no matching Rust targets in Cargo messages".into());
-    }
-    Ok(out.into_values().collect())
+    graph::resolve(out, metadata, only)
 }

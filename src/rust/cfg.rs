@@ -16,6 +16,7 @@ pub struct Options {
     /// Ordinary integer arithmetic is checked for overflow by the build.
     pub overflow_checks: bool,
     pub(crate) cargo: bool,
+    pub(crate) dependencies: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 impl Options {
