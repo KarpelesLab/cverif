@@ -3748,11 +3748,18 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
         if a == b {
             return true;
         }
-        // Refine only a scalar load against a store of the same class.
-        // Character and aggregate accesses keep their original alias sets.
+        // Compare a scalar load with a store of its class, or with a
+        // whole structure assignment. A copy to *out may replace any
+        // compatible member, but cannot spill into a sibling field (#137).
         let plain = |v: &Access| matches!(p.ty(p.unqual(v.base)), Type::Record(_)) && v.size > 0;
-        let at = (x.store != y.store && rx == ry && !matches!(rx, Class::Char | Class::Other) && plain(x) && plain(y))
-            .then_some(0);
+        let (load, store, stored) = if x.store { (ry, rx, x) } else { (rx, ry, y) };
+        let whole = matches!(p.ty(p.unqual(stored.refty)), Type::Record(r) if !p.records[*r as usize].is_union);
+        let at = (x.store != y.store
+            && (load == store || whole)
+            && !matches!(load, Class::Char | Class::Other)
+            && plain(x)
+            && plain(y))
+        .then_some(0);
         return record_access_may_overlap(p, (a, x), (b, y), at) || record_access_may_overlap(p, (b, y), (a, x), at);
     }
     if rx == Class::Other || ry == Class::Other {
@@ -6809,6 +6816,10 @@ impl<'a> CExec<'a> {
         // An untyped copy gives the destination a new effective type: remember it as a
         // character-typed store, which is compatible with every later load.
         let _ = self.note_access(ctx, (dst, size), (UCHAR, None), UCHAR, true);
+        self.copy_bytes(ctx, dst, src, size);
+    }
+
+    fn copy_bytes(&mut self, ctx: &mut Ctx, dst: T, src: T, size: u32) {
         let mut off = 0;
         let mut chunks = Vec::new();
         // (From a fixed address to one: in words of eight bytes, see `mem_fill`.)
@@ -7880,7 +7891,9 @@ impl<'a> CExec<'a> {
                         self.whole_object_access(ctx, addr, size, lv.ty, Some(addr))?;
                         self.whole_object_access(ctx, v, size, lv.ty, Some(v))?;
                     }
-                    self.copy(ctx, addr, v, size);
+                    // Unlike memcpy, an assignment stores through a typed lvalue.
+                    self.note_lvalue(ctx, lv, addr, true)?;
+                    self.copy_bytes(ctx, addr, v, size);
                     return Ok(addr);
                 }
                 self.unsequenced(ctx, seq0, addr, lv.ty)?;

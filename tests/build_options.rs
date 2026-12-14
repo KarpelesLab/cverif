@@ -849,3 +849,44 @@ float replace(State *out) {
     let r = check_as(off, &src, |_| {}).unwrap().0;
     expect(&r, &["get_state"], false, "strict aliasing disabled");
 }
+
+/// A whole structure assigned through a pointer can replace any suitable
+/// member, but it cannot straddle the final scalar of the enclosing object.
+#[test]
+fn record_assignment_and_sibling_scalar_aliases() {
+    let src = write(
+        "record_copy137.c",
+        r#"
+typedef struct { unsigned first, second, third; } Part;
+typedef struct { Part a, b, c; unsigned count; } Whole;
+unsigned copy(Whole *s, Part *out) {
+    if (s->count) return 1;
+    *out = s->b;
+#ifdef PRELOAD
+    return 0;
+#else
+    return s->count;
+#endif
+}
+unsigned replace(Whole *s, Part *out) {
+    unsigned saved = s->c.first;
+    *out = s->b;
+#ifdef PRELOAD
+    return saved;
+#else
+    return s->c.first;
+#endif
+}
+"#,
+    );
+    let Some(obj) = compile(&src, "copy", &["-g", "-Os", "-DPRELOAD"]) else {
+        return;
+    };
+    let r = check(&obj, &src, None).unwrap();
+    expect(&r, &["copy"], true, "GCC strict aliasing");
+    // out == &s->c must still be possible.
+    expect(&r, &["replace"], false, "overlapping member");
+    let off = with_producers(load(&obj), |p| format!("{p} -fno-strict-aliasing"));
+    let r = check_as(off, &src, |_| {}).unwrap().0;
+    expect(&r, &["copy"], false, "strict aliasing disabled");
+}

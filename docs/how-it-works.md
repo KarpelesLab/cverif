@@ -261,6 +261,9 @@ default, in two tiers:
    non-character class can overlap only where their byte ranges intersect
    at a compatible member's offset. This allows an exact alias at any
    matching member while excluding pointers shifted one field into it.
+   A whole structure assignment through a typed pointer can likewise
+   replace a matching member without changing a sibling scalar field.
+   A byte copy keeps its original, untyped semantics.
    An array, union or unknown offset along the path keeps the type-only
    check. These rules depend on GCC's interpretation of ISO C. In units GCC built
    with strict aliasing, as the unit's own producer (`DW_AT_producer`)
