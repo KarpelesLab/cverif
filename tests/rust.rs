@@ -69,7 +69,10 @@ fn unsupported_constructs_are_local_and_never_proved() {
         "x % y",
         "x / 0",
         "some_macro!(x)",
-        "match x { _ => x }",
+        "match x { i if i < y => i, _ => x }",
+        "match x { _1 => 1, _ => x }",
+        "match x { 1 => x }",
+        "for _ in 0u32..=3 { } x",
         "x.checked_add(y).unwrap()",
         "let z = 0; x + z",
     ] {
@@ -199,6 +202,8 @@ fn rustc_thumb_objects_and_cli() {
             "sign",
             "reverse",
             "abs_delta",
+            "pair",
+            "run_bit",
             "thumb::fold_word",
             "fold_and_add",
         ] {
@@ -267,4 +272,20 @@ fn native_functions_require_an_unambiguous_path() {
         check("00001000 T _RNvCs4_3app3add\n00001004 T _RNvCs6_3app3add\n"),
         [None]
     );
+}
+
+#[test]
+fn range_end_is_evaluated_once() {
+    let src = r#"#[no_mangle] pub extern "C" fn f(mut x:u32)->u32 {
+        let mut end = 4u32;
+        for i in 0..end {
+            end = 0;
+            if i == 2 { continue; }
+            x = x.wrapping_add(i);
+        }
+        x
+    }"#;
+    // 0 + 1 + 3. Reading end again would produce the identity instead.
+    assert_eq!(raw(src, &[4, 0x30, 0x70, 0x47]).funcs[0].status, Status::Proved);
+    assert!(matches!(raw(src, &[0x70, 0x47]).funcs[0].status, Status::Mismatch(_)));
 }

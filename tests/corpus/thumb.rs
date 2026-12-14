@@ -63,3 +63,21 @@ pub fn fold_word(x: u32) -> u32 {
 pub extern "C" fn fold_and_add(x: u32) -> u32 {
     fold_word(x).wrapping_add(17)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pair(x: u32) -> u32 {
+    match x {
+        0 => 4,
+        2 | 3 => 7,
+        _ => x.rotate_left(2),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run_bit(x: u32) -> u32 {
+    let mut v = 0u32;
+    for i in 0u32..4 {
+        v ^= x.rotate_right(i);
+    }
+    v
+}

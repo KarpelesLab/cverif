@@ -85,7 +85,11 @@ requirements.
   `to_le`, `to_be` and `count_ones`. The target is little-endian.
 - Bindings, shadowing, assignments, early returns, tail expressions,
   `if`/`else`, `while`, `break`, `continue` and calls to functions in the
-  same file are supported. Literal types come from the surrounding expression
+  same file are supported. A `for` loop can iterate over a half-open integer
+  range such as `0..n` when at least one bound has a known type. A final
+  `match` can return expressions for integer literals, including alternatives
+  like `2 | 3`, followed by a wildcard arm.
+- Literal types come from the surrounding expression
   or type annotation. Give a literal-only binding a suffix or annotation,
   such as `let mut n = 0u32;`. Separate calls and pointer accesses into
   statements when their evaluation order matters.

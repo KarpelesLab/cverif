@@ -23,7 +23,12 @@ fn integer(ty: TypeId) -> bool {
     matches!(ty, UCHAR | SCHAR | SHORT | USHORT | UINT | INT | ULLONG | LLONG)
 }
 
-fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
+pub(super) fn literal(loc: Loc, spelling: &str) -> Result<Expr> {
+    // In pattern position, e.g. `_1` binds a variable and matches every
+    // value. It must never be read as the integer 1 with a separator.
+    if !spelling.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!("expected an integer literal, found '{spelling}'"));
+    }
     let (digits, base) = match spelling.as_bytes() {
         [b'0', b'x', ..] => (&spelling[2..], 16),
         [b'0', b'o', ..] => (&spelling[2..], 8),
@@ -139,6 +144,18 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         Ok(expr(loc, ty, EK::Bin(op, Box::new(a), Box::new(b))))
+    }
+
+    /// A range must have a known integer width before reading the body.
+    pub(super) fn bounds(&mut self, c: &mut Cursor<'a>) -> Result<(Expr, Expr)> {
+        let lo = self.parse_expr(c, 1, 0)?;
+        c.expect("..")?;
+        let hi = self.parse_expr(c, 1, 0)?;
+        let (lo, hi) = self.unify(lo, hi, INFER)?;
+        if !integer(lo.ty) {
+            return Err("expected integer range bounds of known type".into());
+        }
+        Ok((lo, hi))
     }
 
     pub(super) fn binary(&mut self, s: &str, a: Expr, b: Expr) -> Result<Expr> {

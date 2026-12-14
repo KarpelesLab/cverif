@@ -4,7 +4,8 @@ use super::*;
 
 fn returns(s: &Stmt) -> bool {
     match &s.kind {
-        SK::Return(_) => true,
+        // The only switches we construct are exhaustive tail matches.
+        SK::Return(_) | SK::Switch(..) => true,
         SK::Block(b) => b.last().is_some_and(returns),
         SK::If(_, a, Some(b)) => returns(a) && returns(b),
         _ => false,
@@ -27,9 +28,14 @@ fn check_order(prog: &Program, tree: &Stmt) -> Result<()> {
     }
     let x = match &tree.kind {
         SK::Block(stmts) => return stmts.iter().try_for_each(|s| check_order(prog, s)),
-        SK::While(x, body) => {
+        SK::Switch(x, body) | SK::While(x, body) => {
             check_order(prog, body)?;
             x
+        }
+        SK::For(None, Some(test), _, body) => {
+            // Range step is a local increment.
+            check_order(prog, body)?;
+            test
         }
         SK::If(x, yes, no) => {
             check_order(prog, yes)?;
@@ -83,6 +89,141 @@ impl<'a> Parser<'_, 'a> {
         Ok(tree)
     }
 
+    fn binding(&mut self, name: &str, value: Expr) -> SK {
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: name.into(),
+            ty: value.ty,
+        });
+        self.scope.push(var);
+        SK::Init {
+            var,
+            zero: false,
+            items: vec![(0, value)],
+        }
+    }
+
+    /// A half-open integer range evaluates both bounds once, in order,
+    /// even for an empty range. The iteration variable is immutable, and
+    /// the step cannot overflow since it starts strictly below the end.
+    fn range(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
+        let loc = c.loc();
+        let name = c.ident()?;
+        c.expect("in")?;
+        let (lo, hi) = self.bounds(c)?;
+        let ty = lo.ty;
+        let start = self.scope.len();
+        let id = self.locals.len() as u32;
+        let a = Stmt {
+            kind: self.binding(name, lo),
+            loc,
+        };
+        let b = Stmt {
+            kind: self.binding("<range end>", hi),
+            loc,
+        };
+        let local = |i| Expr {
+            kind: EK::Local(i),
+            loc,
+            ty,
+        };
+        let read = |i| Expr {
+            kind: EK::Load(Box::new(local(i))),
+            loc,
+            ty,
+        };
+        let test = self.binary("<", read(id), read(id + 1))?;
+        let prev = Expr {
+            kind: EK::Prev,
+            loc,
+            ty,
+        };
+        let one = Expr {
+            kind: EK::Const(1),
+            loc,
+            ty,
+        };
+        let next = Expr {
+            kind: EK::Bin(BinOp::Add, Box::new(prev), Box::new(one)),
+            loc,
+            ty,
+        };
+        let step = Expr {
+            kind: EK::AssignOp(Box::new(local(id)), Box::new(next), false),
+            loc,
+            ty,
+        };
+        let body = self.block(c.group("{")?, false, depth + 1)?;
+        self.scope.truncate(start);
+        let repeat = Stmt {
+            kind: SK::For(None, Some(test), Some(step), Box::new(body)),
+            loc,
+        };
+        Ok(SK::Block(vec![a, b, repeat]))
+    }
+
+    /// An exhaustive tail match on integer literals, with a final wildcard.
+    /// Each arm returns so there is no C switch fallthrough, and we never
+    /// put a Rust loop break under a switch.
+    fn tail_match(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
+        let loc = c.loc();
+        let test = self.value(c, None)?;
+        if !self.prog.is_integer(test.ty) || test.ty == BOOL {
+            return Err("expected an integer match".into());
+        }
+        let mut arms = c.group("{")?;
+        c.done()?;
+        let mut body = Vec::new();
+        let mut values = std::collections::HashSet::new();
+        loop {
+            let at = arms.loc();
+            let default = arms.eat("_");
+            if default {
+                body.push(Stmt {
+                    kind: SK::Default,
+                    loc: at,
+                });
+            } else {
+                loop {
+                    let n = super::expr::literal(arms.loc(), arms.next()?)?;
+                    let n = self.resolve(n, test.ty)?;
+                    let EK::Const(v) = n.kind else {
+                        return Err("expected an integer pattern".into());
+                    };
+                    if v > u64::MAX >> (64 - self.prog.bits(test.ty)) || !values.insert(v) {
+                        return Err("duplicate or out-of-range match pattern".into());
+                    }
+                    body.push(Stmt {
+                        kind: SK::Case(v, v),
+                        loc: n.loc,
+                    });
+                    if !arms.eat("|") {
+                        break;
+                    }
+                }
+            }
+            arms.expect("=>")?;
+            let value = self.value(&mut arms, Some(self.ret))?;
+            body.push(Stmt {
+                loc: value.loc,
+                kind: SK::Return(Some(value)),
+            });
+            if default {
+                arms.eat(",");
+                arms.done()?;
+                break;
+            }
+            arms.expect(",")?;
+        }
+        Ok(SK::Switch(
+            test,
+            Box::new(Stmt {
+                kind: SK::Block(body),
+                loc,
+            }),
+        ))
+    }
+
     fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         if c.eat(";") {
             return Ok(SK::Empty);
@@ -100,17 +241,13 @@ impl<'a> Parser<'_, 'a> {
             if value.ty == VOID {
                 return Err("binding a unit value".into());
             }
-            let var = self.locals.len() as u32;
-            self.locals.push(Local {
-                name: name.into(),
-                ty: value.ty,
-            });
-            self.scope.push(var);
-            return Ok(SK::Init {
-                var,
-                zero: false,
-                items: vec![(0, value)],
-            });
+            return Ok(self.binding(name, value));
+        }
+        if c.eat("for") {
+            return self.range(c, depth);
+        }
+        if tail && self.ret != VOID && c.eat("match") {
+            return self.tail_match(c);
         }
         if c.eat("return") {
             let x = if c.t.is_empty() || c.peek() == ";" {
