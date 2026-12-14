@@ -34,13 +34,31 @@ fn reverse_bits(tm: &mut Terms, x: T) -> T {
     v
 }
 
-fn sat_sum(tm: &mut Terms, x: T, y: T, signed: bool, sub: bool) -> T {
+/// The wrapped result and whether it overflowed. Saturation also needs
+/// the endpoint to use on overflow.
+struct Arithmetic {
+    value: T,
+    overflow: T,
+    limit: T,
+}
+
+impl Arithmetic {
+    fn saturate(self, tm: &mut Terms) -> T {
+        tm.ite(self.overflow, self.limit, self.value)
+    }
+}
+
+fn sum(tm: &mut Terms, x: T, y: T, signed: bool, sub: bool) -> Arithmetic {
     let w = tm.width(x);
     let z = if sub { tm.sub(x, y) } else { tm.add(x, y) };
     if !signed {
         let overflow = if sub { tm.ult(x, y) } else { tm.ult(z, x) };
         let limit = tm.konst(w, if sub { 0 } else { mask(w) });
-        return tm.ite(overflow, limit, z);
+        return Arithmetic {
+            value: z,
+            overflow,
+            limit,
+        };
     }
     let sx = tm.extract(x, w - 1, 1);
     let sy = tm.extract(y, w - 1, 1);
@@ -53,7 +71,15 @@ fn sat_sum(tm: &mut Terms, x: T, y: T, signed: bool, sub: bool) -> T {
     let hi = tm.konst(w, mask(w - 1));
     let lo = tm.konst(w, 1 << (w - 1));
     let limit = tm.ite(sx, lo, hi);
-    tm.ite(overflow, limit, z)
+    Arithmetic {
+        value: z,
+        overflow,
+        limit,
+    }
+}
+
+fn sat_sum(tm: &mut Terms, x: T, y: T, signed: bool, sub: bool) -> T {
+    sum(tm, x, y, signed, sub).saturate(tm)
 }
 
 fn abs(tm: &mut Terms, x: T) -> T {
@@ -90,9 +116,9 @@ fn mul_hi(tm: &mut Terms, x: T, y: T) -> T {
     tm.add(hh, carry)
 }
 
-fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
+fn multiply(tm: &mut Terms, x: T, y: T, signed: bool) -> Arithmetic {
     let w = tm.width(x);
-    let product = tm.mul(x, y);
+    let product = crate::sym::mul64(tm, x, y);
     let (a, b, limit) = if signed {
         let sign = tm.xor(x, y);
         let sign = tm.extract(sign, w - 1, 1);
@@ -109,7 +135,35 @@ fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
         let large = tm.ult(limit, mag);
         overflow = tm.or(overflow, large);
     }
-    tm.ite(overflow, limit, product)
+    Arithmetic {
+        value: product,
+        overflow,
+        limit,
+    }
+}
+
+fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
+    multiply(tm, x, y, signed).saturate(tm)
+}
+
+/// A checked operation's value and the condition for returning it. Width
+/// and signedness are those of the Rust expression, without C promotions.
+pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T, T)> {
+    let &(x, signed) = args.first()?;
+    let r = match op {
+        "add" | "sub" => sum(tm, x, args.get(1)?.0, signed, op == "sub"),
+        "mul" => multiply(tm, x, args.get(1)?.0, signed),
+        "neg" | "abs" => {
+            let zero = tm.konst(tm.width(x), 0);
+            let mut r = sum(tm, zero, x, signed, true);
+            if op == "abs" {
+                r.value = abs(tm, x);
+            }
+            r
+        }
+        _ => return None,
+    };
+    Some((r.value, tm.not(r.overflow)))
 }
 
 /// Rust casts truncate towards zero, saturate at the destination's

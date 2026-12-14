@@ -681,6 +681,7 @@ struct Parser<'p, 'a> {
     scope: Vec<u32>,
     ret: TypeId,
     unchecked: bool,
+    overflow_checks: bool,
     array_traits: bool,
 }
 
@@ -735,14 +736,12 @@ pub(crate) fn parse_unit(
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
                 unchecked: false,
+                overflow_checks: opts.overflow_checks,
                 array_traits,
                 prog,
             };
             parser.block(body, true, 0).and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
-                if parser.unchecked && opts.overflow_checks {
-                    return Err("ordinary arithmetic may panic with overflow checks enabled".into());
-                }
                 if parser.unchecked {
                     parser.prog.rust.get_mut(&id).unwrap().unchecked = true;
                 }

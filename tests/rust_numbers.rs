@@ -9,7 +9,14 @@ fn check(image: &Image, src: &str) -> Report {
     verify(&prog, image, &Options::default())
 }
 
-fn compile(tag: &str, src: &str, target: &str) -> Option<Image> {
+fn checked(image: &Image, src: &str) -> Report {
+    let mut opts = cverif::c::Options::default();
+    opts.rust.overflow_checks = true;
+    let prog = cverif::c::parse_text("numbers.rs", src, &opts).unwrap();
+    verify(&prog, image, &Options::default())
+}
+
+fn compile(tag: &str, src: &str, target: &str, checked: bool) -> Option<Image> {
     let out = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
         .output()
@@ -36,7 +43,11 @@ fn compile(tag: &str, src: &str, target: &str) -> Option<Image> {
             target,
             "-O",
             "-C",
-            "overflow-checks=off",
+            if checked {
+                "overflow-checks=on"
+            } else {
+                "overflow-checks=off"
+            },
         ])
         .arg(&path)
         .arg("-o")
@@ -47,8 +58,7 @@ fn compile(tag: &str, src: &str, target: &str) -> Option<Image> {
     Some(Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap())
 }
 
-fn proved(image: &Image, src: &str) {
-    let r = check(image, src);
+fn proved(r: Report, src: &str) {
     let failures: Vec<_> = r
         .funcs
         .iter()
@@ -80,10 +90,10 @@ fn rustc_integer_methods() {
         #[unsafe(no_mangle)] pub extern "C" fn sat_abs(x:i32) -> i32 { x.saturating_abs() }
         #[unsafe(no_mangle)] pub extern "C" fn sat_neg(x:i32) -> i32 { x.saturating_neg() }
     "#;
-    let Some(image) = compile("integer", src, "thumbv7em-none-eabi") else {
+    let Some(image) = compile("integer", src, "thumbv7em-none-eabi", false) else {
         return;
     };
-    proved(&image, src);
+    proved(check(&image, src), src);
     for (name, method, other) in [
         (
             "trail",
@@ -153,10 +163,10 @@ fn rustc_floating_point() {
         #[unsafe(no_mangle)] pub extern "C" fn fraction() -> f32 { -(1.25 + 2.5) / 1.5 }
         #[unsafe(no_mangle)] pub extern "C" fn bits() -> u64 { 1.75e-3f64.to_bits() }
     "#;
-    let Some(image) = compile("float", src, "thumbv7em-none-eabihf") else {
+    let Some(image) = compile("float", src, "thumbv7em-none-eabihf", false) else {
         return;
     };
-    proved(&image, src);
+    proved(check(&image, src), src);
     for (name, original, wrong) in [
         ("lt", "a < b", "a <= b"),
         ("nan", "a.is_nan()", "a.is_infinite()"),
@@ -202,4 +212,71 @@ fn bit_moves_preserve_nan_payloads() {
     }"#;
     let r = check(&identity, src);
     assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
+}
+
+#[test]
+fn rustc_checked_arithmetic() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub extern "C" fn plus(x:u32) -> u32 { if x < u32::MAX { x + 1 } else { x } }
+        #[unsafe(no_mangle)] pub extern "C" fn subtract(x:i32) -> i32 { if x > i32::MIN { x - 1 } else { x } }
+        #[unsafe(no_mangle)] pub extern "C" fn mul(x:i8, y:i8) -> i32 { (x as i32) * (y as i32) }
+        #[unsafe(no_mangle)] pub extern "C" fn negative(x:i32) -> i32 { if x != i32::MIN { -x } else { x } }
+        #[unsafe(no_mangle)] pub extern "C" fn magnitude(x:i32) -> i32 { if x != i32::MIN { x.abs() } else { x } }
+        #[unsafe(no_mangle)] pub extern "C" fn min() -> i8 { -(128i8) }
+        #[unsafe(no_mangle)] pub extern "C" fn shift(x:u32,y:u64) -> u32 { if y < 32 { x << y } else { 0 } }
+        #[unsafe(no_mangle)] pub extern "C" fn right(x:i32,y:i32) -> i32 { if y >= 0 && y < 32 { x >> y } else { 0 } }
+        #[unsafe(no_mangle)] pub extern "C" fn wrap(x:i32,y:u32) -> i32 { x.wrapping_add(1).wrapping_shl(y) }
+        #[unsafe(no_mangle)] pub extern "C" fn divide(x:u32,y:u32) -> u32 { if y == 0 { 0 } else { x / y } }
+        #[unsafe(no_mangle)] pub extern "C" fn rem(x:i32,y:i32) -> i32 { if y == 0 || (x == i32::MIN && y == -1) { 0 } else { x % y } }
+        #[unsafe(no_mangle)] pub extern "C" fn wide(x:i16, y:i16) -> i64 { (x as i64) * (y as i64) }
+        #[unsafe(no_mangle)] pub extern "C" fn literal() -> i32 { 23 * -11 }
+    "#;
+    let Some(image) = compile("checked", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    let r = checked(&image, src);
+    assert!(
+        r.funcs
+            .iter()
+            .all(|f| f.assumes.iter().all(|a| !a.contains("overflow-checks=off")))
+    );
+    proved(r, src);
+    let wrong = checked(&image, &src.replace("x < u32::MAX", "x < 17"));
+    let plus = wrong.funcs.iter().find(|f| f.name == "plus").unwrap();
+    assert!(matches!(plus.status, Status::Mismatch(_)), "{plus:?}");
+}
+
+#[test]
+fn panic_paths_are_never_discarded() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for (ty, body) in [
+        ("i8", "x + 1"),
+        ("u16", "x - 1"),
+        ("u64", "x * 2"),
+        ("i64", "x * -1"),
+        ("i32", "-x"),
+        ("i32", "x.abs()"),
+        ("i32", "-i32::MIN"),
+        ("i32", "if y == 0x1_0000_0000 { x << y } else { x }"),
+        ("u32", "x >> -1"),
+        ("u32", "let mut z = x; z += 1; z"),
+    ] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:{ty}, y:u64) -> {ty} {{ {body} }}"#);
+        let r = checked(&identity, &src);
+        assert!(
+            matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("overflow") || why.contains("shift")),
+            "{body}: {:?}",
+            r.funcs[0]
+        );
+    }
+    for body in ["x / y", "x % y", "x / -1", "x % -1", "if y != 0 { x / y } else { x }"] {
+        let src = format!(r#"#[no_mangle] pub extern "C" fn f(x:i32,y:i32) -> i32 {{ {body} }}"#);
+        for r in [check(&identity, &src), checked(&identity, &src)] {
+            assert!(
+                matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("division")),
+                "{body}: {:?}",
+                r.funcs[0]
+            );
+        }
+    }
 }

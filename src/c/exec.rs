@@ -8346,7 +8346,7 @@ impl<'a> CExec<'a> {
                 if !p.is_integer(e.ty) {
                     return self.unsupported("conversion of a floating-point value to a pointer", e);
                 }
-                if self.frames.last().is_some_and(|fr| p.rust.contains_key(&fr.func)) {
+                if self.rust_body() {
                     return Ok(crate::rust::number::float_to_int(&mut ctx.tm, v, p.is_signed(e.ty), w));
                 }
                 // Undefined unless the truncated value fits the destination type.  Types narrower
@@ -8477,6 +8477,12 @@ impl<'a> CExec<'a> {
         Ok(self.bool_to_int(ctx, c))
     }
 
+    fn rust_body(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|fr| self.prog().rust.contains_key(&fr.func))
+    }
+
     /// Whether signed overflow wraps around in the code being evaluated: the options of the
     /// unit that defines the function of the innermost frame (see `Program::unit_wrapv`).
     fn overflow_wraps(&self) -> Option<bool> {
@@ -8550,7 +8556,16 @@ impl<'a> CExec<'a> {
                 };
                 let z = tm.konst(w, 0);
                 let nz = tm.ne(b, z);
-                ctx.assume(nz)?;
+                // Rust's / and % may panic even in a build without
+                // overflow checks. A proof has to cover every input.
+                let rust = self.rust_body();
+                if rust {
+                    if !ctx.implied(nz) {
+                        return Err(Stop::Unsupported("Rust division or remainder by zero may panic".into()));
+                    }
+                } else {
+                    ctx.assume(nz)?;
+                }
                 let tm = &mut ctx.tm;
                 if signed {
                     // (The quotient of the most negative value by -1 overflows too: with
@@ -8562,7 +8577,13 @@ impl<'a> CExec<'a> {
                     let (e1, e2) = (tm.eq(a, min), tm.eq(b, m1));
                     let bad = tm.and(e1, e2);
                     let ok = tm.not(bad);
-                    self.no_overflow(ctx, ok)?;
+                    if rust {
+                        if !ctx.implied(ok) {
+                            return Err(Stop::Unsupported("Rust division or remainder may overflow".into()));
+                        }
+                    } else {
+                        self.no_overflow(ctx, ok)?;
+                    }
                 }
                 let tm = &mut ctx.tm;
                 match (op, signed) {
@@ -8606,7 +8627,15 @@ impl<'a> CExec<'a> {
                 let wb = tm.width(b);
                 let lim = tm.konst(wb, w as u64);
                 let ok = tm.ult(b, lim);
-                ctx.assume(ok)?;
+                if self.rust_body() {
+                    // Wrapping shifts arrive already masked by the front
+                    // end. For checked shifts use the full original count.
+                    if !ctx.implied(ok) {
+                        return Err(Stop::Unsupported("Rust shift count may be out of range".into()));
+                    }
+                } else {
+                    ctx.assume(ok)?;
+                }
                 let tm = &mut ctx.tm;
                 // The amount is below the width (at most 64), so it is its low byte: the
                 // amount taken as the machine's shift by a register takes it (`LSL r0, r1`
@@ -9060,10 +9089,18 @@ impl<'a> CExec<'a> {
         } {
             // A Rust method emitted by the front end. No C identifier can
             // contain the dot, and asm labels are not Rust expressions.
-            name if name.starts_with("__builtin_rust.")
-                && self.frames.last().is_some_and(|fr| p.rust.contains_key(&fr.func)) =>
-            {
+            name if name.starts_with("__builtin_rust.") && self.rust_body() => {
                 let method = &name["__builtin_rust.".len()..];
+                if let Some(op) = method.strip_prefix("checked.")
+                    && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
+                {
+                    if !ctx.implied(ok) {
+                        return Err(Stop::Unsupported(format!(
+                            "Rust {op} may overflow with overflow checks enabled"
+                        )));
+                    }
+                    return Ok(value);
+                }
                 if let Some(v) = crate::rust::number::eval(&mut ctx.tm, method, &vals) {
                     return Ok(v);
                 }

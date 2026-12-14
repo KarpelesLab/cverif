@@ -119,7 +119,11 @@ impl<'a> Parser<'_, 'a> {
             x.kind = match x.kind {
                 EK::Const(n) if ty == FLOAT => EK::Const(u64::from((f64::from_bits(n) as f32).to_bits())),
                 EK::Const(n) => EK::Const(n),
-                EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => EK::Neg(Box::new(self.resolve(*v, ty)?)),
+                EK::Neg(v) if float(ty) || self.prog.is_signed(ty) => {
+                    let literal = matches!(v.kind, EK::Const(_));
+                    let v = self.resolve(*v, ty)?;
+                    return self.negate(x.loc, v, literal);
+                }
                 EK::BitNot(v) => EK::BitNot(Box::new(self.resolve(*v, ty)?)),
                 EK::Bin(op, a, b) => {
                     let a = self.resolve(*a, ty)?;
@@ -166,7 +170,35 @@ impl<'a> Parser<'_, 'a> {
         cast(expr(loc, INT, k), BOOL)
     }
 
+    fn negate(&mut self, loc: Loc, x: Expr, literal: bool) -> Result<Expr> {
+        let ty = x.ty;
+        if ty == INFER && self.overflow_checks && !literal && matches!(x.kind, EK::Const(_)) {
+            // After type inference an indirect constant must not get the
+            // direct-literal exception (e.g. negating a block expression).
+            return Err("indirect negated constant needs a type suffix".into());
+        }
+        if integer(ty) {
+            // Rust permits -128i8 (and analogous signed minima) even in
+            // checked code. The exception only applies to direct literals.
+            if literal
+                && let EK::Const(n) = x.kind
+                && n == 1 << (self.prog.bits(ty) - 1)
+            {
+                return Ok(x);
+            }
+            if self.overflow_checks {
+                return Ok(self.builtin("__builtin_rust.checked.neg".into(), ty, vec![x]));
+            }
+            self.unchecked = true;
+        }
+        Ok(expr(loc, ty, EK::Neg(Box::new(x))))
+    }
+
     fn arithmetic(&mut self, op: BinOp, a: Expr, b: Expr) -> Result<Expr> {
+        self.arithmetic_mode(op, a, b, false)
+    }
+
+    fn arithmetic_mode(&mut self, op: BinOp, a: Expr, b: Expr, wrapping: bool) -> Result<Expr> {
         let loc = a.loc;
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let (a, mut b) = if shift { (a, b) } else { self.unify(a, b, INFER)? };
@@ -186,17 +218,25 @@ impl<'a> Parser<'_, 'a> {
                 if !integer(b.ty) {
                     return Err("non-integer shift count".into());
                 }
-                // Rust wrapping shifts take the count modulo the left width.
-                // C's out-of-range shift assumption must not discard inputs.
-                let m = expr(loc, UINT, EK::Const(u64::from(self.prog.bits(ty) - 1)));
-                b = expr(loc, UINT, EK::Bin(BinOp::And, Box::new(cast(b, UINT)), Box::new(m)));
+                if wrapping || !self.overflow_checks {
+                    // In unchecked code and wrapping methods the count is
+                    // taken modulo the left width. Preserve the full count
+                    // for checked shifts, even if the RHS is wider.
+                    let m = expr(loc, UINT, EK::Const(u64::from(self.prog.bits(ty) - 1)));
+                    b = expr(loc, UINT, EK::Bin(BinOp::And, Box::new(cast(b, UINT)), Box::new(m)));
+                }
             }
-            if matches!(op, BinOp::Div | BinOp::Rem) {
-                // Even with overflow checks off Rust panics on division by
-                // zero and signed MIN / -1 (also MIN % -1).
-                if !matches!(b.kind, EK::Const(n) if n > 0 && n <= u64::MAX >> (64 - self.prog.bits(ty) + u8::from(self.prog.is_signed(ty))))
-                {
-                    return Err("Rust division or remainder that may panic".into());
+            if !wrapping && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Shr) {
+                if !self.overflow_checks {
+                    self.unchecked = true;
+                } else if !shift {
+                    let name = match op {
+                        BinOp::Add => "add",
+                        BinOp::Sub => "sub",
+                        BinOp::Mul => "mul",
+                        _ => unreachable!(),
+                    };
+                    return Ok(self.builtin(format!("__builtin_rust.checked.{name}"), ty, vec![a, b]));
                 }
             }
         }
@@ -255,7 +295,6 @@ impl<'a> Parser<'_, 'a> {
             ">>" => Shr,
             _ => return Err(format!("unsupported operator '{s}'")),
         };
-        self.unchecked |= !float(a.ty) && matches!(op, Add | Sub | Mul | Shl | Shr);
         self.arithmetic(op, a, b)
     }
 
@@ -353,6 +392,9 @@ impl<'a> Parser<'_, 'a> {
                 | "is_positive" | "is_negative",
                 None,
             ) if self.prog.is_signed(ty) => {
+                if name == "abs" && self.overflow_checks {
+                    return Ok(self.builtin("__builtin_rust.checked.abs".into(), ty, vec![a]));
+                }
                 self.unchecked |= name == "abs";
                 let result = match name {
                     "is_negative" | "is_positive" => BOOL,
@@ -366,13 +408,13 @@ impl<'a> Parser<'_, 'a> {
                 let result = if name == "abs_diff" { unsigned } else { ty };
                 Ok(self.builtin(format!("__builtin_rust.{name}"), result, vec![a, b]))
             }
-            ("wrapping_add", Some(b)) => self.arithmetic(BinOp::Add, a, b),
-            ("wrapping_sub", Some(b)) => self.arithmetic(BinOp::Sub, a, b),
-            ("wrapping_mul", Some(b)) => self.arithmetic(BinOp::Mul, a, b),
+            ("wrapping_add", Some(b)) => self.arithmetic_mode(BinOp::Add, a, b, true),
+            ("wrapping_sub", Some(b)) => self.arithmetic_mode(BinOp::Sub, a, b, true),
+            ("wrapping_mul", Some(b)) => self.arithmetic_mode(BinOp::Mul, a, b, true),
             ("wrapping_neg", None) => Ok(expr(loc, ty, EK::Neg(Box::new(a)))),
             ("wrapping_shl" | "wrapping_shr", Some(b)) => {
                 let b = self.resolve(b, UINT)?;
-                self.arithmetic(if name == "wrapping_shl" { BinOp::Shl } else { BinOp::Shr }, a, b)
+                self.arithmetic_mode(if name == "wrapping_shl" { BinOp::Shl } else { BinOp::Shr }, a, b, true)
             }
             ("rotate_left" | "rotate_right", Some(b)) => {
                 let b = self.resolve(b, UINT)?;
@@ -486,7 +528,11 @@ impl<'a> Parser<'_, 'a> {
             }
             "-" | "!" | "*" => {
                 let op = c.next()?;
+                let start = c.t;
                 let x = self.parse_expr(c, 11, depth + 1)?;
+                let literal = start[..start.len() - c.t.len()]
+                    .iter()
+                    .all(|t| matches!(t.text, "(" | ")") || t.text.starts_with(|c: char| c.is_ascii_digit()));
                 match op {
                     "*" => {
                         if inferred(x.ty) {
@@ -501,11 +547,7 @@ impl<'a> Parser<'_, 'a> {
                     }
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
                     "!" if integer(x.ty) || x.ty == INFER => Ok(expr(loc, x.ty, EK::BitNot(Box::new(x)))),
-                    "-" if float(x.ty) => Ok(expr(loc, x.ty, EK::Neg(Box::new(x)))),
-                    "-" if x.ty == INFER || self.prog.is_signed(x.ty) => {
-                        self.unchecked = true;
-                        Ok(expr(loc, x.ty, EK::Neg(Box::new(x))))
-                    }
+                    "-" if float(x.ty) || x.ty == INFER || self.prog.is_signed(x.ty) => self.negate(loc, x, literal),
                     _ => Err(format!("unsupported unary '{op}'")),
                 }
             }

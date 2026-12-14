@@ -211,6 +211,7 @@ OPTIONS:
     --cargo-crate <NAME>   Use only the named crate from --cargo-messages
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
+    --rust-overflow-checks Require overflow checks for standalone Rust files
     --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
                            (rustc --print cfg with the build's target and options)
     --compile-commands <FILE>
@@ -577,6 +578,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
+            "--rust-overflow-checks" => a.copts.rust.overflow_checks = true,
             "--rust-cfg" => {
                 let path = it.next().ok_or("--rust-cfg needs a file")?;
                 let flags = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -940,6 +942,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .collect();
     if !rust_only {
         report.source_assumptions = a.copts.assumptions(&image);
+    }
+    if rust_units > 0 && copts.rust.overflow_checks {
+        report
+            .source_assumptions
+            .push(("Rust".into(), "overflow-checks=on for standalone files".into()));
     }
     if rust_units > 0 && (copts.rust.complete || !copts.rust.cfg.is_empty()) {
         let how = if copts.rust.complete {

@@ -109,10 +109,14 @@ fn cargo_messages_use_per_crate_features_and_profiles() {
     opts.rust_targets = parse(&other).unwrap();
     fs::write(&root, "#[no_mangle] pub fn checked(x: u32) -> u32 { x + 1 }").unwrap();
     let p = cverif::c::parse_files(&[root], &opts).unwrap();
+    // Checking now happens under each path's guards. The unchecked
+    // machine code is wrong for the checked program at u32::MAX.
+    assert!(p.funcs[0].unsupported.is_none());
+    let img = Image::from_raw(&[1, 0x30, 0x70, 0x47], 0x1000, "00001000 T checked\n").unwrap();
+    let r = verify(&p, &img, &Default::default());
     assert!(
-        p.funcs[0]
-            .unsupported
-            .as_ref()
-            .is_some_and(|s| s.contains("overflow checks"))
+        matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("overflow checks")),
+        "{:?}",
+        r.funcs[0]
     );
 }
