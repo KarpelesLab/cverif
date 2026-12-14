@@ -261,6 +261,39 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
+        // Trait::method(x, ...) names the trait, with Self inferred
+        // from the explicit receiver. Parse x only once. Unlike dot
+        // syntax, this form cannot implicitly borrow the first argument.
+        if receiver.is_none()
+            && !path.starts_with(['@', '<'])
+            && !self.functions.contains_key(path)
+            && let Some((interface, name)) = path.rsplit_once("::")
+            && self.names.trait_methods.contains(name)
+            && self.names.interfaces.values().flatten().any(|t| t == interface)
+        {
+            let x = self.parse_expr(&mut args, 1, depth + 1)?;
+            if !args.eat(",") {
+                args.done()?;
+            }
+            let owner = if memory::is_ref(self.prog, x.ty) {
+                self.prog.pointee(x.ty).unwrap()
+            } else {
+                x.ty
+            };
+            if !self
+                .names
+                .interfaces
+                .get(&owner)
+                .is_some_and(|v| v.iter().any(|t| t == interface))
+            {
+                return Err(format!("unresolved Rust trait receiver for '{path}'"));
+            }
+            let method = self.names.item_path(Some(owner), Some(interface), self.module, name);
+            if self.functions.get(&method).and_then(|(_, ft)| ft.params.first()) != Some(&x.ty) {
+                return Err(format!("expected explicit Rust receiver for '{path}'"));
+            }
+            return self.direct_call(loc, &method, Some(x), args, depth);
+        }
         let (id, ft) = if path.starts_with('@') {
             self.names.dependency_function(path)?
         } else {

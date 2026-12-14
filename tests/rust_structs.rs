@@ -126,3 +126,42 @@ fn unresolved_impls_do_not_fall_back_to_a_different_method() {
         assert_eq!(run(&src, true), Status::Proved, "{src}");
     }
 }
+
+#[test]
+fn trait_paths_infer_a_receiver_without_implicit_borrowing() {
+    let src = r#"
+        mod model {
+            #[repr(C)] pub struct Value(pub u32);
+            pub trait Read { fn read(&self,n:u32)->u32; }
+            impl Read for Value { fn read(&self,n:u32)->u32 { self.0 + n } }
+            impl Value { pub fn read(&self,n:u32)->u32 { self.0 - n } }
+        }
+        use crate::model::{Read as Access, Value};
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 {
+            let word = Value(x);
+            Access::read(&word,3)
+        }
+    "#;
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |source: &str| {
+        let p = cverif::rust::parse_text("app.rs", source).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(src), Status::Proved);
+    assert_eq!(
+        check(&src.replace("Access::read", "crate::model::Read::read")),
+        Status::Proved
+    );
+    assert!(matches!(
+        check(&src.replace("Access::read", "Value::read")),
+        Status::Mismatch(_)
+    ));
+    for bad in [
+        src.replace("&word,3", "word,3"),
+        src.replace("&word,3", "7,3"),
+        src.replace("impl Read for Value", "#[cfg(maybe)] impl Read for Value"),
+        src.replace("Access::read", "Unknown::read"),
+    ] {
+        assert!(matches!(check(&bad), Status::Unsupported(_)), "{bad}");
+    }
+}

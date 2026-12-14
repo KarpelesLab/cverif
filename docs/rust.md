@@ -218,6 +218,8 @@ access, `sym` and `clobber_abi` remain unsupported.
   type alias. The v0 symbol has to identify that owner and item as a method.
 - A local trait with a concrete implementation can use static dispatch,
   including default methods and qualified calls like `<H as Read>::delta(h)`.
+  With `Read::delta(h)` the first argument determines the receiver type.
+  Pass an explicit borrow when the method takes `&self` or `&mut self`.
   Associated types such as `Self::Word` and `<H as Read>::Word` can appear
   in signatures and type aliases. Integer and boolean constants can come
   from an inherent impl, a trait impl or a trait default. A default body

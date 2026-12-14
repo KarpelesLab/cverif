@@ -191,6 +191,7 @@ fn rustc_v0_instantiations_and_changed_source() {
             #[inline(never)] pub fn extra<T>(x:&T)->u32 where T: Access<Value=u32> {
                 T::fetch(x).wrapping_add(T::K)
             }
+            #[inline(never)] pub fn invert<T:Access<Value=u32>>(x:&T)->u32 { !Access::fetch(x) }
             #[inline(never)] pub fn blend(x:&impl Access<Value=u32>,y:&impl Access<Value=u32>)->u32 {
                 x.fetch().wrapping_add(y.fetch())
             }
@@ -200,6 +201,7 @@ fn rustc_v0_instantiations_and_changed_source() {
         }
         use data::{Cell, Word};
         #[unsafe(no_mangle)] pub extern "C" fn get(x:&Word)->u32 { ops::read(x) }
+        #[unsafe(no_mangle)] pub extern "C" fn invert(x:&Word)->u32 { ops::invert(x) }
         #[unsafe(no_mangle)] pub extern "C" fn more(x:&Word)->u32 { ops::extra::<Word>(x) }
         #[unsafe(no_mangle)] pub extern "C" fn cell(x:&Cell<u32>)->u32 { ops::bit(x) }
         #[unsafe(no_mangle)] pub extern "C" fn blend(x:&Word,y:&Cell<u32>)->u32 { ops::blend(x,y) }
@@ -291,8 +293,10 @@ fn rustc_v0_instantiations_and_changed_source() {
         "more",
         "cell",
         "blend",
+        "invert",
         "basic::ops::read::<data::Word>",
         "basic::ops::extra::<data::Word>",
+        "basic::ops::invert::<data::Word>",
         "basic::ops::bit::<data::Cell<u32>>",
         "basic::ops::blend::<data::Word,data::Cell<u32>>",
         "add",
@@ -340,6 +344,7 @@ fn rustc_v0_instantiations_and_changed_source() {
     for owner in [
         "basic::ops::read::<data::Word>",
         "basic::ops::extra::<data::Word>",
+        "basic::ops::invert::<data::Word>",
         "basic::ops::bit::<data::Cell<u32>>",
         "basic::ops::blend::<data::Word,data::Cell<u32>>",
         "Pair<usize>::read",
