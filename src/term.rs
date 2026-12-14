@@ -3519,13 +3519,20 @@ impl Terms {
                     let e = self.eq(x, k);
                     return self.or(n, e);
                 }
-                if self.as_const(x).is_some_and(|x| x != rv) {
+                // An OR with a constant also excludes every value
+                // missing a bit it forces on. In particular the negative
+                // arm of a symbolic memcmp result can never equal zero.
+                let excludes = |t| match *self.node(t) {
+                    Node::Or(a, b) => [a, b].iter().any(|&v| self.as_const(v).is_some_and(|k| k & !rv != 0)),
+                    _ => self.as_const(t).is_some_and(|k| k != rv),
+                };
+                if excludes(x) {
                     let n = self.not(c);
                     let k = self.konst(w, rv);
                     let e = self.eq(y, k);
                     return self.and(n, e);
                 }
-                if self.as_const(y).is_some_and(|y| y != rv) {
+                if excludes(y) {
                     let k = self.konst(w, rv);
                     let e = self.eq(x, k);
                     return self.and(c, e);
@@ -4497,6 +4504,31 @@ mod tests {
                 env.syms.insert(id, byte);
                 let v = tm.eval(t, &env, &mut Default::default());
                 assert_eq!(tm.eval(got, &env, &mut Default::default()), (v & m) >> 3);
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_equality_respects_forced_bits() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 8);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let test = tm.extract(x, 0, 1);
+        let bits = tm.konst(8, 0x84);
+        let forced = tm.or(x, bits);
+        let two = tm.konst(8, 2);
+        let alt = tm.add(x, two);
+        for (a, b) in [(forced, alt), (alt, forced)] {
+            let value = tm.ite(test, a, b);
+            for target in [0, 1, 4, 0x80, 0x84, 0xff] {
+                let k = tm.konst(8, target);
+                let same = tm.eq(value, k);
+                for byte in 0..=255 {
+                    let mut env = Env::default();
+                    env.syms.insert(id, byte);
+                    let expected = tm.eval(value, &env, &mut Default::default()) == target;
+                    assert_eq!(tm.eval(same, &env, &mut Default::default()), u64::from(expected));
+                }
             }
         }
     }
