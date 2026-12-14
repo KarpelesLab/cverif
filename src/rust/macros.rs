@@ -7,6 +7,7 @@
 //! is a crate error, since the item could introduce a shadowing definition.
 
 mod builtin;
+mod external;
 mod rules;
 
 /// Macro expansion distinguishes local variables and labels from
@@ -21,21 +22,35 @@ pub(super) fn is_standard(path: &str) -> bool {
 }
 
 use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, modules};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(super) struct Definition<'s> {
     name: &'s str,
     body: Arc<[Token<'s>]>,
+    imported: bool,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
-pub(super) type Sources<'s> = HashMap<&'s str, &'s str>;
+/// Exported bodies retain token boundaries independently of the defining
+/// file's lifetime. No source text is spliced into the importing crate.
+pub(super) type Exports = HashMap<String, Arc<[String]>>;
+
+pub(super) struct Sources<'s> {
+    pub files: HashMap<&'s str, &'s str>,
+    // The module loader only discovers files. The second pass can use
+    // exactly those Cargo dependencies already parsed from frozen inputs.
+    pub libraries: Option<&'s super::Libraries>,
+}
 
 /// A child file inherits precisely the definitions visible at its mod
 /// declaration. Siblings may see different definitions of the same name.
 pub(super) struct Expansion<'s> {
     pub tokens: Vec<Token<'s>>,
+    pub exports: Exports,
     pub children: HashMap<String, Scope<'s>>,
     /// Expansion pauses at an external #[macro_use] whose text is still
     /// needed. No subsequent items can be expanded in the old scope.
@@ -47,6 +62,10 @@ struct Expander<'o, 's> {
     sources: &'o Sources<'s>,
     missing: Option<String>,
     defs: Scope<'s>,
+    exports: Exports,
+    imported_calls: HashSet<(String, &'s str)>,
+    imports: HashMap<String, HashSet<&'s str>>,
+    module: String,
     children: HashMap<String, Scope<'s>>,
     remaining: usize,
     context: u32,
@@ -78,6 +97,7 @@ pub(super) fn expand<'s>(
     {
         return Ok(Expansion {
             tokens,
+            exports: Exports::new(),
             children: HashMap::new(),
             missing: None,
         });
@@ -87,13 +107,19 @@ pub(super) fn expand<'s>(
         sources,
         missing: None,
         defs,
+        exports: Exports::new(),
+        imported_calls: HashSet::new(),
+        imports: HashMap::new(),
+        module: String::new(),
         children: HashMap::new(),
         remaining: 200_000,
         context: 0,
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, module, 0)?;
+    expander.check_imports()?;
     Ok(Expansion {
+        exports: expander.exports,
         tokens: out,
         children: expander.children,
         missing: expander.missing,
@@ -107,7 +133,12 @@ impl<'s> Expander<'_, 's> {
         if depth > 40 {
             return Err("Rust item macro expansion limit".into());
         }
+        // #[macro_use] extern crate imports are visible before their
+        // declaration. Require them at the root before any possible use.
+        let mut prelude = depth == 0 && module.is_empty();
         while !src.t.is_empty() && self.missing.is_none() {
+            self.module.clear();
+            self.module.push_str(module);
             // Inner attributes belong to the surrounding file/module.
             while src.peek() == "#" && src.t.get(1).is_some_and(|t| t.text == "!") {
                 let start = src.t;
@@ -119,13 +150,28 @@ impl<'s> Expander<'_, 's> {
             let start = src.t;
             let mut unknown = false;
             let mut macro_use = None;
+            let mut selected = None;
+            let mut exported = false;
             while src.eat("#") {
                 let offset = start.len() - src.t.len() - 1;
-                let attr = src.group("[")?;
-                if attr.peek() == "macro_use" {
-                    if attr.t.len() != 1 || macro_use.is_some() {
+                let mut attr = src.group("[")?;
+                exported |= attr.peek() == "macro_export";
+                if attr.eat("macro_use") {
+                    if macro_use.is_some() {
                         return Err("unsupported Rust #[macro_use] attribute".into());
                     }
+                    if attr.peek() == "(" {
+                        let mut args = attr.group("(")?;
+                        let mut names = Vec::new();
+                        while !args.t.is_empty() {
+                            names.push(args.ident()?);
+                            if !args.eat(",") {
+                                args.done()?;
+                            }
+                        }
+                        selected = Some(names);
+                    }
+                    attr.done()?;
                     macro_use = Some(offset..start.len() - src.t.len());
                 }
                 if !matches!(
@@ -141,6 +187,7 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(start);
                 break;
             }
+            prelude &= src.peek() == "extern" && src.t.get(1).is_some_and(|t| t.text == "crate");
             if src.peek() == "macro_rules" && src.t.get(1).is_some_and(|t| t.text == "!") {
                 src.next()?;
                 src.next()?;
@@ -150,11 +197,7 @@ impl<'s> Expander<'_, 's> {
                 }
                 // Exported macros can be visible at the crate root
                 // outside their textual scope, even from a child file.
-                if builtin::standard(name)
-                    && start[..start.len() - src.t.len()]
-                        .iter()
-                        .any(|t| t.text == "macro_export")
-                {
+                if exported && (builtin::standard(name) || self.defs.iter().any(|d| d.imported && d.name == name)) {
                     return Err(format!("an exported macro may shadow {name}!"));
                 }
                 let open = src.peek();
@@ -170,8 +213,15 @@ impl<'s> Expander<'_, 's> {
                     // name it defines, or expand into other items.
                     return Err(format!("unresolved attribute on macro '{name}'"));
                 }
+                if exported
+                    && self.opts.cargo
+                    && let Some(libraries) = self.sources.libraries
+                {
+                    self.export(name, group, libraries.len())?;
+                }
                 self.defs.push(Definition {
                     name,
+                    imported: false,
                     body: group.t.into(),
                 });
                 continue;
@@ -189,9 +239,16 @@ impl<'s> Expander<'_, 's> {
                 if !attrs.is_empty() {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
-                let generated = self
-                    .invoke(name, args, line)?
-                    .ok_or_else(|| format!("unsupported Rust item macro '{name}!'"))?;
+                let Some(generated) = self.invoke(name, args, line)? else {
+                    // Dependency definitions are available on the second
+                    // pass. Only it can accept an imported item expansion.
+                    // An external module generated here still requires a
+                    // matching frozen source file.
+                    if self.sources.libraries.is_none() && self.defs.iter().any(|d| d.imported) {
+                        continue;
+                    }
+                    return Err(format!("unsupported Rust item macro '{name}!'"));
+                };
                 let generated = cfg::select(generated, self.opts)?;
                 self.items(cursor(&generated), out, module, depth + 1)?;
                 continue;
@@ -202,12 +259,22 @@ impl<'s> Expander<'_, 's> {
             if head.eat("pub") && head.peek() == "(" {
                 head.group("(")?;
             }
-            if head.peek() == "use" && whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
-                return Err("a Rust import may shadow cfg!".into());
+            if head.peek() == "use" {
+                if whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
+                    return Err("a Rust import may shadow cfg!".into());
+                }
+                if self.defs.iter().any(|d| d.imported) {
+                    self.imports
+                        .entry(module.to_owned())
+                        .or_default()
+                        .extend(whole.iter().map(|t| t.text.strip_prefix("r#").unwrap_or(t.text)));
+                }
             }
             let import = macro_use.is_some();
             if let Some(range) = macro_use {
-                if head.peek() != "mod" {
+                if prelude {
+                    self.import_crate(head, selected.as_deref())?;
+                } else if head.peek() != "mod" || selected.is_some() {
                     return Err("unsupported Rust #[macro_use] import".into());
                 }
                 let start = out.len();
@@ -239,7 +306,7 @@ impl<'s> Expander<'_, 's> {
                         .ok_or("Rust macro scope limit")?;
                     self.children.insert(child.clone(), self.defs.clone());
                     if import {
-                        let Some(text) = self.sources.get(child.as_str()) else {
+                        let Some(text) = self.sources.files.get(child.as_str()) else {
                             self.missing = Some(child);
                             break;
                         };
@@ -247,8 +314,10 @@ impl<'s> Expander<'_, 's> {
                         // child's own items and descendants in its source file.
                         let tokens = cfg::select(super::lex::lex(text)?, self.opts)?;
                         let children = std::mem::take(&mut self.children);
+                        let exports = std::mem::take(&mut self.exports);
                         self.items(cursor(&tokens), &mut Vec::new(), &child, depth + 1)?;
                         self.children = children;
+                        self.exports = exports;
                     }
                 }
             } else if let Some(body) = body {
@@ -291,6 +360,9 @@ impl<'s> Expander<'_, 's> {
         let Some(def) = self.defs.iter().rev().find(|d| d.name == name) else {
             return Ok(None);
         };
+        if def.imported {
+            self.imported_calls.insert((self.module.clone(), def.name));
+        }
         self.context = self.context.checked_add(1).ok_or("Rust macro invocation limit")?;
         rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining).map(Some)
     }

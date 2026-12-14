@@ -203,6 +203,11 @@ impl<'s> Tokens<'_, 's> {
 
     fn ident(&mut self) -> Result<&'s str> {
         let name = self.next()?;
+        // Only a macro transcribed from another crate can produce this
+        // path segment. The lexer always separates @ and $.
+        if name.starts_with("@$") {
+            return Ok(name);
+        }
         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || name.contains(['"', '#', '\'']) {
             return Err(format!("expected a name, found '{name}'"));
         }
@@ -1151,7 +1156,7 @@ pub(crate) fn parse_unit(
     opts: &Options,
     libraries: &mut Libraries,
 ) -> Result<()> {
-    let tokens = files::tokens(sources, opts)?;
+    let (tokens, mut macros) = files::tokens(sources, opts, libraries)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let mut krate = Crate {
         templates: generic::Templates::default(),
@@ -1161,7 +1166,7 @@ pub(crate) fn parse_unit(
         items: Vec::new(),
         external: HashMap::new(),
     };
-    krate.names.attach(opts, libraries)?;
+    krate.names.attach(opts, libraries, &tokens)?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
         if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
             return Err(format!("ambiguous Rust module '{}'", source.module));
@@ -1180,6 +1185,7 @@ pub(crate) fn parse_unit(
         ));
     }
     let exports = krate.names.finish_imports()?;
+    krate.names.reexport_macros(&exports, &mut macros)?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
@@ -1327,7 +1333,9 @@ pub(crate) fn parse_unit(
         libraries.insert(
             sources[0].path.clone(),
             Arc::new(modules::Library {
+                macro_root: libraries.len().to_string(),
                 exports,
+                macros,
                 names: krate.names,
                 functions,
             }),

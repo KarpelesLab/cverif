@@ -229,6 +229,28 @@ impl Names {
         }
     }
 
+    /// Public aliases in a dependency can forward macro definitions
+    /// through an intermediate crate, including a compatibility version.
+    pub(in crate::rust) fn reexport_macros(
+        &self,
+        exports: &Exports,
+        macros: &mut crate::rust::macros::Exports,
+    ) -> Result<()> {
+        for name in exports.modules.get("").into_iter().flatten() {
+            if !self.is_imported(name) {
+                continue;
+            }
+            let Ok(path) = self.resolve("", name) else { continue };
+            if let Ok(Some((lib, item))) = self.dependency_item(&path)
+                && let Some(body) = lib.macros.get(&item)
+                && macros.insert(name.clone(), body.clone()).is_some()
+            {
+                return Err(format!("ambiguous Rust macro re-export '{name}'"));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::rust) fn finish_imports(&mut self) -> Result<Exports> {
         let Globs {
             mut members,

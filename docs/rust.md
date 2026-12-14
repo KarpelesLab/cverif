@@ -184,8 +184,13 @@ resolved Cargo dependency as described above.
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. `#[macro_use] mod helpers;`
 makes macros from a local module visible to subsequent items in its parent.
-This also works for inline modules. Importing macros from an external crate
-with `#[macro_use] extern crate` remains unsupported.
+This also works for inline modules. With Cargo dependency information,
+a crate root can start with `#[macro_use] extern crate helpers;` or a
+selection such as `#[macro_use(add)] extern crate helpers;`. Item and
+expression macros come from the selected library's `#[macro_export]` declarations
+and public re-exports. A `$crate` path uses the defining library even
+when an intermediate crate renamed the macro. Competing imports and
+external macros needed to discover source modules remain unsupported.
 
 Expansion handles item and expression invocations, common captures and
 nested repetitions. A `meta` capture can carry an attribute path, delimited

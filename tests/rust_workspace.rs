@@ -124,6 +124,85 @@ fn same_name_compatibility_library_must_only_reexport() {
 }
 
 #[test]
+fn macro_use_crate_uses_the_exporting_package_through_reexports() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-macro-bridge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let old = dir.join("old.rs");
+    let new = dir.join("new.rs");
+    let stream = [
+        artifact(&old, "math@1", "math", "lib"),
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&new, "math@2", "math", "lib"),
+    ]
+    .join("\n");
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"math@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"math@1","deps":[{"name":"math","pkg":"math@2","dep_kinds":[{"kind":null}]}]},
+        {"id":"math@2","deps":[]}
+    ]}}"#;
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(graph), &opts.rust, Some("sensor")).unwrap();
+    let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    let library = r#"
+        pub fn step(x:u32)->u32 {x.wrapping_add(3)}
+        mod macros {
+            #[macro_export] macro_rules! inc { ($v:expr) => { $crate::step($v) }; }
+            macro_rules! hidden {($v:expr)=>{$v}}
+        }
+        #[macro_export] macro_rules! extra { ($v:expr)=>{$v.wrapping_add(1)}; }
+    "#;
+    std::fs::write(&new, library).unwrap();
+    std::fs::write(&old, "extern crate math; pub use math::{inc as add,extra};").unwrap();
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |prefix: &str, expression: &str| -> Result<Status, String> {
+        let source = format!("{prefix} fn step(x:u32)->u32 {{x}} #[no_mangle] pub fn f(x:u32)->u32 {{ {expression} }}");
+        std::fs::write(&main, source).unwrap();
+        let p = c::parse_files(&paths, &opts)?;
+        let report = verify(&p, &image, &Default::default());
+        Ok(report.funcs.iter().find(|f| f.name == "f").unwrap().status.clone())
+    };
+    let import = "#[macro_use] extern crate helpers;";
+    let selective = "#[macro_use(add)] extern crate helpers as h;";
+    assert_eq!(check(import, "add!(x)").unwrap(), Status::Proved);
+    assert_eq!(check(selective, "add!(x)").unwrap(), Status::Proved);
+    assert_eq!(
+        check(import, "extra!(add!(x.wrapping_sub(1)))").unwrap(),
+        Status::Proved
+    );
+    for (prefix, expression) in [
+        (selective, "extra!(x)"),
+        (import, "hidden!(x)"),
+        (import, "inc!(x)"),
+        ("", "add!(x)"),
+    ] {
+        assert!(
+            matches!(check(prefix, expression), Ok(Status::Unsupported(_))),
+            "{prefix} {expression}"
+        );
+    }
+    assert!(check("#[macro_use(hidden)] extern crate helpers;", "add!(x)").is_err());
+    assert!(check(&format!("{import} use other::add;"), "add!(x)").is_err());
+    assert!(
+        check(
+            &format!("{import} mod inner {{ #[macro_export] macro_rules! add {{ ($v:expr)=>{{$v}} }} }}"),
+            "add!(x)"
+        )
+        .is_err()
+    );
+    assert!(check(&format!("{import} unknown_item!();"), "add!(x)").is_err());
+    let shadow = format!("{import} macro_rules! add {{ ($v:expr)=>{{$v}} }}");
+    assert!(matches!(check(&shadow, "add!(x)"), Ok(Status::Mismatch(_))));
+    std::fs::write(&new, library.replace("wrapping_add(3)", "wrapping_add(4)")).unwrap();
+    assert!(matches!(check(import, "add!(x)"), Ok(Status::Mismatch(_))));
+}
+
+#[test]
 fn package_binary_uses_its_own_library() {
     let dir = fixture("cargo-package");
     let root = dir.join("main.rs");
@@ -375,7 +454,12 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     fs::write(
         app.join("src/lib.rs"),
         r#"#![no_std]
+        #[macro_use(tweak, make_function)] extern crate my_math;
+        make_function!(item_macro);
         use my_math::{add as inc, Word as Number};
+        #[unsafe(no_mangle)]
+        pub extern "C" fn via_macro(x:Number)->Number { tweak!(x) }
+
         #[unsafe(no_mangle)]
         pub extern "C" fn answer(x:Number)->Number { inc(x).wrapping_add(my_math::BASE) }
 
@@ -394,6 +478,16 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         #[inline(always)]
         pub fn add(x:u32)->u32 { x.wrapping_add(1) }
         pub mod prelude { pub use crate::{add, Word, BASE}; }
+        #[cfg(feature="fast")]
+        #[macro_export]
+        macro_rules! tweak { ($x:expr) => { $crate::add($x) ^ 7u32 }; }
+        #[macro_export]
+        macro_rules! make_function {
+            ($name:ident) => {
+                #[unsafe(no_mangle)]
+                pub extern "C" fn $name(x:u32)->u32 { $crate::add(x).wrapping_add(19) }
+            };
+        }
     "#;
     let child = helper.join("src/lib.rs");
     fs::write(&child, body).unwrap();
@@ -458,7 +552,7 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            ["answer", "via_glob"].iter().all(|name| text
+            ["answer", "via_glob", "via_macro", "item_macro"].iter().all(|name| text
                 .lines()
                 .any(|l| l.starts_with(verdict) && l.split_whitespace().nth(1) == Some(name)))
                 && text.contains("Cargo consumer dependency my_math"),

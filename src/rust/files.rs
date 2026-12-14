@@ -32,14 +32,22 @@ impl Source {
     }
 }
 
-fn texts(sources: &[Source]) -> macros::Sources<'_> {
-    sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect()
+fn texts<'s>(sources: &'s [Source], libraries: Option<&'s super::Libraries>) -> macros::Sources<'s> {
+    macros::Sources {
+        files: sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect(),
+        libraries,
+    }
 }
 
 /// The loader orders parents before children. Keep inherited definitions
 /// as tokens borrowing the original file, without synthesizing Rust text.
-pub(super) fn tokens<'s>(sources: &'s [Source], opts: &Options) -> Result<Vec<Vec<Token<'s>>>> {
-    let files = texts(sources);
+pub(super) fn tokens<'s>(
+    sources: &'s [Source],
+    opts: &Options,
+    libraries: &'s super::Libraries,
+) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports)> {
+    let files = texts(sources, Some(libraries));
+    let mut exports = macros::Exports::new();
     let mut scopes = HashMap::new();
     let mut tokens = Vec::with_capacity(sources.len());
     for source in sources {
@@ -48,10 +56,15 @@ pub(super) fn tokens<'s>(sources: &'s [Source], opts: &Options) -> Result<Vec<Ve
         if let Some(module) = expansion.missing {
             return Err(format!("external macro module '{module}' needs a source file"));
         }
+        for (name, body) in expansion.exports {
+            if exports.insert(name.clone(), body).is_some() {
+                return Err(format!("duplicate exported Rust macro '{name}'"));
+            }
+        }
         tokens.push(expansion.tokens);
         scopes.extend(expansion.children);
     }
-    Ok(tokens)
+    Ok((tokens, exports))
 }
 
 pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<Vec<Source>>>>;
@@ -145,7 +158,7 @@ impl Loader<'_> {
         let mut loaded = 0;
         loop {
             let mut expansion = source
-                .expand(self.opts, scope.clone(), &texts(&prefix))
+                .expand(self.opts, scope.clone(), &texts(&prefix, None))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut children = Vec::new();
             scan(

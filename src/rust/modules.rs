@@ -15,7 +15,9 @@ pub(crate) type Libraries = HashMap<PathBuf, Arc<Library>>;
 /// Preserve the Rust path of each function separately from the spelling
 /// of its linker symbol, including extern "C" functions with export_name.
 pub(crate) struct Library {
+    pub(super) macro_root: String,
     pub(super) exports: globs::Exports,
+    pub(super) macros: super::macros::Exports,
     pub(super) names: Names,
     pub(super) functions: HashMap<String, Function>,
 }
@@ -163,7 +165,26 @@ impl Names {
         }
     }
 
-    pub(super) fn attach(&mut self, opts: &super::Options, libraries: &Libraries) -> Result<()> {
+    pub(super) fn attach(
+        &mut self,
+        opts: &super::Options,
+        libraries: &Libraries,
+        tokens: &[Vec<super::Token<'_>>],
+    ) -> Result<()> {
+        // A macro re-export may refer to a transitive dependency via
+        // $crate. Only give its generated root a binding, never the
+        // original crate name in the user's ordinary namespace.
+        let roots: HashSet<_> = tokens
+            .iter()
+            .flatten()
+            .filter_map(|t| t.text.strip_prefix("@$"))
+            .collect();
+        if !roots.is_empty() {
+            for lib in libraries.values().filter(|l| roots.contains(l.macro_root.as_str())) {
+                self.dependencies
+                    .insert(format!("${}", lib.macro_root), Some(lib.clone()));
+            }
+        }
         for (name, path) in &opts.dependencies {
             if primitive_name(name) {
                 return Err(format!("Cargo dependency may shadow the primitive type '{name}'"));
