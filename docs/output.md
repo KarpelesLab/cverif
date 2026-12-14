@@ -296,7 +296,10 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
 | `Rust char values are Unicode scalar values` | [Rust characters](rust.md#semantics-and-limits) |
+| `Rust str values do not start with a UTF-8 continuation byte` | [Rust string boundaries](rust.md#semantics-and-limits) |
 | `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |
+| `Rust two-word integer tuples use two argument or result words in field order` | [Rust tuples](rust.md#function-names-and-calling-conventions) |
+| `Rust 64-bit integers use AAPCS doubleword alignment and word order` | [Rust 64-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option and Result word pairs use a 32-bit tag followed by the payload` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust core memory paths refer to the standard core library` | [Rust memory operations](rust.md#semantics-and-limits) |
 | `Rust arrays passed by value use AAPCS aggregate layout` | [Rust arrays](rust.md#function-names-and-calling-conventions) |

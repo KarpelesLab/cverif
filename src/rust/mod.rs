@@ -46,6 +46,8 @@ pub(crate) struct Assumptions {
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
+    pub tuple_abi: bool,
+    pub wide_abi: bool,
     pub char_values: bool,
     pub str_boundary: bool,
     pub native_abi: bool,
@@ -355,7 +357,7 @@ fn signature(
         }
     }
     let ret = if head.eat("->") {
-        if head.peek() == "(" {
+        if head.peek() == "(" && head.t.get(1).is_some_and(|t| t.text == ")") {
             head.group("(")?.done()?;
             VOID
         } else {
@@ -381,8 +383,14 @@ fn signature(
         }
     }
     // rustc's native ABI need not extend narrow arguments or results to a
-    // register, unlike AAPCS. Limit it to single register scalars.
-    if !c_abi && params.iter().chain([&ret]).any(|&t| t != VOID && prog.bits(t) != 32) {
+    // register, unlike AAPCS. An i64/u64 uses an aligned register
+    // pair or stack slot, with the least-significant word first.
+    if !c_abi
+        && params
+            .iter()
+            .chain([&ret])
+            .any(|&t| !matches!(t, VOID | LLONG | ULLONG) && prog.bits(t) != 32)
+    {
         return Err("Rust ABI with non-word scalars (use extern \"C\")".into());
     }
     f.nparams = params.len();
@@ -769,6 +777,8 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             unchecked: false,
             core_paths: false,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),
+            tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
+            wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
             enum_values: false,
             char_values: false,
             str_boundary: false,

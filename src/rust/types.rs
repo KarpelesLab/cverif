@@ -317,6 +317,20 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn tuple(&mut self, loc: Loc, items: Vec<Expr>) -> Result<Expr> {
+        if items.iter().any(|x| infer::untyped(x.ty)) {
+            // Only a parser marker until the destination supplies the
+            // types and layout. No storage is allocated yet.
+            let items = items.into_iter().map(|x| (0, x)).collect();
+            return Ok(expr::expr(
+                loc,
+                expr::INFER_TUPLE,
+                EK::Compound {
+                    var: u32::MAX,
+                    zero: false,
+                    items,
+                },
+            ));
+        }
         let ty = tuple_type(self.prog, items.iter().map(|x| x.ty).collect())?;
         let Type::Record(id) = *self.prog.ty(ty) else {
             unreachable!()

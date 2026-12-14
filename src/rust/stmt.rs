@@ -319,7 +319,7 @@ impl<'a> Parser<'_, 'a> {
             let ty = if c.eat(":") {
                 Some(if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
                     self.option_annotation(c)?
-                } else if c.peek() == "Result" && self.option_prelude("Result") {
+                } else if c.peek() == "(" || c.peek() == "Result" && self.option_prelude("Result") {
                     tagged::signature_type(c, self.prog, self.names, self.module, false)?
                 } else {
                     c.ty(self.prog, self.names, self.module)?

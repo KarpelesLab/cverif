@@ -190,6 +190,11 @@ build predicates as `#[cfg]`. Procedural macros are outside this model.
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
   `no_mangle` alone does not specify a C ABI.
+- Native `i64` and `u64` use AAPCS doubleword alignment, with the low
+  word first. For a native tuple of two 32-bit integers, the verifier
+  assumes two consecutive argument or result words in field order.
+  For example, `(u32, i32)` returns the first field in `r0` and the second
+  in `r1`. The report lists the relevant assumptions.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
@@ -224,7 +229,10 @@ requirements.
   Methods include `len`, `is_empty`, `as_bytes` and `as_ptr`. Equality,
   prefix and suffix checks on strings and byte slices need a bounded
   comparison length. If rustc introduces a `memcmp` call, the verifier
-  needs the corresponding library contract.
+  needs the corresponding library contract. Slicing a string requires
+  proof that both endpoints are UTF-8 character boundaries. The checker
+  considers arbitrary input bytes except where it records the assumption
+  that a nonempty string cannot start with a continuation byte.
 - **Standalone files default to `-C overflow-checks=off`.** Use
   `--rust-overflow-checks` for a checked build, or supply Cargo messages
   to use each crate's own profile. With checks off, results relying on

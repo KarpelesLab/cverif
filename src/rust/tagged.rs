@@ -8,6 +8,17 @@ pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
     matches!(option::payload(p, ty), Some(UINT | INT)) || p.rust_results.contains_key(&ty)
 }
 
+/// The native register-pair ABI is only used for two full integer
+/// words. It makes no claims about the in-memory layout of a tuple.
+pub(crate) fn word_tuple(p: &Program, ty: TypeId) -> bool {
+    if !types::is_tuple(p, ty) {
+        return false;
+    }
+    let Type::Record(id) = *p.ty(ty) else { unreachable!() };
+    let fields = &p.records[id as usize].fields;
+    fields.len() == 2 && fields.iter().all(|f| matches!(f.ty, UINT | INT))
+}
+
 pub(super) fn signature_type(
     c: &mut Cursor<'_>,
     prog: &mut Program,
@@ -15,6 +26,18 @@ pub(super) fn signature_type(
     module: &str,
     c_abi: bool,
 ) -> Result<TypeId> {
+    if c.peek() == "(" && !c_abi {
+        let mut elements = c.group("(")?;
+        let a = elements.scalar_type(names, module)?;
+        elements.expect(",")?;
+        let b = elements.scalar_type(names, module)?;
+        elements.eat(",");
+        elements.done()?;
+        if !matches!(a, UINT | INT) || !matches!(b, UINT | INT) {
+            return Err("unsupported Rust tuple calling convention".into());
+        }
+        return types::tuple_type(prog, vec![a, b]);
+    }
     if matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
         let name = c.ident()?;
         if c_abi || names.may_be_pattern(module, name) || names.option_shadows.contains(&modules::join(module, name)) {

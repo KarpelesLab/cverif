@@ -9087,10 +9087,10 @@ impl<'a> CExec<'a> {
                 None => Ok(void),
             };
         }
-        if p.rust.get(&fid).is_some_and(|a| a.pair_abi) {
+        if p.rust.get(&fid).is_some_and(|a| a.pair_abi || a.tuple_abi) {
             // Opaque C calls would introduce a hidden structure return
             // pointer or compare the logical record in the wrong order.
-            return self.unsupported("out-of-line Rust tagged pair call", e);
+            return self.unsupported("out-of-line Rust word pair call", e);
         }
         let vals = self.event_args(ctx, args)?;
         // The same for the program's own `strcmp` where this attempt compares its calls as
@@ -11953,6 +11953,8 @@ impl<'a> CExec<'a> {
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pair_abi |= a.pair_abi;
+            ctx.rust.tuple_abi |= a.tuple_abi;
+            ctx.rust.wide_abi |= a.wide_abi;
         }
         self.activations += 1;
         // An activation whose call stack is that of a cut point (or leads to one) names its

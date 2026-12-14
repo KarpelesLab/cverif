@@ -10,9 +10,10 @@ pub(super) const INFER_FLOAT: TypeId = TypeId::MAX - 1;
 pub(super) const INFER_OPTION: TypeId = TypeId::MAX - 2;
 
 const INFER_RESULT: TypeId = TypeId::MAX - 3;
+pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
 
 fn inferred(ty: TypeId) -> bool {
-    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT)
+    matches!(ty, INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE)
 }
 
 fn float(ty: TypeId) -> bool {
@@ -117,6 +118,28 @@ impl<'a> Parser<'_, 'a> {
     /// Resolve a literal subtree before handing it to the shared IR. The only
     /// defaulting done here is where no further constraint is possible.
     pub(super) fn resolve(&mut self, mut x: Expr, ty: TypeId) -> Result<Expr> {
+        if x.ty == INFER_TUPLE && types::is_tuple(self.prog, ty) {
+            x.ty = ty;
+            x.kind = match x.kind {
+                EK::Compound { items, .. } => {
+                    let Type::Record(id) = *self.prog.ty(ty) else {
+                        unreachable!()
+                    };
+                    let fields = self.prog.records[id as usize].fields.clone();
+                    if items.len() != fields.len() {
+                        return Err("Rust tuple arity mismatch".into());
+                    }
+                    let mut values = Vec::new();
+                    for ((_, item), field) in items.into_iter().zip(fields) {
+                        values.push((field.offset, self.resolve(item, field.ty)?));
+                    }
+                    return Ok(self.aggregate(x.loc, ty, values));
+                }
+                EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
+                EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
+                _ => return Err("unsupported inferred Rust tuple".into()),
+            };
+        }
         if x.ty == INFER_RESULT && self.prog.rust_results.contains_key(&ty) {
             x.ty = ty;
             x.kind = match x.kind {

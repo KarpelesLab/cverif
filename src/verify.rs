@@ -8222,6 +8222,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     return Err(Stop::Undefined);
                 }
                 if let Some(v) = ret
+                    && crate::rust::tagged::word_tuple(p, f.ty.ret)
+                {
+                    let first = cx.read_bytes(ctx, v, 4);
+                    let addr = ctx.tm.add_const(v, 4);
+                    let second = cx.read_bytes(ctx, addr, 4);
+                    prove_eq(ctx, first, m.regs[0], "Rust tuple field 0")?;
+                    prove_eq(ctx, second, m.regs[1], "Rust tuple field 1")?;
+                } else if let Some(v) = ret
                     && crate::rust::tagged::pair(p, f.ty.ret)
                 {
                     let tag_addr = ctx.tm.add_const(v, 4);
@@ -10443,6 +10451,7 @@ fn verify_attempt(
     // modelled as a private object.
     let ret_slot = if record(f.ty.ret)
         && !crate::rust::tagged::pair(prog, f.ty.ret)
+        && !crate::rust::tagged::word_tuple(prog, f.ty.ret)
         && prog.size_of(f.ty.ret).unwrap_or(0) > 4
         && ret_fp.is_none()
     {
@@ -11384,6 +11393,16 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust enum values have valid discriminants".into());
+    }
+    if ctx.rust.tuple_abi {
+        out.report
+            .assumes
+            .push("Rust two-word integer tuples use two argument or result words in field order".into());
+    }
+    if ctx.rust.wide_abi {
+        out.report
+            .assumes
+            .push("Rust 64-bit integers use AAPCS doubleword alignment and word order".into());
     }
     if ctx.rust.pair_abi {
         out.report
