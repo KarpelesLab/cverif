@@ -1746,6 +1746,44 @@ fn written_clang() {
     written(CLANG);
 }
 
+/// Carry a nested initializer's null check through a separately marked
+/// wrapper. The condition holds for the local box used by entry (#74).
+#[test]
+fn nested_initializer_in_marked_wrapper() {
+    let src = root().join("tests/corpus/ct_nested_init.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [&[][..], &["SECRET_COUNT"][..]] {
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let mut opts = options();
+            opts.ct.funcs.extend([
+                ("wipe".into(), vec!["*0".into()]),
+                ("start".into(), vec!["*1".into()]),
+                ("entry".into(), vec!["*0".into(), "*1".into()]),
+            ]);
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            if defs.is_empty() {
+                for name in ["entry", "start", "end", "update", "init", "finish", "wipe"] {
+                    let f = func(&r, name);
+                    assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+                }
+            } else {
+                for name in ["entry", "update"] {
+                    let status = &func(&r, name).status;
+                    assert!(
+                        matches!(status, Status::CtViolation(_)),
+                        "{} {name}: {status:?}",
+                        cc.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ----- what the calls of a helper show of its arguments (`ct_facts.c`) -------------------------
 
 /// trezor-crypto's `hmac_sha256_Final` as a separate function (#74): it stores the digest

@@ -357,7 +357,14 @@ parameter, as the function's own store there).  A helper's check also records th
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
 returns without writing for a null pointer, only for an argument the path condition shows is
-not null).  For an unmarked helper called only directly in the source cverif read, each
+not null). A wrapper can pass on a conditional write through a nested pointer.
+For example, a separately marked `hmac_sha256_Init` calls `sha256_Init(&hctx->ctx)`.
+If the latter always sets the count for a non-null argument, the wrapper records
+that condition at the offset of `ctx`. Its caller can use the write when it
+proves that the nested address is non-null, as it can for a local context.
+Any secret writes that can overlap the count still make it secret.
+
+For an unmarked helper called only directly in the source cverif read, each
 checked call that gives it secrets contributes what it can show about its pointer arguments.
 The helper assumes only what all such calls show. If the helper is named in a body cverif
 skipped or in assembly text, cverif discards these facts. An unrelated skipped body leaves

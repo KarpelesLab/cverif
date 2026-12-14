@@ -417,6 +417,41 @@ const STORE_BYTES: u32 = 4 * StoreMask::BITS;
 /// Most writes a path keeps for [`Checker::written_words`] (see [`Checker::wrote`]).
 const MAX_WRITTEN: usize = 4096;
 
+/// Words written through pointer parameters on every returning path.
+/// A nested initializer may skip its writes for a null argument. The
+/// wrapper can pass that condition on to its callers, even if it is
+/// checked independently and assumes nothing about its parameters.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Writes {
+    pub direct: BTreeMap<usize, (u64, bool)>,
+    /// (Parameter, byte offset that must give a non-null address) to
+    /// a mask of words, relative to the parameter itself.
+    pub guarded: BTreeMap<(usize, u32), u64>,
+}
+
+impl Writes {
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_empty() && self.guarded.is_empty()
+    }
+
+    pub fn intersect(&mut self, other: &Self) {
+        self.direct.retain(|i, (m, z)| {
+            let (wm, wz) = other.direct.get(i).copied().unwrap_or_default();
+            *m &= wm;
+            *z |= wz;
+            *m != 0
+        });
+        intersect_guards(&mut self.guarded, &other.guarded);
+    }
+}
+
+fn intersect_guards(words: &mut BTreeMap<(usize, u32), u64>, other: &BTreeMap<(usize, u32), u64>) {
+    words.retain(|k, mask| {
+        *mask &= other.get(k).copied().unwrap_or(0);
+        *mask != 0
+    });
+}
+
 /// What a program marks, located in the image.
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -448,7 +483,7 @@ pub struct Spec {
     /// that every path that returns writes (see [`Checker::written_words`]): by position, a
     /// mask of the 4-byte words from the address the parameter holds on, and whether that is
     /// only for an argument that is not null.  A function missing here is taken to write none.
-    written: HashMap<String, BTreeMap<usize, (u64, bool)>>,
+    pub(crate) written: HashMap<String, Writes>,
     /// Functions checked for their callers' secrets assuming what every call of theirs shows
     /// of its arguments (see [`Need::facts`]); a function missing here assumes nothing.
     facts: HashMap<String, Facts>,
@@ -1234,7 +1269,7 @@ impl Spec {
     pub fn written_words(&self, name: &str, i: usize) -> (u64, bool) {
         self.written
             .get(name)
-            .and_then(|w| w.get(&i))
+            .and_then(|w| w.direct.get(&i))
             .copied()
             .unwrap_or((0, false))
     }
@@ -1246,7 +1281,18 @@ impl Spec {
     /// `verify::ct_hooks::ct_auto`.)
     pub fn with_written(&self, written: &HashMap<String, BTreeMap<usize, (u64, bool)>>) -> Spec {
         let mut s = self.clone();
-        s.written = written.clone();
+        s.written = written
+            .iter()
+            .map(|(n, w)| {
+                (
+                    n.clone(),
+                    Writes {
+                        direct: w.clone(),
+                        guarded: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
         s
     }
 
@@ -1416,6 +1462,8 @@ impl Spec {
             store_masks: BTreeMap::new(),
             written: Vec::new(),
             written_words: BTreeMap::new(),
+            path_guards: BTreeMap::new(),
+            guarded_words: None,
             assumed_written: BTreeSet::new(),
             wants_written: BTreeSet::new(),
             fresh: Vec::new(),
@@ -1942,6 +1990,10 @@ pub struct Checker {
     /// it to know which bytes of a local object a call gave a value to (see
     /// `verify::ct_hooks::local_secret_bytes`).
     pub written_words: BTreeMap<usize, (Option<u64>, bool)>,
+    // The conditional writes on this path and their intersection over
+    // all returning paths. None until the first return.
+    path_guards: BTreeMap<(usize, u32), u64>,
+    pub(crate) guarded_words: Option<BTreeMap<(usize, u32), u64>>,
     /// Callees whose [`Checker::written_words`] the result took (see [`Spec::written_words`]):
     /// it rests on their checks saying so.
     pub assumed_written: BTreeSet<String>,
@@ -3797,7 +3849,7 @@ impl Checker {
     /// again whenever what the callee's check finds changes.
     pub fn wrote_callee(&mut self, ctx: &mut Ctx, callee: &str, args: &[T]) {
         for (i, &v) in args.iter().enumerate() {
-            let w = self.written_at(ctx, callee, i, v);
+            let w = self.writes_at(ctx, callee, i, v, true);
             for (off, n) in word_runs_of(w) {
                 let a = ctx.tm.add_const(v, off as u64);
                 self.wrote(ctx, a, n);
@@ -3813,18 +3865,45 @@ impl Checker {
     /// not null and the path condition (with what the function's callers show, see
     /// [`Checker::implied_here`]) does not show `v` is not.
     pub fn written_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T) -> u64 {
-        let (w, nonnull) = self.spec.written_words(callee, i);
-        if w == 0 || ctx.tm.width(v) != 32 {
+        self.writes_at(ctx, callee, i, v, false)
+    }
+
+    fn writes_at(&mut self, ctx: &mut Ctx, callee: &str, i: usize, v: T, record: bool) -> u64 {
+        if ctx.tm.width(v) != 32 {
             return 0;
         }
-        if nonnull {
+        let spec = self.spec.clone();
+        let Some(writes) = spec.written.get(callee) else {
+            return 0;
+        };
+        let (mask, nonnull) = spec.written_words(callee, i);
+        let mut known = if nonnull { 0 } else { mask };
+        let direct = (nonnull && mask != 0).then_some((0, mask));
+        let nested = writes
+            .guarded
+            .range((i, 0)..=(i, u32::MAX))
+            .map(|(&(_, off), &w)| (off, w));
+        for (off, w) in direct.into_iter().chain(nested) {
+            let addr = ctx.tm.add_const(v, off as u64);
             let zero = ctx.tm.konst(32, 0);
-            let ne = ctx.tm.ne(v, zero);
-            if !self.implied_here(ctx, ne) {
-                return 0;
+            let ne = ctx.tm.ne(addr, zero);
+            if self.implied_here(ctx, ne) {
+                known |= w;
+            } else if record && ctx.guards.is_empty() && self.path_guards.len() < MAX_WRITTEN {
+                // Here the write is not known unconditionally. If v is a
+                // parameter p plus k bytes, preserve the implication
+                // p + k + off != 0 => these words are written (#74).
+                // Never use it for this call or under a merged guard.
+                let (terms, k) = ctx.tm.linear(v);
+                let [(l, 1)] = terms[..] else { continue };
+                let Some(&p) = self.ptr_params.get(&l) else { continue };
+                let k = k as u32;
+                if k < EXTENT_BYTES && k.is_multiple_of(4) && (w << (k / 4)) != 0 {
+                    *self.path_guards.entry((p, k.wrapping_add(off))).or_default() |= w << (k / 4);
+                }
             }
         }
-        w
+        known
     }
 
     /// Does the path condition imply `goal` (a condition on this copy), with what every call
@@ -3877,6 +3956,10 @@ impl Checker {
     /// the claim is not proved, and the words are not given to callers (see
     /// `verify::ct_hooks::ct_auto`).
     pub fn return_written(&mut self, ctx: &mut Ctx) {
+        match &mut self.guarded_words {
+            Some(previous) => intersect_guards(previous, &self.path_guards),
+            None => self.guarded_words = Some(self.path_guards.clone()),
+        }
         let mut bytes: BTreeMap<usize, [bool; EXTENT_BYTES as usize]> = BTreeMap::new();
         for &(a, n) in &self.written {
             let (terms, k) = ctx.tm.linear(a);
@@ -4193,6 +4276,7 @@ impl Checker {
         // (A segment that starts from a state of the middle of a path, a loop step or a
         // join, knows of no byte written before it: see `Checker::wrote`.)
         self.written.clear();
+        self.path_guards.clear();
         self.fresh.clear();
         self.world_events.clear();
     }
@@ -4436,6 +4520,7 @@ impl Checker {
         self.provisional = false;
         self.failing = false;
         self.written.clear();
+        self.path_guards.clear();
         self.fresh.clear();
         self.world_events.clear();
         if self.secret != self.entry.0
@@ -4501,6 +4586,7 @@ impl Checker {
         self.failing = false;
         self.steps = true;
         self.written.clear();
+        self.path_guards.clear();
         self.fresh.clear();
         self.world_events.clear();
         let mut secret = self.entry.0.clone();
@@ -4937,6 +5023,7 @@ pub struct Outcome {
     /// [`Checker::written_words`]), by position, and whether only for an argument that is
     /// not null.
     pub written: Vec<(usize, u64, bool)>,
+    pub(crate) guarded_words: BTreeMap<(usize, u32), u64>,
     /// Callees whose written words the result took (see [`Checker::assumed_written`]).
     pub assumed_written: Vec<String>,
     /// Callees whose written words would make bytes of a local object public (see

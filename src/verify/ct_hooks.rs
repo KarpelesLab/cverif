@@ -936,6 +936,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         written: (c.written_words.iter())
             .filter_map(|(&i, &(w, nonnull))| w.filter(|&w| w != 0).map(|w| (i, w, nonnull)))
             .collect(),
+        guarded_words: c.guarded_words.clone().unwrap_or_default(),
         assumed_written: c.assumed_written.iter().cloned().collect(),
         wants_written: c.wants_written.iter().cloned().collect(),
         fatal: c.fatal.iter().cloned().collect(),
@@ -1225,6 +1226,7 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
         || !check.dirty_params.is_empty()
         || !check.fixed_stores.is_empty()
         || check.written != c.written
+        || check.guarded_words != c.guarded_words
         || (c.public_return && !check.public_return)
         || check.fatal.iter().any(|n| !c.fatal.contains(n))
         || check.assumed_public.iter().any(|n| !c.assumed_public.contains(n))
@@ -1629,9 +1631,9 @@ pub(super) fn ct_auto(
     let mut fixed: HashMap<String, BTreeSet<u32>> = HashMap::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut dext: HashMap<String, BTreeMap<usize, Option<crate::ct::StoreMask>>> = HashMap::new();
-    let mut wr: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
+    let mut wr: HashMap<String, crate::ct::Writes> = HashMap::new();
     // (What the restart below starts from: the results of the first run, the words found.)
-    let mut seed: HashMap<String, BTreeMap<usize, (u64, bool)>> = HashMap::new();
+    let mut seed: HashMap<String, crate::ct::Writes> = HashMap::new();
     let mut restarted = false;
     let first: Vec<FuncOutcome> = (outs.iter())
         .map(|o| FuncOutcome {
@@ -1759,18 +1761,16 @@ pub(super) fn ct_auto(
             let n = base(&o.report.name);
             match o.report.constant_time.as_ref() {
                 None => {}
-                Some(c) if c.claim == "proved" && !c.written.is_empty() && !no_wr.contains(n) => {
-                    let w: BTreeMap<usize, (u64, bool)> = c.written.iter().map(|&(i, m, z)| (i, (m, z))).collect();
+                Some(c) if c.claim == "proved" && !no_wr.contains(n) => {
+                    let w = crate::ct::Writes {
+                        direct: c.written.iter().map(|&(i, m, z)| (i, (m, z))).collect(),
+                        guarded: c.guarded_words.clone(),
+                    };
                     match more_wr.get_mut(n) {
                         None => {
                             more_wr.insert(n.to_string(), w);
                         }
-                        Some(have) => have.retain(|i, (m, z)| {
-                            let (wm, wz) = w.get(i).copied().unwrap_or((0, false));
-                            *m &= wm;
-                            *z |= wz;
-                            *m != 0
-                        }),
+                        Some(have) => have.intersect(&w),
                     }
                 }
                 _ => {
@@ -1918,8 +1918,8 @@ pub(super) fn ct_auto(
             .with_dirty(&dirty)
             .with_dirty_params(&dparams)
             .with_store_masks(&dext)
-            .with_written(&wr)
             .with_secret_ret(&secret_ret);
+        next.written.clone_from(&wr);
         next.fixed_stores.clone_from(&fixed);
         cur = std::sync::Arc::new(next);
         let with = Options {
