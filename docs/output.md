@@ -294,6 +294,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
+| `Rust enum values have valid discriminants` | [Rust enums](rust.md#semantics-and-limits) |
 | `Rust arrays passed by value use AAPCS aggregate layout` | [Rust arrays](rust.md#function-names-and-calling-conventions) |
 | `Rust slice arguments use a data pointer followed by a 32-bit length` | [Rust slices](rust.md#function-names-and-calling-conventions) |
 | `Rust word arguments and results use AAPCS` | [Rust calling conventions](rust.md#function-names-and-calling-conventions) |

@@ -105,6 +105,20 @@ Without `link_name`, the declaration uses the Rust identifier as the
 symbol. Use simple function declarations with named parameters. Reading
 an import block stops at the first unsupported declaration.
 
+## Modules and macros
+
+Use the crate root when a Rust file declares external modules. For example,
+`cverif image.elf src/lib.rs` follows `mod packet;` into `src/packet.rs`
+or `src/packet/mod.rs`. A literal `#[path]` can select another file.
+Each file retains its own source locations in the coverage report.
+
+The front end expands lexical `macro_rules!` definitions in modules,
+including definitions inherited by child files. It handles item and expression
+invocations, common captures and nested repetitions. Fragment matching and
+hygiene remain partial. Unsupported expansions can leave an expression
+unreadable or prevent reading the module. The `cfg!` macro uses the same
+build predicates as `#[cfg]`. Procedural macros are outside this model.
+
 ## Function names and calling conventions
 
 - `#[no_mangle]` and `#[unsafe(no_mangle)]` use the function name. For
@@ -118,6 +132,9 @@ an import block stops at the first unsupported declaration.
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
+- Inherent methods use the type's original path, such as
+  `app::packet::Header::read`. Calls can use `Self`, a named import or a
+  type alias. The v0 symbol has to identify that owner and item as a method.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
@@ -155,7 +172,10 @@ requirements.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
-  The target is little-endian.
+  The target is little-endian. Checked and overflowing integer operations
+  can produce local `Option` and tuple values. An `unwrap()` requires proof
+  that the value is present. The argument to `unwrap_or` is evaluated even
+  when the value is present.
 - `f32` and `f64` support arithmetic, comparisons, conversions, bit
   reinterpretation and classification methods. Rust float-to-integer casts
   saturate and map NaN to zero. Floating-point calculations share the
@@ -168,9 +188,14 @@ requirements.
   A `for` loop can iterate over a half-open integer range such as `0..n`
   when at least one bound has a known type. Iteration over arrays and
   borrowed slices supports `iter`, `iter_mut`, `copied` and `enumerate`.
-  The usual loop proof and unrolling limits apply. A final
-  `match` can return expressions for integer literals, including alternatives
-  like `2 | 3`, followed by a wildcard arm.
+  The usual loop proof and unrolling limits apply.
+- Scalar `const` items, byte literals, tuple bindings, and fieldless enums
+  with an explicit integer representation are supported. Enum input values
+  are assumed to have a declared discriminant. The verdict lists this
+  assumption. A `match` expression can use literals, byte ranges, constants,
+  alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
+  enum cases can list all values explicitly. For local `Option` values the
+  verifier also handles `if let`, `while let` and `match`.
 - Literal types come from the surrounding expression
   or type annotation. Give a literal-only binding a suffix or annotation,
   such as `let mut n = 0u32;`. Separate calls and pointer accesses into
@@ -183,10 +208,14 @@ requirements.
 - Shared and mutable references, fixed scalar arrays and borrowed scalar
   slices support loads and stores. Safe indexing requires a proof of the
   bounds check on every path. Array copies have independent storage.
+  Subranges and `split_at` or `split_at_mut` retain the original storage.
+  Copies, swaps, fills and reversals need provable bounds and small lengths.
+  A call to a runtime helper also needs a model or the helper's code.
   Methods reached through automatic borrowing can remain unsupported
   when a trait or import might change resolution.
 - Trait resolution, general generic instantiation, procedural macros,
-  volatile operations and atomics remain outside this subset.
+  automatic destruction, async functions, volatile operations and atomics
+  remain outside this subset.
   Unsupported bodies with known
   symbols get `UNSUPPORTED`. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
