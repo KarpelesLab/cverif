@@ -20,6 +20,20 @@ fn output_dir(tag: &str, target: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-numbers-{tag}-{target}"))
 }
 
+fn target_rlib(target: &str, prefix: &str) -> std::path::PathBuf {
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    std::fs::read_dir(String::from_utf8_lossy(&libdir.stdout).trim())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name().unwrap().to_string_lossy().starts_with(prefix) && p.extension().is_some_and(|e| e == "rlib")
+        })
+        .unwrap()
+}
+
 fn compile(tag: &str, src: &str, target: &str, checked: bool) -> Option<Image> {
     let out = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -70,7 +84,12 @@ fn proved(r: Report, src: &str) {
         .map(|f| (&f.name, &f.status))
         .collect();
     assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(r.funcs.len(), src.matches("pub extern").count(), "{:?}", r.absent);
+    assert_eq!(
+        r.funcs.len(),
+        src.matches("pub extern").count() + src.matches("pub fn").count(),
+        "{:?}",
+        r.absent
+    );
 }
 
 #[test]
@@ -762,18 +781,7 @@ fn rustc_unicode_whitespace_table() {
     if Command::new("arm-none-eabi-ld").arg("--version").output().is_err() {
         return;
     }
-    let libdir = Command::new("rustc")
-        .args(["--target", target, "--print", "target-libdir"])
-        .output()
-        .unwrap();
-    let core = std::fs::read_dir(String::from_utf8_lossy(&libdir.stdout).trim())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name().unwrap().to_string_lossy().starts_with("libcore-")
-                && p.extension().is_some_and(|e| e == "rlib")
-        })
-        .unwrap();
+    let core = target_rlib(target, "libcore-");
     let dir = output_dir("whitespace", target);
     let image = dir.join("whitespace.elf");
     let result = Command::new("arm-none-eabi-ld")
@@ -1069,5 +1077,125 @@ fn wide_division_panics_are_checked_in_both_profiles() {
                 r.funcs[0]
             );
         }
+    }
+}
+
+#[test]
+fn rustc_native_float_abi() {
+    let common = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn singles(a:f32,b:f32)->f32{a.copysign(b)}
+        #[unsafe(no_mangle)] pub fn doubles(a:f64,b:f64)->f64{a.copysign(b)}
+        #[unsafe(no_mangle)] pub fn bits(a:f64)->u64{a.to_bits()}
+        #[unsafe(no_mangle)] pub fn unbits(a:u64)->f64{f64::from_bits(a)}
+        #[unsafe(no_mangle)] pub fn cond(a:u32,b:f32,c:f64,d:f32,e:f64)->f64{
+            if a==b.to_bits() && d.is_sign_negative() {c} else {e}
+        }
+        #[unsafe(no_mangle)] pub fn odd(a:u32,b:f64,c:f32,d:u64,e:u32)->u32{a ^ (b.to_bits()>>32) as u32 ^ c.to_bits() ^ d as u32 ^ e}
+        #[unsafe(no_mangle)] pub fn back(a:f32,b:f64,c:f32,d:u32)->f32{if b.is_sign_negative() || d==1 {a} else {c}}
+        #[unsafe(no_mangle)] pub fn double_stack(a:f64,b:f64,c:f64,d:f64,e:f64,f:f64,g:f64,h:f64,i:f64,j:f32,k:u32)->f64{
+            if j.to_bits() == k {i} else {h}
+        }
+        #[unsafe(no_mangle)] pub fn fp_sign(a:f64)->bool{a.is_sign_positive()}
+        #[unsafe(no_mangle)] pub fn fp_class(a:f64)->bool{a.is_subnormal()}
+        #[unsafe(no_mangle)] pub fn fp_normal(a:f64)->bool{a.is_normal()}
+        #[unsafe(no_mangle)] pub fn fp_inf(a:f64)->bool{a.is_infinite()}
+        #[unsafe(no_mangle)] pub fn fp_finite(a:f64)->bool{a.is_finite()}
+        #[unsafe(no_mangle)] pub fn fp_abs(a:f64)->f64{a.abs()}
+        #[unsafe(no_mangle)] pub fn fp_neg(a:f64)->f64{-a}
+        #[unsafe(no_mangle)] pub fn fp_select(x:u8,a:f64,y:u32,b:f64)->f64{ if (x as u32)>y {a} else {b}}
+    "#;
+    let hard_only = r#"
+        #[unsafe(no_mangle)] pub fn fp_add(a:f64,b:f64)->f64{a+b}
+        #[unsafe(no_mangle)] pub fn fp_scale(a:f32,b:f32)->f32{a*b}
+        #[unsafe(no_mangle)] pub fn fp_mixed(a:f32,b:u32,c:f64,d:f32)->f64{c+(a*d) as f64 + b as f64}
+        #[unsafe(no_mangle)] pub fn fp_cast(a:f64)->i32{a as i32}
+        #[unsafe(no_mangle)] pub fn fp_cmp(a:f64,b:f64)->bool{a<b}
+    "#;
+    for (target, pcs) in [
+        ("thumbv7em-none-eabi", "base AAPCS"),
+        ("thumbv7em-none-eabihf", "AAPCS-VFP"),
+    ] {
+        let hard = target.ends_with("hf");
+        let src = if hard {
+            format!("{common}{hard_only}")
+        } else {
+            common.to_owned()
+        };
+        let Some(image) = compile("native-fp", &src, target, true) else {
+            continue;
+        };
+        assert_eq!(image.hard_float, hard);
+        let r = checked(&image, &src);
+        let expected = format!("Rust native f32 and f64 arguments and results use {pcs}");
+        for f in &r.funcs {
+            assert!(f.assumes.contains(&expected), "{f:?}");
+        }
+        proved(r, &src);
+        for (name, old, replacement) in [
+            ("singles", "a.copysign(b)", "b.copysign(a)"),
+            ("cond", "{c} else {e}", "{e} else {c}"),
+            ("back", "{a} else {c}", "{c} else {a}"),
+            ("double_stack", "{i} else {h}", "{h} else {i}"),
+            ("odd", "d as u32 ^ e", "d as u32 ^ a"),
+        ] {
+            let p = cverif::rust::parse_text("native.rs", &src.replace(old, replacement)).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target}: {f:?}");
+        }
+    }
+}
+
+#[test]
+fn rustc_linked_float_comparisons() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn single(a:f32,b:f32)->bool{a<b}
+        #[unsafe(no_mangle)] pub fn double(a:f64,b:f64)->bool{a<b}
+        #[unsafe(no_mangle)] pub fn unordered(a:f64)->bool{a.is_nan()}
+    "#;
+    let target = "thumbv7em-none-eabi";
+    let Some(obj) = compile("soft-compare", src, target, false) else {
+        return;
+    };
+    if obj.externals.values().any(|n| n == "__aeabi_dcmplt") {
+        let r = check(&obj, src);
+        let f = r.funcs.iter().find(|f| f.name == "double").unwrap();
+        assert!(
+            matches!(&f.status,Status::Unsupported(reason) if reason.contains("__aeabi_dcmplt")),
+            "{f:?}"
+        );
+    }
+    if Command::new("arm-none-eabi-ld").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = output_dir("soft-compare", target);
+    let path = dir.join("soft.elf");
+    let output = Command::new("arm-none-eabi-ld")
+        .args([
+            "--gc-sections",
+            "--entry=single",
+            "-udouble",
+            "-uunordered",
+            "-Ttext=0x08000000",
+        ])
+        .arg(dir.join("numbers.o"))
+        .arg(target_rlib(target, "libcompiler_builtins-"))
+        .arg("-o")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let image = Image::from_elf(&std::fs::read(path).unwrap()).unwrap();
+    let r = check(&image, src);
+    for name in ["single", "double", "unordered"] {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    let wrong = check(&image, &src.replace("a<b", "a<=b"));
+    for name in ["single", "double"] {
+        let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
 }

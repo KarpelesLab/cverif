@@ -11426,6 +11426,12 @@ fn verify_attempt(
             .assumes
             .push("Rust 64-bit integers use AAPCS doubleword alignment and word order".into());
     }
+    if ctx.rust.float_abi {
+        let pcs = if image.hard_float { "AAPCS-VFP" } else { "base AAPCS" };
+        out.report
+            .assumes
+            .push(format!("Rust native f32 and f64 arguments and results use {pcs}"));
+    }
     if ctx.rust.pair_abi {
         out.report
             .assumes

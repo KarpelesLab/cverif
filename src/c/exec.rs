@@ -11989,6 +11989,7 @@ impl<'a> CExec<'a> {
             ctx.rust.object_abi |= a.object_abi;
             ctx.rust.atomic_access |= a.atomic_access;
             ctx.rust.wide_abi |= a.wide_abi;
+            ctx.rust.float_abi |= a.float_abi;
             ctx.rust.narrow_abi |= a.narrow_abi;
         }
         self.activations += 1;

@@ -59,6 +59,7 @@ pub(crate) struct Assumptions {
     pub object_abi: bool,
     pub atomic_access: bool,
     pub wide_abi: bool,
+    pub float_abi: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
     pub str_boundary: bool,
@@ -430,11 +431,12 @@ fn signature(
     }
     // Native integer arguments and results narrower than a word
     // carry only their low bits. The verifier handles bool separately.
+    // Native f32 and f64 use the image's base or VFP calling convention.
     if !c_abi
         && params
             .iter()
             .chain([&ret])
-            .any(|&t| t != VOID && !prog.is_integer(t) && prog.bits(t) != 32)
+            .any(|&t| t != VOID && !prog.is_arith(t) && prog.bits(t) != 32)
     {
         return Err("unsupported native Rust scalar calling convention".into());
     }
@@ -844,6 +846,7 @@ fn register_function(prog: &mut Program, id: u32, c_abi: bool, mangled: bool, me
             object_abi: ty.params.iter().any(|&t| dynamic::is_object(prog, t)),
             tuple_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::word_tuple(prog, t)),
             wide_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| matches!(t, LLONG | ULLONG)),
+            float_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| prog.is_float(t)),
             enum_values: false,
             char_values: false,
             str_boundary: false,

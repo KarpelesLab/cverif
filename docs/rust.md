@@ -260,6 +260,15 @@ access, `sym` and `clobber_abi` remain unsupported.
   assumes two consecutive argument or result words in field order.
   For example, `(u32, i32)` returns the first field in `r0` and the second
   in `r1`. The report lists the relevant assumptions.
+- Native `f32` and `f64` follow the floating-point calling convention
+  recorded in the image. Base AAPCS uses core registers and the stack,
+  with doubleword alignment for `f64`. AAPCS-VFP allocates floating-point
+  arguments in `s0` through `s15` independently of integer arguments.
+  A double takes an aligned pair, and a later single can fill a gap.
+  Floating-point results use `s0` or `d0` under AAPCS-VFP. The report
+  states the assumed convention. On soft-float targets rustc may emit
+  calls to runtime helpers. Verifying those calls requires linked code
+  and a proof of its contract.
 - For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
   the report records the assumed word order. The first word is the tag
   (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
