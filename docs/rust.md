@@ -281,6 +281,29 @@ Options are limited to `nomem`, `nostack`, `pure` with `nomem`, and
 `preserves_flags`. Branches, labels, carry inputs, memory operands, stack
 access, `sym` and `clobber_abi` remain unsupported.
 
+## Naked Thumb functions
+
+A function marked `#[unsafe(naked)]` can contain one call to
+`core::arch::naked_asm!`, including through a named import.
+
+```rust
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub extern "C" fn add_seven(_: u32) -> u32 {
+    core::arch::naked_asm!("adds r0, #{n}", "bx lr", n = const 7);
+}
+```
+
+The macro accepts one or more ASCII template strings, explicit registers
+in the instructions and 32-bit integer `const` operands. Double the braces
+of register lists or use `options(raw)` on a template without operands.
+The [assembly identity check](assembly.md#functions-written-in-assembly)
+checks the encodings, including local branch targets and the return
+instruction. It reports `PROVED` with the note *by identity with the asm
+text* on a match. Callers treat the function as opaque. Identity alone
+leaves a requested constant-time check `INCONCLUSIVE`. The `sym` operand
+and functions with additional Rust statements remain unsupported.
+
 ## Function names and calling conventions
 
 - `#[no_mangle]` and `#[unsafe(no_mangle)]` use the function name. For
@@ -881,7 +904,7 @@ requirements.
   the return value before running these destructors. Moves, overwrites,
   nested owners and unwinding remain unsupported.
 - General generic instantiation, arbitrary enum layouts, procedural macros,
-  async functions and naked Rust assembly remain outside this subset.
+  and async functions remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes
   native functions marked `#[track_caller]` or `#[target_feature]` when
   their mangled names match. When an item may change the interpretation of

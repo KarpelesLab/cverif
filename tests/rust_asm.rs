@@ -7,6 +7,7 @@ mod rust_source;
 #[test]
 fn real_thumb_templates() {
     rust_source::check_fixture("rust_asm", 12);
+    rust_source::check_fixture("rust_naked", 5);
 }
 
 fn raw(source: &str, code: &[u8]) -> Status {
@@ -88,4 +89,84 @@ fn unresolved_macros_never_become_core_assembly() {
         let status = raw(&src, &[0x70, 0x47]);
         assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
     }
+}
+
+#[test]
+fn naked_identity_and_timing_are_separate() {
+    let source = r#"
+        use core::arch::naked_asm as body;
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub extern "C" fn f(x: u32) -> u32 {
+            body!("adds r0, #{0}", "bx lr", const 7);
+        }
+    "#;
+    let code = &[7, 0x30, 0x70, 0x47]; // adds r0, #7; bx lr
+    let p = cverif::rust::parse_text("asm.rs", source).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let r = verify(&p, &image, &Default::default());
+    let f = &r.funcs[0];
+    assert_eq!(f.status, Status::Proved);
+    assert_eq!(f.note.as_deref(), Some("by identity with the asm text"));
+    assert!(f.assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(r.asm_lints.is_empty());
+    assert!(p.funcs[0].opaque);
+    let mut opts = cverif::verify::Options::default();
+    opts.ct.funcs.push(("f".into(), vec!["x".into()]));
+    let r = verify(&p, &image, &opts);
+    assert!(matches!(&r.funcs[0].status, Status::Inconclusive(s) if s.contains("constant time")));
+    assert!(r.funcs[0].constant_time.is_none());
+    for altered in [
+        source.replace("adds", "subs"),
+        source.replace("const 7", "const 8"),
+        source.replace("bx lr", "bx r3"),
+        source.replace("adds r0", "add r0"),
+    ] {
+        let result = raw(&altered, code);
+        assert!(matches!(result, Status::Mismatch(_)), "{altered} -> {result:?}");
+    }
+}
+
+#[test]
+fn naked_requires_one_standard_macro() {
+    let code = &[0, 0xba, 0x70, 0x47];
+    for (header, body) in [
+        ("", r#"naked_asm!("rev r0,r0", "bx lr")"#),
+        ("mod core {}", r#"core::arch::naked_asm!("rev r0,r0", "bx lr")"#),
+        ("mod std {}", r#"std::arch::naked_asm!("rev r0,r0", "bx lr")"#),
+        (
+            "use other::core::arch::naked_asm;",
+            r#"naked_asm!("rev r0,r0", "bx lr")"#,
+        ),
+        (
+            "use core::arch::naked_asm; macro_rules! naked_asm { (yes) => { 0 } }",
+            r#"naked_asm!("rev r0,r0", "bx lr")"#,
+        ),
+        (
+            "",
+            r#"core::arch::naked_asm!("rev r0,r0"); core::arch::naked_asm!("bx lr")"#,
+        ),
+        ("", r#"core::arch::naked_asm!("rev r0,r0", "bx lr"); x"#),
+        ("", r#"core::arch::asm!("rev r0,r0", "bx lr")"#),
+        ("", r#"core::arch::naked_asm!("rev r0,r0", "bx lr", options(nostack))"#),
+        ("", r#"core::arch::naked_asm!("rev r0,r0", "bx lr", in("r0") x)"#),
+        ("", r#"core::arch::naked_asm!("rev r0,r0", "bx lr", const x)"#),
+        ("", r#"core::arch::naked_asm!("rev r0,r0", "bx lr", sym other)"#),
+        (
+            "",
+            r#"core::arch::naked_asm!("rev r0,r0", "bx lr", const 1, options(raw))"#,
+        ),
+        ("", "x.swap_bytes()"),
+    ] {
+        let source = format!(r#"{header} #[unsafe(naked)] #[no_mangle] extern "C" fn f(x:u32)->u32 {{ {body} }}"#);
+        let result = raw(&source, code);
+        assert!(matches!(result, Status::Unsupported(_)), "{source} -> {result:?}");
+    }
+    assert!(matches!(
+        raw(
+            r#"#[no_mangle] extern "C" fn f() { core::arch::naked_asm!("rev r0,r0","bx lr") }"#,
+            code
+        ),
+        Status::Unsupported(_)
+    ));
 }

@@ -627,6 +627,7 @@ fn signature(
 /// item (including cfg and procedural macros) preclude a verdict on that body.
 #[derive(Default)]
 struct Export<'a> {
+    naked: bool,
     repr: Option<&'a str>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
@@ -702,6 +703,12 @@ impl<'a> Export<'a> {
             "inline" | "cold" | "must_use" | "allow" | "expect" | "deny" | "warn" | "forbid" | "doc"
             | "link_section" | "used" | "deprecated" => {}
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
+            "naked" => {
+                attr.done()?;
+                if std::mem::replace(&mut self.naked, true) {
+                    return Err("duplicate Rust naked attribute".into());
+                }
+            }
             "non_exhaustive" => attr.done()?,
             "repr" => {
                 let mut args = attr.group("(")?;
@@ -970,6 +977,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         generic::erase_lifetimes(&mut head);
         if head.peek() == "<"
             && owner.is_none()
+            && !export.naked
             && export.symbol.is_none()
             && export.unsupported.is_none()
             && let Some(body) = body
@@ -992,6 +1000,12 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             .into(),
         };
         let mut f = declaration(sym, loc);
+        if export.naked {
+            // The caller sees an opaque call. The function's own check
+            // compares the assembled text in verify_naked.
+            f.opaque = true;
+            prog.naked.insert(f.name.clone());
+        }
         let original = head;
         let scoped;
         let names = if bindings.is_empty() {
@@ -1284,6 +1298,7 @@ pub(crate) fn parse_unit(
         let parsed = if let Some(why) = &f.unsupported {
             Err(why.clone())
         } else {
+            let naked = f.opaque;
             let mut parser = Parser {
                 control: Default::default(),
                 closures: HashMap::new(),
@@ -1309,7 +1324,12 @@ pub(crate) fn parse_unit(
                     || body.t.iter().any(|t| t.text == "use"),
                 prog,
             };
-            parser.block(body, true, 0).and_then(|tree| {
+            let tree = if naked {
+                parser.naked_asm(body)
+            } else {
+                parser.block(body, true, 0)
+            };
+            tree.and_then(|tree| {
                 parser.prog.funcs[id as usize].locals = parser.locals;
                 parser.prog.stmt_exprs.extend(parser.control.pending);
                 if parser.control.atomic {

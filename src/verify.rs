@@ -10430,6 +10430,8 @@ fn names_global(prog: &Program, fid: u32, name: &str) -> bool {
 /// calls as calls (see `with_culprit`).
 const CALLS_COMPARED: &str = "; calls compared first: ";
 
+const RUST_CORE_PATHS: &str = "Rust core paths and std re-exports refer to the standard core library";
+
 /// Whether the attempt that compared calls as calls found the binary passing another value
 /// to a call than the source does (the calls themselves in step): what a function compiled
 /// for its callers with another calling convention shows (see `private_conventions`).
@@ -10529,6 +10531,12 @@ fn verify_attempt(
     };
     if prog.naked.contains(&f.name) && !naked_noreturn_calls(prog, f) {
         verify_naked(prog, image, env, fid, sym, &mut out);
+        if out.report.status == Status::Proved && prog.rust.contains_key(&fid) {
+            out.report.assumes.push(RUST_CORE_PATHS.into());
+            if opts.ct_spec.as_ref().is_some_and(|s| s.is_ct(&f.name)) {
+                out.report.status = Status::Inconclusive("assembly identity does not establish constant time".into());
+            }
+        }
         out.report.millis = start.elapsed().as_millis();
         return (out, None);
     }
@@ -11833,9 +11841,7 @@ fn verify_attempt(
             .push("Rust Option and Result word pairs use a 32-bit tag followed by the payload".into());
     }
     if ctx.rust.core_paths {
-        out.report
-            .assumes
-            .push("Rust core paths and std re-exports refer to the standard core library".into());
+        out.report.assumes.push(RUST_CORE_PATHS.into());
     }
     if ctx.rust.native_record_abi {
         out.report.assumes.push(

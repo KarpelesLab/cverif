@@ -420,6 +420,7 @@ impl Names {
                             | "mem"
                             | "arch"
                             | "arch::asm"
+                            | "arch::naked_asm"
                             | "mem::offset_of"
                             | "mem::size_of"
                             | "mem::size_of_val"

@@ -1,6 +1,7 @@
 //! Rust inline Thumb assembly. Instantiate register operands independently
 //! of the binary, then use the shared assembler and executor. Accept only
 //! straight-line text whose register and flag effects are accounted for.
+//! Naked functions use a separate check by identity with the assembled text.
 
 use super::expr::expr;
 use super::*;
@@ -25,12 +26,15 @@ struct Options {
     pure: bool,
     preserves_flags: bool,
     nostack: bool,
+    raw: bool,
 }
 
 impl Options {
-    fn parse(&mut self, mut list: Cursor<'_>) -> Result<()> {
+    fn parse(&mut self, mut list: Cursor<'_>, naked: bool) -> Result<()> {
         while !list.t.is_empty() {
             let flag = match list.ident()? {
+                "raw" if naked => &mut self.raw,
+                other if naked => return Err(format!("unsupported naked_asm option '{other}'")),
                 "nomem" => &mut self.nomem,
                 "pure" => &mut self.pure,
                 "preserves_flags" => &mut self.preserves_flags,
@@ -123,7 +127,37 @@ impl<'a> Parser<'_, 'a> {
         Ok(arg)
     }
 
-    pub(super) fn inline_asm(&mut self, loc: Loc, mut c: Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn inline_asm(&mut self, loc: Loc, c: Cursor<'a>, depth: usize) -> Result<Expr> {
+        self.assembly(loc, c, depth, false)
+    }
+
+    // A naked function consists of exactly one invocation. The return
+    // instruction is part of the text even for a function returning a value.
+    pub(super) fn naked_asm(&mut self, mut body: Cursor<'a>) -> Result<Stmt> {
+        let loc = body.loc();
+        let mut name = body.ident()?.to_owned();
+        while body.eat("::") {
+            name = modules::join(&name, body.ident()?);
+        }
+        let path = self.names.resolve(self.module, &name)?;
+        if self.names.standard_item(&path) != Some("arch::naked_asm") {
+            return Err("expected core::arch::naked_asm! in a naked function".into());
+        }
+        body.expect("!")?;
+        let open = body.peek();
+        if !matches!(open, "(" | "{" | "[") {
+            return Err("expected naked_asm arguments".into());
+        }
+        let args = body.group(open)?;
+        body.eat(";");
+        body.done()?;
+        Ok(Stmt {
+            loc,
+            kind: SK::Expr(self.assembly(loc, args, 0, true)?),
+        })
+    }
+
+    fn assembly(&mut self, loc: Loc, mut c: Cursor<'a>, depth: usize, naked: bool) -> Result<Expr> {
         self.core_paths = true;
         let mut text = literal(&mut c)?;
         let mut options = Options::default();
@@ -132,7 +166,7 @@ impl<'a> Parser<'_, 'a> {
         while c.eat(",") && !c.t.is_empty() {
             if c.eat("options") {
                 flags = true;
-                options.parse(c.group("(")?)?;
+                options.parse(c.group("(")?, naked)?;
             } else if flags {
                 return Err("Rust asm operands after options".into());
             } else if args.is_empty() && string::is_literal(c.peek()) {
@@ -142,11 +176,15 @@ impl<'a> Parser<'_, 'a> {
                 if args.len() == 32 {
                     return Err("too many Rust asm operands".into());
                 }
-                args.push(self.asm_argument(&mut c, depth)?);
+                let arg = self.asm_argument(&mut c, depth)?;
+                if naked && arg.immediate.is_none() {
+                    return Err("expected a const operand in naked_asm".into());
+                }
+                args.push(arg);
             }
         }
         c.done()?;
-        let asm = instantiate(&text, args, options)?;
+        let asm = instantiate(&text, args, options, naked)?;
         Ok(expr(loc, VOID, EK::Asm(Arc::new(asm))))
     }
 }
@@ -160,7 +198,7 @@ fn place(value: Expr) -> Result<Expr> {
     Err("expected a named word local for Rust asm output".into())
 }
 
-fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options) -> Result<Asm> {
+fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) -> Result<Asm> {
     let mut fixed = 0u16;
     for r in args.iter().filter_map(|arg| arg.fixed) {
         if fixed & (1 << r) != 0 {
@@ -214,6 +252,26 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options) -> Result<Asm
             slots.push(value);
         }
     }
+    if naked {
+        // The template controls every register. No compiler-chosen
+        // operands or clobbers participate in an identity check.
+        let body = if opts.raw {
+            if !slots.is_empty() || !named.is_empty() {
+                return Err("raw naked_asm with operands".into());
+            }
+            text.to_owned()
+        } else {
+            format_template(text, &slots, &named, u16::MAX)?
+        };
+        if !assembler::parse(&body)?
+            .iter()
+            .any(|s| matches!(s, assembler::Stmt::Insn(_)))
+        {
+            return Err("expected instructions in naked_asm".into());
+        }
+        asm.template = format!(".syntax unified\n{body}");
+        return Ok(asm);
+    }
     if opts.pure && (!opts.nomem || outputs == 0) {
         return Err("expected pure Rust asm with nomem and an output".into());
     }
@@ -235,18 +293,23 @@ fn format_template(mut text: &str, slots: &[String], named: &HashMap<&str, Strin
     let mut out = String::new();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     loop {
-        let (literal, rest) = text
-            .split_once('{')
-            .map_or((text, None), |(lit, rest)| (lit, Some(rest)));
-        if literal.contains('}')
-            || literal
-                .split(|c| !word(c))
-                .any(|token| assembler::reg_of(&token.to_ascii_lowercase()).is_some_and(|r| fixed & (1 << r) == 0))
+        let (literal, rest) = text.split_at(text.find(['{', '}']).unwrap_or(text.len()));
+        if literal
+            .split(|c| !word(c))
+            .any(|token| assembler::reg_of(&token.to_ascii_lowercase()).is_some_and(|r| fixed & (1 << r) == 0))
         {
-            return Err("unmatched brace or undeclared explicit Rust asm register".into());
+            return Err("undeclared explicit Rust asm register".into());
         }
         out.push_str(literal);
-        let Some(rest) = rest else { break };
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            out.push(rest.as_bytes()[0] as char);
+            text = &rest[2..];
+            continue;
+        }
+        let rest = rest.strip_prefix('{').ok_or("unmatched Rust asm brace")?;
         let (key, tail) = rest.split_once('}').ok_or("unclosed Rust asm placeholder")?;
         if literal.ends_with(word) || tail.starts_with(word) || tail.starts_with('{') {
             return Err("concatenated Rust asm operands".into());
