@@ -2110,3 +2110,43 @@ fn transparent_bool_requires_a_full_zero_or_one() {
         ));
     }
 }
+
+#[test]
+fn rustc_numeric_methods_through_references() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn change(x:&mut u16) { *x = x.to_be(); }
+        #[unsafe(no_mangle)] pub fn word(x:&u32)->u32 { x.to_le() }
+        #[unsafe(no_mangle)] pub fn wide(x:&u64)->u64 { x.swap_bytes() }
+        #[unsafe(no_mangle)] pub fn byte(x:&u8)->u8 { x.wrapping_add(3) }
+        #[unsafe(no_mangle)] pub fn bits(x:&f32)->u32 { x.to_bits() }
+        #[unsafe(no_mangle)] pub fn bits64(x:&mut f64)->u64 { x.to_bits() }
+    "#;
+    let Some(image) = compile("numeric-refs", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    let other = src
+        .replace("x.to_be()", "x.to_le()")
+        .replace("x.to_bits()", "x.abs().to_bits()");
+    let report = check(&image, &other);
+    for name in ["change", "bits", "bits64"] {
+        let function = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(function.status, Status::Mismatch(_)), "{function:?}");
+    }
+}
+
+#[test]
+fn a_trait_on_the_reference_can_override_the_number() {
+    let src = "#[no_mangle] fn f(x:&u32)->u32 { x.to_le() }";
+    let load = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert_eq!(check(&load, src).funcs[0].status, Status::Proved);
+    for prefix in [
+        "trait T { fn to_le(self)->u32; } impl T for &u32 { fn to_le(self)->u32 { 0 } }",
+        "trait T { fn r#to_le(&self)->u32; }",
+        "use external::Extension;",
+        "use external::Extension as _;",
+    ] {
+        let report = check(&load, &format!("{prefix} {src}"));
+        assert!(matches!(report.funcs[0].status, Status::Unsupported(_)), "{prefix}");
+    }
+}

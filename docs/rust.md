@@ -444,6 +444,9 @@ requirements.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
+  Calls on integer and floating-point references such as `x.to_be()`
+  and `x.to_bits()` can dereference the number when no competing trait
+  could supply the method on the reference.
   The target is little-endian. Checked and overflowing integer operations
   can produce local `Option` and tuple values. An `unwrap()` requires proof
   that the value is present. The argument to `unwrap_or` is evaluated even

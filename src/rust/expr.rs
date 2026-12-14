@@ -517,6 +517,14 @@ impl<'a> Parser<'_, 'a> {
         self.call(loc, id, self.prog.funcs[id as usize].ty.clone(), args)
     }
 
+    fn load_pointee(&mut self, loc: Loc, ty: TypeId, ptr: Expr) -> Expr {
+        // Rust raw memory has no C effective-type restriction. The program
+        // may follow this body from another unit.
+        self.prog.strict_aliasing_off = true;
+        let place = expr(loc, ty, EK::Deref(Box::new(ptr)));
+        expr(loc, ty, EK::Load(Box::new(place)))
+    }
+
     fn method(&mut self, a: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
         if inferred(ty) {
@@ -554,9 +562,17 @@ impl<'a> Parser<'_, 'a> {
         if owner == RUST_CHAR || owner == UCHAR && name.contains("ascii") {
             return self.char_method(a, owner, name, args, depth);
         }
-        if super::memory::is_ref(self.prog, ty) {
-            return Err(format!("unsupported reference method '{name}'"));
-        }
+        let (a, ty) = if owner != ty {
+            if !integer(owner) && !float(owner) {
+                return Err(format!("unsupported reference method '{name}'"));
+            }
+            // A trait on &T or &mut T takes precedence over a numeric
+            // method on T. Resolve that possibility before the load.
+            self.check_memory_method(name)?;
+            (self.load_pointee(loc, owner, a), owner)
+        } else {
+            (a, ty)
+        };
         if matches!(name, "map_or" | "map_or_else")
             && (option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty))
         {
@@ -738,9 +754,7 @@ impl<'a> Parser<'_, 'a> {
             ) => Ok(self.builtin(format!("__builtin_rust.{name}"), BOOL, vec![x])),
             ("abs", None) => Ok(self.builtin(format!("__builtin_fabs{suffix}"), ty, vec![x])),
             ("total_cmp", Some(y)) if memory::is_ref(self.prog, y.ty) && self.prog.pointee(y.ty) == Some(ty) => {
-                let place = expr(y.loc, ty, EK::Deref(Box::new(y)));
-                let other = expr(place.loc, ty, EK::Load(Box::new(place)));
-                self.prog.strict_aliasing_off = true;
+                let other = self.load_pointee(y.loc, ty, y);
                 Ok(self.builtin(
                     "__builtin_rust.float.total_cmp".into(),
                     self.names.types.ordering,
@@ -922,11 +936,7 @@ impl<'a> Parser<'_, 'a> {
                             return Err("expected a pointer".into());
                         }
                         let ty = self.prog.pointee(x.ty).ok_or("expected a pointer")?;
-                        // Rust raw memory has no C effective-type restriction. The
-                        // program may follow this body from another unit.
-                        self.prog.strict_aliasing_off = true;
-                        let lv = expr(loc, ty, EK::Deref(Box::new(x)));
-                        Ok(expr(loc, ty, EK::Load(Box::new(lv))))
+                        Ok(self.load_pointee(loc, ty, x))
                     }
                     "!" if self.names.types.is_wide(x.ty) => Ok(self.wide_not(x)),
                     "!" if x.ty == BOOL => Ok(Self::boolean(loc, EK::LogNot(Box::new(x)))),
