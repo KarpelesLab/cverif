@@ -259,7 +259,11 @@ impl<'a> Parser<'_, 'a> {
         if c.eat("let") {
             c.eat("mut");
             let name = c.ident()?;
-            let ty = if c.eat(":") { Some(c.ty(self.prog)?) } else { None };
+            let ty = if c.eat(":") {
+                Some(c.ty(self.prog, self.names, self.module)?)
+            } else {
+                None
+            };
             c.expect("=")?;
             let value = self.value(c, ty)?;
             c.expect(";")?;

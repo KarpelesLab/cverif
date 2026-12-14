@@ -14,6 +14,7 @@ pub(super) fn join(module: &str, name: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Names {
+    pub types: super::types::Types,
     modules: HashSet<String>,
     // Both sides are relative to the crate root. An alias can itself name
     // another alias, even one declared later in the file.

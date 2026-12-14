@@ -13,6 +13,7 @@ pub(crate) mod number;
 pub mod project;
 mod stmt;
 pub(crate) mod symbols;
+mod types;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
 use lex::Token;
@@ -128,7 +129,7 @@ impl<'s> Tokens<'_, 's> {
         Err(format!("unclosed '{open}'"))
     }
 
-    fn ty(&mut self, prog: &mut Program) -> Result<TypeId> {
+    fn ty(&mut self, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
         let borrow = self.eat("&");
         let ptr = self.eat("*");
         if borrow && ptr {
@@ -144,7 +145,10 @@ impl<'s> Tokens<'_, 's> {
         }
         let ty = if self.peek() == "[" {
             let mut array = self.group("[")?;
-            let elem = array.scalar_type()?;
+            let elem = array.scalar_type(names, module)?;
+            if !prog.is_scalar(elem) {
+                return Err("expected scalar array elements".into());
+            }
             if borrow && array.t.is_empty() {
                 return Ok(memory::slice_type(prog, elem));
             }
@@ -153,11 +157,14 @@ impl<'s> Tokens<'_, 's> {
             array.done()?;
             memory::array_type(prog, elem, len)?
         } else {
-            self.scalar_type()?
+            self.scalar_type(names, module)?
         };
+        if borrow || ptr {
+            names.types.require_layout(ty)?;
+        }
         if borrow {
             Ok(memory::reference(prog, ty))
-        } else if ptr && ty != BOOL && prog.is_scalar(ty) {
+        } else if ptr && ty != BOOL && (prog.is_scalar(ty) || names.types.is_struct(ty)) {
             Ok(prog.ptr_to(ty))
         } else if ptr {
             Err("unsupported raw pointer target".into())
@@ -166,9 +173,22 @@ impl<'s> Tokens<'_, 's> {
         }
     }
 
-    fn scalar_type(&mut self) -> Result<TypeId> {
-        let name = self.next()?;
-        primitive(name).ok_or_else(|| format!("unsupported Rust type '{name}'"))
+    fn scalar_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
+        let mut name = self.ident()?.to_owned();
+        while self.eat("::") {
+            name.push_str("::");
+            name.push_str(self.ident()?);
+        }
+        if let Some(ty) = primitive(&name) {
+            return Ok(ty);
+        }
+        let path = names.resolve(module, &name)?;
+        names
+            .types
+            .named
+            .get(&path)
+            .copied()
+            .ok_or_else(|| format!("unsupported Rust type '{name}'"))
     }
 }
 
@@ -257,14 +277,21 @@ fn declaration(name: Arc<str>, loc: Loc) -> Func {
     Func::declaration(name, Arc::new(empty), false, false, loc)
 }
 
-fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: bool) -> Result<()> {
+fn signature(
+    prog: &mut Program,
+    f: &mut Func,
+    head: &mut Cursor<'_>,
+    c_abi: bool,
+    names: &Names,
+    module: &str,
+) -> Result<()> {
     let mut args = head.group("(")?;
     let mut params = Vec::new();
     while !args.t.is_empty() {
         args.eat("mut");
         let name = args.ident()?;
         args.expect(":")?;
-        let ty = args.ty(prog)?;
+        let ty = args.ty(prog, names, module)?;
         params.push(ty);
         f.locals.push(Local { name: name.into(), ty });
         if !args.eat(",") {
@@ -276,7 +303,7 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
             head.group("(")?.done()?;
             VOID
         } else {
-            head.ty(prog)?
+            head.ty(prog, names, module)?
         }
     } else {
         VOID
@@ -290,6 +317,12 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
     }
     if memory::slice_elem(prog, ret).is_some() {
         return Err("returning a Rust slice".into());
+    }
+    for &ty in params.iter().chain([&ret]) {
+        names.types.require_abi(ty)?;
+        if !c_abi && names.types.is_struct(ty) {
+            return Err("native Rust aggregate calling convention".into());
+        }
     }
     // rustc's native ABI need not extend narrow arguments or results to a
     // register, unlike AAPCS. Limit it to single register scalars.
@@ -311,6 +344,7 @@ fn signature(prog: &mut Program, f: &mut Func, head: &mut Cursor<'_>, c_abi: boo
 /// item (including cfg and procedural macros) preclude a verdict on that body.
 #[derive(Default)]
 struct Export<'a> {
+    repr: Option<&'a str>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
     path: Option<&'a str>,
@@ -375,7 +409,31 @@ impl<'a> Export<'a> {
             "no_std" | "no_main" if inner => {}
             "inline" | "cold" | "must_use" | "allow" | "deny" | "warn" | "forbid" | "doc" | "link_section" => {}
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
-            "cfg" | "target_feature" | "track_caller" | "test" | "repr" | "panic_handler" | "rustfmt" => {
+            "repr" => {
+                let mut args = attr.group("(")?;
+                attr.done()?;
+                let repr = args.next()?;
+                args.eat(",");
+                if !args.t.is_empty() || self.repr.replace(repr).is_some() {
+                    self.unsupported = Some("complex Rust repr".into());
+                }
+            }
+            "derive" => {
+                let mut args = attr.group("(")?;
+                attr.done()?;
+                while !args.t.is_empty() {
+                    if !matches!(
+                        args.ident()?,
+                        "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
+                    ) {
+                        return Err("unexpanded Rust derive".into());
+                    }
+                    if !args.eat(",") {
+                        args.done()?;
+                    }
+                }
+            }
+            "cfg" | "target_feature" | "track_caller" | "test" | "panic_handler" | "rustfmt" => {
                 self.unsupported = Some(format!("unsupported attribute '{key}'"));
             }
             _ => return Err(format!("unexpanded Rust attribute '{key}'")),
@@ -391,6 +449,7 @@ fn imports<'a>(
     externs: &mut Externs,
     module: &str,
     mut block: Cursor<'a>,
+    names: &Names,
     out: &mut Vec<Item<'a>>,
 ) -> Result<()> {
     while !block.t.is_empty() {
@@ -415,7 +474,7 @@ fn imports<'a>(
         }
         let name = block.ident()?;
         let mut f = declaration(link.unwrap_or(name).into(), loc);
-        if signature(prog, &mut f, &mut block, true).is_err() || !block.eat(";") {
+        if signature(prog, &mut f, &mut block, true, names, module).is_err() || !block.eat(";") {
             break;
         }
         if f.ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()) {
@@ -435,21 +494,23 @@ fn imports<'a>(
     Ok(())
 }
 
+struct Decl<'a> {
+    module: String,
+    head: Cursor<'a>,
+    body: Option<Cursor<'a>>,
+    loc: Loc,
+    export: Export<'a>,
+}
+
 struct Crate<'a> {
+    decls: Vec<Decl<'a>>,
     name: String,
     names: Names,
     items: Vec<Item<'a>>,
     external: HashMap<&'a str, Cursor<'a>>,
 }
 
-fn items<'a>(
-    prog: &mut Program,
-    externs: &mut Externs,
-    krate: &mut Crate<'a>,
-    module: &str,
-    mut src: Cursor<'a>,
-    depth: usize,
-) -> Result<()> {
+fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: usize) -> Result<()> {
     if depth > 48 {
         return Err("Rust module nesting limit".into());
     }
@@ -507,10 +568,31 @@ fn items<'a>(
                 let body = body
                     .or_else(|| krate.external.remove(path.as_str()))
                     .ok_or_else(|| format!("external module '{path}' needs a source file"))?;
-                items(prog, externs, krate, &path, body, depth + 1)?;
+                items(krate, &path, body, depth + 1)?;
             }
             continue;
         }
+        krate.decls.push(Decl {
+            module: module.into(),
+            head,
+            body,
+            loc,
+            export,
+        });
+    }
+    Ok(())
+}
+
+fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
+    for Decl {
+        module,
+        mut head,
+        body,
+        loc,
+        export,
+    } in std::mem::take(&mut krate.decls)
+    {
+        let module = module.as_str();
         head.eat("const");
         head.eat("unsafe");
         let c_abi = head.eat("extern");
@@ -520,7 +602,7 @@ fn items<'a>(
                 && let Some(block) = body
             {
                 if export.unsupported.is_none() && export.symbol.is_none() {
-                    imports(prog, externs, module, block, &mut krate.items)?;
+                    imports(prog, externs, module, block, &krate.names, &mut krate.items)?;
                 }
                 continue;
             }
@@ -542,7 +624,7 @@ fn items<'a>(
             None => format!("{}::{}", krate.name, modules::join(module, name)).into(),
         };
         let mut f = declaration(sym, loc);
-        if let Err(e) = signature(prog, &mut f, &mut head, c_abi).and_then(|()| head.done()) {
+        if let Err(e) = signature(prog, &mut f, &mut head, c_abi, &krate.names, module).and_then(|()| head.done()) {
             f.locals.clear();
             f.unsupported = Some(e);
         } else {
@@ -609,6 +691,7 @@ pub(crate) fn parse_unit(
     let mut krate = Crate {
         name,
         names: Names::default(),
+        decls: Vec::new(),
         items: Vec::new(),
         external: HashMap::new(),
     };
@@ -620,10 +703,12 @@ pub(crate) fn parse_unit(
             return Err(format!("ambiguous Rust module '{}'", source.module));
         }
     }
-    items(prog, externs, &mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
+    types::collect(prog, &mut krate)?;
+    functions(prog, externs, &mut krate)?;
     let mut functions = HashMap::new();
     for i in &krate.items {
         let path = modules::join(&i.module, i.name);

@@ -440,6 +440,11 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if let Some(&ty) = self.names.types.named.get(&path)
+                    && self.names.types.is_struct(ty)
+                {
+                    return self.construct(loc, ty, c, depth);
+                }
                 let &(id, ref ft) = self
                     .functions
                     .get(&path)
@@ -482,7 +487,7 @@ impl<'a> Parser<'_, 'a> {
             let op = c.next()?;
             x = match op {
                 "as" => {
-                    let to = c.ty(self.prog)?;
+                    let to = c.ty(self.prog, self.names, self.module)?;
                     if x.ty == INFER {
                         x = self.resolve(x, INT)?;
                     }
@@ -491,7 +496,14 @@ impl<'a> Parser<'_, 'a> {
                     }
                     cast(x, to)
                 }
-                "." => self.method(x, c.ident()?, c.group("(")?, nesting)?,
+                "." => {
+                    let name = c.next()?;
+                    if c.peek() == "(" {
+                        self.method(x, name, c.group("(")?, nesting)?
+                    } else {
+                        self.field(x, name)?
+                    }
+                }
                 _ => {
                     let y = self.parse_expr(c, precedence(op) + 1, nesting)?;
                     self.binary(op, x, y)?

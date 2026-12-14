@@ -94,6 +94,7 @@ impl Parser<'_, '_> {
         if self.prog.is_ptr(x.ty) || slice_elem(self.prog, x.ty).is_some() {
             return Err("nested Rust references".into());
         }
+        self.names.types.require_layout(x.ty)?;
         let ty = reference(self.prog, x.ty);
         self.prog.strict_aliasing_off = true;
         Ok(expr(x.loc, ty, EK::Addr(place)))

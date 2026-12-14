@@ -1,0 +1,262 @@
+//! Type aliases and records. Resolve declarations before reading function
+//! signatures, so the order of the items in a file does not matter.
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(super) struct Types {
+    pub named: HashMap<String, TypeId>,
+    // Rust only specifies field order for repr(C). A logical record is
+    // sufficient for local construction and field access, but its layout
+    // must never be exposed to code outside that function.
+    local_only: HashSet<TypeId>,
+    structs: HashSet<TypeId>,
+    transparent: HashSet<TypeId>,
+}
+
+impl Types {
+    pub fn is_struct(&self, ty: TypeId) -> bool {
+        self.structs.contains(&ty)
+    }
+
+    pub fn require_abi(&self, ty: TypeId) -> Result<()> {
+        self.require_layout(ty)?;
+        // A transparent wrapper follows its field's ABI. Passing the
+        // wrapper as a C record could change register extension or sret.
+        if self.transparent.contains(&ty) {
+            return Err("transparent Rust wrapper passed by value".into());
+        }
+        Ok(())
+    }
+
+    pub fn require_layout(&self, ty: TypeId) -> Result<()> {
+        if self.local_only.contains(&ty) {
+            Err("externally visible Rust struct needs an explicit representation".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn align(n: u32, a: u32) -> Result<u32> {
+    n.checked_next_multiple_of(a)
+        .filter(|&v| v <= i32::MAX as u32)
+        .ok_or_else(|| "Rust struct too large".to_string())
+}
+
+fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut head: Cursor<'_>) -> Result<TypeId> {
+    if !matches!(decl.export.repr, None | Some("C" | "transparent")) {
+        return Err("unsupported Rust representation".into());
+    }
+    let tuple = head.peek() == "(";
+    let mut src = if tuple {
+        head.group("(")?
+    } else {
+        decl.body.ok_or("missing fields")?
+    };
+    head.done()?;
+    let (mut size, mut alignment) = (0u32, 1u32);
+    let mut fields = Vec::new();
+    while !src.t.is_empty() {
+        if src.eat("pub") && src.peek() == "(" {
+            src.group("(")?;
+        }
+        let name = if tuple {
+            fields.len().to_string()
+        } else {
+            let n = src.ident()?;
+            src.expect(":")?;
+            n.to_owned()
+        };
+        let ty = src.ty(prog, names, &decl.module)?;
+        if !prog.is_scalar(ty) && !names.types.is_struct(ty) {
+            return Err("unsupported Rust struct field".into());
+        }
+        names.types.require_layout(ty)?;
+        let a = prog.align_of(ty);
+        alignment = alignment.max(a);
+        size = align(size, a)?;
+        fields.push(Field {
+            name: name.into(),
+            ty,
+            offset: size,
+            bits: None,
+            public: false,
+            pointee_public: false,
+        });
+        size = size
+            .checked_add(prog.size_of(ty).ok_or("unsized Rust field")?)
+            .ok_or("Rust struct too large")?;
+        if !src.eat(",") {
+            src.done()?;
+        }
+    }
+    if fields.is_empty() || decl.export.repr == Some("transparent") && fields.len() != 1 {
+        return Err("unsupported Rust record layout".into());
+    }
+    let size = align(size, alignment)?;
+    let id = prog.records.len() as u32;
+    prog.records.push(Record {
+        name: Some(format!("Rust::{path}").into()),
+        is_union: false,
+        fields,
+        size,
+        align: alignment,
+        complete: true,
+        zero_width: Vec::new(),
+        bit_runs: Vec::new(),
+        anon: Vec::new(),
+    });
+    Ok(prog.intern(Type::Record(id)))
+}
+
+pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
+    let names = &mut krate.names;
+    let mut unresolved = Vec::new();
+    let mut claimed = HashSet::new();
+    for d in &krate.decls {
+        let mut head = d.head;
+        if !matches!(head.peek(), "type" | "struct") || d.export.unsupported.is_some() {
+            continue;
+        }
+        let kind = head.next()?;
+        let path = modules::join(&d.module, head.ident()?);
+        if !claimed.insert(path.clone()) || names.is_imported(&path) {
+            return Err(format!("ambiguous Rust type '{path}'"));
+        }
+        if !matches!(head.peek(), "<" | "where") {
+            unresolved.push((d, kind, path, head));
+        }
+    }
+    // Each successful pass resolves at least one more name. Unresolved
+    // dependencies remain unknown types and only fail bodies using them.
+    for _ in 0..64 {
+        let before = unresolved.len();
+        unresolved.retain(|(d, kind, path, initial)| {
+            let mut head = *initial;
+            let ty = if *kind == "type" {
+                let result = head.expect("=").and_then(|_| head.ty(prog, names, &d.module));
+                let Ok(ty) = result else { return true };
+                if !head.t.is_empty() {
+                    return true;
+                }
+                ty
+            } else {
+                let Ok(ty) = record(prog, names, d, path, head) else {
+                    return true;
+                };
+                if d.export.repr.is_none() {
+                    names.types.local_only.insert(ty);
+                }
+                if d.export.repr == Some("transparent") {
+                    names.types.transparent.insert(ty);
+                }
+                names.types.structs.insert(ty);
+                ty
+            };
+            names.types.named.insert(path.clone(), ty);
+            false
+        });
+        if before == unresolved.len() || unresolved.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn construct(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let Type::Record(id) = *self.prog.ty(ty) else {
+            return Err("expected Rust struct".into());
+        };
+        let tuple = c.peek() == "(";
+        let mut src = c.group(if tuple { "(" } else { "{" })?;
+        let fields = self.prog.records[id as usize].fields.clone();
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        while !src.t.is_empty() {
+            let name = if tuple {
+                items.len().to_string()
+            } else {
+                src.peek().to_owned()
+            };
+            let field = fields
+                .iter()
+                .find(|f| *f.name == name)
+                .ok_or_else(|| format!("unknown field '{name}'"))?;
+            if !seen.insert(field.offset) {
+                return Err(format!("duplicate field '{name}'"));
+            }
+            if !tuple && src.t.get(1).is_some_and(|t| t.text == ":") {
+                src.ident()?;
+                src.expect(":")?;
+            }
+            let v = self.parse_expr(&mut src, 1, depth + 1)?;
+            items.push((field.offset, self.resolve(v, field.ty)?));
+            if !src.eat(",") {
+                src.done()?;
+            }
+        }
+        if fields.len() != items.len() {
+            return Err("missing Rust fields".into());
+        }
+        // Preserve Rust's evaluation order even with fields out of layout order.
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<struct>".into(),
+            ty,
+        });
+        let place = Expr {
+            loc,
+            ty,
+            kind: EK::Compound {
+                var,
+                zero: false,
+                items,
+            },
+        };
+        Ok(Expr {
+            loc,
+            ty,
+            kind: EK::Load(Box::new(place)),
+        })
+    }
+
+    pub(super) fn field(&mut self, x: Expr, name: &str) -> Result<Expr> {
+        let loc = x.loc;
+        let place = if memory::is_ref(self.prog, x.ty) {
+            self.prog.strict_aliasing_off = true;
+            Expr {
+                loc,
+                ty: self.prog.pointee(x.ty).unwrap(),
+                kind: EK::Deref(Box::new(x)),
+            }
+        } else if let EK::Load(lv) = x.kind {
+            *lv
+        } else {
+            return Err("expected Rust struct place".into());
+        };
+        if !self.names.types.is_struct(place.ty) {
+            return Err("expected a struct".into());
+        }
+        let Type::Record(id) = *self.prog.ty(place.ty) else {
+            return Err("expected a record".into());
+        };
+        let field = self.prog.records[id as usize]
+            .fields
+            .iter()
+            .find(|f| &*f.name == name)
+            .ok_or_else(|| format!("unknown Rust field '{name}'"))?;
+        let ty = field.ty;
+        let lv = Expr {
+            loc,
+            ty,
+            kind: EK::Member(Box::new(place), field.offset),
+        };
+        Ok(Expr {
+            loc,
+            ty,
+            kind: EK::Load(Box::new(lv)),
+        })
+    }
+}
