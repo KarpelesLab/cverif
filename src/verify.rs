@@ -8304,8 +8304,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let value = cx.read_bytes(ctx, v, 4);
                     let present = ctx.tm.nonzero(tag);
                     let got = match p.rust_results.get(&ret_ty) {
-                        Some((_, crate::c::ast::VOID)) => ctx.tm.ite(present, value, m.regs[1]),
-                        None | Some((crate::c::ast::VOID, _)) => ctx.tm.ite(present, m.regs[1], value),
+                        Some(&(_, err)) if crate::rust::tagged::unit(p, err) => ctx.tm.ite(present, value, m.regs[1]),
+                        Some(&(ok, _)) if crate::rust::tagged::unit(p, ok) => ctx.tm.ite(present, m.regs[1], value),
+                        None => ctx.tm.ite(present, m.regs[1], value),
                         Some(_) => m.regs[1],
                     };
                     prove_eq(ctx, value, got, "Rust return payload")?;

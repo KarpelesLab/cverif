@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 34);
+    rust_source::check_fixture("rust_tagged", 40);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -145,4 +145,32 @@ fn unit_tags_use_the_whole_register_and_no_payload() {
         status(&source.replace("x ^= 5", "x ^= 2"), identity),
         Status::Mismatch(_)
     ));
+}
+
+#[test]
+fn named_units_preserve_type_and_effects() {
+    let identity = &[0x70, 0x47];
+    let source = "struct A; #[no_mangle] fn f(x:Result<u32,A>)->Result<u32,A> { Ok(x?) }";
+    assert_eq!(status(source, identity), Status::Proved);
+    assert!(matches!(
+        status(&source.replace("Ok(x?)", "Ok(x? ^ 1)"), identity),
+        Status::Mismatch(_)
+    ));
+    let source = "struct A; struct B;
+        impl From<A> for B { fn from(_:A)->Self { panic!() } }
+        #[no_mangle] fn f(x:Result<u32,A>)->Result<u32,B> { Ok(x?) }";
+    assert!(matches!(status(source, identity), Status::Unsupported(_)));
+    let source = "struct A; impl Default for A { fn default()->Self { panic!() } }
+        #[no_mangle] fn f(x:u32)->u32 { let a:Option<A> = None; a.unwrap_or_default(); x }";
+    assert!(matches!(status(source, identity), Status::Unsupported(_)));
+    let source = "struct A; #[no_mangle] fn f(mut x:u32)->u32 {
+        let a = Some(A); a.unwrap_or({x ^= 5; A}); x ^ 5 }";
+    assert_eq!(status(source, identity), Status::Proved);
+    assert!(matches!(
+        status(&source.replace("x ^= 5", "x ^= 3"), identity),
+        Status::Mismatch(_)
+    ));
+    let source = "struct A; impl Drop for A { fn drop(&mut self){panic!()} }
+        #[no_mangle] fn f(x:Option<A>)->bool { x.is_some() }";
+    assert!(cverif::rust::parse_text("tagged.rs", source).is_err());
 }

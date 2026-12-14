@@ -45,29 +45,25 @@ pub(super) fn note_declarations(names: &mut Names, module: &str, head: Cursor<'_
 /// A private logical record. This layout is never exposed through the
 /// ABI, borrowed, or used to read input memory.
 pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
-    let Type::Record(id) = *prog.types.get(ty as usize)? else {
-        return None;
-    };
-    record_payload(&prog.records[id as usize])
-}
-
-fn record_payload(r: &Record) -> Option<TypeId> {
-    (r.name.as_deref() == Some(OPTION)).then(|| if r.fields.len() == 1 { VOID } else { r.fields[0].ty })
+    prog.rust_options.get(&ty).copied()
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if !integer(inner)
-        && !matches!(inner, VOID | BOOL | RUST_CHAR | FLOAT | DOUBLE)
+        && !tagged::unit(prog, inner)
+        && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
         && !memory::is_str(prog, inner)
         && !wide::is_wide(prog, inner)
     {
         return Err("unsupported Rust Option payload".into());
     }
-    if let Some(id) = prog.records.iter().position(|r| record_payload(r) == Some(inner)) {
-        return Ok(prog.intern(Type::Record(id as u32)));
+    if let Some((&ty, _)) = prog.rust_options.iter().find(|(_, t)| **t == inner) {
+        return Ok(ty);
     }
-    tagged::layout(prog, OPTION, inner, "present")
+    let ty = tagged::layout(prog, OPTION, inner, "present")?;
+    prog.rust_options.insert(ty, inner);
+    Ok(ty)
 }
 
 fn then(first: Expr, second: Expr) -> Expr {
@@ -185,7 +181,7 @@ impl<'a> Parser<'_, 'a> {
                 self.prog
                     .rust_results
                     .get(&x.ty)
-                    .map(|&(ok, err)| tagged::storage(ok, err))
+                    .map(|&(ok, err)| tagged::storage(self.prog, ok, err))
             })
             .ok_or("expected Option or Result")?;
         let (save, local) = self.save("<receiver>", x);
@@ -194,15 +190,15 @@ impl<'a> Parser<'_, 'a> {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(member)))
         };
-        if inner == VOID {
-            return Ok((save, expr(loc, VOID, EK::Const(0)), read(BOOL, 0)));
+        if tagged::unit(self.prog, inner) {
+            return Ok((save, expr(loc, inner, EK::Const(0)), read(BOOL, 0)));
         }
         Ok((save, read(inner, 0), read(BOOL, self.prog.size_of(inner).unwrap())))
     }
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let ty = option_type(self.prog, value.ty)?;
-        if value.ty == VOID {
+        if tagged::unit(self.prog, value.ty) {
             return Ok(self.aggregate(value.loc, ty, vec![(0, then(value, present))]));
         }
         let width = self.prog.size_of(value.ty).ok_or("unsized Option value")?;
@@ -260,7 +256,10 @@ impl<'a> Parser<'_, 'a> {
             ("is_none", None) => Self::boolean(loc, EK::LogNot(Box::new(flag))),
             ("unwrap", arg @ None) | ("expect", arg @ Some(_)) => self.require_variant(value, flag, arg)?,
             ("unwrap_or_default", None) if ty == VOID => value,
-            ("unwrap_or", Some(fallback)) if ty == VOID => self.resolve(fallback, VOID)?,
+            ("unwrap_or", Some(fallback)) if tagged::unit(self.prog, ty) => self.resolve(fallback, ty)?,
+            ("unwrap_or_default", None) if tagged::unit(self.prog, ty) => {
+                return Err("custom Rust Default implementation".into());
+            }
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());
             }
@@ -356,8 +355,8 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<(Expr, Option<u32>)> {
         let (name, copy, value) = match (pat, self.prog.rust_results.get(&ty)) {
             (Pattern::Some(n, copy), None) => (*n, *copy, value),
-            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, tagged::project(value, ok)),
-            (Pattern::Err(n), Some(&(_, err))) => (*n, false, tagged::project(value, err)),
+            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, tagged::project(self.prog, value, ok)),
+            (Pattern::Err(n), Some(&(_, err))) => (*n, false, tagged::project(self.prog, value, err)),
             (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
             _ => return Err("pattern and scrutinee types differ".into()),
         };
@@ -372,10 +371,10 @@ impl<'a> Parser<'_, 'a> {
                 value
             };
             let id = self.locals.len() as u32;
-            if value.ty == VOID {
+            if tagged::unit(self.prog, value.ty) {
                 self.locals.push(Local {
                     name: name.into(),
-                    ty: VOID,
+                    ty: value.ty,
                 });
                 return Ok((save, Some(id)));
             }

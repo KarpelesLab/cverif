@@ -341,6 +341,11 @@ access, `sym` and `clobber_abi` remain unsupported.
   When every variant has zero payload bytes, as in `Option<()>` and
   `Result<(), ()>`, the entire value is a single zero-extended boolean
   tag. The verifier checks the full register on return.
+  A plain unit struct such as `struct TooShort;` can also be a payload,
+  as in `Result<usize, TooShort>`. Its constructor has no payload bits.
+  Each type keeps its own identity, so `?` cannot silently skip a
+  user-defined conversion. Custom defaults, destructors and standalone
+  arguments of these types remain unsupported.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
   At the entry to a Rust function under verification, the byte length
   of a slice or string must fit in `isize::MAX`. This is at most

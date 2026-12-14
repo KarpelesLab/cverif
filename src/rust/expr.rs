@@ -1000,8 +1000,8 @@ impl<'a> Parser<'_, 'a> {
                         return self.call_closure(id, c.group("(")?, depth);
                     }
                     let ty = self.locals[id as usize].ty;
-                    if ty == VOID {
-                        return Ok(expr(loc, VOID, EK::Const(0)));
+                    if tagged::unit(self.prog, ty) {
+                        return Ok(expr(loc, ty, EK::Const(0)));
                     }
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
@@ -1108,6 +1108,12 @@ impl<'a> Parser<'_, 'a> {
                     .associated_path(self.module, &name, path, associated::Kind::Value)?;
                 if let Some((ty, v)) = self.names.constant(&path)? {
                     return Ok(expr(loc, ty, EK::Const(v)));
+                }
+                if let Some(&ty) = self.names.types.named.get(&path)
+                    && tagged::unit(self.prog, ty)
+                    && self.names.types.paths.get(&ty) == Some(&path)
+                {
+                    return Ok(expr(loc, ty, EK::Const(0)));
                 }
                 if let Some(variant) = self.names.types.variants.get(&path) {
                     return self.variant_value(variant, loc, c, depth);

@@ -200,3 +200,40 @@ pub fn status_flag(a:Result<(),i32>) -> Option<()> {
 pub fn failure_flag(a:Result<u32,()>) -> Option<()> {
     a.err()
 }
+
+pub struct TooShort;
+pub struct Ready;
+
+#[unsafe(no_mangle)]
+pub unsafe fn put_byte(ptr: *mut u8, len: usize, value: u8) -> Result<usize, TooShort> {
+    if len == 0 {
+        return Err(TooShort);
+    }
+    unsafe { ptr.write(value); }
+    Ok(1)
+}
+
+#[unsafe(no_mangle)]
+pub fn with_error(x: Result<u32, TooShort>) -> Result<u32, TooShort> {
+    Ok(x? ^ 7)
+}
+
+#[unsafe(no_mangle)]
+pub fn flip_tag(x: Option<Ready>) -> Result<Ready, TooShort> {
+    x.ok_or(TooShort)
+}
+
+#[unsafe(no_mangle)]
+pub fn take_error(x: Result<u32, TooShort>) -> Option<TooShort> {
+    x.err()
+}
+
+#[unsafe(no_mangle)]
+pub fn with_success(x: Result<Ready, u32>) -> Result<Ready, u32> {
+    match x { Ok(v) => Ok(v), Err(n) => Err(n ^ 15) }
+}
+
+#[unsafe(no_mangle)]
+pub fn tagged_effect(x: Option<u32>, dst: &mut u32) -> Result<u32, TooShort> {
+    x.ok_or({ *dst = 15; TooShort })
+}

@@ -262,10 +262,10 @@ impl<'a> Parser<'_, 'a> {
             if let Pattern::Name(name) = param.pattern
                 && param.refs == 0
             {
-                if ty == VOID && matches!(arg.ty, VOID | expr::NEVER) {
+                if tagged::unit(self.prog, ty) && (ty == arg.ty || arg.ty == expr::NEVER) {
                     nested.push(self.locals.len() as u32);
                     self.locals.push(Local { name: name.into(), ty });
-                    before.push(if arg.ty == VOID { arg } else { self.resolve(arg, VOID)? });
+                    before.push(self.resolve(arg, ty)?);
                 } else {
                     let arg = self.resolve(arg, ty)?;
                     nested.push(self.locals.len() as u32);

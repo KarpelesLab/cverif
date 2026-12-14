@@ -308,6 +308,14 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                     names.primitive_names.insert(path.clone(), name);
                 }
                 ty
+            } else if head.t.is_empty() && d.body.is_none() && d.export.repr.is_none() {
+                // A unit struct has one value and no storage. Retain its
+                // nominal type, even when several error types share a layout.
+                // Only tagged payloads may expose it at an ABI boundary.
+                let ty = prog.distinct_copy(VOID);
+                names.types.local_only.insert(ty);
+                names.const_names.insert(path.clone());
+                ty
             } else {
                 let Ok(ty) = record(prog, names, d, path, head) else {
                     return true;

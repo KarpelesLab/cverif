@@ -90,7 +90,7 @@ impl<'a> Parser<'_, 'a> {
         self.scope.push(var);
         // The name participates in shadowing. Unit has one possible
         // value and needs no storage, but its initializer still runs.
-        if value.ty == VOID {
+        if tagged::unit(self.prog, value.ty) {
             return SK::Expr(value);
         }
         SK::Init {

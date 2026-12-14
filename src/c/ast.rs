@@ -833,6 +833,8 @@ pub struct Program {
     pub(crate) rust_arrays: HashMap<TypeId, TypeId>,
     /// Logical tuples for Rust local values, indexed by component types.
     pub(crate) rust_tuples: HashMap<Vec<TypeId>, TypeId>,
+    /// Payload identity of Rust Option values, including types with no storage.
+    pub(crate) rust_options: std::collections::BTreeMap<TypeId, TypeId>,
     /// Success and error types of Rust Result values.
     pub(crate) rust_results: std::collections::BTreeMap<TypeId, (TypeId, TypeId)>,
     /// The single field of each Rust repr(transparent) wrapper. Its ABI
