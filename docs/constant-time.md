@@ -273,6 +273,13 @@ values in the caller's memory at the call stay public for the helper, word by wo
 a hash context beside a padded key, or to a buffer next to secret bytes, gives the helper secret
 only the words the caller holds as secret.  Those words stay public for the helper after its
 own calls and across its loops, unless a call or an iteration may store a secret there.
+
+Even with a caller marked `*context`, writing a public count to `context->count` can
+establish that word as public at the next helper's entry. The helper can use it
+to choose where to start a wipe and how many bytes to clear. An overlapping
+secret store or a path that skips the write can leave the count secret. Marking
+the helper itself `*context` still asks for a check with the entire context secret.
+
 Where every secret the caller left in memory is at a fixed address (a global object written at
 a constant index, or at an index the path bounds), the helper is not checked with all of
 memory secret but with those words secret (up to 256 of them), every other global public: a

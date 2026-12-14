@@ -332,11 +332,15 @@ pub(super) fn ct_event(
             None => (memory, BTreeSet::new()),
         };
         let mut public = Vec::new();
-        if (all || !places.is_empty())
-            && let Some(fid) = body_of(job.prog, job.env, name)
-        {
+        if let Some(fid) = body_of(job.prog, job.env, name) {
             let f = &job.prog.funcs[fid as usize];
             for (i, &v) in vals.iter().enumerate().take(nparams) {
+                // A pointer into secret memory can still give the
+                // callee a public count written before the call (#74).
+                if !all && places.is_empty() && !ct.points_secret(ctx, v) {
+                    public.push(0);
+                    continue;
+                }
                 let n = (f.ty.params.get(i).copied())
                     .and_then(|t| job.prog.pointee(t))
                     .and_then(|t| job.prog.size_of(t))

@@ -207,8 +207,8 @@ pub struct Mark {
     pub value: bool,
     /// The memory it points to is secret.
     pub pointee: bool,
-    /// Where the caller may leave secrets in memory ([`Need::memory`] or [`Need::places`]):
-    /// the 4-byte words behind this pointer that still hold public values (bit `j`: bytes
+    /// Where the caller may leave secrets in memory ([`Need::memory`], [`Need::places`],
+    /// or this pointer's own mark), the 4-byte words that hold public values (bit `j`: bytes
     /// `4j` to `4j + 3`), as the caller's memory shows them at the call (see
     /// [`Checker::public_words`]).
     pub public_words: u64,
@@ -308,8 +308,9 @@ impl Need {
     /// The words public behind parameter `i` (see [`Mark::public_words`]): all of them where
     /// memory is not secret.
     fn public_words(&self, i: usize) -> u64 {
-        if self.memory || !self.places.is_empty() {
-            self.marks.get(i).map_or(0, |m| m.public_words)
+        let mark = self.marks.get(i).copied().unwrap_or_default();
+        if self.memory || !self.places.is_empty() || mark.pointee {
+            mark.public_words
         } else {
             u64::MAX
         }
@@ -329,12 +330,12 @@ impl Need {
         }
         let words = memory || !places.is_empty();
         for i in 0..self.marks.len() {
-            let public = if words {
+            let n = o.marks.get(i).copied().unwrap_or_default();
+            let public = if words || self.marks[i].pointee || n.pointee {
                 self.public_words(i) & o.public_words(i)
             } else {
                 0
             };
-            let n = o.marks.get(i).copied().unwrap_or_default();
             let m = &mut self.marks[i];
             m.value |= n.value;
             m.pointee |= n.pointee;
@@ -354,8 +355,7 @@ impl Need {
     pub fn covers(&self, o: &Need) -> bool {
         (self.memory || !o.memory)
             && (o.marks.iter().enumerate()).all(|(i, &n)| self.marks.get(i).copied().unwrap_or_default().covers(n))
-            && ((!self.memory && self.places.is_empty())
-                || (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0))
+            && (0..self.marks.len().max(o.marks.len())).all(|i| self.public_words(i) & !o.public_words(i) == 0)
             && (self.memory || o.places.is_subset(&self.places))
             && o.regs & !self.regs == 0
             // (Checked assuming no more than what the calls of `o` show.)
@@ -1544,10 +1544,9 @@ impl Spec {
             if mark.value {
                 c.secret.extend(leaves.iter().copied());
             }
-            // A public word behind this pointer stays public even when other
-            // words at fixed addresses hold secrets. Its address may no longer
-            // be fixed in this check of the callee (#74).
-            if mark.public_words != 0 && (self.memory.contains(&*f.name) || self.places.contains_key(&*f.name)) {
+            // The caller may have written public fields in a secret
+            // context or beside secrets at fixed addresses (#74).
+            if mark.public_words != 0 {
                 for &l in &leaves {
                     c.entry_public.insert(l, mark.public_words);
                 }
@@ -1892,6 +1891,8 @@ pub enum Show {
 pub enum Arg {
     /// Must be public and must not point into secret memory.
     Public,
+    /// A public size, never dereferenced by the memory routine.
+    Length,
     /// May depend on secrets (a secret parameter of a constant-time callee, the fill byte of memset).
     Value,
     /// Must be public, may point into secret memory.
@@ -2050,8 +2051,8 @@ pub struct Checker {
     /// Callees given secrets whose return value was taken as public: the result rests on
     /// their checks saying so (see [`Spec::returns_public`]).
     pub assumed_public_return: BTreeSet<String>,
-    /// Checked with all of memory secret (`Need::memory`): the words of memory at entry that
-    /// its callers show to be public, by the symbol of the pointer parameter they follow (see
+    /// The words of memory at entry that all callers show to be public,
+    /// by the symbol of the pointer parameter they follow (see
     /// [`Checker::public_words`]).
     entry_public: HashMap<T, u64>,
     /// Places of memory that hold secrets in every snapshot from the first one on: (snapshot,
@@ -2565,7 +2566,12 @@ impl Checker {
         }) {
             return true;
         }
-        if self.mentions_base(ctx, a) {
+        // A caller can overwrite individual words even behind a marked
+        // pointer (#74). Only trust these words in the entry snapshot.
+        // Stores in this snapshot are in the load term. Later snapshots
+        // may hide a secret store through the marked pointer, which
+        // keep_secret_stores need not record in the footprint.
+        if self.mentions_base(ctx, a) && !(m == 0 && self.entry_public_at(ctx, m, a, size)) {
             return true;
         }
         if self.spec.objects.is_empty() {
@@ -3408,11 +3414,14 @@ impl Checker {
         for (i, &(v, policy)) in args.iter().enumerate() {
             let n = i + 1;
             match policy {
-                Arg::Public => {
+                Arg::Public | Arg::Length => {
                     self.require(ctx, v, at, Show::Value, &|| {
                         format!("argument {n} of the call to {callee} depends on secrets")
                     });
-                    if self.points_secret(ctx, v) && !self.stopped(at) {
+                    // A size computed from a public field of a secret
+                    // context mentions its base. The memory contract
+                    // only reads through the pointer arguments (#74).
+                    if policy == Arg::Public && self.points_secret(ctx, v) && !self.stopped(at) {
                         let reason = format!(
                             "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
                         );
@@ -3473,9 +3482,8 @@ impl Checker {
     /// checked (with no parameter secret) and its results are secret.  Arguments past the
     /// callee's parameters (variable arguments) must be public.
     ///
-    /// With `memory`, `public[i]` holds the words behind argument `i` that still hold public
-    /// values (see [`Checker::public_words`]): the callee is checked with every byte of memory
-    /// secret but those.
+    /// With `memory` or behind a pointer into secret memory, `public[i]` holds the
+    /// words behind argument `i` proved public at the call (see [`Checker::public_words`]).
     #[allow(clippy::too_many_arguments)]
     pub fn call_body_public(
         &mut self,
@@ -3555,10 +3563,15 @@ impl Checker {
                 });
                 continue;
             }
+            let pointee = !declared.contains(&i) && self.points_secret(ctx, v);
             need.marks[i] = Mark {
                 value: !self.independent(ctx, v),
-                pointee: !declared.contains(&i) && self.points_secret(ctx, v),
-                public_words: if words { public.get(i).copied().unwrap_or(0) } else { 0 },
+                pointee,
+                public_words: if words || pointee {
+                    public.get(i).copied().unwrap_or(0)
+                } else {
+                    0
+                },
             };
         }
         self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
@@ -3592,7 +3605,7 @@ impl Checker {
 
     /// The words from `v` on (`n` bytes, at most [`PUBLIC_WORDS`] words) that hold public
     /// values at a call that gives `v` to a callee checked with secrets in memory
-    /// ([`Need::memory`] or [`Need::places`]), as a mask (see [`Mark::public_words`]). The word
+    /// ([`Need::memory`], [`Need::places`] or [`Mark::pointee`]), as a mask (see [`Mark::public_words`]). The word
     /// at `a` as this function's memory holds it at the call is `read(ctx, a)`.
     ///
     /// Soundness.  A word counts as public when the term this function would load there
@@ -3605,7 +3618,7 @@ impl Checker {
     /// keep their classification.  `v` itself must be public: a pointer
     /// whose value depends on the secrets would put the words elsewhere in the two runs.
     pub fn public_words(&mut self, ctx: &mut Ctx, v: T, n: u32, read: &mut dyn FnMut(&mut Ctx, T) -> T) -> u64 {
-        if n == 0 || self.mentions(ctx, v) || self.points_secret(ctx, v) {
+        if n == 0 || self.mentions(ctx, v) {
             return 0;
         }
         let words = n.div_ceil(4).min(PUBLIC_WORDS);
@@ -3669,7 +3682,8 @@ impl Checker {
     /// pointer parameter plus a constant, every byte in a public word?  (Anything else a
     /// function checked with all of memory secret reads is secret.)
     ///
-    /// In any snapshot of memory, not only the entry's.  Soundness: a snapshot is the memory
+    /// A marked pointer uses these facts only for the entry snapshot. Other pointers
+    /// can also use them in later snapshots. Soundness: a snapshot is the memory
     /// after an event that may change it (a call, the start of a loop step); every such event
     /// that may leave a secret where memory held none makes the snapshot secret as a whole
     /// (`from`, `epochs`) or records the places it may have left them at (`footprint`, which
@@ -4923,16 +4937,16 @@ pub fn helper_words(name: &str) -> usize {
 pub fn mem_policy(name: &str) -> Option<Vec<Arg>> {
     use Arg::*;
     Some(match name {
-        "memcpy" | "memmove" => vec![Pointee, Pointee, Public],
-        "memset" | "explicit_memset" => vec![Pointee, Value, Public],
-        "bzero" | "explicit_bzero" => vec![Pointee, Public],
+        "memcpy" | "memmove" => vec![Pointee, Pointee, Length],
+        "memset" | "explicit_memset" => vec![Pointee, Value, Length],
+        "bzero" | "explicit_bzero" => vec![Pointee, Length],
         // memset_s(dest, destsz, c, n)
-        "memset_s" => vec![Pointee, Public, Value, Public],
+        "memset_s" => vec![Pointee, Length, Value, Length],
         "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove" | "__aeabi_memmove4"
-        | "__aeabi_memmove8" => vec![Pointee, Pointee, Public],
+        | "__aeabi_memmove8" => vec![Pointee, Pointee, Length],
         // __aeabi_memset(dest, n, c)
-        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => vec![Pointee, Public, Value],
-        "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => vec![Pointee, Public],
+        "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => vec![Pointee, Length, Value],
+        "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => vec![Pointee, Length],
         _ => return None,
     })
 }

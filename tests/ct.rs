@@ -2763,3 +2763,62 @@ fn shared_helper_with_distinct_public_fields() {
         }
     }
 }
+
+/// A public write to a field of a marked pointee survives a call (#74).
+/// A later secret store, including a possible alias, invalidates it.
+#[test]
+fn public_fields_in_marked_pointees() {
+    let src = root().join("tests/corpus/ct_static_fields.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        let check = |names: &[&str]| {
+            let mut opts = options();
+            for name in names {
+                opts.ct.funcs.push((name.to_string(), vec!["*0".into()]));
+            }
+            check_source(&obj, &src, "cortex-m4", &[], &[], opts)
+        };
+        let r = check(&["reset_count", "reset_and_finish", "reset_destination", "clear"]);
+        for name in [
+            "reset_count",
+            "reset_and_finish",
+            "reset_destination",
+            "update",
+            "finish",
+            "init",
+            "clear",
+        ] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for (entry, callee) in [
+            ("overwrite_count", "update"),
+            ("maybe_overwrite_count", "update"),
+            ("omit_count", "update"),
+            ("reset_then_read_state", "observe_state"),
+        ] {
+            let r = check(&[entry]);
+            for name in [entry, callee] {
+                let f = func(&r, name);
+                assert!(
+                    matches!(f.status, Status::CtViolation(_)),
+                    "{} {name}: {:?}",
+                    cc.name,
+                    f.status
+                );
+            }
+        }
+        // An explicit *0 requests a check even for callers that did
+        // not reset the count. A single call cannot weaken that mark.
+        let r = check(&["reset_count", "update"]);
+        assert!(
+            matches!(func(&r, "update").status, Status::CtViolation(_)),
+            "{}",
+            cc.name
+        );
+    }
+}

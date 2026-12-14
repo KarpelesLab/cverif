@@ -228,3 +228,55 @@ void mixed_fields(const byte *key, unsigned choose)
         update(&record);
     }
 }
+
+/* Even when *r is secret on entry, writing the count gives the next
+ * helper a public count. Its other fields still hold secrets. */
+void reset_count(Record *r, unsigned count)
+{
+    r->count = count;
+    update(r);
+}
+
+void reset_and_finish(Record *r, unsigned count)
+{
+    r->count = count;
+    finish(r);
+}
+
+void reset_destination(Record *r)
+{
+    r->dest = scratch;
+    init(r);
+}
+
+void overwrite_count(Record *r, unsigned count)
+{
+    r->count = count;
+    ((byte *)&r->count)[0] = (byte)r->state[0];
+    update(r);
+}
+
+void maybe_overwrite_count(Record *r, unsigned count, unsigned *out)
+{
+    r->count = count;
+    *out = r->state[0];
+    update(r);
+}
+
+void omit_count(Record *r, unsigned count, unsigned reset_it)
+{
+    if (reset_it)
+        r->count = count;
+    update(r);
+}
+
+NI void observe_state(Record *r)
+{
+    observed[r->state[1] & 7] = 1;
+}
+
+void reset_then_read_state(Record *r, unsigned count)
+{
+    r->count = count;
+    observe_state(r);
+}
