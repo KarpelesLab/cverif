@@ -126,47 +126,153 @@ impl Operator {
         self.kind != Kind::Unary
     }
 
-    pub(super) fn implementation<'d, 'a>(
+    // For scalar T, accept the standard same-type operation and a
+    // matching Output constraint. A shared Thumb representation alone
+    // cannot establish Add<usize> for u32.
+    pub(super) fn scalar_bound(
+        &self,
+        c: &mut Cursor<'_>,
+        names: &Names,
+        module: &str,
+        parameter: &str,
+        owner: TypeId,
+    ) -> Result<()> {
+        let integer = expr::integer(owner) || names.types.is_wide(owner);
+        let supported = match self.token.trim_end_matches('=') {
+            "-" if self.kind == Kind::Unary => {
+                expr::float(owner) || matches!(owner, SCHAR | SHORT | INT | LLONG) || owner == names.types.wide[1]
+            }
+            "!" | "&" | "|" | "^" => integer || owner == BOOL,
+            "<<" | ">>" => integer,
+            _ => integer || expr::float(owner),
+        };
+        if !supported {
+            return Err(format!("unsupported scalar Rust operator '{}'", self.token));
+        }
+        if c.peek() != "<" {
+            return Ok(());
+        }
+        let expected = names
+            .primitive_name(module, parameter)
+            .ok_or("unknown Rust operator parameter")?;
+        let inputs = impls::positional(c)?;
+        if !inputs.is_empty()
+            && (!self.has_rhs() || inputs.len() != 1 || names.primitive_name(module, &inputs[0]) != Some(expected))
+        {
+            return Err("unsupported scalar Rust operator input".into());
+        }
+        if self.kind != Kind::Assignment && c.eat("Output") {
+            c.expect("=")?;
+            let target = bounds::take_type(c)?;
+            if associated::primitive_target(names, module, target).as_deref() != Some(expected) {
+                return Err("unsupported scalar Rust operator output".into());
+            }
+            c.eat(",");
+        }
+        c.expect(">")
+    }
+
+    pub(super) fn implementations<'d, 'a>(
         &self,
         d: &Decl<'a>,
         names: &Names,
         mut head: Cursor<'a>,
-    ) -> Option<methods::Implementation<'d, 'a>> {
-        let args = if self.has_rhs() && head.peek() == "<" {
-            impls::arguments(&mut head, false).ok()?
+        params: Option<&[generic::Param<'a>]>,
+    ) -> Option<Vec<methods::Implementation<'d, 'a>>> {
+        let input = if self.has_rhs() && head.eat("<") {
+            let (arg, joint) = bounds::type_tokens(&mut head, true).ok()?;
+            if !joint {
+                head.eat(",");
+                head.expect(">").ok()?;
+            }
+            Some((arg, joint))
         } else {
-            Vec::new()
+            None
         };
         head.expect("for").ok()?;
-        let owner = head.scalar_type(names, &d.module).ok()?;
-        if !names.types.is_struct(owner) || names.types.paths.get(&owner)?.contains('<') {
-            return None;
+        if let Some(i) = head.t.iter().position(|t| t.text == "where") {
+            let clause = Cursor::new(&head.t[i..], head.file);
+            impls::parameter_bounds(clause, |name| {
+                params.is_some_and(|ps| ps.iter().any(|p| p.constant.is_none() && p.name == name))
+            })
+            .ok()?;
         }
-        let mut interface = self.interface.to_owned();
-        match args.as_slice() {
-            [] => (),
-            [arg] if arg == "Self" => (),
-            [arg] => {
-                let rhs = impls::concrete(names, &d.module, arg, false)?;
-                // rustc omits the default RHS in the mangled name even
-                // when the implementation spelled it explicitly.
-                if rhs.ty != owner {
-                    interface = impls::path(&interface, &[rhs]);
-                }
+        let owners = impls::matching_owners(head, names, &d.module, params, true).ok()?;
+        let incomplete = d.head.peek() != "impl" || d.export.unsupported.is_some() || self.members(d).is_err();
+        let mut items = Vec::new();
+        for (owner, bindings) in owners {
+            if !names.types.is_struct(owner) {
+                return None;
             }
-            _ => return None,
+            let scoped;
+            let names = if bindings.is_empty() {
+                names
+            } else {
+                scoped = generic::bind(names, &d.module, bindings.iter().map(|(p, a)| (p.param.name, a))).ok()?;
+                &scoped
+            };
+            // The source may name Head<u16> without ever needing the
+            // corresponding Tail<u16>. Keep that overload unresolved
+            // only for this owner. Other Head<T> calls can still resolve.
+            let interface = match input {
+                Some((arg, joint)) => self.interface_for(names, &d.module, owner, arg, joint),
+                None => Some(self.interface.to_owned()),
+            };
+            // Record bounds are checked by impls::bind once associated
+            // types are available. Primitive operations additionally
+            // require a known scalar implementation of each bound.
+            let unresolved = incomplete
+                || interface.is_none()
+                || bindings.iter().any(|(p, a)| {
+                    a.value.is_none()
+                        && !names.types.is_struct(a.ty)
+                        && bounds::interfaces(p.param.declaration, names, &d.module, p.param.name, a.ty).is_err()
+                });
+            items.push(methods::Implementation {
+                owner,
+                bindings,
+                interface: Some(interface.unwrap_or_else(|| format!("{}<?>", self.interface))),
+                declaration: None,
+                trait_bindings: Vec::new(),
+                unresolved,
+            });
         }
-        Some(methods::Implementation {
-            owner,
-            bindings: Vec::new(),
-            interface: Some(interface),
-            declaration: None,
-            trait_bindings: Vec::new(),
-            unresolved: d.head.peek() != "impl"
-                || head.done().is_err()
-                || d.export.unsupported.is_some()
-                || self.members(d).is_err(),
-        })
+        Some(items)
+    }
+
+    fn interface_for(
+        &self,
+        names: &Names,
+        module: &str,
+        owner: TypeId,
+        arg: Cursor<'_>,
+        joint: bool,
+    ) -> Option<String> {
+        if arg.t.len() == 1 && arg.peek() == "Self" {
+            return Some(self.interface.into());
+        }
+        // In Add<Word<T>> the last angle also closes the outer trait.
+        let mut split;
+        let mut arg = if joint {
+            split = arg.t.to_vec();
+            split.last_mut()?.text = ">";
+            Cursor::new(&split, arg.file)
+        } else {
+            arg
+        };
+        let spelling = arg;
+        let rhs = arg.scalar_type(names, module).ok()?;
+        arg.done().ok()?;
+        if rhs == owner {
+            return Some(self.interface.into());
+        }
+        let name = if names.types.is_struct(rhs) {
+            names.types.require_layout(rhs).ok()?;
+            names.types.paths.get(&rhs)?.clone()
+        } else {
+            associated::primitive_target(names, module, spelling)?
+        };
+        Some(format!("{}<{name}>", self.interface))
     }
 
     // Check the declaration once, before either infix or qualified calls

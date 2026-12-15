@@ -248,10 +248,7 @@ pub(super) fn implementations<'d, 'a>(
             );
         }
         if let Some(op) = operators::import(names, &path) {
-            if params.is_some() {
-                return None;
-            }
-            return Some(vec![op.implementation(d, names, head)?]);
+            return op.implementations(d, names, head, params.as_deref());
         }
         let item = traits.get(&path)?;
         let raw = if head.peek() == "<" {
@@ -606,6 +603,12 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                         krate.names.method_candidates.insert(path);
                     }
                 }
+            }
+            if unresolved
+                && let Some(path) = &interface
+                && let Some(op) = operators::standard(base(path))
+            {
+                krate.names.unresolved_operators.insert((Some(owner), op.method));
             }
             if unresolved
                 || d.export.unsupported.is_some()

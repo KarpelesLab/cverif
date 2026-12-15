@@ -30,14 +30,19 @@ pub(super) type Bindings<'a> = Vec<(Parameter<'a>, Argument)>;
 
 /// Only strip method-specific where clauses after accounting for every
 /// predicate. Bounds on projections and concrete types require a solver.
-pub(super) fn method_bounds(mut clause: Cursor<'_>, names: &Names, bindings: &Bindings<'_>) -> Result<()> {
+pub(super) fn method_bounds(clause: Cursor<'_>, names: &Names, bindings: &Bindings<'_>) -> Result<()> {
+    parameter_bounds(clause, |name| {
+        bindings
+            .iter()
+            .any(|(p, arg)| p.param.name == name && names.types.is_struct(arg.ty))
+    })
+}
+
+pub(super) fn parameter_bounds(mut clause: Cursor<'_>, allowed: impl Fn(&str) -> bool) -> Result<()> {
     clause.expect("where")?;
     loop {
         let name = clause.ident()?;
-        if !bindings
-            .iter()
-            .any(|(p, arg)| p.param.name == name && names.types.is_struct(arg.ty))
-        {
+        if !allowed(name) {
             return Err("unsupported Rust method bound".into());
         }
         clause.expect(":")?;
@@ -369,10 +374,23 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
 /// Select impl<T> Foo<T> for each concrete Foo in the source. An impl
 /// may fix some arguments and use the others in a different order.
 pub(super) fn owners<'a>(
+    head: Cursor<'a>,
+    names: &Names,
+    module: &str,
+    params: Option<&[Param<'a>]>,
+) -> Result<Vec<(TypeId, Bindings<'a>)>> {
+    matching_owners(head, names, module, params, false)
+}
+
+/// An operator can have several implementations on one owner. If a
+/// fixed argument is unknown or a parameter only appears in the RHS,
+/// omitting that implementation could silently select another overload.
+pub(super) fn matching_owners<'a>(
     mut head: Cursor<'a>,
     names: &Names,
     module: &str,
     params: Option<&[Param<'a>]>,
+    require_complete: bool,
 ) -> Result<Vec<(TypeId, Bindings<'a>)>> {
     let Some(params) = params.filter(|params| !params.is_empty()) else {
         let owner = head.owner_type(names, module)?;
@@ -410,13 +428,21 @@ pub(super) fn owners<'a>(
         if args.len() != owner_args.len() {
             continue;
         }
+        let mut unknown = false;
         let matched = args
             .iter()
             .zip(owner_args)
             .enumerate()
             .all(|(i, ((origin, arg), actual))| {
                 if let Some(source) = origin {
-                    concrete(names, source, arg, actual.value.is_some()).as_ref() == Some(actual)
+                    if let Some(fixed) = concrete(names, source, arg, actual.value.is_some()) {
+                        fixed == *actual
+                    } else {
+                        // Keep checking the remaining arguments. A known
+                        // mismatch elsewhere still excludes this owner.
+                        unknown = true;
+                        require_complete
+                    }
                 } else if let Some(param) = params.iter().find(|p| p.name == arg) {
                     if param.constant.is_some() != actual.value.is_some() {
                         return false;
@@ -431,8 +457,12 @@ pub(super) fn owners<'a>(
                     false
                 }
             });
-        if matched && bindings.len() == params.len() {
-            owners.push((*ty, bindings));
+        if matched {
+            if !unknown && bindings.len() == params.len() {
+                owners.push((*ty, bindings));
+            } else if require_complete {
+                return Err("unresolved generic Rust operator owner".into());
+            }
         }
     }
     Ok(owners)

@@ -55,6 +55,10 @@ fn scalar_bound(
     use derive::{CLONE, COPY, DEFAULT, EQ, ORD, PARTIAL_EQ, PARTIAL_ORD};
     let first = c.peek();
     let path = methods::qualified(c, names, module)?;
+    if let Some(op) = operators::import(names, &path) {
+        op.scalar_bound(c, names, module, parameter, owner)?;
+        return Ok(std::slice::from_ref(&op.interface));
+    }
     let interface = names
         .derive_trait(module, first, &path)
         .ok_or_else(|| format!("unknown Rust scalar trait '{path}'"))?;

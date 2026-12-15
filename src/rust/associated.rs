@@ -289,7 +289,13 @@ pub(super) fn collect<'a>(
                     names.associated.incomplete_impls.insert((owner, path.clone()));
                 }
                 known.push(path.clone());
-                if !unresolved && operators::standard(methods::base(path)).is_some() {
+                if operators::standard(methods::base(path)).is_some() {
+                    if unresolved {
+                        // A projection can supply the missing RHS on a
+                        // later pass. Reserve the impl without marking
+                        // this owner's Output as already collected.
+                        continue;
+                    }
                     names.associated.supertraits.entry(path.clone()).or_default();
                 }
                 if !unresolved

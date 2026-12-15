@@ -621,7 +621,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
-- A local, non-generic struct can implement `Neg` for unary `-`, `Not`
+- A local struct can implement `Neg` for unary `-`, `Not`
   for unary `!`, and the binary arithmetic, bitwise and shift traits
   in `core::ops` or `std::ops`. A unary operation consumes the struct and
   can return a different type through `Self::Output`. For example,
@@ -632,9 +632,20 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   An inherent `add(self, ...)` wins for `word.add(x)`, while `word + x`
   and `Add::add(word, x)` use the trait implementation. A qualified path
   such as `<Word as Add<u32>>::Output` can name the result type.
-  The usual by-value layout and ABI limits apply. Borrowed operands,
-  generic implementations and ambiguous operand types such as competing
-  `Add<usize>` and `Add<u32>` remain unsupported for infix calls.
+  The usual by-value layout and ABI limits apply. Borrowed operands and
+  ambiguous operand types such as competing `Add<usize>` and `Add<u32>`
+  remain unsupported for infix calls.
+- An operator implementation on a generic struct is specialized for the
+  concrete owners named in the source. For example, in
+  `impl<T: Add<Output = T>> Add for Word<T>`, the verifier checks
+  `self.0 + rhs.0` as unsigned addition for `Word<u32>`. An implementation can specify
+  `Add<T>` or use a `const N: usize` parameter in the body. Type aliases
+  preserve the original owner, including the distinction between
+  `Word<usize>` and `Word<u32>`. Each type or const parameter must be
+  determined by the owner. Scalar operator bounds support a right operand
+  and an `Output` of the same type as the parameter. Bounds requiring a
+  trait solver and parameters inferred only from the right operand remain
+  unsupported.
 - The corresponding compound assignments use their own traits, such as
   `AddAssign` for `+=` and `ShlAssign` for `<<=`. Each method takes
   `&mut self`, a concrete right operand by value, and returns unit.

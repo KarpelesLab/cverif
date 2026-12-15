@@ -271,3 +271,91 @@ fn compound_assignments_use_only_the_mutable_unit_returning_trait() {
         assert!(matches!(result, Status::Unsupported(_)), "{source} {result:?}");
     }
 }
+
+#[test]
+fn rustc_generic_operator_bodies_use_the_concrete_type_and_const_bindings() {
+    let mut changed = include_str!("corpus/rust_generic_ops.rs").to_owned();
+    for (from, to) in [
+        ("self.0 + rhs.0", "self.0"),
+        ("self.0 - rhs", "rhs - self.0"),
+        ("Self(-self.0)", "Self(self.0)"),
+        ("!self.0", "self.0"),
+        ("self.0 += rhs", "self.0 = rhs"),
+        ("^ WIDTH as u32", "^ WIDTH as u32 ^ 1"),
+        ("other.0", "self.0"),
+        ("^ 31", "^ 30"),
+        ("^ 47", "^ 46"),
+        ("self.x", "_rhs.x"),
+        ("delta.0", "self.0"),
+    ] {
+        assert_eq!(changed.matches(from).count(), 1, "{from}");
+        changed = changed.replace(from, to);
+    }
+    check_operators("rust_generic_ops", 26, &changed);
+}
+
+#[test]
+fn generic_operator_bounds_and_projections_require_exact_rust_types() {
+    let src = "#[repr(transparent)] struct W<T>(T);
+        use core::ops::Add;
+        impl<T: Add<Output=T>> Add for W<T> {
+            type Output=T;
+            fn add(self, rhs:Self)->Self::Output {self.0}
+        }
+        #[no_mangle] fn f(x:W<u32>, y:W<u32>)-><W<u32> as Add>::Output {x+y}";
+    for implementation in [
+        "impl<T> Add for W<T>",
+        "impl<T: Copy + Add<Output=T>> Add<Self> for W<T>",
+        "impl<T: Add<T,Output=T>> Add<W<T>> for W<T>",
+        "impl<T> Add for W<T> where T:Add<u32, Output=u32>",
+        "impl<T: Add<Output=T>> Add for W<T>",
+    ] {
+        let source = src.replace("impl<T: Add<Output=T>> Add for W<T>", implementation);
+        assert_eq!(status(&source), Status::Proved, "{implementation}");
+    }
+    for source in [
+        src.replace("Add<Output=T>", "Missing"),
+        src.replace("Add<Output=T>", "other::ops::Add<Output=T>"),
+        src.replace("Add<Output=T>", "Add<Output=usize>"),
+        src.replace("Add<Output=T>", "Add<usize, Output=T>"),
+        src.replace("Add<Output=T>", "core::ops::Neg<Output=T>"),
+        src.replace("Add<Output=T>", "core::ops::AddAssign<Output=T>"),
+        src.replace("Add<Output=T>", "Add<Output=T> + Missing"),
+        src.replace("for W<T> {", "for W<T> where T:Missing {"),
+        src.replace("for W<T> {", "for W<T> where Other:Missing {"),
+        src.replace("y:W<u32>", "y:W<usize>"),
+        src.replace("Add for W<T>", "Add<W<usize>> for W<T>"),
+        src.replace("Add for W<T>", "Add<Missing> for W<T>"),
+        src.replace("impl<T:", "#[cfg(flag)] impl<T:"),
+    ] {
+        let result = status(&source);
+        assert!(matches!(result, Status::Unsupported(_)), "{source} {result:?}");
+    }
+}
+
+#[test]
+fn unknown_specializations_cannot_hide_competing_implementations() {
+    let src = "#[repr(C)] struct Pair<A,B>(A,B);
+        use core::ops::Add;
+        impl<T> Add<u32> for Pair<T,u32> {
+            type Output=T;
+            fn add(self, _:u32)->T {self.0}
+        }
+        #[no_mangle] fn f(x:Pair<u32,u32>,y:u32)->u32 { x+y }";
+    assert_eq!(status(src), Status::Proved);
+    for declaration in [
+        "impl<T> Add<usize> for Pair<T,Unknown>",
+        "impl<T> Add<usize> for Pair<T,T>",
+        "impl<T,U> Add<U> for Pair<T,u32>",
+        "impl<T> Add<Unknown> for Pair<T,u32>",
+    ] {
+        let source = format!("{src} {declaration} {{ type Output=u32; fn add(self, _:usize)->u32 {{ 0 }} }}");
+        let result = status(&source);
+        assert!(matches!(result, Status::Unsupported(_)), "{declaration} {result:?}");
+    }
+    // Matching a repeated parameter requires identical Rust arguments.
+    let other =
+        format!("{src} impl<T> Add<usize> for Pair<T,T> {{ type Output=u32; fn add(self, _:usize)->u32 {{ 0 }} }}");
+    let distinct = other.replace("Pair<u32,u32>,y:u32)->u32", "Pair<usize,u32>,y:u32)->usize");
+    assert_eq!(status(&distinct), Status::Proved);
+}
