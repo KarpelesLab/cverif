@@ -556,6 +556,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Opaque calls with transparent wrappers,
   nested wrappers and other transparent field types remain unsupported
   by value.
+- For `repr(C)` structs behind references, `packed` caps field alignment
+  at one byte and `packed(N)` caps it at N bytes. For example, a `u32`
+  following a `u8` starts at offset 2 with `#[repr(C, packed(2))]`.
+  `align(N)` raises the alignment of the whole struct and can add trailing
+  padding. These rules apply to nested fields, size and offset queries.
+  Passing or returning such a struct by value remains unsupported.
 - For `repr(C)` structs passed by value under the native ABI, the
   pair conventions above apply to two numeric or boolean fields. Structs with
   one or at least three numeric fields (integers up to 64 bits, `f32`

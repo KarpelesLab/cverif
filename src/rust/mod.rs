@@ -588,6 +588,9 @@ fn signature(
             return Err("128-bit integer passed by value across the Rust C ABI".into());
         }
         names.types.require_layout(ty)?;
+        if names.types.modified_layout.contains(&ty) {
+            return Err("passing a packed or explicitly aligned Rust record by value".into());
+        }
         if let Some(&field) = prog.rust_transparent.get(&ty) {
             if !expr::integer(field) && !matches!(field, BOOL | FLOAT | DOUBLE) {
                 return Err("unsupported transparent Rust wrapper field".into());
@@ -631,6 +634,7 @@ struct Export<'a> {
     naked: bool,
     track_caller: bool,
     repr: Option<&'a str>,
+    repr_align: Option<types::ReprAlign>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
     // Conditional items may not exist in this build. Panic handlers
@@ -651,6 +655,42 @@ fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
 }
 
 impl<'a> Export<'a> {
+    fn representation(&mut self, mut args: Cursor<'a>) -> Result<()> {
+        loop {
+            let hint = args.next()?;
+            if matches!(hint, "align" | "packed") {
+                let n = if hint == "packed" && args.peek() != "(" {
+                    1
+                } else {
+                    let mut value = args.group("(")?;
+                    let n = value
+                        .next()?
+                        .replace('_', "")
+                        .parse::<u32>()
+                        .map_err(|_| "bad alignment")?;
+                    value.done()?;
+                    if !n.is_power_of_two() || n > 1 << 29 {
+                        return Err("invalid Rust alignment".into());
+                    }
+                    n
+                };
+                let alignment = if hint == "packed" {
+                    types::ReprAlign::Packed(n)
+                } else {
+                    types::ReprAlign::Aligned(n)
+                };
+                if self.repr_align.replace(alignment).is_some() {
+                    return Err("multiple Rust alignment modifiers".into());
+                }
+            } else if self.repr.replace(hint).is_some() {
+                return Err("multiple Rust representations".into());
+            }
+            if !args.eat(",") || args.t.is_empty() {
+                return args.done();
+            }
+        }
+    }
+
     fn attribute(&mut self, mut attr: Cursor<'a>, inner: bool, krate: &mut String) -> Result<()> {
         if attr.eat("unsafe") {
             let wrapped = attr.group("(")?;
@@ -713,12 +753,10 @@ impl<'a> Export<'a> {
             }
             "non_exhaustive" => attr.done()?,
             "repr" => {
-                let mut args = attr.group("(")?;
+                let args = attr.group("(")?;
                 attr.done()?;
-                let repr = args.next()?;
-                args.eat(",");
-                if !args.t.is_empty() || self.repr.replace(repr).is_some() {
-                    self.unsupported = Some("complex Rust repr".into());
+                if let Err(why) = self.representation(args) {
+                    self.unsupported = Some(why);
                 }
             }
             "derive" => {

@@ -3,6 +3,12 @@
 use super::*;
 use std::collections::HashSet;
 
+#[derive(Clone, Copy)]
+pub(super) enum ReprAlign {
+    Packed(u32),
+    Aligned(u32),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Types {
     pub paths: HashMap<TypeId, String>,
@@ -17,15 +23,27 @@ pub(super) struct Types {
     // sufficient for local construction and field access, but its layout
     // must never be exposed to code outside that function.
     local_only: HashSet<TypeId>,
+    // These records have known field offsets but the ordinary aggregate
+    // ABI rules need not apply, including when nested in another record.
+    pub modified_layout: HashSet<TypeId>,
     structs: HashSet<TypeId>,
     pub wide: [TypeId; 2],
     pub ordering: TypeId,
 }
 
 impl Types {
-    fn register_record(&mut self, ty: TypeId, repr: Option<&str>) {
-        if repr.is_none() {
+    fn register_record(&mut self, prog: &Program, ty: TypeId, export: &Export<'_>) {
+        if export.repr.is_none() {
             self.local_only.insert(ty);
+        }
+        let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
+        if export.repr_align.is_some()
+            || prog.records[id as usize]
+                .fields
+                .iter()
+                .any(|f| self.modified_layout.contains(&f.ty))
+        {
+            self.modified_layout.insert(ty);
         }
         self.structs.insert(ty);
     }
@@ -65,7 +83,9 @@ fn align(n: u32, a: u32) -> Result<u32> {
 }
 
 fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut head: Cursor<'_>) -> Result<TypeId> {
-    if !matches!(decl.export.repr, None | Some("C" | "transparent")) {
+    if !matches!(decl.export.repr, None | Some("C" | "transparent"))
+        || decl.export.repr_align.is_some() && decl.export.repr != Some("C")
+    {
         return Err("unsupported Rust representation".into());
     }
     let tuple = head.peek() == "(";
@@ -104,7 +124,7 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
         return Err("unsupported Rust record layout".into());
     }
     let first = fields[0].1;
-    let ty = layout(prog, format!("Rust::{path}"), fields)?;
+    let ty = layout_with_alignment(prog, format!("Rust::{path}"), fields, decl.export.repr_align)?;
     if decl.export.repr == Some("transparent") {
         prog.rust_transparent.insert(ty, first);
     }
@@ -137,10 +157,26 @@ pub(super) fn tuple_type(prog: &mut Program, types: Vec<TypeId>) -> Result<TypeI
 }
 
 pub(super) fn layout(prog: &mut Program, name: String, members: Vec<(String, TypeId)>) -> Result<TypeId> {
-    let (mut size, mut alignment) = (0u32, 1u32);
+    layout_with_alignment(prog, name, members, None)
+}
+
+fn layout_with_alignment(
+    prog: &mut Program,
+    name: String,
+    members: Vec<(String, TypeId)>,
+    modifier: Option<ReprAlign>,
+) -> Result<TypeId> {
+    // Packing caps each field's alignment, without changing its size
+    // or internal offsets. align(N) raises only the record alignment.
+    let (mut alignment, cap) = match modifier {
+        Some(ReprAlign::Packed(n)) => (1, n),
+        Some(ReprAlign::Aligned(n)) => (n, u32::MAX),
+        None => (1, u32::MAX),
+    };
+    let mut size = 0;
     let mut fields = Vec::new();
     for (name, ty) in members {
-        let a = prog.align_of(ty);
+        let a = prog.align_of(ty).min(cap);
         alignment = alignment.max(a);
         size = align(size, a)?;
         fields.push(Field {
@@ -245,6 +281,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             continue;
         }
         let kind = head.next()?;
+        if d.export.repr_align.is_some() && (kind != "struct" || d.export.repr != Some("C")) {
+            continue;
+        }
         let path = modules::join(&d.module, head.ident()?);
         if !claimed.insert(path.clone()) || names.is_imported(&path) {
             return Err(format!("ambiguous Rust type '{path}'"));
@@ -283,7 +322,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             let Ok(ty) = record(prog, &scoped, request.decl, &path, request.head) else {
                 return true;
             };
-            names.types.register_record(ty, request.decl.export.repr);
+            names.types.register_record(prog, ty, &request.decl.export);
             names
                 .types
                 .instances
@@ -349,7 +388,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 let Ok(ty) = record(prog, names, d, path, head) else {
                     return true;
                 };
-                names.types.register_record(ty, d.export.repr);
+                names.types.register_record(prog, ty, &d.export);
                 ty
             };
             if *kind != "type" {

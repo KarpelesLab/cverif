@@ -3131,3 +3131,44 @@ fn thumb_linked_compiler_builtins_copy() {
     let caller = broken.funcs.iter().find(|f| f.name == "copy").unwrap();
     assert_ne!(caller.status, Status::Proved, "{caller:?}");
 }
+
+#[test]
+fn explicit_record_alignment() {
+    let file = "rust_record_alignment.rs";
+    for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi"] {
+        thumb_fixture_target(file, target, |level, src, image, report| {
+            assert_eq!(report.funcs.len(), 4, "{:?}", report.absent);
+            let changed = src
+                .replace("C, packed", "C")
+                .replace("packed(2), C", "C")
+                .replace("align(16)", "align(8)");
+            let p = cverif::rust::parse_text(file, &changed).unwrap();
+            let other = verify(&p, image, &Options::default());
+            for f in &report.funcs {
+                assert_eq!(f.status, Status::Proved, "{target} {level}: {f:?}");
+                let bad = other.funcs.iter().find(|g| g.name == f.name).unwrap();
+                assert!(matches!(bad.status, Status::Mismatch(_)), "{target} {level}: {bad:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn record_alignment_requires_a_known_order_and_calling_convention() {
+    let code = &[8, 0x20, 0x70, 0x47];
+    for repr in [
+        "align(8)",
+        "packed(2)",
+        "C, packed(3)",
+        "C, align(0)",
+        "C, align(4), packed",
+        "C, unknown",
+    ] {
+        let src = format!("#[repr({repr})] struct T(u8,u32); #[no_mangle] fn f()->usize {{size_of::<T>()}}");
+        assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{repr}");
+    }
+    for repr in ["C, packed", "C, align(16)"] {
+        let src = format!("#[repr({repr})] struct T(u8,u32); #[no_mangle] fn f(t:T)->usize {{8}}");
+        assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{repr}");
+    }
+}
