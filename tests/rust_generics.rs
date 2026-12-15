@@ -849,7 +849,8 @@ mod rust_source;
 #[test]
 fn rustc_impl_method_bounds_keep_field_and_receiver_identity() {
     rust_source::check_fixture_with("rust_impl_bounds", 18, |image| {
-        let source = include_str!("corpus/rust_impl_bounds.rs");
+        // Match the whole literal at end of line, including on CRLF checkouts.
+        let source = include_str!("corpus/rust_impl_bounds.rs").replace("\r\n", "\n");
         let run = |s: &str| {
             let p = cverif::rust::parse_text("impl_bounds.rs", s).unwrap();
             verify(&p, image, &Default::default()).funcs
