@@ -37,8 +37,8 @@ struct Supertrait {
     args: Vec<String>,
 }
 
-// Keep primitive arguments in source form until aliases in the declaring
-// module have been resolved. A parameterized child would need substitution.
+// Keep arguments in source form until the child's parameter list and
+// aliases in the declaring module have both been resolved.
 fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<Supertrait>> {
     head.expect(":")?;
     let mut traits = Vec::new();
@@ -137,10 +137,8 @@ pub(super) fn traits<'d, 'a>(decls: &'d [Decl<'a>]) -> Result<Traits<'d, 'a>> {
             declaration: d,
             supertraits: if head.t.is_empty() {
                 Some(Vec::new())
-            } else if params.is_empty() {
-                simple_supertraits(head).ok()
             } else {
-                None
+                simple_supertraits(head).ok()
             },
             params,
         };
@@ -304,10 +302,40 @@ pub(super) fn declared_members(d: &Decl<'_>) -> Result<()> {
     Ok(())
 }
 
+enum ParentArg {
+    Parameter(usize),
+    Fixed(generic::Argument),
+}
+
+/// A parent can reorder, repeat or omit the child's type parameters.
+/// Resolve fixed arguments once in the trait's own module, then fill the
+/// remaining positions from each implementation's concrete bindings.
+pub(super) struct Parent {
+    path: String,
+    args: Vec<ParentArg>,
+}
+
+impl Parent {
+    pub(super) fn specialize(&self, bindings: &impls::Bindings<'_>) -> Option<String> {
+        if self.args.is_empty() {
+            return Some(self.path.clone());
+        }
+        let args = self
+            .args
+            .iter()
+            .map(|arg| match arg {
+                ParentArg::Parameter(i) => Some(bindings.get(*i)?.1.clone()),
+                ParentArg::Fixed(a) => Some(a.clone()),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(impls::path(&self.path, &args))
+    }
+}
+
 // Local declarations contribute all their method names to builtin_shadows.
 // Follow their supertraits too, since an unresolved ancestor could add a
 // competing method. Recognize prelude names only if they remain unaliased.
-pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap<String, Vec<String>> {
+pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap<String, Vec<Parent>> {
     let mut known = HashMap::new();
     let mut waiting = Vec::new();
     'item: for (path, item) in traits {
@@ -325,14 +353,28 @@ pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap
                 if args.len() != decl.params.len() {
                     continue 'item;
                 }
-                if args.is_empty() {
-                    local.push(parent);
-                } else {
-                    let Some(args) = trait_args(names, &d.module, args, &[]) else {
-                        continue 'item;
-                    };
-                    local.push(impls::path(&parent, &args));
+                let mut resolved = Vec::new();
+                for arg in args {
+                    if let Some(i) = item.params.iter().position(|p| p.name == arg) {
+                        resolved.push(ParentArg::Parameter(i));
+                    } else {
+                        // A projection on a parameter needs a trait solver.
+                        // A module with the same spelling cannot supply it.
+                        if let Some((base, _)) = arg.split_once("::")
+                            && item.params.iter().any(|p| p.name == base)
+                        {
+                            continue 'item;
+                        }
+                        let Some(arg) = impls::concrete(names, &d.module, arg, false) else {
+                            continue 'item;
+                        };
+                        resolved.push(ParentArg::Fixed(arg));
+                    }
                 }
+                local.push(Parent {
+                    path: parent,
+                    args: resolved,
+                });
                 continue;
             }
             if !args.is_empty() {
@@ -367,7 +409,7 @@ pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap
     for _ in 0..64 {
         let mut ready = Vec::new();
         waiting.retain_mut(|(path, parents)| {
-            if parents.iter().all(|t| known.contains_key(base(t))) {
+            if parents.iter().all(|t| known.contains_key(&t.path)) {
                 ready.push(((*path).clone(), std::mem::take(parents)));
                 false
             } else {
@@ -398,7 +440,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if is_trait {
             declared += 1;
             let path = modules::join(&d.module, head.peek());
-            if !krate.names.associated.supertraits.contains_key(&path) {
+            if !krate.names.associated.complete_traits.contains(&path) {
                 incomplete.insert(d.module.clone());
             }
         }

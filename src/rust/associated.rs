@@ -15,9 +15,10 @@ pub(super) enum Kind {
 pub(super) struct Scope {
     candidates: HashMap<(Kind, String), HashSet<Option<String>>>,
     pub defer_trait_lookup: bool,
-    // Complete local declarations, with each edge resolved in its
-    // declaring module. A missing entry is different from a leaf.
-    pub supertraits: HashMap<String, Vec<String>>,
+    // Declarations identify possible method names. Dispatch uses the
+    // concrete arguments on both ends of each supertrait edge.
+    pub complete_traits: HashSet<String>,
+    supertraits: HashMap<String, Vec<String>>,
     incomplete_impls: HashSet<(TypeId, String)>,
     // Generic methods and projections use only the traits declared on
     // the parameter. The concrete type may have unrelated inherent items.
@@ -67,7 +68,7 @@ impl Names {
             let parents = self
                 .associated
                 .supertraits
-                .get(methods::base(path))
+                .get(path)
                 .ok_or_else(|| format!("incomplete Rust trait '{path}'"))?;
             if !self
                 .interfaces
@@ -229,7 +230,9 @@ pub(super) fn collect<'a>(
     seen: &mut HashSet<(usize, TypeId)>,
 ) -> Result<Vec<Pending<'a>>> {
     let traits = methods::traits(decls)?;
-    names.associated.supertraits = methods::complete_traits(names, &traits);
+    let parents = methods::complete_traits(names, &traits);
+    names.associated.complete_traits = parents.keys().cloned().collect();
+    names.associated.supertraits.clear();
     // A projection can resolve an alias used in a trait argument on a
     // later pass. Rebuild the impl index before reusing its declarations.
     names.interfaces.clear();
@@ -258,6 +261,16 @@ pub(super) fn collect<'a>(
                     names.associated.incomplete_impls.insert((owner, path.clone()));
                 }
                 known.push(path.clone());
+                if !unresolved
+                    && !names.associated.supertraits.contains_key(path)
+                    && let Some(edges) = parents.get(methods::base(path))
+                    && let Some(concrete) = edges
+                        .iter()
+                        .map(|p| p.specialize(&trait_bindings))
+                        .collect::<Option<_>>()
+                {
+                    names.associated.supertraits.insert(path.clone(), concrete);
+                }
             }
             if !seen.insert((index, owner)) {
                 continue;

@@ -249,6 +249,67 @@ fn supertrait_arguments_select_the_exact_impl() {
 }
 
 #[test]
+fn parameterized_supertraits_substitute_each_edge_in_its_own_scope() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait Input<A,B,C> { fn get(&self)->u32; }
+        impl Input<usize,u16,usize> for Value { fn get(&self)->u32 { self.0 + 1 } }
+        impl Input<u32,u16,u32> for Value { fn get(&self)->u32 { self.0 + 2 } }
+        mod layer {
+            use super::Input as Read;
+            type Short = u16;
+            pub trait Middle<X,Y>: Read<Y,X,Y> {}
+            pub trait Child<W>: Middle<Short,W> {}
+        }
+        impl layer::Middle<u16,usize> for Value {}
+        impl layer::Middle<u16,u32> for Value {}
+        impl layer::Child<usize> for Value {}
+        impl layer::Child<u32> for Value {}
+        type Short = u8;
+        fn via<T:layer::Child<usize>>(x:&T)->u32 { x.get() }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { via(x) }
+    "#;
+    let code = &[0, 0x68, 1, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let other = src.replace("Child<usize>>", "Child<u32>>");
+    assert!(matches!(check(&other, code), Status::Mismatch(_)));
+    let ambiguous = src.replace("Read<Y,X,Y>", "Read<Y,X,Y> + Read<u32,X,u32>");
+    let qualified = ambiguous.replace("x.get()", "<T as Input<usize,u16,usize>>::get(x)");
+    assert_eq!(check(&qualified, code), Status::Proved);
+    for bad in [
+        ambiguous,
+        src.replace("Middle<Short,W>", "Middle<W,Short>"),
+        src.replace("Middle<Short,W>", "Middle<Unknown,W>"),
+        src.replace("Middle<Short,W>", "Middle<Short,[W;4]>"),
+        src.replace("Read<Y,X,Y>", "Read<Y,X,Y> + Child<Y>"),
+        src.replace("impl layer::Middle<u16,usize> for Value {}", ""),
+        src.replace("impl Input<usize", "#[cfg(maybe)] impl Input<usize"),
+        src.replace("Read<Y,X,Y>", "Read<Y,X,Y> where X: Copy"),
+        src.replace("Read<Y,X,Y>", "Read<Y::Word,X,Y>")
+            .replace("mod layer {", "mod layer { mod Y { pub type Word = usize; }"),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn generic_record_impl_supplies_supertrait_arguments() {
+    let src = r#"
+        #[repr(C)] struct Block<U>(U);
+        trait Input<V> { fn get(&self)->V; }
+        trait Child<W>: Input<W> {}
+        impl<X:Copy> Input<X> for Block<X> { fn get(&self)->X { self.0 } }
+        impl<Y:Copy> Child<Y> for Block<Y> {}
+        fn read<T:Child<usize>>(x:&T)->usize { T::get(x) }
+        #[no_mangle] pub extern "C" fn f(x:&Block<usize>)->usize { read(x) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let wrong = src.replace("Child<usize>>", "Child<u32>>");
+    assert!(matches!(check(&wrong, code), Status::Unsupported(_)));
+}
+
+#[test]
 fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -359,6 +420,43 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         #[unsafe(no_mangle)] pub fn projected(x:&Data)->u32 { ops::associated(x) }
         #[unsafe(no_mangle)] pub fn via_default(x:&Data)->u32 { ops::via(x) }
         #[unsafe(no_mangle)] pub fn via_impl(x:&Data,y:u32)->u32 { ops::anon(x,y) }
+        pub trait Scale<U> {
+            type Word;
+            const SHIFT:u32;
+            fn scale(&self)->Self::Word;
+            fn base(&self)->U;
+        }
+        impl Scale<usize> for Data {
+            type Word=usize;
+            const SHIFT:u32=13;
+            #[inline(never)] fn scale(&self)->usize { (self.0 as usize).wrapping_add(27) }
+            #[inline(never)] fn base(&self)->usize { (self.0 as usize).wrapping_add(21) }
+        }
+        impl Scale<u32> for Data {
+            type Word=u32;
+            const SHIFT:u32=19;
+            #[inline(never)] fn scale(&self)->u32 { self.0.wrapping_add(41) }
+            #[inline(never)] fn base(&self)->u32 { self.0.wrapping_add(43) }
+        }
+        mod chain {
+            use crate::Scale as Read;
+            type Short=u16;
+            pub trait Middle<A,B>: Read<B> { const DELTA:u32 = Self::SHIFT + 1; }
+            pub trait Child<U>: Middle<Short,U> {
+                #[inline(never)] fn load(&self)->Self::Word { self.scale() }
+                #[inline(never)] fn count(&self)->U { self.base() }
+            }
+        }
+        impl chain::Middle<u16,u32> for Data {}
+        impl chain::Middle<u16,usize> for Data {}
+        impl chain::Child<u32> for Data {}
+        impl chain::Child<usize> for Data {}
+        #[inline(never)] fn by_type<T:chain::Child<usize>>(x:&T)->T::Word { x.load() }
+        #[inline(never)] fn by_value<T:chain::Child<u32>>(x:&T)->u32 { x.count().wrapping_add(T::DELTA) }
+        #[inline(never)] fn by_parent<T:chain::Child<usize>>(x:&T)->usize { (x.base() as usize) ^ 31 }
+        #[unsafe(no_mangle)] pub fn typed_word(x:&Data)->usize { by_type(x) }
+        #[unsafe(no_mangle)] pub fn typed_value(x:&Data)->u32 { by_value(x) }
+        #[unsafe(no_mangle)] pub fn typed_parent(x:&Data)->usize { by_parent(x) }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-associated");
     fs::create_dir_all(&dir).unwrap();
@@ -391,7 +489,10 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .replace("Count = usize", "Count = u32")
         .replace("self.0 ^ 0x55", "self.0 ^ 0x54")
         .replace("self.0 + 3", "self.0 + 5")
-        .replace("OFFSET:u32=7", "OFFSET:u32=17");
+        .replace("OFFSET:u32=7", "OFFSET:u32=17")
+        .replace("wrapping_add(27)", "wrapping_add(28)")
+        .replace("SHIFT:u32=19", "SHIFT:u32=20")
+        .replace("by_parent<T:chain::Child<usize>>", "by_parent<T:chain::Child<u32>>");
     for (source, expected) in [(src.to_owned(), 0), (changed, 1)] {
         fs::write(&path, source).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
@@ -435,6 +536,17 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::ops::associated::<Data>",
                 "basic::ops::via::<Data>",
                 "basic::ops::anon::<Data>",
+                "typed_word",
+                "typed_value",
+                "typed_parent",
+                "basic::<Data as Scale<usize>>::scale",
+                "basic::<Data as Scale<usize>>::base",
+                "basic::<Data as Scale<u32>>::base",
+                "basic::<Data as chain::Child<usize>>::load",
+                "basic::<Data as chain::Child<u32>>::count",
+                "basic::by_type::<Data>",
+                "basic::by_value::<Data>",
+                "basic::by_parent::<Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(
@@ -454,6 +566,9 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Data as base::Source>::score",
                 "basic::<Data as layers::Read>::adjust",
                 "basic::ops::associated::<Data>",
+                "basic::<Data as Scale<usize>>::scale",
+                "basic::by_value::<Data>",
+                "basic::by_parent::<Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(
