@@ -3061,7 +3061,18 @@ fn rust_local_memcpy_wrapper_requires_its_body() {
 /// with the original ABI wrapper still in place.
 #[test]
 fn thumb_linked_compiler_builtins_copy() {
-    let target = "thumbv7em-none-eabi";
+    linked_copy("thumbv7em-none-eabi");
+}
+
+/// Thumbv6-M spills the advancing source pointer and a temporary
+/// word in the loop. Advancing that pointer by half the step must
+/// invalidate the proof, even though the first pair is copied correctly.
+#[test]
+fn thumbv6m_linked_compiler_builtins_copy() {
+    linked_copy("thumbv6m-none-eabi");
+}
+
+fn linked_copy(target: &str) {
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
         .output()
@@ -3072,7 +3083,7 @@ fn thumb_linked_compiler_builtins_copy() {
     }
     let file = "rust_runtime_copy.rs";
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
-    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_runtime_copy.elf");
+    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust_runtime_copy-{target}.elf"));
     let output = Command::new("rustc")
         .args([
             "--edition=2024",
@@ -3091,7 +3102,7 @@ fn thumb_linked_compiler_builtins_copy() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let src = std::fs::read_to_string(source).unwrap();
     let prog = cverif::rust::parse_text(file, &src).unwrap();
-    let mut image = Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
+    let image = Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
     let mut opts = Options::default();
     opts.only.push("copy".into());
     opts.rust_panic_abort = true;
@@ -3113,23 +3124,39 @@ fn thumb_linked_compiler_builtins_copy() {
         .or_else(|| image.func(helper))
         .unwrap();
     let (entry, size) = (body.addr, body.size as usize);
-    let seg = image
+    let segment = image
         .segments
-        .iter_mut()
-        .find(|s| entry >= s.addr && ((entry - s.addr) as usize) < s.data.len())
+        .iter()
+        .position(|s| entry >= s.addr && ((entry - s.addr) as usize) < s.data.len())
         .unwrap();
+    let seg = &image.segments[segment];
     let at = (entry - seg.addr) as usize;
-    // In rustc 1.100 change and.w r8, r0, #24 to #16. For other
-    // implementations without that instruction, return before copying.
-    let code = &mut seg.data[at..at + size];
-    if let Some(i) = code.windows(4).step_by(2).position(|w| w == [0x00, 0xf0, 0x18, 0x08]) {
-        code[2 * i + 2] = 16;
+    let code = &seg.data[at..at + size];
+    // Corrupt rustc 1.100's spilled pointer update or word shift.
+    // For other implementations, return before copying.
+    let increment = [0x08, 0x9c, 0x08, 0x34, 0x08, 0x94]; // ldr r4, [sp,#32]; adds r4, #8; str r4, [sp,#32]
+    let changes = if let Some(i) = code.windows(increment.len()).step_by(2).position(|w| w == increment) {
+        vec![
+            (2 * i + 2, 0x3404u16), // advance four bytes instead of eight
+            (2 * i + 4, 0x9406),    // overwrite the saved shift count
+            (2 * i + 4, 0x9412),    // overwrite saved r7
+            (2 * i + 4, 0x9414),    // store into the caller's frame
+        ]
+    } else if let Some(i) = code.windows(4).step_by(2).position(|w| w == [0x00, 0xf0, 0x18, 0x08]) {
+        vec![(2 * i + 2, 0x0810)] // and.w r8, r0, #24 to #16
     } else {
-        code[..2].copy_from_slice(&[0x70, 0x47]); // bx lr
+        vec![(0, 0x4770)] // bx lr
+    };
+    for (offset, instruction) in changes {
+        let mut mutant = image.clone();
+        let pos = at + offset;
+        mutant.segments[segment].data[pos..pos + 2].copy_from_slice(&instruction.to_le_bytes());
+        let broken = verify(&prog, &mutant, &opts);
+        for name in ["copy", helper] {
+            let f = broken.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_ne!(f.status, Status::Proved, "{instruction:04x}: {f:?}");
+        }
     }
-    let broken = verify(&prog, &image, &opts);
-    let caller = broken.funcs.iter().find(|f| f.name == "copy").unwrap();
-    assert_ne!(caller.status, Status::Proved, "{caller:?}");
 }
 
 #[test]

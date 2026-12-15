@@ -157,14 +157,15 @@
 //! * every register whose value one iteration changes by a constant (`regs2 - regs1`, from
 //!   a probe that runs one iteration from the base) holds its base value plus `k` times
 //!   that constant, one that it leaves alone its base value, and the others any value;
-//!   the stack frame is as at the base (the loop stores nothing to it: checked) and so are
-//!   the floating-point registers;
+//!   the stack frame is as at the base, except that unrolled copies can keep
+//!   initialized words at fixed stack offsets under the same rule as registers
+//!   (see `Q::spills`). The floating-point registers stay as at the base;
 //! * world memory is `M0` with one range overlaid by what the contract puts there (the copy
 //!   of the source, the fill byte): `[d, hi(k))` growing upwards, or `[lo(k), d + n)` growing
 //!   downwards. The moving end is a register's value plus a fixed offset, which can include
 //!   an alignment displacement shared by the iteration's stores. A loop that stores nothing
 //!   leaves memory as at the base.
-//!   for `strncpy`, `[d, hi(k))` with the source's bytes, or (a second invariant tried) the
+//!   For `strncpy`, `[d, hi(k))` with the source's bytes, or (a second invariant tried) the
 //!   source's bytes on `[d, d + Z)` and zeros on `[d + Z, hi(k))`, the padding;
 //! * facts guessed from the registers (a counter does not pass zero, a pointer does not pass
 //!   an end, nor with room for another iteration, and stays aligned; the overlaid range
@@ -1029,6 +1030,14 @@ enum Invariant {
     General,
     UnrolledCopy,
     Padding,
+}
+
+/// A loop's private stack word, either affine in the iteration count
+/// or a fresh unknown like a scratch register.
+struct Spill {
+    addr: T,
+    value: T,
+    fixed: bool,
 }
 
 /// A fact of an invariant, guessed and kept while inductive.
@@ -2313,27 +2322,31 @@ impl<'a> Q<'a> {
         g
     }
 
+    fn same_frame(a: &Mem, b: &Mem) -> bool {
+        let same_writes = |x: &[Write], y: &[Write]| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(p, q)| {
+                    (p.addr, p.size, p.val, p.guard, p.havoc, p.float)
+                        == (q.addr, q.size, q.val, q.guard, q.havoc, q.float)
+                })
+        };
+        a.private.len() == b.private.len()
+            && (a.private.iter()).all(|(k, v)| b.private.get(k).is_some_and(|w| same_writes(v, w)))
+    }
+
     /// Each merged base needs one frame and one set of facts about the
     /// entry memory. Group compatible arrivals even when others at the
     /// same head have different spills. An unaligned copy builds a partial
     /// word on its stack in three ways, each with several arrival paths.
     fn compatible(b1: &Base, b: &Base) -> bool {
         let same_mem = |a: &Mem, b: &Mem| {
-            let same_writes = |x: &[Write], y: &[Write]| {
-                x.len() == y.len()
-                    && x.iter().zip(y).all(|(p, q)| {
-                        (p.addr, p.size, p.val, p.guard, p.havoc, p.float)
-                            == (q.addr, q.size, q.val, q.guard, q.havoc, q.float)
-                    })
-            };
             a.epoch == b.epoch
                 && a.exposed.is_empty()
                 && b.exposed.is_empty()
                 && a.fill.is_none()
                 && b.fill.is_none()
                 && a.private_stores == b.private_stores
-                && a.private.len() == b.private.len()
-                && (a.private.iter()).all(|(k, v)| b.private.get(k).is_some_and(|w| same_writes(v, w)))
+                && Self::same_frame(a, b)
         };
         b.regs[13] == b1.regs[13]
             && b.fregs == b1.fregs
@@ -3206,7 +3219,7 @@ impl<'a> Q<'a> {
                 Contract::Strncpy if ov.is_some() => &[Invariant::General, Invariant::Padding],
                 Contract::Copy { overlap: false, .. }
                     if !b.arrivals.is_empty()
-                        && ov.is_some_and(|(reg, _, up)| up && deltas[reg].is_some_and(|n| n >= 16))
+                        && ov.is_some_and(|(reg, _, up)| up && deltas[reg].is_some_and(|n| n >= 8))
                         && second.mem.world[b.mem.world.len()..].iter().all(|w| w.size == 4) =>
                 {
                     &[Invariant::UnrolledCopy, Invariant::General]
@@ -3506,6 +3519,81 @@ impl<'a> Q<'a> {
         map.insert(k, by);
         let mut memo = HashMap::new();
         self.ctx.tm.subst_deep(t, &map, &mut memo)
+    }
+
+    /// A copy loop may keep its moving source pointer and a temporary
+    /// word on the stack. Only consider initialized, disjoint, aligned
+    /// words at fixed offsets in the private frame. The base case and
+    /// each path back to the head must establish their proposed values.
+    fn spills(&mut self, b: &Base, second: &End, k: T, memk: &mut Mem) -> Result<Vec<Spill>, String> {
+        let mut slots = Vec::<Spill>::new();
+        let sp0 = self.regs0[13];
+        let bad = || "not a fixed word of the private frame".to_string();
+        let low = self.ctx.tm.const_diff(b.regs[13], sp0).ok_or_else(bad)? as u32 as i32;
+        let log = b.mem.private.get(&sp0).ok_or_else(bad)?;
+        for &(addr, size, write) in &second.accesses {
+            if !write || self.ctx.region(addr).is_none() {
+                continue;
+            }
+            let offset = self.ctx.tm.const_diff(addr, sp0).ok_or_else(bad)? as u32 as i32;
+            if size != 4 || !(low..=-4).contains(&offset) || offset % 4 != 0 {
+                return Err(bad());
+            }
+            let addr = self.ctx.tm.add_const(sp0, offset as u64);
+            if slots.iter().any(|s| s.addr == addr) {
+                continue;
+            }
+            if !log
+                .iter()
+                .any(|w| w.addr == addr && w.size == 4 && w.havoc.is_none() && w.guard.is_none())
+            {
+                return Err(bad());
+            }
+            let init = self.read_at(&b.pc, &b.mem, addr, 4);
+            let next = self.read_at(&second.pc, &second.mem, addr, 4);
+            let delta = self.ctx.tm.const_diff(next, init);
+            let value = if let Some(n) = delta {
+                let step = self.ctx.tm.scale(k, n);
+                self.ctx.tm.add(init, step)
+            } else {
+                self.sym("spill", 32)
+            };
+            self.ctx.mem_write(memk, addr, 4, value);
+            slots.push(Spill {
+                addr,
+                value,
+                fixed: delta.is_some(),
+            });
+        }
+        Ok(slots)
+    }
+
+    /// After checking the fixed words at k + 1, put back the words at k.
+    /// The whole frame must now match the one at k, including every
+    /// other write in order. Only unknown scratch words can vary freely.
+    fn check_spills(&mut self, slots: &[Spill], memk: &Mem, e: &End, k: T, k1: T) -> Result<(), String> {
+        if slots.is_empty() {
+            if e.mem.private_stores != memk.private_stores || e.mem.private.len() != memk.private.len() {
+                return Err("the loop stores to its stack frame".into());
+            }
+            return Ok(());
+        }
+        let mut frame = e.mem.clone();
+        for slot in slots {
+            if slot.fixed {
+                let want = self.at_k(slot.value, k, k1);
+                let got = self.read_at(&e.pc, &e.mem, slot.addr, 4);
+                let g = self.ctx.tm.eq(want, got);
+                if !self.prove(&e.pc, g) {
+                    return Err("a stack word after the iteration is not the invariant's".into());
+                }
+            }
+            self.ctx.mem_write(&mut frame, slot.addr, 4, slot.value);
+        }
+        if !Self::same_frame(&frame, memk) {
+            return Err("the loop changes other bytes of its stack frame".into());
+        }
+        Ok(())
     }
 
     /// Prove the loop from base `b` by induction, the memory the loop writes given by `ov`
@@ -3839,7 +3927,12 @@ impl<'a> Q<'a> {
         // was relative to a moving register: a constant, or a term of values the loop keeps
         // (an offset the routine computed before the loop).  (Guesses: each is checked at the
         // base and after every step as every fact is, so a wrong one is only dropped.)
-        let memk = self.overlay_mem(&b.mem, overlay);
+        let mut memk = self.overlay_mem(&b.mem, overlay);
+        let spills = if unrolled_copy && second.mem.private_stores != b.mem.private_stores {
+            self.spills(b, second, k, &mut memk)?
+        } else {
+            Vec::new()
+        };
         // (And each amount's complement, `-x mod 32`, the other way: a word put together from
         // two, `(a >> x) | (b << (32 - x))`, shows only one of them where `a` is bytes put
         // together, the shift folded into them.)
@@ -3930,6 +4023,14 @@ impl<'a> Q<'a> {
                             return Err(format!("r{i} at an arrival is not the merged base's"));
                         }
                     }
+                }
+            }
+            for slot in spills.iter().filter(|s| s.fixed) {
+                let want = subst(self, slot.value);
+                let got = self.read_at(&a.pc, &a.mem, slot.addr, 4);
+                let g = self.ctx.tm.eq(want, got);
+                if !self.prove(&a.pc, g) {
+                    return Err("a stack word at an arrival is not the invariant's".into());
                 }
             }
             let ov0 = overlay.map(|o| Overlay {
@@ -4050,9 +4151,7 @@ impl<'a> Q<'a> {
                 if (0..32).any(|i| fregs[i] == b.fregs[i] && e.fregs[i] != b.fregs[i]) {
                     return Err("the loop changes floating-point registers".into());
                 }
-                if e.mem.private_stores != b.mem.private_stores || e.mem.private.len() != b.mem.private.len() {
-                    return Err("the loop stores to its stack frame".into());
-                }
+                self.check_spills(&spills, &memk, e, k, k1)?;
                 let extra = self.instances_at_zero(&known);
                 if !self.same_memory(&e.pc, &extra, &e.mem, Some(&mem1)) {
                     return Err("memory after an iteration is not the invariant's".into());

@@ -1977,12 +1977,21 @@ shifted right by 8, 16 or 24 bits ORed with the next one shifted left by the res
 is proved with the fact that the register holding the last word, shifted by the amount the
 loop keeps, is the source word where the moving pointer points shifted the same way (the
 bytes the next store uses are the source's, whatever the buffer left in the others).
-For the unrolled Thumb implementation that copies four words in an iteration,
-the verifier groups arrivals with identical stack contents. It tracks the common
-alignment offset of the four stores and proves how many bytes must remain at the
-loop head. A shifted copy needs enough input for the next word as well. The
-register and memory checks still cover each way out of the loop, including a
-partial last iteration.
+For unrolled Thumb implementations that copy two or four words in an
+iteration, the verifier groups arrivals with identical stack contents. It
+tracks the common alignment offset of the stores and proves how many bytes
+must remain at the loop head. A shifted copy needs enough input for the next
+word as well. The register and memory checks still cover each way out of
+the loop, including a partial last iteration.
+
+The Thumbv6-M loop keeps a source pointer in its stack frame. For an
+initialized word at a fixed, aligned offset in the frame the verifier can
+propose a constant change per iteration. It checks the initial value at each
+arrival and the predicted new value on every path back to the loop head.
+A temporary word can instead hold any value. After restoring these words
+in the symbolic model, the remaining frame must match exactly. Accesses
+outside the frame and changes to saved registers still undergo the usual
+checks.
 
 `strncpy` is proved against its contract where the comparison with the library's text does
 not settle it (newlib-nano's byte loop, the Trezor bootloader's): every byte of `[d, d + n)`
