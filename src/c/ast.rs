@@ -841,6 +841,8 @@ pub struct Program {
     pub(crate) rust_non_null: std::collections::BTreeMap<TypeId, TypeId>,
     /// Build-specific empty word of a Rust char with a unit alternative.
     pub(crate) rust_char_empty: Option<u32>,
+    /// Empty bit pattern and defining path for a fieldless enum payload.
+    pub(crate) rust_enum_empty: std::collections::BTreeMap<TypeId, (u64, String)>,
     /// Explicit build facts and inferred layout assumptions by Rust type.
     pub(crate) rust_layouts: std::collections::BTreeMap<TypeId, String>,
     /// Fixed-size Rust array values by element layout.

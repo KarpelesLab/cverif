@@ -11310,6 +11310,16 @@ fn verify_attempt(
             let max = ctx.tm.konst(8, crate::rust::tagged::EMPTY_BOOL);
             pre.push(ctx.tm.ule(v, max));
         }
+        if let Some((tags, empty)) = crate::rust::tagged::enum_niche(prog, ty) {
+            let word = ctx.tm.konst(w, empty);
+            let mut valid = ctx.tm.eq(v, word);
+            for &tag in tags {
+                let word = ctx.tm.konst(w, tag);
+                let matches = ctx.tm.eq(v, word);
+                valid = ctx.tm.or(valid, matches);
+            }
+            pre.push(valid);
+        }
         // Bare NonZero and NonNull inputs exclude zero. An optional
         // input with the same width uses zero to select the None branch.
         if crate::rust::nonzero::base(ty).is_some() || prog.rust_non_null.contains_key(&ty) {

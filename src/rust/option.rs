@@ -77,6 +77,11 @@ impl<'a> Parser<'_, 'a> {
     /// A placeholder is never a Rust reference. Initialize both words
     /// even though the inactive view is inaccessible to the source.
     pub(super) fn absent_payload(&mut self, loc: Loc, inner: TypeId) -> Expr {
+        if let Some(tags) = self.prog.rust_enums.get(&inner) {
+            // Reading a private temporary of the payload type checks
+            // its validity, even before the inactive arm is discarded.
+            return expr(loc, inner, EK::Const(tags[0]));
+        }
         if self.prog.rust_results.contains_key(&inner) && !self.prog.is_scalar(inner) {
             return self.inactive_record(loc, inner);
         }

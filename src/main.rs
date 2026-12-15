@@ -223,6 +223,9 @@ OPTIONS:
     --rust-layout <SPEC>   Struct or async constructor layout for one standalone crate, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
     --rust-char-empty <N>  Empty variant beside a Rust char (0x110000 or 0xffffffff)
+    --rust-enum-empty <SPEC>
+                           Empty variant beside a fieldless Rust enum, e.g.
+                           'core::cmp::Ordering=0xfe' (repeatable)
     --rust-return <SPEC>   Local Rust symbol returning only a payload in r0, e.g.
                            'app::read=Some' (Ready, Some, Ok or Err, repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
@@ -633,6 +636,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .rust
                 .set_char_empty(&it.next().ok_or("--rust-char-empty needs a value")?)?,
+            "--rust-enum-empty" => a
+                .copts
+                .rust
+                .add_enum_empty(&it.next().ok_or("--rust-enum-empty needs a specification")?)?,
             "--rust-return" => a
                 .copts
                 .rust

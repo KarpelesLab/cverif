@@ -1430,25 +1430,20 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = sources {
-            // Cargo normally copies the build's rust-src selection into each
-            // target. Library callers can also configure it after loading Cargo.
-            let rust = opts.rust_options(path);
-            let configured;
-            let rust = if rust.rust_src.is_none() && opts.rust.rust_src.is_some() {
-                configured = crate::rust::Options {
-                    rust_src: opts.rust.rust_src.clone(),
-                    ..rust.clone()
-                };
-                &configured
-            } else {
-                rust
-            };
-            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, rust, &mut libraries)
+            // Library callers may set build facts after loading Cargo.
+            let mut rust = std::borrow::Cow::Borrowed(opts.rust_options(path));
+            if rust.rust_src.is_none() && opts.rust.rust_src.is_some() {
+                rust.to_mut().rust_src.clone_from(&opts.rust.rust_src);
+            }
+            if !opts.rust.enum_empty.is_empty() && rust.enum_empty != opts.rust.enum_empty {
+                rust.to_mut().enum_empty.clone_from(&opts.rust.enum_empty);
+            }
+            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, &rust, &mut libraries)
                 // A requested layout must resolve. Lenient mode cannot skip
                 // the crate and continue as if the option had not been given.
                 .map_err(|e| {
                     vec![(
-                        at.filter(|_| opts.rust.layouts.is_empty()),
+                        at.filter(|_| opts.rust.layouts.is_empty() && rust.enum_empty.is_empty()),
                         format!("{}: {e}", path.display()),
                     )]
                 })?;
@@ -1481,6 +1476,11 @@ fn assemble(
         prog.unit_gcc_facts.push(pre.facts.clone());
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
+    }
+    for full in opts.rust.enum_empty.keys() {
+        if !prog.rust_enum_empty.values().any(|(_, name)| name == full) {
+            return Err(vec![(None, format!("unknown Rust enum layout '{full}'"))]);
+        }
     }
     opts.rust.apply_returns(&mut prog).map_err(|why| vec![(None, why)])?;
     Ok((prog, decls))

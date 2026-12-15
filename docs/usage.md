@@ -24,7 +24,8 @@ Rust support targets Thumb code compiled by rustc. See
 messages, `--cfg`, `--rust-cfg`, `--crate-name`, `--rust-overflow-checks`,
 [`--rust-panic-abort`](rust.md#checking-panic-paths),
 [`--rust-layout`](rust.md#borrowed-struct-layouts),
-[`--rust-char-empty`](rust.md#function-names-and-calling-conventions) and
+[`--rust-char-empty`](rust.md#function-names-and-calling-conventions),
+[`--rust-enum-empty`](rust.md#function-names-and-calling-conventions) and
 [`--rust-src`](rust.md#standard-library-sources).
 
 ## Inputs

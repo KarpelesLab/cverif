@@ -163,20 +163,40 @@ fn explicit_tag_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Res
 /// byte travels across the native ABI, with 2 for the empty arm.
 pub(crate) const EMPTY_BOOL: u64 = 2;
 
+fn single_payload(prog: &Program, a: TypeId, b: TypeId) -> Option<TypeId> {
+    match (unit(prog, a), unit(prog, b)) {
+        (true, false) => Some(b),
+        (false, true) => Some(a),
+        _ => None,
+    }
+}
+
+fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
+    if let Some(&inner) = prog.rust_options.get(&ty).or_else(|| prog.rust_polls.get(&ty)) {
+        Some(inner)
+    } else {
+        let &(a, b) = prog.rust_results.get(&ty)?;
+        single_payload(prog, a, b)
+    }
+}
+
 /// Raw storage and the invalid payload value used for the empty arm.
 /// A second non-unit payload always requires an explicit tag here.
 fn niche_arms(prog: &Program, a: TypeId, b: TypeId) -> Option<(TypeId, u64)> {
-    let field = if unit(prog, a) {
-        b
-    } else if unit(prog, b) {
-        a
-    } else {
-        return None;
-    };
+    let field = single_payload(prog, a, b)?;
     if field == BOOL {
         Some((UCHAR, EMPTY_BOOL))
     } else if field == RUST_CHAR {
         prog.rust_char_empty.map(|word| (UINT, u64::from(word)))
+    } else if let Some(&(bits, _)) = prog.rust_enum_empty.get(&field) {
+        let raw = match prog.bits(field) {
+            8 => UCHAR,
+            16 => USHORT,
+            32 => UINT,
+            64 => ULLONG,
+            _ => return None,
+        };
+        Some((raw, bits))
     } else {
         nonzero::base(field).map(|raw| (raw, 0))
     }
@@ -186,21 +206,26 @@ pub(super) fn niche(prog: &Program, ty: TypeId) -> Option<(TypeId, u64)> {
     if non_null::niche(prog, ty) {
         return Some((UINT, 0));
     }
-    if let Some(&inner) = prog.rust_options.get(&ty).or_else(|| prog.rust_polls.get(&ty)) {
-        niche_arms(prog, inner, VOID)
-    } else {
-        let &(a, b) = prog.rust_results.get(&ty)?;
-        niche_arms(prog, a, b)
-    }
+    niche_arms(prog, payload(prog, ty)?, VOID)
 }
 
 pub(crate) fn char_empty(prog: &Program, ty: TypeId) -> Option<u64> {
     let word = u64::from(prog.rust_char_empty?);
-    (niche(prog, ty) == Some((UINT, word))).then_some(word)
+    (payload(prog, ty)? == RUST_CHAR).then_some(word)
 }
 
 pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
-    niche(prog, ty) == Some((UCHAR, EMPTY_BOOL))
+    payload(prog, ty) == Some(BOOL)
+}
+
+pub(super) fn nonzero_niche(prog: &Program, ty: TypeId) -> bool {
+    payload(prog, ty).and_then(nonzero::base).is_some()
+}
+
+pub(crate) fn enum_niche(prog: &Program, ty: TypeId) -> Option<(&[u64], u64)> {
+    let field = payload(prog, ty)?;
+    let &(empty, _) = prog.rust_enum_empty.get(&field)?;
+    Some((&prog.rust_enums[&field], empty))
 }
 
 // Unlike a reference or a function pointer, a raw data pointer can be
@@ -237,6 +262,10 @@ pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &st
             // Also keys the proof cache on the build's chosen encoding.
             prog.rust_layouts.insert(ty, format!(
                 "Rust variants with a char and an empty arm use a Unicode scalar value or {empty:#x} for the empty arm"
+            ));
+        } else if let Some((_, path)) = arms.iter().find_map(|t| prog.rust_enum_empty.get(t)) {
+            prog.rust_layouts.insert(ty, format!(
+                "Rust variants with {path} and an empty arm use a declared discriminant or {empty:#x} for the empty arm"
             ));
         }
         return Ok(ty);
@@ -673,6 +702,10 @@ impl Parser<'_, '_> {
             ("unwrap_err", arg @ None) | ("expect_err", arg @ Some(_)) => self.require_variant(error, failed, arg)?,
             ("unwrap_or_default", None) if ok == VOID => payload,
             ("unwrap_or", Some(fallback)) if unit(self.prog, ok) => self.resolve(fallback, ok)?,
+            ("unwrap_or_default", None) if self.prog.rust_enums.contains_key(&ok) => {
+                let fallback = self.default_value(loc, ok)?;
+                self.branch(loc, passed, payload, fallback)?
+            }
             ("unwrap_or_default", None) if self.prog.is_arith(ok) => {
                 let fallback = expr(loc, ok, EK::Const(0));
                 self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, fallback])

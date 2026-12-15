@@ -1,5 +1,5 @@
-//! Explicit build facts for Rust records and unresumed futures. The binary being
-//! verified supplies neither the choice of record nor any of its offsets.
+//! Explicit build facts for Rust records, fieldless enums and unresumed
+//! futures. The binary being checked never supplies its own layout.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -25,6 +25,26 @@ fn bytes(s: &str) -> Result<u32> {
 }
 
 impl Options {
+    /// Declare a scalar representation for a fieldless enum with one
+    /// empty alternative. Supply the exact bit pattern, even for a
+    /// signed discriminant. The chosen encoding can vary across builds.
+    pub fn add_enum_empty(&mut self, fact: &str) -> Result<()> {
+        let (path, bits) = fact.split_once('=').ok_or("expected --rust-enum-empty path=bits")?;
+        if !path.contains("::") || !path.split("::").all(identifier) {
+            return Err(format!("expected a crate-qualified Rust enum path, found '{path}'"));
+        }
+        let (digits, base) = bits.strip_prefix("0x").map_or((bits, 10), |hex| (hex, 16));
+        let word = u64::from_str_radix(digits, base)
+            .ok()
+            .filter(|_| !digits.starts_with('+'))
+            .ok_or_else(|| format!("invalid Rust enum empty bit pattern '{bits}'"))?;
+        if self.enum_empty.contains_key(path) {
+            return Err(format!("duplicate Rust enum empty bit pattern for '{path}'"));
+        }
+        self.enum_empty.insert(path.to_owned(), word);
+        Ok(())
+    }
+
     /// Record a standalone build's borrowed struct or async constructor layout. Supply its
     /// full Rust path, size, alignment and every field offset in bytes, e.g.
     /// `app::buf::Guard size=8 align=4 target@0 len@4` or
@@ -135,10 +155,38 @@ impl Layout {
     }
 }
 
-/// Resolve only the defining path after the crate's type aliases and
-/// fields have been checked. Leave the type local-only for raw pointers,
-/// by-value signatures, embedding in another record and layout intrinsics.
+/// Look up the defining path once the crate's aliases and fields are known.
+/// A struct layout only permits borrowing the record. An empty discriminant
+/// enables native scalar variant arguments and results.
 pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Result<()> {
+    for (full, &bits) in &opts.enum_empty {
+        let types = &krate.names.types;
+        let ty = if full == "core::cmp::Ordering" {
+            types.ordering
+        } else {
+            let (root, path) = full.split_once("::").unwrap();
+            if root != krate.name || !types.named.contains_key(path) {
+                // Another crate in the same build can supply the enum.
+                // Check for unused entries once all crates have been read.
+                continue;
+            }
+            if prog.rust_enum_empty.values().any(|(_, name)| name == full) {
+                return Err(format!("ambiguous Rust enum definition '{full}'"));
+            }
+            // An alias cannot supply a second encoding for the same enum.
+            let &ty = types
+                .named
+                .get(path)
+                .filter(|&&ty| types.paths.get(&ty).is_some_and(|p| p == path) && prog.rust_enums.contains_key(&ty))
+                .ok_or_else(|| format!("expected a fieldless integer-repr enum defined at '{full}'"))?;
+            ty
+        };
+        let mask = u64::MAX >> (64 - prog.bits(ty));
+        if bits > mask || prog.rust_enums[&ty].iter().any(|&tag| tag & mask == bits) {
+            return Err(format!("invalid or occupied empty bit pattern {bits:#x} for '{full}'"));
+        }
+        prog.rust_enum_empty.insert(ty, (bits, full.clone()));
+    }
     for (full, layout) in &opts.layouts {
         if full.ends_with(future::SUFFIX) {
             // Matched when collecting function signatures below.

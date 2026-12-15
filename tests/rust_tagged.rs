@@ -843,8 +843,7 @@ fn char_variant_input_domains_have_distinct_cache_entries() {
     }
 }
 
-#[test]
-fn rustc_character_variants_from_an_independent_layout_probe() {
+fn probe_empty_variant(tag: &str, ty: &str) -> Option<String> {
     use std::{path::Path, process::Command};
     let target = "thumbv7em-none-eabi";
     let libs = Command::new("rustc")
@@ -852,14 +851,14 @@ fn rustc_character_variants_from_an_independent_layout_probe() {
         .output()
         .unwrap();
     if !Path::new(String::from_utf8_lossy(&libs.stdout).trim()).is_dir() {
-        return;
+        return None;
     }
     // Obtain the build fact from a separate crate compiled with the same
     // toolchain. The object being verified never determines its own ABI.
-    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("empty_char_{}.rs", std::process::id()));
+    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("empty_{tag}_{}.rs", std::process::id()));
     std::fs::write(
         &probe,
-        "#![no_std]\n#[no_mangle] pub fn missing()->Option<char>{ None }",
+        format!("#![no_std]\n#[no_mangle] pub fn missing()->Option<{ty}>{{ None }}"),
     )
     .unwrap();
     let out = Command::new("rustc")
@@ -877,7 +876,14 @@ fn rustc_character_variants_from_an_independent_layout_probe() {
         .unwrap();
     std::fs::remove_file(probe).unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let ir = String::from_utf8(out.stdout).unwrap();
+    Some(String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn rustc_character_variants_from_an_independent_layout_probe() {
+    let Some(ir) = probe_empty_variant("char", "char") else {
+        return;
+    };
     let word = match ir.lines().find_map(|line| line.trim().strip_prefix("ret i32 ")) {
         Some("1114112") => "0x110000",
         Some("-1") => "0xffffffff",
@@ -902,4 +908,140 @@ fn rustc_character_variants_from_an_independent_layout_probe() {
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
     });
+}
+
+#[test]
+fn rustc_fieldless_variants_from_an_independent_layout_probe() {
+    let Some(ir) = probe_empty_variant("ordering", "core::cmp::Ordering") else {
+        return;
+    };
+    let byte = match ir.lines().find_map(|line| line.trim().strip_prefix("ret i8 ")) {
+        Some("-2") => "0xfe",
+        Some("2") => "0x2",
+        other => panic!("unknown Option<Ordering> encoding {other:?}"),
+    };
+    let mut opts = cverif::c::Options::default();
+    opts.rust
+        .add_enum_empty(&format!("core::cmp::Ordering={byte}"))
+        .unwrap();
+    opts.rust.add_enum_empty("rust_enum_niches::Code=0").unwrap();
+    let changed = include_str!("corpus/rust_enum_niches.rs")
+        .replacen("    None", "    Some(Ordering::Less)", 1)
+        .replace("x.is_some()", "x.is_none()")
+        .replace("Ordering::Greater", "Ordering::Equal")
+        .replace("Some(x)", "Some(x.reverse())")
+        .replace("unwrap_or(Code::Invalid)", "unwrap_or(Code::Stop)")
+        .replace("=> 82", "=> 83")
+        .replace("unwrap_or(Code::Start)", "unwrap_or(Code::Invalid)")
+        .replace("unwrap_or(Code::Stop)", "unwrap_or(Code::Start)")
+        .replace("if b {", "if !b {");
+    let p = cverif::c::parse_text("rust_enum_niches.rs", &changed, &opts).unwrap();
+    rust_source::check_fixture_configured("rust_enum_niches", 11, &opts, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 11);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn fieldless_empty_patterns_are_build_facts() {
+    let mut opts = cverif::c::Options::default();
+    for fact in [
+        "E=2",
+        "t::E",
+        "t::E=-1",
+        "a::::b=2",
+        "a::B=0x",
+        "a::B=0x10000000000000000",
+    ] {
+        assert!(opts.rust.add_enum_empty(fact).is_err(), "{fact}");
+    }
+    let source = "#[repr(i8)] enum E { A=-1, B=4 } type Alias=E; #[no_mangle] fn f()->Option<E>{None}";
+    assert!(matches!(status(source, &[2, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
+    for fact in [
+        "t::E=255",
+        "t::E=4",
+        "t::E=256",
+        "t::Alias=2",
+        "missing::E=2",
+        "t::Missing=2",
+    ] {
+        let mut input = opts.clone();
+        input.rust.add_enum_empty(fact).unwrap();
+        assert!(cverif::c::parse_text("t.rs", source, &input).is_err(), "{fact}");
+    }
+    // The empty encoding 2 also occurs for Option<bool>. Neither 4 nor
+    // -1 is a valid bool, and both must still be possible for Some(E).
+    opts.rust.add_enum_empty("t::E=2").unwrap();
+    assert!(opts.rust.add_enum_empty("t::E=0").is_err());
+    let check = |src: &str, immediate| {
+        let p = cverif::c::parse_text("t.rs", src, &opts).unwrap();
+        let i = Image::from_raw(&[immediate, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &i, &Default::default()).funcs.remove(0)
+    };
+    let f = check(source, 2);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(
+        f.assumes.iter().any(|s| s.contains("t::E") && s.contains("0x2")),
+        "{f:?}"
+    );
+    assert!(!f.assumes.iter().any(|s| s.contains("bool")), "{f:?}");
+    assert!(matches!(check(source, 4).status, Status::Mismatch(_)));
+    let code = source.replace(
+        "()->Option<E>{None}",
+        "(v:Option<E>)->bool{match v{Some(x)=>x as i8 == 3,None=>false}}",
+    );
+    assert_eq!(check(&code, 0).status, Status::Proved);
+    for changed in [
+        code.replace("== 3", "== -1"),
+        code.replace("== 3", "== 4"),
+        code.replace("false", "true"),
+    ] {
+        assert!(matches!(check(&changed, 0).status, Status::Mismatch(_)), "{changed}");
+    }
+}
+
+#[test]
+fn ordering_storage_preserves_inputs_and_separates_cached_proofs() {
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-order-cache-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let mut opts = cverif::verify::Options::default();
+    opts.cache = Some(dir);
+    let passthrough = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let two = Image::from_raw(&[2, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for word in ["0x2", "0xfe"] {
+        let mut input = cverif::c::Options::default();
+        input
+            .rust
+            .add_enum_empty(&format!("core::cmp::Ordering={word}"))
+            .unwrap();
+        let parse = |sig| {
+            let src = format!("use core::cmp::Ordering; #[no_mangle] fn f{sig}");
+            cverif::c::parse_text("app.rs", &src, &input).unwrap()
+        };
+        let p = parse("(x:Option<Ordering>)->Option<Ordering>{x}");
+        for cached in [false, true] {
+            let f = verify(&p, &passthrough, &opts).funcs.remove(0);
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+            assert_eq!(f.cached, cached, "{f:?}");
+            assert!(
+                f.assumes
+                    .iter()
+                    .any(|s| s.contains("core::cmp::Ordering") && s.contains(word)),
+                "{f:?}"
+            );
+        }
+        let p = parse("()->Option<Ordering>{None}");
+        let f = verify(&p, &two, &opts).funcs.remove(0);
+        if word == "0x2" {
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        } else {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    }
 }

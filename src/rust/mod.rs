@@ -1334,7 +1334,8 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         nonzero_values |= nonzero::base(stored).is_some();
         non_null_values |= prog.rust_non_null.contains_key(&stored);
         non_null_option |= non_null::niche(prog, stored);
-        nonzero_option |= !non_null::niche(prog, stored) && matches!(tagged::niche(prog, stored), Some((_, 0)));
+        nonzero_option |= tagged::nonzero_niche(prog, stored);
+        enum_core_paths |= tagged::enum_niche(prog, stored).is_some();
     }
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;

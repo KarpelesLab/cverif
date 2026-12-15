@@ -884,6 +884,20 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   All other valid inputs must be Unicode scalar values. Without this
   option these signatures stay unsupported. Local character conversions
   such as `char::from_u32(n).unwrap_or('?')` need no layout setting.
+- A fieldless enum with an explicit integer representation can also
+  have a spare bit pattern for an empty arm. If the build uses this
+  representation, supply the fully qualified defining path and the
+  unsigned bit pattern with `--rust-enum-empty app::Code=0`. The
+  setting applies to native `Option<Code>`, `Poll<Code>`,
+  `Result<Code, ()>` and `Result<(), Code>` throughout the build.
+  A value outside the declared width or equal to a discriminant is
+  rejected. The report lists the assumed encoding.
+  For example, to check a function returning `a.partial_cmp(&b)`,
+  first compile a separate function returning `None::<core::cmp::Ordering>`
+  for the same target with the same toolchain. In LLVM IR, `ret i8 -2`
+  means `--rust-enum-empty core::cmp::Ordering=0xfe` (observed on
+  Rust 1.100) and `ret i8 2` means `--rust-enum-empty core::cmp::Ordering=2`
+  (observed on Rust 1.95). A local `Option<Ordering>` requires no setting.
 - Native `Option`, `Poll` and `Result` can hold `f32` or `f64`. When all
   non-unit payloads have the same floating-point type, the tag and
   payload are separate arguments. An `Option<f32>` result uses `r0` for
