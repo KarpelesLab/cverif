@@ -4452,7 +4452,8 @@ impl Machine {
     /// image shows that bit: it resets to 0, but start-up code, a boot loader that ran before
     /// the image, or a debugger may set it, and whether code of the image writes it (a store
     /// to 0xE000ED14, through an address it may compute in any way) is not something a
-    /// reading of the image settles.  So without the attribute both are possible, and the
+    /// reading of the image settles. For a raw binary, --unalign-trp-clear
+    /// declares the setting explicitly. Without either declaration the
     /// access may fault on every core.  A function is proved only where its accesses that
     /// may fault are aligned on every path the source defines.
     ///

@@ -158,9 +158,10 @@ types, calling conventions, overflow assumptions and source constructs.
   A misaligned halfword or word `ldr`/`str` is taken to fault on ARMv6-M and
   ARMv8-M Baseline, and on ARMv7-M and ARMv8-M Mainline unless the build
   attributes declare unaligned accesses (`Tag_CPU_unaligned_access`, which GCC
-  and clang record unless `-mno-unaligned-access`): CCR.UNALIGN_TRP is not
-  otherwise known. Such code run with the bit set traps where cverif says it
-  does not (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
+  and clang record unless `-mno-unaligned-access`) or a raw binary uses
+  `--unalign-trp-clear` with a Mainline `--cpu`. If CCR.UNALIGN_TRP is set
+  at runtime, an unaligned access can trap despite this declaration
+  (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with

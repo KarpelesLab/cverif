@@ -281,6 +281,8 @@ pub struct Comparison {
     pub data_added: Vec<String>,
     pub data_removed: Vec<String>,
     pub assume: Assumptions,
+    /// Assumptions declared by the caller on both image profiles.
+    pub image_assumptions: Vec<(&'static str, &'static str)>,
     pub with_source: bool,
     /// With `--certify`: what certifying the solver's UNSAT answers did and cost.
     pub cert: Option<crate::bv::CertStats>,
@@ -295,6 +297,12 @@ pub struct Comparison {
 }
 
 impl Comparison {
+    fn assumptions(&self) -> Vec<(&'static str, bool, &'static str)> {
+        let mut list = self.assume.list();
+        list.extend(self.image_assumptions.iter().map(|&(name, what)| (name, true, what)));
+        list
+    }
+
     /// Something provably differs.
     pub fn differs(&self) -> bool {
         !self.data.is_empty() || self.funcs.iter().any(|f| matches!(f.verdict, Verdict::Different(_)))
@@ -472,7 +480,7 @@ impl Comparison {
             );
         }
         let _ = writeln!(o, "assumptions:");
-        for (name, on, what) in self.assume.list() {
+        for (name, on, what) in self.assumptions() {
             let _ = writeln!(o, "  {} {name:<10} {what}", if on { "[x]" } else { "[ ]" });
         }
         for what in MODEL_ASSUMPTIONS {
@@ -508,7 +516,7 @@ impl Comparison {
         let _ = writeln!(o, "  \"different\": {},", self.differs());
         let _ = writeln!(o, "  \"may_differ\": {},", self.may_differ());
         let _ = writeln!(o, "  \"assumptions\": {{");
-        let l = self.assume.list();
+        let l = self.assumptions();
         for (i, (name, on, _)) in l.iter().enumerate() {
             let _ = writeln!(
                 o,

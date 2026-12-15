@@ -446,6 +446,20 @@ until `--fpu` is given, floating-point instructions on a core whose unit is opti
 `UNSUPPORTED`. Given for an ELF file, `--cpu` and `--fpu` replace what its attributes say.
 The report names the core it used (`core:` line).
 
+For a raw binary, cverif conservatively allows ordinary unaligned halfword
+and word accesses to fault. If the runtime keeps `CCR.UNALIGN_TRP` clear,
+declare that setting with a Mainline CPU. For example,
+
+```sh
+cverif --cpu cortex-m3 --unalign-trp-clear --base 0x10000 --symbols record.nm record.bin record.c
+```
+
+The text and JSON reports list this assumption. It applies to both raw
+binaries in `--compare` mode. The flag requires an explicit ARMv7-M,
+ARMv7E-M or ARMv8-M Mainline `--cpu`. ELF, Intel HEX and S-record inputs
+reject it. Instructions such as `ldm` and `ldrd` still require alignment.
+The setting leaves C preprocessor macros unchanged.
+
 ## Speed and limits
 
 Functions are verified independently and in parallel (`-j N`, default one per
@@ -639,7 +653,7 @@ unknown mark rather than ignored.
 | `-ffile-prefix-map`, `-fmacro-prefix-map` | [File names](#file-names) |
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
-| `--cpu`, `--fpu` | [The core](#the-core) |
+| `--cpu`, `--fpu`, `--unalign-trp-clear` | [The core](#the-core) |
 | `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |

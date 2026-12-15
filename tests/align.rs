@@ -1,15 +1,16 @@
 //! Accesses at addresses that are not a multiple of their size.
 //!
 //! A halfword or word LDR / STR faults at such an address on ARMv6-M and ARMv8-M Baseline,
-//! and on ARMv7-M and ARMv8-M Mainline where CCR.UNALIGN_TRP is set (which only the build
-//! attributes' `Tag_CPU_unaligned_access` declares clear); LDM, STM, LDRD, STRD fault there on
-//! every core.  A binary that makes such an access where the source promises no alignment (a
+//! and on ARMv7-M and ARMv8-M Mainline where CCR.UNALIGN_TRP is set. The build
+//! attributes or a raw image's `--unalign-trp-clear` can declare that bit clear.
+//! LDM, STM, LDRD, STRD fault at misaligned addresses on every core.
+//! A binary that makes such an access where the source promises no alignment (a
 //! packed member, a structure of alignment 1, a character buffer) may fault where the source
 //! does not: a difference.  Where the source's own access promises it (an `int` read through
 //! an `int *`), the access is aligned on every path the source defines, and the function is
 //! proved.  The compilers' own code is proved: they keep to bytes where they must.
 //!
-//! The tests skip themselves when the cross compilers are not installed.
+//! Tests that need cross compilers skip themselves when these are not installed.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -258,4 +259,105 @@ fn loop_accesses_on_armv6m() {
             assert_eq!(status(&r, name), Status::Proved, "gcc {opt}: {name}\n{}", describe(&r));
         }
     }
+}
+
+/// The packed read from #161, extracted as raw Thumb code without ELF attributes.
+#[test]
+fn raw_mainline_unalign_trp_clear() {
+    let dir = unique("raw");
+    std::fs::create_dir_all(&dir).unwrap();
+    // ldr.w r0, [r0, #1]; bx lr
+    std::fs::write(dir.join("record.bin"), [0xd0, 0xf8, 1, 0, 0x70, 0x47]).unwrap();
+    std::fs::write(dir.join("record.nm"), "00010000 00000006 T read_value\n").unwrap();
+    std::fs::write(
+        dir.join("record.c"),
+        "struct __attribute__((packed)) record { unsigned char tag; unsigned value; };\n\
+         unsigned read_value(const struct record *p) { return p->value; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("record.rs"),
+        "#![no_std]\n#[repr(C, packed)] pub struct Record { tag: u8, value: u32 }\n\
+         #[unsafe(no_mangle)] pub fn read_value(p: &Record) -> u32 { p.value }",
+    )
+    .unwrap();
+    let run = |source: &str, options: &[&str], code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args(["--base", "0x10000", "--symbols", "record.nm"])
+            .args(options)
+            .args(["record.bin", source])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        text
+    };
+    let flag = "--unalign-trp-clear";
+    for source in ["record.c", "record.rs"] {
+        let text = run(source, &["--cpu", "cortex-m3"], 1);
+        assert!(
+            text.contains("MISMATCH") && text.contains("CCR.UNALIGN_TRP is set"),
+            "{text}"
+        );
+        for cpu in ["cortex-m3", "cortex-m4", "cortex-m33"] {
+            let text = run(source, &["--cpu", cpu, flag, "--json", "report.json"], 0);
+            assert!(
+                text.contains("PROVED") && text.contains("CCR.UNALIGN_TRP is clear"),
+                "{text}"
+            );
+            let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
+            assert!(
+                json.contains(flag) && json.contains("CCR.UNALIGN_TRP is clear"),
+                "{json}"
+            );
+        }
+    }
+    for options in [
+        &[flag][..],
+        &["--cpu", "cortex-m0", flag],
+        &["--cpu", "cortex-m23", flag],
+    ] {
+        assert!(run("record.c", options, 2).contains("requires a Mainline --cpu"));
+    }
+    let text = run(
+        "record.bin",
+        &["--compare", "--cpu", "cortex-m3", flag, "--json", "diff.json"],
+        0,
+    );
+    assert!(text.contains("CCR.UNALIGN_TRP is clear"), "{text}");
+    let json = std::fs::read_to_string(dir.join("diff.json")).unwrap();
+    assert!(json.contains("\"unalign-trp-clear\": true"), "{json}");
+    assert!(
+        run(
+            "record.bin",
+            &["--compare", "--cpu", "cortex-m3", "--new-cpu", "cortex-m0", flag],
+            2
+        )
+        .contains("requires a Mainline --cpu")
+    );
+
+    // adds r0, #1; ldmia r0!, {r1, r2}; mov r0, r1; bx lr. LDM always requires alignment.
+    std::fs::write(dir.join("record.bin"), [1, 0x30, 6, 0xc8, 8, 0x46, 0x70, 0x47]).unwrap();
+    std::fs::write(dir.join("record.nm"), "00010000 00000008 T read_value\n").unwrap();
+    for source in ["record.c", "record.rs"] {
+        let text = run(source, &["--cpu", "cortex-m3", flag], 1);
+        assert!(
+            text.contains("MISMATCH") && text.contains("on every M-profile core"),
+            "{text}"
+        );
+    }
+    // The same packed read encoded as Intel HEX has no build attributes
+    // either, but the option is specific to raw binaries.
+    std::fs::write(
+        dir.join("record.bin"),
+        ":020000021000EC\n:06000000D0F8010070477A\n:00000001FF\n",
+    )
+    .unwrap();
+    assert!(run("record.c", &["--cpu", "cortex-m3", flag], 2).contains("requires a raw binary"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1635,10 +1635,12 @@ at an address that is not a multiple of their element size. A halfword or word
 `ldr`/`str` faults so on ARMv6-M (Cortex-M0, M0+, M1) and ARMv8-M Baseline
 (M23), and on ARMv7-M and ARMv8-M Mainline where CCR.UNALIGN_TRP is set. That
 bit resets to 0, but start-up code, a boot loader or a debugger may set it,
-and nothing in the image settles whether its own code does: it is taken to be
-clear only where the build attributes declare unaligned accesses
+and the image alone cannot establish its runtime value. cverif treats it as
+clear when the build attributes declare unaligned accesses
 (`Tag_CPU_unaligned_access`, recorded by GCC and clang unless
-`-mno-unaligned-access`), as they declare the core.
+`-mno-unaligned-access`) or when a raw binary has an explicit Mainline
+`--cpu` and `--unalign-trp-clear`. Both declarations leave the mandatory
+alignment checks above in place.
 
 Every access that may fault must be aligned on every path the source defines;
 where it may not be, the binary traps where the source does not:

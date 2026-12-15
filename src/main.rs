@@ -21,6 +21,8 @@ macro_rules! print {
     }};
 }
 
+const UNALIGN_TRP_CLEAR: &str = "CCR.UNALIGN_TRP is clear on the declared Mainline CPU";
+
 const USAGE: &str = "\
 cverif - prove that compiled machine code matches its C or Rust source
 
@@ -107,6 +109,8 @@ OPTIONS:
                            armv8-m.base, armv8-m.main (+dsp).  Default: the ELF build
                            attributes; without them only ARMv6-M instructions are executed and
                            any other makes the function UNSUPPORTED
+    --unalign-trp-clear    Assume CCR.UNALIGN_TRP is clear for a raw binary with a Mainline
+                           --cpu. Instructions such as LDM and LDRD still require alignment.
     --fpu <NAME>           Its floating-point unit, as for gcc -mfpu: none, fpv4-sp-d16,
                            fpv5-sp-d16, fpv5-d16 (default: the build attributes)
     --only <FUNCTION>      Verify only this function (may be repeated)
@@ -263,6 +267,7 @@ struct Args {
     static_base: Option<u32>,
     cpu: Option<String>,
     fpu: Option<String>,
+    unalign_trp_clear: bool,
     lcov: Option<PathBuf>,
     drcov: Option<PathBuf>,
     json: Option<PathBuf>,
@@ -303,8 +308,25 @@ struct Side {
 }
 
 /// The image's core, as `--cpu` / `--fpu` override its build attributes.
-fn set_core(image: &mut Image, cpu: Option<&str>, fpu: Option<&str>) -> Result<(), String> {
+fn set_core(
+    image: &mut Image,
+    bytes: &[u8],
+    cpu: Option<&str>,
+    fpu: Option<&str>,
+    unalign_trp_clear: bool,
+) -> Result<(), String> {
     image.profile = image.profile.declared(cpu, fpu)?;
+    if unalign_trp_clear {
+        if cverif::inputs::sniff(bytes) != cverif::inputs::Format::Raw {
+            return Err("--unalign-trp-clear requires a raw binary".into());
+        }
+        if cpu.is_none() || !image.profile.arch.is_some_and(|arch| arch.mainline()) {
+            return Err("--unalign-trp-clear requires a Mainline --cpu (ARMv7-M, ARMv7E-M or ARMv8-M Mainline)".into());
+        }
+        // A runtime setting affects execution only. Keep the compiler
+        // flags and preprocessor macros independent of the declaration.
+        image.profile.unaligned = true;
+    }
     Ok(())
 }
 
@@ -338,6 +360,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         static_base: None,
         cpu: None,
         fpu: None,
+        unalign_trp_clear: false,
         lcov: None,
         drcov: None,
         json: None,
@@ -394,6 +417,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--explain-flags" => a.explain_flags = true,
             "--cpu" => a.cpu = Some(it.next().ok_or("--cpu needs a core name")?),
+            "--unalign-trp-clear" => a.unalign_trp_clear = true,
             "--fpu" => a.fpu = Some(it.next().ok_or("--fpu needs a unit name")?),
             "--compare" => a.compare = true,
             "--assume" => a.assume.set(&it.next().ok_or("--assume needs a name")?, true)?,
@@ -753,8 +777,10 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
         set_core(
             &mut image,
+            &bytes,
             side.cpu.as_deref().or(a.cpu.as_deref()),
             side.fpu.as_deref().or(a.fpu.as_deref()),
+            a.unalign_trp_clear,
         )?;
         images.push(image);
     }
@@ -788,7 +814,10 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
         built
     };
     let src = (!progs.is_empty()).then(|| (&progs[0], &progs[1]));
-    let cmp = cverif::bindiff::compare(&images[0], &images[1], src, &opts);
+    let mut cmp = cverif::bindiff::compare(&images[0], &images[1], src, &opts);
+    if a.unalign_trp_clear {
+        cmp.image_assumptions.push(("unalign-trp-clear", UNALIGN_TRP_CLEAR));
+    }
     print!("{}", cmp.render());
     if let Some(p) = &a.json {
         let (old, new) = (paths[0].display().to_string(), paths[1].display().to_string());
@@ -831,7 +860,13 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         cverif::inputs::load(&bytes, a.base, &extra, &symtabs, a.static_base)
             .map_err(|e| format!("{}: {e}", a.binary.display()))?
     };
-    set_core(&mut image, a.cpu.as_deref(), a.fpu.as_deref())?;
+    set_core(
+        &mut image,
+        &bytes,
+        a.cpu.as_deref(),
+        a.fpu.as_deref(),
+        a.unalign_trp_clear,
+    )?;
     for &(lo, hi) in &a.data {
         image.set_aside.push((lo, hi, "declared by the user (--data)".into()));
     }
@@ -994,6 +1029,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .collect();
     if !rust_only {
         report.source_assumptions = a.copts.assumptions(&image);
+    }
+    if a.unalign_trp_clear {
+        report
+            .source_assumptions
+            .push(("--unalign-trp-clear".into(), UNALIGN_TRP_CLEAR.into()));
     }
     if rust_units > 0 && a.opts.rust_panic_abort {
         report.source_assumptions.push((

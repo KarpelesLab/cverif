@@ -260,6 +260,10 @@ fn a_changed_option_invalidates_everything() {
     ] {
         assert!(cached(&check(&image, &[], &other)).is_empty());
     }
+    // An unaligned access may trap if the runtime setting changes.
+    let mut changed = image.clone();
+    changed.profile.unaligned = !image.profile.unaligned;
+    assert!(cached(&check(&changed, &[], &opts)).is_empty());
     // The number of threads and the selection of functions do not bear on a result.
     let r = check(&image, &[], &{
         let mut built = opts.clone();

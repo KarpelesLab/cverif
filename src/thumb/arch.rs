@@ -134,10 +134,9 @@ pub struct Profile {
     /// The DSP extension.
     pub dsp: bool,
     pub fpu: Fpu,
-    /// The build attributes record that the code may make unaligned accesses
-    /// (`Tag_CPU_unaligned_access` 1, "v6-style unaligned data accesses"), on a core that can
-    /// make them (ARMv7-M, ARMv8-M Mainline): they declare a core that makes a misaligned
-    /// LDR, LDRH, STR or STRH (CCR.UNALIGN_TRP clear), as `arch` declares its instructions.
+    /// On a Mainline core, the build attributes (`Tag_CPU_unaligned_access` 1)
+    /// or a raw image's `--unalign-trp-clear` declaration allow unaligned
+    /// LDR, LDRH, STR or STRH accesses (CCR.UNALIGN_TRP clear).
     /// Otherwise such an access may fault (see `thumb::exec::Machine::align_fault`).
     pub unaligned: bool,
     /// Where the description comes from, for messages: "build attributes", "--cpu", ...
