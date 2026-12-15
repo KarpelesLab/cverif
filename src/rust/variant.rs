@@ -163,6 +163,7 @@ struct Binding<'a> {
     name: &'a str,
     field: Field,
     mutable: bool,
+    explicit: bool,
 }
 
 struct Arm {
@@ -212,15 +213,17 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(loc, variant.ty, items))
     }
 
-    pub(super) fn variant_path(&self, src: &mut Cursor<'a>) -> Option<&Variant> {
+    pub(super) fn variant_path(&self, src: &mut Cursor<'a>) -> Option<(Variant, bool)> {
+        let deref = src.eat("&");
+        if deref {
+            src.eat("mut");
+        }
         let mut path = src.ident().ok()?.to_owned();
         while src.eat("::") {
             path = modules::join(&path, src.ident().ok()?);
         }
-        self.names
-            .types
-            .variants
-            .get(&self.names.resolve(self.module, &path).ok()?)
+        let path = self.names.resolve(self.module, &path).ok()?;
+        Some((self.names.types.variants.get(&path)?.clone(), deref))
     }
 
     fn variant_bindings(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Vec<Binding<'a>>> {
@@ -240,6 +243,7 @@ impl<'a> Parser<'_, 'a> {
                 variant.fields.get(seen.len())
             } else {
                 let mut scan = fields;
+                scan.eat("ref");
                 scan.eat("mut");
                 let field = scan.ident()?;
                 if scan.eat(":") {
@@ -251,6 +255,7 @@ impl<'a> Parser<'_, 'a> {
             if !seen.insert(field.offset) {
                 return Err("duplicate Rust variant pattern field".into());
             }
+            let explicit = fields.eat("ref");
             let mutable = fields.eat("mut");
             let name = fields.binding_name()?;
             if name != "_" {
@@ -263,6 +268,7 @@ impl<'a> Parser<'_, 'a> {
                     name,
                     field: field.clone(),
                     mutable,
+                    explicit,
                 });
             }
             if !fields.eat(",") {
@@ -275,28 +281,30 @@ impl<'a> Parser<'_, 'a> {
         Ok(bindings)
     }
 
-    // For `match *p` save p once, leaving the payload in place. A match
-    // on p itself also binds each field by reference (match ergonomics).
-    fn variant_scrutinee(&mut self, value: Expr) -> (Expr, Expr) {
+    // Save the address of a place exactly once. An explicit ref mut
+    // binding must update the original even when matching a local enum.
+    fn variant_scrutinee(&mut self, value: Expr) -> Result<(Expr, Expr)> {
         let (loc, ty) = (value.loc, value.ty);
-        if let EK::Load(place) = &value.kind
-            && let EK::Deref(pointer) = &place.kind
-            && memory::is_ref(self.prog, pointer.ty)
+        if self.names.types.variant_count.contains_key(&ty)
+            && self.names.types.require_layout(ty).is_ok()
+            && matches!(value.kind, EK::Load(_))
         {
-            let (save, read) = self.save("<match>", *pointer.clone());
+            let pointer = self.borrow(value)?;
+            let (save, read) = self.save("<match>", pointer);
             let place = expr(loc, ty, EK::Deref(Box::new(read)));
-            return (save, expr(loc, ty, EK::Load(Box::new(place))));
+            return Ok((save, expr(loc, ty, EK::Load(Box::new(place)))));
         }
-        self.save("<match>", value)
+        Ok(self.save("<match>", value))
     }
 
-    fn variant_test(&mut self, read: &Expr, variant: &Variant, bindings: Vec<Binding<'_>>) -> Result<Arm> {
+    fn variant_test(&mut self, read: &Expr, variant: &Variant, deref: bool, bindings: Vec<Binding<'_>>) -> Result<Arm> {
         let loc = read.loc;
         let borrowed = memory::is_ref(self.prog, read.ty);
         let place = if borrowed && self.prog.pointee(read.ty) == Some(variant.ty) {
             self.prog.strict_aliasing_off = true;
             Box::new(expr(loc, variant.ty, EK::Deref(Box::new(read.clone()))))
-        } else if read.ty == variant.ty
+        } else if !deref
+            && read.ty == variant.ty
             && let EK::Load(place) = &read.kind
         {
             place.clone()
@@ -313,10 +321,12 @@ impl<'a> Parser<'_, 'a> {
         for binding in bindings {
             let f = binding.field;
             let mut value = field(f.ty, f.offset);
-            if borrowed {
-                if binding.mutable {
-                    return Err("edition-dependent Rust variant binding".into());
-                }
+            let implicit = borrowed && !deref;
+            if implicit && (binding.explicit || binding.mutable) {
+                return Err("edition-dependent Rust variant binding".into());
+            }
+            if implicit || binding.explicit {
+                self.names.types.require_borrow(self.prog, variant.ty)?;
                 value = self.borrow(value)?;
             }
             scope.push(self.locals.len() as u32);
@@ -339,13 +349,14 @@ impl<'a> Parser<'_, 'a> {
         &mut self,
         src: &mut Cursor<'a>,
         variant: &Variant,
+        deref: bool,
         depth: usize,
     ) -> Result<(Expr, Vec<u32>)> {
         let bindings = self.variant_bindings(variant, src)?;
         src.expect("=")?;
         let value = self.parse_expr(src, 1, depth + 1)?;
-        let (save, read) = self.variant_scrutinee(value);
-        let Arm { mut test, init, scope } = self.variant_test(&read, variant, bindings)?;
+        let (save, read) = self.variant_scrutinee(value)?;
+        let Arm { mut test, init, scope } = self.variant_test(&read, variant, deref, bindings)?;
         if let Some(init) = init {
             let yes = expr(read.loc, BOOL, EK::Const(1));
             test = self.binary("&&", test, sequence(init, yes))?;
@@ -361,7 +372,7 @@ impl<'a> Parser<'_, 'a> {
         count: usize,
     ) -> Result<Expr> {
         let loc = value.loc;
-        let (save, read) = self.variant_scrutinee(value);
+        let (save, read) = self.variant_scrutinee(value)?;
         let mut binding_count = 0;
         let mut covered = HashSet::new();
         let mut branches = Vec::new();
@@ -376,14 +387,14 @@ impl<'a> Parser<'_, 'a> {
             let mut test = if arms.eat("_") {
                 expr(loc, BOOL, EK::Const(1))
             } else {
-                let variant = self.variant_path(&mut arms).ok_or("unknown Rust variant")?.clone();
+                let (variant, deref) = self.variant_path(&mut arms).ok_or("unknown Rust variant")?;
                 tag = Some(variant.tag);
                 let bindings = self.variant_bindings(&variant, &mut arms)?;
                 binding_count += bindings.len();
                 if binding_count > 96 {
                     return Err("Rust variant binding limit".into());
                 }
-                let arm = self.variant_test(&read, &variant, bindings)?;
+                let arm = self.variant_test(&read, &variant, deref, bindings)?;
                 self.scope.extend(arm.scope);
                 init = arm.init;
                 arm.test

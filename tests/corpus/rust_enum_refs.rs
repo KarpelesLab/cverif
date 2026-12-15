@@ -87,3 +87,32 @@ pub fn local_bits(x: u8) -> u8 {
         Bits::Number(n) => *n,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn explicit_reference(event: &Event) -> u32 {
+    match event {
+        &Event::Byte(n) => n as u32,
+        &Event::Data { value: ref item, .. } => *item,
+        _ => 4,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn change_count(event: &mut Event, x: u16) {
+    let &mut Event::Data { ref mut count, .. } = event else {
+        return;
+    };
+    *count ^= x;
+}
+
+#[unsafe(no_mangle)]
+pub fn local_update(n: u8) -> u8 {
+    let mut bits = Bits::Number(n);
+    if let Bits::Number(ref mut x) = bits {
+        *x ^= 2;
+    }
+    match bits {
+        Bits::Flag(_) => 0,
+        Bits::Number(x) => x,
+    }
+}

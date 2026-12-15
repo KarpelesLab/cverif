@@ -446,9 +446,9 @@ impl<'a> Parser<'_, 'a> {
             return Ok((self.resolve(cond, BOOL)?, vec![]));
         }
         let mut scan = *c;
-        if let Some(variant) = self.variant_path(&mut scan).cloned() {
+        if let Some((variant, deref)) = self.variant_path(&mut scan) {
             *c = scan;
-            return self.variant_condition(c, &variant, depth);
+            return self.variant_condition(c, &variant, deref, depth);
         }
         let pat = self.option_pattern(c)?;
         c.expect("=")?;

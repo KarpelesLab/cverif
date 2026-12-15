@@ -33,6 +33,10 @@ fn private_layout_cannot_cross_an_abi() {
     assert!(matches!(check("(v:V)->u32 { 42 }"), Status::Unsupported(_)));
     assert!(matches!(check("(v:&V)->u32 { 42 }"), Status::Unsupported(_)));
     assert!(matches!(
+        check("(n:u32)->u32 { let v = V::Pair(n,0); match v { V::Pair(ref first, _) => *first, _ => 0 } }"),
+        Status::Unsupported(_)
+    ));
+    assert!(matches!(
         check("(v:u32)->u32 { core::mem::size_of::<V>() as u32 }"),
         Status::Unsupported(_)
     ));
@@ -106,7 +110,7 @@ fn cfg_variants_change_following_discriminants() {
 
 #[test]
 fn rustc_explicit_enum_layouts() {
-    rust_source::check_fixture("rust_enum_refs", 8);
+    rust_source::check_fixture("rust_enum_refs", 11);
 }
 
 fn borrowed(src: &str, code: &[u8]) -> Status {
@@ -173,6 +177,7 @@ fn enum_layout_does_not_imply_a_calling_convention_or_padding_writes() {
         "fn f(v: &V) -> V { V::Byte(7) }",
         "fn f(v: &mut V) { *v = V::Byte(9); }",
         "fn f(v: &V) -> u8 { match v { V::Byte(mut n) => n, _ => 0 } }",
+        "fn f(v: &V) -> u8 { match v { V::Byte(ref n) => *n, _ => 0 } }",
     ] {
         let src = format!("#[repr(C, u8)] enum V {{ Byte(u8), Word(u32) }} #[no_mangle] pub {function}");
         assert!(matches!(borrowed(&src, &[0x70, 0x47]), Status::Unsupported(_)), "{src}");
@@ -183,7 +188,17 @@ fn enum_layout_does_not_imply_a_calling_convention_or_padding_writes() {
 fn borrowed_payload_writes_are_observable() {
     let src = "#[repr(u8)] enum V { Byte(u8), Empty }
         #[no_mangle] pub fn f(v:&mut V) { if let V::Byte(n) = v { *n ^= 1; } }";
-    assert!(matches!(borrowed(src, &[0x70, 0x47]), Status::Mismatch(_)));
+    for pattern in [
+        "V::Byte(n) = v",
+        "V::Byte(ref mut n) = *v",
+        "&mut V::Byte(ref mut n) = v",
+    ] {
+        let src = src.replace("V::Byte(n) = v", pattern);
+        assert!(
+            matches!(borrowed(&src, &[0x70, 0x47]), Status::Mismatch(_)),
+            "{pattern}"
+        );
+    }
 }
 
 #[test]
