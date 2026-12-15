@@ -1545,6 +1545,13 @@ requirements.
   With a known layout, `Pin::new(&mut work)` borrows a local and
   `Pin::new(work)` takes an existing mutable reference. The caller sees
   writes through either pin, including on a poll returning `Pending`.
+  Inside an async body, `(&mut work).await` and `Pin::new(&mut work).await`
+  can borrow the same concrete future in successive awaits. For a mutable
+  reference `p`, use `(&mut *p).await` or `Pin::new(&mut *p).await`.
+  The explicit mutable borrow distinguishes these calls from a shared
+  pin with a custom `IntoFuture` implementation. A local such as
+  `let saved = Pin::new(&mut work);` keeps the borrow across other
+  suspensions. Polling starts at `saved.await`, which consumes that pin.
   The verifier executes the method in the scope of its implementation.
   Each poll starts the method again with the same pinned fields, including
   after `Ready` if the caller polls again. The body can access `self.field`

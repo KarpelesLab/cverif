@@ -360,6 +360,105 @@ fn stream_results_keep_all_four_outcomes_distinct() {
 }
 
 #[test]
+fn rustc_borrowed_await() {
+    check_mutations(
+        "rust_borrowed_await",
+        include_str!("corpus/rust_borrowed_await.rs"),
+        &[
+            ("step.value ^= 37;", "step.value ^= 38;"),
+            ("step.value ^= 89;", "step.value ^= 90;"),
+            // The return is constant. Only writes through the reborrow
+            // can distinguish the changed source, even on Pending.
+            ("step.value ^= 19;", "step.value ^= 20;"),
+            ("x ^ 43", "x ^ 42"),
+        ],
+    );
+}
+
+#[test]
+fn borrowed_await_preserves_the_object_and_requires_a_known_future() {
+    let src = r#"
+        use core::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+        #[repr(C)] struct Step(u32, bool);
+        impl Future for Step {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+                self.0 ^= 3;
+                if self.1 { return Poll::Ready(self.0); }
+                self.1 = true;
+                Poll::Pending
+            }
+        }
+        #[no_mangle] pub fn f(x: u32) -> u32 {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut f = pin!(async {
+                let mut step = Step(x, false);
+                let saved = Pin::new(&mut step);
+                saved.await
+            });
+            if f.as_mut().poll(&mut cx).is_ready() { return 0; }
+            match f.poll(&mut cx) { Poll::Ready(y) => y, _ => 1 }
+        }
+    "#;
+    let body = "let saved = Pin::new(&mut step);\n                saved.await";
+    let src = src.replace("\r\n", "\n");
+    assert!(src.contains(body));
+    assert_eq!(check(&src), Status::Proved);
+    for replacement in [
+        "(&mut step).await",
+        "Pin::new(&mut step,).await",
+        "let ptr = &mut step; (&mut *ptr).await",
+        "let ptr = &mut step; Pin::new(&mut *ptr).await",
+        "let _unused = Pin::new(&mut step); (&mut step).await",
+    ] {
+        assert_eq!(check(&src.replace(body, replacement)), Status::Proved, "{replacement}");
+    }
+    for changed in [
+        src.replace("self.1 = true", "self.1 = false"),
+        src.replace("if self.1", "if !self.1"),
+        src.replace("Ready(self.0)", "Ready(self.0 ^ 1)"),
+    ] {
+        assert!(matches!(check(&changed), Status::Mismatch(_)), "{changed}");
+    }
+    for bad in [
+        src.replace("#[repr(C)]", ""),
+        src.replace("saved.await", "saved.await ^ saved.await"),
+        src.replace("Pin::new", "other::Pin::new"),
+        src.replace(body, "(&step).await"),
+        src.replace(body, "(&mut step,).await"),
+        src.replace(body, "Pin::new(&step).await"),
+        src.replace(body, "let step = x; (&mut step).await"),
+        src.replace(body, "let p = &mut step as *mut Step; unsafe { (&mut *p).await }"),
+    ] {
+        assert!(matches!(check(&bad), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn a_shared_pin_can_have_a_different_into_future() {
+    let src = r#"
+        use core::{future::Future, pin::{Pin, pin}, task::{Context, Poll}};
+        #[repr(C)] pub struct Step(pub u32);
+        impl Future for Step {
+            type Output = u32;
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> { Poll::Ready(self.0) }
+        }
+        impl core::future::IntoFuture for Pin<&Step> {
+            type Output = u32;
+            type IntoFuture = core::future::Ready<u32>;
+            fn into_future(self) -> core::future::Ready<u32> { core::future::ready(7) }
+        }
+        #[no_mangle] pub fn f(step: &Step, cx: &mut Context<'_>) -> u32 {
+            let f = pin!(async { Pin::new(step).await });
+            match Future::poll(f, cx) { Poll::Ready(y) => y, _ => 0 }
+        }
+    "#;
+    assert!(matches!(check(src), Status::Unsupported(_)));
+    let stored = src.replace("Pin::new(step).await", "let p = Pin::new(step); p.await");
+    assert!(matches!(check(&stored), Status::Unsupported(_)));
+}
+
+#[test]
 fn rustc_custom_future() {
     check_mutations(
         "rust_custom_future",

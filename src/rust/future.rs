@@ -591,9 +591,7 @@ impl<'a> Parser<'_, 'a> {
                     let value = self
                         .future_operand(c, &mut setup, depth + 1, true)?
                         .ok_or("unsupported Rust future initializer")?;
-                    let id = self.slot(name, UCHAR);
-                    self.futures.deferred.insert(id, Some(value));
-                    (id, setup)
+                    (self.deferred_future(name, value), setup)
                 } else {
                     self.construct_future(name, c, depth)?
                 };
@@ -603,6 +601,12 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    fn deferred_future(&mut self, name: &str, value: Expr) -> u32 {
+        let id = self.slot(name, UCHAR);
+        self.futures.deferred.insert(id, Some(value));
+        id
     }
 
     // Pinning a previously constructed local moves that future without
@@ -632,21 +636,31 @@ impl<'a> Parser<'_, 'a> {
         Ok(result)
     }
 
-    fn pin_new(&mut self, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<(u32, Vec<Stmt>)> {
-        let loc = args.loc();
+    // Both &mut *reference and a reference passed directly to Pin::new
+    // already contain the pointer. Only &mut local takes a new address.
+    fn pin_source(&self, args: &mut Cursor<'a>) -> Result<(u32, bool)> {
         let borrow = args.eat("&");
+        // The IR erases reference mutability. A Pin<&Step> can have
+        // its own IntoFuture implementation, so require an explicit
+        // mutable borrow before selecting Step::poll for an await.
+        if !borrow && self.futures.active() {
+            return Err("awaiting a Rust pin requires an explicit mutable borrow".into());
+        }
         if borrow {
             args.expect("mut")?;
         }
         let deref = borrow && args.eat("*");
         let source = self.scoped_id(args.binding_name()?).ok_or("unknown Rust pin source")?;
+        Ok((source, borrow && !deref))
+    }
+
+    fn pin_new(&mut self, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<(u32, Vec<Stmt>)> {
+        let loc = args.loc();
+        let (source, take_address) = self.pin_source(&mut args)?;
         args.eat(",");
         args.done()?;
         self.core_paths = true;
-        if borrow
-            && !deref
-            && let Some(machine) = self.futures.machines.get(&source)
-        {
+        if take_address && let Some(machine) = self.futures.machines.get(&source) {
             if machine.kind == Kind::Async || self.futures.pinned.contains_key(&source) {
                 return Err("Pin::new requires an unpinned Unpin future".into());
             }
@@ -655,24 +669,66 @@ impl<'a> Parser<'_, 'a> {
             self.futures.pinned.insert(id, source);
             return Ok((id, vec![]));
         }
-        if self.futures.marker(source) {
-            return Err("unsupported Rust pin source".into());
-        }
-        let ty = self.locals[source as usize].ty;
-        let value = read(loc, source, ty);
-        let ptr = if borrow && !deref { self.borrow(value)? } else { value };
-        if !memory::is_ref(self.prog, ptr.ty) {
-            return Err("expected a mutable reference to a Rust future".into());
-        }
-        let owner = self.prog.pointee(ptr.ty).unwrap();
-        if !self.poll_methods.is_some_and(|m| m.contains_key(&owner)) {
-            return Err("unsupported Rust future in Pin::new".into());
+        let (owner, ptr) = self.borrowed_receiver(loc, source, take_address)?;
+        if self.futures.active() {
+            // Store the pointer at construction. Polling only starts
+            // when the enclosing async body reaches this pin's await.
+            let mut setup = vec![];
+            let value = self.poll_receiver(owner, ptr, &mut setup, depth + 1)?;
+            return Ok((self.deferred_future(name, value), setup));
         }
         let (id, setup) = self.machine(name, loc, Kind::Reusable, |p, setup| {
             p.poll_receiver(owner, ptr, setup, depth + 1)
         })?;
         self.futures.pinned.insert(id, id);
         Ok((id, setup))
+    }
+
+    fn borrowed_receiver(&mut self, loc: Loc, source: u32, take_address: bool) -> Result<(TypeId, Expr)> {
+        if self.futures.marker(source) {
+            return Err("unsupported Rust pin source".into());
+        }
+        let ty = self.locals[source as usize].ty;
+        let value = read(loc, source, ty);
+        let ptr = if take_address { self.borrow(value)? } else { value };
+        if !memory::is_ref(self.prog, ptr.ty) {
+            return Err("expected a mutable reference to a Rust future".into());
+        }
+        let owner = self.prog.pointee(ptr.ty).unwrap();
+        if !self.poll_methods.is_some_and(|m| m.contains_key(&owner)) {
+            return Err("unsupported borrowed Rust future".into());
+        }
+        Ok((owner, ptr))
+    }
+
+    // An await on a mutable borrow of a concrete Future polls the same
+    // object across suspensions. A subsequent await can borrow it again.
+    // The outer machine owns the resume point, including for Pin::new.
+    fn borrowed_await(&mut self, c: &mut Cursor<'a>) -> Result<Option<(TypeId, Expr)>> {
+        if self.poll_methods.is_none_or(HashMap::is_empty) {
+            return Ok(None);
+        }
+        let mut scan = *c;
+        let pinned = scan.peek() != "(";
+        if pinned
+            && !self
+                .future_path(&mut scan)
+                .is_some_and(|path| self.names.standard_item(&path) == Some("pin::Pin::new"))
+        {
+            return Ok(None);
+        }
+        let mut args = scan.group("(")?;
+        if scan.peek() != "." || !scan.t.get(1).is_some_and(|t| t.text == "await") {
+            return Ok(None);
+        }
+        let (source, take_address) = self.pin_source(&mut args)?;
+        if pinned {
+            args.eat(",");
+        }
+        args.done()?;
+        let receiver = self.borrowed_receiver(c.loc(), source, take_address)?;
+        *c = scan;
+        Ok(Some(receiver))
     }
 
     pub(super) fn poll_temporary(&mut self, loc: Loc, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -926,6 +982,9 @@ impl<'a> Parser<'_, 'a> {
         stored: bool,
     ) -> Result<Option<Expr>> {
         let loc = c.loc();
+        if !stored && let Some((owner, ptr)) = self.borrowed_await(c)? {
+            return self.poll_receiver(owner, ptr, setup, depth).map(Some);
+        }
         if let Some((owner, local)) = self.custom_source(*c, stored) {
             return self.custom_poll(c, setup, depth, owner, local).map(Some);
         }
