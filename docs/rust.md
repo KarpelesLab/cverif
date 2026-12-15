@@ -1037,9 +1037,12 @@ requirements.
   fields, including for updates through a mutable reference. Matching
   `*e` or using an explicit `&` or `&mut` pattern copies scalar bindings
   by default. An explicit `ref` or `ref mut` in those patterns borrows
-  the original field. Passing a data enum by value and replacing an
-  entire borrowed enum are unsupported. Without a supported integer
-  representation these enums stay local to a function.
+  the original field. Assignment through `&mut E` can also replace the
+  whole enum, as in `*e = Event::Word(n);`. The verifier compares the
+  new tag and all active fields. Padding and inactive payload bytes may
+  be overwritten or left unchanged. Passing a data enum by value remains
+  unsupported. Without a supported integer representation these enums
+  stay local to a function.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`
   to return early for `None` or a matching error type, including in a

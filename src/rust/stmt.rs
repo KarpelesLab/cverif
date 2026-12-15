@@ -465,11 +465,14 @@ impl<'a> Parser<'_, 'a> {
                 self.constrain(&mut lv, rhs.ty)?;
             }
             let ty = lv.ty;
-            if self.names.types.variant_count.contains_key(&ty) && !matches!(lv.kind, EK::Local(_)) {
-                return Err("writing an entire borrowed Rust enum".into());
-            }
             if !c.t.is_empty() {
                 c.expect(";")?;
+            }
+            if self.names.types.variant_count.contains_key(&ty) && !matches!(lv.kind, EK::Local(_)) {
+                if op != "=" {
+                    return Err("compound assignment to a Rust enum".into());
+                }
+                return self.variant_store(*lv, rhs);
             }
             // Ordinary assignment and built-in compound assignment evaluate
             // the right operand before forming or reading the destination.

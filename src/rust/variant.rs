@@ -53,6 +53,22 @@ pub(super) struct Variant {
     fields: Vec<Field>,
 }
 
+impl Variant {
+    fn tag(&self, loc: Loc) -> Expr {
+        expr(loc, self.tag_ty, EK::Const(self.tag))
+    }
+
+    fn test(&self, selector: Expr) -> Expr {
+        let loc = selector.loc;
+        Parser::boolean(loc, EK::Bin(BinOp::Eq, Box::new(selector), Box::new(self.tag(loc))))
+    }
+}
+
+fn member(place: &Expr, ty: TypeId, offset: u32) -> Expr {
+    let item = expr(place.loc, ty, EK::Member(Box::new(place.clone()), offset));
+    expr(place.loc, ty, EK::Load(Box::new(item)))
+}
+
 pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) -> Result<TypeId> {
     let mut src = d.body.ok_or("missing Rust enum definition")?;
     let repr = d.export.repr.and_then(types::enum_repr);
@@ -181,7 +197,7 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
     ) -> Result<Expr> {
         self.core_paths |= variant.core_paths;
-        let mut items = vec![(0, expr(loc, variant.tag_ty, EK::Const(variant.tag)))];
+        let mut items = vec![(0, variant.tag(loc))];
         let mut seen = HashSet::new();
         if !variant.style.is_empty() {
             let mut fields = src.group(variant.style)?;
@@ -211,6 +227,84 @@ impl<'a> Parser<'_, 'a> {
             return Err("missing Rust variant field".into());
         }
         Ok(self.aggregate(loc, variant.ty, items))
+    }
+
+    /// Assignment through &mut E specifies the new tag and active fields.
+    /// Rebuild the selected variant in fresh storage so the ordinary
+    /// aggregate copy leaves padding and inactive bytes indeterminate, even
+    /// when the RHS came from memory containing old payload bytes.
+    pub(super) fn variant_store(&mut self, destination: Expr, value: Expr) -> Result<SK> {
+        let (loc, ty) = (destination.loc, destination.ty);
+        let EK::Deref(pointer) = destination.kind else {
+            return Err("expected a borrowed Rust enum destination".into());
+        };
+        if !memory::is_ref(self.prog, pointer.ty) || self.names.destructors.contains_key(&ty) {
+            return Err("unsupported Rust enum replacement".into());
+        }
+        self.names.types.require_layout(ty)?;
+        // A direct constructor already has fresh storage. Avoid creating
+        // a branch and a separate object per variant for this common case.
+        let fresh = if let EK::Load(place) = &value.kind
+            && let EK::Compound { zero: false, items, .. } = &place.kind
+            && let Some((0, tag)) = items.first()
+        {
+            self.prog.rust_enums.contains_key(&tag.ty) && matches!(tag.kind, EK::Const(_))
+        } else {
+            false
+        };
+        // Evaluate the whole RHS before the destination, once each.
+        let (save, read) = self.save("<enum value>", value);
+        let (address, pointer) = self.save("<enum destination>", *pointer);
+        let place = expr(loc, ty, EK::Deref(Box::new(pointer)));
+        let EK::Load(base) = &read.kind else { unreachable!() };
+        let statement = |value| Stmt {
+            loc,
+            kind: SK::Expr(value),
+        };
+        let store = |value| statement(expr(loc, ty, EK::Assign(Box::new(place.clone()), Box::new(value))));
+        let mut steps = vec![statement(save), statement(address)];
+        if fresh {
+            steps.push(store(read));
+            return Ok(SK::Block(steps));
+        }
+        let mut variants: Vec<_> = self
+            .names
+            .types
+            .variants
+            .values()
+            .filter(|v| v.ty == ty)
+            .cloned()
+            .collect();
+        if variants.len() != self.names.types.variant_count[&ty] {
+            return Err("incomplete Rust enum layout".into());
+        }
+        variants.sort_unstable_by_key(|v| v.tag);
+        let last = variants.pop().ok_or("empty Rust enum layout")?;
+        self.core_paths |= last.core_paths;
+        // A typed selector load restricts the input to declared tags,
+        // including an enum with just one variant.
+        let (init, selector) = self.save("<enum tag>", member(base, last.tag_ty, 0));
+        steps.push(statement(init));
+        let mut rebuild = |variant: &Variant| {
+            let mut items = vec![(0, variant.tag(loc))];
+            for f in &variant.fields {
+                items.push((f.offset, member(base, f.ty, f.offset)));
+            }
+            store(self.aggregate(loc, ty, items))
+        };
+        let mut result = rebuild(&last);
+        for variant in variants.iter().rev() {
+            result = Stmt {
+                loc,
+                kind: SK::If(
+                    variant.test(selector.clone()),
+                    Box::new(rebuild(variant)),
+                    Some(Box::new(result)),
+                ),
+            };
+        }
+        steps.push(result);
+        Ok(SK::Block(steps))
     }
 
     pub(super) fn variant_path(&self, src: &mut Cursor<'a>) -> Option<(Variant, bool)> {
@@ -312,15 +406,11 @@ impl<'a> Parser<'_, 'a> {
             return Err("Rust variant pattern type mismatch".into());
         };
         self.core_paths |= variant.core_paths;
-        let field = |ty, offset| {
-            let item = expr(loc, ty, EK::Member(place.clone(), offset));
-            expr(loc, ty, EK::Load(Box::new(item)))
-        };
         let mut scope = vec![];
         let mut saves = vec![];
         for binding in bindings {
             let f = binding.field;
-            let mut value = field(f.ty, f.offset);
+            let mut value = member(&place, f.ty, f.offset);
             let implicit = borrowed && !deref;
             if implicit && (binding.explicit || binding.mutable) {
                 return Err("edition-dependent Rust variant binding".into());
@@ -333,11 +423,7 @@ impl<'a> Parser<'_, 'a> {
             let (assign, _) = self.save(binding.name, value);
             saves.push(assign);
         }
-        let tag = expr(loc, variant.tag_ty, EK::Const(variant.tag));
-        let test = Self::boolean(
-            loc,
-            EK::Bin(BinOp::Eq, Box::new(field(variant.tag_ty, 0)), Box::new(tag)),
-        );
+        let test = variant.test(member(&place, variant.tag_ty, 0));
         Ok(Arm {
             test,
             init: saves.into_iter().reduce(sequence),

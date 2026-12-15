@@ -113,10 +113,14 @@ fn rustc_explicit_enum_layouts() {
     rust_source::check_fixture("rust_enum_refs", 11);
 }
 
-fn borrowed(src: &str, code: &[u8]) -> Status {
+fn report(src: &str, code: &[u8]) -> cverif::verify::FuncReport {
     let program = cverif::rust::parse_text("borrowed.rs", src).unwrap();
     let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
-    let f = verify(&program, &image, &Default::default()).funcs.remove(0);
+    verify(&program, &image, &Default::default()).funcs.remove(0)
+}
+
+fn borrowed(src: &str, code: &[u8]) -> Status {
+    let f = report(src, code);
     if f.status == Status::Proved {
         assert!(f.assumes.iter().any(|s| s.contains("valid discriminants")));
     }
@@ -170,12 +174,11 @@ fn sparse_tags_and_payload_offsets_matter() {
 }
 
 #[test]
-fn enum_layout_does_not_imply_a_calling_convention_or_padding_writes() {
+fn enum_layout_does_not_imply_a_calling_convention() {
     for function in [
         "fn f(v: V) -> u32 { 42 }",
         "extern \"C\" fn f(v: V) -> u32 { 42 }",
         "fn f(v: &V) -> V { V::Byte(7) }",
-        "fn f(v: &mut V) { *v = V::Byte(9); }",
         "fn f(v: &V) -> u8 { match v { V::Byte(mut n) => n, _ => 0 } }",
         "fn f(v: &V) -> u8 { match v { V::Byte(ref n) => *n, _ => 0 } }",
     ] {
@@ -215,5 +218,120 @@ fn invalid_discriminants_and_unrepresented_borrows_are_rejected() {
             matches!(borrowed(&src, &[0x70, 0x47]), Status::Unsupported(_)),
             "{decl}"
         );
+    }
+}
+
+#[test]
+fn rustc_enum_assignments() {
+    rust_source::check_fixture("rust_enum_writes", 12);
+}
+
+fn store(src: &str, code: &[u8]) -> Status {
+    let src = format!(
+        "#[repr(u8)] enum V {{ Byte(u8) = 1, Word(u32) = 4, Idle = 9 }}
+         #[no_mangle] pub fn f(v:&mut V, n:u32) {{ {src} }}"
+    );
+    report(&src, code).status
+}
+
+#[test]
+fn assignment_compares_only_the_new_tag_and_active_payload() {
+    let byte = "*v = V::Byte(n as u8);";
+    // movs r2,#1; strb r2,[r0]; strb r1,[r0,#1]; bx lr
+    let narrow = &[1, 0x22, 2, 0x70, 0x41, 0x70, 0x70, 0x47];
+    assert_eq!(store(byte, narrow), Status::Proved);
+    // A pair of word stores can change every inactive or padding byte.
+    let wide = &[1, 0x22, 2, 0x60, 0x41, 0x70, 0x42, 0x60, 0x70, 0x47];
+    assert_eq!(store(byte, wide), Status::Proved);
+    for (index, change) in [(0, 4), (4, 0x42), (6, 0x82)] {
+        // Wrong tag, wrong active byte, store beyond the object.
+        let mut bad = *wide;
+        bad[index] = change;
+        assert!(matches!(store(byte, &bad), Status::Mismatch(_)), "{index}");
+    }
+    assert!(matches!(store(byte, &[0x70, 0x47]), Status::Mismatch(_)));
+    assert!(matches!(store("*v = V::Word(n);", narrow), Status::Mismatch(_)));
+    // A replacement can invalidate bytes that were initialized earlier.
+    assert_eq!(store("*v = V::Word(n); *v = V::Byte(n as u8);", narrow), Status::Proved);
+}
+
+#[test]
+fn assignment_checks_word_payload_and_ignores_internal_padding() {
+    // Store the tag as a whole word, clearing the padding before Word.
+    let wide = &[4, 0x22, 2, 0x60, 0x41, 0x60, 0x70, 0x47];
+    let word = "*v = V::Word(n);";
+    assert_eq!(store(word, wide), Status::Proved);
+    let mut narrow = *wide;
+    narrow[3] = 0x70;
+    assert_eq!(store(word, &narrow), Status::Proved);
+    // Keep the low two bytes, omit the high two.
+    narrow[5] = 0x80;
+    narrow[4] = 0x81;
+    assert!(matches!(store(word, &narrow), Status::Mismatch(_)));
+    // A unit variant can leave all previous payload bytes untouched.
+    let idle = &[9, 0x22, 2, 0x70, 0x70, 0x47];
+    assert_eq!(store("*v = V::Idle;", idle), Status::Proved);
+    assert!(matches!(store("*v = V::Idle;", &[0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn every_named_field_is_observable() {
+    let src = "#[repr(u8)] enum V { Frame { kind:u8, count:u16, data:u32 } = 7, Idle = 12 }
+        #[no_mangle] pub fn f(v:&mut V, kind:u8, count:u16, data:u32) {
+            *v = V::Frame { data, kind, count };
+        }";
+    // strb r1,[r0,#1]; strh r2,[r0,#2]; str r3,[r0,#4]; movs r1,#7; strb r1,[r0]; bx lr
+    let code = [0x41, 0x70, 0x42, 0x80, 0x43, 0x60, 7, 0x21, 1, 0x70, 0x70, 0x47];
+    let f = report(src, &code);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().all(|s| !s.contains("valid discriminants")));
+    for offset in [0, 2, 4, 8] {
+        let mut bad = code;
+        bad[offset..offset + 2].copy_from_slice(&[0, 0x46]); // mov r0,r0
+        assert!(matches!(report(src, &bad).status, Status::Mismatch(_)), "{offset}");
+    }
+}
+
+#[test]
+fn copying_reads_only_active_fields() {
+    let src = "#[derive(Clone,Copy)] #[repr(u8)] enum V { Flag(bool), Byte(u8) }
+        #[no_mangle] pub fn f(dst:&mut V, src:&V) { *dst = *src; }";
+    // ldrb r2,[r1]; ldrb r3,[r1,#1]; strb r2,[r0]; strb r3,[r0,#1]; bx lr
+    let copy = &[0x0a, 0x78, 0x4b, 0x78, 0x02, 0x70, 0x43, 0x70, 0x70, 0x47];
+    assert_eq!(borrowed(src, copy), Status::Proved);
+    // lsls r3,#31; lsrs r3,#31 keeps only the low bit of the payload.
+    let mask = &[
+        0x0a, 0x78, 0x4b, 0x78, 0xdb, 0x07, 0xdb, 0x0f, 0x02, 0x70, 0x43, 0x70, 0x70, 0x47,
+    ];
+    assert!(matches!(borrowed(src, mask), Status::Mismatch(_)));
+    let flag = src.replace("Flag(bool), Byte(u8)", "Flag(bool) = 13");
+    assert_eq!(borrowed(&flag, mask), Status::Proved);
+    assert!(matches!(borrowed(&flag, &[0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn enum_copy_does_not_require_reproducing_source_padding() {
+    let src = "#[derive(Clone,Copy)] #[repr(u8)] enum V { Word(u32) = 4 }
+        #[no_mangle] pub fn f(dst:&mut V, src:&V) { *dst = *src; }";
+    // Copy only the payload and clear the padding in the tag word.
+    let code = [0x4a, 0x68, 0x42, 0x60, 4, 0x22, 0x02, 0x60, 0x70, 0x47];
+    assert_eq!(borrowed(src, &code), Status::Proved);
+    let mut bad = code;
+    bad[4] = 5;
+    assert!(matches!(borrowed(src, &bad), Status::Mismatch(_)));
+    assert!(matches!(borrowed(src, &code[4..]), Status::Mismatch(_)));
+}
+
+#[test]
+fn mixed_representation_checks_all_tag_bytes_and_the_shared_offset() {
+    let src = "#[repr(C, u16)] enum V { Number(u32), Error(u8) = 513 }
+        #[no_mangle] pub fn f(v:&mut V, n:u8) { *v = V::Error(n); }";
+    // movs r2,#2; lsls r2,#8; adds r2,#1; strh r2,[r0]; strb r1,[r0,#4]; bx lr
+    let code = [2, 0x22, 0x12, 2, 1, 0x32, 2, 0x80, 1, 0x71, 0x70, 0x47];
+    assert_eq!(report(src, &code).status, Status::Proved);
+    for (index, replacement) in [(0, 1), (4, 2), (7, 0x70), (8, 0x41)] {
+        let mut bad = code;
+        bad[index] = replacement;
+        assert!(matches!(report(src, &bad).status, Status::Mismatch(_)), "{index}");
     }
 }
