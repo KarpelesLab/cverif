@@ -669,35 +669,115 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Load(Box::new(place))))
     }
 
-    /// Build two views over the original storage. The first tuple element
-    /// evaluates the receiver and split point once. The second reuses both.
-    fn split_at(&mut self, x: Expr, mid: Expr) -> Result<Expr> {
+    /// Evaluate the receiver before the midpoint. The checked methods
+    /// have an absent branch where neither view is constructed.
+    fn split_at(&mut self, x: Expr, mid: Expr, optional: bool) -> Result<Expr> {
         let loc = x.loc;
         let ty = x.ty;
         let (base, len) = self.array_parts(x)?;
-        let (data, base) = self.save("<slice operand>", base);
-        let (left_len, mid) = self.save("<slice operand>", checked(mid, len.clone(), true));
-        if is_str(self.prog, ty) {
-            self.prog.strict_aliasing_off = true;
-            // Store the checked midpoint with the left view. Building
-            // the right view must also check its character boundary.
-            let left = self.aggregate(loc, ty, vec![(0, data), (4, left_len)]);
+        let (data_init, base) = self.save("<slice data>", base);
+        let (len_init, len) = self.save("<slice length>", len);
+        let mid = if optional { mid } else { checked(mid, len.clone(), true) };
+        let (mid_init, mid) = self.save("<slice midpoint>", mid);
+        let string = is_str(self.prog, ty);
+        let valid = if optional {
+            let fits = self.binary("<=", mid.clone(), len.clone())?;
+            Some(if string {
+                let boundary = self.builtin(
+                    "__builtin_rust.bytes.is_char_boundary".into(),
+                    BOOL,
+                    vec![base.clone(), len.clone(), mid.clone()],
+                );
+                self.binary("&&", fits, boundary)?
+            } else {
+                fits
+            })
+        } else {
+            None
+        };
+        self.prog.strict_aliasing_off = true;
+        let count = expr(
+            loc,
+            UINT,
+            EK::Bin(BinOp::Sub, Box::new(len.clone()), Box::new(mid.clone())),
+        );
+        let (left, right) = if string {
+            let left = self.aggregate(loc, ty, vec![(0, base.clone()), (4, mid.clone())]);
             let address = self.builtin(
                 "__builtin_rust.bytes.str_slice".into(),
                 base.ty,
-                vec![base, len.clone(), mid.clone(), len.clone()],
+                vec![base, len.clone(), mid, len],
             );
-            let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
-            let right = self.aggregate(loc, ty, vec![(0, address), (4, count)]);
-            return self.tuple(loc, vec![left, right]);
-        }
-        let left = self.slice_value(data, left_len);
-        let elem = self.prog.pointee(base.ty).unwrap();
-        let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;
-        let addr = self.offset(loc, base, mid.clone(), stride);
-        let right_len = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(mid)));
-        let right = self.slice_value(addr, right_len);
-        self.tuple(loc, vec![left, right])
+            (left, self.aggregate(loc, ty, vec![(0, address), (4, count)]))
+        } else {
+            let elem = self.prog.pointee(base.ty).unwrap();
+            let stride = self.prog.size_of(elem).ok_or("unknown array stride")?;
+            let left = self.slice_value(base.clone(), mid.clone());
+            let addr = self.offset(loc, base, mid, stride);
+            (left, self.slice_value(addr, count))
+        };
+        let pair = self.tuple(loc, vec![left, right])?;
+        let result = match valid {
+            Some(valid) => self.optional_view(pair, valid)?,
+            None => pair,
+        };
+        Ok(block_expr::sequence(
+            data_init,
+            block_expr::sequence(len_init, block_expr::sequence(mid_init, result)),
+        ))
+    }
+
+    fn optional_view(&mut self, view: Expr, valid: Expr) -> Result<Expr> {
+        let (loc, ty) = (view.loc, view.ty);
+        let some = self.make_option(loc, ty, Some(view))?;
+        let none = self.make_option(loc, ty, None)?;
+        self.branch(loc, valid, some, none)
+    }
+
+    /// Return a reference to an element or fixed-size chunk, optionally
+    /// paired with the rest of the slice. The size check guards both
+    /// subtraction and pointer arithmetic, including on an empty slice.
+    pub(super) fn end_view(&mut self, x: Expr, name: &str, chunk: Option<u32>) -> Result<Expr> {
+        let loc = x.loc;
+        let (base, len) = self.array_parts(x)?;
+        let (init_data, data) = self.save("<slice data>", base);
+        let (init_len, len) = self.save("<slice length>", len);
+        let elem = self.prog.pointee(data.ty).unwrap();
+        let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
+        let target = match chunk {
+            Some(n) => array_type(self.prog, elem, n)?,
+            None => elem,
+        };
+        let count = expr(loc, UINT, EK::Const(u64::from(chunk.unwrap_or(1))));
+        let fits = self.binary("<=", count.clone(), len.clone())?;
+        let remaining = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(count.clone())));
+        let last = name.contains("last");
+        let at = if last {
+            self.offset(loc, data.clone(), remaining.clone(), stride)
+        } else {
+            data.clone()
+        };
+        self.prog.strict_aliasing_off = true;
+        let item = expr::cast(at, reference(self.prog, target));
+        let view = if name.starts_with("split_") {
+            let start = if last {
+                data
+            } else {
+                self.offset(loc, data, count, stride)
+            };
+            let rest = self.slice_value(start, remaining);
+            // split_last returns (last, rest), split_last_chunk returns (rest, last).
+            let parts = if last && chunk.is_some() {
+                vec![rest, item]
+            } else {
+                vec![item, rest]
+            };
+            self.tuple(loc, parts)?
+        } else {
+            item
+        };
+        let result = self.optional_view(view, fits)?;
+        Ok(block_expr::sequence(init_data, block_expr::sequence(init_len, result)))
     }
 
     /// The receiver is saved before both bounds, which must be evaluated
@@ -762,9 +842,7 @@ impl<'a> Parser<'_, 'a> {
         };
         let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(hi), Box::new(lo)));
         let view = self.aggregate(loc, ty, vec![(0, address), (4, count)]);
-        let some = self.make_option(loc, ty, Some(view))?;
-        let none = self.make_option(loc, ty, None)?;
-        let value = self.branch(loc, valid, some, none)?;
+        let value = self.optional_view(view, valid)?;
         Ok(block_expr::sequence(lo_init, block_expr::sequence(hi_init, value)))
     }
 
@@ -959,12 +1037,22 @@ impl<'a> Parser<'_, 'a> {
         if matches!(name, "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
             return self.lookup(x, name, args, depth);
         }
-        if matches!(name, "split_at" | "split_at_mut") {
+        if matches!(
+            name,
+            "split_first" | "split_last" | "split_first_mut" | "split_last_mut"
+        ) {
+            args.done()?;
+            return self.end_view(x, name, None);
+        }
+        if matches!(
+            name,
+            "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked"
+        ) {
             let mid = self.parse_expr(&mut args, 1, depth + 1)?;
             let mid = self.resolve(mid, UINT)?;
             args.eat(",");
             args.done()?;
-            return self.split_at(x, mid);
+            return self.split_at(x, mid, name.ends_with("_checked"));
         }
         if !matches!(
             name,

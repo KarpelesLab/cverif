@@ -1737,6 +1737,27 @@ impl<'a> Parser<'_, 'a> {
                         && let Some(target) = want
                     {
                         self.array_try_into(x, c, target, nesting)?
+                    } else if self.is_array(x.ty)
+                        && matches!(
+                            name,
+                            "first_chunk"
+                                | "first_chunk_mut"
+                                | "last_chunk"
+                                | "last_chunk_mut"
+                                | "split_first_chunk"
+                                | "split_first_chunk_mut"
+                                | "split_last_chunk"
+                                | "split_last_chunk_mut"
+                        )
+                        && c.eat("::")
+                    {
+                        self.check_memory_method(name)?;
+                        c.expect("<")?;
+                        let n = memory::length(c, &self.names, self.module)?;
+                        c.eat(",");
+                        c.expect(">")?;
+                        c.group("(")?.done()?;
+                        self.end_view(x, name, Some(n))?
                     } else if name == "cast" && c.eat("::") {
                         let to = c
                             .type_argument(self.prog, &self.names, self.module, false)?

@@ -13,8 +13,8 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
     prog.rust_options.get(&ty).copied()
 }
 
-// These local payloads have private layouts. Only scalar leaves are
-// allowed, so a tuple or a nested option cannot hide a guard.
+// These local payloads have private layouts. Scalars and borrowed
+// slices in a tuple cannot hide an owned guard.
 fn local_payload(prog: &Program, ty: TypeId) -> bool {
     if let Some(inner) = payload(prog, ty) {
         return payload(prog, inner).is_none() && (prog.is_scalar(inner) || tagged::unit(prog, inner));
@@ -22,7 +22,11 @@ fn local_payload(prog: &Program, ty: TypeId) -> bool {
     let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
         return false;
     };
-    types::is_tuple(prog, ty) && prog.records[*id as usize].fields.iter().all(|f| prog.is_scalar(f.ty))
+    types::is_tuple(prog, ty)
+        && prog.records[*id as usize]
+            .fields
+            .iter()
+            .all(|f| prog.is_scalar(f.ty) || memory::slice_elem(prog, f.ty).is_some())
 }
 
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
@@ -568,6 +572,7 @@ impl<'a> Parser<'_, 'a> {
 enum Pattern<'a> {
     Wildcard,
     Tag(bool),
+    Tuple(bool, Cursor<'a>),
     Nested(Box<Pattern<'a>>),
     Alternatives(Vec<Pattern<'a>>),
     Payload {
@@ -627,8 +632,8 @@ impl Pattern<'_> {
     fn cover(&self, cases: &mut [Coverage]) {
         match self {
             Self::Wildcard => cases.iter_mut().for_each(|case| case.full = true),
-            Self::Tag(false) => cases[0].full = true,
-            Self::Tag(true) => cases[1..].iter_mut().for_each(|case| case.full = true),
+            Self::Tag(false) | Self::Tuple(false, _) => cases[0].full = true,
+            Self::Tag(true) | Self::Tuple(true, _) => cases[1..].iter_mut().for_each(|case| case.full = true),
             Self::Nested(inner) => inner.cover(&mut cases[1..]),
             Self::Alternatives(arms) => arms.iter().for_each(|arm| arm.cover(cases)),
             Self::Payload {
@@ -714,6 +719,12 @@ impl<'a> Parser<'_, 'a> {
             inner.done()?;
             return Ok(Pattern::Nested(Box::new(nested)));
         }
+        if types::is_tuple(self.prog, inner_ty) && inner.peek() == "(" {
+            *budget = budget
+                .checked_sub(inner.t.len())
+                .ok_or("Rust tuple pattern size limit")?;
+            return Ok(Pattern::Tuple(positive, inner));
+        }
         let copy = inner.eat("&");
         let selected = if copy {
             if !memory::is_ref(self.prog, inner_ty) {
@@ -782,7 +793,7 @@ impl<'a> Parser<'_, 'a> {
     // Unpack, project, and initialize each binding only on the active
     // branch. A typed read from an inactive payload can otherwise impose
     // invalid assumptions on the other variant's storage.
-    fn bind_tagged(&mut self, pat: &Pattern<'a>, value: Expr, flag: Expr) -> Result<(Vec<Expr>, Option<u32>)> {
+    fn bind_tagged(&mut self, pat: &Pattern<'a>, value: Expr, flag: Expr) -> Result<(Vec<Expr>, Vec<u32>)> {
         let loc = flag.loc;
         let success = || expr(loc, BOOL, EK::Const(1));
         let tag = |positive| {
@@ -793,8 +804,18 @@ impl<'a> Parser<'_, 'a> {
             }
         };
         let (positive, ty, copy, name, ranges) = match pat {
-            Pattern::Wildcard => return Ok((vec![success()], None)),
-            Pattern::Tag(positive) => return Ok((vec![tag(*positive)], None)),
+            Pattern::Wildcard => return Ok((vec![success()], vec![])),
+            Pattern::Tag(positive) => return Ok((vec![tag(*positive)], vec![])),
+            Pattern::Tuple(positive, pat) => {
+                let mut test = tag(*positive);
+                let mut scope = Vec::new();
+                for (name, field) in self.payload_bindings(*pat, value)? {
+                    scope.push(self.locals.len() as u32);
+                    let (assign, _) = self.save(name, field);
+                    test = self.binary("&&", test, then(assign, success()))?;
+                }
+                return Ok((vec![test], scope));
+            }
             Pattern::Nested(inner) => {
                 let (init, payload, present) = self.unpack(value)?;
                 let (tests, binding) = self.bind_tagged(inner, payload, present)?;
@@ -808,12 +829,12 @@ impl<'a> Parser<'_, 'a> {
                 let mut tests = Vec::new();
                 for arm in arms {
                     let (matches, binding) = self.bind_tagged(arm, value.clone(), flag.clone())?;
-                    if binding.is_some() {
+                    if !binding.is_empty() {
                         return Err("bindings in Rust tagged or-pattern".into());
                     }
                     tests.extend(matches);
                 }
-                return Ok((tests, None));
+                return Ok((tests, vec![]));
             }
             Pattern::Payload {
                 positive,
@@ -832,7 +853,7 @@ impl<'a> Parser<'_, 'a> {
         for range in ranges {
             tests.push(self.binary("&&", tag(positive), range.test(self.prog, value.clone()))?);
         }
-        let Some(name) = name else { return Ok((tests, None)) };
+        let Some(name) = name else { return Ok((tests, vec![])) };
         let test = tests.pop().unwrap_or_else(|| tag(positive));
         let id = self.locals.len() as u32;
         let test = if tagged::unit(self.prog, ty) {
@@ -842,7 +863,7 @@ impl<'a> Parser<'_, 'a> {
             let (assign, _) = self.save(name, value);
             self.binary("&&", test, then(assign, success()))?
         };
-        Ok((vec![test], Some(id)))
+        Ok((vec![test], vec![id]))
     }
 
     // A failed guard resumes at the next alternative. Overlapping
@@ -906,10 +927,7 @@ impl<'a> Parser<'_, 'a> {
         pattern.done()?;
         let (save, value, flag) = self.unpack(x)?;
         let (tests, binding) = self.bind_tagged(&pat, value, flag)?;
-        Ok((
-            then(save, self.tagged_test(tests, None)?),
-            binding.into_iter().collect(),
-        ))
+        Ok((then(save, self.tagged_test(tests, None)?), binding))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -927,7 +945,7 @@ impl<'a> Parser<'_, 'a> {
             let pat = self.tagged_pattern(&mut arms, ty, 0, &mut budget)?;
             let (tests, binding) = self.bind_tagged(&pat, value.clone(), flag.clone())?;
             let start = self.scope.len();
-            self.scope.extend(binding);
+            self.scope.extend(&binding);
             let guarded = arms.eat("if");
             let guard = if guarded {
                 let pending = self.control.pending.len();
@@ -950,7 +968,7 @@ impl<'a> Parser<'_, 'a> {
             if arms.t.is_empty() && !guarded && covered.iter_mut().all(|case| case.complete(self.prog)) {
                 // The last test is known to succeed, but its binding
                 // still needs to be initialized before evaluating the body.
-                break if binding.is_some() { then(cond, body) } else { body };
+                break if binding.is_empty() { body } else { then(cond, body) };
             }
             branches.push((cond, body));
         };

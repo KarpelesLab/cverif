@@ -92,7 +92,7 @@ fn deref(p: &mut Parser<'_, '_>, x: Expr) -> Result<Expr> {
 #[derive(Default)]
 struct Bindings<'a> {
     names: HashSet<&'a str>,
-    statements: Vec<Stmt>,
+    values: Vec<(&'a str, Expr)>,
 }
 
 impl<'a> Bindings<'a> {
@@ -179,10 +179,7 @@ impl<'a> Bindings<'a> {
                 let ty = value.ty;
                 p.resolve(value, ty)?
             };
-            self.statements.push(Stmt {
-                loc: binding.loc,
-                kind: p.binding(name, binding),
-            });
+            self.values.push((name, binding));
             return Ok(());
         }
 
@@ -209,7 +206,15 @@ impl<'a> Bindings<'a> {
                 if pat.peek() == "{" { "{" } else { "(" }
             }
         };
-        let parts = fields(pat.group(opener)?)?;
+        let list = pat.group(opener)?;
+        let parts = fields(list)?;
+        if types::is_tuple(p.prog, ty)
+            && parts.len() == 1
+            && !rest(&parts[0])
+            && list.t.last().is_some_and(|t| t.text != ",")
+        {
+            return Err("expected a comma in a single-element Rust tuple pattern".into());
+        }
         pat.done()?;
         let Type::Record(id) = *p.prog.ty(ty) else {
             return Err("expected Rust pattern fields".into());
@@ -256,6 +261,17 @@ impl<'a> Bindings<'a> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// Bind an irrefutable tuple inside a matched variant. Its private
+    /// storage is a snapshot, so it cannot preserve a borrow of a field.
+    pub(super) fn payload_bindings(&mut self, pat: Cursor<'a>, value: Expr) -> Result<Vec<(&'a str, Expr)>> {
+        if pat.t.iter().any(|t| t.text == "ref") || !types::is_tuple(self.prog, value.ty) {
+            return Err("unsupported Rust tuple payload pattern".into());
+        }
+        let mut bindings = Bindings::default();
+        bindings.bind(self, pat, value, false, 0)?;
+        Ok(bindings.values)
+    }
+
     // References to fields of a local tuple may expose byte offsets. The
     // layout assumption is independent of how a tuple is passed in
     // registers. Keep the general private-layout guard for signatures.
@@ -331,11 +347,15 @@ impl<'a> Parser<'_, 'a> {
         let (save, value) = self.save("<pattern>", value);
         let value = if place { deref(self, value)? } else { value };
         let mut bindings = Bindings::default();
-        bindings.statements.push(Stmt {
+        bindings.bind(self, pat, value, false, 0)?;
+        let mut statements = vec![Stmt {
             loc,
             kind: SK::Expr(save),
-        });
-        bindings.bind(self, pat, value, false, 0)?;
-        Ok(SK::Block(bindings.statements))
+        }];
+        statements.extend(bindings.values.into_iter().map(|(name, binding)| Stmt {
+            loc: binding.loc,
+            kind: self.binding(name, binding),
+        }));
+        Ok(SK::Block(statements))
     }
 }

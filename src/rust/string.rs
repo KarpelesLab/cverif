@@ -127,6 +127,7 @@ impl<'a> Parser<'_, 'a> {
             | "as_ptr"
             | "is_ascii"
             | "split_at"
+            | "split_at_checked"
             | "starts_with"
             | "ends_with"
             | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),

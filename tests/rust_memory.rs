@@ -3427,3 +3427,71 @@ fn linked_alignment_helper_requires_the_correct_inverse() {
     let wrong = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
     assert!(matches!(status(&wrong), Status::Mismatch(_)));
 }
+
+#[test]
+fn thumb_optional_slice_splits() {
+    thumb_fixture("rust_slice_split.rs", |level, src, image, report| {
+        assert_eq!(report.funcs.len(), 11, "{:?}", report.absent);
+        let bad: Vec<_> = report
+            .funcs
+            .iter()
+            .filter(|f| f.status != Status::Proved)
+            .map(|f| (&f.name, &f.status))
+            .collect();
+        assert!(bad.is_empty(), "{level}: {bad:?}");
+        let changed = src
+            .replace("split_first()", "split_last()")
+            .replace("split_last() {\n        *word", "split_first() {\n        *word")
+            .replace("tail.split_last_mut()", "tail.split_first_mut()")
+            .replace("split_at_checked(i)", "split_at_checked(2)")
+            .replace("split_at_mut_checked(i)", "split_at_mut_checked(1)")
+            .replace("head[2]", "head[1]")
+            .replace("tail[0]", "tail[1]")
+            .replace("end[1]", "end[2]")
+            .replace("^ 67", "^ 66")
+            .replace("wrapping_add(1)", "wrapping_add(2)");
+        let p = cverif::rust::parse_text("rust_slice_split.rs", &changed).unwrap();
+        let r = verify(&p, image, &Options::default());
+        assert_eq!(r.funcs.len(), 11);
+        for f in r.funcs {
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{level}: {} {:?}",
+                f.name,
+                f.status
+            );
+        }
+    });
+}
+
+#[test]
+fn checked_split_bounds_and_tuple_patterns() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    for body in [
+        "a.split_at_checked(usize::MAX).is_some() as u32",
+        "a.split_first_chunk::<5>().is_some() as u32",
+        "a.last_chunk::<0>().unwrap().len() as u32",
+        "let Some((_, tail)) = a.split_at_checked(4) else { return 1; }; tail.len() as u32",
+        "match a.split_last() { Some((_, r)) if r.len() == 3 => 0, _ => 1 }",
+        "match Some(3u32).zip(Some(3u32)) { Some((x,y)) => x ^ y, None => 1 }",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u32;4])->u32 {{ {body} }}");
+        assert_eq!(raw(&src, zero), Status::Proved, "{body}");
+    }
+    for pattern in ["(v, v)", "(v, w, x)", "(ref v, _)", "(&1, _)", "(foo, .., ..)", "(v)"] {
+        let src = format!(
+            "#[no_mangle] fn f(a:&[u32;4])->u32 {{ if let Some({pattern}) = a.split_first() {{ 0 }} else {{ 0 }} }}"
+        );
+        assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{pattern}");
+    }
+    for method in ["first_chunk::<5>", "split_first", "split_at_checked"] {
+        let (name, arg) = if method == "split_at_checked" {
+            (method, "2")
+        } else {
+            (method.split("::").next().unwrap(), "")
+        };
+        let src =
+            format!("trait T {{ fn {name}(self); }} #[no_mangle] fn f(a:&[u32;4])->u32 {{ a.{method}({arg}); 0 }}");
+        assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{method}");
+    }
+}

@@ -1495,7 +1495,9 @@ requirements.
 - A local `Option<Option<T>>` can distinguish `None`, `Some(None)`
   and `Some(Some(value))` or combine the first two with `flatten()`.
   The inner value can be a scalar or unit. Local options also support
-  tuples of scalars. `a.zip(b)` evaluates both options and produces
+  tuples containing scalars or borrowed slices. An irrefutable tuple
+  pattern inside `Some` can bind multiple fields, including through a
+  reference as in `Some((&first, rest))`. `a.zip(b)` evaluates both options and produces
   a pair only when both are present. `unzip()` splits an optional pair
   into two options. These local representations do not establish a
   calling convention for nested options or optional tuples.
@@ -1681,6 +1683,13 @@ requirements.
   `let header = buf.get(..4)?;` returns `None` if fewer than four elements
   are available. An inclusive upper bound of `usize::MAX` also gives
   `None`. Each endpoint is evaluated once, in source order.
+  `split_at_checked` and `split_at_mut_checked` return `None` for a
+  midpoint past the end. On `str`, `split_at_checked` also checks the
+  UTF-8 boundary. `split_first` and `split_last` pair a borrowed element
+  with the rest of the slice. Use `first_chunk::<N>()`, `last_chunk::<N>()`
+  or the corresponding `split_first_chunk` and `split_last_chunk` methods
+  to borrow a fixed-size array. The mutable variants retain the same
+  storage. A zero-length chunk succeeds even on an empty slice.
   Swaps and reversals need provable bounds and small lengths.
   Short copies are checked byte by byte. For longer or variable-length
   `copy_from_slice`, `clone_from_slice` and `copy_within` operations,
