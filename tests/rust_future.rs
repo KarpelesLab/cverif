@@ -585,3 +585,69 @@ fn an_out_of_line_ready_poll_must_execute_the_actual_helper() {
     assert_eq!(check(0), Status::Proved);
     assert!(matches!(check(1), Status::Mismatch(_)));
 }
+
+#[test]
+fn rustc_generic_future() {
+    check_mutations(
+        "rust_generic_future",
+        include_str!("corpus/rust_generic_future.rs"),
+        &[
+            ("x ^ 73", "x ^ 72"),
+            ("x ^ 37", "x ^ 36"),
+            ("a ^ 127", "a ^ 126"),
+            ("self.tick < N", "self.tick <= N"),
+            ("self.tick += 1", "self.tick += 3"),
+        ],
+    );
+}
+
+#[test]
+fn future_impl_bindings_follow_the_owner_and_module() {
+    let source = r#"
+        use core::{future::Future, pin::pin, task::{Context,Poll,Waker}};
+        mod task {
+            use core::{future::Future as Work, pin::Pin, task::{Context,Poll}};
+            pub struct Slot<T, const N:usize> { pub value: T, pub tick: usize }
+            impl<const WAIT:usize, V> Work for Slot<V, WAIT> where V: Copy + Unpin {
+                type Output = V;
+                fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<V> {
+                    if self.tick < WAIT {
+                        self.tick += 1;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.value)
+                }
+            }
+        }
+        #[no_mangle] pub fn f(x:u32) -> u32 {
+            let mut cx = Context::from_waker(Waker::noop());
+            let WAIT = 3usize;
+            let mut slot = pin!(task::Slot::<u32, 1> {value:x, tick:0});
+            if slot.as_mut().poll(&mut cx).is_ready() {return 0;}
+            match slot.poll(&mut cx) { Poll::Ready(y)=>y, _=>WAIT as u32 }
+        }"#;
+    assert_eq!(check(source), Status::Proved);
+    for (from, to) in [
+        ("u32, 1", "u32, 0"),
+        ("u32, 1", "u32, 2"),
+        ("+= 1", "+= 0"),
+        ("value:x", "value:x^1"),
+    ] {
+        assert!(
+            matches!(check(&source.replace(from, to)), Status::Mismatch(_)),
+            "{from}"
+        );
+    }
+    for (from, to) in [
+        ("Slot<V, WAIT>", "Slot<V, 2>"),
+        ("type Output = V", "type Output = u16"),
+        ("u32, 1", "u32, UNKNOWN"),
+        ("core::{future::Future as Work", "other::{future::Future as Work"),
+        ("self.value)", "self.value.reverse_bits())"),
+    ] {
+        assert!(
+            matches!(check(&source.replace(from, to)), Status::Unsupported(_)),
+            "{from}"
+        );
+    }
+}

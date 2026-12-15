@@ -42,7 +42,7 @@ pub(super) fn poll_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
 
 // Separate the outer bracket from a nested result, including the
 // joint closing token in Poll<Result<T, E>>.
-fn parse_output<T>(c: &mut Cursor<'_>, parse: impl FnOnce(&mut Cursor<'_>) -> Result<T>) -> Result<T> {
+fn parse_type_argument<T>(c: &mut Cursor<'_>, parse: impl FnOnce(&mut Cursor<'_>) -> Result<T>) -> Result<T> {
     c.expect("<")?;
     let (tokens, joint) = bounds::type_tokens(c, true)?;
     let mut split;
@@ -76,7 +76,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn output_argument(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
-        parse_output(c, |inner| {
+        parse_type_argument(c, |inner| {
             if inner.peek() == "Option" {
                 self.option_annotation(inner)
             } else {

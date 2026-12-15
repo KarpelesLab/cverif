@@ -1144,7 +1144,12 @@ requirements.
   after `Ready` if the caller polls again. The body can access `self.field`
   and update it through `mut self: Pin<&mut Self>`. Using `self.get_mut()`
   or `self.as_mut().get_mut()` needs a known record layout. The context
-  stays opaque. Generic implementations and destructors are unsupported.
+  stays opaque. For generic implementations, the verifier specializes
+  each owner named with concrete primitive types and `usize` const
+  arguments. For example, `pin!(Delay::<u32, 1> { value: x, tick: 0 })`
+  and `Delay::<u16, 2> { value: y, tick: 0 }.await` can use the same
+  implementation with different output types and suspension counts.
+  Calls on a type parameter and futures with destructors are unsupported.
   If rustc emits a separate `poll` method, its Rust v0 symbol must name
   the concrete owner and `core::future::future::Future`. Checking that
   entry point requires a known owner layout and a supported native

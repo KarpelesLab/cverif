@@ -8,6 +8,7 @@ pub(in crate::rust) const TRAIT: &str = "core::future::future::Future";
 pub(in crate::rust) struct Implementation<'a> {
     loc: Loc,
     module: String,
+    bindings: impls::Bindings<'a>,
     output: TypeId,
     context: &'a str,
     body: Cursor<'a>,
@@ -22,19 +23,29 @@ fn standard(c: &mut Cursor<'_>, names: &Names, module: &str, item: &str) -> Resu
     Ok(())
 }
 
+fn owners<'a>(d: &Decl<'a>, names: &Names) -> Result<Vec<(TypeId, impls::Bindings<'a>)>> {
+    let module = &d.module;
+    let mut head = d.head;
+    head.expect("impl")?;
+    let params = if head.peek() == "<" {
+        Some(impls::parameters(&mut head)?)
+    } else {
+        None
+    };
+    standard(&mut head, names, module, "future::Future")?;
+    head.expect("for")?;
+    impls::owners(head, names, module, params.as_deref())
+}
+
 fn implementation<'a>(
     prog: &mut Program,
     names: &Names,
     d: &Decl<'a>,
     incomplete: bool,
-) -> Result<(TypeId, Implementation<'a>)> {
+    owner: TypeId,
+    bindings: impls::Bindings<'a>,
+) -> Result<Implementation<'a>> {
     let module = &d.module;
-    let mut head = d.head;
-    head.expect("impl")?;
-    standard(&mut head, names, module, "future::Future")?;
-    head.expect("for")?;
-    let owner = head.scalar_type(names, module)?;
-    head.done()?;
     if !names.types.is_struct(owner) || names.destructors.contains_key(&owner) || d.export.unsupported.is_some() {
         return Err("unsupported Rust future owner".into());
     }
@@ -60,13 +71,14 @@ fn implementation<'a>(
             args.expect("self")?;
             args.expect(":")?;
             standard(&mut args, names, module, "pin::Pin")?;
-            args.expect("<")?;
-            args.expect("&")?;
-            args.expect("mut")?;
-            if !args.eat("Self") && args.scalar_type(names, module)? != owner {
-                return Err("different Rust Future receiver type".into());
-            }
-            args.expect(">")?;
+            parse_type_argument(&mut args, |receiver| {
+                receiver.expect("&")?;
+                receiver.expect("mut")?;
+                if !receiver.eat("Self") && receiver.scalar_type(names, module)? != owner {
+                    return Err("different Rust Future receiver type".into());
+                }
+                Ok(())
+            })?;
             args.expect(",")?;
             let context = args.binding_name()?;
             args.expect(":")?;
@@ -77,7 +89,7 @@ fn implementation<'a>(
             args.done()?;
             item.expect("->")?;
             standard(&mut item, names, module, "task::Poll")?;
-            declared = parse_output(&mut item, |inner| {
+            declared = parse_type_argument(&mut item, |inner| {
                 if inner.eat("Self") {
                     inner.expect("::")?;
                     inner.expect("Output")?;
@@ -98,17 +110,34 @@ fn implementation<'a>(
     if declared.is_some_and(|ty| ty != output) {
         return Err("different Rust Future output type".into());
     }
-    Ok((
-        owner,
-        Implementation {
-            loc,
-            output,
-            context,
-            module: module.clone(),
-            body,
-            incomplete,
-        },
-    ))
+    // A trait bound on T may supply a method with the same name as
+    // an inherent method on its concrete primitive specialization.
+    if bindings.iter().any(|(_, arg)| arg.value.is_none())
+        && body.t.windows(3).enumerate().any(|(i, t)| {
+            if t[0].text != "." || t[2].text != "(" {
+                return false;
+            }
+            // The receiver of these calls is always Pin<&mut Self>.
+            // pinned_receiver also checks for competing method names.
+            let mut prefix = body.t[..i].iter().rev().map(|token| token.text);
+            match (t[1].text, prefix.next()) {
+                ("as_mut" | "get_mut", Some("self")) => false,
+                ("get_mut", Some(")")) => !prefix.take(4).eq(["(", "as_mut", ".", "self"]),
+                _ => true,
+            }
+        })
+    {
+        return Err("method lookup in a generic Rust Future".into());
+    }
+    Ok(Implementation {
+        loc,
+        output,
+        context,
+        module: module.clone(),
+        bindings,
+        body,
+        incomplete,
+    })
 }
 
 pub(in crate::rust) fn collect(
@@ -122,10 +151,22 @@ pub(in crate::rust) fn collect(
         }
         // Other trait implementations and unsupported Future signatures
         // do not make their owners available to the executor.
-        if let Ok((owner, method)) = implementation(prog, &krate.names, d, incomplete.contains(&d.module))
-            && krate.poll_methods.insert(owner, method).is_some()
-        {
-            return Err("ambiguous Rust Future implementations".into());
+        let Ok(instances) = owners(d, &krate.names) else {
+            continue;
+        };
+        for (owner, bindings) in instances {
+            let scoped;
+            let names = if bindings.is_empty() {
+                &krate.names
+            } else {
+                scoped = impls::bind(&krate.names, &d.module, &bindings)?;
+                &scoped
+            };
+            if let Ok(method) = implementation(prog, names, d, incomplete.contains(&d.module), owner, bindings)
+                && krate.poll_methods.insert(owner, method).is_some()
+            {
+                return Err("ambiguous Rust Future implementations".into());
+            }
         }
     }
     Ok(())
@@ -175,7 +216,7 @@ pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
         register_function(prog, id, Abi::Native, true, true, vec![]);
         prog.rust.get_mut(&id).unwrap().pin_poll = true;
         krate.items.push(Item {
-            bindings: vec![],
+            bindings: method.bindings.clone(),
             trait_default: false,
             owner: Some(owner),
             interface: Some(TRAIT.into()),
@@ -189,6 +230,14 @@ pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
 }
 
 impl<'a> Parser<'_, 'a> {
+    fn future_record(&self, c: &mut Cursor<'a>) -> Option<TypeId> {
+        let mut path = self.future_path(c)?;
+        if c.eat("::") {
+            path = impls::concrete_path(c, &self.names, self.module, &path).ok()?;
+        }
+        self.names.types.named.get(&path).copied()
+    }
+
     // Recognize only direct constructors and ordinary locals. In an
     // async body a struct may be used without ever being awaited.
     pub(super) fn custom_source(&self, mut c: Cursor<'a>, pinned: bool) -> Option<(TypeId, Option<u32>)> {
@@ -203,8 +252,7 @@ impl<'a> Parser<'_, 'a> {
             c.next().ok()?;
             (self.locals[id as usize].ty, Some(id))
         } else {
-            let path = self.future_path(&mut c)?;
-            let ty = *self.names.types.named.get(&path)?;
+            let ty = self.future_record(&mut c)?;
             if !matches!(c.peek(), "(" | "{") {
                 return None;
             }
@@ -232,7 +280,7 @@ impl<'a> Parser<'_, 'a> {
             src.next()?;
             read(loc, id, owner)
         } else {
-            self.future_path(src).ok_or("unknown Rust future constructor")?;
+            self.future_record(src).ok_or("unknown Rust future constructor")?;
             self.construct(loc, owner, src, depth + 1)?
         };
         self.poll_receiver(owner, value, setup, depth)
@@ -259,7 +307,8 @@ impl<'a> Parser<'_, 'a> {
             scope.push(id);
         }
 
-        let mut names = self.generics.as_ref().ok_or("poll in constant")?.names.clone();
+        let root = self.generics.as_ref().ok_or("poll in constant")?.names;
+        let mut names = impls::bind(root, &method.module, &method.bindings)?;
         names.current_impl = Some(owner);
         names.associated.context = None;
         let previous = std::mem::replace(&mut self.names, std::borrow::Cow::Owned(names));
