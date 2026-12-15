@@ -7,6 +7,315 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/cverif/compare/v0.1.20...v0.2.0) - 2026-12-15
+
+### Added
+
+- *(rust)* check native Option and Result pairs with byte and halfword payloads
+- *(rust)* verify core's default pin_drop from matching rust-src
+- *(rust)* accept explicit build layouts for borrowed structs
+- *(verify)* prove Thumbv6-M copy loops with stack spills
+- *(rust)* verify inline Thumb loads and stores through raw pointers
+- *(rust)* check packed and aligned repr(C) records through references
+- *(verify)* prove unrolled Rust compiler_builtins copies and retain newlib invariants
+- *(rust)* resolve lifetime-only guards and check writes with known layout
+- *(rust)* retain disjoint slice borrows for concrete primitive specializations
+- *(rust)* instantiate 128-bit type arguments and match their signed v0 symbols
+- *(rust)* check tracked caller locations at native ABI boundaries
+- *(rust)* infer generic slice elements and check length guards
+- *(rust)* resolve direct naked assembly branches to named functions
+- *(verify)* prove normalized unsigned long division by quotient digits ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(rust)* check naked Thumb functions by assembly identity
+- *(rust)* capture explicit type arguments and parse linted statements and match arms
+- *(rust)* verify NonZero arithmetic, bit counts and sign changes
+- *(rust)* verify powers of two, multiples and integer logarithms
+- *(thumb)* verify saturating SIMD byte and halfword arithmetic
+- *(rust)* expand macro_use extern crate imports from resolved Cargo sources
+- *(rust)* resolve unshadowed std NonZero and optional integer paths
+- *(rust)* verify NonZero integers from 8 to 64 bits including packed arrays
+- *(rust)* verify long fills through linked memset and Arm memory routines
+- *(rust)* check forward zipped numeric copies against linked memory routines
+- *(rust)* match variable-length slice copies to verified memory helpers
+- *(rust)* follow same-name Cargo re-exports without accepting competing runtime definitions
+- *(rust)* compare and clamp NonZero integers and optional values
+- *(rust)* resolve unshadowed std memory re-exports
+- *(rust)* resolve prelude layout queries and explicit unsized value types
+- *(rust)* infer NonZero method arguments and resolve qualified function items
+- *(rust)* check Euclidean division, rounding and overflow-safe midpoints
+- *(rust)* verify offset_of! on records with known field layouts
+- *(rust)* resolve generic NonZero words, optional aliases and layout queries
+- *(rust)* compare scalar Ord bounds and clamp in argument order
+- *(rust)* verify equal-size numeric transmute and transmute_copy operations
+- *(rust)* evaluate optional array and slice ranges with get and get_mut
+- *(rust)* verify native boolean pairs and arithmetic flags on Thumb
+- *(rust)* compare panic paths up to external core abort calls on request
+- *(rust)* verify nullable slice arguments and results in Option and unit Result
+- *(rust)* borrow computed numeric values and access fixed arrays through raw pointers
+- *(rust)* verify floating-point structs and larger uniform tuples on Thumb
+- *(rust)* bound external slice addresses and verify wide conversions and UTF-8 views
+- *(rust)* evaluate anonymous block constants and compile-time assertions
+- *(rust)* verify unsigned carry chains and Thumb UMAAL multiply-adds
+- *(rust)* resolve NonZero constructors and accessors passed as callbacks
+- *(rust)* resolve angle-qualified primitive items and explicit receivers
+- *(rust)* verify native slice and str result addresses, lengths and constant time
+- *(rust)* verify NonZero words and zero-encoded Option values
+- *(rust)* infer array element types from slice copies, clones and swaps
+- *(rust)* verify arrays and slices with 128-bit elements
+- *(rust)* preserve local array lengths before inferring element widths
+- *(rust)* check aligned 128-bit references, pointer accesses and compound assignments
+- *(rust)* pass native 128-bit integers across registers and the stack
+- *(rust)* distinguish trait declarations from macros inside default bodies
+- *(rust)* recognize explicit TryFrom and qualified fixed-array conversions
+- *(rust)* resolve block constants before parsing statements and closure bodies
+- *(rust)* check exact lengths for slice try_into array conversions
+- *(rust)* recognize unshadowed core and std conversion traits during method lookup
+- *(rust)* verify native pairs with floating-point fields on Thumb
+- *(rust)* dereference numeric method receivers after checking trait shadowing
+- *(rust)* resolve static trait items on empty marker enums and simple supertraits
+- *(rust)* apply boolean and floating-point ABIs to transparent wrappers
+- *(rust)* preserve named unit structs in Option and Result payloads
+- *(rust)* project temporary fields and infer generic constructors in return expressions
+- *(rust)* preserve ownership and length of array rest bindings
+- *(rust)* distinguish transitive glob reexports from competing dependency versions
+- *(rust)* destructure nested arrays tuples and records in let bindings
+- *(rust)* resolve Cargo dependency globs through public exports and package edges
+- *(rust)* follow scalar ABIs for transparent integer wrappers
+- *(rust)* specialize destructor bodies for concrete generic guards
+- *(rust)* short-circuit fallible folds and visits with Option or Result
+- *(rust)* import macros from local files and inline modules in lexical order
+- *(rust)* distinguish primitive type names from standard and local modules
+- *(rust)* verify native pairs containing 64-bit integer fields
+- *(rust)* preserve metadata fragments across macro expansion and cfg selection
+- *(rust)* evaluate iterator reductions and stable keyed extrema
+- *(rust)* accept diagnostic linker names and inert item attributes
+- *(rust)* select enum variants by cfg before glob imports and discriminants
+- *(rust)* pass zip and enumerate pairs through iterator callbacks
+- *(rust)* check eager and lazy Option to Result conversions
+- *(rust)* verify native integer records and equal-width tuples by value
+- *(rust)* import local enum variants through module globs and reexports
+- *(rust)* destructure scalar and reference tuple fields in closure parameters
+- *(rust)* verify zero-extended unit-only Option and Result tags
+- *(rust)* verify Result word pairs with a unit success or failure
+- *(rust)* verify native tuples and repr(C) pairs of narrow and word integers
+- *(rust)* check step_by after iterator callbacks and filtering
+- *(rust)* preserve effects of unit expressions, bindings and closure arguments
+- *(rust)* number iterator items after filtering and mapping callbacks
+- *(rust)* verify indirect native array arguments and private copy bounds
+- *(rust)* verify boolean option constructors and lazy option recovery
+- *(rust)* verify eager expect messages and Result defaults
+- *(rust)* check individual trait method names on memory and iterator calls
+- *(rust)* resolve visibility and precedence for local module glob imports
+- *(rust)* verify native array returns through element-aligned result storage
+- *(rust)* require diverging panic macros to be unreachable
+- *(rust)* resolve primitive arguments on local generic trait implementations
+- *(rust)* preserve iterator callback order through skip, take and predicate limits
+- *(rust)* verify iterator find, extrema and callback-driven item selection
+- *(rust)* check array stores before a later use fixes the element type
+- *(rust)* infer local numeric arrays from later fixed-size uses
+- *(rust)* infer local trait method owners from an explicit receiver
+- *(rust)* evaluate lazy map, filter, filter_map and inspect callbacks in order
+- *(rust)* verify endian byte arrays for integers and floating-point values
+- *(rust)* resolve labelled blocks and nested loop jumps by lexical scope
+- *(rust)* infer independent record types for borrowed impl Trait arguments
+- *(rust)* check Result callbacks and eager and lazy mapping defaults
+- *(rust)* verify floating clamp, adjacent values, total order and angle conversions
+- *(rust)* specialize borrowed record arguments through local trait bounds
+- *(rust)* verify iterator searches, optional lookups and range reductions
+- *(rust)* infer closure and loop outputs across optional and error exits
+- *(rust)* type diverging if and match arms across returns and loop exits
+- *(rust)* verify iterator reductions and short-circuiting closures
+- *(rust)* verify native f32 and f64 arguments under both Thumb calling conventions
+- *(rust)* direct early returns and question marks to the invoking closure
+- *(rust)* resolve associated constants and types for concrete local impls
+- *(rust)* verify ordered reverse, step and zip adapters over integer and char ranges
+- *(rust)* destructure borrowed scalar arguments in local closures
+- *(rust)* check local 128-bit division, remainder and zero-divisor paths
+- *(rust)* preserve loop and return control flow inside expression blocks
+- *(rust)* verify windows and forward, reverse and mutable chunk views
+- *(rust)* check boolean atomics and mutable static atomic storage
+- *(rust)* check full-width rotations, bit counts and byte order for local 128-bit integers
+- *(rust)* verify compare-exchange outcomes, atomic minima and maxima
+- *(rust)* verify step_by loops with checked nonzero strides
+- *(rust)* evaluate checked, overflowing and saturating 128-bit methods and Option payloads
+- *(rust)* verify 128-bit arithmetic, shifts and overflow obligations using bounded limbs
+- *(rust)* verify paired zip iterators with distinct directions and lengths
+- *(rust)* specialize const-generic buffer layouts and methods by usize length
+- *(rust)* check atomic integer accesses and ordering barriers
+- *(rust)* infer array literal types through borrows, calls and slice copies
+- *(rust)* use expected record types for constructors and resolve associated function items
+- *(rust)* run local guard destructors on lexical and early scope exits
+- *(rust)* represent local i128 and u128 casts, masks and comparisons as two limbs
+- *(rust)* verify ordered array, slice and string byte iterator adapters
+- *(rust)* specialize generic records and impl methods for primitive owners
+- *(rust)* check dynamic calls through borrowed trait objects with explicit vtable assumptions
+- *(rust)* verify typed function pointers, callback targets and argument order
+- *(rust)* include generic owner arguments in v0 method paths
+- *(rust)* check string match arms, byte patterns and UTF-8 split_at
+- *(rust)* resolve static storage through Cargo aliases and re-exports
+- *(rust)* distinguish narrow native integers from extended C arguments and results
+- *(rust)* verify straight-line Thumb asm templates with typed register operands
+- *(rust)* verify matches and require nonpanicking assertion macros
+- *(rust)* verify optional str range lookups and local Option<&str> values
+- *(rust)* check native two-word tuples and aligned 64-bit integer arguments and results
+- *(rust)* prove UTF-8 character boundaries before slicing str
+- *(rust)* check local data-carrying enum variants, patterns and guards
+- *(rust)* check byte and string comparisons, including linked memcmp calls
+- *(rust)* follow external constants and primitive aliases across Cargo libraries
+- *(rust)* verify static string and byte string references and copies
+- *(rust)* verify static storage, initial bytes and cross-language linkage
+- *(rust)* verify calls through Cargo libraries, aliases and re-exports
+- *(rust)* lower loop expressions and typed breaks with nested control flow
+- *(rust)* resolve Cargo dependency graphs and select compiled library roots
+- *(rust)* lower nested question marks and let-else variant bindings
+- *(rust)* verify string and byte string literals and borrowed str views
+- *(rust)* verify scoped block values and stateful closure captures
+- *(rust)* prove digit conversions with checked, input-dependent radices
+- *(rust)* resolve array methods alongside known core memory imports
+- *(rust)* compare thin pointer addresses and check wrapping offsets and distances
+- *(rust)* verify ASCII methods on char and u8, Unicode whitespace, control and UTF lengths
+- *(rust)* model Unicode char values, escapes, conversions and surrogate-skipping ranges
+- *(rust)* verify typed core memory calls and target layout queries
+- *(rust)* verify Result payloads, matches and early error propagation
+- *(rust)* check word Option arguments and results and propagate absent values with ?
+- *(rust)* erase lifetime-only generics and match negative const arguments
+- *(rust)* verify raw transfers, byte fills, swaps and replacements
+- *(rust)* explicitly sequence call arguments, operands and assignment places
+- *(rust)* resolve standard core pointer and slice functions through module aliases
+- *(rust)* run inclusive integer ranges through their final value without overflow
+- *(rust)* evaluate local closures, move captures and lazy Option callbacks
+- *(rust)* infer unsuffixed range bounds and comparison operands from loop bodies
+- *(rust)* model raw pointer casts, offsets, unaligned and volatile methods
+- *(rust)* specialize generic functions at typed source call sites
+- *(rust)* specialize local trait methods and match v0 impl and default symbols
+- *(rust)* propagate numeric constraints back to unannotated local initializers
+- *(rust)* verify optional slice lookups and borrowed option patterns
+- *(rust)* construct local Options with inferred or annotated payloads
+- *(rust)* resolve inherent methods, sequence assignment calls and decode owner paths
+- *(rust)* verify bounded slice copies, swaps, fills and reversals
+- *(rust)* handle guarded Option matches and let patterns in branches and loops
+- *(rust)* inherit lexical macro definitions across module files
+- *(rust)* verify integer-repr enums with explicit discriminant validity
+- *(rust)* lower match expressions with ranges, bindings and guards
+- *(rust)* match nested macro repetitions and guard local binding hygiene
+- *(rust)* split borrowed slices into checked views of shared storage
+- *(rust)* evaluate checked and overflowing methods with Option and tuple results
+- *(rust)* prove slice range bounds and evaluate endpoints once
+- *(rust)* evaluate scalar constants, named array lengths and byte literals
+- *(rust)* expand lexical macro_rules items and expressions and evaluate cfg!
+- *(rust)* lower local tuples, component access and destructuring
+- *(rust)* prove arithmetic overflow and division guards on each path
+- *(rust)* lower borrowed and owned array and slice iterators to checked loops
+- *(rust)* preserve fixed array values across initialization, copying and calls
+- *(rust)* verify binary32 and binary64 expressions, bit moves and saturating casts
+- *(rust)* resolve aliases and verify struct layout, construction and fields
+- *(rust)* load external modules with their crate configuration and source locations
+- *(rust)* model borrowed slices as pointer and length with checked accesses
+- *(rust)* evaluate saturating operations, bit counts and integer methods
+- *(thumb)* execute signed saturating DSP arithmetic and doubling forms
+- *(rust)* verify borrowed places and require proofs for array subscripts
+- *(rust)* resolve inline modules, use trees and qualified calls
+- *(rust)* import crate roots, features and profiles from Cargo build messages
+- *(rust)* decode full module paths in v0 and legacy function names
+- *(rust)* select cfg and cfg_attr items from explicit build settings
+- *(rust)* resolve extern C imports and link_name across source files
+- *(rust)* verify half-open range loops and integer match arms
+- *(rust)* bind crate-root functions by full v0 and legacy paths
+- *(rust)* verify exported Thumb functions from Rust and mixed C sources
+- *(rust)* tokenize Rust sources with original spellings and line numbers
+
+### Documentation
+
+- *(ct)* explain array copy bounds and rejected loop steps ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* describe string comparisons, local enum layouts and early returns
+- *(rust)* explain specialization, word pair layouts, character and memory assumptions
+- *(rust)* cover patterns, macro scope, method names and slice operations
+- *(rust)* describe project inputs, arithmetic checks and data layout
+- *(rust)* document Thumb builds, proof assumptions and syntax limits
+- *(usage)* explain runtime scheduling under the run deadline ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+
+### Fixed
+
+- *(ct)* recheck stale store effects before widening caller memory ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* retain a private output across a direct forwarding wrapper ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* keep bounded writes to borrowed outputs private across unrelated calls ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* execute LLVM outlined helpers on linked panic paths
+- *(rust)* verify linked panic paths ending in terminal spin loops
+- *(ct)* retain public fields in borrowed contexts across nested calls ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* track private stack arguments as borrowed secret data ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* exclude guarded secret stores to absent output parameters ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* check calls after failed indirect calls in a separate context ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* infer wrapper borrows from a proved linked wipe ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* verify shared getter returns at individual calls ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* preserve independently checked getter facts past a branch leak ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* bound linked leaf writes without assuming constant time ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* recheck wipe guarantees across initialization and finalization ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* carry the byte count through wrappers of checked wipes ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* withhold static pointer facts after an unchecked call ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(report)* explain when a bounded timing check limits its callers ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* carry caller-proven static pointer values into getters ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* verify local memory wrappers retained by rust-lld
+- *(rust)* match out-of-line Drop methods by their full v0 trait path
+- *(verify)* retain both runtime stubs and destinations in focused queues ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(verify)* queue selected callers’ runtime checks under --only and --timeout ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(ct)* keep public fields beside variable-length array copies ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* discard hypothetical stores after a failed loop or join proof ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* retain the word preceding an indexed store when the path proves it untouched ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* preserve exact addresses in naked assembly literals
+- *(ct)* check public counters and conditional writes through byte 511 ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* require one location for naked assembly symbols
+- *(ct)* bound secret copies by linked runtime arguments in freestanding builds ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* use a helper's public initialization of marked fields after return ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* preserve routine deadlines across source and binary contract checks ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(ct)* retain public writes behind marked pointers at helper entry ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* carry conditional writes through nested initializer calls ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* resolve module shadows before recognizing numeric zip copies
+- *(rust)* preserve NonZero validity for array elements and optional views
+- *(rust)* respect disjoint external mutable slice borrows
+- *(rust)* preserve standard library assumptions when folding named constants
+- *(rust)* preserve non-null optional subslices of borrowed fixed arrays
+- *(rust)* report matched native functions with unsupported calling attributes
+- *(rust)* scope potential trait imports and incomplete declarations to each module
+- *(rust)* match inline v0 symbols with a trailing crate backreference
+- *(rust)* isolate field mismatches from padding under the C ABI
+- *(sat)* save opt-in replay records when unwinding past the solver
+- *(rust)* preserve macro-local binding and label hygiene through nested captures
+- *(rust)* identify native array aggregate layout explicitly in reports
+- *(ct)* recheck shared leaf calls with distinct public context fields ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(rust)* copy move closure state when passing named callbacks by value
+- *(rust)* resolve projected aliases before choosing trait defaults
+- *(rust)* keep cfg-unknown methods from falling back to readable trait bodies
+- *(rust)* bound external slice and string arguments by the target allocation limit
+- *(rust)* guard matches bindings and exported macro shadowing
+- *(rust)* keep failed local macro expansions from falling through to imports
+- *(rust)* preserve primitive type identity through aliases in generic calls
+- *(rust)* reject ambiguous macro captures in closure parameters
+- *(cli)* report standalone Rust overflow settings consistently
+- *(cli)* report Rust build assumptions and reject empty Rust inputs
+- *(ct)* recheck shared leaf helpers for callers passing public argument values ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* track a helper's writes to static scratch space across calls ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* queue runtime timing and division proofs before callers ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+
+### Performance
+
+- *(c)* group regularly spaced read-only store exclusions ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* scan function definitions once before scheduling runtime proofs ([#149](https://github.com/KarpelesLab/cverif/pull/149))
+- *(term)* normalize widened unsigned quotients and checks for the largest quotient
+- *(term)* exclude conditional arms with incompatible forced bits
+
+### Testing
+
+- *(rust)* normalize Windows line endings before mutating Thumb fixtures
+- *(rust)* check linked published crates and their mutants against the original sources
+- *(ct)* require both serialization paths in the callback regression ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(ct)* require actual HMAC and Keccak caller coverage on firmware replays ([#74](https://github.com/KarpelesLab/cverif/pull/74))
+- *(verify)* initialize focused schedule options in the test fixture
+- *(verify)* initialize the deadline in the fallback test options
+- *(rust)* exercise panic boundaries on published byteorder crates
+- *(rust)* reproduce proofs and changed binaries on three no_std crates
+- *(rust)* exercise an out-of-line associated function through an alias
+- *(rust)* cover cached build assumptions and LCOV source names
+- *(ct)* isolate object files for parallel paper tests
+
 ## [0.1.20](https://github.com/KarpelesLab/cverif/compare/v0.1.19...v0.1.20) - 2026-12-14
 
 ### Fixed
