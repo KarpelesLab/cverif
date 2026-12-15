@@ -520,6 +520,55 @@ struct Inference<'p, 'a> {
 }
 
 impl Inference<'_, '_> {
+    // In `fn read<U, R: Input<Word = U>>(x: &R) -> U`, x determines
+    // R first. Its selected Input implementation determines U. Do not
+    // guess a trait argument from the set of available implementations.
+    fn associated_types(&mut self) -> Result<()> {
+        let def = self.def;
+        if self.args.iter().all(Option::is_some) || !def.original.t.iter().any(|token| token.text == "=") {
+            return Ok(());
+        }
+        let known = def
+            .params
+            .iter()
+            .zip(self.args.iter())
+            .filter_map(|(p, arg)| arg.as_ref().map(|arg| (p.name, arg)));
+        let names = bind(self.root, &def.module, known)?;
+        for (i, param) in def.params.iter().enumerate() {
+            let Some(owner) = self.args[i]
+                .as_ref()
+                .map(|arg| arg.ty)
+                .filter(|&ty| names.types.is_struct(ty))
+            else {
+                continue;
+            };
+            bounds::visit_interfaces(
+                def.original,
+                &names,
+                &def.module,
+                param.name,
+                owner,
+                |path, item, target| {
+                    // Only a direct equality to a type parameter can supply
+                    // a missing argument. Template::bind rechecks every
+                    // equality after all substitutions, including fixed types.
+                    let [name] = target.t else { return Ok(()) };
+                    if !names.associated.complete_traits.contains(methods::base(path))
+                        || !def.params.iter().any(|p| p.constant.is_none() && p.name == name.text)
+                    {
+                        return Ok(());
+                    }
+                    let Some(spelling) = names.primitive_names.get(item) else {
+                        return Ok(());
+                    };
+                    let ty = primitive(spelling).ok_or("unknown Rust associated primitive")?;
+                    self.bind(name.text, inferred_type(ty, spelling)?)
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn bind(&mut self, param: &str, arg: Argument) -> Result<()> {
         let Some(i) = self.def.params.iter().position(|p| p.name == param) else {
             return Ok(());
@@ -888,6 +937,7 @@ impl<'a> Parser<'_, 'a> {
                 params.eat(",");
             }
             params.done()?;
+            inference.associated_types()?;
         }
         let args = args
             .into_iter()

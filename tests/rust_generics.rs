@@ -847,6 +847,107 @@ fn mutable_impl_trait_parameter_uses_the_declared_receiver() {
 mod rust_source;
 
 #[test]
+fn rustc_associated_type_inference_uses_the_selected_impl() {
+    let source = include_str!("corpus/rust_associated_inference.rs");
+    let parse = |src: &str| cverif::rust::parse_text("rust_associated_inference.rs", src).unwrap();
+    let p = parse(source);
+    for name in [
+        "index::<usize,input::Word>",
+        "keyed::<u32,input::Word,u32>",
+        "anonymous::<u32,input::Word>",
+    ] {
+        assert!(
+            p.funcs
+                .iter()
+                .any(|f| f.name.ends_with(name) && f.unsupported.is_none()),
+            "{name}"
+        );
+    }
+    rust_source::check_fixture_with_flags(
+        "rust_associated_inference",
+        5,
+        &Default::default(),
+        &["-Csymbol-mangling-version=v0"],
+        |image| {
+            // The two trait implementations and the inherent method have
+            // the same receiver and return values with identical layouts.
+            // Each change must affect only callers of that implementation.
+            for from in ["^ 19", "^ 23", "^ 29"] {
+                let mutant = parse(&source.replace(from, "^ 31"));
+                let results = verify(&mutant, image, &Default::default()).funcs;
+                assert_eq!(results.len(), 5);
+                for f in results {
+                    let selected = match f.name.as_str() {
+                        "by_index" | "rust_associated_inference::operations::index::<usize,input::Word>" => "^ 19",
+                        "by_key" | "by_argument" => "^ 23",
+                        "concrete" => "^ 29",
+                        _ => panic!("unexpected Rust symbol {}", f.name),
+                    };
+                    if from == selected {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{}", f.name);
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn associated_type_inference_requires_consistent_direct_equalities() {
+    let source = r#"
+        #[repr(C)] struct Value(usize);
+        trait Input { type Word; type Unit; fn read(&self) -> Self::Word; }
+        trait Check { type Output; }
+        impl Input for Value {
+            type Word = usize;
+            type Unit = u32;
+            fn read(&self) -> usize { self.0 }
+        }
+        impl Check for Value { type Output = usize; }
+        fn infer<T, U, R: Input<Word=T, Unit=U>>(x: &R) -> T where R: Check<Output=T> {
+            x.read()
+        }
+        #[no_mangle] pub fn f(x: &Value) -> usize { infer(x) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    for call in ["infer(x)", "infer::<_, u32, _>(x)", "infer::<_, _, Value>(x)"] {
+        let src = source.replace("infer(x)", call);
+        assert_eq!(check(&src, code), Status::Proved);
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(p.funcs.iter().any(|f| &*f.name == "app::infer::<usize,u32,Value>"));
+    }
+    for bad in [
+        source.replace("Output = usize", "Output = u32"),
+        source.replace("impl Check", "#[cfg(maybe)] impl Check"),
+        source.replace("impl Check for Value { type Output = usize; }", ""),
+        // Check and its parent both declare Word. Even matching concrete
+        // definitions cannot choose which declaration the bound means.
+        source
+            .replace("trait Check {", "trait Check: Input {")
+            .replace("Output", "Word"),
+        source.replace("Word=T", "Missing=T"),
+        source.replace("Unit=U", "Unit=U, Unit=U"),
+        source.replace("Unit=U", "Unit=u32"),
+        source.replace("Unit = u32", "Unit = [u8; 4]"),
+        source.replace("infer(x)", "infer::<u32, _, _>(x)"),
+        source.replace("infer(x)", "infer::<_, usize, _>(x)"),
+        source
+            .replace("Unit=U", "Unit=usize")
+            .replace("infer(x)", "infer::<_, u32, _>(x)"),
+        // A positional trait argument also needs a source. Never
+        // select it by scanning the implementations for Value.
+        source
+            .replace("trait Input {", "trait Input<K> {")
+            .replace("impl Input for", "impl Input<u32> for")
+            .replace("infer<T, U, R: Input<", "infer<K, T, U, R: Input<K, "),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
 fn rustc_generic_order() {
     rust_source::check_fixture_with("rust_generic_order", 11, |image| {
         let source = include_str!("corpus/rust_generic_order.rs");

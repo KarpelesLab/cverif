@@ -735,6 +735,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Bounds can use a `where` clause and equalities like `Input<Word = u32>`.
   In `Child<usize, Word = u32>`, the argument selects `Child<usize>`
   before the verifier checks the inherited `Word` type.
+  A direct equality can also supply a primitive type argument. In
+  `fn read<U, R: Input<Word = U>>(x: &R) -> U { x.read() }`, the caller's
+  argument determines `R`. The selected implementation of `Input` then
+  determines `U`, preserving the distinction between `usize` and `u32`.
+  Positional arguments to the trait must already be known. Multiple
+  equalities for the same type parameter must agree.
   A free function can also use borrowed `&impl Input` or `&mut impl Input`
   arguments. Each such argument has its own inferred record type.
   Local bindings such as `let input = x;` preserve the parameter's

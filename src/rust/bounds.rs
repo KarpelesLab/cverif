@@ -81,6 +81,29 @@ pub(super) fn interfaces(
     parameter: &str,
     owner: TypeId,
 ) -> Result<Vec<String>> {
+    visit_interfaces(signature, names, module, parameter, owner, |_, item, target| {
+        let mut c = target;
+        let ty = c.scalar_type(names, module)?;
+        c.done()?;
+        if names.types.named.get(item) != Some(&ty)
+            || names.primitive_names.get(item) != associated::primitive_target(names, module, target).as_ref()
+        {
+            return Err(format!("unsatisfied Rust associated type '{item}'"));
+        }
+        Ok(())
+    })
+}
+
+// Inference and validation must select the same concrete trait and
+// supertrait before interpreting the right side of an equality.
+pub(super) fn visit_interfaces(
+    signature: Cursor<'_>,
+    names: &Names,
+    module: &str,
+    parameter: &str,
+    owner: TypeId,
+    mut equality: impl FnMut(&str, &str, Cursor<'_>) -> Result<()>,
+) -> Result<Vec<String>> {
     // In a parameter list, `Trait<Word = u32>>` closes both the
     // associated equality and the function's generic parameters.
     let mut tokens = Vec::new();
@@ -140,15 +163,7 @@ pub(super) fn interfaces(
                         let base = names.item_path(Some(owner), None, module, name);
                         let item = names.associated.bound_item(&base, associated::Kind::Type, &inherited)?;
                         c.expect("=")?;
-                        let start = *c;
-                        let ty = c.scalar_type(names, module)?;
-                        let target = Cursor::new(&start.t[..start.t.len() - c.t.len()], c.file);
-                        if names.types.named.get(&item) != Some(&ty)
-                            || names.primitive_names.get(&item)
-                                != associated::primitive_target(names, module, target).as_ref()
-                        {
-                            return Err(format!("unsatisfied Rust associated type '{item}'"));
-                        }
+                        equality(&path, &item, take_type(c)?)?;
                         if !c.eat(",") {
                             c.expect(">")?;
                             break;
