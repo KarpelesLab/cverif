@@ -1203,10 +1203,9 @@ fn functions<'a>(
             id
         };
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
-        if interface
-            .as_deref()
-            .is_some_and(|path| path == drops::TRAIT || derive::standard(path))
-        {
+        if interface.as_deref().is_some_and(|path| {
+            path == drops::TRAIT || derive::standard(path) || methods::base(path) == conversion::FROM
+        }) {
             prog.rust.get_mut(&id).unwrap().core_paths = true;
         }
         if let Some(body) = export.derived_body {
@@ -1484,6 +1483,7 @@ pub(crate) fn parse_unit(
     // method collection. Only use individual names for complete declarations.
     let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
     let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
+    conversion::collect(prog, &mut krate)?;
     // Imports only affect method lookup in their own module. If any
     // trait declaration was skipped, we cannot determine its scope.
     let mut checked = std::collections::HashSet::new();

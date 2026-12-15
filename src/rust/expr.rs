@@ -624,6 +624,18 @@ impl<'a> Parser<'_, 'a> {
         if dynamic::is_object(self.prog, ty) {
             return self.dynamic_call(a, name, args, depth);
         }
+        if name == "into"
+            && self
+                .names
+                .types
+                .paths
+                .get(&owner)
+                .is_none_or(|base| !self.names.method_candidates.contains(&modules::join(base, "into")))
+        {
+            self.check_memory_method(name)?;
+            args.done()?;
+            return Ok(conversion::defer(a));
+        }
         if self.names.types.paths.contains_key(&owner) {
             let path = self.method_path(owner, name, &a)?;
             if self.names.derived_method(owner, name) && self.names.associated.bounds.is_empty() {
@@ -647,11 +659,6 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
-        if name == "into" {
-            self.check_memory_method(name)?;
-            args.done()?;
-            return Ok(conversion::defer(a));
-        }
         if self.prog.rust_polls.contains_key(&ty) {
             if matches!(name, "map" | "map_ok" | "map_err") {
                 return self.poll_map(a, name, args, depth);

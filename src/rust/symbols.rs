@@ -250,6 +250,19 @@ impl<'s> V0<'s> {
     }
 
     fn interface(&mut self, implementation: Option<bool>) -> Option<String> {
+        if implementation == Some(true) && self.rest.starts_with("INtNtC") {
+            let mut external = Self::new(self.rest.strip_prefix('I')?);
+            let path = external.namespace()?;
+            if path != super::conversion::FROM {
+                return None;
+            }
+            self.rest = external.rest;
+            let input = self.named_type()?;
+            if !self.eat("E") || ident(self.rest, true)?.0 != "from" {
+                return None;
+            }
+            return Some(format!("{path}<{input}>"));
+        }
         // A standard trait impl names core as a second crate. Parse its path in
         // isolation so a backreference to the owner cannot supply it,
         // and leave the original root for the instantiating crate.
@@ -283,7 +296,9 @@ impl<'s> V0<'s> {
         let root = self.root.as_deref()?;
         let local = interface.strip_prefix(root)?.strip_prefix("::")?;
         // A local module named core cannot name an external standard trait.
-        (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT) && !super::derive::standard(local))
+        (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT)
+            && !super::derive::standard(local)
+            && super::methods::base(local) != super::conversion::FROM)
             .then(|| local.to_owned())
     }
 
@@ -619,6 +634,23 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_impl_paths_include_the_input_type() {
+        let name = "_RNvXCs58RHeqUyZLB_4userNtB2_4WordINtNtCs77lLW6x7EPN_4core7convert4FromhE4from";
+        for (encoded, input) in [("h", "u8"), ("m", "u32"), ("j", "usize"), ("NtB2_5Small", "Small")] {
+            let symbol = name.replace("Fromh", &format!("From{encoded}"));
+            let expected = format!("user::<Word as core::convert::From<{input}>>::from");
+            assert_eq!(decode(&symbol), Some((expected, Some(true))));
+        }
+        for wrong in [
+            name.replace("4core", "4user"),
+            name.replace("4from", "4into"),
+            name.replace("hE4", "hhE4"),
+        ] {
+            assert!(decode(&wrong).is_none(), "{wrong}");
+        }
+    }
 
     #[test]
     fn derived_methods_and_reference_equality_have_distinct_paths() {

@@ -109,3 +109,65 @@ fn conversions_resolve_types_and_trait_names() {
         assert!(matches!(result, Status::Unsupported(_)), "{body} {result:?}");
     }
 }
+
+#[test]
+fn rustc_custom_conversions_and_named_errors() {
+    let changed = include_str!("corpus/rust_custom_from.rs")
+        .replace("^ 32", "^ 33")
+        .replace("^ 99", "^ 98")
+        .replace("^ 73", "^ 74")
+        .replace("x? ^ 3", "x? ^ 2")
+        .replace("^ 14", "^ 15");
+    let p = parse_text("rust_custom_from.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_custom_from", 7, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 7, "{:?}", r.absent);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn conversion_selection_is_nominal_and_preserves_effects() {
+    let src = "struct Old; struct New; impl From<Old> for New {fn from(_:Old)->Self { New }}
+        #[no_mangle] fn f(x:Result<u32,Old>)->Result<u32,New>{ Ok(x?) }";
+    let ret = &[0x70, 0x47];
+    assert_eq!(status(src, ret), Status::Proved);
+    for invalid in [
+        src.replace("impl From<Old>", "struct Other; impl From<Other>"),
+        src.replace("{ New }", "{ panic!() }"),
+        src.replace(
+            "{ New }",
+            "{ unsafe { core::ptr::write_volatile(0 as *mut u32, 1) }; New }",
+        ),
+        src.replace("impl From<Old>", "trait From<T> { fn from(_:T)->Self; } impl From<Old>"),
+        src.replace("Ok(x?)", "match x {Ok(v)=>Ok(v), Err(e)=>Err(e)}"),
+    ] {
+        let result = status(&invalid, ret);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid} {result:?}");
+    }
+    let src = "struct New; impl From<u32> for New {fn from(_:u32)->Self {Self}}
+        #[no_mangle] fn f(mut x:u32)->u32{let _y:New={x^=7; x}.into(); x^7}";
+    assert_eq!(status(src, ret), Status::Proved);
+    assert!(matches!(status(&src.replace("x^=7", "x^=6"), ret), Status::Mismatch(_)));
+}
+
+#[test]
+fn conflicting_conversions_are_not_selected_by_representation() {
+    let src = "#[repr(transparent)] struct V(u32);
+        impl From<u32> for V {fn from(x:u32)->Self{Self(x)}}
+        impl From<usize> for V {fn from(x:usize)->Self{Self(x as u32 ^ 1)}}
+        #[no_mangle] fn f(x:u32)->V{x.into()}";
+    let ret = &[0x70, 0x47];
+    assert!(matches!(status(src, ret), Status::Unsupported(_)));
+    let inherent = "#[repr(transparent)] struct V(u32);
+        impl From<u32> for V {fn from(x:u32)->Self{Self(x ^ 1)}}
+        impl V {fn from(x:u32)->Self {Self(x)}}
+        #[no_mangle] fn f(x:u32)->V{V::from(x)}";
+    assert_eq!(status(inherent, ret), Status::Proved);
+    for body in ["<V as From<u32>>::from(x)", "From::from(x)", "x.into()"] {
+        let output = status(&inherent.replace("V::from(x)", body), ret);
+        assert!(matches!(output, Status::Mismatch(_)), "{body} {output:?}");
+    }
+}

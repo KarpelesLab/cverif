@@ -963,8 +963,15 @@ requirements.
   of at least 32 bits. Integer to float conversions accept up to 16-bit
   integers for `f32` and 32-bit integers for `f64`. Widening `f32` to
   `f64` is also supported. A linked software conversion routine needs
-  its own proof. Pointer conversions and user-defined implementations
-  remain unsupported.
+  its own proof. Pointer conversions remain unsupported.
+- A concrete `impl From<Input> for LocalType` can supply the conversion
+  for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
+  is checked with its declared argument and return types. A conversion
+  to a unit struct supports a direct constructor body such as
+  `fn from(_: Old) -> Self { Self }`. The input expression is still
+  evaluated. Generic implementations, custom `Into` bodies and
+  competing implementations with the same Thumb representation
+  (for example `From<usize>` and `From<u32>` on one type) are unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and

@@ -204,6 +204,14 @@ impl<'a> Parser<'_, 'a> {
             .primitive_name(self.module, spelling)
             .and_then(primitive)
             .or_else(|| self.names.types.wide_type(spelling))
+            .or_else(|| {
+                let path = self.names.resolve(self.module, spelling).ok()?;
+                let &owner = self.names.types.named.get(&path)?;
+                let base = self.names.types.paths.get(&owner)?;
+                (!self.names.method_candidates.contains(&modules::join(base, "from"))
+                    && self.names.from_impls.keys().any(|&(_, t)| t == owner))
+                .then_some(owner)
+            })
     }
 
     // Leave qualified calls to unrelated local traits to ordinary dispatch.
@@ -266,6 +274,27 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(value);
         }
+        if let Some(implementation) = self.names.from_impls.get(&(source, target)) {
+            return match implementation {
+                None => Err("ambiguous or unsupported Rust From implementation".into()),
+                Some(Implementation::Unit) => {
+                    let output = expr(value.loc, target, EK::Const(0));
+                    Ok(sequence(value, output))
+                }
+                Some(Implementation::Function(path)) => {
+                    let (id, ft) = self
+                        .functions
+                        .get(path)
+                        .cloned()
+                        .ok_or("unknown Rust From implementation")?;
+                    let f = &self.prog.funcs[id as usize];
+                    if ft.params != [source] || ft.ret != target || f.unsupported.is_some() || f.opaque {
+                        return Err("unsupported Rust From implementation".into());
+                    }
+                    Ok(self.call(value.loc, id, ft, vec![value]))
+                }
+            };
+        }
         // Only the lossless conversions supplied by core use the numeric
         // cast IR. In particular, signed to unsigned is never implicit.
         let wide = self.names.types.is_wide(target);
@@ -292,4 +321,102 @@ impl<'a> Parser<'_, 'a> {
             Ok(cast(value, target))
         }
     }
+}
+
+pub(super) const FROM: &str = "core::convert::From";
+
+#[derive(Clone)]
+pub(super) enum Implementation {
+    // A conversion to a unit struct can discard its input. Only accept
+    // the exact empty constructor body. No other effects may disappear.
+    Unit,
+    Function(String),
+}
+
+fn header(d: &Decl<'_>, names: &Names) -> Option<(TypeId, TypeId, String)> {
+    let mut head = d.head;
+    head.expect("impl").ok()?;
+    let first = head.peek();
+    let path = methods::qualified(&mut head, names, &d.module).ok()?;
+    if names.conversion_trait(&d.module, first, &path)? != "from" {
+        return None;
+    }
+    head.expect("<").ok()?;
+    let spelling = head;
+    let source = head.scalar_type(names, &d.module).ok()?;
+    let spelling = Cursor::new(&spelling.t[..spelling.t.len() - head.t.len()], spelling.file);
+    head.eat(",");
+    head.expect(">").ok()?;
+    head.expect("for").ok()?;
+    let target = head.scalar_type(names, &d.module).ok()?;
+    head.done().ok()?;
+    names.types.paths.get(&target)?;
+    let input =
+        associated::primitive_target(names, &d.module, spelling).or_else(|| names.types.paths.get(&source).cloned())?;
+    Some((source, target, format!("{FROM}<{input}>")))
+}
+
+fn unit_constructor(d: &Decl<'_>, names: &Names, source: TypeId, target: TypeId) -> Result<()> {
+    let mut h = d.head;
+    h.expect("fn")?;
+    h.expect("from")?;
+    let mut params = h.group("(")?;
+    params.binding_name()?;
+    params.expect(":")?;
+    if params.scalar_type(names, &d.module)? != source {
+        return Err("wrong Rust From argument".into());
+    }
+    params.eat(",");
+    params.done()?;
+    h.expect("->")?;
+    if !h.eat("Self") && h.scalar_type(names, &d.module)? != target {
+        return Err("wrong Rust From output".into());
+    }
+    h.done()?;
+    let mut body = d.body.ok_or("missing Rust From body")?;
+    if !body.eat("Self") && methods::qualified(&mut body, names, &d.module)? != names.types.paths[&target] {
+        return Err("expected Rust unit constructor".into());
+    }
+    body.done()
+}
+
+pub(super) fn collect<'a>(prog: &Program, krate: &mut Crate<'a>) -> Result<()> {
+    let names = &mut krate.names;
+    let mut functions = vec![];
+    for d in &krate.decls {
+        let Some((source, target, interface)) = header(d, names) else {
+            continue;
+        };
+        // usize/u32 and isize/i32 share IR types. If two implementations
+        // differ only in that spelling, never choose one by item order.
+        if names.from_impls.insert((source, target), None).is_some()
+            || d.export.unsupported.is_some()
+            || methods::declared_members(d).is_err()
+            || names.destructors.contains_key(&source)
+            || names.destructors.contains_key(&target)
+        {
+            continue;
+        }
+        let mut items = methods::members(d, target, Some(&interface), &mut krate.name)?;
+        if items.len() != 1 || items[0].0 != "from" {
+            continue;
+        }
+        let (_, method) = items.pop().unwrap();
+        if method.export.unsupported.is_some() || method.body.is_none() {
+            continue;
+        }
+        let implementation = if tagged::unit(prog, target) {
+            if unit_constructor(&method, names, source, target).is_err() {
+                continue;
+            }
+            Implementation::Unit
+        } else {
+            let path = names.item_path(Some(target), Some(&interface), &d.module, "from");
+            functions.push(method);
+            Implementation::Function(path)
+        };
+        names.from_impls.insert((source, target), Some(implementation));
+    }
+    krate.decls.extend(functions);
+    Ok(())
 }

@@ -66,7 +66,7 @@ fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<Supertrait>> {
     }
 }
 
-fn members<'a>(
+pub(super) fn members<'a>(
     d: &Decl<'a>,
     owner: TypeId,
     interface: Option<&str>,
