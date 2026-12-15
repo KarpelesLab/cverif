@@ -561,3 +561,24 @@ fn concrete_future_signatures_must_agree_with_the_impl() {
         assert!(matches!(check(&changed), Status::Unsupported(_)), "{changed}");
     }
 }
+
+#[test]
+fn an_out_of_line_ready_poll_must_execute_the_actual_helper() {
+    let source = "use core::{future::{ready,Future}, pin::pin, task::{Context,Poll,Waker}};
+        #[no_mangle] pub fn f(x:u32)->u32 {
+            let mut cx = Context::from_waker(Waker::noop());
+            match pin!(ready(x)).poll(&mut cx) {Poll::Ready(v)=>v, _=>0}
+        }";
+    let prog = cverif::rust::parse_text("app.rs", source).unwrap();
+    let helper = "_RNvXs_NtNtCs77lLW6x7EPN_4core6future5readyINtB4_5ReadymENtNtB6_6future6Future4pollC3app";
+    let symbols = format!("00001000 T f\n00001008 t {helper}\n");
+    // push {r4,lr}; bl helper; pop {r4,pc}. The helper returns its
+    // input in r0, as permitted by the optimizer's private convention.
+    let check = |delta: u8| {
+        let bytes = [0x10, 0xb5, 0, 0xf0, 1, 0xf8, 0x10, 0xbd, delta, 0x30, 0x70, 0x47];
+        let image = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+        verify(&prog, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(0), Status::Proved);
+    assert!(matches!(check(1), Status::Mismatch(_)));
+}

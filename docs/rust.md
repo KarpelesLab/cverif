@@ -1124,7 +1124,8 @@ requirements.
   resumes at that await point and preserves the callback's state.
   A future stored in a local can be consumed by a later `.await` in the
   same async body. Local argument values are saved when it is built.
-  The verifier follows emitted v0 closure code in the caller and checks
+  The verifier follows the machine code for v0 closures and separately
+  emitted `core::future::Ready<T>::poll` helpers in the caller. It checks
   that completed async blocks and `ready` futures are never polled again.
   A directly pinned `poll_fn` calls its closure on every poll.
   [Separate constructors](#checking-an-async-constructor) need explicit

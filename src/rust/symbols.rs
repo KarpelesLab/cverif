@@ -281,6 +281,37 @@ impl<'s> V0<'s> {
         (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT)).then(|| local.to_owned())
     }
 
+    // A size-optimized build may share one copy of Ready<T>::poll
+    // between several async bodies. Both the owner and the trait refer
+    // back to core, followed by an optional instantiating crate.
+    fn ready_poll(mut self) -> Option<()> {
+        if !self.eat("NvX") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if self.namespace()? != "core::future::ready"
+            || !self.eat("I")
+            || self.namespace()? != "core::future::ready::Ready"
+        {
+            return None;
+        }
+        if !self.eat("u") {
+            self.argument_type()?;
+        }
+        if !self.eat("E") || self.namespace()? != super::future::custom::TRAIT || self.ident()? != "poll" {
+            return None;
+        }
+        if self.eat("C") {
+            if self.eat("s") {
+                self.number()?;
+            }
+            self.ident()?;
+        }
+        self.rest.is_empty().then_some(())
+    }
+
     fn function(mut self) -> Option<(String, Option<bool>)> {
         let generic = self.eat("I");
         if !self.eat("Nv") {
@@ -348,10 +379,17 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// A closure or async block can be emitted as a separate piece of
+/// A closure, async block or future helper can be emitted as a separate piece of
 /// machine code. This classification only permits executing its bytes.
 /// It never binds the symbol to a source function or assumes its ABI.
-pub(crate) fn closure(symbol: &str) -> bool {
+pub(crate) fn follow_code(symbol: &str) -> bool {
+    closure(symbol)
+        || symbol
+            .strip_prefix("_R")
+            .is_some_and(|s| V0::new(s).ready_poll().is_some())
+}
+
+fn closure(symbol: &str) -> bool {
     fn path(symbol: &str) -> Option<()> {
         let mut v = V0::new(symbol.strip_prefix("_R")?);
         let mut depth = 0;
@@ -485,6 +523,26 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_only_complete_ready_poll_paths() {
+        let base = "_RNvXs_NtNtCs77lLW6x7EPN_4core6future5readyINtB4_5ReadymENtNtB6_6future6Future4poll";
+        assert!(follow_code(base));
+        assert!(follow_code(&format!("{base}CskxrpofaJB94_8executor")));
+        assert!(follow_code(&base.replace("Readym", "Readyu")));
+        for bad in [
+            base.replace("4core", "4user"),
+            base.replace("5Ready", "5Other"),
+            base.replace("Readym", "Readymm"),
+            base.replace("B4_", "B6_"),
+            base.replace("6Future", "6Either"),
+            base.replace("4poll", "4push"),
+            format!("{base}C4app"),
+            format!("{base}C4demo.llvm"),
+        ] {
+            assert!(!follow_code(&bad), "{bad}");
+        }
+    }
 
     #[test]
     fn recognize_only_complete_closure_symbols() {
