@@ -636,7 +636,19 @@ pub(super) fn ct_event(
     // behind a parameter of this function is a store of its own there, after which all of
     // memory is secret (see `ct::Checker::secret_store_to`).  It stored them through those
     // arguments itself, as far as its own callers are concerned.
-    let behind = spec.dirty_params(name);
+    let mut behind = spec.dirty_params(name);
+    // Exclude only the stores whose own paths rule out this argument.
+    // Other parameters (including aliases), fixed stores and a dirty
+    // world still have their usual effects.
+    if let Some(guarded) = spec.nonnull_stores.get(name) {
+        behind.retain(|&i| {
+            let null = vals
+                .get(i)
+                .zip(ev.args.get(i))
+                .is_some_and(|(&v, &(a, _))| v == a && ctx.tm.width(v) == 32 && ctx.tm.as_const(v) == Some(0));
+            !null || !guarded.contains(&i)
+        });
+    }
     // (The words the callee writes on every path that returns: written by this function, as
     // far as its own callers are concerned, see `ct::Checker::wrote_callee`.)
     if body.is_some() {
@@ -1070,6 +1082,7 @@ pub(super) struct StoreCheckpoint {
     dirty: bool,
     fixed: BTreeSet<u32>,
     params: BTreeSet<usize>,
+    nonnull: BTreeSet<usize>,
     extents: BTreeMap<usize, Option<u64>>,
     masks: BTreeMap<usize, Option<crate::ct::StoreMask>>,
 }
@@ -1080,6 +1093,7 @@ impl StoreCheckpoint {
             dirty: c.dirty,
             fixed: c.fixed_stores.clone(),
             params: c.dirty_params.clone(),
+            nonnull: c.nonnull_stores.clone(),
             extents: c.dirty_extents.clone(),
             masks: c.store_masks.clone(),
         }
@@ -1089,6 +1103,7 @@ impl StoreCheckpoint {
         c.dirty = self.dirty;
         c.fixed_stores = self.fixed;
         c.dirty_params = self.params;
+        c.nonnull_stores = self.nonnull;
         c.dirty_extents = self.extents;
         c.store_masks = self.masks;
     }
@@ -1114,6 +1129,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         dirty: c.dirty,
         fixed_stores: c.fixed_stores.clone(),
         dirty_params: c.dirty_params.iter().copied().collect(),
+        nonnull_stores: c.nonnull_stores.clone(),
         dirty_extents: c.dirty_extents.iter().map(|(&i, &w)| (i, w)).collect(),
         store_masks: c.store_masks.clone(),
         written: (c.written_words.iter())
@@ -1909,6 +1925,7 @@ fn ct_pass(
     let mut dirty: HashSet<String> = HashSet::new();
     let mut fixed: HashMap<String, BTreeSet<u32>> = HashMap::new();
     let mut dparams: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    let mut nonnull: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut dext: HashMap<String, BTreeMap<usize, Option<crate::ct::StoreMask>>> = HashMap::new();
     let mut wr: HashMap<String, crate::ct::Writes> = HashMap::new();
     // (What the restart below starts from: the results of the first run, the words found.)
@@ -2008,6 +2025,7 @@ fn ct_pass(
         // (And where behind them: a caller that took fewer words is checked again too.)
         let mut more_fixed = fixed.clone();
         let mut more_params = dparams.clone();
+        let mut more_nonnull = nonnull.clone();
         let mut more_ext = dext.clone();
         for o in outs.iter() {
             // The same for the union of static words across paths and copies.
@@ -2024,17 +2042,19 @@ fn ct_pass(
                 }
             }
             if let Some(c) = o.report.constant_time.as_ref().filter(|c| !c.dirty_params.is_empty()) {
-                (more_params.entry(base(&o.report.name).to_string()).or_default())
-                    .extend(c.dirty_params.iter().copied());
-                let e = more_ext.entry(base(&o.report.name).to_string()).or_default();
+                let n = base(&o.report.name);
+                let params = more_params.entry(n.to_string()).or_default();
+                let guarded = more_nonnull.entry(n.to_string()).or_default();
+                let e = more_ext.entry(n.to_string()).or_default();
                 for &i in &c.dirty_params {
+                    crate::ct::join_store_param(params, guarded, i, c.nonnull_stores.contains(&i));
                     let w = c.store_masks.get(&i).copied().flatten();
                     crate::ct::join_mask(e, i, w);
                 }
             }
         }
         let changed: HashSet<String> = (more_params.iter())
-            .filter(|(n, p)| dparams.get(*n) != Some(*p))
+            .filter(|(n, p)| dparams.get(*n) != Some(*p) || more_nonnull.get(*n) != nonnull.get(*n))
             .map(|(n, _)| n.clone())
             .chain(
                 more_fixed
@@ -2159,6 +2179,7 @@ fn ct_pass(
             more = HashSet::new();
             more_fixed = HashMap::new();
             more_params = HashMap::new();
+            more_nonnull = HashMap::new();
             more_ext = HashMap::new();
             more_ret = HashSet::new();
             slot_returns.clear();
@@ -2227,6 +2248,7 @@ fn ct_pass(
         dirty = more;
         fixed = more_fixed;
         dparams = more_params;
+        nonnull = more_nonnull;
         dext = more_ext;
         secret_ret = more_ret;
         wr = if restarted && rounds == 1 {
@@ -2257,6 +2279,7 @@ fn ct_pass(
             .with_secret_ret(&secret_ret);
         next.slot_returns = slot_returns;
         next.written.clone_from(&wr);
+        next.nonnull_stores.clone_from(&nonnull);
         next.fixed_stores.clone_from(&fixed);
         cur = std::sync::Arc::new(next);
         let with = Options {
@@ -2399,17 +2422,31 @@ mod tests {
             .unwrap();
         let data = ctx.tm.add_const(p, 40);
         let count = ctx.tm.add_const(p, 36);
+        let zero = ctx.tm.konst(32, 0);
+        let ne = ctx.tm.ne(p, zero);
+        ctx.pc.push(ne);
         c.stored(&mut ctx, data, key);
+        assert!(c.nonnull_stores.contains(&0));
+        ctx.pc.pop();
         let before = StoreCheckpoint::save(&c);
         c.begin_step_from(&mut ctx, &[], None, &Default::default());
         c.stored(&mut ctx, count, key);
         assert_eq!(c.store_masks[&0], Some(0x600));
+        assert!(c.nonnull_stores.is_empty());
         c.end_steps(&mut ctx);
         before.restore(&mut c);
         assert_eq!(c.store_masks[&0], Some(0x400));
         assert_eq!(c.dirty_extents[&0], Some(0x400));
+        assert!(c.nonnull_stores.contains(&0));
         // A write to the same counter from an actual path must survive.
+        // Checking p + 36 says nothing about p itself. A guarded
+        // store seen again afterwards cannot restore the guard.
+        ctx.pc.push(ctx.tm.ne(count, zero));
         c.stored(&mut ctx, count, key);
         assert_eq!(c.store_masks[&0], Some(0x600));
+        assert!(c.nonnull_stores.is_empty());
+        ctx.pc.push(ne);
+        c.stored(&mut ctx, data, key);
+        assert!(c.nonnull_stores.is_empty());
     }
 }

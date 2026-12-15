@@ -489,6 +489,9 @@ pub struct Spec {
     /// Pointer parameters behind which a function may store secrets
     /// (by position, see [`Checker::dirty_params`]).
     dirty_params: HashMap<String, BTreeSet<usize>>,
+    /// The subset for which every possible secret store requires a
+    /// nonnull argument (see `Checker::nonnull_stores`).
+    pub(crate) nonnull_stores: HashMap<String, BTreeSet<usize>>,
     /// Where behind those parameters they may store them (see [`Checker::dirty_extents`]): by
     /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
     /// where no bound is known.  A parameter of `dirty_params` missing here has none.
@@ -1154,6 +1157,7 @@ impl Spec {
             dirty: HashSet::new(),
             fixed_stores: HashMap::new(),
             dirty_params: HashMap::new(),
+            nonnull_stores: HashMap::new(),
             dirty_extents: HashMap::new(),
             written: HashMap::new(),
             facts: HashMap::new(),
@@ -1478,6 +1482,8 @@ impl Spec {
             dirty: false,
             fixed_stores: BTreeSet::new(),
             dirty_params: BTreeSet::new(),
+            nonnull_stores: BTreeSet::new(),
+            pointer_inputs: BTreeMap::new(),
             dirty_extents: BTreeMap::new(),
             store_masks: BTreeMap::new(),
             written: Vec::new(),
@@ -1598,6 +1604,9 @@ impl Spec {
             }
             // What is declared public behind a pointer parameter (see `Checker::public_at`).
             if prog.is_ptr(ty) {
+                if w == [a] && ctx.tm.width(a) == 32 && matches!(ctx.tm.node(a), Node::Sym(_)) {
+                    c.pointer_inputs.insert(i, a);
+                }
                 for &l in &leaves {
                     c.ptr_params.insert(l, i);
                 }
@@ -1688,6 +1697,18 @@ pub(crate) fn join_mask<M: Copy + Default + std::ops::BitOr<Output = M>>(
         (Some(a), Some(b)) => Some(a | b),
         _ => None,
     };
+}
+
+/// Join possible secret stores across paths, copies and checks of a
+/// helper. One store that can occur with a null argument permanently
+/// removes the guard for that parameter, even if the mask is unchanged.
+pub(crate) fn join_store_param(params: &mut BTreeSet<usize>, guarded: &mut BTreeSet<usize>, i: usize, nonnull: bool) {
+    let first = params.insert(i);
+    if !nonnull {
+        guarded.remove(&i);
+    } else if first {
+        guarded.insert(i);
+    }
 }
 
 /// Add all aligned words meeting [lo, hi). Reject wrapping ranges and
@@ -2026,6 +2047,12 @@ pub struct Checker {
     /// Pointer parameters behind which the function may store secrets
     /// (see [`Checker::secret_store_to`]).
     pub dirty_params: BTreeSet<usize>,
+    /// Only parameters for which the path of *every* possible secret
+    /// store shows the original argument was nonnull. Independent of
+    /// whether a nonnull argument guarantees a write (`written_words`).
+    pub(crate) nonnull_stores: BTreeSet<usize>,
+    /// Unmodified pointer parameters carried in a single ABI word.
+    pointer_inputs: BTreeMap<usize, T>,
     /// For each parameter of `dirty_params`, where behind it the function stores values that
     /// depend on the secrets: a mask of the 4-byte words from the address the parameter
     /// holds on (bit `j`: bytes `4j` to `4j + 3`, offsets below [`EXTENT_BYTES`]), or `None`
@@ -4336,7 +4363,16 @@ impl Checker {
         match self.dest_kind(ctx, addr) {
             Dest::Frame | Dest::Secret(None) => {}
             Dest::Secret(Some(p)) | Dest::Param(p) => {
-                self.dirty_params.insert(p);
+                // An optional output may be absent (#74). Use only a
+                // test of the entry argument on this path. Testing the
+                // store address (e.g. p + 4) would not suffice. A single
+                // unguarded store cancels the fact for this parameter.
+                let guarded = self.pointer_inputs.get(&p).is_some_and(|&arg| {
+                    let zero = ctx.tm.konst(32, 0);
+                    let ne = ctx.tm.ne(arg, zero);
+                    ctx.pc.contains(&ne)
+                });
+                join_store_param(&mut self.dirty_params, &mut self.nonnull_stores, p, guarded);
                 let w = size.and_then(|n| self.param_extent(ctx, p, addr, n));
                 join_mask(&mut self.store_masks, p, w);
                 join_extent(&mut self.dirty_extents, p, w.and_then(|m| u64::try_from(m).ok()));
@@ -5223,6 +5259,7 @@ pub struct Outcome {
     pub fixed_stores: BTreeSet<u32>,
     /// Pointer parameters behind which it may store secrets (see [`Checker::dirty_params`]).
     pub dirty_params: Vec<usize>,
+    pub(crate) nonnull_stores: BTreeSet<usize>,
     /// Where behind each of them (see [`Checker::dirty_extents`]).
     pub dirty_extents: Vec<(usize, Option<u64>)>,
     pub(crate) store_masks: BTreeMap<usize, Option<StoreMask>>,

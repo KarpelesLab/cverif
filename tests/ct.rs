@@ -1676,6 +1676,38 @@ fn extent_clang() {
     extent(CLANG);
 }
 
+/// A nullable output only carries a secret when its callee can write it.
+/// Keep reporting other stores and callers that can pass a real output.
+#[test]
+fn optional_secret_output() {
+    let src = root().join("tests/corpus/ct_optional_output.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile_with(&src, "cortex-m33", "-Os", &[]).unwrap();
+        let mut opts = options();
+        for entry in ["discard", "keep", "second"] {
+            opts.ct.funcs.push((entry.into(), vec!["0".into()]));
+        }
+        let r = check_source(&obj, &src, "cortex-m33", &[], &[], opts);
+        for name in ["convert", "split", "discard"] {
+            let f = func(&r, name);
+            assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+            assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+        }
+        for name in ["keep", "second"] {
+            let f = func(&r, name);
+            assert!(
+                matches!(&f.status, Status::CtViolation(s) if s.contains("observe may read secrets")),
+                "{} {name} {:?}",
+                cc.name,
+                f.status
+            );
+        }
+    }
+}
+
 /// The source leaves freestanding calls opaque. A checked copy contract
 /// nevertheless bounds the change to the bytes covered by the call (#74).
 #[test]
