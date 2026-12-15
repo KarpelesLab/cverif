@@ -372,7 +372,7 @@ impl<'a> Parser<'_, 'a> {
         let parsed = if call.block {
             self.value_block(body, depth + 1)
         } else {
-            self.parse_expr(&mut body, 1, depth + 1)
+            self.tail_value(&mut body, depth + 1)
         };
         self.restore_block_items(caller_items);
         let mut exit = std::mem::replace(&mut self.control.closure, outer_exit).unwrap();

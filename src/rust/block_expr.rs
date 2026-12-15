@@ -180,7 +180,7 @@ impl<'a> Parser<'_, 'a> {
         } else if body.t.is_empty() {
             unit(loc)
         } else {
-            let value = self.parse_expr(&mut body, 1, depth + 1)?;
+            let value = self.tail_value(&mut body, depth + 1)?;
             body.done()?;
             value
         };

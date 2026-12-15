@@ -1561,6 +1561,8 @@ requirements.
   wrapper never reaches.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
+  An assignment can be the final expression of a block or closure.
+  For example, `|n| total += n` updates `total` and returns `()`.
   Passing a named `move` closure by value to an iterator or `Option`
   method copies its current scalar state.
   Parameters can copy a borrowed scalar with a pattern such as `|&v|`

@@ -496,9 +496,15 @@ impl<'a> Parser<'_, 'a> {
             }
             return Ok(kind);
         }
-        if c.eat("unsafe") || c.peek() == "{" {
-            let group = c.group("{")?;
-            return Ok(self.block(group, tail && c.t.is_empty(), depth + 1)?.kind);
+        if matches!(c.peek(), "unsafe" | "{") {
+            let mut after = *c;
+            after.eat("unsafe");
+            let group = after.group("{")?;
+            // A postfix method or ? applies to the block's value.
+            if !matches!(after.peek(), "." | "?") {
+                *c = after;
+                return Ok(self.block(group, tail && c.t.is_empty(), depth + 1)?.kind);
+            }
         }
         // Only a final expression without a semicolon returns from the function.
         let saved = *c;
@@ -509,99 +515,8 @@ impl<'a> Parser<'_, 'a> {
         } else {
             self.expression(c, 1, 0, false, tail.then_some(self.ret))?
         };
-        if matches!(
-            c.peek(),
-            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "|=" | "&=" | "<<=" | ">>="
-        ) {
-            let EK::Load(mut lv) = left.kind else {
-                return Err("unsupported assignment target".into());
-            };
-            let op = c.next()?;
-            if op == "=" && lv.ty == expr::INFER_ARRAY {
-                let rhs = self.parse_expr(c, 1, 0)?;
-                if !c.t.is_empty() {
-                    c.expect(";")?;
-                }
-                let store = expr::expr(lv.loc, expr::INFER_ARRAY, EK::Assign(lv, Box::new(rhs)));
-                return Ok(SK::Expr(store));
-            }
-            let shift = matches!(op, "<<=" | ">>=");
-            let rhs = if shift || infer::untyped(lv.ty) {
-                self.parse_expr(c, 1, 0)?
-            } else {
-                self.value(c, Some(lv.ty))?
-            };
-            if !shift && infer::untyped(lv.ty) && !infer::untyped(rhs.ty) {
-                self.constrain(&mut lv, rhs.ty)?;
-            }
-            let ty = lv.ty;
-            if !c.t.is_empty() {
-                c.expect(";")?;
-            }
-            if self.names.types.variant_count.contains_key(&ty) && !matches!(lv.kind, EK::Local(_)) {
-                if op != "=" {
-                    return Err("compound assignment to a Rust enum".into());
-                }
-                return self.variant_store(*lv, rhs);
-            }
-            // Ordinary assignment and built-in compound assignment evaluate
-            // the right operand before forming or reading the destination.
-            // A call in the destination index may itself change the RHS.
-            let rhs = if shift && rhs.ty == super::expr::INFER {
-                self.resolve(rhs, INT)?
-            } else {
-                rhs
-            };
-            let wide_place = op != "=" && self.names.types.is_wide(ty) && matches!(lv.kind, EK::Deref(_));
-            // Drop elaboration saves a replacement value before destroying
-            // the destination. Keep its ownership transfer visible there.
-            let guard = op == "=" && drops::needs_drop(self.prog, &self.names, ty);
-            let (mut before, rhs) = if !guard && (wide_place || self.effects(&rhs) || self.effects(&lv)) {
-                let (save, read) = self.save("<rhs>", rhs);
-                (Some(save), read)
-            } else {
-                (None, rhs)
-            };
-            let kind = if op == "=" {
-                EK::Assign(lv, Box::new(rhs))
-            } else if self.names.types.is_wide(ty) {
-                // A scalar compound assignment asks the executor to load
-                // EK::Prev as a single term. A 128-bit value needs both
-                // limbs. Snapshot a computed address once, after the RHS.
-                match &mut lv.kind {
-                    EK::Local(_) => {}
-                    EK::Deref(ptr) => {
-                        let (save, read) = self.save("<wide destination>", *ptr.clone());
-                        before = Some(block_expr::sequence(before.unwrap(), save));
-                        **ptr = read;
-                    }
-                    _ => return Err("unsupported 128-bit assignment target".into()),
-                }
-                let prev = expr::expr(lv.loc, ty, EK::Load(lv.clone()));
-                let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
-                EK::Assign(lv, Box::new(value))
-            } else {
-                let prev = Expr {
-                    kind: EK::Prev,
-                    loc: lv.loc,
-                    ty: lv.ty,
-                };
-                let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
-                EK::AssignOp(lv, Box::new(value), false)
-            };
-            let loc = saved.loc();
-            let store = SK::Expr(Expr { kind, loc, ty });
-            return Ok(if let Some(save) = before {
-                SK::Block(vec![
-                    Stmt {
-                        loc,
-                        kind: SK::Expr(save),
-                    },
-                    Stmt { loc, kind: store },
-                ])
-            } else {
-                store
-            });
+        if Self::assignment_op(c) {
+            return self.assignment(c, left, saved.loc());
         }
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));
@@ -615,5 +530,115 @@ impl<'a> Parser<'_, 'a> {
         }
         let ty = left.ty;
         Ok(SK::Expr(self.resolve(left, ty)?))
+    }
+
+    fn assignment_op(c: &Cursor<'_>) -> bool {
+        matches!(
+            c.peek(),
+            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "|=" | "&=" | "<<=" | ">>="
+        )
+    }
+
+    /// In a closure or value block a final assignment has type ().
+    /// Lower it just as in a statement, then discard the stored value.
+    pub(super) fn tail_value(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = c.loc();
+        let left = self.parse_expr(c, 1, depth)?;
+        if !Self::assignment_op(c) {
+            return Ok(left);
+        }
+        let kind = self.assignment(c, left, loc)?;
+        Self::capture_prefix(vec![Stmt { loc, kind }], expr::expr(loc, VOID, EK::Const(0)))
+    }
+
+    fn assignment(&mut self, c: &mut Cursor<'a>, left: Expr, loc: Loc) -> Result<SK> {
+        let EK::Load(mut lv) = left.kind else {
+            return Err("unsupported assignment target".into());
+        };
+        let op = c.next()?;
+        if op == "=" && lv.ty == expr::INFER_ARRAY {
+            let rhs = self.parse_expr(c, 1, 0)?;
+            if !c.t.is_empty() {
+                c.expect(";")?;
+            }
+            let store = expr::expr(lv.loc, expr::INFER_ARRAY, EK::Assign(lv, Box::new(rhs)));
+            return Ok(SK::Expr(store));
+        }
+        let shift = matches!(op, "<<=" | ">>=");
+        let rhs = if shift || infer::untyped(lv.ty) {
+            self.parse_expr(c, 1, 0)?
+        } else {
+            self.value(c, Some(lv.ty))?
+        };
+        if !shift && infer::untyped(lv.ty) && !infer::untyped(rhs.ty) {
+            self.constrain(&mut lv, rhs.ty)?;
+        }
+        let ty = lv.ty;
+        if !c.t.is_empty() {
+            c.expect(";")?;
+        }
+        if self.names.types.variant_count.contains_key(&ty) && !matches!(lv.kind, EK::Local(_)) {
+            if op != "=" {
+                return Err("compound assignment to a Rust enum".into());
+            }
+            return self.variant_store(*lv, rhs);
+        }
+        // Ordinary assignment and built-in compound assignment evaluate
+        // the right operand before forming or reading the destination.
+        // A call in the destination index may itself change the RHS.
+        let rhs = if shift && rhs.ty == super::expr::INFER {
+            self.resolve(rhs, INT)?
+        } else {
+            rhs
+        };
+        let wide_place = op != "=" && self.names.types.is_wide(ty) && matches!(lv.kind, EK::Deref(_));
+        // Drop elaboration saves a replacement value before destroying
+        // the destination. Keep its ownership transfer visible there.
+        let guard = op == "=" && drops::needs_drop(self.prog, &self.names, ty);
+        let (mut before, rhs) = if !guard && (wide_place || self.effects(&rhs) || self.effects(&lv)) {
+            let (save, read) = self.save("<rhs>", rhs);
+            (Some(save), read)
+        } else {
+            (None, rhs)
+        };
+        let kind = if op == "=" {
+            EK::Assign(lv, Box::new(rhs))
+        } else if self.names.types.is_wide(ty) {
+            // A scalar compound assignment asks the executor to load
+            // EK::Prev as a single term. A 128-bit value needs both
+            // limbs. Snapshot a computed address once, after the RHS.
+            match &mut lv.kind {
+                EK::Local(_) => {}
+                EK::Deref(ptr) => {
+                    let (save, read) = self.save("<wide destination>", *ptr.clone());
+                    before = Some(block_expr::sequence(before.unwrap(), save));
+                    **ptr = read;
+                }
+                _ => return Err("unsupported 128-bit assignment target".into()),
+            }
+            let prev = expr::expr(lv.loc, ty, EK::Load(lv.clone()));
+            let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
+            EK::Assign(lv, Box::new(value))
+        } else {
+            let prev = Expr {
+                kind: EK::Prev,
+                loc: lv.loc,
+                ty: lv.ty,
+            };
+            let value = self.binary(&op[..op.len() - 1], prev, rhs)?;
+            EK::AssignOp(lv, Box::new(value), false)
+        };
+        let store = SK::Expr(Expr { kind, loc, ty });
+        Ok(if let Some(save) = before {
+            SK::Block(vec![
+                Stmt {
+                    loc,
+                    kind: SK::Expr(save),
+                },
+                Stmt { loc, kind: store },
+            ])
+        } else {
+            store
+        })
     }
 }

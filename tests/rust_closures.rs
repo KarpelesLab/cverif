@@ -60,6 +60,23 @@ fn expression_block_effects_are_conditional() {
 }
 
 #[test]
+fn assignments_are_unit_values_and_blocks_can_be_receivers() {
+    for body in [
+        "let mut f = || x ^= 9; f(); x ^ 9",
+        "let n = x ^ 9; let mut f = |y:u32| { x = y }; f(n); x ^ 9",
+        "let _ = { x ^= 9 }; x ^ 9",
+        "{ x ^= 9; Some(x) }.unwrap_or(0) ^ 9",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+        assert!(
+            matches!(check(&body.replacen('9', "8", 1)), Status::Mismatch(_)),
+            "{body}"
+        );
+    }
+    assert!(matches!(check("let mut f = || x = 5; f()"), Status::Unsupported(_)));
+}
+
+#[test]
 fn reference_patterns_copy_the_pointed_to_value() {
     let body = "let read = |&v| v; read(&x)";
     assert_eq!(check(body), Status::Proved);
