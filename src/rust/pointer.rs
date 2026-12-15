@@ -245,7 +245,7 @@ impl<'a> Parser<'_, 'a> {
 
     fn layout_value(&self, loc: Loc, ty: TypeId, align: bool) -> Result<Expr> {
         self.names.types.require_layout(ty)?;
-        if memory::slice_elem(self.prog, ty).is_some() || types::is_tuple(self.prog, ty) {
+        if types::private_layout(self.prog, ty) {
             return Err("unspecified Rust aggregate layout".into());
         }
         let n = if ty == VOID {

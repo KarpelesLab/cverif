@@ -65,6 +65,9 @@ impl Types {
     }
 
     pub fn require_borrow(&self, prog: &Program, ty: TypeId) -> Result<()> {
+        if private_layout(prog, ty) {
+            return Err("unspecified Rust aggregate layout".into());
+        }
         if prog.rust_layouts.contains_key(&ty) {
             Ok(())
         } else {
@@ -143,6 +146,16 @@ const TUPLE: &str = "<Rust tuple>";
 
 pub(super) fn is_tuple(prog: &Program, ty: TypeId) -> bool {
     matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(TUPLE))
+}
+
+// A generic T may name a logical aggregate using a private record.
+// Passing the value through a modeled ABI does not establish the record's
+// field offsets, size or alignment in Rust memory.
+pub(super) fn private_layout(prog: &Program, ty: TypeId) -> bool {
+    is_tuple(prog, ty)
+        || memory::slice_elem(prog, ty).is_some()
+        || prog.rust_results.contains_key(&ty)
+        || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty)
 }
 
 // This is the logical field order. Only the layouts accepted by

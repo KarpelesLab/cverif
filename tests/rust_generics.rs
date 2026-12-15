@@ -207,6 +207,54 @@ fn compound_arguments_survive_nested_calls_and_reject_unknown_mutability() {
 }
 
 #[test]
+fn nested_type_argument_can_supply_the_only_record_layout() {
+    let src = r#"
+        #[repr(C)] struct Buffer<T,const N:usize>([T;N]);
+        fn bytes<T>()->usize { core::mem::size_of::<T>() }
+        #[no_mangle] pub extern "C" fn f()->usize { bytes::<Buffer<u16,4>>() }
+    "#;
+    let code = &[8, 0x20, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert_eq!(check(&src.replace(">>", "> >"), code), Status::Proved);
+    assert!(matches!(check(&src.replace("u16", "u32"), code), Status::Mismatch(_)));
+    assert!(matches!(
+        check(&src.replace("4>>", "N>>"), code),
+        Status::Unsupported(_)
+    ));
+    assert!(matches!(
+        check(&src.replace("#[repr(C)]", ""), code),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn generic_specialization_does_not_expose_private_record_layouts() {
+    for ty in ["Option<u32>", "Result<u32,u32>", "(usize,u32)"] {
+        let src = format!(
+            r#"
+            fn bytes<T>()->usize {{ core::mem::size_of::<T>() }}
+            #[no_mangle] pub fn f()->usize {{ bytes::<{ty}>() }}
+        "#
+        );
+        assert!(
+            matches!(check(&src, &[8, 0x20, 0x70, 0x47]), Status::Unsupported(_)),
+            "{ty}"
+        );
+        let src = format!(
+            r#"
+            fn read<T:Copy>(x:&T)->T {{ *x }}
+            #[no_mangle] pub fn f(x:{ty})->{ty} {{ read(&x) }}
+        "#
+        );
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
 fn lifetimes_alone_do_not_require_instantiation() {
     let src = r#"
         pub fn read<'a, 'b>(x:&'a u32, y:&'b u32)->u32 where 'a: 'b { *x ^ *y }

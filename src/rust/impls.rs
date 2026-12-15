@@ -173,7 +173,11 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
                 let Some(&(decl, head, ref params)) = records.get(&base) else {
                     continue;
                 };
-                let Ok(args) = arguments(&mut Cursor::new(&src.t[i..], src.file), false) else {
+                // A type argument such as bytes::<Buffer<u16, 4>>() can
+                // be the only concrete mention of Buffer in the crate.
+                // Discover its layout even when both angles share a token.
+                let parse = |outer| arguments(&mut Cursor::new(&src.t[i..], src.file), outer);
+                let Ok(args) = parse(false).or_else(|_| parse(true)) else {
                     continue;
                 };
                 if args.len() != params.len() || !seen.insert((&d.module, base.clone(), args.clone())) {
