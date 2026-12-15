@@ -1021,12 +1021,12 @@ enum Abi {
     TrackCaller,
 }
 
-fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>, opts: &Options) -> Result<()> {
-    let mut layouts = opts
-        .layouts
-        .iter()
-        .filter(|(path, _)| path.ends_with(future::SUFFIX))
-        .collect::<std::collections::BTreeMap<_, _>>();
+fn functions<'a>(
+    prog: &mut Program,
+    externs: &mut Externs,
+    krate: &mut Crate<'a>,
+    layouts: &mut std::collections::BTreeMap<&String, &layout::Layout>,
+) -> Result<()> {
     for Decl {
         bindings,
         trait_default,
@@ -1125,7 +1125,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                 let path = modules::join(module, name);
                 let full = format!("{}::{}{}", krate.name, path, future::SUFFIX);
                 if let Some(layout) = layouts.remove(&full) {
-                    constructor = Some(function.constructor(prog, &mut f, layout, &full)?);
+                    constructor = Some(future::constructor(&function.params, prog, &mut f, layout, &full)?);
                 }
                 if krate
                     .async_fns
@@ -1135,22 +1135,15 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                     return Err(format!("ambiguous Rust async function '{name}'"));
                 }
             }
-            if constructor.is_none() {
-                f.unsupported = Some("Rust: private async constructor ABI".into());
-            }
-            f.body = Some(Body::default());
-            let id = if export.symbol.is_some() {
-                externs.function(prog, f)?
-            } else {
-                let id = prog.funcs.len() as u32;
-                prog.funcs.push(f);
-                id
-            };
-            register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), vec![]);
-            if let Some(tree) = constructor {
-                let cfg = lower::lower(prog, id, &tree).map_err(|e| e.msg)?;
-                prog.funcs[id as usize].body = Some(cfg);
-            }
+            register_constructor(
+                prog,
+                externs,
+                f,
+                abi,
+                export.symbol.is_some(),
+                owner.is_some(),
+                constructor,
+            )?;
             prog.unread_names.extend(
                 body.t
                     .iter()
@@ -1214,10 +1207,33 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             body: Some(body),
         });
     }
-    if let Some((name, _)) = layouts.first_key_value() {
-        return Err(format!(
-            "Rust layout '{name}' needs a supported async function in this crate"
-        ));
+    Ok(())
+}
+
+fn register_constructor(
+    prog: &mut Program,
+    externs: &mut Externs,
+    mut f: Func,
+    abi: Abi,
+    exported: bool,
+    method: bool,
+    constructor: Option<Stmt>,
+) -> Result<()> {
+    if constructor.is_none() {
+        f.unsupported = Some("Rust: private async constructor ABI".into());
+    }
+    f.body = Some(Body::default());
+    let id = if exported {
+        externs.function(prog, f)?
+    } else {
+        let id = prog.funcs.len() as u32;
+        prog.funcs.push(f);
+        id
+    };
+    register_function(prog, id, abi, !exported, method, vec![]);
+    if let Some(tree) = constructor {
+        let cfg = lower::lower(prog, id, &tree).map_err(|e| e.msg)?;
+        prog.funcs[id as usize].body = Some(cfg);
     }
     Ok(())
 }
@@ -1446,7 +1462,12 @@ pub(crate) fn parse_unit(
         }
     }
     future::custom::collect(prog, &mut krate, &incomplete)?;
-    functions(prog, externs, &mut krate, opts)?;
+    let mut layouts = opts
+        .layouts
+        .iter()
+        .filter(|(path, _)| path.ends_with(future::SUFFIX))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    functions(prog, externs, &mut krate, &mut layouts)?;
     if krate.async_fns.keys().any(|path| krate.templates.contains(path)) {
         return Err("ambiguous generic Rust async function".into());
     }
@@ -1575,6 +1596,22 @@ pub(crate) fn parse_unit(
                 );
             }
         }
+    }
+    // Generic constructors become known as the callers are lowered.
+    // A supplied layout must match an exact source instance.
+    for (symbol, (loc, params)) in instances.constructors {
+        let full = format!("{symbol}{}", future::SUFFIX);
+        let mut f = declaration(symbol.into(), loc);
+        let tree = layouts
+            .remove(&full)
+            .map(|layout| future::constructor(&params, prog, &mut f, layout, &full))
+            .transpose()?;
+        register_constructor(prog, externs, f, Abi::Native, false, false, tree)?;
+    }
+    if let Some((name, _)) = layouts.first_key_value() {
+        return Err(format!(
+            "Rust layout '{name}' needs a supported async function in this crate"
+        ));
     }
     if opts.cargo {
         krate.names.current_impl = None;

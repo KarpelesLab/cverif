@@ -44,6 +44,7 @@ struct Instance {
 
 #[derive(Default)]
 pub(super) struct Instances {
+    pub constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
     known: HashMap<String, u32>,
     pending: Vec<Instance>,
 }
@@ -651,9 +652,13 @@ impl<'a> Calls<'_, 'a> {
         (ty.t.len() == 1).then(|| ty.peek())
     }
 
-    fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
+    pub fn instance_name(&self, path: &str, args: &[Argument]) -> String {
         let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
-        let name = format!("{}::{path}::<{display}>", self.krate);
+        format!("{}::{path}::<{display}>", self.krate)
+    }
+
+    fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
+        let name = self.instance_name(path, &args);
         if let Some(&id) = self.instances.known.get(&name) {
             return Ok(id);
         }

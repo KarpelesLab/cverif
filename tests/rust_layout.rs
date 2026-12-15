@@ -299,3 +299,74 @@ fn exported_poll_needs_the_owner_layout_and_an_exact_standard_trait() {
         assert!(check(&opts, &code, &sym.replace(from, to)).is_empty(), "{from}");
     }
 }
+
+#[test]
+fn generic_async_layouts_match_only_instances_reached_from_source() {
+    let src = "use core::{future::Future, pin::pin, task::{Context,Poll}};
+        async fn load<T,const FIRST:bool>(x:T, y:T) -> T { if FIRST {x} else {y} }
+        #[no_mangle] fn call8(x:u8, y:u8, cx:&mut Context<'_>) -> u8 {
+            match pin!(load::<_,false>(x,y)).poll(cx) {Poll::Ready(v)=>v, _=>0}
+        }
+        #[no_mangle] fn call32(x:u32, y:u32, cx:&mut Context<'_>) -> u32 {
+            match pin!(load::<_,true>(x,y)).poll(cx) {Poll::Ready(v)=>v, _=>0}
+        }";
+    let byte = "app::load::<u8,false>::<future> size=3 align=1 x@1 y@2 <state>@0";
+    let word = "app::load::<u32,true>::<future> size=12 align=4 x@0 y@4 <state>@8";
+    // uxtb r0,r0 ; lsls r0,#8 ; lsls r1,#16 ; orrs r0,r1 ; bx lr
+    // str r1,[r0] ; str r2,[r0,#4] ; movs r3,#0 ; strb r3,[r0,#8] ; bx lr
+    let constructors = [
+        0xc0, 0xb2, 0, 2, 9, 4, 8, 0x43, 0x70, 0x47, 1, 0x60, 0x42, 0x60, 0, 0x23, 3, 0x72, 0x70, 0x47,
+    ];
+    let syms = "00001000 T _RINvC3app4loadhKb0_EB2_\n0000100a T _RINvC3app4loadmKb1_EB2_\n";
+    let check = |opts: &SourceOptions, code: &[u8], syms: &str| {
+        let p = parse_text("app.rs", src, opts).unwrap();
+        let i = Image::from_raw(code, 0x1000, syms).unwrap();
+        verify(&p, &i, &Options::default()).funcs
+    };
+    let mut opts = options(byte);
+    let partial = check(&opts, &constructors, syms);
+    assert_eq!(partial.len(), 2);
+    for f in partial {
+        if f.name.ends_with("::<u8,false>") {
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+            assert!(f.assumes.iter().any(|a| a.contains(byte)));
+        } else {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+    }
+    opts.rust.add_layout(word).unwrap();
+    let complete = check(&opts, &constructors, syms);
+    assert_eq!(complete.len(), 2);
+    for f in complete {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert_eq!(
+            f.name.ends_with("::<u32,true>"),
+            f.assumes.iter().any(|a| a.contains(word))
+        );
+    }
+    let swapped = options(&word.replace("x@0 y@4", "x@4 y@0"));
+    assert!(
+        check(&swapped, &constructors, syms)
+            .iter()
+            .any(|f| matches!(f.status, Status::Mismatch(_)))
+    );
+    let mut wrong = constructors;
+    wrong[2] = 0x40;
+    wrong[14] = 1;
+    assert!(
+        check(&opts, &wrong, syms)
+            .iter()
+            .all(|f| matches!(f.status, Status::Mismatch(_)))
+    );
+    for (from, to) in [("Kb1_", "Kb0_"), ("loadh", "loadt"), ("loadm", "loadj")] {
+        assert_eq!(check(&opts, &constructors, &syms.replace(from, to)).len(), 1);
+    }
+    for bad in [
+        word.replace("true", "false"),
+        word.replace("u32", "usize"),
+        word.replace("::<u32,true>", ""),
+    ] {
+        assert!(parse_text("app.rs", src, &options(&bad)).is_err(), "{bad}");
+    }
+    assert!(parse_text("app.rs", &src.replace("_,true", "_,false"), &opts).is_err());
+}

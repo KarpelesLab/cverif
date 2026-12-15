@@ -109,7 +109,7 @@ layout. Without that information the constructor stays `UNSUPPORTED`.
 ### Checking an async constructor
 
 For a standalone crate, `--rust-layout` can describe the unresumed state
-of a non-generic async function with named scalar parameters. Use the
+of an async function with named scalar parameters. Use the
 defining path followed by `::<future>`. Supply the frame size, alignment,
 one byte offset for each captured argument, and `<state>@offset` for the
 discriminant. The assumed initial state is a single zero byte. Up to four
@@ -124,6 +124,23 @@ following specification describes that build.
 cverif once.o once.rs \
     --rust-layout 'once::pause::<future> size=16 align=4 x@0 <state>@12'
 ```
+
+For a generic function, supply a separate layout for each concrete
+constructor. Use the full name shown in the verdict, including the
+type and const arguments without spaces. For example, two calls to
+`async fn choose<T, const FIRST: bool>(x: T, y: T) -> T` can produce
+both a small register result and a larger result in memory.
+
+```sh
+cverif app.o app.rs \
+    --rust-layout 'app::choose::<u8,false>::<future> size=3 align=1 x@1 y@2 <state>@0' \
+    --rust-layout 'app::choose::<u32,true>::<future> size=12 align=4 x@0 y@4 <state>@8'
+```
+
+The instance must occur in a call the verifier can resolve from the
+source. A layout for `u32` does not apply to `usize` or to a different
+const argument. The wrapper proof follows the constructor's machine
+code even when no layout was supplied.
 
 Confirm all offsets and the state encoding independently for the exact
 build. The compiler can place storage for a suspended operation between

@@ -36,6 +36,21 @@ impl Options {
         let mut words = fact.split_ascii_whitespace();
         let path = words.next().ok_or("expected Rust layout path")?;
         let item = path.strip_suffix(future::SUFFIX).unwrap_or(path);
+        let item = if path.ends_with(future::SUFFIX)
+            && let Some((base, args)) = item.split_once("::<")
+        {
+            // The full key, including the type and const arguments, must
+            // match a constructor instantiated while reading the source.
+            if !args.strip_suffix('>').is_some_and(|args| {
+                args.split(',')
+                    .all(|arg| !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            }) {
+                return Err(format!("invalid Rust constructor arguments in '{path}'"));
+            }
+            base
+        } else {
+            item
+        };
         if !item.contains("::") || !item.split("::").all(identifier) {
             return Err(format!("expected a crate-qualified Rust struct path, found '{path}'"));
         }
