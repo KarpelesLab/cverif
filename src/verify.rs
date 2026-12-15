@@ -13798,6 +13798,11 @@ pub const NARROW_BITFIELD: &str = "volatile bit-field: an access to the byte or 
 /// `__builtin_popcount`; its `__clrsbdi2` for ARMv6-M, 26 paths, some 5000.)
 const LIBRARY_WORK: u64 = 10_000;
 
+/// The 64-bit integer conversion helpers normalize a pair of words. On
+/// ARMv6-M, inlining two software leading-zero counts exposes over a
+/// thousand paths before the final rounding and carry.
+const WIDE_FLOAT_WORK: u64 = 80_000;
+
 /// Work units of a short trial: of a candidate address (`resolve_ambiguous`), of a clone under
 /// an interface (`bind_clones`), and twice that for a program's library function against a
 /// reference routine (`library_contract`).  These trials are bounded in work units only, like
@@ -14196,6 +14201,30 @@ fn library_routine(
         }
         return Some(o);
     };
+    let named = opts.only.iter().any(|o| o == name);
+    let wide_float = matches!(
+        spec.names[0],
+        "__aeabi_l2f" | "__aeabi_ul2f" | "__aeabi_l2d" | "__aeabi_ul2d"
+    );
+    // Some libgcc implementations build the conversion out of software
+    // double addition and multiplication, for which we have no contracts.
+    // Leave these callers unproved by default. An explicit request for
+    // the routine still checks its code, following every nested call.
+    if wide_float
+        && !named
+        && binary_callees(image, &HashMap::new(), Code::of(image, known)).is_some_and(|calls| {
+            calls.into_iter().any(|addr| {
+                image.func_at(addr).is_some_and(|f| {
+                    matches!(
+                        f.name.as_str(),
+                        "__aeabi_dadd" | "__aeabi_dmul" | "__adddf3" | "__muldf3"
+                    )
+                })
+            })
+        })
+    {
+        return None;
+    }
     // A division routine without a divide instruction: unrolled steps of long division,
     // which the comparison with the text's quotient cannot prove (the equivalence of two
     // divider circuits), proved against the contract step by step (`euclid`).
@@ -14240,7 +14269,6 @@ fn library_routine(
     // Not the whole budget of a function of the program, unless the routine is asked
     // for by name: the routines that can be proved at all are proved with little, and
     // the others (a division routine against the quotient) would take all of any.
-    let named = opts.only.iter().any(|o| o == name);
     let o = Options {
         only: Vec::new(),
         // Prove the helper for its full domain first, independently of
@@ -14253,6 +14281,8 @@ fn library_routine(
         deadline,
         work_limit: if named {
             opts.work_limit
+        } else if wide_float {
+            opts.work_limit.min(WIDE_FLOAT_WORK)
         } else {
             opts.work_limit.min(LIBRARY_WORK)
         },

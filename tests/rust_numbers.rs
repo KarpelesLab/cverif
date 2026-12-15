@@ -1200,7 +1200,7 @@ fn rustc_linked_integer_to_float() {
     "#;
     let names = ["signed_single", "unsigned_single", "signed_double", "unsigned_double"];
     for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
-        let Some(mut image) = link_conversions(target, src, &names) else {
+        let Some(image) = link_conversions(target, src, &names) else {
             continue;
         };
         let r = check(&image, src);
@@ -1221,30 +1221,89 @@ fn rustc_linked_integer_to_float() {
             continue;
         }
         changed_function_mismatches(&image, src, "signed_single", "x as f32", "x as u32 as f32");
-        // Alter the linked helper without changing either caller or symbol.
-        // Remove rounding on rustc 1.100, otherwise return the raw argument.
-        let h = image.func("__aeabi_ui2f").unwrap();
-        let (start, size) = (h.addr, h.size as usize);
-        let seg = image
-            .segments
-            .iter_mut()
-            .find(|s| s.addr <= start && ((start - s.addr) as usize) < s.data.len())
-            .unwrap();
-        let offset = (start - seg.addr) as usize;
-        let code = &mut seg.data[offset..offset + size];
-        if let Some(i) = code.windows(4).step_by(2).position(|b| b == [0x00, 0xeb, 0xd2, 0x70]) {
-            code[2 * i..2 * i + 4].copy_from_slice(&[0x00, 0xbf, 0x00, 0xbf]); // two nops
-        } else {
-            code[..2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+        // Remove the final rounding add on rustc 1.100 with two nops.
+        reject_broken_rounding(
+            image,
+            src,
+            "unsigned_single",
+            "__aeabi_ui2f",
+            [0x00, 0xeb, 0xd2, 0x70],
+            [0x00, 0xbf, 0x00, 0xbf],
+        );
+    }
+}
+
+// Alter the linked helper without changing either the caller or symbol.
+// For a different compiler instruction sequence, return the raw argument.
+fn reject_broken_rounding(mut image: Image, src: &str, caller: &str, helper: &str, add: [u8; 4], patch: [u8; 4]) {
+    let h = image.func(helper).unwrap();
+    let (start, size) = (h.addr, h.size as usize);
+    let seg = image
+        .segments
+        .iter_mut()
+        .find(|s| s.addr <= start && ((start - s.addr) as usize) < s.data.len())
+        .unwrap();
+    let offset = (start - seg.addr) as usize;
+    let code = &mut seg.data[offset..offset + size];
+    if let Some(i) = code.windows(4).step_by(2).position(|b| b == add) {
+        code[2 * i..2 * i + 4].copy_from_slice(&patch);
+    } else {
+        code[..2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+    }
+    let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
+    let mut opts = Options::default();
+    opts.only.push(caller.into());
+    let bad = verify(&p, &image, &opts);
+    let h = bad.funcs.iter().find(|f| f.name == helper).unwrap();
+    assert!(matches!(h.status, Status::Mismatch(_)), "{h:?}");
+    let f = bad.funcs.iter().find(|f| f.name == caller).unwrap();
+    assert!(matches!(f.status, Status::Inconclusive(_)), "{f:?}");
+}
+
+#[test]
+fn rustc_linked_wide_integer_to_float() {
+    let src = r#"#![no_std]
+        #![no_main]
+        #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+        #[unsafe(no_mangle)] pub fn wide_signed_single(x: i64) -> f32 { x as f32 }
+        #[unsafe(no_mangle)] pub fn wide_unsigned_single(x: u64) -> f32 { x as f32 }
+        #[unsafe(no_mangle)] pub fn wide_signed_double(x: i64) -> f64 { x as f64 }
+        #[unsafe(no_mangle)] pub fn wide_unsigned_double(x: u64) -> f64 { x as f64 }
+    "#;
+    let names = [
+        "wide_signed_single",
+        "wide_unsigned_single",
+        "wide_signed_double",
+        "wide_unsigned_double",
+    ];
+    for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = link_conversions(target, src, &names) else {
+            continue;
+        };
+        let r = check(&image, src);
+        for (caller, helper) in names
+            .into_iter()
+            .zip(["__aeabi_l2f", "__aeabi_ul2f", "__aeabi_l2d", "__aeabi_ul2d"])
+        {
+            let h = r.funcs.iter().find(|f| f.name == helper).unwrap();
+            assert!(h.library.is_some() && h.status == Status::Proved, "{target}: {h:?}");
+            let f = r.funcs.iter().find(|f| f.name == caller).unwrap();
+            assert_eq!(f.status, Status::Proved, "{target}: {f:?}");
+            assert!(f.modulo.iter().any(|(n, s)| n == helper && s == "PROVED"), "{f:?}");
         }
-        let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
-        let mut opts = Options::default();
-        opts.only.push("unsigned_single".into());
-        let bad = verify(&p, &image, &opts);
-        let h = bad.funcs.iter().find(|f| f.name == "__aeabi_ui2f").unwrap();
-        assert!(matches!(h.status, Status::Mismatch(_)), "{h:?}");
-        let f = bad.funcs.iter().find(|f| f.name == "unsigned_single").unwrap();
-        assert!(matches!(f.status, Status::Inconclusive(_)), "{f:?}");
+        if target != "thumbv7em-none-eabi" {
+            continue;
+        }
+        changed_function_mismatches(&image, src, "wide_signed_double", "x as f64", "x as u64 as f64");
+        // Replace the final rounding add with mov r0, r4 and a nop.
+        reject_broken_rounding(
+            image,
+            src,
+            "wide_unsigned_single",
+            "__aeabi_ul2f",
+            [0x04, 0xeb, 0xd3, 0x70],
+            [0x20, 0x46, 0x00, 0xbf],
+        );
     }
 }
 

@@ -719,11 +719,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   arguments in `s0` through `s15` independently of integer arguments.
   A double takes an aligned pair, and a later single can fill a gap.
   Floating-point results use `s0` or `d0` under AAPCS-VFP. The report
-  states the assumed convention. On soft-float targets rustc may emit
-  calls to runtime helpers. Verifying those calls requires linked code
-  and a proof of its contract. The verifier checks linked conversions
-  from `i32` and `u32` to both float types, including narrower inputs
-  extended to 32 bits. For `f32` to `f64` it checks whether the helper
+  states the assumed convention. Rustc may emit calls to runtime helpers
+  even on hard-float targets. Verifying those calls requires linked code
+  and a proof of its contract. The verifier checks linked casts from
+  `i32`, `u32`, `i64` and `u64` to both float types, including narrower
+  inputs extended to 32 bits. For `f32` to `f64` it checks whether the helper
   quiets signalling NaNs. A helper that preserves the signalling bit can
   support a proof when every call excludes those inputs. See
   [floating-point conversions](floating-point.md).

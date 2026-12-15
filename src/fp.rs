@@ -15,7 +15,7 @@
 //! operations and are therefore exact for every input, NaNs included.
 //!
 //! Addition, multiplication, division and conversions are [`Node::Fp`] applications. The
-//! prover expands conversions from 32-bit integers and from binary32 to binary64
+//! prover expands conversions from 32- and 64-bit integers and from binary32 to binary64
 //! into exact bit-vector operations.
 //! Other applications are functions it knows nothing about except that equal arguments give
 //! equal results, plus the true value at every concrete point a candidate counterexample
@@ -831,41 +831,42 @@ pub fn from_int(tm: &mut Terms, x: T, signed: bool, w: u8) -> T {
 /// floating-point node until then so exact widenings remain recognizable.
 pub(crate) fn conversion_bits(tm: &mut Terms, op: FpOp, x: T, w: u8) -> Option<T> {
     match (op, tm.width(x), w) {
-        (FpOp::SToF | FpOp::UToF, 32, 32 | 64) => Some(word_to_float(tm, x, op == FpOp::SToF, Fmt::of(w))),
+        (FpOp::SToF | FpOp::UToF, 32 | 64, 32 | 64) => Some(word_to_float(tm, x, op == FpOp::SToF, Fmt::of(w))),
         (FpOp::Ext, 32, 64) => Some(widen_bits(tm, x)),
         _ => None,
     }
 }
 
 // Every nonzero magnitude is normal in both formats. Normalize so the
-// implicit one lands at bit 31, giving an exponent of 31 - leading zeros.
+// implicit one lands in the high bit, giving exponent high - leading zeros.
 fn word_to_float(tm: &mut Terms, x: T, signed: bool, f: Fmt) -> T {
     let w = f.width();
-    let sign = if signed { tm.extract(x, 31, 1) } else { tm.fals() };
-    // Modular negation also gives the right magnitude for i32::MIN.
-    let neg = tm.neg(x);
-    let magnitude = tm.ite(sign, neg, x);
+    let width = tm.width(x);
+    let high = width - 1;
+    let sign = if signed { tm.extract(x, high, 1) } else { tm.fals() };
+    // Modular negation also gives the right magnitude for the signed minimum.
+    let mask = tm.sext(sign, width);
+    let flipped = tm.xor(x, mask);
+    let magnitude = tm.sub(flipped, mask);
     let zeros = tm.clz(magnitude);
     let normalized = tm.shl(magnitude, zeros);
-    let top = tm.konst(32, f.bias() as u64 + 31);
+    let top = tm.konst(width, f.bias() as u64 + u64::from(high));
     let exp = tm.sub(top, zeros);
-    let exp = tm.zext(exp, w);
+    let exp = tm.resize(exp, w, false);
     let exponent = tm.shl_c(exp, f.mbits);
-    let fraction = tm.extract(normalized, 0, 31);
+    let kept = high.min(f.mbits as u8);
+    let discarded = high - kept;
+    let fraction = tm.extract(normalized, discarded, kept);
     let fraction = tm.zext(fraction, w);
-    let significand = if f == F64 {
-        tm.shl_c(fraction, 52 - 31)
-    } else {
-        tm.lshr_c(fraction, 31 - 23)
-    };
+    let significand = tm.shl_c(fraction, f.mbits - u32::from(kept));
     let mut bits = tm.or(exponent, significand);
-    if f == F32 {
+    if discarded != 0 {
         // Round up above halfway, or exactly halfway with an odd low
         // retained bit. Add to the packed value so a carry raises the exponent.
-        let guard = tm.extract(normalized, 7, 1);
-        let tail = tm.extract(normalized, 0, 7);
+        let guard = tm.extract(normalized, discarded - 1, 1);
+        let tail = tm.extract(normalized, 0, discarded - 1);
         let sticky = tm.nonzero(tail);
-        let odd = tm.extract(normalized, 8, 1);
+        let odd = tm.extract(normalized, discarded, 1);
         let round = tm.or(odd, sticky);
         let up = tm.and(guard, round);
         let inc = tm.zext(up, w);
@@ -1757,33 +1758,41 @@ mod tests {
 
     #[test]
     fn word_conversion_formulas_match_software_arithmetic() {
-        let mut tm = Terms::new();
-        let x = tm.sym("x", 32);
-        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
-        let mut env = crate::term::Env::default();
         let mut r = Rng(0x3270_ce86_9120_da10);
-        for op in [FpOp::SToF, FpOp::UToF] {
-            for w in [32, 64] {
-                let bits = conversion_bits(&mut tm, op, x, w).unwrap();
-                let mut check = |n: u32| {
-                    let n = u64::from(n);
-                    env.syms.insert(id, n);
-                    let got = tm.eval(bits, &env, &mut Default::default());
-                    assert_eq!(got, apply(op, w, 32, n, n), "{op:?} {n:#x} -> {w}");
-                };
-                for e in 0..32 {
-                    let base = 1u32 << e;
-                    // Even and odd ties, neighbors and significand carries.
-                    let half = base >> 24;
-                    for n in [base, base + half, base + 3 * half] {
-                        for a in [n - 1, n, n + 1] {
-                            check(a);
-                            check(a.wrapping_neg());
+        for width in [32, 64] {
+            let mut tm = Terms::new();
+            let x = tm.sym("x", width);
+            let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+            let mut env = crate::term::Env::default();
+            for op in [FpOp::SToF, FpOp::UToF] {
+                for f in [F32, F64] {
+                    let w = f.width();
+                    let bits = conversion_bits(&mut tm, op, x, w).unwrap();
+                    let mut check = |n: u64| {
+                        let n = n & mask(width);
+                        env.syms.insert(id, n);
+                        let got = tm.eval(bits, &env, &mut Default::default());
+                        assert_eq!(got, apply(op, w, width, n, n), "{op:?} {n:#x}/{width} -> {w}");
+                    };
+                    for e in 0..width {
+                        let base = 1u64 << e;
+                        // Even and odd ties, neighbors and significand carries.
+                        let half = base >> (f.mbits + 1);
+                        for n in [
+                            base,
+                            base + half,
+                            base + 3 * half,
+                            base.wrapping_mul(2).wrapping_sub(half),
+                        ] {
+                            for a in [n.wrapping_sub(1), n, n.wrapping_add(1)] {
+                                check(a);
+                                check(a.wrapping_neg());
+                            }
                         }
                     }
-                }
-                for _ in 0..4096 {
-                    check(r.next() as u32);
+                    for _ in 0..4096 {
+                        check(r.next());
+                    }
                 }
             }
         }

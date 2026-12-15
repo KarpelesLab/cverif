@@ -5,7 +5,7 @@ default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
 units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
 (FPv5-SP). Values are IEEE bit patterns. Comparisons, negation, `fabs`,
 `fmin`/`fmax` (maxNum/minNum), conversions from signed or unsigned
-32-bit integers to either format and widening from single to double
+32-bit and 64-bit integers to either format and widening from single to double
 precision use exact bit-level formulas. The prover
 models addition, multiplication, division, square root, fused multiply-add,
 rounding to an integral value and other conversions as functions for which
@@ -20,11 +20,19 @@ arithmetic before it is reported. Converting an out-of-range value to an
 integer is undefined behaviour.
 
 The verifier can check the linked code of `__aeabi_i2f`, `__aeabi_ui2f`,
-`__aeabi_i2d`, `__aeabi_ui2d` and their libgcc aliases. A 32-bit integer
-fits exactly in double precision. For single precision the verifier rounds
-to nearest with ties to even, including carries into the exponent. It
-checks the result bits in the core registers even on a hard-float target.
-A caller only gets a proof when the linked helper passes its check.
+`__aeabi_i2d`, `__aeabi_ui2d`, `__aeabi_l2f`, `__aeabi_ul2f`,
+`__aeabi_l2d`, `__aeabi_ul2d` and their libgcc aliases. A 32-bit integer
+fits exactly in double precision. Where rounding is needed, the verifier
+rounds to nearest with ties to even, including carries into the exponent.
+It checks the result bits in the core registers even on a hard-float
+target. A caller only gets a proof when the linked helper passes its check.
+
+Some ARMv6-M versions of libgcc convert 64-bit integers by calling
+software double multiplication and addition. These arithmetic routines
+lack verified contracts, so the callers remain `INCONCLUSIVE` by
+default. Naming the conversion helper with `--only` requests a proof
+that follows those calls through the linked code. This can exceed the
+work or path limit.
 
 For `__aeabi_f2d` and `__extendsfdf2`, the verifier first checks all
 binary32 inputs, including signed zeros, subnormals, infinities and NaNs.

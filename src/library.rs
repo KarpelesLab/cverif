@@ -231,6 +231,30 @@ pub const SPECS: &[Spec] = &[
         text: "u64 NAME(u32 x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
     },
     Spec {
+        names: &["__aeabi_l2f", "__floatdisf"],
+        what: "signed 64-bit integer to single precision",
+        kind: Kind::Exact,
+        text: "u32 NAME(s64 x) { union { float f; u32 u; } r; r.f = (float)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_ul2f", "__floatundisf"],
+        what: "unsigned 64-bit integer to single precision",
+        kind: Kind::Exact,
+        text: "u32 NAME(u64 x) { union { float f; u32 u; } r; r.f = (float)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_l2d", "__floatdidf"],
+        what: "signed 64-bit integer to double precision",
+        kind: Kind::Exact,
+        text: "u64 NAME(s64 x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_ul2d", "__floatundidf"],
+        what: "unsigned 64-bit integer to double precision",
+        kind: Kind::Exact,
+        text: "u64 NAME(u64 x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
+    },
+    Spec {
         names: WIDEN,
         what: "single to double precision",
         kind: Kind::Exact,
