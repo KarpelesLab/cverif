@@ -837,6 +837,8 @@ pub struct Program {
     /// Rust references use a distinct id from the raw pointer with the
     /// same layout. The key is the target type of the reference.
     pub(crate) rust_refs: HashMap<TypeId, TypeId>,
+    /// Element type of each thin Rust NonNull scalar.
+    pub(crate) rust_non_null: std::collections::BTreeMap<TypeId, TypeId>,
     /// Build-specific empty word of a Rust char with a unit alternative.
     pub(crate) rust_char_empty: Option<u32>,
     /// Explicit build facts and inferred layout assumptions by Rust type.

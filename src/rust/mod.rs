@@ -38,6 +38,7 @@ mod macros;
 mod memory;
 mod methods;
 mod modules;
+mod non_null;
 pub(crate) mod nonzero;
 pub(crate) mod number;
 mod option;
@@ -89,6 +90,7 @@ pub(crate) struct Assumptions {
     pub float_signum: bool,
     pub narrow_abi: bool,
     pub char_values: bool,
+    pub non_null_values: bool,
     pub nonzero_values: bool,
     pub nonzero_option: bool,
     pub str_boundary: bool,
@@ -346,7 +348,9 @@ impl<'s> Tokens<'_, 's> {
             let len = memory::length(&mut array, names, module)?;
             array.done()?;
             memory::array_type(prog, elem, len)?
-        } else if let Some(ty) = nonzero::optional(self, prog, names, module, 0) {
+        } else if let Some(ty) =
+            nonzero::optional(self, prog, names, module, 0).or_else(|| non_null::word(self, prog, names, module, 0))
+        {
             ty
         } else if let Some(ty) = aliases::read(self, prog, names, module)? {
             ty
@@ -396,8 +400,9 @@ impl<'s> Tokens<'_, 's> {
             }
             return Ok(Some(ty));
         }
-        if let Some(ty) =
-            nonzero::optional(self, prog, names, module, 1).or_else(|| nonzero::word(self, names, module, 1))
+        if let Some(ty) = nonzero::optional(self, prog, names, module, 1)
+            .or_else(|| nonzero::word(self, names, module, 1))
+            .or_else(|| non_null::word(self, prog, names, module, 1))
         {
             return Ok(Some(if borrow { memory::reference(prog, ty) } else { ty }));
         }
@@ -633,7 +638,7 @@ fn signature(
             && (types::is_tuple(prog, ty)
                 || prog.rust_results.contains_key(&ty)
                 || prog.rust_polls.contains_key(&ty)
-                || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty))
+                || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty) && !non_null::niche(prog, ty))
         {
             return Err("passing a Rust tuple or variant through the C ABI".into());
         }
@@ -906,12 +911,9 @@ fn imports<'a>(
             // There is no portable C declaration of a Rust fat pointer.
             continue;
         }
-        if f.ty
-            .params
-            .iter()
-            .chain([&f.ty.ret])
-            .any(|t| prog.rust_transparent.contains_key(t) || nonzero::base(*t).is_some())
-        {
+        if f.ty.params.iter().chain([&f.ty.ret]).any(|t| {
+            prog.rust_transparent.contains_key(t) || nonzero::base(*t).is_some() || prog.rust_non_null.contains_key(t)
+        }) {
             // Opaque calls do not model transparent scalar wrappers
             // or require an imported result to be nonzero.
             continue;
@@ -1303,6 +1305,8 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
     let mut int128_abi = false;
+    let mut non_null_values = false;
+    let mut non_null_option = false;
     let mut nonzero_values = false;
     let mut nonzero_option = false;
     let mut enum_abi = false;
@@ -1328,7 +1332,9 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         }
         let stored = nonzero::stored(prog, t);
         nonzero_values |= nonzero::base(stored).is_some();
-        nonzero_option |= matches!(tagged::niche(prog, stored), Some((_, 0)));
+        non_null_values |= prog.rust_non_null.contains_key(&stored);
+        non_null_option |= non_null::niche(prog, stored);
+        nonzero_option |= !non_null::niche(prog, stored) && matches!(tagged::niche(prog, stored), Some((_, 0)));
     }
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
@@ -1363,7 +1369,13 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             pin_drop: false,
             pin_poll: false,
             unchecked: false,
-            core_paths: nonzero_values || nonzero_option || poll_abi || enum_core_paths,
+            core_paths: nonzero_values
+                || nonzero_option
+                || non_null_values
+                || non_null_option
+                || poll_abi
+                || enum_core_paths,
+            non_null_values,
             poll_abi,
             return_variant: None,
             nonzero_values,

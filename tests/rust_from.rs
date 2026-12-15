@@ -198,7 +198,7 @@ fn rustc_non_null_reference_conversions() {
 }
 
 #[test]
-fn non_null_requires_core_reference_and_immediate_use() {
+fn non_null_requires_core_and_matching_pointee() {
     let src = "use std::ptr::NonNull as P; #[no_mangle] fn f(x:&u32)->*mut u32 { BODY }";
     let ret = &[0x70, 0x47];
     for valid in [
@@ -206,13 +206,19 @@ fn non_null_requires_core_reference_and_immediate_use() {
         "P::<u32>::from(x).as_ptr()",
         "Into::<P<u32>>::into(x).as_ptr()",
         "Into::<P<u32>,>::into(x).as_ptr()",
+        "let saved=P::from(x); saved.as_ptr()",
+        "let saved:P<u32> = x.into(); saved.as_ptr()",
+        "unsafe { P::from(x).as_ref() as *const u32 as *mut u32 }",
     ] {
         assert_eq!(status(&src.replace("BODY", valid), ret), Status::Proved, "{valid}");
     }
     for invalid in [
-        "let saved=P::from(x); saved.as_ptr()",
         "P::from(x as *const u32).as_ptr()",
-        "P::from(x).as_ref() as *const u32 as *mut u32",
+        "P::new(x).unwrap().as_ptr()",
+        "P::<u16>::new(x as *const u32 as *mut u32).unwrap().cast::<u32>().as_ptr()",
+        "let saved:P<u32> = 0; saved.as_ptr()",
+        "let saved:P<[u32]> = x.into(); saved.as_ptr()",
+        "let saved:P<u16> = x.into(); saved.cast::<u32>().as_ptr()",
         "P::<u16>::from(x).cast::<u32>().as_ptr()",
         "Into::<P<i32>>::into(x).cast::<u32>().as_ptr()",
         "P::new(x as *const u32 as *mut u32).unwrap().as_ptr()",
@@ -232,4 +238,73 @@ fn non_null_requires_core_reference_and_immediate_use() {
         let result = status(&source, ret);
         assert!(matches!(result, Status::Unsupported(_)), "{prefix}: {result:?}");
     }
+}
+
+/// NonNull admits even a dangling or misaligned address. Only the bare
+/// input and unsafe constructor exclude zero. Both optional entry points
+/// must reject code that changes a null input into address one.
+#[test]
+fn non_null_word_validity_and_zero_niche() {
+    let check = |signature: &str, code: &[u8]| {
+        status(
+            &format!("use core::ptr::NonNull as P; #[no_mangle] fn f{signature}"),
+            code,
+        )
+    };
+    let change_null = &[0, 0x28, 0, 0xd1, 1, 0x20, 0x70, 0x47]; // cmp r0,#0; bne ret; movs r0,#1; bx lr
+    for source in [
+        "(p:P<u32>)->P<u32> { p }",
+        "(p:*mut u32)->P<u32> { unsafe { P::new_unchecked(p) } }",
+        "(p:P<u32>)->Option<P<u32>> { Some(p) }",
+    ] {
+        assert_eq!(check(source, change_null), Status::Proved, "{source}");
+    }
+    for source in [
+        "(p:Option<P<u32>>)->Option<P<u32>> { p }",
+        "(p:*mut u32)->Option<P<u32>> { P::new(p) }",
+    ] {
+        assert!(matches!(check(source, change_null), Status::Mismatch(_)), "{source}");
+    }
+    let zero = &[0, 0x20, 0x70, 0x47];
+    for source in ["(p:P<u32>)->P<u32> { p }", "(p:P<u32>)->usize { p.addr().get() & 3 }"] {
+        assert!(matches!(check(source, zero), Status::Mismatch(_)), "{source}");
+    }
+    assert_eq!(check("(p:P<u32>)->bool { p.as_ptr().is_null() }", zero), Status::Proved);
+}
+
+#[test]
+fn rustc_non_null_words() {
+    let mut changed = include_str!("corpus/rust_non_null_words.rs").to_owned();
+    let edits = [
+        ("p.addr().get()", "p.addr().get() ^ 4"),
+        ("x.into()", "unsafe { NonNull::from(x).add(1) }"),
+        ("saved.cast::<u8>()", "unsafe { saved.cast::<u8>().add(3) }"),
+        ("NonNull::new(p)", "NonNull::new(p.wrapping_add(1))"),
+        ("input.unwrap_or(fallback)", "fallback"),
+        ("input.map(|p| p.cast::<u8>())", "None"),
+        ("new_unchecked(p)", "new_unchecked(p.wrapping_add(1))"),
+        ("p.add(2)", "p.add(1)"),
+        ("None => core::ptr::null_mut::<u32>()", "None => 4usize as *mut u32"),
+        ("wrapping_add(7)", "wrapping_add(8)"),
+        ("p.as_ref().b", "p.as_ref().a"),
+        ("with_addr(q.addr())", "with_addr(p.addr())"),
+        ("n.max(q.addr())", "n.min(q.addr())"),
+        ("unsafe { p.add(1) }", "unsafe { p.add(2) }"),
+        ("next(p).add(3)", "next(p).add(4)"),
+        ("p.is_none()", "p.is_some()"),
+        ("x.min(y)", "x.max(y)"),
+        ("x.offset_from(y)", "x.byte_offset_from(y)"),
+    ];
+    for (from, to) in edits {
+        assert_eq!(changed.matches(from).count(), 1, "{from}");
+        changed = changed.replace(from, to);
+    }
+    let p = parse_text("rust_non_null_words.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_non_null_words", edits.len(), |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), edits.len());
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
 }

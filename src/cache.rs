@@ -641,6 +641,9 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     d.debug(&prog.rust_transparent);
     d.debug(&prog.rust_statics);
     d.debug(&prog.rust_unverified_statics);
+    if !prog.rust_non_null.is_empty() {
+        d.debug(&prog.rust_non_null);
+    }
     d.debug(&prog.rust_options);
     d.debug(&prog.rust_polls);
     d.debug(&prog.rust_results);

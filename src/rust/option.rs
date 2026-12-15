@@ -15,6 +15,7 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if !integer(inner)
         && nonzero::base(inner).is_none()
+        && !prog.rust_non_null.contains_key(&inner)
         && !tagged::unit(prog, inner)
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
@@ -31,7 +32,16 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if let Some((&ty, _)) = prog.rust_options.iter().find(|(_, t)| **t == inner) {
         return Ok(ty);
     }
-    let ty = tagged::layout(prog, OPTION, [VOID, inner], "present")?;
+    let ty = if prog.rust_non_null.contains_key(&inner) {
+        let ty = prog.distinct_copy(UINT);
+        prog.rust_layouts.insert(
+            ty,
+            "Rust Option<NonNull> uses one data pointer with null for None".into(),
+        );
+        ty
+    } else {
+        tagged::layout(prog, OPTION, [VOID, inner], "present")?
+    };
     prog.rust_options.insert(ty, inner);
     Ok(ty)
 }
@@ -82,7 +92,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
-        if nonzero::base(inner).is_some() {
+        if nonzero::base(inner).is_some() || self.prog.rust_non_null.contains_key(&inner) {
             let ty = option_type(self.prog, inner)?;
             return Ok(match value {
                 Some(value) => expr::cast(value, ty),
@@ -363,6 +373,9 @@ impl<'a> Parser<'_, 'a> {
                 // Run any user-supplied initializer only for None.
                 let fallback = self.default_value(loc, ty)?;
                 self.branch(loc, flag, value, fallback)?
+            }
+            ("unwrap_or_default", None) if self.prog.rust_non_null.contains_key(&ty) => {
+                return Err("no default value for Rust NonNull".into());
             }
             ("unwrap_or_default", None) if nonzero::base(ty).is_some() => {
                 return Err("no default value for Rust NonZero".into());

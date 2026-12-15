@@ -1028,6 +1028,9 @@ fn callable(prog: &Program, image: &Image, env: &CEnv) -> Vec<bool> {
         .map(|(fid, f)| {
             f.body.is_some()
                 && f.ty.proto
+                // Follow a NonNull callee on both sides. A generic call
+                // event would allow zero as its returned pointer.
+                && !prog.rust.get(&(fid as u32)).is_some_and(|abi| abi.non_null_values)
                 && env.func_addr[fid].is_some_and(|a| {
                     // (Of identical functions folded into one piece of code, one stands for
                     // that code in calls; the others are followed.)
@@ -8789,6 +8792,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     let float = p.is_float(ret_ty);
+                    if p.rust_non_null.contains_key(&ret_ty) {
+                        let valid = ctx.tm.nonzero(m.regs[0]);
+                        let yes = ctx.tm.konst(1, 1);
+                        prove_eq(ctx, yes, valid, "Rust NonNull result validity")?;
+                    }
                     if crate::rust::nonzero::base(ret_ty).is_some() {
                         let raw = if w == 64 {
                             ctx.tm.concat(m.regs[1], m.regs[0])
@@ -11302,9 +11310,9 @@ fn verify_attempt(
             let max = ctx.tm.konst(8, crate::rust::tagged::EMPTY_BOOL);
             pre.push(ctx.tm.ule(v, max));
         }
-        // Only a bare NonZero input excludes zero. An optional input
-        // with the same bit width uses zero to select the None branch.
-        if crate::rust::nonzero::base(ty).is_some() {
+        // Bare NonZero and NonNull inputs exclude zero. An optional
+        // input with the same width uses zero to select the None branch.
+        if crate::rust::nonzero::base(ty).is_some() || prog.rust_non_null.contains_key(&ty) {
             pre.push(ctx.tm.nonzero(v));
         }
         if prog.is_ptr(ty) {
@@ -12138,7 +12146,10 @@ fn verify_attempt(
             .push("no exception between a load-exclusive and its store-exclusive".into());
     }
     for ty in &ctx.rust_layouts {
-        out.report.assumes.push(prog.rust_layouts[ty].clone());
+        let layout = &prog.rust_layouts[ty];
+        if !out.report.assumes.contains(layout) {
+            out.report.assumes.push(layout.clone());
+        }
     }
     if ctx.rust.panic_abort {
         out.report.assumes.push(

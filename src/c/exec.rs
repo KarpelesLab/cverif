@@ -6328,6 +6328,10 @@ impl<'a> CExec<'a> {
         self.whole_object_access(ctx, addr, size, ty, root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
+        if self.prog().rust_non_null.contains_key(&ty) && self.rust_body() && ctx.region(addr).is_none() {
+            let valid = ctx.tm.nonzero(v);
+            ctx.assume(valid)?;
+        }
         if crate::rust::nonzero::base(ty).is_some() && self.rust_body() && ctx.region(addr).is_none() {
             // Reads through Rust references must contain a valid word.
             // Option<NonZero> has a separate type with no such restriction.
@@ -9066,6 +9070,7 @@ impl<'a> CExec<'a> {
             a.narrow_abi
                 || a.track_caller
                 || a.int128_abi
+                || a.non_null_values
                 || a.nonzero_values
                 || a.integer_pair_abi
                 || a.float_pair_abi
@@ -9245,6 +9250,9 @@ impl<'a> CExec<'a> {
             // fields on the tag or represent a native enum scalar pair.
             return self.unsupported("out-of-line Rust data enum call", e);
         }
+        if p.rust.get(&fid).is_some_and(|a| a.non_null_values) {
+            return self.unsupported("out-of-line Rust NonNull call", e);
+        }
         if p.rust.get(&fid).is_some_and(|a| a.nonzero_values) {
             return self.unsupported("out-of-line Rust NonZero call", e);
         }
@@ -9318,6 +9326,15 @@ impl<'a> CExec<'a> {
             // contain the dot, and asm labels are not Rust expressions.
             name if name.starts_with("__builtin_rust.") && self.rust_body() => {
                 let method = &name["__builtin_rust.".len()..];
+                if method == "non_null" && vals.len() == 1 && p.rust_non_null.contains_key(&ret_ty) {
+                    ctx.rust_layouts.insert(ret_ty);
+                    // A reference is non-null, as is the pointer required
+                    // by unsafe NonNull::new_unchecked and pointer offsets.
+                    let value = vals[0].0;
+                    let valid = ctx.tm.nonzero(value);
+                    ctx.assume(valid)?;
+                    return Ok(value);
+                }
                 if let Some(op) = method.strip_prefix("bytes.") {
                     return self.rust_bytes_test(ctx, e, op, &vals);
                 }

@@ -70,7 +70,7 @@ pub(crate) fn assume_array(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T],
 /// Close a known number of nested type arguments. The lexer joins two
 /// adjacent closers, as in Option<NonZero<u32>>. Keep shift operators in
 /// expressions untouched.
-fn finish(c: &mut Tokens<'_, '_>, mut levels: usize) -> Result<()> {
+pub(super) fn finish(c: &mut Tokens<'_, '_>, mut levels: usize) -> Result<()> {
     while levels != 0 {
         c.eat(",");
         if levels >= 2 && c.eat(">>") {
@@ -114,7 +114,7 @@ pub(super) fn word(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: u
 }
 
 /// Only expose Option<T> in aliases, layout queries and referenced
-/// storage when its physical representation is the NonZero word.
+/// storage when its physical representation is a word with a zero niche.
 pub(super) fn optional(
     c: &mut Tokens<'_, '_>,
     prog: &mut Program,
@@ -135,7 +135,8 @@ pub(super) fn optional(
         return None;
     }
     scan.expect("<").ok()?;
-    let inner = word(&mut scan, names, module, outer + 1)?;
+    let inner = word(&mut scan, names, module, outer + 1)
+        .or_else(|| non_null::word(&mut scan, prog, names, module, outer + 1))?;
     let ty = option::option_type(prog, inner).ok()?;
     *c = scan;
     Some(ty)

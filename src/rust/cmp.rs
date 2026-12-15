@@ -11,6 +11,8 @@ impl<'a> Parser<'_, 'a> {
             || self.names.types.is_wide(ty)
             || nonzero::base(ty).is_some()
             || nonzero::niche(self.prog, ty)
+            || self.prog.rust_non_null.contains_key(&ty)
+            || non_null::niche(self.prog, ty)
     }
 
     /// A type-qualified or trait-qualified comparison takes both

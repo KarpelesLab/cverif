@@ -1084,17 +1084,24 @@ requirements.
   integers for `f32` and 32-bit integers for `f64`. Widening `f32` to
   `f64` is also supported. A linked software conversion routine needs
   its own proof.
-- A temporary `core::ptr::NonNull` can be created from a shared or
-  mutable reference with `NonNull::from`, `NonNull::from_ref`,
-  `NonNull::from_mut` or an explicit `Into::<NonNull<T>>::into`.
-  For numbers and fixed numeric arrays, the verifier handles direct
-  chains such as `NonNull::from(x).as_ptr()` and
-  `NonNull::from(x).cast::<u8>().addr().get()`. The conversion
-  preserves the address. It cannot extend the lifetime of the storage
-  or grant write access through a shared reference.
-  Storing a `NonNull` or passing it across a function boundary remains
-  unsupported. For a raw pointer directly from a reference use
-  `core::ptr::from_ref` or `core::ptr::from_mut`.
+- A thin `core::ptr::NonNull<T>` can be a local, an argument or a result
+  in the Rust or C ABI. Supported targets include numbers, fixed numeric
+  arrays and structs with a known representation. A bare `NonNull`
+  occupies one nonzero word. It can be misaligned or dangling.
+  `Option<NonNull<T>>` occupies one word too, with zero for `None`.
+  In particular, `NonNull::new(p)` preserves the null case, while
+  `unsafe { NonNull::new_unchecked(p) }` requires a non-null input.
+  The verifier follows a defined callee with a bare `NonNull` argument
+  or result. Opaque imports with that signature and pointers to
+  dynamically sized targets remain unsupported.
+- Construct a `NonNull` from a reference with `NonNull::from`,
+  `NonNull::from_ref`, `NonNull::from_mut` or a typed `into()`.
+  For example, a local `let p: NonNull<u32> = x.into();` can supply
+  `p.as_ptr()` or `p.cast::<u8>().addr().get()`. Address changes
+  through `with_addr` and `map_addr` use `NonZeroUsize`. Offsets,
+  reads and writes use the same element sizes and memory as raw pointer
+  operations. Converting a pointer cannot extend the lifetime of the
+  storage or grant write access through a shared reference.
 - A concrete `impl From<Input> for LocalType` can supply the conversion
   for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
   is checked with its declared argument and return types. A conversion

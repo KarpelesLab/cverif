@@ -183,6 +183,9 @@ fn niche_arms(prog: &Program, a: TypeId, b: TypeId) -> Option<(TypeId, u64)> {
 }
 
 pub(super) fn niche(prog: &Program, ty: TypeId) -> Option<(TypeId, u64)> {
+    if non_null::niche(prog, ty) {
+        return Some((UINT, 0));
+    }
     if let Some(&inner) = prog.rust_options.get(&ty).or_else(|| prog.rust_polls.get(&ty)) {
         niche_arms(prog, inner, VOID)
     } else {

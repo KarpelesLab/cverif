@@ -295,6 +295,9 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
         }
+        if let Some(&elem) = self.prog.rust_non_null.get(&target) {
+            return self.non_null_reference(value, Some(elem));
+        }
         // Only the lossless conversions supplied by core use the numeric
         // cast IR. In particular, signed to unsigned is never implicit.
         let wide = self.names.types.is_wide(target);

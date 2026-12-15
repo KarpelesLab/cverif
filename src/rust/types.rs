@@ -189,7 +189,7 @@ pub(super) fn private_layout(prog: &Program, ty: TypeId) -> bool {
         || memory::slice_elem(prog, ty).is_some()
         || prog.rust_results.contains_key(&ty)
         || prog.rust_polls.contains_key(&ty)
-        || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty)
+        || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty) && !non_null::niche(prog, ty)
 }
 
 // This is the logical field order. Only the layouts accepted by

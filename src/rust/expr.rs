@@ -712,6 +712,8 @@ impl<'a> Parser<'_, 'a> {
             if !integer(owner)
                 && !float(owner)
                 && !self.names.types.is_wide(owner)
+                && !self.prog.rust_non_null.contains_key(&owner)
+                && !non_null::niche(self.prog, owner)
                 && nonzero::base(owner).is_none()
                 && !nonzero::niche(self.prog, owner)
             {
@@ -754,6 +756,9 @@ impl<'a> Parser<'_, 'a> {
             )
         {
             return self.option_closure(a, name, args, depth);
+        }
+        if name == "map_addr" && self.prog.rust_non_null.contains_key(&ty) {
+            return self.map_addr(a, args, depth);
         }
         if let Some(elem) = self.prog.pointee(ty) {
             // The shared representation erases *const versus *mut. A method
@@ -804,6 +809,9 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             Some(v)
         };
+        if let Some(&elem) = self.prog.rust_non_null.get(&ty) {
+            return self.non_null_method(a, elem, name, b);
+        }
         if let Some(elem) = self.prog.pointee(ty) {
             return self.pointer_method(a, elem, name, b);
         }
@@ -1320,9 +1328,11 @@ impl<'a> Parser<'_, 'a> {
                         if let Some(method) = self.names.conversion_trait(self.module, &name, &path) {
                             c.expect("<")?;
                             if method == "into"
-                                && let Some(value) = self.non_null_into(c, depth)?
+                                && let Some(target) = non_null::word(c, self.prog, &self.names, self.module, 1)
                             {
-                                return Ok(value);
+                                c.expect("::")?;
+                                c.expect("into")?;
+                                return self.convert_call(c, None, Some(target), depth);
                             }
                             let param = if c.eat("_") {
                                 None
@@ -1635,9 +1645,9 @@ impl<'a> Parser<'_, 'a> {
                     {
                         self.array_try_into(x, c, target, nesting)?
                     } else if name == "cast" && c.eat("::") {
-                        c.expect("<")?;
-                        let to = c.ty(self.prog, &self.names, self.module)?;
-                        c.expect(">")?;
+                        let to = c
+                            .type_argument(self.prog, &self.names, self.module, false)?
+                            .ok_or("expected pointer cast target")?;
                         c.group("(")?.done()?;
                         self.cast_pointee(x, to)?
                     } else if c.peek() == "(" {
