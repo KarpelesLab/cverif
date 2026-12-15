@@ -418,6 +418,7 @@ impl Names {
                                 | "task"
                                 | "task::Context"
                                 | "task::Waker"
+                                | "task::ready"
                                 | "task::Poll"
                                 | "task::Poll::Ready"
                                 | "task::Poll::Pending"

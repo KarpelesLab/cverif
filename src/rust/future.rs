@@ -87,15 +87,55 @@ impl<'a> Parser<'_, 'a> {
         self.absent_payload(loc, inner)
     }
 
+    // ready! returns from the current callback on Pending. In contrast,
+    // Poll<Result<T,E>>? continues with Poll::Pending and exits only on Err.
+    pub(super) fn ready_macro(&mut self, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let value = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.done()?;
+        if !self.futures.polls.contains_key(&value.ty) {
+            return Err("expected a Rust Poll inside ready!".into());
+        }
+        self.core_paths = true;
+        let loc = value.loc;
+        let pending = match self.return_type() {
+            Some(ret) => {
+                let inner = *self
+                    .futures
+                    .polls
+                    .get(&ret)
+                    .ok_or("ready! requires a Poll return type")?;
+                self.poll_value(loc, inner, None)?
+            }
+            None => expr(loc, INFER_POLL, EK::Const(0)),
+        };
+        let (save, payload, ready) = self.unpack(value)?;
+        let wait = Self::boolean(loc, EK::LogNot(Box::new(ready)));
+        self.exit_if(save, wait, pending, payload)
+    }
+
+    pub(super) fn poll_try(&mut self, x: Expr) -> Result<Expr> {
+        let (save, value, ready) = self.unpack(x)?;
+        if !self.prog.rust_results.contains_key(&value.ty) {
+            return Err("expected a Rust Poll of Result for ?".into());
+        }
+        let success = self.propagate(value)?;
+        Ok(sequence(save, self.when_ready(ready, success)?))
+    }
+
+    fn when_ready(&mut self, flag: Expr, mapped: Expr) -> Result<Expr> {
+        let loc = flag.loc;
+        let ty = mapped.ty;
+        let some = self.poll_value(loc, ty, Some(mapped))?;
+        let none = self.poll_value(loc, ty, None)?;
+        self.branch(loc, flag, some, none)
+    }
+
     pub(super) fn poll_map(&mut self, x: Expr, args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let loc = x.loc;
         let (save, value, flag) = self.unpack(x)?;
         let mut setup = vec![];
         let call = self.callback(args, &mut setup)?;
         let mapped = self.invoke(call, vec![value], depth + 1)?;
-        let some = self.poll_value(loc, mapped.ty, Some(mapped))?;
-        let none = self.poll_value(loc, self.futures.polls[&some.ty], None)?;
-        let result = self.branch(loc, flag, some, none)?;
+        let result = self.when_ready(flag, mapped)?;
         Ok(sequence(save, Self::capture_prefix(setup, result)?))
     }
 

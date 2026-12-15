@@ -2,6 +2,7 @@ use cverif::image::Image;
 use cverif::verify::{Status, verify};
 use std::{path::Path, process::Command};
 
+#[allow(dead_code, reason = "some suites always use the variant with extra checks")]
 pub fn check_fixture(fixture: &str, expected: usize) {
     check_fixture_with(fixture, expected, |_| {});
 }

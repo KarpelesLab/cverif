@@ -5,7 +5,41 @@ mod rust_source;
 
 #[test]
 fn rustc_poll() {
-    rust_source::check_fixture("rust_poll", 4);
+    let source = include_str!("corpus/rust_poll.rs");
+    check_mutations(
+        "rust_poll",
+        source,
+        &[
+            ("if y != 0 => y.reverse_bits()", "if y != 0 => y.swap_bytes()"),
+            ("x == 4", "x == 8"),
+            ("return 9;", "return 10;"),
+            ("x ^= 1;", "x ^= 3;"),
+            ("Pending => 13", "Pending => 14"),
+            ("Pending => 5", "Pending => 6"),
+            ("ok_or(12u32)", "ok_or(10u32)"),
+        ],
+    );
+}
+
+fn check_mutations(fixture: &str, source: &str, edits: &[(&str, &str)]) {
+    let mut changed = source.to_owned();
+    for &(from, to) in edits {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        changed = changed.replace(from, to);
+    }
+    let mutant = cverif::rust::parse_text(&format!("{fixture}.rs"), &changed).unwrap();
+    rust_source::check_fixture_with(fixture, edits.len(), |image| {
+        let report = verify(&mutant, image, &Default::default());
+        assert_eq!(report.funcs.len(), edits.len());
+        for result in report.funcs {
+            assert!(
+                matches!(result.status, Status::Mismatch(_)),
+                "{}: {:?}",
+                result.name,
+                result.status
+            );
+        }
+    });
 }
 
 fn check(src: &str) -> Status {
@@ -44,43 +78,30 @@ fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
     // Change one observable choice in each executor. This includes
     // argument order, callback state, and both ready and pending paths.
-    let mut changed = source.to_owned();
-    for (from, to) in [
-        ("task::fun(!x)", "task::fun(x)"),
-        ("v.swap_bytes()", "v.reverse_bits()"),
-        ("Poll::Pending => 11", "Poll::Pending => 12"),
-        ("once = false;", "once = true;"),
-        ("a ^ b\n    });", "a ^ b ^ 1\n    });"),
-        ("x ^= 0x123", "x ^= 0x122"),
-        ("combine(x, {", "combine(x ^ 2, {"),
-        ("rotate_left(5)", "rotate_left(6)"),
-        ("x.wrapping_add(3)", "x.wrapping_add(4)"),
-        ("left ^ right", "left ^ right ^ 1"),
-        ("x ^= 3;", "x ^= 2;"),
-        ("result.unwrap_or(29)", "result.unwrap_or(28)"),
-        ("r.unwrap_or(1)", "r.unwrap_or(2)"),
-        ("|(a, b)| a ^ b", "|(a, b)| a ^ b ^ 1"),
-        ("e.reverse_bits(),", "e.swap_bytes(),"),
-        ("Poll::Ready(x.checked_add(4))", "Poll::Ready(x.checked_add(5))"),
-        ("let c = ready(value);", "let c = ready(value ^ 2);"),
-        ("v ^ 33", "v ^ 45"),
-    ] {
-        assert_eq!(source.matches(from).count(), 1, "{from}");
-        changed = changed.replace(from, to);
-    }
-    let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 18, |image| {
-        let report = verify(&mutant, image, &Default::default());
-        assert_eq!(report.funcs.len(), 18);
-        for result in report.funcs {
-            assert!(
-                matches!(result.status, Status::Mismatch(_)),
-                "{}: {:?}",
-                result.name,
-                result.status
-            );
-        }
-    });
+    check_mutations(
+        "rust_async",
+        source,
+        &[
+            ("task::fun(!x)", "task::fun(x)"),
+            ("v.swap_bytes()", "v.reverse_bits()"),
+            ("Poll::Pending => 11", "Poll::Pending => 12"),
+            ("once = false;", "once = true;"),
+            ("a ^ b\n    });", "a ^ b ^ 1\n    });"),
+            ("x ^= 0x123", "x ^= 0x122"),
+            ("combine(x, {", "combine(x ^ 2, {"),
+            ("rotate_left(5)", "rotate_left(6)"),
+            ("x.wrapping_add(3)", "x.wrapping_add(4)"),
+            ("left ^ right", "left ^ right ^ 1"),
+            ("x ^= 3;", "x ^= 2;"),
+            ("result.unwrap_or(29)", "result.unwrap_or(28)"),
+            ("r.unwrap_or(1)", "r.unwrap_or(2)"),
+            ("|(a, b)| a ^ b", "|(a, b)| a ^ b ^ 1"),
+            ("e.reverse_bits(),", "e.swap_bytes(),"),
+            ("Poll::Ready(x.checked_add(4))", "Poll::Ready(x.checked_add(5))"),
+            ("let c = ready(value);", "let c = ready(value ^ 2);"),
+            ("v ^ 33", "v ^ 45"),
+        ],
+    );
 }
 
 fn executor(body: &str) -> Status {
@@ -253,5 +274,38 @@ fn qualified_poll_checks_the_receiver_and_context() {
         body.replace("pin!(ready(x))", "x"),
     ] {
         assert!(matches!(executor(&changed), Status::Unsupported(_)));
+    }
+}
+
+#[test]
+fn pending_is_a_value_for_try_and_an_exit_for_ready() {
+    let src = "use core::task::{ready, Poll};
+        #[no_mangle] pub fn f(mut x:u32)->u32 {
+            let mut step = || -> Poll<Result<u32, u32>> {
+                let p: Poll<Result<u32,u32>> = if x == 3 {Poll::Pending}
+                    else if x == 4 {Poll::Ready(Err(x))} else {Poll::Ready(Ok(x))};
+                let q = p?;
+                x ^= 1;
+                let y = ready!(q);
+                Poll::Ready(Ok(y))
+            };
+            match step() { Poll::Ready(Ok(y))=>y, Poll::Ready(Err(e))=>e, Poll::Pending=>x^1 }
+        }";
+    assert_eq!(check(src), Status::Proved);
+    for (a, b) in [
+        ("x ^= 1;", "x ^= 2;"),
+        ("Err(x)", "Err(x^1)"),
+        ("Ok(y))\n", "Ok(y^1))\n"),
+    ] {
+        let result = check(&src.replace(a, b));
+        assert!(matches!(result, Status::Mismatch(_)), "{a} {result:?}");
+    }
+    for (a, b) in [
+        ("ready!(q)", "other::task::ready!(q)"),
+        ("ready!(q)", "ready!(x)"),
+        ("let q = p?;", "let q = Poll::Ready(x)?;"),
+        ("-> Poll<Result<u32, u32>>", "-> Poll<Result<u32, i32>>"),
+    ] {
+        assert!(matches!(check(&src.replace(a, b)), Status::Unsupported(_)), "{a}");
     }
 }

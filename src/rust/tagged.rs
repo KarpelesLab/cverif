@@ -249,8 +249,11 @@ impl Parser<'_, '_> {
     /// Evaluate the operand once, and leave the surrounding function on
     /// its failure path. Closures have a different return destination.
     pub(super) fn propagate(&mut self, value: Expr) -> Result<Expr> {
-        if self.generics.is_none() || self.futures.polls.contains_key(&value.ty) {
+        if self.generics.is_none() {
             return Err("unsupported Rust ? return destination".into());
+        }
+        if self.futures.polls.contains_key(&value.ty) {
+            return self.poll_try(value);
         }
         let ret = self.return_type();
         let loc = value.loc;
@@ -264,6 +267,11 @@ impl Parser<'_, '_> {
             let error = project(self.prog, payload.clone(), err);
             payload = project(self.prog, payload, ok);
             let failure = match ret {
+                Some(ret) if self.futures.polls.contains_key(&ret) => {
+                    let inner = self.futures.polls[&ret];
+                    let result = self.make_result(inner, error, true)?;
+                    self.poll_value(loc, inner, Some(result))?
+                }
                 Some(ret) => self.make_result(ret, error, true)?,
                 None => expr(loc, expr::INFER_RESULT, EK::BitNot(Box::new(error))),
             };
@@ -277,6 +285,11 @@ impl Parser<'_, '_> {
             };
             (failure, Self::boolean(loc, EK::LogNot(Box::new(flag))))
         };
+        self.exit_if(save, missing, failure, payload)
+    }
+
+    pub(super) fn exit_if(&mut self, save: Expr, missing: Expr, failure: Expr, payload: Expr) -> Result<Expr> {
+        let loc = save.loc;
         let exit = Stmt {
             loc,
             kind: self.return_to_caller(loc, Some(failure))?,

@@ -1051,7 +1051,12 @@ requirements.
   `Pending`, guarded matches, `if let`, `let … else`, `is_ready`, `is_pending`
   and `map`. Outputs include scalar values, unit, slices, numeric tuples,
   `Option` and `Result`. A pattern such as `Poll::Ready(Ok(n))` tests both
-  tags before using the inner value. The tag and value have private storage.
+  tags before using the inner value. In a polling closure,
+  `core::task::ready!(p)` returns early on `Pending`. Applying `?` to a
+  `Poll<Result<T, E>>` continues with a `Poll<T>`, including on `Pending`.
+  Only `Ready(Err(e))` returns early. Annotate a polling closure with
+  `-> Poll<Result<T, E>>` when propagating a matching error type.
+  The tag and value have private storage.
   Passing a `Poll` across an ABI boundary or taking its address is unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a
   call to a non-generic async function in the same crate, `ready(x)` or

@@ -1315,6 +1315,13 @@ impl<'a> Parser<'_, 'a> {
                     c.next()?;
                     return self.poll_temporary(loc, c, depth);
                 }
+                if c.peek() == "!" && self.names.standard_item(&path) == Some("task::ready") {
+                    if self.names.imported_macro(self.module, &name)? {
+                        return Err("unexpanded Rust ready macro".into());
+                    }
+                    c.next()?;
+                    return self.ready_macro(c.group(c.peek())?, depth);
+                }
                 if c.peek() == "!" && macros::is_standard(&name) {
                     return self.standard_macro(&name, &path, c, depth);
                 }
