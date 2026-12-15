@@ -4395,6 +4395,27 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
     }
 }
 
+/// Native Rust can copy part of a by-value argument directly into the
+/// return buffer. The caller supplies distinct private objects, but their
+/// symbolic base addresses alone do not express non-overlap. Use that ABI
+/// guarantee only for fixed subranges wholly inside two different slots.
+fn separate_caller_slots(ctx: &Ctx, job: &Job, dst: T, src: T, n: u64) -> bool {
+    if job.copy_slots.is_empty() {
+        return false;
+    }
+    let containing = |addr| {
+        let (terms, off) = ctx.tm.linear(addr);
+        let &[(base, 1)] = terms.as_slice() else { return None };
+        let len = if Some(base) == job.ret_slot {
+            job.prog.size_of(job.prog.funcs[job.fid as usize].ty.ret)?
+        } else {
+            job.copy_slots.iter().find(|(i, _)| job.struct_args[*i].0 == base)?.1
+        };
+        (off.checked_add(n)? <= u64::from(len)).then_some(base)
+    };
+    matches!((containing(dst), containing(src)), (Some(a), Some(b)) if a != b)
+}
+
 /// The binary calls a memory helper the source does not call at this point (the compiler
 /// turned a loop or an aggregate copy into a library call).  With a known length it is a
 /// plain memory effect; apply it to the machine state.  Returns false if it cannot be modelled.
@@ -4452,7 +4473,14 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
             && ctx.region(b).is_none()
             && !(m.mem.exposed.iter()).any(|e| ctx.region(e.base) == r && ctx.may_point_into(b, e))
     };
-    if !fill && !name.contains("memmove") && n > 0 && dst != arg && !parted(ctx, dst, arg) && !parted(ctx, arg, dst) {
+    if !fill
+        && !name.contains("memmove")
+        && n > 0
+        && dst != arg
+        && !parted(ctx, dst, arg)
+        && !parted(ctx, arg, dst)
+        && !separate_caller_slots(ctx, job, dst, arg, n)
+    {
         let nk = ctx.tm.konst(32, n);
         let up = ctx.tm.sub(arg, dst);
         let down = ctx.tm.sub(dst, arg);

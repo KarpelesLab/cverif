@@ -396,3 +396,41 @@ fn packed_results_check_only_the_tag_and_live_bytes() {
     // An aggregate's tag uses all eight bits even for just two variants.
     assert!(matches!(status(constant, &[3, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
 }
+
+#[test]
+fn private_result_copy_requires_a_proved_helper_and_valid_extent() {
+    let source = "#[no_mangle] fn copy(x:Result<u8,u32>)->Result<u8,u32>{x}";
+    let prog = cverif::rust::parse_text("copy.rs", source).unwrap();
+    let check = |src_offset: u16, len: u16, store: u16| {
+        let code = [
+            0x3100 + src_offset,
+            0x2200 + len, // adds r1,#offset ; movs r2,#len
+            0xe7ff,       // b __aeabi_memcpy
+            0x2a00,
+            0xd005, // cmp r2,#0 ; beq done
+            0x780b,
+            store, // ldrb r3,[r1] ; strb r3,[r0]
+            0x3101,
+            0x3001,
+            0x3a01,
+            0xd1f9, // advance, decrement, repeat
+            0x4770,
+        ];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "1000 T copy\n1006 T __aeabi_memcpy\n").unwrap();
+        let r = verify(&prog, &image, &Default::default());
+        r.funcs.into_iter().find(|f| f.name == "copy").unwrap()
+    };
+    let result = check(0, 8, 0x7003);
+    assert_eq!(result.status, Status::Proved, "{result:?}");
+    assert!(
+        result
+            .modulo
+            .iter()
+            .any(|(n, s)| n == "__aeabi_memcpy" && s == "PROVED")
+    );
+    for (src, n, store) in [(1, 8, 0x7003), (0, 7, 0x7003), (0, 9, 0x7003), (0, 8, 0x7002)] {
+        let f = check(src, n, store);
+        assert_ne!(f.status, Status::Proved, "{src} {n} {store} {f:?}");
+    }
+}
