@@ -5,7 +5,7 @@ mod rust_source;
 
 #[test]
 fn rustc_tagged_word_pairs() {
-    rust_source::check_fixture("rust_tagged", 40);
+    rust_source::check_fixture("rust_tagged", 49);
 }
 
 fn status(src: &str, bytes: &[u8]) -> Status {
@@ -26,7 +26,7 @@ fn payload_is_checked_exactly_when_present() {
     assert_eq!(status(&absent, none), Status::Proved);
     assert!(matches!(status(&absent, broken), Status::Mismatch(_)));
     assert!(matches!(
-        status(&absent.replace("u32", "u8"), none),
+        status(&absent.replace("u32", "u64"), none),
         Status::Unsupported(_)
     ));
 }
@@ -173,4 +173,46 @@ fn named_units_preserve_type_and_effects() {
     let source = "struct A; impl Drop for A { fn drop(&mut self){panic!()} }
         #[no_mangle] fn f(x:Option<A>)->bool { x.is_some() }";
     assert!(cverif::rust::parse_text("tagged.rs", source).is_err());
+}
+
+#[test]
+fn narrow_tag_and_payload_bits() {
+    let identity = &[0x70, 0x47];
+    let clear_payload = &[0, 0x21, 0x70, 0x47];
+    for ty in [
+        "Option<u8>",
+        "Option<i16>",
+        "Result<(),u8>",
+        "Result<u16,i16>",
+        "Result<i8,()>",
+    ] {
+        let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
+        assert_eq!(status(&src, identity), Status::Proved, "{ty}");
+        assert!(matches!(status(&src, clear_payload), Status::Mismatch(_)), "{ty}");
+        assert!(
+            matches!(status(&src, &[1, 0x30, 0x70, 0x47]), Status::Mismatch(_)),
+            "{ty}"
+        );
+    }
+    // movs r0,#2 ; bx lr. The byte-payload variant returns a single
+    // tag bit. For the halfword-payload variant the whole i16 matters.
+    let none = "#[no_mangle] fn f()->Option<u8>{None}";
+    let tag_two = &[2, 0x20, 0x70, 0x47];
+    assert_eq!(status(none, tag_two), Status::Proved);
+    assert!(matches!(
+        status(&none.replace("u8", "u16"), tag_two),
+        Status::Mismatch(_)
+    ));
+    // Returning the input tag word unchanged as u32 reads unspecified
+    // bits for an i16 tag. The incoming i1 tag is zero-extended.
+    let present = "#[no_mangle] fn f(x:Option<u8>)->u32{x.is_some() as u32}";
+    assert_eq!(status(present, identity), Status::Proved);
+    assert!(matches!(
+        status(&present.replace("u8", "u16"), identity),
+        Status::Mismatch(_)
+    ));
+    for ty in ["Result<u16,u8>", "Result<i8,u32>", "Option<bool>"] {
+        let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
+        assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
+    }
 }

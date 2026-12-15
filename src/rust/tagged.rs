@@ -10,8 +10,18 @@ pub(crate) fn unit(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Void))
 }
 
-fn word_or_unit(p: &Program, ty: TypeId) -> bool {
-    matches!(ty, UINT | INT) || unit(p, ty)
+fn word(ty: TypeId) -> bool {
+    matches!(ty, UCHAR | SCHAR | SHORT | USHORT | UINT | INT)
+}
+
+// Differing integer widths can put the tag and both alternatives into
+// one word. Only share storage when the integer alternatives agree in
+// width, or when one has no representation.
+fn compatible(p: &Program, ok: TypeId, err: TypeId) -> bool {
+    if unit(p, ok) {
+        return word(err) || unit(p, err);
+    }
+    word(ok) && (unit(p, err) || word(err) && p.bits(ok) == p.bits(err))
 }
 
 /// With no payload on either path, the tag is the entire value.
@@ -31,11 +41,21 @@ pub(super) fn layout(prog: &mut Program, name: &str, slot: TypeId, tag: &str) ->
     types::layout(prog, name.into(), fields)
 }
 
+pub(crate) fn pair_bytes(p: &Program, ty: TypeId) -> Option<u8> {
+    let payload = if let Some(&t) = p.rust_options.get(&ty) {
+        t
+    } else {
+        let &(ok, err) = p.rust_results.get(&ty)?;
+        if !compatible(p, ok, err) {
+            return None;
+        }
+        storage(p, ok, err)
+    };
+    word(payload).then(|| p.bits(payload) / 8)
+}
+
 pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
-    matches!(option::payload(p, ty), Some(UINT | INT))
-        || p.rust_results
-            .get(&ty)
-            .is_some_and(|&(ok, err)| word_or_unit(p, ok) && word_or_unit(p, err) && !(unit(p, ok) && unit(p, err)))
+    pair_bytes(p, ty).is_some()
 }
 
 /// The private slot stores either variant. A unit variant has no bits
@@ -154,7 +174,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
-    if ok != err && !(word_or_unit(prog, ok) && word_or_unit(prog, err)) && slice_result(prog, ok, err).is_none() {
+    if ok != err && !compatible(prog, ok, err) && slice_result(prog, ok, err).is_none() {
         return Err("unsupported Rust Result payload types".into());
     }
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
@@ -209,7 +229,7 @@ pub(super) fn signature_type(
             let err = payload_type(c, prog, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if (!word_or_unit(prog, inner) || !word_or_unit(prog, err)) && slice_result(prog, inner, err).is_none() {
+            if !compatible(prog, inner, err) && slice_result(prog, inner, err).is_none() {
                 return Err("unsupported Rust Result representation".into());
             }
             return result_type(prog, inner, err);

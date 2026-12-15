@@ -237,3 +237,51 @@ pub fn with_success(x: Result<Ready, u32>) -> Result<Ready, u32> {
 pub fn tagged_effect(x: Option<u32>, dst: &mut u32) -> Result<u32, TooShort> {
     x.ok_or({ *dst = 15; TooShort })
 }
+
+#[unsafe(no_mangle)]
+pub fn read_byte(x: Option<u8>) -> u32 {
+    x.unwrap_or(9) as u32
+}
+
+#[unsafe(no_mangle)]
+pub fn read_i8(x: Result<i8, ()>) -> i32 {
+    x.unwrap_or(9) as i32
+}
+
+#[unsafe(no_mangle)]
+pub fn read_short(x: Result<u16, i16>) -> u32 {
+    match x {
+        Ok(v) => v as u32,
+        Err(v) => v as u32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn some_byte(x: u32) -> Option<u8> {
+    if x > 6 { Some(x as u8) } else { None }
+}
+
+#[unsafe(no_mangle)]
+pub fn some_short(x: u32) -> Option<i16> {
+    if x > 6 { Some(x as i16) } else { None }
+}
+
+#[unsafe(no_mangle)]
+pub fn res_byte(x: u32) -> Result<u8, ()> {
+    if x > 6 { Ok(x as u8) } else { Err(()) }
+}
+
+#[unsafe(no_mangle)]
+pub fn res_short(x: u32) -> Result<u16, i16> {
+    if x > 6 { Ok(x as u16) } else { Err(1) }
+}
+
+#[unsafe(no_mangle)]
+pub fn split_narrow(a: u32, b: u32, c: u32, v: Option<u16>, d: u32) -> u32 {
+    a ^ b ^ c ^ v.unwrap_or(6) as u32 ^ d
+}
+
+#[unsafe(no_mangle)]
+pub fn narrow_error(x: Result<u8, i8>) -> Result<u8, i8> {
+    Ok(x? ^ 42)
+}

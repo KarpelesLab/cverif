@@ -8537,20 +8537,26 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let tag = ctx.tm.zext(tag, 32);
                     prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
                 } else if let Some(v) = ret
-                    && crate::rust::tagged::pair(p, ret_ty)
+                    && let Some(bytes) = crate::rust::tagged::pair_bytes(p, ret_ty)
                 {
-                    let tag_addr = ctx.tm.add_const(v, 4);
+                    let tag_addr = ctx.tm.add_const(v, bytes as u64);
                     let tag = cx.read_bytes(ctx, tag_addr, 1);
-                    let tag = ctx.tm.zext(tag, 32);
-                    prove_eq(ctx, tag, m.regs[0], "Rust return discriminant")?;
+                    // rustc returns {i1, i8}, {i16, i16} or {i32, i32}
+                    // in separate registers. Only the low bits carry data.
+                    let bits = bytes * 8;
+                    let tag_bits = if bytes == 1 { 1 } else { bits };
+                    let tag = ctx.tm.resize(tag, tag_bits, false);
+                    let got_tag = ctx.tm.trunc(m.regs[0], tag_bits);
+                    prove_eq(ctx, tag, got_tag, "Rust return discriminant")?;
                     // On a unit or None path the payload word is unspecified.
-                    let value = cx.read_bytes(ctx, v, 4);
+                    let value = cx.read_bytes(ctx, v, bytes);
+                    let payload = ctx.tm.trunc(m.regs[1], bits);
                     let present = ctx.tm.nonzero(tag);
                     let got = match p.rust_results.get(&ret_ty) {
-                        Some(&(_, err)) if crate::rust::tagged::unit(p, err) => ctx.tm.ite(present, value, m.regs[1]),
-                        Some(&(ok, _)) if crate::rust::tagged::unit(p, ok) => ctx.tm.ite(present, m.regs[1], value),
-                        None => ctx.tm.ite(present, m.regs[1], value),
-                        Some(_) => m.regs[1],
+                        Some(&(_, err)) if crate::rust::tagged::unit(p, err) => ctx.tm.ite(present, value, payload),
+                        Some(&(ok, _)) if crate::rust::tagged::unit(p, ok) => ctx.tm.ite(present, payload, value),
+                        None => ctx.tm.ite(present, payload, value),
+                        Some(_) => payload,
                     };
                     prove_eq(ctx, value, got, "Rust return payload")?;
                 } else if let Some(v) = ret
@@ -10763,7 +10769,9 @@ fn verify_attempt(
     // from source expressions. Keep its register or stack value free.
     let tracked = prog.rust.get(&fid).is_some_and(|a| a.track_caller);
     for t in physical.chain(tracked.then_some(crate::c::ast::UINT)) {
-        let (size, align8) = if indirect_copy(t) {
+        let (size, align8) = if crate::rust::tagged::pair(prog, t) {
+            (8, false)
+        } else if indirect_copy(t) {
             (4, false)
         } else {
             (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8)
@@ -11036,14 +11044,25 @@ fn verify_attempt(
                 let flag = if set { live } else { ctx.tm.not(live) };
                 words.push(ctx.tm.zext(flag, 32));
             }
-            let pair = crate::rust::tagged::pair(prog, ty);
-            if pair || crate::rust::tagged::tag_only(prog, ty) {
-                let one = ctx.tm.konst(32, 1);
-                pre.push(ctx.tm.ule(words[0], one));
+            let pair = crate::rust::tagged::pair_bytes(prog, ty);
+            if pair.is_some() || crate::rust::tagged::tag_only(prog, ty) {
+                // The i1 parameter is zero extended. For i16 the upper
+                // half of the argument register remains unconstrained.
+                let bits = if pair == Some(2) { 16 } else { 32 };
+                let tag = ctx.tm.trunc(words[0], bits);
+                let one = ctx.tm.konst(bits, 1);
+                pre.push(ctx.tm.ule(tag, one));
             }
-            if pair {
+            if let Some(bytes) = pair {
                 // Discriminant first in the ABI, payload first in the IR.
                 words.swap(0, 1);
+                if bytes < 4 {
+                    let split = bytes * 8;
+                    let payload = ctx.tm.trunc(words[0], split);
+                    let tag = ctx.tm.trunc(words[1], 32 - split);
+                    words[0] = ctx.tm.concat(tag, payload);
+                    words.pop();
+                }
             }
             struct_args.push((base, words));
             args.push(base);
@@ -11990,9 +12009,9 @@ fn verify_attempt(
             .push("Rust Option<()> and Result<(), ()> use a zero-extended boolean tag".into());
     }
     if ctx.rust.pair_abi {
-        out.report
-            .assumes
-            .push("Rust Option and Result word pairs use a 32-bit tag followed by the payload".into());
+        out.report.assumes.push(
+            "Rust Option and Result use separate tag and payload words (u8: i1 tag, u16: i16 tag, u32: i32 tag)".into(),
+        );
     }
     if ctx.rust.pin_drop {
         out.report

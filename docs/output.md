@@ -311,7 +311,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust native 8-bit and 16-bit integer arguments and results use only the low bits` | [Rust narrow integers](rust.md#function-names-and-calling-conventions) |
 | `Rust native 128-bit integers pass as two aligned 64-bit halves, low half first, and return through an 8-byte aligned buffer in r0` | [Rust 128-bit integers](rust.md#function-names-and-calling-conventions) |
 | `Rust 64-bit integers use AAPCS doubleword alignment and word order` | [Rust 64-bit integers](rust.md#function-names-and-calling-conventions) |
-| `Rust Option and Result word pairs use a 32-bit tag followed by the payload` | [Rust variants](rust.md#function-names-and-calling-conventions) |
+| `Rust Option and Result use separate tag and payload words (u8: i1 tag, u16: i16 tag, u32: i32 tag)` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust Option<()> and Result<(), ()> use a zero-extended boolean tag` | [Rust variants](rust.md#function-names-and-calling-conventions) |
 | `Rust core paths and std re-exports refer to the standard core library` | [Rust core operations](rust.md#semantics-and-limits) |
 | `Rust atomic operations use the single-threaded access and barrier model` | [Rust atomics](rust.md#semantics-and-limits) |

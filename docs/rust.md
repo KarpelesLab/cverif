@@ -572,10 +572,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   example `word.map_or(0, NonZeroU32::get)` or
   `words.iter().copied().filter_map(NonZeroU32::new)`.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
-- For native `Option<T>` and `Result<T, E>` with 32-bit integer payloads,
-  the report records the assumed word order. The first word is the tag
-  (zero for `None` or `Ok`, one for `Some` or `Err`). The second word is
-  checked on every path that carries an integer. For `Result<(), E>`
+- Native `Option<T>` and `Result<T, E>` with 8-, 16- or 32-bit integer
+  payloads use a tag word followed by a payload word. If both variants
+  carry integers they must have equal width. The tag is zero for `None`
+  or `Ok`, one for `Some` or `Err`. For byte payloads the incoming tag
+  is zero extended and the returned tag uses a single bit. For 16- and
+  32-bit payloads the tag occupies as many low bits as the payload.
+  Only the payload's low bits are checked on paths carrying an integer.
+  The report records the assumed register convention. For `Result<(), E>`
   or `Result<T, ()>`, the unit variant leaves that word unspecified,
   as does `None` in an `Option`.
   An opaque call returning this pair can remain unsupported.
