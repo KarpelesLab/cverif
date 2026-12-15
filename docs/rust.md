@@ -707,6 +707,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   integer, `bool` or `char` parameter with a standard `Ord` bound.
   A `PartialOrd` bound also works for floating-point comparisons such as
   `fn ordered<T: PartialOrd>(x: T, y: T) -> bool { x.partial_cmp(&y).is_some() }`.
+  Qualified calls such as `T::eq(&x, &y)` and `<T as Ord>::cmp(&x, &y)`
+  require the corresponding trait or a bound that implies it.
   Bounds can appear inline or in a `where` clause. A direct parameter,
   local copy or borrow keeps its own bounds even when two parameters
   specialize to the same type. Unknown traits and predicates on references

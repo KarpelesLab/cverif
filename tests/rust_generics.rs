@@ -848,7 +848,7 @@ mod rust_source;
 
 #[test]
 fn rustc_generic_order() {
-    rust_source::check_fixture_with("rust_generic_order", 7, |image| {
+    rust_source::check_fixture_with("rust_generic_order", 11, |image| {
         let source = include_str!("corpus/rust_generic_order.rs");
         let run = |name: &str, from: &str, to: &str| {
             assert!(source.contains(from));
@@ -865,6 +865,10 @@ fn rustc_generic_order() {
             ("smaller", "z.min(y)", "z.max(y)"),
             ("bounded", "-90i16", "-91i16"),
             ("tiebreak", "c.cmp(&d)", "d.cmp(&c)"),
+            ("qualified", "::cmp(&x, &y)", "::cmp(&y, &x)"),
+            ("same", "T::eq", "T::ne"),
+            ("at_least", "::ge(&x", "::gt(&x"),
+            ("before", " && x.ne(y)", ""),
         ] {
             let status = run(name, from, to);
             assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
@@ -878,6 +882,10 @@ fn rustc_generic_order() {
             ("bounded", "limit<T: Ord>", "limit<T: PartialOrd>"),
             ("tiebreak", "U: Ord", "U: PartialOrd"),
             ("tiebreak", "c.cmp(&d)", "a.cmp(&b)"),
+            ("qualified", "via_trait<T: Ord>", "via_trait<T: PartialOrd>"),
+            ("same", "via_type<T: PartialEq>", "via_type<T: Copy>"),
+            ("at_least", "via_parent<T: Ord>", "via_parent<T: Eq>"),
+            ("before", "predicate<T: PartialOrd>", "predicate<T: PartialEq>"),
         ] {
             let status = run(name, from, to);
             assert!(matches!(status, Status::Unsupported(_)), "{name} {status:?}");

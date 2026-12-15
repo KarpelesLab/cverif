@@ -15,11 +15,11 @@ pub(super) fn comparison_op(method: &str) -> Option<&'static str> {
     })
 }
 
-fn comparison_trait(method: &str) -> Option<&'static str> {
+pub(super) fn comparison_trait(method: &str) -> Option<&'static str> {
     match method {
-        "cmp" => Some("Ord"),
-        "eq" | "ne" => Some("PartialEq"),
-        "partial_cmp" | "lt" | "le" | "gt" | "ge" => Some("PartialOrd"),
+        "cmp" => Some(derive::ORD),
+        "eq" | "ne" => Some(derive::PARTIAL_EQ),
+        "partial_cmp" | "lt" | "le" | "gt" | "ge" => Some(derive::PARTIAL_ORD),
         _ => None,
     }
 }
@@ -48,22 +48,32 @@ impl<'a> Parser<'_, 'a> {
         let Some(interface) = comparison_trait(method) else {
             return false;
         };
-        if let Some(item) = self.names.standard_item(path) {
-            return item.strip_prefix("cmp::") == Some(interface);
-        }
-        spelling == interface
-            && path == modules::join(self.module, spelling)
-            && !self.names.is_imported(path)
-            && self.unshadowed_prelude(interface)
+        self.names.derive_trait(self.module, spelling, path) == Some(interface)
+            && (self.names.standard_item(path).is_some() || self.unshadowed_prelude(spelling))
     }
 
-    /// Resolve a fully qualified scalar method before the lookup for
-    /// nominal owners. Keep type parameters in the bound resolver.
+    /// Type-qualified calls on a type parameter use its bounds even
+    /// when two parameters specialize to the same scalar.
+    fn check_comparison_bound(&self, param: &str, method: &str) -> Result<()> {
+        if self.names.primitive_params.contains(&modules::join(self.module, param))
+            && !self
+                .names
+                .associated
+                .bounds
+                .get(param)
+                .is_some_and(|bounds| bounds.iter().any(|b| Some(b.as_str()) == comparison_trait(method)))
+        {
+            return Err(format!("unresolved Rust comparison '{param}::{method}'"));
+        }
+        Ok(())
+    }
+
+    /// Resolve a fully qualified scalar method before nominal methods.
     pub(super) fn qualified_cmp(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
         let mut scan = *c;
         scan.expect("<")?;
         let owner = scan.peek();
-        if owner == "Self" || self.names.primitive_params.contains(&modules::join(self.module, owner)) {
+        if owner == "Self" {
             return Ok(None);
         }
         let Ok(ty) = scan.scalar_type(&self.names, self.module) else {
@@ -80,6 +90,7 @@ impl<'a> Parser<'_, 'a> {
             return Ok(None);
         }
         let method = scan.next()?;
+        self.check_comparison_bound(owner, method)?;
         if !(self.ordered_scalar(ty)
             || float(ty)
             || self.names.enum_comparison(ty, comparison_op(method).unwrap_or(method)))
@@ -103,6 +114,14 @@ impl<'a> Parser<'_, 'a> {
         let prefix = spelling.rsplit_once("::").map_or("", |(prefix, _)| prefix);
         if self.comparison_path(prefix, owner, method) {
             return self.cmp_refs(method, None, c.group("(")?, depth).map(Some);
+        }
+        if self.names.primitive_params.contains(owner)
+            && owner == modules::join(self.module, prefix)
+            && comparison_trait(method).is_some()
+        {
+            self.check_comparison_bound(prefix, method)?;
+            let ty = self.names.types.named[owner];
+            return self.cmp_refs(method, Some(ty), c.group("(")?, depth).map(Some);
         }
         let ty = self.names.types.ordering;
         if self.names.standard_item(owner) != Some("cmp::Ordering") && self.names.types.named.get(owner) != Some(&ty) {

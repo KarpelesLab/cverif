@@ -46,6 +46,26 @@ fn either<T: PartialOrd<T>, U: Ord>(a: T, b: T, c: U, d: U) -> bool {
     a.partial_cmp(&b).unwrap_or(Ordering::Less).then(c.cmp(&d)).is_ge()
 }
 
+#[inline(always)]
+fn via_trait<T: Ord>(x: T, y: T) -> Ordering {
+    <T as Ord>::cmp(&x, &y)
+}
+
+#[inline(always)]
+fn via_type<T: PartialEq>(x: T, y: T) -> bool {
+    T::eq(&x, &y)
+}
+
+#[inline(always)]
+fn via_parent<T: Ord>(x: T, y: T) -> bool {
+    <T as core::cmp::PartialOrd>::ge(&x, &y)
+}
+
+#[inline(always)]
+fn predicate<T: PartialOrd>(x: &T, y: &T) -> bool {
+    x.le(y) && x.ne(y)
+}
+
 #[unsafe(no_mangle)]
 pub fn generic(x: u32, y: u32) -> Ordering {
     go(x, y)
@@ -79,4 +99,24 @@ pub fn bounded(x: i16) -> i16 {
 #[unsafe(no_mangle)]
 pub fn tiebreak(a: u32, b: u32, c: u32, d: u32) -> bool {
     either(a, b, c, d)
+}
+
+#[unsafe(no_mangle)]
+pub fn qualified(x: u32, y: u32) -> Ordering {
+    via_trait(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub fn same(x: i16, y: i16) -> bool {
+    via_type(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub fn at_least(x: i16, y: i16) -> bool {
+    via_parent(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub fn before(x: &u32, y: &u32) -> bool {
+    predicate(x, y)
 }

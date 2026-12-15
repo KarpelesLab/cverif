@@ -218,14 +218,12 @@ enum ScalarMethod {
 
 fn scalar_method(name: &str) -> Option<ScalarMethod> {
     Some(match name {
-        "cmp" | "min" | "max" | "clamp" => ScalarMethod::Comparison(derive::ORD),
-        "partial_cmp" | "lt" | "le" | "gt" | "ge" => ScalarMethod::Comparison(derive::PARTIAL_ORD),
-        "eq" | "ne" => ScalarMethod::Comparison(derive::PARTIAL_EQ),
+        "min" | "max" | "clamp" => ScalarMethod::Comparison(derive::ORD),
         "is_lt" | "is_le" | "is_eq" | "is_ne" | "is_gt" | "is_ge" | "reverse" | "then" | "then_with" => {
             ScalarMethod::Ordering
         }
         "is_some" | "is_none" | "unwrap_or" => ScalarMethod::OptionOrdering,
-        _ => return None,
+        _ => ScalarMethod::Comparison(cmp::comparison_trait(name)?),
     })
 }
 
@@ -243,7 +241,7 @@ impl Template<'_> {
         // and check_builtin_method rejects any primitive fallback.
         let has_record = args.iter().any(|arg| root.types.is_struct(arg.ty));
         let mut methods = self.body.t.windows(3).filter_map(|t| {
-            (t[0].text == "."
+            ((t[0].text == "." || t[0].text == "::" && cmp::comparison_trait(t[1].text).is_some())
                 && t[2].text == "("
                 && !matches!(t[1].text, "len" | "is_empty")
                 && !(has_record && root.builtin_shadows.contains(t[1].text)))
