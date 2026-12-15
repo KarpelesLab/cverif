@@ -249,19 +249,26 @@ impl<'s> V0<'s> {
         Some(format!("<{args}>"))
     }
 
-    fn interface(&mut self, drop_method: Option<&str>) -> Option<String> {
-        // A Drop impl names core as a second crate. Parse its path in
+    fn interface(&mut self, implementation: Option<bool>) -> Option<String> {
+        // A standard trait impl names core as a second crate. Parse its path in
         // isolation so a backreference to the owner cannot supply it,
         // and leave the original root for the instantiating crate.
-        if let Some(method) = drop_method
+        if let Some(concrete) = implementation
             && self.rest.starts_with("NtNtNtC")
         {
             let mut external = Self::new(self.rest);
-            if external.namespace()? != super::drops::TRAIT || ident(external.rest, true)?.0 != method {
+            let path = external.namespace()?;
+            let expected = match path.as_str() {
+                super::drops::TRAIT if concrete => "drop",
+                super::drops::TRAIT => "pin_drop",
+                super::future::custom::TRAIT if concrete => "poll",
+                _ => return None,
+            };
+            if ident(external.rest, true)?.0 != expected {
                 return None;
             }
             self.rest = external.rest;
-            return Some(super::drops::TRAIT.into());
+            return Some(path);
         }
         let generic = self.eat("I");
         let mut interface = self.namespace()?;
@@ -270,8 +277,8 @@ impl<'s> V0<'s> {
         }
         let root = self.root.as_deref()?;
         let local = interface.strip_prefix(root)?.strip_prefix("::")?;
-        // A local module named core cannot name the external Drop trait.
-        (local != super::drops::TRAIT).then(|| local.to_owned())
+        // A local module named core cannot name an external standard trait.
+        (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT)).then(|| local.to_owned())
     }
 
     fn function(mut self) -> Option<(String, Option<bool>)> {
@@ -299,8 +306,7 @@ impl<'s> V0<'s> {
         }
         if implementation || default {
             // X denotes the concrete impl, Y a default method from the trait.
-            let drop_method = (!generic).then_some(if implementation { "drop" } else { "pin_drop" });
-            let interface = self.interface(drop_method)?;
+            let interface = self.interface((!generic).then_some(implementation))?;
             let root = self.root.as_deref()?;
             let owner = name.strip_prefix(root)?.strip_prefix("::")?;
             name = format!("{root}::<{owner} as {interface}>");

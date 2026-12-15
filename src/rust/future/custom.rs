@@ -3,7 +3,10 @@
 //! method has fresh arguments and locals on every invocation.
 use super::*;
 
+pub(in crate::rust) const TRAIT: &str = "core::future::future::Future";
+
 pub(in crate::rust) struct Implementation<'a> {
+    loc: Loc,
     module: String,
     output: TypeId,
     context: &'a str,
@@ -43,6 +46,7 @@ fn implementation<'a>(
         if attr.unsupported.is_some() || attr.symbol.is_some() || attr.naked || attr.track_caller {
             return Err("unsupported Rust Future item attribute".into());
         }
+        let loc = items.loc();
         let (mut item, body) = items.item()?;
         if item.eat("type") && output.is_none() && body.is_none() {
             item.expect("Output")?;
@@ -81,16 +85,17 @@ fn implementation<'a>(
             item.expect("::")?;
             item.expect("Output")?;
             item.expect(">")?;
-            poll = Some((context, body.ok_or("missing Rust poll body")?));
+            poll = Some((loc, context, body.ok_or("missing Rust poll body")?));
         } else {
             return Err("unexpected item in a Rust Future implementation".into());
         }
         item.done()?;
     }
-    let (context, body) = poll.ok_or("missing Rust poll method")?;
+    let (loc, context, body) = poll.ok_or("missing Rust poll method")?;
     Ok((
         owner,
         Implementation {
+            loc,
             output: output.ok_or("missing Rust Future output type")?,
             context,
             module: module.clone(),
@@ -118,6 +123,63 @@ pub(in crate::rust) fn collect(
         }
     }
     Ok(())
+}
+
+/// A standalone method must work for every valid receiver, independently
+/// of the states reached in an executor. It additionally needs the
+/// receiver's memory layout and the native calling convention of Poll.
+pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
+    let mut methods: Vec<_> = krate.poll_methods.iter().collect();
+    methods.sort_unstable_by_key(|&(ty, _)| *ty);
+    for (&owner, method) in methods {
+        let item = krate.names.item_path(Some(owner), Some(TRAIT), "", "poll");
+        let mut f = declaration(format!("{}::{item}", krate.name).into(), method.loc);
+        let signature = krate.names.types.require_borrow(prog, owner).and_then(|()| {
+            let ret = poll_type(prog, method.output)?;
+            if !tagged::tag_only(prog, ret) && !tagged::pair(prog, ret) {
+                return Err("unsupported Rust Future::poll return convention".into());
+            }
+            Ok(ret)
+        });
+        match signature {
+            Ok(ret) => {
+                let receiver = memory::reference(prog, owner);
+                let context = krate.names.types.context_ref;
+                f.locals = vec![
+                    Local {
+                        name: "self".into(),
+                        ty: receiver,
+                    },
+                    Local {
+                        name: method.context.into(),
+                        ty: context,
+                    },
+                ];
+                f.nparams = 2;
+                let ty = Arc::make_mut(&mut f.ty);
+                ty.params = vec![receiver, context];
+                ty.ret = ret;
+            }
+            Err(why) => f.unsupported = Some(why),
+        }
+        let id = prog.funcs.len() as u32;
+        let ty = f.ty.clone();
+        f.body = Some(Body::default());
+        prog.funcs.push(f);
+        register_function(prog, id, Abi::Native, true, true, vec![]);
+        prog.rust.get_mut(&id).unwrap().pin_poll = true;
+        krate.items.push(Item {
+            bindings: vec![],
+            trait_default: false,
+            owner: Some(owner),
+            interface: Some(TRAIT.into()),
+            module: method.module.clone(),
+            name: "poll",
+            id,
+            ty,
+            body: Some(method.body),
+        });
+    }
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -209,6 +271,9 @@ impl<'a> Parser<'_, 'a> {
             c.expect("get_mut")?;
             self.check_builtin_method("get_mut")?;
             c.group("(")?.done()?;
+            if memory::is_ref(self.prog, ty) {
+                return Ok(value);
+            }
             return self.borrow(value);
         }
         self.field(value, c.next()?)

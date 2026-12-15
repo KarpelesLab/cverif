@@ -364,6 +364,8 @@ fn rustc_custom_future() {
         &[
             ("x ^ 3", "x ^ 4"),
             ("a ^ b ^ 27", "a ^ b ^ 22"),
+            ("STEP: u32 = 13", "STEP: u32 = 14"),
+            ("a ^ b ^ 123", "a ^ b ^ 124"),
             ("wrapping_add(1)", "wrapping_add(2)"),
         ],
     );

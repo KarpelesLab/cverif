@@ -254,3 +254,48 @@ fn returned_future_checks_each_live_field_in_its_own_buffer() {
     }
     assert!(parse_text("app.rs", &src.replace("async ", ""), &options(fact)).is_err());
 }
+
+#[test]
+fn exported_poll_needs_the_owner_layout_and_an_exact_standard_trait() {
+    let source = r#"
+        use core::{future::Future, pin::Pin, task::{Poll, Context}};
+        struct Counter { value: u32 }
+        impl Future for Counter {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                self.value = self.value.wrapping_add(1);
+                Poll::Ready(self.value)
+            }
+        }
+    "#;
+    // ldr r1,[r0] ; adds r1,#1 ; str r1,[r0] ; movs r0,#0 ; bx lr
+    let code = [1, 0x68, 1, 0x31, 1, 0x60, 0, 0x20, 0x70, 0x47];
+    let sym = "00001000 T _RNvXC3appNtB2_7CounterNtNtNtC4core6future6future6Future4poll\n";
+    let opts = options("app::Counter size=4 align=4 value@0");
+    let check = |opts: &SourceOptions, bytes: &[u8], names: &str| {
+        let prog = parse_text("app.rs", source, opts).unwrap();
+        let image = Image::from_raw(bytes, 0x1000, names).unwrap();
+        verify(&prog, &image, &Options::default()).funcs
+    };
+    assert!(matches!(
+        check(&SourceOptions::default(), &code, sym)[0].status,
+        Status::Unsupported(_)
+    ));
+    let report = check(&opts, &code, sym).remove(0);
+    assert_eq!(report.status, Status::Proved);
+    assert!(report.assumes.iter().any(|a| a.contains("value@0")));
+    assert!(report.assumes.iter().any(|a| a.contains("Pin<&mut Self>")));
+    for (index, byte) in [(2, 2), (4, 2), (6, 1)] {
+        let mut wrong = code;
+        wrong[index] = byte;
+        assert!(matches!(check(&opts, &wrong, sym)[0].status, Status::Mismatch(_)));
+    }
+    for (from, to) in [
+        ("4core", "4user"),
+        ("6Future", "6FuturQ"),
+        ("4poll", "4drop"),
+        ("4poll", "4poll.llvm"),
+    ] {
+        assert!(check(&opts, &code, &sym.replace(from, to)).is_empty(), "{from}");
+    }
+}

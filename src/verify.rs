@@ -12023,6 +12023,11 @@ fn verify_attempt(
             .assumes
             .push("Rust Poll uses tag 0 for Ready and 1 for Pending".into());
     }
+    if ctx.rust.pin_poll {
+        out.report
+            .assumes
+            .push("Rust Future::poll receives Pin<&mut Self> and &mut Context as pointer words".into());
+    }
     if ctx.rust.pin_drop {
         out.report
             .assumes

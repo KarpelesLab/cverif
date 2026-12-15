@@ -1123,6 +1123,13 @@ requirements.
   and update it through `mut self: Pin<&mut Self>`. Using `self.get_mut()`
   or `self.as_mut().get_mut()` needs a known record layout. The context
   stays opaque. Generic implementations and destructors are unsupported.
+  If rustc emits a separate `poll` method, its Rust v0 symbol must name
+  the concrete owner and `core::future::future::Future`. Checking that
+  entry point requires a known owner layout and a supported native
+  `Poll` return type. The verifier assumes two pointer arguments for the
+  pinned receiver and the context. It checks the return value and changes
+  to the receiver for every valid input state, including states the
+  wrapper never reaches.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`

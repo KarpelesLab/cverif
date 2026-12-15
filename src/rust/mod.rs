@@ -66,6 +66,7 @@ pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub panic_abort: bool,
     pub pin_drop: bool,
+    pub pin_poll: bool,
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
@@ -1239,6 +1240,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         Assumptions {
             panic_abort: false,
             pin_drop: false,
+            pin_poll: false,
             unchecked: false,
             core_paths: nonzero_values || nonzero_option || poll_abi,
             poll_abi,
@@ -1402,6 +1404,7 @@ pub(crate) fn parse_unit(
     }
     future::custom::collect(prog, &mut krate, &incomplete)?;
     functions(prog, externs, &mut krate, opts)?;
+    future::custom::install(prog, &mut krate);
     if let (Some(source), Some(core)) = (&opts.rust_src, &core) {
         standard::install(prog, &mut krate, &source.drop_path, core)?;
     }
@@ -1480,6 +1483,9 @@ pub(crate) fn parse_unit(
                 array_traits: declared != trait_count || incomplete.contains(&module),
                 prog,
             };
+            if parser.prog.rust[&id].pin_poll {
+                parser.futures.receivers.insert(0);
+            }
             let tree = if naked {
                 parser.naked_asm(body)
             } else {

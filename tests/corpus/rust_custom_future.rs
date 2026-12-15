@@ -1,9 +1,18 @@
 #![no_std]
-use core::{future::Future, pin::{Pin, pin}, task::{Context, Poll}};
+use core::{
+    future::Future,
+    pin::{Pin, pin},
+    task::{Context, Poll},
+};
 
 mod steps {
-    use core::{future::Future as Task, pin::Pin as Pinned, task::{Poll as State, Context as Cx}};
+    use core::{
+        future::Future as Task,
+        pin::Pin as Pinned,
+        task::{Context as Cx, Poll as State},
+    };
     const STEP: u32 = 13;
+    #[repr(C)]
     pub struct Once {
         pub word: u32,
         pub first: bool,
@@ -11,6 +20,7 @@ mod steps {
 
     impl Task for Once {
         type Output = u32;
+        #[inline(never)]
         fn poll(mut self: Pinned<&mut Self>, _: &mut Cx<'_>) -> State<Self::Output> {
             if self.first {
                 self.first = false;
@@ -24,7 +34,10 @@ mod steps {
 
 #[unsafe(no_mangle)]
 pub fn direct(x: u32, cx: &mut Context<'_>) -> u32 {
-    let mut f = pin!(steps::Once { word: x ^ 3, first: true });
+    let mut f = pin!(steps::Once {
+        word: x ^ 3,
+        first: true
+    });
     if f.as_mut().poll(cx).is_ready() {
         return 0;
     }
@@ -54,6 +67,7 @@ struct Counter(u32);
 
 impl Future for Counter {
     type Output = u32;
+    #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
         this.0 = this.0.wrapping_add(1);
@@ -65,7 +79,9 @@ impl Future for Counter {
 pub fn repoll(x: u32, cx: &mut Context<'_>) -> u32 {
     let start = Counter(x);
     let mut f = pin!(start);
-    let Poll::Ready(a) = f.as_mut().poll(cx) else { return 0; };
+    let Poll::Ready(a) = f.as_mut().poll(cx) else {
+        return 0;
+    };
     match f.poll(cx) {
         Poll::Ready(b) => a ^ b ^ 123,
         Poll::Pending => 2,

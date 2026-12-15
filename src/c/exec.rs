@@ -12258,6 +12258,7 @@ impl<'a> CExec<'a> {
             ctx.rust.native_record_abi |= a.native_record_abi;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pin_drop |= a.pin_drop;
+            ctx.rust.pin_poll |= a.pin_poll;
             ctx.rust.nonzero_values |= a.nonzero_values;
             ctx.rust.nonzero_option |= a.nonzero_option;
             ctx.rust.pair_abi |= a.pair_abi;
