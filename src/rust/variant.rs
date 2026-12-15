@@ -1,9 +1,9 @@
 //! Data enums with scalar or aggregate fields. An integer representation specifies the tag
 //! and payload layout. Other enums get a private layout for local use only.
 
-use super::{block_expr::sequence, expr::expr, *};
+use super::{block_expr::sequence, expr::expr, pattern::Interval, *};
 use crate::term::{T, Terms};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The tag is the only common field of the logical record. Keep all
 /// alternatives in declaration order. Each contains scalar fields and
@@ -439,25 +439,39 @@ struct Binding<'a> {
     explicit: bool,
 }
 
-#[derive(Clone, Copy)]
-struct NestedTag {
+#[derive(Clone)]
+struct FieldTest {
     offset: u32,
     ty: TypeId,
-    tag: u64,
+    alternatives: Vec<Interval>,
+}
+
+impl FieldTest {
+    fn key(&self) -> (u32, TypeId) {
+        (self.offset, self.ty)
+    }
+
+    fn matches(&self, n: i128) -> bool {
+        self.alternatives.iter().any(|r| r.low <= n && n <= r.high)
+    }
 }
 
 #[derive(Default)]
 struct Pattern<'a> {
-    tags: Vec<NestedTag>,
+    tests: Vec<FieldTest>,
     bindings: Vec<Binding<'a>>,
 }
 
-/// All rows have matched the same outer variant. Partition the remaining
-/// unguarded patterns by their first nested discriminant. A binding or
-/// wildcard for that field covers every value at that position. Testing
-/// one field at a time handles sibling enums without generating all
-/// combinations of values that the source never distinguishes.
-fn covers_nested(p: &Program, rows: &[&[NestedTag]], budget: &mut usize) -> bool {
+impl Pattern<'_> {
+    fn size(&self) -> usize {
+        self.bindings.len() + self.tests.iter().map(|t| t.alternatives.len()).sum::<usize>()
+    }
+}
+
+/// All rows have matched the same outer variant. Partition unguarded
+/// patterns by one field at a time. A wildcard for that field covers
+/// every value and continues to constrain any remaining siblings.
+fn covers_nested(p: &Program, rows: &[&[FieldTest]], budget: &mut usize) -> bool {
     if rows.is_empty() || *budget == 0 {
         return false;
     }
@@ -466,25 +480,42 @@ fn covers_nested(p: &Program, rows: &[&[NestedTag]], budget: &mut usize) -> bool
         return true;
     }
     // A parent tag is always at a lower offset than its children.
-    let key = |t: &NestedTag| (t.offset, t.ty);
-    let first = rows.iter().map(|row| key(&row[0])).min().unwrap();
-    let mut groups = BTreeMap::new();
-    let mut any = Vec::new();
-    for &row in rows {
-        if key(&row[0]) == first {
-            groups.entry(row[0].tag).or_insert_with(Vec::new).push(&row[1..]);
-        } else {
-            any.push(row);
+    let first = rows.iter().map(|row| row[0].key()).min().unwrap();
+    let ty = first.1;
+    let mut points = BTreeSet::new();
+    if let Some(tags) = p.rust_enums.get(&ty) {
+        if tags.len() > *budget {
+            return false;
+        }
+        points.extend(tags.iter().map(|&tag| Interval::point(p, ty, tag).low));
+    } else {
+        // Between consecutive endpoints every pattern has the same
+        // truth value. Check just the first value of each such interval.
+        let domain = Interval::domain(p, ty);
+        points.insert(domain.low);
+        for row in rows.iter().filter(|r| r[0].key() == first) {
+            for range in &row[0].alternatives {
+                points.insert(range.low);
+                if range.high < domain.high {
+                    points.insert(range.high + 1);
+                }
+            }
+        }
+        if ty == RUST_CHAR {
+            points.retain(|&n| !(0xd800..=0xdfff).contains(&n));
+            points.insert(0xe000);
         }
     }
-    if groups.len() < p.rust_enums[&first.1].len() {
-        // A missing alternative must be covered entirely by wildcards.
-        // Those same rows will also cover every explicit alternative.
-        return covers_nested(p, &any, budget);
-    }
-    groups.values_mut().all(|branch| {
-        branch.extend_from_slice(&any);
-        covers_nested(p, branch, budget)
+    points.into_iter().all(|n| {
+        let mut branch = Vec::new();
+        for &row in rows {
+            if row[0].key() != first {
+                branch.push(row);
+            } else if row[0].matches(n) {
+                branch.push(&row[1..]);
+            }
+        }
+        covers_nested(p, &branch, budget)
     })
 }
 
@@ -665,14 +696,14 @@ impl<'a> Parser<'_, 'a> {
         Some((self.names.types.variants.get(&path)?.clone(), deref))
     }
 
-    fn variant_pattern(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+    fn variant_pattern(&mut self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Pattern<'a>> {
         let mut pattern = Pattern::default();
         self.pattern_fields(variant, src, 0, &mut pattern, 0)?;
         Ok(pattern)
     }
 
     fn pattern_fields(
-        &self,
+        &mut self,
         variant: &Variant,
         src: &mut Cursor<'a>,
         base: u32,
@@ -688,7 +719,8 @@ impl<'a> Parser<'_, 'a> {
         let mut fields = src.group(variant.style)?;
         let mut seen = HashSet::new();
         while !fields.t.is_empty() {
-            if fields.eat("..") {
+            if fields.peek() == ".." && fields.t.get(1).is_none_or(|t| t.text == ",") {
+                fields.next()?;
                 fields.eat(",");
                 fields.done()?;
                 return Ok(());
@@ -718,32 +750,17 @@ impl<'a> Parser<'_, 'a> {
                 if deref || inner.ty != field.ty {
                     return Err("Rust nested variant pattern type mismatch".into());
                 }
-                pattern.tags.push(NestedTag {
+                pattern.tests.push(FieldTest {
                     offset: field.offset,
                     ty: inner.tag_ty,
-                    tag: inner.tag,
+                    alternatives: vec![Interval::point(self.prog, inner.tag_ty, inner.tag)],
                 });
                 self.pattern_fields(&inner, &mut nested, field.offset, pattern, depth + 1)?;
                 fields = nested;
             } else {
-                let explicit = fields.eat("ref");
-                let mutable = fields.eat("mut");
-                let name = fields.binding_name()?;
-                if name != "_" {
-                    if self.names.may_be_pattern(self.module, name)
-                        || matches!(macros::spelling(name), "true" | "false" | "None")
-                    {
-                        return Err("expected a simple Rust variant binding".into());
-                    }
-                    pattern.bindings.push(Binding {
-                        name,
-                        field,
-                        mutable,
-                        explicit,
-                    });
-                }
+                self.pattern_field(&mut fields, field, pattern, depth)?;
             }
-            if pattern.tags.len() + pattern.bindings.len() > 96 {
+            if pattern.size() > 96 {
                 return Err("Rust variant binding limit".into());
             }
             if !fields.eat(",") {
@@ -753,6 +770,56 @@ impl<'a> Parser<'_, 'a> {
         if seen.len() != variant.fields.len() {
             return Err("incomplete Rust variant pattern".into());
         }
+        Ok(())
+    }
+
+    fn pattern_field(
+        &mut self,
+        fields: &mut Cursor<'a>,
+        field: Field,
+        pattern: &mut Pattern<'a>,
+        depth: usize,
+    ) -> Result<()> {
+        if fields.eat("_") {
+            return Ok(());
+        }
+        let mut scan = *fields;
+        let explicit = scan.eat("ref");
+        let mutable = scan.eat("mut");
+        let binding = scan.binding_name().ok().filter(|name| {
+            matches!(scan.peek(), "" | "," | "@")
+                && !matches!(macros::spelling(name), "true" | "false" | "None" | "_")
+                && !self.names.may_be_pattern(self.module, name)
+        });
+        if let Some(name) = binding {
+            if pattern.bindings.iter().any(|b| b.name == name) {
+                return Err("duplicate Rust pattern binding".into());
+            }
+            pattern.bindings.push(Binding {
+                name,
+                field: field.clone(),
+                mutable,
+                explicit,
+            });
+            *fields = scan;
+            if !fields.eat("@") {
+                return Ok(());
+            }
+        } else if explicit || mutable {
+            return Err("expected a Rust pattern binding".into());
+        }
+        let mut alternatives = vec![self.scalar_pattern(fields, field.ty, depth)?];
+        while fields.eat("|") {
+            if binding.is_some() || alternatives.len() >= 64 {
+                return Err("complex Rust or-pattern".into());
+            }
+            alternatives.push(self.scalar_pattern(fields, field.ty, depth)?);
+        }
+        pattern.tests.push(FieldTest {
+            offset: field.offset,
+            ty: field.ty,
+            alternatives,
+        });
         Ok(())
     }
 
@@ -805,12 +872,15 @@ impl<'a> Parser<'_, 'a> {
             saves.push(assign);
         }
         let mut test = variant.test(member(&place, variant.tag_ty, 0));
-        // A nested tag is a typed load. Visit it only if its parent
-        // matched, then initialize bindings after every tag succeeds.
-        for nested in pattern.tags {
-            let tag = member(&place, nested.ty, nested.offset);
-            let expected = expr(loc, nested.ty, EK::Const(nested.tag));
-            let check = Self::boolean(loc, EK::Bin(BinOp::Eq, Box::new(tag), Box::new(expected)));
+        // Read a typed field only if its parent matched. Bindings
+        // are initialized after every field test succeeds.
+        for field in pattern.tests {
+            let value = member(&place, field.ty, field.offset);
+            let mut ranges = field.alternatives.into_iter();
+            let mut check = ranges.next().unwrap().test(self.prog, value.clone());
+            for range in ranges {
+                check = self.binary("||", check, range.test(self.prog, value.clone()))?;
+            }
             test = self.binary("&&", test, check)?;
         }
         Ok(Arm {
@@ -849,7 +919,7 @@ impl<'a> Parser<'_, 'a> {
         let loc = value.loc;
         let (save, read) = self.variant_scrutinee(value)?;
         let mut binding_count = 0;
-        let mut covered = BTreeMap::<u64, Vec<Vec<NestedTag>>>::new();
+        let mut covered = BTreeMap::<u64, Vec<Vec<FieldTest>>>::new();
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
@@ -866,8 +936,8 @@ impl<'a> Parser<'_, 'a> {
                 let (variant, deref) = self.variant_path(&mut arms).ok_or("unknown Rust variant")?;
                 tag = Some(variant.tag);
                 let pattern = self.variant_pattern(&variant, &mut arms)?;
-                binding_count += pattern.bindings.len() + pattern.tags.len();
-                nested = pattern.tags.clone();
+                binding_count += pattern.size();
+                nested = pattern.tests.clone();
                 if binding_count > 96 {
                     return Err("Rust variant binding limit".into());
                 }
@@ -887,7 +957,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 test = self.binary("&&", test, guard)?;
             } else if let Some(tag) = tag {
-                nested.sort_unstable_by_key(|t| (t.offset, t.ty));
+                nested.sort_unstable_by_key(FieldTest::key);
                 covered.entry(tag).or_default().push(nested);
             }
             arms.expect("=>")?;

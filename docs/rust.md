@@ -1222,10 +1222,15 @@ requirements.
   can itself be a data enum with a known representation. A `match` or
   `if let` can bind the inner enum or inspect it directly with a pattern
   such as `Outer::Item(Inner::Value(n))`. This works for tuple and named
-  fields, including borrowed values. A `match` must cover every combination
-  of variants in sibling fields, either explicitly or with wildcards.
-  Arms with guards do not count toward coverage. The verifier checks
-  each inner value only when all enclosing variants are active.
+  fields, including borrowed values. Scalar fields can match literals,
+  named constants, fieldless enum variants and alternatives such as
+  `Command(RESET | b'A'..=b'Z')`. Integer and character ranges may omit
+  either bound. A pattern such as `Reading::Level(n @ -10..=7)` tests
+  the range and binds the value for use in the guard and body.
+  A `match` must cover every combination of sibling fields, either
+  explicitly or with wildcards. Arms with guards do not count toward
+  coverage. The verifier checks each inner value only when all
+  enclosing variants are active.
   Pointer fields, nested destructors and structs with unspecified
   layouts remain unsupported.
   Expansion is limited to 16,384 fields, array elements and nested

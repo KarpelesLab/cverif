@@ -5,13 +5,93 @@ use super::expr::expr;
 use super::*;
 use std::collections::HashSet;
 
+/// Inclusive bounds in numeric order. An i128 can represent every supported
+/// signed and unsigned scalar and the successor of u64::MAX.
+#[derive(Clone, Copy)]
+pub(super) struct Interval {
+    pub low: i128,
+    pub high: i128,
+}
+
+impl Interval {
+    pub fn domain(p: &Program, ty: TypeId) -> Self {
+        let width = 1i128 << p.bits(ty);
+        let (low, high) = match ty {
+            BOOL => (0, 1),
+            RUST_CHAR => (0, char::MAX as i128),
+            _ if p.is_signed(ty) => (-width / 2, width / 2 - 1),
+            _ => (0, width - 1),
+        };
+        Self { low, high }
+    }
+
+    pub fn point(p: &Program, ty: TypeId, bits: u64) -> Self {
+        let n = if p.is_signed(ty) {
+            bits as i64 as i128
+        } else {
+            bits as i128
+        };
+        Self { low: n, high: n }
+    }
+
+    pub fn test(self, p: &Program, value: Expr) -> Expr {
+        let (loc, ty) = (value.loc, value.ty);
+        let bound = |n| Box::new(expr(loc, ty, EK::Const(n as u64)));
+        let value = Box::new(value);
+        if self.low == self.high {
+            return Parser::boolean(loc, EK::Bin(BinOp::Eq, value, bound(self.low)));
+        }
+        let domain = Self::domain(p, ty);
+        let low = Parser::boolean(loc, EK::Bin(BinOp::Le, bound(self.low), value.clone()));
+        let high = Parser::boolean(loc, EK::Bin(BinOp::Le, value, bound(self.high)));
+        if self.low == domain.low {
+            high
+        } else if self.high == domain.high {
+            low
+        } else {
+            Parser::boolean(loc, EK::LogAnd(Box::new(low), Box::new(high)))
+        }
+    }
+}
+
 impl<'a> Parser<'_, 'a> {
-    fn pattern_bound(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<Expr> {
-        let loc = src.loc();
+    fn pattern_bound(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<i128> {
         let value = self.atom(src, depth + 1)?;
         let value = self.resolve(value, ty)?;
         let bits = constant::fold(self.prog, &value).ok_or("expected constant Rust pattern")?;
-        Ok(expr(loc, ty, EK::Const(bits)))
+        Ok(Interval::point(self.prog, ty, bits).low)
+    }
+
+    pub(super) fn scalar_pattern(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<Interval> {
+        if !self.prog.is_integer(ty) {
+            return Err("expected a Rust integer, bool, char or enum pattern".into());
+        }
+        let domain = Interval::domain(self.prog, ty);
+        let left_open = matches!(src.peek(), ".." | "..=");
+        let low = if left_open {
+            domain.low
+        } else {
+            self.pattern_bound(src, ty, depth)?
+        };
+        if !matches!(src.peek(), ".." | "..=") {
+            return Ok(Interval { low, high: low });
+        }
+        if !expr::integer(ty) && ty != RUST_CHAR {
+            return Err("expected an integer or char range pattern".into());
+        }
+        let inclusive = src.next()? == "..=";
+        let high = if !inclusive && matches!(src.peek(), "" | "," | "if" | "=>" | "|") {
+            if left_open {
+                return Err("empty range pattern".into());
+            }
+            domain.high
+        } else {
+            self.pattern_bound(src, ty, depth)? - i128::from(!inclusive)
+        };
+        if low > high {
+            return Err("empty Rust pattern range".into());
+        }
+        Ok(Interval { low, high })
     }
 
     fn test_pattern(&mut self, src: &mut Cursor<'a>, value: &Expr, exact: &mut Vec<u64>, depth: usize) -> Result<Expr> {
@@ -23,33 +103,11 @@ impl<'a> Parser<'_, 'a> {
             let pattern = self.string_literal(src.loc(), src.next()?)?;
             return self.bytes_test(value.clone(), pattern, "eq");
         }
-        let low = if matches!(src.peek(), ".." | "..=") {
-            None
-        } else {
-            Some(self.pattern_bound(src, ty, depth)?)
-        };
-        if matches!(src.peek(), ".." | "..=") {
-            let inclusive = src.next()? == "..=";
-            let high = if !inclusive && matches!(src.peek(), "if" | "=>" | "|") {
-                None
-            } else {
-                let bound = self.pattern_bound(src, ty, depth)?;
-                Some(self.binary(if inclusive { "<=" } else { "<" }, value.clone(), bound)?)
-            };
-            let low = low.map(|l| self.binary(">=", value.clone(), l)).transpose()?;
-            return match (low, high) {
-                (Some(a), Some(b)) => self.binary("&&", a, b),
-                (Some(a), None) | (None, Some(a)) => Ok(a),
-                _ => Err("empty range pattern".into()),
-            };
+        let interval = self.scalar_pattern(src, ty, depth)?;
+        if interval.low == interval.high {
+            exact.push(interval.low as u64);
         }
-        let bound = low.ok_or("expected a pattern")?;
-        let EK::Const(n) = bound.kind else { unreachable!() };
-        exact.push(n);
-        Ok(Self::boolean(
-            bound.loc,
-            EK::Bin(BinOp::Eq, Box::new(value.clone()), Box::new(bound)),
-        ))
+        Ok(interval.test(self.prog, value.clone()))
     }
 
     pub(super) fn match_expr(&mut self, src: &mut Cursor<'a>, depth: usize) -> Result<Expr> {

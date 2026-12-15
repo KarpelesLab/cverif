@@ -782,3 +782,71 @@ fn sibling_patterns_must_cover_every_combination() {
     let missing = src.replace("O::Both(I::Empty, I::Empty) => 0,", "");
     assert!(matches!(report(&missing, code).status, Status::Unsupported(_)));
 }
+
+#[test]
+fn rustc_enum_scalar_patterns() {
+    rust_source::check_fixture_with("rust_enum_patterns", 6, |image| {
+        check_enum_mutations(
+            image,
+            include_str!("corpus/rust_enum_patterns.rs"),
+            &[
+                ("classify", "i8 = -10", "i8 = -9"),
+                ("classify", "if n != 0", "if n != 1"),
+                ("classify", "8..) => 2", "8..) => 5"),
+                ("state", "ready: true", "ready: _"),
+                ("state", "Mode::Manual", "Mode::Manual | Mode::Auto"),
+                ("state", "RESUME | 27", "RESUME | 28"),
+                ("state", "b'A'..=b'Z'", "b'A'..b'Z'"),
+                ("adjust", "8..=limits::RESUME", "8..limits::RESUME"),
+                ("adjust", "*n ^= delta", "*n ^= 0"),
+                ("raw", "0x8000_0000..=", "0x8000_0001..="),
+                ("plane", "=> 5,", "=> 7,"),
+                ("upper", "0x8000_0000_0000_0000", "0x8000_0000_0000_0001"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn sibling_fields_and_ranges_must_be_exhaustive() {
+    let src = "#[repr(u8)] enum V { Pair(i8, bool), Empty }
+        #[no_mangle] pub fn f(v:&V)->u8 {
+            match v {
+                V::Pair(..0, true) => 0,
+                V::Pair(0..=7, _) => 0,
+                V::Pair(8.., true) => 0,
+                V::Pair(_, false) => 0,
+                V::Empty => 0,
+            }
+        }";
+    let code = &[0, 0x20, 0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    for incomplete in [
+        src.replace("0..=7", "0..7"),
+        src.replace("_, false", "1.., false"),
+        src.replace("..0, true", "..0, false"),
+        src.replace("8.., true)", "8.., true) if true"),
+        src.replace("0..=7", "7..0"),
+        src.replace("8.., true", "8u32.., true"),
+    ] {
+        assert!(
+            matches!(report(&incomplete, code).status, Status::Unsupported(_)),
+            "{incomplete}"
+        );
+    }
+}
+
+#[test]
+fn bool_patterns_leave_an_inactive_byte_unrestricted() {
+    let src = "#[repr(u8)] enum V { Flag(bool), Byte(u8) }
+        #[no_mangle] pub fn f(v:&V)->u8 {
+          match v { V::Flag(true) => 1, V::Flag(false) => 0, V::Byte(n) => *n }
+        }";
+    // ldrb r0,[r0,#1]; bx lr
+    let code = &[0x40, 0x78, 0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    assert!(matches!(
+        report(&src.replace("=> *n", "=> *n & 1"), code).status,
+        Status::Mismatch(_)
+    ));
+}
