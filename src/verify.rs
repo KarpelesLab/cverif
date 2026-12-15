@@ -14166,7 +14166,14 @@ fn library_routine(
     //
     // This shortcut proves only the result. An explicit timing request
     // or a caller giving the routine secrets still needs the text check.
-    let contracts = qualify::contracts_at(image, known.addr, None);
+    // An alias might have a different contract. A proof against all
+    // available contracts covers this name only when its own is among
+    // them. A routine with only a reference text needs the text check.
+    let contracts = if qualify::contract(name).is_some() {
+        qualify::contracts_at(image, known.addr, None)
+    } else {
+        Vec::new()
+    };
     let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
     let mut unproved = None;
     if divides && opts.ct_spec.is_none() {

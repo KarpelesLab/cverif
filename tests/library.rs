@@ -453,6 +453,29 @@ fn bit_routines_are_proved_against_their_builtins() {
     }
 }
 
+#[test]
+fn conversion_cannot_borrow_an_alias_division_proof() {
+    // caller tail-calls the conversion. The routine does exactly unsigned
+    // division, which satisfies its other name but cannot prove this call.
+    let code = [0x00, 0xe0, 0x00, 0xbf, 0xb0, 0xfb, 0xf1, 0xf0, 0x70, 0x47]; // b 1004; nop; udiv r0,r0,r1; bx lr
+    let names = "1000 T caller\n1004 T __aeabi_ui2f\n1004 T __aeabi_uidiv\n";
+    let mut image = cverif::image::Image::from_raw(&code, 0x1000, names).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    let src = "float caller(unsigned x) { return (float)x; }";
+    let p = cverif::c::parse_text("aliases.c", src, &Default::default()).unwrap();
+    let r = verify(&p, &image, &Options::default());
+    assert!(
+        matches!(func(&r, "__aeabi_ui2f").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    assert!(
+        matches!(func(&r, "caller").status, Status::Inconclusive(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// Soft-float routines: a comparison is proved against C's comparison of the operands (the
 /// model gives it exactly), and one that compares the bits as integers is a difference; an
 /// addition, correct (libgcc's) or wrong for one class of operands, has no contract its
