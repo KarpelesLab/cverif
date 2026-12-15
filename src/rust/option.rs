@@ -453,6 +453,9 @@ impl<'a> Parser<'_, 'a> {
         let owns_guard = drops::needs_drop(self.prog, &self.names, x.ty);
         if exchange || owns_guard {
             let inner = payload(self.prog, x.ty).ok_or("expected a Rust Option")?;
+            if owns_guard && name == "unwrap" && arg.is_none() {
+                return self.unwrap_guard(x, inner);
+            }
             let EK::Load(place) = &x.kind else {
                 return Err("expected a Rust option local".into());
             };
@@ -477,9 +480,7 @@ impl<'a> Parser<'_, 'a> {
             if arg.is_some() || !matches!(name, "is_some" | "is_none") {
                 return Err("unsupported optional Rust guard operation".into());
             }
-            let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
-            let slot = expr(x.loc, BOOL, EK::Member(place.clone(), offset));
-            let flag = expr(x.loc, BOOL, EK::Load(Box::new(slot)));
+            let flag = self.guard_present(*place.clone(), inner)?;
             return Ok(if name == "is_some" {
                 flag
             } else {
@@ -664,6 +665,26 @@ impl Pattern<'_> {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A guard binding must have a lexical lifetime. An ordinary pattern
+/// can instead initialize its scalar bindings inside the test.
+pub(super) struct Condition {
+    pub test: Expr,
+    pub bindings: Vec<u32>,
+    pub setup: Option<Stmt>,
+    pub active: Option<Stmt>,
+}
+
+impl From<(Expr, Vec<u32>)> for Condition {
+    fn from((test, bindings): (Expr, Vec<u32>)) -> Self {
+        Self {
+            test,
+            bindings,
+            setup: None,
+            active: None,
         }
     }
 }
@@ -911,12 +932,35 @@ impl<'a> Parser<'_, 'a> {
         condition.ok_or_else(|| "missing Rust tagged pattern".into())
     }
 
-    /// Read the condition after `if` or `while`. A let pattern can
-    /// introduce a binding for the successful branch.
+    /// Read a condition in an expression or loop that cannot introduce
+    /// a new guard owner on its successful edge.
     pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Vec<u32>)> {
+        let condition = self.statement_condition(c, depth)?;
+        if condition.active.is_some() {
+            return Err("unsupported Rust guard binding in a loop or expression".into());
+        }
+        Ok((condition.test, condition.bindings))
+    }
+
+    fn guard_binding(&mut self, name: &str, value: Expr) -> (u32, Stmt) {
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: name.into(),
+            ty: value.ty,
+        });
+        let loc = value.loc;
+        let kind = SK::Init {
+            var,
+            zero: false,
+            items: vec![(0, value)],
+        };
+        (var, Stmt { loc, kind })
+    }
+
+    pub(super) fn statement_condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Condition> {
         if !c.eat("let") {
             let cond = self.parse_expr(c, 1, depth)?;
-            return Ok((self.resolve(cond, BOOL)?, vec![]));
+            return Ok((self.resolve(cond, BOOL)?, vec![]).into());
         }
         let mut scan = *c;
         if scan.eat("&") {
@@ -928,21 +972,59 @@ impl<'a> Parser<'_, 'a> {
             let mut source = *c;
             let value = self.value_at(c, None, depth + 1)?;
             source.t = &source.t[..source.t.len() - c.t.len()];
-            return self.tuple_condition(pattern, value, source);
+            return self.tuple_condition(pattern, value, source).map(Into::into);
         }
         let mut scan = *c;
         if let Some((variant, deref)) = self.variant_path(&mut scan) {
             *c = scan;
-            return self.variant_condition(c, &variant, deref, depth);
+            return self.variant_condition(c, &variant, deref, depth).map(Into::into);
         }
         let mut pattern = destructure::take_pattern(c, true)?;
         c.expect("=")?;
         let x = self.parse_expr(c, 1, depth)?;
         let pat = self.tagged_pattern(&mut pattern, x.ty, 0, &mut 192)?;
         pattern.done()?;
+        if let Some(inner) = payload(self.prog, x.ty)
+            && self.names.destructors.contains_key(&inner)
+        {
+            if let Pattern::Tag(some) = pat {
+                // Some(_) and None only inspect the tag of a local.
+                // A temporary would have its own cleanup scope.
+                let method = if some { "is_some" } else { "is_none" };
+                return Ok((self.option_method(x, method, None)?, vec![]).into());
+            }
+            let Pattern::Payload {
+                positive: true,
+                copy: false,
+                name: Some(name),
+                ..
+            } = pat
+            else {
+                return Err("expected a whole Rust guard binding in Some".into());
+            };
+            // A local is borrowed for the test and moved only on Some.
+            // A scrutinee like slot.take() must run exactly once.
+            let (loc, ty) = (x.loc, x.ty);
+            let (setup, source) = if matches!(&x.kind, EK::Load(place) if matches!(place.kind, EK::Local(_))) {
+                (None, x)
+            } else {
+                let (id, init) = self.guard_binding("<guard scrutinee>", x);
+                let place = expr(loc, ty, EK::Local(id));
+                (Some(init), expr(loc, ty, EK::Load(Box::new(place))))
+            };
+            let test = self.option_method(source.clone(), "is_some", None)?;
+            let value = self.unwrap_guard(source, inner)?;
+            let (id, active) = self.guard_binding(name, value);
+            return Ok(Condition {
+                test,
+                bindings: vec![id],
+                setup,
+                active: Some(active),
+            });
+        }
         let (save, value, flag) = self.unpack(x)?;
         let (tests, binding) = self.bind_tagged(&pat, value, flag)?;
-        Ok((then(save, self.tagged_test(tests, None)?), binding))
+        Ok((then(save, self.tagged_test(tests, None)?), binding).into())
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {

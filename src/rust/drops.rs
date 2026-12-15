@@ -206,6 +206,7 @@ fn alternatives<T>(
 const DROP_ARG: &str = "<drop argument>";
 const FORGET_ARG: &str = "<forget argument>";
 const EXCHANGE_ARG: &str = "<option replacement>";
+const UNWRAP_ARG: &str = "<unwrapped guard option>";
 
 impl Parser<'_, '_> {
     // Private payload plus a boolean. No Rust layout is inferred for
@@ -272,9 +273,30 @@ impl Parser<'_, '_> {
         Ok(block_expr::sequence(init, receiver))
     }
 
-    fn is_exchange_argument(&self, prefix: &Expr) -> bool {
-        matches!(&prefix.kind, EK::Assign(dst, _)
-            if matches!(dst.kind, EK::Local(id) if &*self.locals[id as usize].name == EXCHANGE_ARG))
+    pub(super) fn guard_present(&self, place: Expr, inner: TypeId) -> Result<Expr> {
+        let loc = place.loc;
+        let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
+        let slot = expr(loc, BOOL, EK::Member(Box::new(place), offset));
+        Ok(expr(loc, BOOL, EK::Load(Box::new(slot))))
+    }
+
+    /// Move the whole option into private storage. Its payload becomes
+    /// a new owner only after the active tag has been established.
+    pub(super) fn unwrap_guard(&mut self, option: Expr, inner: TypeId) -> Result<Expr> {
+        let loc = option.loc;
+        let (save, saved) = self.save(UNWRAP_ARG, option);
+        let EK::Load(place) = saved.kind else { unreachable!() };
+        let present = self.guard_present(*place.clone(), inner)?;
+        let field = expr(loc, inner, EK::Member(place, 0));
+        let payload = expr(loc, inner, EK::Load(Box::new(field)));
+        let value = self.require_variant(payload, present, None)?;
+        Ok(block_expr::sequence(save, value))
+    }
+
+    fn guard_argument(&self, prefix: &Expr) -> Option<&str> {
+        let EK::Assign(dst, _) = &prefix.kind else { return None };
+        let EK::Local(id) = dst.kind else { return None };
+        Some(&self.locals[id as usize].name)
     }
 
     /// Both functions take ownership by value and return unit. Preserve
@@ -400,7 +422,15 @@ impl Parser<'_, '_> {
                 }
                 _ => return Err("expected a whole local Rust guard".into()),
             },
-            EK::Comma(prefix, receiver) if self.is_exchange_argument(prefix) => {
+            EK::Comma(prefix, _) if self.guard_argument(prefix) == Some(UNWRAP_ARG) => {
+                // The generated tail contains just the checked payload read.
+                // Visit the original scrutinee once to move its ownership.
+                let EK::Assign(_, option) = &mut prefix.kind else {
+                    unreachable!()
+                };
+                self.transfer_guard(option, owners, loop_start)?;
+            }
+            EK::Comma(prefix, receiver) if self.guard_argument(prefix) == Some(EXCHANGE_ARG) => {
                 let EK::Assign(next, replacement) = &mut prefix.kind else {
                     unreachable!()
                 };
@@ -454,9 +484,7 @@ impl Parser<'_, '_> {
         if let Some(inner) = option::payload(self.prog, ty) {
             // A live option is distinct from a live payload. Moving or
             // forgetting the entire binding suppresses this test as well.
-            let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
-            let slot = expr(loc, BOOL, EK::Member(Box::new(place.clone()), offset));
-            let present = expr(loc, BOOL, EK::Load(Box::new(slot)));
+            let present = self.guard_present(place.clone(), inner)?;
             let payload = expr(loc, inner, EK::Member(Box::new(place), 0));
             let cleanup = self.drop_calls(payload, remaining, depth + 1)?;
             return Ok(Stmt {
@@ -516,10 +544,10 @@ impl Parser<'_, '_> {
         let loc = value.loc;
         let statement = |v| Stmt { loc, kind: SK::Expr(v) };
         if matches!(&value.kind, EK::Load(place) if matches!(place.kind, EK::Compound { .. }))
-            || matches!(&value.kind, EK::Comma(prefix, _) if self.is_exchange_argument(prefix))
+            || matches!(&value.kind, EK::Comma(prefix, _) if matches!(self.guard_argument(prefix), Some(EXCHANGE_ARG | UNWRAP_ARG)))
         {
-            // A discarded constructor or exchange result owns a
-            // temporary until the end of this statement.
+            // A discarded constructor or method result owns a temporary
+            // until the end of this statement.
             self.transfer_guard(value, owners, loop_start)?;
             let (save, read) = self.save("<temporary guard>", value.clone());
             let EK::Load(place) = read.kind else { unreachable!() };

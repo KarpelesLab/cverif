@@ -1813,8 +1813,8 @@ requirements.
   drops the old guard if present. The replacement is evaluated before
   cleanup. Passing the option to `core::mem::forget` suppresses cleanup.
   A live binding supports `is_some()` and `is_none()`. Its tag is private
-  to the verifier. Borrowing the option, inspecting its layout and
-  extracting or matching its payload remain unsupported.
+  to the verifier. Borrowing the option and inspecting its layout
+  remain unsupported.
 - On a live local `Option<Guard>`, `slot.take()` moves out the old
   option and leaves `None`. The call `slot.replace(next)` moves `next`
   into the slot as `Some(next)` and returns the previous option.
@@ -1824,6 +1824,18 @@ requirements.
   to another slot, pass it to `drop` or `core::mem::forget`, or discard
   it to run cleanup at the end of the statement. Bind the result to
   a local before testing its tag with `is_some()` or `is_none()`.
+- A statement such as `if let Some(mut guard) = slot { ... }` moves
+  the whole payload into the successful arm. Cleanup runs at the end
+  of that arm unless the guard has moved again. With
+  `let Some(guard) = slot else { return; };` the binding instead lives
+  in the enclosing block. Both forms can extract the result of
+  `slot.take()` or `slot.replace(next)` in one evaluation. The patterns
+  `Some(_)` and `None` can test a local without moving its contents.
+  `slot.unwrap()` consumes the option and requires proof that the tag
+  is `Some` on every path reaching the call. A possible panic gives
+  `UNSUPPORTED`. Borrowed patterns, partial payload moves, `match`,
+  and new guard bindings in `while let` or inside expressions remain
+  unsupported.
 - Misaligned owner fields, guard payloads of user-defined enums,
   closure captures of guards, partial moves and passing owners by
   value across a function boundary remain unsupported.

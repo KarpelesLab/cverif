@@ -50,13 +50,15 @@ impl<'a> Parser<'_, 'a> {
         let mut stmts = Vec::new();
         while !c.t.is_empty() {
             let loc = c.loc();
-            let kind = self.statement(&mut c, tail, depth).map_err(|why| {
-                if depth == 0 {
-                    format!("line {}: {why}", loc.line)
-                } else {
-                    why
-                }
-            })?;
+            let kind = self
+                .block_statement(&mut c, tail, depth, Some(&mut stmts))
+                .map_err(|why| {
+                    if depth == 0 {
+                        format!("line {}: {why}", loc.line)
+                    } else {
+                        why
+                    }
+                })?;
             stmts.push(Stmt { kind, loc });
         }
         self.restore_block_items(items);
@@ -323,6 +325,16 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
+        self.block_statement(c, tail, depth, None)
+    }
+
+    fn block_statement(
+        &mut self,
+        c: &mut Cursor<'a>,
+        tail: bool,
+        depth: usize,
+        prefix: Option<&mut Vec<Stmt>>,
+    ) -> Result<SK> {
         c.skip_lints()?;
         if c.eat(";") {
             return Ok(SK::Empty);
@@ -352,8 +364,18 @@ impl<'a> Parser<'_, 'a> {
                 || self.poll_pattern(&mut scan).is_some()
                 || self.variant_path(&mut scan).is_some())
         {
-            let (test, binding) = self.condition(c, 0)?;
-            return self.let_else(c, test, binding, depth);
+            let condition = self.statement_condition(c, 0)?;
+            let loc = condition.test.loc;
+            let branch = self.let_else(c, condition.test, condition.bindings, depth)?;
+            if let Some(active) = condition.active {
+                // After a diverging else the guard lives in the enclosing
+                // block, just like a guard introduced by an ordinary let.
+                let prefix = prefix.ok_or("Rust guard let-else requires a statement block")?;
+                prefix.extend(condition.setup);
+                prefix.push(Stmt { loc, kind: branch });
+                return Ok(active.kind);
+            }
+            return Ok(branch);
         }
         if c.eat("let") {
             if destructure::starts(*c) {
@@ -430,8 +452,8 @@ impl<'a> Parser<'_, 'a> {
             let mut arms = Vec::new();
             let other = loop {
                 c.expect("if")?;
-                let (test, binding) = self.condition(c, 0)?;
-                arms.push((test, binding, c.group("{")?));
+                let condition = self.statement_condition(c, 0)?;
+                arms.push((condition, c.group("{")?));
                 if arms.len() + depth > 48 {
                     return Err("too many nested branches".into());
                 }
@@ -445,15 +467,28 @@ impl<'a> Parser<'_, 'a> {
             let tail = tail && c.t.is_empty() && other.is_some();
             let depth = depth + arms.len();
             let mut no = other.map(|b| self.block(b, tail, depth).map(Box::new)).transpose()?;
-            for (test, binding, body) in arms.into_iter().rev() {
-                let loc = test.loc;
+            for (condition, body) in arms.into_iter().rev() {
+                let loc = condition.test.loc;
                 let start = self.scope.len();
-                self.scope.extend(binding);
-                let yes = Box::new(self.block(body, tail, depth)?);
+                self.scope.extend(condition.bindings);
+                let mut yes = self.block(body, tail, depth)?;
                 self.scope.truncate(start);
-                no = Some(Box::new(Stmt {
-                    kind: SK::If(test, yes, no),
+                if let Some(active) = condition.active {
+                    let SK::Block(stmts) = &mut yes.kind else {
+                        unreachable!()
+                    };
+                    stmts.insert(0, active);
+                }
+                let branch = Stmt {
+                    kind: SK::If(condition.test, Box::new(yes), no),
                     loc,
+                };
+                no = Some(Box::new(match condition.setup {
+                    Some(init) => Stmt {
+                        kind: SK::Block(vec![init, branch]),
+                        loc,
+                    },
+                    None => branch,
                 }));
             }
             return Ok(no.unwrap().kind);

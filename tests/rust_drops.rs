@@ -621,9 +621,9 @@ fn optional_guards_require_whole_live_owners_and_private_storage() {
         "let r=&mut g;",
         "let n=core::mem::size_of::<Option<Guard>>();",
         "let n=core::mem::size_of_val(&g);",
-        "if let Some(a)=g { drop(a); }",
+        "if let Some(ref a)=g { let b=a.value; }",
         "match g { Some(a)=>drop(a), None=>() }",
-        "let a=g.unwrap();",
+        "let a=g.unwrap_or(Guard{p,value:8});",
         "let a=g.take_if(|_|true);",
         "let a=g.map(|v|v.value);",
         "let a=g.is_some_and(|v|v.value==7);",
@@ -717,7 +717,7 @@ fn taking_and_replacing_require_live_whole_owners() {
         "let a=Guard{p,value:8}; g.replace(a); let b=a.value;",
         "let a=Guard{p,value:8}; if *x==0 {drop(a);} g.replace(a);",
         "let a=Guard{p,value:8}; for i in 0..2u32 {g.replace(a);}",
-        "drop(g.take().unwrap());",
+        "drop(g.take().unwrap()); drop(g.take().unwrap());",
         "let v=g.take().is_some();",
         "let v=g.replace(Guard{p,value:7}).take();",
         "drop(Some(Guard{p,value:7}).take());",
@@ -734,5 +734,124 @@ fn taking_and_replacing_require_live_whole_owners() {
     ] {
         let result = check(body);
         assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
+fn rustc_guard_payload_transfers() {
+    rust_source::check_fixture_with("rust_drop_extract", 12, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_extract.rs"),
+            &[
+                ("move_in_arm", "guard.value ^= *x", "guard.value ^= 1"),
+                ("move_in_arm", "value: 2 }", "value: 12 }"),
+                ("move_in_arm", "*x ^= 3", "*x ^= 13"),
+                ("forget_in_arm", "forget(guard)", "drop(guard)"),
+                ("let_else", "value: 5 }", "value: 15 }"),
+                ("let_else", "value: 6 }", "value: 16 }"),
+                ("let_else", "return *x ^ 7", "return *x ^ 17"),
+                ("let_else", "value: 8 }", "value: 18 }"),
+                ("take_in_arm", "drop(guard)", "forget(guard)"),
+                ("take_in_arm", "*x ^ 10", "*x ^ 11"),
+                ("replace_then_bind", "*x ^= 12", "*x ^= 13"),
+                ("replace_then_bind", "drop(guard)", "forget(guard)"),
+                ("reinsert", "guard.value ^= 14", "guard.value ^= 19"),
+                ("reinsert", "value: 15 }", "value: 16 }"),
+                ("checked_unwrap", "guard.value ^= 17", "guard.value ^= 18"),
+                ("take_unwrap", "drop(slot.take()", "forget(slot.take()"),
+                ("take_unwrap", "slot.is_some()", "slot.is_none()"),
+                ("extract_in_loop", "if i == 1", "if i == 0"),
+                ("extract_in_loop", "guard.value ^= i", "guard.value ^= 2"),
+                ("nested_owner", "pair.b.value ^= *x", "pair.b.value ^= 7"),
+                ("nested_owner", "value: 20 }", "value: 30 }"),
+                ("unwrap_into", "forget(owner)", "drop(owner)"),
+                ("unwrap_into", "value: 23 }", "value: 33 }"),
+                ("test_tags", "*x ^= 25", "*x ^= 26"),
+                ("test_tags", "value: 26 }", "value: 36 }"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn extracted_guards_move_only_on_the_active_branch() {
+    let check = |body: &str| status(&format!("let mut g=Some(Guard{{p,value:7}}); {body}"));
+    for body in [
+        "if let Some(a)=g {drop(a);}",
+        "if let Some(_)=g {drop(g);}",
+        "let Some(_)=g else {return;}; drop(g);",
+        "let None=g else {drop(g);return;};",
+        "if let Some(a)=g {let b=a;} else {drop(g);}",
+        "if let Some(a)=g.take() {drop(a);} drop(g);",
+        "if let Some(a)=g {g=Some(a);} drop(g);",
+        "let Some(a)=g else {return;}; drop(a);",
+        "let Some(a)=g.take() else {return;}; drop(g); let b=a;",
+        "let Some(g)=g else {return;}; drop(g);",
+        "let a=g.unwrap(); let b=a;",
+        "let _=g.unwrap();",
+        "drop(g.take().unwrap()); drop(g);",
+        "let a=g.replace(Guard{p,value:8}).unwrap(); drop(g); drop(a);",
+        "if let Some(a)=g { return; } drop(g);",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "if let Some(a)=g {core::mem::forget(a);}",
+        "let Some(a)=g else {return;}; core::mem::forget(a);",
+        "core::mem::forget(g.unwrap());",
+        "let mut a=g.unwrap(); a.value=8;",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Mismatch(_)), "{body}: {result:?}");
+    }
+    for body in [
+        "if let Some(a)=g {drop(g);}",
+        "if let Some(a)=g {let old=g.is_none();}",
+        "if let Some(a)=g {drop(a); drop(a);}",
+        "if let Some(a)=g {drop(a);} drop(g);",
+        "if let Some(a)=g.take() {drop(a);} drop(a);",
+        "let Some(a)=g else { return; }; drop(g);",
+        "let Some(a)=g else { return; }; drop(a); let b=a;",
+        "let Some(a)=g else { drop(a); return; };",
+        "let Some(a)=g else {};",
+        "let a=g.unwrap(); drop(g);",
+        "let a=g.unwrap(); let b=g.unwrap();",
+        "let a=g.unwrap(); drop(a); let b=a.value;",
+        "let a=g.unwrap().value;",
+        "let r=&g.unwrap();",
+        "if *x==0 { drop(g); } let a=g.unwrap();",
+        "drop(g); if let Some(a)=g {drop(a);}",
+        "drop(g); let Some(a)=g else {return;};",
+        "for i in 0..2u32 { if let Some(a)=g {drop(a);} }",
+        "while let Some(a)=g.take() {drop(a);}",
+        "let v=if let Some(a)=g {a.value} else {0};",
+        "if let Some(Guard{p,value})=g {}",
+        "if let Some(ref mut a)=g {}",
+        "if let Some(_)=g.take() {}",
+        "let Some(_)=g.take() else {return;};",
+        "drop(g); if let None=g {}",
+        "if let Some(a)=&g {}",
+        "if let Some(a)=g {let f=||drop(a);}",
+        "if let Some(a)=g {let b=Some(a); drop(a);}",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
+fn guard_unwrap_requires_a_proven_some_path() {
+    for body in [
+        "let g:Option<Guard>=None; drop(g.unwrap());",
+        "let g=if *x==0 {Some(Guard{p,value:7})} else {None}; let a=g.unwrap();",
+        "let mut g=Some(Guard{p,value:7}); drop(g.take()); drop(g.unwrap());",
+        "let mut g=Some(Guard{p,value:7}); if *x==0 {g=None;} let a=g.unwrap();",
+    ] {
+        let result = status(body);
+        assert!(
+            matches!(&result, Status::Unsupported(s) if s.contains("unwrap or expect may panic")),
+            "{body}: {result:?}"
+        );
     }
 }
