@@ -1471,9 +1471,16 @@ requirements.
   A callback can consume a pair of scalar values or references from
   `enumerate` or `zip`, as in `a.iter().zip(b).map(|(&x, &y)| x ^ y)`.
   Predicates that borrow the pair need an explicit pattern such as
-  `filter(|&(i, &x)| x > i as u32)`. Nested pairs, callbacks on either
-  input before `zip` and lookups returning an optional pair remain
-  unsupported.
+  `filter(|&(i, &x)| x > i as u32)`. Nested pairs and callbacks on either
+  input before `zip` remain unsupported.
+- `next`, `nth`, `last` and `find` can return a local optional pair
+  from `enumerate` or `zip`. Double-ended iterators also support
+  `next_back`, `nth_back` and `rfind`. For example, match
+  `a.iter().enumerate().find(|&(_, &word)| word == key)` with
+  `Some((i, &word))` and `None`. A `find_map` callback can return a pair
+  of scalars or references. A lookup skips both fields when the pair is
+  absent. With callbacks, `nth` visits skipped items and `last` visits
+  the entire sequence in iterator order.
 - A `let` declaration can destructure nested tuples, fixed arrays and
   named or tuple structs, including `_`, `..`, field renames and `mut`.
   For example, `let [first, .., last] = a;` borrows both elements if

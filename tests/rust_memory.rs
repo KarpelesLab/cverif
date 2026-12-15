@@ -1835,16 +1835,109 @@ fn pair_callbacks_keep_both_fields_and_short_circuit() {
         }
     "#;
     assert_eq!(raw(indexed, &[14, 0x20, 0x70, 0x47]), Status::Proved);
+    let first = indexed.replace("map(select).sum()", "next().is_some() as usize");
+    assert_eq!(raw(&first, &[1, 0x20, 0x70, 0x47]), Status::Proved);
     for invalid in [
         src.replace("(&x, &y)", "(&x, &y, _)"),
         src.replace(".map(", ".enumerate().map("),
         src.replace("3u32, 2].iter()", "3u32, 2].iter().enumerate()"),
         src.replace(".map(", ".filter(|pair| pair.0 == pair.1).map("),
         indexed.replace("(i, &v)", "(&i, &v)"),
-        indexed.replace("map(select).sum()", "next().is_some() as usize"),
         format!("trait T {{ fn map(self); }} {indexed}"),
     ] {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}
+
+#[test]
+fn thumb_iterator_pair_lookups() {
+    thumb_mutants(
+        "rust_iterator_pair_lookups.rs",
+        &[
+            ("indexed", "i as u32 + 11", "i as u32 + 12"),
+            ("last_common", ".zip(b).next_back()", ".zip(b).next()"),
+            (
+                "reverse_then_index",
+                ".rev().enumerate().nth_back(n)",
+                ".enumerate().rev().nth_back(n)",
+            ),
+            ("change_indexed", "i as u32 + 29", "i as u32 + 30"),
+            ("zipped_range", "7u32..10", "7u32..9"),
+            ("find_indexed", "calls * 5", "calls * 7"),
+            ("reverse_find", "x > y", "x >= y"),
+            ("after_filter", "x != 13", "x != 14"),
+            ("observed_zip", "state.rotate_left(9)", "state.rotate_left(8)"),
+            ("observed_last", "state.rotate_left(11)", "state.rotate_left(10)"),
+            ("mapped_pair", "word < 53", "word < 52"),
+            ("dynamic_back", "right.rotate_left(13)", "right.rotate_left(12)"),
+            ("reverse_callbacks", "state.rotate_left(15)", "state.rotate_left(14)"),
+        ],
+    );
+}
+
+#[test]
+fn pair_lookups_skip_absent_fields_and_preserve_argument_effects() {
+    let code = &[1, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] fn f(a:&[u32])->u32 { a.iter().LOOKUP.is_none() as u32 }";
+    for lookup in [
+        "enumerate().nth(usize::MAX)",
+        "rev().enumerate().take(0).next_back()",
+        "zip(a).rev().nth_back(usize::MAX)",
+        "zip(a.iter().take(0)).last()",
+        "take(0).zip(a).find(|&(&x,&y)| x == y)",
+    ] {
+        let result = raw(&src.replace("LOOKUP", lookup), code);
+        assert_eq!(result, Status::Proved, "{lookup}");
+    }
+    let src = r#"
+        fn bump(n:&mut usize)->usize { *n += 1; *n }
+        #[no_mangle] fn f(a:&[u32])->usize {
+            let mut n = 0usize;
+            let item = a.iter().take(0).zip(a).nth_back(bump(&mut n));
+            if item.is_some() { return 99; }
+            n
+        }
+    "#;
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(
+        raw(&src.replace("bump(&mut n)", "0"), code),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn pair_lookups_stop_on_a_match_and_reject_unsupported_patterns() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut log = 0u32;
+            let item = [2u32,3,4].iter().enumerate().find(|&(i,&v)| {
+                log = log * 10 + v;
+                i == 1
+            });
+            let Some((i,&v)) = item else { return 99; };
+            log + i as u32 + v
+        }
+    "#;
+    let code = &[27, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let reverse = src.replace(".find(", ".rfind(");
+    assert_eq!(raw(&reverse, &[47, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&reverse, code), Status::Mismatch(_)));
+    for invalid in [
+        src.replace("|&(i,&v)|", "|&(i,&v,_)|"),
+        src.replace("|&(i,&v)|", "|(i,&v)|"),
+        src.replace("Some((i,&v))", "Some((&i,&v))"),
+        src.replace("Some((i,&v))", "Some((i,&v,_))"),
+        src.replace("Some((i,&v))", "Some((ref i,&v))"),
+        src.replace(".enumerate()", ".enumerate().enumerate()"),
+        src.replace(".enumerate()", ".enumerate().zip(1u32..3)"),
+        reverse.replace(".enumerate()", ".filter(|&&v| v != 2).enumerate()"),
+        "#[no_mangle] fn f()->u32 { [1u32].iter().find_map(|&v| Some((v,v,v))).is_some() as u32 }".into(),
+        "#[no_mangle] fn f()->u32 { [1u32].iter().find_map(|&v| Some((v,(v,v)))).is_some() as u32 }".into(),
+        format!("trait Shadow {{fn find(self);}} {src}"),
+    ] {
+        let result = raw(&invalid, code);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid} {result:?}");
     }
 }
 

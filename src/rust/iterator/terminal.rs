@@ -7,6 +7,16 @@ pub(super) fn assign(target: &Expr, value: Expr) -> Expr {
     expr(target.loc, target.ty, EK::Assign(place.clone(), Box::new(value)))
 }
 
+// A filter_map may itself produce a tuple. Preserve the same shape
+// restriction as the enumerate and zip adapters.
+fn lookup_pair(prog: &Program, ty: TypeId) -> bool {
+    let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
+        return false;
+    };
+    let fields = &prog.records[*id as usize].fields;
+    types::is_tuple(prog, ty) && fields.len() == 2 && fields.iter().all(|field| prog.is_scalar(field.ty))
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(in crate::rust) fn iterator_method(&self, ty: TypeId, c: Cursor<'a>) -> bool {
         let [dot, name, open, ..] = c.t else {
@@ -85,7 +95,16 @@ impl<'a> Parser<'_, 'a> {
         };
         args.done()?;
         let present = self.binary("<", n.clone(), iter.len())?;
-        let value = iter.element(self, iter.span.position(n), false)?;
+        let pos = iter.span.position(n);
+        let value = iter.element(self, pos.clone(), false)?;
+        if let Some(pair) = iter.pair {
+            // Construct both fields only in the present arm. In particular,
+            // a short zip must not read either input past the common end.
+            let value = pair.tuple(self, pos, value)?;
+            let none = self.make_option(loc, value.ty, None)?;
+            let some = self.make_option(loc, value.ty, Some(value))?;
+            return self.branch(loc, present, some, none);
+        }
         if self.prog.types.get(value.ty as usize).is_none()
             || !(self.prog.is_arith(value.ty) || memory::is_ref(self.prog, value.ty))
         {
@@ -113,11 +132,19 @@ impl<'a> Parser<'_, 'a> {
         let loc = item.loc;
         let stmt = |kind| Stmt { loc, kind };
         let ty = item.ty;
-        if self.prog.types.get(ty as usize).is_none() || !(self.prog.is_arith(ty) || memory::is_ref(self.prog, ty)) {
+        let lookup = matches!(
+            name,
+            "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "rfind" | "find_map"
+        );
+        let pair = lookup && lookup_pair(self.prog, ty);
+        if self.prog.types.get(ty as usize).is_none()
+            || !(pair || self.prog.is_arith(ty) || memory::is_ref(self.prog, ty))
+        {
             return Err("unsupported Rust iterator selection item".into());
         }
         let found = self.iter_binding(setup, "<found>", expr(loc, BOOL, EK::Const(0)));
-        let best = self.iter_binding(setup, "<selected>", expr(loc, ty, EK::Const(0)));
+        let empty = self.absent_payload(loc, ty);
+        let best = self.iter_binding(setup, "<selected>", empty);
         let mut body = Vec::new();
         let item = self.iter_binding(&mut body, "<candidate>", item);
         let mut store = vec![
@@ -219,7 +246,6 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             return Ok(iter.len());
         }
-        iter.materialize_pair();
         // last() must run all intervening callbacks in forward order.
         if matches!(
             name,
@@ -234,6 +260,9 @@ impl<'a> Parser<'_, 'a> {
         if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last") && iter.stages.is_empty() {
             return self.iter_lookup(iter, name, args, setup, depth);
         }
+        // Materialize a pair inside the loop only when user code might
+        // run for skipped or rejected items.
+        iter.materialize_pair();
         if matches!(name, "find" | "rfind" | "find_map") {
             let call = self.callback(args, setup)?;
             iter.stages.push(if name == "find_map" {
