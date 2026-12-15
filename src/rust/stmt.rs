@@ -512,12 +512,32 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         if c.eat("while") {
-            let (test, binding) = self.condition(c, 0)?;
+            let condition = self.statement_condition(c, 0)?;
             let start = self.scope.len();
-            self.scope.extend(binding);
+            self.scope.extend(condition.bindings);
             let body = self.ordinary_loop_body(c.group("{")?, depth + 1)?;
             self.scope.truncate(start);
-            return Ok(SK::While(test, Box::new(body)));
+            if let Some(active) = condition.active {
+                // Each evaluation of slot.take() introduces a fresh owner.
+                // Leave the loop before binding it on the None path.
+                let loc = condition.test.loc;
+                let missing = Self::boolean(loc, EK::LogNot(Box::new(condition.test)));
+                let exit = Stmt { loc, kind: SK::Break };
+                let mut steps = Vec::new();
+                steps.extend(condition.setup);
+                steps.push(Stmt {
+                    loc,
+                    kind: SK::If(missing, Box::new(exit), None),
+                });
+                steps.push(active);
+                steps.push(body);
+                let iteration = Stmt {
+                    loc,
+                    kind: SK::Block(steps),
+                };
+                return Ok(SK::While(expr::expr(loc, BOOL, EK::Const(1)), Box::new(iteration)));
+            }
+            return Ok(SK::While(condition.test, Box::new(body)));
         }
         if c.eat("break") {
             let kind = self.loop_break(c, 0)?;

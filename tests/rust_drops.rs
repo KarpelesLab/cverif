@@ -739,7 +739,7 @@ fn taking_and_replacing_require_live_whole_owners() {
 
 #[test]
 fn rustc_guard_payload_transfers() {
-    rust_source::check_fixture_with("rust_drop_extract", 12, |image| {
+    rust_source::check_fixture_with("rust_drop_extract", 14, |image| {
         check_mutations(
             image,
             include_str!("corpus/rust_drop_extract.rs"),
@@ -769,6 +769,10 @@ fn rustc_guard_payload_transfers() {
                 ("unwrap_into", "value: 23 }", "value: 33 }"),
                 ("test_tags", "*x ^= 25", "*x ^= 26"),
                 ("test_tags", "value: 26 }", "value: 36 }"),
+                ("while_take", "value: 27 }", "value: 37 }"),
+                ("while_take", "value: 28 }", "value: 38 }"),
+                ("while_reinsert", "if stop", "if !stop"),
+                ("while_reinsert", "guard.value ^= left", "guard.value ^= 5"),
             ],
         );
     });
@@ -788,6 +792,7 @@ fn extracted_guards_move_only_on_the_active_branch() {
         "let Some(a)=g else {return;}; drop(a);",
         "let Some(a)=g.take() else {return;}; drop(g); let b=a;",
         "let Some(g)=g else {return;}; drop(g);",
+        "while let Some(a)=g.take() {drop(a);} drop(g);",
         "let a=g.unwrap(); let b=a;",
         "let _=g.unwrap();",
         "drop(g.take().unwrap()); drop(g);",
@@ -824,7 +829,10 @@ fn extracted_guards_move_only_on_the_active_branch() {
         "drop(g); if let Some(a)=g {drop(a);}",
         "drop(g); let Some(a)=g else {return;};",
         "for i in 0..2u32 { if let Some(a)=g {drop(a);} }",
-        "while let Some(a)=g.take() {drop(a);}",
+        "while let Some(a)=g {drop(a);}",
+        "while let Some(a)=g.take() {drop(a);drop(a);}",
+        "while let Some(a)=g.take() {drop(g);}",
+        "while let Some(a)=g.take() {drop(a);} drop(a);",
         "let v=if let Some(a)=g {a.value} else {0};",
         "if let Some(Guard{p,value})=g {}",
         "if let Some(ref mut a)=g {}",

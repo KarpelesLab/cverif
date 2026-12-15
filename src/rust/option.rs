@@ -932,12 +932,12 @@ impl<'a> Parser<'_, 'a> {
         condition.ok_or_else(|| "missing Rust tagged pattern".into())
     }
 
-    /// Read a condition in an expression or loop that cannot introduce
+    /// Read a condition in an expression that cannot introduce
     /// a new guard owner on its successful edge.
     pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Vec<u32>)> {
         let condition = self.statement_condition(c, depth)?;
         if condition.active.is_some() {
-            return Err("unsupported Rust guard binding in a loop or expression".into());
+            return Err("unsupported Rust guard binding in an expression".into());
         }
         Ok((condition.test, condition.bindings))
     }

@@ -160,3 +160,29 @@ pub fn test_tags(x: &mut u32, yes: bool) -> u32 {
     drop(slot.unwrap());
     *x
 }
+
+#[unsafe(no_mangle)]
+pub fn while_take(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 27 }) } else { None };
+    while let Some(mut guard) = slot.take() {
+        guard.value ^= *x;
+        let _later = Guard { p, value: 28 };
+    }
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn while_reinsert(x: &mut u32, stop: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 29 });
+    let mut left = 2u32;
+    while let Some(mut guard) = slot.take() {
+        if left == 0 { break; }
+        guard.value ^= left;
+        left -= 1;
+        if stop { continue; }
+        slot = Some(guard);
+    }
+    *x
+}

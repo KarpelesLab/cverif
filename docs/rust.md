@@ -1833,9 +1833,14 @@ requirements.
   `Some(_)` and `None` can test a local without moving its contents.
   `slot.unwrap()` consumes the option and requires proof that the tag
   is `Some` on every path reaching the call. A possible panic gives
-  `UNSUPPORTED`. Borrowed patterns, partial payload moves, `match`,
-  and new guard bindings in `while let` or inside expressions remain
-  unsupported.
+  `UNSUPPORTED`. Borrowed patterns, partial payload moves, `match`
+  and new guard bindings inside expressions remain unsupported.
+- In `while let Some(guard) = slot.take() { ... }`, each test takes
+  the current option and leaves the slot empty. A successful iteration
+  owns its guard until the end of the body, including `break` and
+  `continue`, unless it moves the guard elsewhere. For example,
+  `slot = Some(guard);` returns it to the slot for the next iteration.
+  Moving an outer option directly into a loop remains unsupported.
 - Misaligned owner fields, guard payloads of user-defined enums,
   closure captures of guards, partial moves and passing owners by
   value across a function boundary remain unsupported.
