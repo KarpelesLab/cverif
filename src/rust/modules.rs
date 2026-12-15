@@ -57,6 +57,7 @@ pub(super) struct Names {
     pub builtin_shadows: HashSet<String>,
     pub method_candidates: HashSet<String>,
     pub shared_methods: HashSet<String>,
+    pub derived_defaults: HashMap<String, super::TypeId>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
     pub prelude_shadows: HashSet<String>,
@@ -186,6 +187,7 @@ impl Names {
                         | "Into"
                         | "Sized"
                         | "PartialEq"
+                        | "Default"
                         | "Eq"
                         | "Clone"
                         | "Copy"
@@ -426,6 +428,7 @@ impl Names {
                     | "convert::TryInto"
                     | "convert::TryFrom"
                     | "cmp::PartialEq"
+                    | "default::Default"
                     | "cmp::Eq"
                     | "clone::Clone"
                     | "marker::Copy"

@@ -310,3 +310,217 @@ fn rustc_qualified_derives_and_local_trait_with_the_same_name() {
         Status::Mismatch(_)
     ));
 }
+
+#[test]
+fn rustc_defaults_with_context_and_explicit_types() {
+    let source = r#"
+        #![no_std]
+        use core::default::Default as Init;
+        #[repr(C)] #[derive(Clone, Copy, Default)] pub struct Header { pub tag:u32, pub len:u32 }
+        #[unsafe(no_mangle)] pub fn header() -> Header { Header::default() }
+        #[unsafe(no_mangle)] pub fn implicit() -> Header { Default::default() }
+        #[unsafe(no_mangle)] pub fn reset(x:&mut Header) { *x = core::default::Default::default(); }
+        #[unsafe(no_mangle)] pub fn explicit() -> u32 { <Header as Init>::default().len }
+        #[unsafe(no_mangle)] pub fn update(n:u32)->Header { Header { tag:n, ..Default::default() } }
+        #[unsafe(no_mangle)] pub fn local()->u32 { #[derive(Default)] struct L(u32); L::default().0 }
+        #[unsafe(no_mangle)] pub fn braced()->u32 { #[derive(Default)] struct B{x:u32} B::default().x }
+        #[unsafe(no_mangle)] pub fn scalar()->u32 { Default::default() }
+        #[unsafe(no_mangle)] pub fn array()->u32 { let a:[u32;3] = Init::default(); a[1] }
+        #[unsafe(no_mangle)] pub fn pointer()->*const u8 { Default::default() }
+        #[unsafe(no_mangle)] pub fn mutptr()->*mut u8 { Default::default() }
+        #[unsafe(no_mangle)] pub fn typed_let()->u32 { let a = Default::default(); let b:Header = a; b.len }
+        #[unsafe(no_mangle)] pub fn tuple()->u32 { let a:(u32,u8) = (Default::default(),1); a.0 }
+        #[unsafe(no_mangle)] pub fn primitive()->u32 { u32::default() }
+        fn make<T:Default>()->T { T::default() }
+        #[unsafe(no_mangle)] pub fn generic()->u32 {make::<Header>().len}
+        #[unsafe(no_mangle)] pub fn opt()->u32 {
+            let a:Option<u32> = Default::default();
+            match a { Some(n) => n, None => 7 }
+        }
+        #[unsafe(no_mangle)] pub fn tup()->u32 { let a:(u32,u8) = Default::default(); a.0 }
+        #[repr(C)] #[derive(Default)] pub struct Cell<T>(T);
+        #[unsafe(no_mangle)] pub fn cell()->u32 { let a:Cell<u32> = Default::default(); a.0 }
+        #[unsafe(no_mangle)] pub fn some()->u32 {
+            let x:Option<u32> = Some(Default::default());
+            match x { Some(v)=>v, None=>7 }
+        }
+        #[unsafe(no_mangle)] pub fn branch(x:bool)->u32 {
+            let h:Header = if x {Default::default()} else {Default::default()}; h.tag
+        }
+        #[unsafe(no_mangle)] pub fn field()->u32 { let h = Header{tag:Default::default(),len:4}; h.tag }
+        #[unsafe(no_mangle)] pub fn wide()->u32 { let x:u128 = Default::default(); x as u32 }
+    "#;
+    for level in ["opt-level=0", "opt-level=2"] {
+        let Some(image) = rustc("defaults", source, level) else {
+            return;
+        };
+        let run = |src: &str| {
+            let p = parse_text("defaults.rs", src).unwrap();
+            verify(&p, &image, &Default::default()).funcs
+        };
+        let reports = run(source);
+        for name in [
+            "header",
+            "implicit",
+            "reset",
+            "explicit",
+            "update",
+            "local",
+            "braced",
+            "scalar",
+            "array",
+            "pointer",
+            "mutptr",
+            "typed_let",
+            "tuple",
+            "primitive",
+            "generic",
+            "opt",
+            "tup",
+            "cell",
+            "some",
+            "branch",
+            "field",
+            "wide",
+        ] {
+            assert!(reports.iter().any(|f| f.name == name), "{name}");
+        }
+        if level == "opt-level=0" {
+            assert!(
+                reports
+                    .iter()
+                    .any(|f| f.name == "defaults::<Header as core::default::Default>::default")
+            );
+        }
+        for f in reports {
+            assert_eq!(f.status, Status::Proved, "{level} {}", f.name);
+        }
+        let changed = run(&source
+            .replace("tag:n,", "len:n,")
+            .replace("None => 7", "None => 6")
+            .replace("B::default().x", "B{x:7}.x"));
+        for name in ["update", "opt", "braced"] {
+            assert!(
+                matches!(
+                    changed.iter().find(|f| f.name == name).unwrap().status,
+                    Status::Mismatch(_)
+                ),
+                "{level} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rustc_defaults_call_field_implementations_and_respect_inherent_methods() {
+    let source = r#"
+        #![no_std]
+        #[repr(C)] struct Field(u32);
+        impl Default for Field { fn default()->Self { Field(7) } }
+        impl Field { fn default()->Self { Field(42) } }
+        #[repr(C)] #[derive(core::default::Default)] struct Inner(Field,u32);
+        #[derive(Default)] struct Outer(Inner,[u16;3]);
+        #[unsafe(no_mangle)] fn manual()->u32 { let a:Outer=Default::default(); a.0.0.0 }
+        #[unsafe(no_mangle)] fn custom()->u32 { Field::default().0 }
+        #[unsafe(no_mangle)] fn nested()->u32 { let a=Outer::default(); a.0.1 }
+        #[unsafe(no_mangle)] fn qualified()->u32 { <Field as Default>::default().0 }
+    "#;
+    for level in ["opt-level=2", "opt-level=s"] {
+        let Some(image) = rustc("field_defaults", source, level) else {
+            return;
+        };
+        let run = |src: &str| {
+            let p = parse_text("field_defaults.rs", src).unwrap();
+            verify(&p, &image, &Default::default()).funcs
+        };
+        let reports = run(source);
+        let changed = run(&source
+            .replace("Field(7)", "Field(9)")
+            .replace("Field(42)", "Field(7)")
+            .replace("a.0.1", "a.0.0.0"));
+        for name in ["manual", "nested", "custom", "qualified"] {
+            assert_eq!(
+                reports.iter().find(|f| f.name == name).unwrap().status,
+                Status::Proved,
+                "{level} {name}"
+            );
+            assert!(
+                matches!(
+                    changed.iter().find(|f| f.name == name).unwrap().status,
+                    Status::Mismatch(_)
+                ),
+                "{level} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_defaults_are_never_assumed_zero() {
+    let zero = [0, 0x20, 0x70, 0x47];
+    for body in [
+        "let x = Default::default(); 0",
+        "(Default::default() == Default::default()) as u32",
+        "let x:Field=Default::default(); x.0",
+        "let x:Rec=Default::default(); x.0.0",
+        "let x:&u32=Default::default(); *x",
+        "#[cfg(maybe)] #[derive(Default)] struct Local(u32); Local::default().0",
+    ] {
+        let src = format!(
+            "#[repr(C)] struct Field(u32); #[derive(Default)] struct Rec(Field); #[no_mangle] fn f()->u32 {{ {body} }}"
+        );
+        assert!(matches!(status(&src, &zero), Status::Unsupported(_)), "{body}");
+    }
+    assert!(parse_text("model.rs", "use plugin::Default; #[derive(Default)] struct Rec(u32);").is_err());
+}
+
+#[test]
+fn record_updates_evaluate_the_base_once_after_the_named_fields() {
+    let src = r#"
+        #[repr(C)] struct Rec { a:u32, b:u32, c:u32 }
+        fn next(x:&mut u32)->u32 { *x=x.wrapping_add(1); *x }
+        fn get(x:&mut u32)->Rec { let n=next(x); Rec{a:n,b:n,c:n} }
+        #[no_mangle] fn f()->u32 {
+            let mut n=0u32;
+            let r=Rec { b:next(&mut n), ..get(&mut n) };
+            n + r.a + r.b*10 + r.c
+        }
+    "#;
+    for (fields, n) in [("b:next(&mut n)", 16), ("a:1,b:next(&mut n),c:2", 15)] {
+        let source = src.replace("b:next(&mut n)", fields);
+        assert_eq!(status(&source, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{fields}");
+        assert!(
+            matches!(status(&source, &[n + 1, 0x20, 0x70, 0x47]), Status::Mismatch(_)),
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn default_resolution_distinguishes_lexical_names_and_trait_paths() {
+    let src = r#"
+        #[repr(C)] #[derive(core::default::Default)] struct Rec(u32);
+        impl Rec { fn default()->Self { Rec(42) } }
+        #[no_mangle] fn f()->u32 {
+            let x = {
+                let a=Rec::default();
+                #[derive(Default)] struct Rec(u32);
+                a.0
+            };
+            let y:Rec = Default::default();
+            x + y.0 + Rec::default().0
+        }
+    "#;
+    assert_eq!(status(src, &[42, 0x20, 0x70, 0x47]), Status::Proved);
+    let src = r#"
+        #[repr(C)] #[derive(core::default::Default)] struct Rec(u32);
+        trait Default { fn default()->Self; }
+        impl Default for Rec { fn default()->Self { Rec(42) } }
+        #[no_mangle] fn f()->u32 {
+            let x = <Rec as Default>::default();
+            let y:Rec = core::default::Default::default();
+            x.0 + y.0
+        }
+    "#;
+    assert_eq!(status(src, &[42, 0x20, 0x70, 0x47]), Status::Proved);
+}

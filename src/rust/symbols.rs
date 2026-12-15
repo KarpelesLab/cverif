@@ -264,6 +264,7 @@ impl<'s> V0<'s> {
                 super::future::custom::TRAIT if concrete => "poll",
                 super::derive::PARTIAL_EQ if concrete => "eq",
                 super::derive::PARTIAL_EQ => "ne",
+                super::derive::DEFAULT if concrete => "default",
                 super::derive::CLONE if concrete => "clone",
                 super::derive::CLONE => "clone_from",
                 _ => return None,
@@ -308,6 +309,10 @@ impl<'s> V0<'s> {
         if !self.eat("E") || self.namespace()? != super::future::custom::TRAIT || self.ident()? != "poll" {
             return None;
         }
+        self.end_of_helper()
+    }
+
+    fn end_of_helper(mut self) -> Option<()> {
         if self.eat("C") {
             if self.eat("s") {
                 self.number()?;
@@ -315,6 +320,53 @@ impl<'s> V0<'s> {
             self.ident()?;
         }
         self.rest.is_empty().then_some(())
+    }
+
+    // Default for scalar tuples, arrays, pointers and options can
+    // remain out of line at low optimization levels.
+    fn default_helper(mut self) -> Option<()> {
+        if !self.eat("NvX") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        // A block-local struct is nested under a value (Nv), not a
+        // module (Nt). Follow only an owner in that exact function.
+        let function = self.size - self.rest.len();
+        if self.eat("Nv") {
+            self.namespace()?;
+            self.ident()?;
+            if !self.eat("NtB") || self.number()? != function {
+                return None;
+            }
+            self.ident()?;
+            if self.interface(Some(true))? != super::derive::DEFAULT || self.ident()? != "default" {
+                return None;
+            }
+            if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
+                return None;
+            }
+            return self.rest.is_empty().then_some(());
+        }
+        match self.namespace()?.as_str() {
+            "core::array" if self.rest.starts_with('A') => self.argument_type()?,
+            "core::tuple" if self.rest.starts_with('T') => self.argument_type()?,
+            "core::ptr::const_ptr" if self.eat("P") => self.scalar(false)?,
+            "core::ptr::mut_ptr" if self.eat("O") => self.scalar(false)?,
+            "core::option" if self.eat("I") && self.namespace()? == "core::option::Option" => {
+                let payload = self.scalar(false)?;
+                if !self.eat("E") {
+                    return None;
+                }
+                payload
+            }
+            _ => return None,
+        };
+        if self.namespace()? != super::derive::DEFAULT || self.ident()? != "default" {
+            return None;
+        }
+        self.end_of_helper()
     }
 
     // rustc can emit a separate blanket PartialEq implementation for
@@ -422,9 +474,11 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
 /// It never binds the symbol to a source function or assumes its ABI.
 pub(crate) fn follow_code(symbol: &str) -> bool {
     closure(symbol)
-        || symbol
-            .strip_prefix("_R")
-            .is_some_and(|s| V0::new(s).ready_poll().is_some() || V0::new(s).reference_eq().is_some())
+        || symbol.strip_prefix("_R").is_some_and(|s| {
+            V0::new(s).ready_poll().is_some()
+                || V0::new(s).reference_eq().is_some()
+                || V0::new(s).default_helper().is_some()
+        })
 }
 
 fn closure(symbol: &str) -> bool {
@@ -591,6 +645,29 @@ mod tests {
         ] {
             assert!(decode(&bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn follow_only_standard_defaults_for_known_owners() {
+        let array = "_RNvXs12_NtCs77lLW6x7EPN_4core5arrayAmj3_NtNtB8_7default7Default7default";
+        let ptr = "_RNvXs4_NtNtCs77lLW6x7EPN_4core3ptr9const_ptrPhNtNtB9_7default7Default7default";
+        let local = "_RNvXNvCskj3JdofixK_8defaults5localNtB2_1LNtNtCs77lLW6x7EPN_4core7default7Default7defaultB4_";
+        for name in [array, ptr, local] {
+            assert!(follow_code(name));
+            assert!(decode(name).is_none());
+            for bad in [
+                name.replace("4core", "4user"),
+                name.replace("7Default", "7Derived"),
+                name.replace("7default7Default", "7derived7Default"),
+                format!("{name}.llvm"),
+            ] {
+                assert!(!follow_code(&bad), "{bad}");
+            }
+        }
+        assert!(follow_code(&format!("{array}Cskj3JdofixK_8defaults")));
+        assert!(!follow_code(&array.replace("Amj", "Amm")));
+        assert!(!follow_code(&ptr.replace("Ph", "Oh")));
+        assert!(!follow_code(&local.replace("B2_", "B4_")));
     }
 
     #[test]

@@ -6,11 +6,12 @@ use super::{block_expr::sequence, expr::expr, *};
 
 pub(super) const PARTIAL_EQ: &str = "core::cmp::PartialEq";
 pub(super) const CLONE: &str = "core::clone::Clone";
+pub(super) const DEFAULT: &str = "core::default::Default";
 const EQ: &str = "core::cmp::Eq";
 const COPY: &str = "core::marker::Copy";
 
 pub(super) fn standard(path: &str) -> bool {
-    matches!(path, PARTIAL_EQ | EQ | CLONE | COPY)
+    matches!(path, PARTIAL_EQ | EQ | CLONE | COPY | DEFAULT)
 }
 
 fn canonical(item: &str) -> Option<&'static str> {
@@ -19,6 +20,7 @@ fn canonical(item: &str) -> Option<&'static str> {
         "cmp::Eq" => EQ,
         "clone::Clone" => CLONE,
         "marker::Copy" => COPY,
+        "default::Default" => DEFAULT,
         _ => return None,
     })
 }
@@ -39,12 +41,13 @@ impl Names {
             "Eq" => EQ,
             "Clone" => CLONE,
             "Copy" => COPY,
+            "Default" => DEFAULT,
             _ => return None,
         })
     }
 
     pub(super) fn derive_path(&self, module: &str, spelling: &str, path: String) -> String {
-        if let Some((interface, name @ ("eq" | "ne" | "clone" | "clone_from"))) = path.rsplit_once("::")
+        if let Some((interface, name @ ("eq" | "ne" | "clone" | "clone_from" | "default"))) = path.rsplit_once("::")
             && let Some(first) = spelling.split("::").next()
             && let Some(standard) = self.derive_trait(module, first, interface)
         {
@@ -87,7 +90,8 @@ const CLONING: &str = "fn clone(&self)->Self {}
     fn clone_from(&mut self,source:&Self) {}";
 
 #[derive(Clone, Copy)]
-pub(super) enum CloneBody {
+pub(super) enum GeneratedBody {
+    Default,
     Clone,
     CloneFrom,
 }
@@ -123,37 +127,43 @@ fn supported(
             .all(|field| supported(prog, candidates, field.ty, name, budget, depth + 1))
 }
 
+pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>> {
+    let mut traits = Vec::new();
+    for spelling in &d.export.derives {
+        let name = spelling.rsplit("::").next().unwrap();
+        traits.push(name);
+        // An imported procedural macro may have a familiar name.
+        // Neither that macro nor its generated impls are known here.
+        if spelling.contains("::")
+            || names.is_imported(&modules::join(&d.module, name))
+            || names.imported_macro(&d.module, name)?
+        {
+            let path = names.resolve(&d.module, spelling)?;
+            if !names.standard_item(&path).is_some_and(|item| {
+                item.rsplit("::").next() == Some(name)
+                    && (canonical(item).is_some()
+                        || matches!(item, "hash::Hash" | "fmt::Debug" | "cmp::Ord" | "cmp::PartialOrd"))
+            }) {
+                return Err(format!("unresolved Rust derive import '{spelling}'"));
+            }
+        }
+    }
+    Ok(traits)
+}
+
 pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<Definition>> {
     let names = &mut krate.names;
+    if !names.core_shadowed {
+        // A handwritten impl can satisfy the same bound as a derive.
+        names.associated.supertraits.entry(DEFAULT.into()).or_default();
+    }
     let mut records = Vec::new();
     let mut candidates = HashMap::new();
     for d in &krate.decls {
         if d.export.derives.is_empty() {
             continue;
         }
-        let mut traits = Vec::new();
-        for spelling in &d.export.derives {
-            let name = spelling.rsplit("::").next().unwrap();
-            traits.push(name);
-            // An imported procedural macro may have a familiar name.
-            // Neither that macro nor its generated impls are known here.
-            if spelling.contains("::")
-                || names.is_imported(&modules::join(&d.module, name))
-                || names.imported_macro(&d.module, name)?
-            {
-                let path = names.resolve(&d.module, spelling)?;
-                if !names.standard_item(&path).is_some_and(|item| {
-                    item.rsplit("::").next() == Some(name)
-                        && (canonical(item).is_some()
-                            || matches!(
-                                item,
-                                "hash::Hash" | "fmt::Debug" | "default::Default" | "cmp::Ord" | "cmp::PartialOrd"
-                            ))
-                }) {
-                    return Err(format!("unresolved Rust derive import '{spelling}'"));
-                }
-            }
-        }
+        let traits = traits(names, d)?;
         let mut head = d.head;
         if !head.eat("struct") || d.export.unsupported.is_some() || names.core_shadowed {
             continue;
@@ -176,20 +186,28 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
     let mut definitions = Vec::new();
     for (owner, module, loc) in records {
         let derives = &candidates[&owner];
-        for (name, interface, source, marker, child) in [
-            ("PartialEq", PARTIAL_EQ, EQUALITY, "Eq", EQ),
-            ("Clone", CLONE, CLONING, "Copy", COPY),
+        for (name, interface, source, marker) in [
+            ("PartialEq", PARTIAL_EQ, EQUALITY, Some(("Eq", EQ))),
+            ("Clone", CLONE, CLONING, Some(("Copy", COPY))),
+            ("Default", DEFAULT, "fn default()->Self {}", None),
         ] {
             if !derives.contains(&name)
                 || (name == "Clone" && names.destructors.contains_key(&owner))
-                || !supported(prog, &candidates, owner, name, &mut 128, 0)
+                // Defaults may call an actual user implementation. Check
+                // the field types while building the expression below.
+                || name != "Default" && !supported(prog, &candidates, owner, name, &mut 128, 0)
             {
                 continue;
             }
             let interfaces = names.interfaces.entry(owner).or_default();
+            if interfaces.iter().any(|existing| existing == interface) {
+                return Err(format!("duplicate derived Rust implementation of '{interface}'"));
+            }
             interfaces.push(interface.into());
             names.associated.supertraits.insert(interface.into(), Vec::new());
-            if derives.contains(&marker) {
+            if let Some((marker, child)) = marker
+                && derives.contains(&marker)
+            {
                 interfaces.push(child.into());
                 names
                     .associated
@@ -224,10 +242,11 @@ pub(super) fn install<'a>(krate: &mut Crate<'a>, definitions: &'a [Definition]) 
             let interface = Some(d.interface.to_owned());
             let base = krate.names.item_path(owner, None, &d.module, name);
             krate.names.associated.method(base, interface.clone());
-            krate
-                .names
-                .method_candidates
-                .insert(krate.names.item_path(owner, Some(d.interface), &d.module, name));
+            let path = krate.names.item_path(owner, Some(d.interface), &d.module, name);
+            if d.interface == DEFAULT {
+                krate.names.derived_defaults.insert(path.clone(), d.owner);
+            }
+            krate.names.method_candidates.insert(path);
             krate.decls.push(Decl {
                 bindings: Vec::new(),
                 trait_default: matches!(name, "ne" | "clone_from"),
@@ -238,9 +257,10 @@ pub(super) fn install<'a>(krate: &mut Crate<'a>, definitions: &'a [Definition]) 
                 body,
                 loc: d.loc,
                 export: Export {
-                    derived_clone: match name {
-                        "clone" => Some(CloneBody::Clone),
-                        "clone_from" => Some(CloneBody::CloneFrom),
+                    derived_body: match name {
+                        "default" => Some(GeneratedBody::Default),
+                        "clone" => Some(GeneratedBody::Clone),
+                        "clone_from" => Some(GeneratedBody::CloneFrom),
                         _ => None,
                     },
                     ..Default::default()
@@ -292,7 +312,7 @@ impl Parser<'_, '_> {
         Ok(if let Some((ty, count)) = memory::fixed(self.prog, ty) {
             let stride = self.prog.size_of(ty).ok_or("unsized Rust array element")?;
             (0..count).map(|i| (ty, i * stride)).collect::<Vec<_>>()
-        } else if self.names.types.is_struct(ty) {
+        } else if self.names.types.is_struct(ty) || types::is_tuple(self.prog, ty) {
             let Type::Record(id) = *self.prog.ty(ty) else {
                 unreachable!()
             };
@@ -325,22 +345,97 @@ impl Parser<'_, '_> {
         Ok(sequence(save, self.clone_fields(read)?))
     }
 
-    pub(super) fn derived_clone_body(&mut self, kind: CloneBody, loc: Loc) -> Result<Stmt> {
+    /// Each nested field invokes its own Default. Build a fresh aggregate
+    /// in declaration order so padding remains unspecified and a custom
+    /// field initializer can run exactly once, even on an empty input.
+    pub(super) fn default_value(&mut self, loc: Loc, ty: TypeId) -> Result<Expr> {
+        self.core_paths = true;
+        self.default_field(loc, ty, &mut 128, 0)
+    }
+
+    fn default_field(&mut self, loc: Loc, ty: TypeId, budget: &mut usize, depth: usize) -> Result<Expr> {
+        if *budget == 0 || depth > 32 {
+            return Err("Rust Default expansion limit".into());
+        }
+        *budget -= 1;
+        if expr::integer(ty) || matches!(ty, BOOL | RUST_CHAR | FLOAT | DOUBLE) {
+            return Ok(expr(loc, ty, EK::Const(0)));
+        }
+        if self.names.types.is_wide(ty) {
+            return Ok(self.wide_constant(loc, ty, 0));
+        }
+        if let Some(inner) = option::payload(self.prog, ty) {
+            return self.make_option(loc, inner, None);
+        }
+        if self.prog.types.get(ty as usize).is_none() || self.names.destructors.contains_key(&ty) {
+            return Err("unsupported Rust Default type".into());
+        }
+        if let Some(pointee) = self.prog.pointee(ty)
+            && !matches!(self.prog.ty(pointee), Type::Func(_))
+            && !memory::is_ref(self.prog, ty)
+            && ty != self.names.types.context_ref
+        {
+            return Ok(expr(loc, ty, EK::Const(0)));
+        }
+        if let Some((_, count)) = memory::fixed(self.prog, ty) {
+            if !(1..=32).contains(&count) {
+                return Err("unsupported Rust array Default length".into());
+            }
+        } else if types::is_tuple(self.prog, ty) {
+            if self.derived_fields(ty)?.len() > 12 {
+                return Err("unsupported Rust tuple Default length".into());
+            }
+        } else if self.names.derives(ty, DEFAULT) {
+            let path = self.names.item_path(Some(ty), Some(DEFAULT), self.module, "default");
+            if !self.names.derived_defaults.contains_key(&path) {
+                // A handwritten impl has a real function body. Its return
+                // type and calling convention must both be readable.
+                let (id, ft) = self
+                    .functions
+                    .get(&path)
+                    .ok_or("unknown Rust Default implementation")?
+                    .clone();
+                if !ft.params.is_empty() || ft.ret != ty || self.prog.funcs[id as usize].unsupported.is_some() {
+                    return Err("unsupported Rust Default implementation".into());
+                }
+                return Ok(self.call(loc, id, ft, Vec::new()));
+            }
+        } else {
+            return Err("unresolved Rust Default implementation".into());
+        }
+        let fields = self.derived_fields(ty)?;
+        if fields.is_empty() {
+            return Err("unsupported Rust Default record".into());
+        }
+        let mut items = Vec::with_capacity(fields.len());
+        for (field, offset) in fields {
+            items.push((offset, self.default_field(loc, field, budget, depth + 1)?));
+        }
+        Ok(self.aggregate(loc, ty, items))
+    }
+
+    pub(super) fn derived_body(&mut self, kind: GeneratedBody, loc: Loc) -> Result<Stmt> {
+        let index = match kind {
+            GeneratedBody::Default => {
+                let value = self.default_value(loc, self.ret)?;
+                return Ok(Stmt {
+                    kind: SK::Return(Some(value)),
+                    loc,
+                });
+            }
+            GeneratedBody::Clone => 0,
+            GeneratedBody::CloneFrom => 1,
+        };
         let reference = self.locals[0].ty;
         let owner = self.prog.pointee(reference).ok_or("expected Rust clone receiver")?;
         let argument = |id| expr(loc, reference, EK::Load(Box::new(expr(loc, reference, EK::Local(id)))));
-        let index = match kind {
-            CloneBody::Clone => 0,
-            CloneBody::CloneFrom => 1,
-        };
         let source = self.load_pointee(loc, owner, argument(index));
         let value = self.clone_fields(source)?;
-        let kind = match kind {
-            CloneBody::Clone => SK::Return(Some(value)),
-            CloneBody::CloneFrom => {
-                let place = expr(loc, owner, EK::Deref(Box::new(argument(0))));
-                SK::Expr(expr(loc, owner, EK::Assign(Box::new(place), Box::new(value))))
-            }
+        let kind = if matches!(kind, GeneratedBody::CloneFrom) {
+            let place = expr(loc, owner, EK::Deref(Box::new(argument(0))));
+            SK::Expr(expr(loc, owner, EK::Assign(Box::new(place), Box::new(value))))
+        } else {
+            SK::Return(Some(value))
         };
         Ok(Stmt { kind, loc })
     }

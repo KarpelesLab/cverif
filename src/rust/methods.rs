@@ -222,7 +222,25 @@ pub(super) fn implementations<'d, 'a>(
         None
     };
     let interface = if head.t.iter().any(|t| t.text == "for") {
+        let first = head.peek();
         let path = qualified(&mut head, names, &d.module).ok()?;
+        if names.derive_trait(&d.module, first, &path) == Some(derive::DEFAULT) {
+            head.expect("for").ok()?;
+            let owners = impls::owners(head, names, &d.module, params.as_deref()).ok()?;
+            return Some(
+                owners
+                    .into_iter()
+                    .map(|(owner, bindings)| Implementation {
+                        owner,
+                        bindings,
+                        interface: Some(derive::DEFAULT.into()),
+                        declaration: None,
+                        trait_bindings: Vec::new(),
+                        unresolved: d.export.unsupported.is_some() || declared_members(d).is_err(),
+                    })
+                    .collect(),
+            );
+        }
         let item = traits.get(&path)?;
         let raw = if head.peek() == "<" {
             impls::arguments(&mut head, false).ok()?
@@ -653,6 +671,18 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
+        if receiver.is_none() && !self.names.core_shadowed {
+            if path == "core::default::Default::default" {
+                args.done()?;
+                // No receiver supplies the type. Wait until the enclosing
+                // return, annotation, argument or record field is known.
+                return Ok(expr::expr(loc, expr::INFER_DEFAULT, EK::Const(0)));
+            }
+            if let Some(&owner) = self.names.derived_defaults.get(path) {
+                args.done()?;
+                return self.default_value(loc, owner);
+            }
+        }
         // Trait::method(x, ...) names the trait, with Self inferred
         // from the explicit receiver. Parse x only once. Unlike dot
         // syntax, this form cannot implicitly borrow the first argument.

@@ -465,7 +465,90 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     Err("Rust type and constant dependency limit".into())
 }
 
+pub(super) fn block_record(mut scan: Cursor<'_>) -> Result<bool> {
+    while scan.eat("#") {
+        scan.group("[")?;
+    }
+    Ok(scan.peek() == "struct")
+}
+
 impl<'a> Parser<'_, 'a> {
+    /// Reserve the entire block's type names before resolving fields.
+    /// Only the aliases have lexical scope. Private canonical paths let
+    /// the type survive in an inferred value after its block has ended.
+    pub(super) fn enter_records(&mut self, mut scan: Cursor<'a>) -> Result<()> {
+        let mut items = Vec::new();
+        while !scan.t.is_empty() {
+            if matches!(scan.peek(), "(" | "{" | "[") {
+                scan.group(scan.peek())?;
+            } else if block_record(scan)? {
+                let loc = scan.loc();
+                let export = scan.attributes(self.module, &mut String::new())?;
+                let (head, body) = scan.item()?;
+                let mut fields = head;
+                fields.expect("struct")?;
+                let name = fields.ident()?;
+                let key = modules::join(self.module, name);
+                if export.unsupported.is_some()
+                    || primitive_name(name)
+                    || items.len() >= 128
+                    || matches!(name, "core" | "std" | "Self")
+                    || self.names.block.constants.contains_key(name)
+                    || self.names.is_imported(&key)
+                    || self.names.primitive_params.contains(name)
+                    || self.names.imported_macro(self.module, name)?
+                {
+                    return Err(format!("unsupported Rust block struct '{name}'"));
+                }
+                let decl = Decl {
+                    bindings: vec![],
+                    trait_default: false,
+                    owner: None,
+                    interface: None,
+                    module: self.module.into(),
+                    head,
+                    body,
+                    loc,
+                    export,
+                };
+                let path = format!("<block{}>::{name}", self.prog.records.len());
+                Arc::make_mut(&mut self.names.to_mut().block)
+                    .imports
+                    .insert(key, path.clone());
+                items.push((decl, fields, path));
+            } else {
+                scan.next()?;
+            }
+        }
+        for (decl, fields, path) in items {
+            let names = self.names.to_mut();
+            let traits = derive::traits(names, &decl)?;
+            let ty = record(self.prog, names, &decl, &path, fields)?;
+            let Type::Record(id) = *self.prog.ty(ty) else {
+                unreachable!()
+            };
+            if self.prog.records[id as usize]
+                .fields
+                .iter()
+                .any(|f| names.destructors.contains_key(&f.ty))
+            {
+                return Err("nested Rust destructor".into());
+            }
+            names.types.register_record(self.prog, ty, &decl.export);
+            names.types.paths.insert(ty, path.clone());
+            names.types.named.insert(path, ty);
+            if traits.contains(&"Default") && !names.core_shadowed {
+                let interface = derive::DEFAULT;
+                names.interfaces.entry(ty).or_default().push(interface.into());
+                let base = names.item_path(Some(ty), None, self.module, "default");
+                names.associated.method(base, Some(interface.into()));
+                let method = names.item_path(Some(ty), Some(interface), self.module, "default");
+                names.derived_defaults.insert(method, ty);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn construct(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let Type::Record(id) = *self.prog.ty(ty) else {
             return Err("expected Rust struct".into());
@@ -476,6 +559,32 @@ impl<'a> Parser<'_, 'a> {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         while !src.t.is_empty() {
+            if !tuple && src.eat("..") {
+                if self.names.destructors.contains_key(&ty) {
+                    return Err("Rust record update with Drop".into());
+                }
+                // The base expression runs after every explicit field,
+                // exactly once, even if it contributes no fields.
+                let base = self.value_at(&mut src, Some(ty), depth + 1)?;
+                src.done()?;
+                let (save, base) = self.save("<record update>", base);
+                let mut init = Some(save);
+                for field in fields.iter().filter(|f| !seen.contains(&f.offset)) {
+                    let value = self.field(base.clone(), &field.name)?;
+                    let value = if let Some(save) = init.take() {
+                        block_expr::sequence(save, value)
+                    } else {
+                        value
+                    };
+                    items.push((field.offset, value));
+                }
+                if let Some(save) = init {
+                    let (offset, last) = items.pop().ok_or("empty Rust record update")?;
+                    let (before, last) = self.save("<last updated field>", last);
+                    items.push((offset, block_expr::sequence(before, block_expr::sequence(save, last))));
+                }
+                break;
+            }
             let name = if tuple {
                 items.len().to_string()
             } else {
@@ -505,7 +614,10 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn tuple(&mut self, loc: Loc, items: Vec<Expr>) -> Result<Expr> {
-        if items.iter().any(|x| infer::untyped(x.ty)) {
+        if items
+            .iter()
+            .any(|x| infer::untyped(x.ty) || x.ty == expr::INFER_DEFAULT)
+        {
             // Only a parser marker until the destination supplies the
             // types and layout. No storage is allocated yet.
             let items = items.into_iter().map(|x| (0, x)).collect();

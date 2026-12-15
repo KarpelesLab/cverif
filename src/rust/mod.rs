@@ -659,7 +659,7 @@ fn signature(
 #[derive(Default)]
 struct Export<'a> {
     derives: Vec<String>,
-    derived_clone: Option<derive::CloneBody>,
+    derived_body: Option<derive::GeneratedBody>,
     naked: bool,
     track_caller: bool,
     repr: Option<&'a str>,
@@ -917,7 +917,7 @@ struct Decl<'a> {
 }
 
 struct Crate<'a> {
-    derived_clones: HashMap<u32, derive::CloneBody>,
+    derived_bodies: HashMap<u32, derive::GeneratedBody>,
     async_fns: HashMap<String, future::Definition<'a>>,
     poll_methods: HashMap<TypeId, future::custom::Implementation<'a>>,
     templates: generic::Templates<'a>,
@@ -1209,8 +1209,8 @@ fn functions<'a>(
         {
             prog.rust.get_mut(&id).unwrap().core_paths = true;
         }
-        if let Some(body) = export.derived_clone {
-            krate.derived_clones.insert(id, body);
+        if let Some(body) = export.derived_body {
+            krate.derived_bodies.insert(id, body);
         }
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
@@ -1423,7 +1423,7 @@ pub(crate) fn parse_unit(
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
-        derived_clones: HashMap::new(),
+        derived_bodies: HashMap::new(),
         async_fns: HashMap::new(),
         poll_methods: HashMap::new(),
         templates: generic::Templates::default(),
@@ -1580,8 +1580,8 @@ pub(crate) fn parse_unit(
             if parser.prog.rust[&id].pin_poll {
                 parser.futures.receivers.insert(0);
             }
-            let tree = if let Some(&kind) = krate.derived_clones.get(&id) {
-                parser.derived_clone_body(kind, body.loc())
+            let tree = if let Some(&kind) = krate.derived_bodies.get(&id) {
+                parser.derived_body(kind, body.loc())
             } else if naked {
                 parser.naked_asm(body)
             } else {

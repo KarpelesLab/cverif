@@ -562,6 +562,18 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   to 128 components including the enclosing record. A field with a
   user-defined implementation can prevent expansion. A derive imported
   from an unknown module prevents reading the crate.
+- `#[derive(Default)]` initializes each field in declaration order. A
+  nested field can use its own derive or a supported handwritten
+  `impl Default`. This includes calls such as `Header::default()`,
+  `<Header as Default>::default()` and `T::default()` with `T: Default`.
+  A return type, argument, annotation or later use of a local can supply
+  the type of `Default::default()`. Struct updates such as
+  `Header { tag, ..Default::default() }` evaluate the base once after
+  the explicit fields. Blocks can define concrete structs and derive
+  `Default` on them. The usual layout and calling convention limits apply.
+  Standalone default values also include numbers, booleans, characters,
+  raw data pointers, supported options, tuples of up to 12 elements and
+  arrays of 1 to 32 elements. Expansion stops at 128 components.
 - A local trait with a concrete implementation can use static dispatch,
   including default methods and qualified calls like `<H as Read>::delta(h)`.
   With `Read::delta(h)` the first argument determines the receiver type.

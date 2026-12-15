@@ -307,6 +307,11 @@ impl<'a> Parser<'_, 'a> {
         if c.eat(";") {
             return Ok(SK::Empty);
         }
+        if types::block_record(*c)? {
+            // enter_block_items has registered the complete declaration.
+            c.item()?;
+            return Ok(SK::Empty);
+        }
         if c.eat("use") {
             // enter_block_items parsed and checked the full use tree.
             while !c.eat(";") {
@@ -375,7 +380,7 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
                 let ty = value.ty;
-                if infer::untyped(ty) || matches!(ty, VOID | expr::INFER_ARRAY) {
+                if infer::untyped(ty) || matches!(ty, VOID | expr::INFER_ARRAY | expr::INFER_DEFAULT) {
                     value
                 } else {
                     self.resolve(value, ty)?

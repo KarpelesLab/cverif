@@ -79,6 +79,7 @@ impl Parser<'_, '_> {
         let current = &mut self.locals[id as usize].ty;
         if !((*current == INFER && (integer(ty) || self.names.types.is_wide(ty)))
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
+            || (*current == expr::INFER_DEFAULT && self.prog.types.get(ty as usize).is_some())
             || (*current == expr::INFER_ARRAY && memory::fixed(self.prog, ty).is_some())
             || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())
             || (*current == expr::INFER_POLL && self.prog.rust_polls.contains_key(&ty))
@@ -131,7 +132,7 @@ impl Parser<'_, '_> {
         }
         // Block expressions hold their local initializers as assignments.
         // Their tail or a later assignment may have fixed the local type.
-        if (untyped(e.ty) || tagged(e.ty) || e.ty == expr::INFER_ARRAY)
+        if (untyped(e.ty) || tagged(e.ty) || matches!(e.ty, expr::INFER_ARRAY | expr::INFER_DEFAULT))
             && let EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) = &mut e.kind
             && let EK::Local(id) = lv.kind
         {
@@ -237,9 +238,9 @@ impl Parser<'_, '_> {
                 }
             }
             SK::Init { var, items, .. }
-                if items
-                    .first()
-                    .is_some_and(|(_, x)| untyped(x.ty) || tagged(x.ty) || x.ty == expr::INFER_ARRAY) =>
+                if items.first().is_some_and(|(_, x)| {
+                    untyped(x.ty) || tagged(x.ty) || matches!(x.ty, expr::INFER_ARRAY | expr::INFER_DEFAULT)
+                }) =>
             {
                 let ty = self.local_type_or_default(*var, &items[0].1)?;
                 self.locals[*var as usize].ty = ty;

@@ -16,6 +16,7 @@ pub(super) const INFER_ARRAY: TypeId = TypeId::MAX - 6;
 pub(super) const INFER_TRANSMUTE: TypeId = TypeId::MAX - 7;
 pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
 pub(super) const INFER_INTO: TypeId = TypeId::MAX - 9;
+pub(super) const INFER_DEFAULT: TypeId = TypeId::MAX - 10;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
@@ -30,6 +31,7 @@ fn inferred(ty: TypeId) -> bool {
             | INFER_ARRAY
             | INFER_TRANSMUTE
             | INFER_INTO
+            | INFER_DEFAULT
     )
 }
 
@@ -166,13 +168,23 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(x);
         }
-        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO) {
+        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT) {
             if inferred(ty) {
-                return Err("unknown Rust conversion target".into());
+                return Err(if x.ty == INFER_DEFAULT {
+                    "Default::default needs a concrete type"
+                } else {
+                    "unknown Rust conversion target"
+                }
+                .into());
             }
             return match x.kind {
+                EK::Const(0) if x.ty == INFER_DEFAULT => self.default_value(x.loc, ty),
+                EK::Load(mut place) if x.ty == INFER_DEFAULT => {
+                    self.constrain(&mut place, ty)?;
+                    Ok(expr(x.loc, ty, EK::Load(place)))
+                }
                 EK::Cast(value) if x.ty == INFER_INTO => self.convert_value(*value, ty),
-                EK::Cast(value) => self.transmute_value(*value, ty),
+                EK::Cast(value) if x.ty == INFER_TRANSMUTE => self.transmute_value(*value, ty),
                 EK::Comma(prefix, value) => Ok(block_expr::sequence(*prefix, self.resolve(*value, ty)?)),
                 EK::Cond(test, a, b) => {
                     let a = self.resolve(*a, ty)?;
@@ -317,6 +329,9 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn unify(&mut self, a: Expr, b: Expr, default: TypeId) -> Result<(Expr, Expr)> {
         if inferred(a.ty) && inferred(b.ty) && a.ty != b.ty {
             return Err("mixed integer and floating literals".into());
+        }
+        if a.ty == INFER_DEFAULT && b.ty == INFER_DEFAULT && !inferred(default) {
+            return Err("Default::default needs a concrete type".into());
         }
         let default = if default == INT && a.ty == INFER_FLOAT {
             DOUBLE
@@ -1007,6 +1022,11 @@ impl<'a> Parser<'_, 'a> {
     /// primitive items. A type-qualified call supplies the receiver
     /// explicitly, unlike dot syntax with automatic dereferencing.
     fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if c.eat("default") {
+            c.group("(")?.done()?;
+            self.check_memory_method("default")?;
+            return self.default_value(loc, ty);
+        }
         if matches!(c.peek(), "from" | "into") {
             let method = c.next()?;
             self.check_memory_method(method)?;
@@ -1550,7 +1570,12 @@ impl<'a> Parser<'_, 'a> {
                     } else if c.peek() == "(" {
                         self.method(x, name, c.group("(")?, nesting)?
                     } else {
-                        self.field(x, name)?
+                        // The lexer can group consecutive tuple indices
+                        // into one token, as in nested.0.1.
+                        for index in name.split('.') {
+                            x = self.field(x, index)?;
+                        }
+                        x
                     }
                 }
                 _ => {

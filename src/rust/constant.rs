@@ -254,6 +254,9 @@ impl<'a> Parser<'_, 'a> {
         if scan.t.iter().any(|t| t.text == "use") {
             self.enter_imports(scan)?;
         }
+        if scan.t.iter().any(|t| t.text == "struct") {
+            self.enter_records(scan)?;
+        }
         if !scan.t.iter().any(|t| t.text == "const") {
             return Ok(outer);
         }

@@ -87,6 +87,9 @@ fn jumps(stmt: &Stmt) -> bool {
 /// its postfix operators) to the expression parser.
 fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
     scan.skip_lints()?;
+    if types::block_record(scan)? {
+        return Ok(true);
+    }
     if labels::starts(scan) {
         scan.next()?;
         scan.expect(":")?;
