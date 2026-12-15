@@ -542,7 +542,10 @@ impl<'a> Parser<'_, 'a> {
                 rhs
             };
             let wide_place = op != "=" && self.names.types.is_wide(ty) && matches!(lv.kind, EK::Deref(_));
-            let (mut before, rhs) = if wide_place || self.effects(&rhs) || self.effects(&lv) {
+            // Drop elaboration saves a replacement value before destroying
+            // the destination. Keep its ownership transfer visible there.
+            let guard = op == "=" && self.names.destructors.contains_key(&ty) && matches!(lv.kind, EK::Local(_));
+            let (mut before, rhs) = if !guard && (wide_place || self.effects(&rhs) || self.effects(&lv)) {
                 let (save, read) = self.save("<rhs>", rhs);
                 (Some(save), read)
             } else {

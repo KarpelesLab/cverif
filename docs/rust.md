@@ -1564,10 +1564,17 @@ requirements.
   for both the destructor and a caller that constructs the guard.
   When rustc emits a separate destructor, the v0 symbol must identify
   the guard and the complete `core::ops::drop::Drop::drop` path.
-  The verifier runs destructors in reverse binding
-  order on scope exit, including early returns and loop exits. It saves
-  the return value before running these destructors. Moves, overwrites,
-  nested owners and unwinding remain unsupported.
+  The verifier runs destructors in reverse binding order on scope exit,
+  including early returns and loop exits. It saves the return value
+  before running these destructors.
+- A whole guard can move to another local binding, including on just
+  one branch. A moved guard can be reinitialized. In `g = replacement;`,
+  the replacement is evaluated before the old value is dropped. The
+  new value keeps `g`'s original place in the destruction order. After
+  a branch, a guard can be read only if it is live on every path that
+  reaches the read. A loop can replace a live outer guard and move
+  guards declared within the iteration. Moving an outer guard across
+  a loop boundary, nested owners and unwinding remain unsupported.
 - General generic instantiation, arbitrary enum layouts and procedural
   macros remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes

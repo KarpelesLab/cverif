@@ -1,6 +1,6 @@
-//! Lexical destruction for directly constructed guards. Every supported
-//! guard owns its fields until its binding leaves scope. Reject moves,
-//! overwrites and compound owners that would require Rust drop flags.
+//! Lexical destruction of Rust guards. A move transfers the obligation
+//! to drop a value to the destination. A binding keeps its original
+//! position in the destruction order even after it is reinitialized.
 
 use super::{expr::expr, *};
 
@@ -85,33 +85,144 @@ pub(super) fn owners<'a>(
     Ok(owners)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Live,
+    Moved,
+    Conditional,
+}
+
+struct Owner {
+    var: u32,
+    state: State,
+    flag: u32,
+    drop: Stmt,
+}
+
+impl Owner {
+    fn set_flag(&self, loc: Loc, active: bool) -> Expr {
+        let dst = expr(loc, BOOL, EK::Local(self.flag));
+        let value = expr(loc, BOOL, EK::Const(u64::from(active)));
+        expr(loc, BOOL, EK::Assign(Box::new(dst), Box::new(value)))
+    }
+
+    fn cleanup(&self) -> Option<Stmt> {
+        match self.state {
+            State::Moved => None,
+            State::Live => Some(self.drop.clone()),
+            State::Conditional => {
+                let loc = self.drop.loc;
+                let slot = expr(loc, BOOL, EK::Local(self.flag));
+                let active = expr(loc, BOOL, EK::Load(Box::new(slot)));
+                Some(Stmt {
+                    loc,
+                    kind: SK::If(active, Box::new(self.drop.clone()), None),
+                })
+            }
+        }
+    }
+}
+
+fn owner_index(owners: &[Owner], var: u32) -> Result<usize> {
+    owners
+        .iter()
+        .position(|o| o.var == var)
+        .ok_or_else(|| "expected a local Rust guard".into())
+}
+
+// Analyze both alternatives with the same incoming ownership. After a
+// join, only definitely live bindings may be read. If paths disagree,
+// the drop flag selects the cleanup on each path at the next scope exit.
+fn alternatives<T>(
+    owners: &mut Vec<Owner>,
+    yes: &mut T,
+    no: Option<&mut T>,
+    jumps: impl Fn(&T) -> bool,
+    mut visit: impl FnMut(&mut T, &mut Vec<Owner>) -> Result<()>,
+) -> Result<()> {
+    let mut states: Vec<_> = owners.iter().map(|o| o.state).collect();
+    let yes_exits = jumps(yes);
+    let no_exits = no.as_deref().is_some_and(&jumps);
+    visit(yes, owners)?;
+    if states.len() != owners.len() {
+        return Err("unscoped Rust guard in branch".into());
+    }
+    for (owner, state) in owners.iter_mut().zip(&mut states) {
+        std::mem::swap(&mut owner.state, state);
+    }
+    if let Some(no) = no {
+        visit(no, owners)?;
+    }
+    if states.len() != owners.len() {
+        return Err("unscoped Rust guard in branch".into());
+    }
+    for (owner, yes) in owners.iter_mut().zip(states) {
+        if no_exits {
+            owner.state = yes;
+        } else if !yes_exits && owner.state != yes {
+            owner.state = State::Conditional;
+        }
+    }
+    Ok(())
+}
+
 impl Parser<'_, '_> {
-    fn check_drop_use(&self, value: &Expr, place: bool) -> Result<()> {
-        if self.names.destructors.contains_key(&value.ty)
-            && !(place && matches!(value.kind, EK::Local(_) | EK::Deref(_)))
-        {
-            return Err("unsupported move or temporary of a Rust Drop type".into());
+    fn check_drop_use(&self, value: &Expr, place: bool, owners: &[Owner]) -> Result<()> {
+        if self.names.destructors.contains_key(&value.ty) {
+            match value.kind {
+                EK::Local(var) if place && owners[owner_index(owners, var)?].state == State::Live => {}
+                EK::Deref(_) if place => {}
+                _ => return Err("unsupported use of a moved or temporary Rust guard".into()),
+            }
         }
         let place = matches!(value.kind, EK::Member(..) | EK::Addr(_));
         for child in value.children() {
-            self.check_drop_use(child, place)?;
+            self.check_drop_use(child, place, owners)?;
         }
         Ok(())
     }
 
-    fn drop_call(&mut self, var: u32, value: &Expr, path: &str) -> Result<Stmt> {
-        let loc = value.loc;
-        let EK::Load(place) = &value.kind else {
-            return Err("expected a direct Rust guard initializer".into());
-        };
-        let EK::Compound { items, .. } = &place.kind else {
-            return Err("unsupported move of a Rust guard".into());
-        };
-        for (_, field) in items {
-            self.check_drop_use(field, false)?;
+    fn transfer_guard(&self, value: &mut Expr, owners: &mut Vec<Owner>, loop_start: usize) -> Result<()> {
+        match &mut value.kind {
+            EK::Load(place) => match &place.kind {
+                EK::Compound { items, .. } => {
+                    for (_, field) in items {
+                        self.check_drop_use(field, false, owners)?;
+                    }
+                }
+                EK::Local(var) => {
+                    let index = owner_index(owners, *var)?;
+                    let owner = &mut owners[index];
+                    if index < loop_start || owner.state != State::Live {
+                        return Err("Rust guard move requires a live binding in this loop".into());
+                    }
+                    owner.state = State::Moved;
+                    *value = block_expr::sequence(owner.set_flag(value.loc, false), value.clone());
+                }
+                _ => return Err("expected a whole local Rust guard".into()),
+            },
+            EK::Comma(prefix, tail) => {
+                self.check_drop_use(prefix, false, owners)?;
+                self.transfer_guard(tail, owners, loop_start)?;
+            }
+            EK::Cond(test, yes, no) => {
+                self.check_drop_use(test, false, owners)?;
+                alternatives(
+                    owners,
+                    yes,
+                    Some(no),
+                    |_| false,
+                    |arm, owners| self.transfer_guard(arm, owners, loop_start),
+                )?;
+            }
+            _ => return Err("unsupported Rust guard initializer".into()),
         }
-        let local = expr(loc, value.ty, EK::Local(var));
-        let receiver = self.borrow(expr(loc, value.ty, EK::Load(Box::new(local))))?;
+        Ok(())
+    }
+
+    fn drop_call(&mut self, var: u32, loc: Loc, ty: TypeId, path: &str) -> Result<Stmt> {
+        let local = expr(loc, ty, EK::Local(var));
+        let receiver = self.borrow(expr(loc, ty, EK::Load(Box::new(local))))?;
         let (id, ft) = self.functions.get(path).ok_or("missing Rust destructor")?.clone();
         if ft.params != [receiver.ty] || ft.ret != VOID || self.prog.funcs[id as usize].unsupported.is_some() {
             return Err("unsupported Rust destructor signature or body".into());
@@ -121,6 +232,33 @@ impl Parser<'_, '_> {
             loc,
             kind: SK::Expr(call),
         })
+    }
+
+    fn replace_guard(&mut self, value: &mut Expr, owners: &mut Vec<Owner>, loop_start: usize) -> Result<SK> {
+        let EK::Assign(dst, rhs) = &mut value.kind else {
+            return Err("expected a Rust guard assignment".into());
+        };
+        let EK::Local(var) = dst.kind else {
+            return Err("expected a local Rust guard destination".into());
+        };
+        // Evaluate the RHS and transfer its ownership before the old
+        // destructor can affect values read by the initializer. This
+        // also handles g = g without prematurely dropping g.
+        self.transfer_guard(rhs, owners, loop_start)?;
+        let index = owner_index(owners, var)?;
+        let owner = &mut owners[index];
+        if index < loop_start && owner.state != State::Live {
+            return Err("Rust guard reinitialization crosses a loop boundary".into());
+        }
+        let loc = value.loc;
+        let statement = |v| Stmt { loc, kind: SK::Expr(v) };
+        let (save, read) = self.save("<guard replacement>", *rhs.clone());
+        let mut steps = vec![statement(save)];
+        steps.extend(owner.cleanup());
+        steps.push(statement(expr(loc, value.ty, EK::Assign(dst.clone(), Box::new(read)))));
+        steps.push(statement(owner.set_flag(loc, true)));
+        owner.state = State::Live;
+        Ok(SK::Block(steps))
     }
 
     pub(super) fn elaborate_drops(&mut self, tree: &mut Stmt) -> Result<()> {
@@ -135,55 +273,69 @@ impl Parser<'_, '_> {
         self.drop_scope(tree, &mut vec![], 0)
     }
 
-    fn drop_scope(&mut self, stmt: &mut Stmt, live: &mut Vec<Stmt>, loop_start: usize) -> Result<()> {
+    fn drop_scope(&mut self, stmt: &mut Stmt, owners: &mut Vec<Owner>, loop_start: usize) -> Result<()> {
         let loc = stmt.loc;
         match &mut stmt.kind {
             SK::Block(body) => {
-                let start = live.len();
+                let start = owners.len();
                 for s in body.iter_mut() {
-                    self.drop_scope(s, live, loop_start)?;
+                    self.drop_scope(s, owners, loop_start)?;
                 }
-                body.extend(live.drain(start..).rev());
+                body.extend(owners.drain(start..).rev().filter_map(|o| o.cleanup()));
             }
             SK::Init { var, items, .. } => {
                 let ty = self.locals[*var as usize].ty;
                 if let Some(path) = self.names.destructors.get(&ty).cloned() {
-                    let [(0, value)] = items.as_slice() else {
+                    let [(0, value)] = items.as_mut_slice() else {
                         return Err("unsupported Rust guard initialization".into());
                     };
-                    if live.len() >= 128 {
+                    if owners.len() >= 128 {
                         return Err("Rust destructor expansion limit".into());
                     }
-                    live.push(self.drop_call(*var, value, &path)?);
+                    self.transfer_guard(value, owners, loop_start)?;
+                    let owner = Owner {
+                        var: *var,
+                        flag: self.locals.len() as u32,
+                        state: State::Live,
+                        drop: self.drop_call(*var, loc, ty, &path)?,
+                    };
+                    self.locals.push(Local {
+                        name: "<drop flag>".into(),
+                        ty: BOOL,
+                    });
+                    *value = block_expr::sequence(owner.set_flag(loc, true), value.clone());
+                    owners.push(owner);
                 } else {
                     for (_, value) in items {
-                        self.check_drop_use(value, false)?;
+                        self.check_drop_use(value, false, owners)?;
                     }
                 }
             }
             SK::If(test, yes, no) => {
-                self.check_drop_use(test, false)?;
-                self.drop_scope(yes, live, loop_start)?;
-                if let Some(no) = no {
-                    self.drop_scope(no, live, loop_start)?;
-                }
+                self.check_drop_use(test, false, owners)?;
+                alternatives(
+                    owners,
+                    yes,
+                    no.as_mut(),
+                    |s| block_expr::jumps(s),
+                    |arm, owners| self.drop_scope(arm, owners, loop_start),
+                )?;
             }
             SK::While(test, body) => {
-                self.check_drop_use(test, false)?;
-                self.drop_scope(body, live, live.len())?;
+                self.check_drop_use(test, false, owners)?;
+                self.drop_scope(body, owners, owners.len())?;
             }
             SK::For(None, Some(test), Some(step), body) => {
-                self.check_drop_use(test, false)?;
-                self.check_drop_use(step, false)?;
-                self.drop_scope(body, live, live.len())?;
+                self.check_drop_use(test, false, owners)?;
+                self.check_drop_use(step, false, owners)?;
+                self.drop_scope(body, owners, owners.len())?;
             }
             SK::Return(value) => {
                 if let Some(value) = value {
-                    self.check_drop_use(value, false)?;
+                    self.check_drop_use(value, false, owners)?;
                 }
-                if !live.is_empty() {
-                    // Evaluate and preserve the return value before the
-                    // destructors can change anything it reads.
+                if !owners.is_empty() {
+                    // Preserve the result before destructors can change it.
                     let mut exit = Vec::new();
                     let result = value.take().map(|v| {
                         let (save, read) = self.save("<return>", v);
@@ -193,7 +345,7 @@ impl Parser<'_, '_> {
                         });
                         read
                     });
-                    exit.extend(live.iter().rev().cloned());
+                    exit.extend(owners.iter().rev().filter_map(Owner::cleanup));
                     exit.push(Stmt {
                         loc,
                         kind: SK::Return(result),
@@ -202,13 +354,16 @@ impl Parser<'_, '_> {
                 }
             }
             SK::Continue | SK::Break => {
-                if live.len() > loop_start {
-                    let mut exit: Vec<_> = live[loop_start..].iter().rev().cloned().collect();
+                if owners.len() > loop_start {
+                    let mut exit: Vec<_> = owners[loop_start..].iter().rev().filter_map(Owner::cleanup).collect();
                     exit.push(stmt.clone());
                     stmt.kind = SK::Block(exit);
                 }
             }
-            SK::Expr(value) => self.check_drop_use(value, false)?,
+            SK::Expr(value) if self.names.destructors.contains_key(&value.ty) => {
+                stmt.kind = self.replace_guard(value, owners, loop_start)?;
+            }
+            SK::Expr(value) => self.check_drop_use(value, false, owners)?,
             SK::Empty => {}
             _ => return Err("unsupported control flow with Rust destructors".into()),
         }

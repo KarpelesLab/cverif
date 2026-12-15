@@ -32,13 +32,10 @@ fn construction_order_controls_last_store() {
         status("let b=Guard{p,value:8}; let a=Guard{p,value:7};"),
         Status::Mismatch(_)
     ));
-    assert!(matches!(
-        status("let a=Guard{p,value:7}; let b=a;"),
-        Status::Unsupported(_)
-    ));
+    assert_eq!(status("let a=Guard{p,value:7}; let b=a;"), Status::Proved);
     assert!(matches!(
         status("let mut a=Guard{p,value:7}; a=Guard{p,value:8};"),
-        Status::Unsupported(_)
+        Status::Mismatch(_)
     ));
 }
 
@@ -249,4 +246,68 @@ fn lifetime_only_guards_require_known_layout_and_check_writeback() {
             assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
     });
+}
+
+fn check_mutations(image: &Image, src: &str, changes: &[(&str, &str, &str)]) {
+    for &(function, old, new) in changes {
+        assert!(src.contains(old), "missing {old}");
+        let mutated = cverif::rust::parse_text("guard.rs", &src.replace(old, new)).unwrap();
+        let mut opts = cverif::verify::Options::default();
+        opts.only.push(function.into());
+        let report = verify(&mutated, image, &opts).funcs.remove(0);
+        assert!(
+            matches!(report.status, Status::Mismatch(_)),
+            "{function} {new} {:?}",
+            report.status
+        );
+    }
+}
+
+#[test]
+fn rustc_drop_transfers_and_replacements() {
+    rust_source::check_fixture_with("rust_drop_moves", 10, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_moves.rs"),
+            &[
+                ("move_order", "last.value ^= 3", "last.value ^= 4"),
+                ("move_order", "value: 2 }", "value: 6 }"),
+                ("overwrite", "*x ^ g.value", "g.value"),
+                ("overwrite", "g.value ^= 5", "g.value ^= 6"),
+                ("transfer", "left.value ^= 8", "left.value ^= 9"),
+                ("transfer", "value: 7 }", "value: 6 }"),
+                ("conditional_move", "moved.value ^= 12", "moved.value ^= 10"),
+                ("conditional_move", "if take", "if !take"),
+                ("early_move", "destination.value ^= 14", "destination.value ^= 13"),
+                ("early_move", "source.value ^= 15", "source.value ^= 16"),
+                ("reinitialize", "inner.value ^= 18", "inner.value ^= 13"),
+                ("reinitialize", "*x ^ 19", "value ^ 19"),
+                ("choose", "if left", "if !left"),
+                ("choose", "selected.value ^= 22", "selected.value ^= 23"),
+                ("move_loop", "next.value ^= 24", "next.value ^= 23"),
+                ("move_loop", "last.value ^= 25", "last.value ^= 26"),
+                ("overwrite_loop", "*x ^ i", "value ^ i"),
+                ("move_back", "second.value ^= 27", "second.value ^= 26"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn a_moved_guard_cannot_be_read_borrowed_or_moved_again() {
+    for wrong in [
+        "let b=a; let c=a;",
+        "let b=a; let old=a.value;",
+        "let b=a; a.value=3;",
+        "let b=a; let r=&a;",
+        "if *x==0 { let b=a; } let c=a;",
+        "if *x==0 { let b=a; } a.value=8;",
+        "for i in 0..2u32 { let b=a; }",
+        "let r=&a; let b=*r;",
+    ] {
+        let body = format!("let mut a=Guard{{p,value:7}}; {wrong}");
+        let result = status(&body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+    assert_eq!(status("let mut a=Guard{p,value:7}; a=a;"), Status::Proved);
 }
