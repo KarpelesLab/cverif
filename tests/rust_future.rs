@@ -44,7 +44,7 @@ fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
     let changed = source.replace("a ^ b", "a ^ b ^ 1");
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 11, |image| {
+    rust_source::check_fixture_with("rust_async", 14, |image| {
         let report = verify(&mutant, image, &Default::default());
         let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
         assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
@@ -146,4 +146,20 @@ fn pending_does_not_load_an_inactive_enum_field() {
         assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
         assert_eq!(check(&source.replace(" 4 }", " 0 }")), Status::Proved);
     }
+}
+
+#[test]
+fn mapping_skips_the_inactive_poll_arm() {
+    let source = "use core::task::Poll;
+        #[no_mangle] pub fn f(mut x:u32)->u32 {
+            let p=if x==3 { Poll::Pending } else { Poll::Ready(x) };
+            let _ = p.map(|v| { x = v; v });
+            x
+        }";
+    assert_eq!(check(source), Status::Proved);
+    assert_eq!(check(&source.replace("x = v;", "if x == 3 { x = 7; }")), Status::Proved);
+    assert!(matches!(
+        check(&source.replace("x = v;", "x = v ^ 7;")),
+        Status::Mismatch(_)
+    ));
 }

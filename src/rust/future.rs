@@ -20,8 +20,14 @@ impl<'a> Parser<'_, 'a> {
         if let Some((&ty, _)) = self.futures.polls.iter().find(|(_, v)| **v == inner) {
             return Ok(ty);
         }
-        if !tagged::unit(self.prog, inner)
-            && (self.prog.types.get(inner as usize).is_none() || !self.prog.is_scalar(inner))
+        if self.prog.types.get(inner as usize).is_none()
+            || !(tagged::unit(self.prog, inner)
+                || self.prog.is_scalar(inner)
+                || option::payload(self.prog, inner).is_some()
+                || self.prog.rust_results.contains_key(&inner)
+                || memory::slice_elem(self.prog, inner).is_some()
+                || types::is_tuple(self.prog, inner)
+                || wide::is_wide(self.prog, inner))
         {
             return Err("unsupported Rust Poll payload".into());
         }
@@ -37,10 +43,41 @@ impl<'a> Parser<'_, 'a> {
         self.poll_type(inner)
     }
 
+    // Keep the inactive bytes initialized for copies of a logical
+    // Poll. No Pending arm can inspect them as a value of the inner type.
+    fn poll_placeholder(&mut self, loc: Loc, inner: TypeId) -> Expr {
+        if matches!(self.prog.ty(inner), Type::Record(_)) {
+            let var = self.slot("<inactive payload>", inner);
+            let place = expr(
+                loc,
+                inner,
+                EK::Compound {
+                    var,
+                    zero: true,
+                    items: vec![],
+                },
+            );
+            return expr(loc, inner, EK::Load(Box::new(place)));
+        }
+        self.absent_payload(loc, inner)
+    }
+
+    pub(super) fn poll_map(&mut self, x: Expr, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = x.loc;
+        let (save, value, flag) = self.unpack(x)?;
+        let mut setup = vec![];
+        let call = self.callback(args, &mut setup)?;
+        let mapped = self.invoke(call, vec![value], depth + 1)?;
+        let some = self.poll_value(loc, mapped.ty, Some(mapped))?;
+        let none = self.poll_value(loc, self.futures.polls[&some.ty], None)?;
+        let result = self.branch(loc, flag, some, none)?;
+        Ok(sequence(save, Self::capture_prefix(setup, result)?))
+    }
+
     pub(super) fn poll_value(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
         let ty = self.poll_type(inner)?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
-        let value = value.unwrap_or_else(|| self.absent_payload(loc, inner));
+        let value = value.unwrap_or_else(|| self.poll_placeholder(loc, inner));
         if tagged::unit(self.prog, inner) {
             return Ok(self.aggregate(loc, ty, vec![(0, sequence(value, flag))]));
         }
@@ -564,7 +601,7 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
                 let ty = ty.ok_or("expected a type for core::future::pending")?;
                 self.poll_type(ty)?;
-                let value = self.absent_payload(loc, ty);
+                let value = self.poll_placeholder(loc, ty);
                 Ok(Some(self.suspend(loc, expr(loc, BOOL, EK::Const(0)), value)))
             }
             _ => {

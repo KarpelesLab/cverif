@@ -953,9 +953,10 @@ requirements.
   `Option::ok_or` evaluates its error argument on both paths.
   `ok_or_else` calls the error closure only for `None`. These conversions
   can feed `?` when the error type is known.
-- A local `core::task::Poll<T>` or `std::task::Poll<T>` with scalar or unit
-  output supports `Ready`, `Pending`, guarded matches, `if let`, `let … else`,
-  `is_ready` and `is_pending`. The tag and value have private storage.
+- A local `core::task::Poll<T>` or `std::task::Poll<T>` supports `Ready`,
+  `Pending`, guarded matches, `if let`, `let … else`, `is_ready`, `is_pending`
+  and `map`. Outputs include scalar values, unit, slices, numeric tuples,
+  `Option` and `Result`. The tag and value have private storage.
   Passing a `Poll` across an ABI boundary or taking its address is unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a
   call to a non-generic async function in the same crate, `ready(x)` or

@@ -606,6 +606,9 @@ impl<'a> Parser<'_, 'a> {
         }
         self.check_builtin_method(name)?;
         if self.futures.polls.contains_key(&ty) {
+            if name == "map" {
+                return self.poll_map(a, args, depth);
+            }
             args.done()?;
             let (save, _, ready) = self.unpack(a)?;
             let result = match name {

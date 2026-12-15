@@ -202,3 +202,46 @@ pub fn delay_pin(mut x: u32) -> u32 {
         _ => 0,
     }
 }
+
+async fn maybe(x: u32) -> Option<u32> {
+    let y = ready(x.checked_add(1)).await?;
+    Some(y ^ 3)
+}
+
+#[unsafe(no_mangle)]
+pub fn from_option(x: u32, cx: &mut Context<'_>) -> u32 {
+    match pin!(maybe(x)).poll(cx) {
+        Poll::Ready(result) => result.unwrap_or(29),
+        _ => 17,
+    }
+}
+
+async fn result(x: u32) -> Result<u32, u32> {
+    if x == 4 {
+        pending::<()>().await;
+    }
+    let y = ready(x.checked_add(2).ok_or(11u32)).await?;
+    Ok(y.swap_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub fn from_result(x: u32, cx: &mut Context<'_>) -> u32 {
+    match pin!(result(x)).poll(cx).map(|r| r.unwrap_or(1)) {
+        Poll::Ready(y) => y,
+        Poll::Pending => 6,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn poll_pair(x: u32, cx: &mut Context<'_>) -> u32 {
+    let f = pin!(async {
+        if x == 0 {
+            pending::<()>().await;
+        }
+        (x, x.swap_bytes())
+    });
+    match f.poll(cx).map(|(a, b)| a ^ b) {
+        Poll::Ready(y) => y,
+        Poll::Pending => 9,
+    }
+}
