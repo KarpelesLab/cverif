@@ -86,6 +86,12 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn binding(&mut self, name: &str, value: Expr) -> SK {
         let var = self.locals.len() as u32;
+        if !self.names.associated.bounds.is_empty()
+            && let Some(param) = self.generic_receiver(&value).map(str::to_owned)
+            && let Some(calls) = &mut self.generics
+        {
+            calls.receivers.insert(var, param);
+        }
         if let Some(shape) = self.inferred_array(&value) {
             self.inferred_arrays.insert(var, shape);
         }

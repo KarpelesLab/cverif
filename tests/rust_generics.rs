@@ -766,12 +766,14 @@ fn generic_dispatch_uses_the_parameter_bound_even_for_the_same_concrete_owner() 
     assert!(matches!(check(&src.replace("T:A", "T:B"), code), Status::Mismatch(_)));
     let by_name = src.replace("x.read() + y.read()", "T::read(x) + <U as B>::read(y)");
     assert_eq!(check(&by_name, code), Status::Proved);
+    let alias = src.replace("x.read() + y.read()", "let z=x; z.read() + y.read()");
+    assert_eq!(check(&alias, code), Status::Proved);
     for bad in [
         src.replace("T:A", "T:A+B"),
         src.replace("T:A", "T:Unknown"),
         src.replace("T:A", "T"),
         src.replace("impl A for Word", "#[cfg(maybe)] impl A for Word"),
-        src.replace("x.read() + y.read()", "let z=x; z.read() + y.read()"),
+        src.replace("x.read() + y.read()", "let z=if true {x} else {x}; z.read() + y.read()"),
     ] {
         assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
     }
@@ -839,4 +841,108 @@ fn mutable_impl_trait_parameter_uses_the_declared_receiver() {
         check(&src.replace("wrapping_add(1)", "wrapping_add(3)"), code),
         Status::Mismatch(_)
     ));
+}
+
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+#[test]
+fn rustc_impl_method_bounds_keep_field_and_receiver_identity() {
+    rust_source::check_fixture_with("rust_impl_bounds", 18, |image| {
+        let source = include_str!("corpus/rust_impl_bounds.rs");
+        let run = |s: &str| {
+            let p = cverif::rust::parse_text("impl_bounds.rs", s).unwrap();
+            verify(&p, image, &Default::default()).funcs
+        };
+        let changed = source
+            .replace("self.0 + 1\n", "self.0 + 9\n")
+            .replace("self.0 + 6\n", "self.0 + 11\n")
+            .replace("self.0 += 7;", "self.0 += 8;")
+            .replace("self.0 as usize + 20", "self.0 as usize + 21");
+        for f in run(&changed) {
+            if f.name == "concrete_inherent" {
+                assert_eq!(f.status, Status::Proved);
+            } else {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+            }
+        }
+        let inherent = source
+            .replace("self.0 + 4\n", "self.0 + 5\n")
+            .replace("self.0 + 90", "self.0 + 91")
+            .replace("self.0 += 13;", "self.0 += 14;")
+            .replace("const EXTRA: u32 = 5;", "const EXTRA: u32 = 9;");
+        for f in run(&inherent) {
+            if f.name == "concrete_inherent" {
+                assert!(matches!(f.status, Status::Mismatch(_)));
+            } else {
+                assert_eq!(f.status, Status::Proved, "{}", f.name);
+            }
+        }
+        for (from, to, function) in [
+            ("L: A, R: B", "L: B, R: B", "sum"),
+            ("L: A, R: B", "L: B, R: B", "alias"),
+            ("Pair<Q, P>", "Pair<P, Q>", "reordered"),
+            ("V: A", "V: B", "repeated"),
+            ("U: Reading<Out = u32>", "U: Reading<Out = usize>", "method_only"),
+            ("X: A + B", "X: A", "both_bounds"),
+        ] {
+            let f = run(&source.replace(from, to))
+                .into_iter()
+                .find(|f| f.name == function)
+                .unwrap();
+            if matches!(function, "method_only" | "both_bounds") {
+                assert!(matches!(f.status, Status::Unsupported(_)), "{function} {:?}", f.status);
+            } else {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{function} {:?}", f.status);
+            }
+        }
+    });
+}
+
+#[test]
+fn unresolved_impl_bounds_cannot_select_inherent_or_primitive_fallbacks() {
+    let src = r#"
+        #[repr(C)] struct Word(u32);
+        #[repr(C)] struct Holder<T>(T);
+        trait A { fn read(&self)->u32; }
+        trait B { fn read(&self)->u32; }
+        impl A for Word {fn read(&self)->u32 {self.0}}
+        impl B for Word {fn read(&self)->u32 {self.0 + 1}}
+        impl Word {fn read(&self)->u32 {self.0}}
+        impl<X:A> Holder<X> { fn run(&self)->u32 {self.0.read()} }
+        #[no_mangle] pub fn f(x:&Holder<Word>)->u32 {x.run()}
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for bad in [
+        src.replace("X:A", "X:A+B"),
+        src.replace("X:A", "X"),
+        src.replace("X:A", "X:Unknown"),
+        src.replace("impl A for Word", "#[cfg(maybe)] impl A for Word"),
+        src.replace("self.0.read()", "<X as B>::read(&self.0)"),
+        src.replace("self.0.read()", "B::read(&self.0)"),
+        src.replace(
+            "impl<X:A> Holder<X> { fn run(&self)->u32 {self.0.read()} }",
+            "trait Fallback { fn run(&self)->u32 { 0 } } impl<X:Unknown> Fallback for Holder<X> {}",
+        ),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+    let mixed = r#"
+        #[repr(C)] struct Word(u32);
+        #[repr(C)] struct Pair<T,U>(T,U);
+        trait Real { fn read(&self)->u32; }
+        impl Real for Word {fn read(&self)->u32 {self.0}}
+        trait Custom { fn swap_bytes(self)->Self; }
+        impl Custom for u32 {fn swap_bytes(self)->Self {self}}
+        impl<T:Real,U:Custom> Pair<T,U> {
+            fn run(&self,x:U)->U { x.swap_bytes() }
+        }
+        #[no_mangle] fn f(p:&Pair<Word,u32>,x:u32)->u32 {p.run(x)}
+    "#;
+    let builtin = &[8, 0xba, 0x70, 0x47];
+    for call in ["x.swap_bytes()", "let y=x; y.swap_bytes()", "U::swap_bytes(x)"] {
+        let bad = mixed.replace("x.swap_bytes()", call);
+        assert!(matches!(check(&bad, builtin), Status::Unsupported(_)), "{bad}");
+    }
 }

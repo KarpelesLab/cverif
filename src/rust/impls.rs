@@ -7,10 +7,70 @@ use super::*;
 use generic::{Argument, Param};
 use std::collections::HashSet;
 
-pub(super) type Bindings<'a> = Vec<(&'a str, Argument)>;
+#[derive(Clone)]
+pub(super) struct Parameter<'a> {
+    pub param: Param<'a>,
+    pub method_bounds: Option<Cursor<'a>>,
+    // Positions in the record's parameter list, after alias forwarding.
+    // In impl<T> Pair<T,T>, both fields have the same declared bound.
+    pub positions: Vec<usize>,
+}
+
+impl<'a> Parameter<'a> {
+    pub fn new(param: Param<'a>, positions: Vec<usize>) -> Self {
+        Self {
+            param,
+            method_bounds: None,
+            positions,
+        }
+    }
+}
+
+pub(super) type Bindings<'a> = Vec<(Parameter<'a>, Argument)>;
+
+/// Only strip method-specific where clauses after accounting for every
+/// predicate. Bounds on projections and concrete types require a solver.
+pub(super) fn method_bounds(mut clause: Cursor<'_>, names: &Names, bindings: &Bindings<'_>) -> Result<()> {
+    clause.expect("where")?;
+    loop {
+        let name = clause.ident()?;
+        if !bindings
+            .iter()
+            .any(|(p, arg)| p.param.name == name && names.types.is_struct(arg.ty))
+        {
+            return Err("unsupported Rust method bound".into());
+        }
+        clause.expect(":")?;
+        if bounds::take_type(&mut clause)?.t.is_empty() {
+            return Err("missing Rust method bound".into());
+        }
+        if !clause.eat(",") || clause.t.is_empty() {
+            return clause.done();
+        }
+    }
+}
 
 pub(super) fn bind(names: &Names, module: &str, bindings: &Bindings<'_>) -> Result<Names> {
-    generic::bind(names, module, bindings.iter().map(|(param, arg)| (*param, arg)))
+    let mut scoped = generic::bind(names, module, bindings.iter().map(|(p, arg)| (p.param.name, arg)))?;
+    for (p, arg) in bindings {
+        if !names.types.is_struct(arg.ty) {
+            continue;
+        }
+        let param = p.param;
+        let mut interfaces = bounds::interfaces(param.declaration, &scoped, module, param.name, arg.ty)?;
+        if let Some(clause) = p.method_bounds {
+            interfaces.extend(bounds::interfaces(clause, &scoped, module, param.name, arg.ty)?);
+        }
+        scoped.associated.bounds.insert(param.name.into(), interfaces);
+        if let Some(fields) = names.current_impl.and_then(|ty| names.types.generic_fields.get(&ty)) {
+            for (offset, index) in fields {
+                if p.positions.contains(index) {
+                    scoped.associated.receiver_fields.insert(*offset, param.name.into());
+                }
+            }
+        }
+    }
+    Ok(scoped)
 }
 
 pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
@@ -63,9 +123,22 @@ pub(super) fn concrete(names: &Names, module: &str, arg: &str, length: bool) -> 
         let n = memory::length(&mut src, names, module).ok()?;
         src.done().ok()?;
         generic::constant_arg("usize", n.into()).ok()
-    } else {
-        let name = names.primitive_name(module, arg)?;
+    } else if let Some(name) = names.primitive_name(module, arg) {
         generic::inferred_type(primitive(name)?, name).ok()
+    } else {
+        // Preserve nominal identity. Layout equality cannot select the
+        // implementation of a trait on a concrete record.
+        let path = names.resolve(module, arg).ok()?;
+        let ty = *names.types.named.get(&path)?;
+        if !names.types.is_struct(ty) {
+            return None;
+        }
+        names.types.require_layout(ty).ok()?;
+        Some(Argument {
+            text: names.types.paths.get(&ty)?.clone(),
+            ty,
+            value: None,
+        })
     }
 }
 
@@ -154,7 +227,7 @@ pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &st
         .zip(example)
         .map(|((source, a), shape)| concrete(names, source.as_deref()?, a, shape.value.is_some()))
         .collect::<Option<Vec<_>>>()
-        .ok_or("expected primitive or usize const arguments")?;
+        .ok_or("expected primitive, record or usize const arguments")?;
     Ok(path(&base, &args))
 }
 
@@ -162,7 +235,7 @@ pub(super) struct Request<'d, 'a> {
     pub decl: &'d Decl<'a>,
     pub base: String,
     pub head: Cursor<'a>,
-    params: Vec<Param<'a>>,
+    pub params: Vec<Param<'a>>,
     args: Vec<aliases::SourceArg>,
 }
 
@@ -337,23 +410,27 @@ pub(super) fn owners<'a>(
         if args.len() != owner_args.len() {
             continue;
         }
-        let matched = args.iter().zip(owner_args).all(|((origin, arg), actual)| {
-            if let Some(source) = origin {
-                concrete(names, source, arg, actual.value.is_some()).as_ref() == Some(actual)
-            } else if let Some(param) = params.iter().find(|p| p.name == arg) {
-                if param.constant.is_some() != actual.value.is_some() {
-                    return false;
+        let matched = args
+            .iter()
+            .zip(owner_args)
+            .enumerate()
+            .all(|(i, ((origin, arg), actual))| {
+                if let Some(source) = origin {
+                    concrete(names, source, arg, actual.value.is_some()).as_ref() == Some(actual)
+                } else if let Some(param) = params.iter().find(|p| p.name == arg) {
+                    if param.constant.is_some() != actual.value.is_some() {
+                        return false;
+                    }
+                    if let Some((bound, prior)) = bindings.iter_mut().find(|(key, _)| key.param.name == param.name) {
+                        bound.positions.push(i);
+                        return prior == actual;
+                    }
+                    bindings.push((Parameter::new(*param, vec![i]), actual.clone()));
+                    true
+                } else {
+                    false
                 }
-                let name = param.name;
-                if let Some((_, prior)) = bindings.iter().find(|(key, _)| *key == name) {
-                    return prior == actual;
-                }
-                bindings.push((name, actual.clone()));
-                true
-            } else {
-                false
-            }
-        });
+            });
         if matched && bindings.len() == params.len() {
             owners.push((*ty, bindings));
         }

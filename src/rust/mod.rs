@@ -1069,7 +1069,7 @@ fn functions<'a>(
     layouts: &mut std::collections::BTreeMap<&String, &layout::Layout>,
 ) -> Result<()> {
     for Decl {
-        bindings,
+        mut bindings,
         trait_default,
         owner,
         interface,
@@ -1077,7 +1077,7 @@ fn functions<'a>(
         mut head,
         body,
         loc,
-        export,
+        mut export,
     } in std::mem::take(&mut krate.decls)
     {
         krate.names.current_impl = owner;
@@ -1204,8 +1204,19 @@ fn functions<'a>(
         let names = if bindings.is_empty() {
             &krate.names
         } else {
-            scoped = impls::bind(&krate.names, module, &bindings)?;
-            &scoped
+            match impls::bind(&krate.names, module, &bindings) {
+                Ok(bound) => {
+                    scoped = bound;
+                    &scoped
+                }
+                Err(why) => {
+                    // An inapplicable impl must not hide unrelated methods
+                    // on other specializations or make its body callable.
+                    bindings.clear();
+                    export.unsupported = Some(why);
+                    &krate.names
+                }
+            }
         };
         let signature =
             signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|borrows| head.done().map(|()| borrows));
@@ -1611,6 +1622,7 @@ pub(crate) fn parse_unit(
                     instances: &mut instances,
                     krate: &krate.name,
                     caller: id,
+                    receivers: HashMap::new(),
                 }),
                 functions: &functions,
                 locals: f.locals.clone(),

@@ -23,6 +23,9 @@ pub(super) struct Types {
     // from ordinary type lookup: there is no value of such a type.
     pub markers: HashMap<String, TypeId>,
     pub instances: HashMap<String, Vec<(Vec<generic::Argument>, TypeId)>>,
+    // For each specialized record, map fields declared directly as a
+    // type parameter from their byte offset to their argument position.
+    pub generic_fields: HashMap<TypeId, HashMap<u32, usize>>,
     // Rust only specifies field order for repr(C). A logical record is
     // sufficient for local construction and field access, but its layout
     // must never be exposed to code outside that function.
@@ -98,7 +101,15 @@ pub(super) fn align(n: u32, a: u32) -> Result<u32> {
         .ok_or_else(|| "Rust struct too large".to_string())
 }
 
-fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut head: Cursor<'_>) -> Result<TypeId> {
+fn record(
+    prog: &mut Program,
+    names: &Names,
+    decl: &Decl<'_>,
+    path: &str,
+    mut head: Cursor<'_>,
+    params: &[generic::Param<'_>],
+) -> Result<(TypeId, HashMap<u32, usize>)> {
+    let mut formal_fields = Vec::new();
     if !matches!(decl.export.repr, None | Some("C" | "transparent"))
         || decl.export.repr_align.is_some() && decl.export.repr != Some("C")
     {
@@ -123,7 +134,15 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
             src.expect(":")?;
             n.to_owned()
         };
+        let start = src;
         let ty = src.ty(prog, names, &decl.module)?;
+        if start.t.len() == src.t.len() + 1
+            && let Some(i) = params
+                .iter()
+                .position(|p| p.constant.is_none() && p.name == start.peek())
+        {
+            formal_fields.push((fields.len(), i));
+        }
         if names.destructors.contains_key(&ty) {
             return Err("nested Rust destructor".into());
         }
@@ -147,7 +166,13 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
     if decl.export.repr == Some("transparent") {
         prog.rust_transparent.insert(ty, first);
     }
-    Ok(ty)
+    let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
+    let fields = &prog.records[id as usize].fields;
+    let parameters = formal_fields
+        .into_iter()
+        .map(|(field, index)| (fields[field].offset, index))
+        .collect();
+    Ok((ty, parameters))
 }
 
 const TUPLE: &str = "<Rust tuple>";
@@ -387,9 +412,10 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             if names.types.named.contains_key(&path) {
                 return false;
             }
-            let Ok(ty) = record(prog, &scoped, request.decl, &path, request.head) else {
+            let Ok((ty, fields)) = record(prog, &scoped, request.decl, &path, request.head, &request.params) else {
                 return true;
             };
+            names.types.generic_fields.insert(ty, fields);
             names.types.register_record(prog, ty, &request.decl.export);
             names
                 .types
@@ -456,7 +482,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
                 names.const_names.insert(path.clone());
                 ty
             } else {
-                let Ok(ty) = record(prog, names, d, path, head) else {
+                let Ok((ty, _)) = record(prog, names, d, path, head, &[]) else {
                     return true;
                 };
                 names.types.register_record(prog, ty, &d.export);
@@ -616,7 +642,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let names = self.names.to_mut();
         let traits = derive::traits(names, decl)?;
-        let ty = record(self.prog, names, decl, path, tail)?;
+        let (ty, _) = record(self.prog, names, decl, path, tail, &[])?;
         names.types.register_record(self.prog, ty, &decl.export);
         names.types.paths.insert(ty, path.clone());
         names.types.named.insert(path.clone(), ty);

@@ -25,6 +25,8 @@ pub(super) struct Scope {
     // Generic methods and projections use only the traits declared on
     // the parameter. The concrete type may have unrelated inherent items.
     pub bounds: HashMap<String, Vec<String>>,
+    // Field byte offset on this impl's Self -> declared impl parameter.
+    pub receiver_fields: HashMap<u32, String>,
     // Default bodies resolve Self through the trait even when a concrete
     // impl has a same-named inherent item. Impl bodies see the owner.
     pub context: Option<(String, bool)>,
@@ -148,7 +150,8 @@ impl Names {
 impl Tokens<'_, '_> {
     pub(super) fn qualified_item(&mut self, names: &Names, module: &str, kind: Kind) -> Result<String> {
         self.expect("<")?;
-        let spelling = format!("{}::", self.peek());
+        let parameter = self.peek();
+        let spelling = format!("{parameter}::");
         if self.peek() == "<" {
             return Err("nested associated type projection".into());
         }
@@ -165,7 +168,12 @@ impl Tokens<'_, '_> {
         };
         self.expect("::")?;
         let path = names.item_path(Some(owner), interface.as_deref(), module, self.ident()?);
-        if interface.is_some() {
+        if let Some(interface) = interface {
+            if let Some(bounds) = names.associated.bounds.get(parameter)
+                && !bounds.contains(&interface)
+            {
+                return Err(format!("Rust trait '{interface}' is not a bound of '{parameter}'"));
+            }
             Ok(path)
         } else {
             names.associated_path(module, &spelling, path, kind)
@@ -231,6 +239,9 @@ pub(super) struct Pending<'a> {
     module: String,
     path: String,
     default: bool,
+    // A trait default uses its own parameters but also requires the
+    // enclosing impl's bounds to hold at this specialization.
+    required_impl: Option<(String, impls::Bindings<'a>)>,
     bindings: impls::Bindings<'a>,
 }
 
@@ -323,6 +334,8 @@ pub(super) fn collect<'a>(
                         module: decl.module.clone(),
                         path,
                         default: from_trait,
+                        required_impl: (from_trait && bindings.iter().any(|(_, arg)| names.types.is_struct(arg.ty)))
+                            .then(|| (d.module.clone(), bindings.clone())),
                         bindings: if from_trait {
                             trait_bindings.clone()
                         } else {
@@ -338,6 +351,11 @@ pub(super) fn collect<'a>(
 
 pub(super) fn resolve(prog: &mut Program, names: &mut Names, pending: &mut Vec<Pending<'_>>) {
     pending.retain(|item| {
+        if let Some((module, bindings)) = &item.required_impl
+            && impls::bind(names, module, bindings).is_err()
+        {
+            return true;
+        }
         let Ok(mut scoped) = impls::bind(names, &item.module, &item.bindings) else {
             return true;
         };

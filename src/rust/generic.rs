@@ -25,6 +25,7 @@ pub(super) struct Template<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Param<'a> {
+    pub declaration: Cursor<'a>,
     pub name: &'a str,
     pub constant: Option<&'a str>,
 }
@@ -55,9 +56,14 @@ pub(super) struct Calls<'p, 'a> {
     pub names: &'p Names,
     pub krate: &'p str,
     pub caller: u32,
+    // Local IDs are stable across shadowing. Remember which declared
+    // parameter a simple copy or borrow came from, even if several
+    // parameters have the same concrete type.
+    pub receivers: HashMap<u32, String>,
 }
 
 pub(super) fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
+    let declaration = *head;
     head.expect("<")?;
     let mut params = Vec::new();
     while !head.eat(">") {
@@ -77,7 +83,11 @@ pub(super) fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
             } else {
                 None
             };
-            params.push(Param { name, constant });
+            params.push(Param {
+                declaration,
+                name,
+                constant,
+            });
         }
         // Skip the bounds, respecting commas inside associated-type
         // equalities and the joint closing token in Add<Output=T>>.
@@ -649,14 +659,6 @@ impl<'a> Calls<'_, 'a> {
         self.templates.spellings.get(&self.caller)?.get(id as usize).copied()
     }
 
-    pub(super) fn receiver(&self, value: &Expr) -> Option<&str> {
-        let mut ty = self.spelling(value)?;
-        if ty.peek() == "&" {
-            borrow(&mut ty).ok()?;
-        }
-        (ty.t.len() == 1).then(|| ty.peek())
-    }
-
     pub fn instance_name(&self, path: &str, args: &[Argument]) -> String {
         let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
         format!("{}::{path}::<{display}>", self.krate)
@@ -697,6 +699,51 @@ impl<'a> Calls<'_, 'a> {
             args,
         });
         Ok(id)
+    }
+}
+
+impl Parser<'_, '_> {
+    pub(super) fn generic_receiver(&self, value: &Expr) -> Option<&str> {
+        let calls = self.generics.as_ref()?;
+        let (EK::Load(place) | EK::Addr(place)) = &value.kind else {
+            return None;
+        };
+        let param = match &place.kind {
+            EK::Local(id) => {
+                if let Some(param) = calls.receivers.get(id) {
+                    param.as_str()
+                } else {
+                    let mut ty = *calls.templates.spellings.get(&calls.caller)?.get(*id as usize)?;
+                    if ty.peek() == "&" {
+                        borrow(&mut ty).ok()?;
+                    }
+                    if ty.t.len() != 1 {
+                        return None;
+                    }
+                    ty.peek()
+                }
+            }
+            EK::Deref(source) if memory::is_ref(self.prog, source.ty) => return self.generic_receiver(source),
+            EK::Member(base, offset) if Some(base.ty) == self.names.current_impl => {
+                // An offset alone cannot identify a parameter on another
+                // receiver of the same specialized record type.
+                let local = match &base.kind {
+                    EK::Deref(x) => match &x.kind {
+                        EK::Load(lv) => &lv.kind,
+                        _ => return None,
+                    },
+                    other => other,
+                };
+                if !matches!(local, EK::Local(0))
+                    || !self.locals.first().is_some_and(|l| macros::spelling(&l.name) == "self")
+                {
+                    return None;
+                }
+                self.names.associated.receiver_fields.get(offset)?.as_str()
+            }
+            _ => return None,
+        };
+        self.names.associated.bounds.contains_key(param).then_some(param)
     }
 }
 

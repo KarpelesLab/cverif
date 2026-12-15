@@ -119,16 +119,20 @@ pub(super) fn interfaces(
             }
         }
     };
-    head.expect("<")?;
-    while !head.eat(">") {
-        if head.eat(parameter) {
-            bound(&mut head)?;
-        } else {
-            take_type(&mut head)?;
-        }
-        if !head.eat(",") {
-            head.expect(">")?;
-            break;
+    // An impl method can add a where clause to its enclosing
+    // parameter's bounds without introducing its own generic list.
+    if head.peek() != "where" {
+        head.expect("<")?;
+        while !head.eat(">") {
+            if head.eat(parameter) {
+                bound(&mut head)?;
+            } else {
+                take_type(&mut head)?;
+            }
+            if !head.eat(",") {
+                head.expect(">")?;
+                break;
+            }
         }
     }
     if let Some(i) = head.t.iter().position(|t| t.text == "where") {

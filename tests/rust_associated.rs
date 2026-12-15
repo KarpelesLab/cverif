@@ -355,7 +355,10 @@ fn generic_caller_checks_the_actual_receiver_before_dispatch() {
     "#;
     assert_eq!(check(src, &[0, 0x68, 0x70, 0x47]), Status::Proved);
     let builtin = &[8, 0xba, 0x70, 0x47]; // rev r0, r1; bx lr
-    for bad in ["y.swap_bytes()", "let x=y; x.swap_bytes()", "let r=x; r.get()"] {
+    let alias = src.replace("x.get()", "let r=x; r.get()");
+    assert_eq!(check(&alias, &[0, 0x68, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(check(&alias, builtin), Status::Mismatch(_)));
+    for bad in ["y.swap_bytes()", "let x=y; x.swap_bytes()"] {
         let changed = src.replace("x.get()", bad);
         assert!(matches!(check(&changed, builtin), Status::Unsupported(_)), "{bad}");
     }

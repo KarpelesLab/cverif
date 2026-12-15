@@ -163,11 +163,11 @@ fn trait_args(
     names: &Names,
     module: &str,
     args: &[String],
-    bindings: &[(&str, generic::Argument)],
+    bindings: &[(impls::Parameter<'_>, generic::Argument)],
 ) -> Option<Vec<generic::Argument>> {
     args.iter()
         .map(|arg| {
-            if let Some((_, item)) = bindings.iter().find(|(name, _)| name == arg) {
+            if let Some((_, item)) = bindings.iter().find(|(p, _)| p.param.name == arg) {
                 return item.value.is_none().then(|| item.clone());
             }
             impls::concrete(names, module, arg, false)
@@ -282,27 +282,37 @@ pub(super) fn implementations<'d, 'a>(
             } else {
                 impls::path(path, &args)
             });
-            item.trait_bindings = source.params.iter().zip(args).map(|(p, a)| (p.name, a)).collect();
+            item.trait_bindings = source
+                .params
+                .iter()
+                .zip(args)
+                .map(|(p, a)| (impls::Parameter::new(*p, Vec::new()), a))
+                .collect();
         }
         result.push(item);
     }
     Some(result)
 }
 
-fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result<()> {
+fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>, names: &Names) -> Result<()> {
     if bindings.is_empty() {
         return Ok(());
     }
     if item.export.symbol.is_some() {
         return Err("exported method in a generic Rust impl".into());
     }
-    // A call on a type parameter may select a trait instead of an
-    // inherent method. Keep the declaration to block any fallback.
-    if bindings.iter().any(|(_, arg)| arg.value.is_none())
+    // A primitive specialization must not substitute a builtin operation
+    // for a trait method. Permit a local trait name on a record receiver
+    // only where builtin lookup is blocked by that same declaration.
+    let record = bindings.iter().any(|(_, arg)| names.types.is_struct(arg.ty));
+    if bindings
+        .iter()
+        .any(|(_, arg)| arg.value.is_none() && !names.types.is_struct(arg.ty))
         && item.body.is_some_and(|body| {
             body.t.iter().enumerate().any(|(i, t)| {
                 t.text == "."
                     && body.t.get(i + 2).is_some_and(|t| t.text == "(")
+                    && !(record && names.builtin_shadows.contains(body.t[i + 1].text))
                     && !(item.trait_default && i > 0 && body.t[i - 1].text == "self")
             })
         })
@@ -310,6 +320,18 @@ fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result
         item.export.unsupported = Some("method lookup in a generic Rust impl".into());
     }
     item.bindings = bindings.clone();
+    if let Some(i) = item.head.t.iter().position(|t| t.text == "where") {
+        let clause = Cursor::new(&item.head.t[i..], item.head.file);
+        match impls::method_bounds(clause, names, bindings) {
+            Ok(()) => {
+                item.head.t = &item.head.t[..i];
+                for (p, _) in &mut item.bindings {
+                    p.method_bounds = Some(clause);
+                }
+            }
+            Err(why) => item.export.unsupported = Some(why),
+        }
+    }
     Ok(())
 }
 
@@ -496,7 +518,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                             return Err("duplicate Rust Drop implementation".into());
                         }
                         let mut item = items.pop().unwrap().1;
-                        specialize(&mut item, &bindings)?;
+                        specialize(&mut item, &bindings, &krate.names)?;
                         methods.push(item);
                     }
                 }
@@ -564,6 +586,11 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             if unresolved
                 || d.export.unsupported.is_some()
                 || interface_decl.is_some_and(|t| t.export.unsupported.is_some())
+                // A trait default has different bindings from its impl.
+                // Never expose it through an unsatisfied specialization.
+                || interface_decl.is_some()
+                    && bindings.iter().any(|(_, arg)| krate.names.types.is_struct(arg.ty))
+                    && impls::bind(&krate.names, &d.module, &bindings).is_err()
             {
                 continue;
             }
@@ -578,7 +605,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                         // caller location to its implementations.
                         concrete[i].1.export.track_caller |= item.export.track_caller;
                     } else if item.body.is_some() {
-                        specialize(&mut item, &trait_bindings)?;
+                        specialize(&mut item, &trait_bindings, &krate.names)?;
                         methods.push(item);
                     }
                 }
@@ -596,19 +623,25 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                     let path = krate.names.item_path(Some(owner), None, &item.module, name);
                     krate.names.associated.concrete_methods.insert(path);
                 }
-                if interface.is_none()
-                    && bindings.is_empty()
-                    && matches!(name, "eq" | "ne" | "clone")
+                // An explicit &self competes at the same auto-borrow
+                // step as another &self. Primitive generic constraints
+                // and method-specific bounds may not be resolved.
+                if bindings.iter().all(|(_, arg)| krate.names.types.is_struct(arg.ty))
+                    && item.export.unsupported.is_none()
+                    && (bindings.is_empty() || !d.head.t.iter().any(|t| t.text == "where"))
+                    && !item.head.t.iter().any(|t| t.text == "where")
                     && item
                         .head
                         .t
                         .windows(5)
                         .any(|head| head.iter().map(|t| t.text).eq(["fn", name, "(", "&", "self"]))
                 {
-                    let path = krate.names.item_path(Some(owner), None, &item.module, name);
+                    let path = krate
+                        .names
+                        .item_path(Some(owner), interface.as_deref(), &item.module, name);
                     krate.names.shared_methods.insert(path);
                 }
-                specialize(&mut item, &bindings)?;
+                specialize(&mut item, &bindings, &krate.names)?;
                 methods.push(item);
             }
         }
@@ -639,12 +672,10 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn method_path(&self, owner: TypeId, name: &str, receiver: &Expr) -> Result<String> {
         let inherent = self.names.item_path(Some(owner), None, self.module, name);
-        if matches!(self.names.associated.context, Some((_, true)))
-            && self.names.current_impl == Some(owner)
-            && let EK::Load(lv) = &receiver.kind
-            && matches!(lv.kind, EK::Local(0))
-            && self.locals.first().is_some_and(|l| macros::spelling(&l.name) == "self")
-        {
+        let on_self = self.names.current_impl == Some(owner)
+            && matches!(&receiver.kind, EK::Load(lv) if matches!(lv.kind, EK::Local(0)))
+            && self.locals.first().is_some_and(|l| macros::spelling(&l.name) == "self");
+        if on_self && matches!(self.names.associated.context, Some((_, true))) {
             return self.names.associated_path(
                 self.module,
                 &modules::join("Self", name),
@@ -652,13 +683,10 @@ impl<'a> Parser<'_, 'a> {
                 associated::Kind::Value,
             );
         }
-        if !self.names.associated.bounds.is_empty() {
+        if !on_self && !self.names.associated.bounds.is_empty() {
             let param = self
-                .generics
-                .as_ref()
-                .and_then(|calls| calls.receiver(receiver))
-                .filter(|param| self.names.associated.bounds.contains_key(*param))
-                .ok_or("expected a direct Rust generic receiver")?;
+                .generic_receiver(receiver)
+                .ok_or("unresolved Rust generic receiver")?;
             return self.names.associated_path(
                 self.module,
                 &modules::join(param, name),
@@ -689,6 +717,17 @@ impl<'a> Parser<'_, 'a> {
             .filter(|path| self.names.visible_trait(self.module, path))
             .map(|path| self.names.item_path(Some(owner), Some(path), self.module, name))
             .filter(|p| self.names.method_candidates.contains(p));
+        // Calls through a generic parameter were handled above. A
+        // concrete inherent method wins when all competing receivers
+        // use exactly the same shared borrow. Keep generic Self
+        // conservative: a more specialized impl might not apply there.
+        if !self.array_traits
+            && self.names.shared_methods.contains(&inherent)
+            && (!on_self || self.names.associated.bounds.is_empty() || candidates.clone().next().is_none())
+            && candidates.clone().all(|path| self.names.shared_methods.contains(&path))
+        {
+            return Ok(inherent);
+        }
         if !self.names.method_candidates.contains(&inherent)
             && let Some(path) = candidates.next()
             && candidates.next().is_none()
@@ -742,13 +781,17 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 x.ty
             };
+            let bounds = self
+                .generic_receiver(&x)
+                .and_then(|p| self.names.associated.bounds.get(p));
             let mut candidates = self
                 .names
                 .interfaces
                 .get(&owner)
                 .into_iter()
                 .flatten()
-                .filter(|t| *t == interface || base(t) == interface);
+                .filter(|t| *t == interface || base(t) == interface)
+                .filter(|t| bounds.is_none_or(|allowed| allowed.contains(t)));
             let Some(selected) = candidates.next() else {
                 return Err(format!("unresolved Rust trait receiver for '{path}'"));
             };

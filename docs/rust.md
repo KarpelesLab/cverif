@@ -708,16 +708,24 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   before the verifier checks the inherited `Word` type.
   A free function can also use borrowed `&impl Input` or `&mut impl Input`
   arguments. Each such argument has its own inferred record type.
-  Unsupported cases include return-position `impl Trait`, calls through
-  local aliases of the receiver and bounds that need a general trait solver.
-- Generic structs can use primitive types and `usize` lengths, for example
-  `Counter<u32>` and `Buffer<u8, 16>`. The front end specializes inherent
+  Local bindings such as `let input = x;` preserve the parameter's
+  bounds. When two parameters specialize to the same concrete type,
+  each keeps its own method lookup. Return-position `impl Trait` and
+  bounds that need a general trait solver remain unsupported.
+- Generic structs can use primitive types, named records with known
+  layouts and `usize` lengths. Examples include `Counter<u32>`,
+  `Holder<Word>` and `Buffer<u8, 16>`. The front end specializes inherent
   methods and local trait implementations for the owners named in the
   source. A constructor can use `Counter::<u32>(x)` or take its type from
   an annotation, a direct call's parameter or the return type of a
   function ending with the constructor. V0 symbols identify the
-  owner and its arguments, as in `app::Counter<usize>::read`. Inside a
-  generic impl, method calls on type parameters remain unsupported.
+  owner and its arguments, as in `app::Counter<usize>::read`.
+  In `impl<T: Input> Holder<T>`, `self.inner.read()` uses the declared
+  bound if `inner` has type `T`. A method or impl can also specify
+  `where T: Input`. A local borrow such as `let x = &self.inner;`
+  preserves that lookup. Use `<T as Input>::read(x)` to name one of
+  several competing bounds. Method calls that need primitive trait
+  substitution or an unknown receiver type remain unsupported.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
