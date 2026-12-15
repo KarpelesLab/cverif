@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 11, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 13, |image| {
         let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
@@ -322,4 +322,78 @@ fn generic_unit_owners_keep_distinct_const_values_in_static_data() {
         assert_eq!(r.data_checked, 1);
         assert_eq!(r.data_issues.is_empty(), input == src);
     }
+}
+
+#[test]
+fn block_const_functions_resolve_forward_references_and_keep_their_scope() {
+    let src = r#"
+        const fn width()->usize { 11 }
+        #[no_mangle] fn f()->usize {
+            const N:usize=width();
+            const fn width()->Word { bump(BASE) }
+            const fn bump(n:Word)->Word { n+1 }
+            type Word=usize;
+            const BASE: Word=2;
+            let outer=|| const { width() };
+            let inner={
+                const fn width()->usize { 7 }
+                let data=[0u8;width()];
+                data.len()+outer()
+            };
+            inner + N + const { crate::width() }
+        }
+    "#;
+    assert_eq!(result(src, 24), Status::Proved);
+    for change in [
+        src.replace("11", "10"),
+        src.replace("n+1", "n+2"),
+        src.replace("{ 7 }", "{ 9 }"),
+        src.replace("crate::width", "width"),
+    ] {
+        assert!(matches!(result(&change, 24), Status::Mismatch(_)), "{change}");
+    }
+}
+
+#[test]
+fn nested_constants_and_functions_in_a_constant_expression() {
+    let src = r#"
+        const fn calc(x:u32)->u32 {
+            const fn step(n:u32)->u32 {
+                const fn bias()->u32 { 1 }
+                n + bias()
+            }
+            step(x)
+        }
+        const RESULT:u32={
+            const fn step(n:u32)->u32 { n + EXTRA }
+            const EXTRA:u32 = 4;
+            step(calc(2))
+        };
+        #[no_mangle] fn f()->u32 { RESULT }
+    "#;
+    assert_eq!(result(src, 7), Status::Proved);
+    assert!(matches!(
+        result(&src.replace("EXTRA:u32 = 4", "EXTRA:u32 = 5"), 7),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn invalid_local_const_functions_do_not_select_an_outer_item() {
+    for body in [
+        "const fn g()->u32 { x } const V:u32=g(); V",
+        "const fn g()->u32 { g() } const V:u32=g(); V",
+        "const fn g()->u32 { 7 } const fn g()->u32 { 8 } const V:u32=g(); V",
+        "const fn g()->u32 { V } const V:u32=g(); V",
+        "const fn g()->u32 { 8 } g()",
+        "const fn g()->u32 { 7 } const V:u32=g(1); V",
+        "const fn g()->u32 { 1/0 } const V:u32=g(); V",
+        "const fn g()->u32 { missing() } const V:u32=g(); V",
+    ] {
+        let src = format!("const fn g()->u32 {{7}} #[no_mangle] fn f()->u32 {{ let x=7u32; {body} }}");
+        assert!(matches!(result(&src, 7), Status::Unsupported(_)), "{body}");
+    }
+    let deep = (0..24).fold("7".to_owned(), |v, _| format!("{{const N:u32={v}; N}}"));
+    let src = format!("const V:u32={deep}; #[no_mangle] fn f()->u32 {{ V }}");
+    assert!(matches!(result(&src, 7), Status::Unsupported(_)));
 }

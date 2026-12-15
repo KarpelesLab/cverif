@@ -339,7 +339,7 @@ impl<'a> Parser<'_, 'a> {
         if c.eat(";") {
             return Ok(SK::Empty);
         }
-        if types::block_type(*c)? {
+        if types::block_type(*c)? || constant::block_function(*c) {
             // enter_block_items has registered the complete declaration.
             c.item()?;
             return Ok(SK::Empty);

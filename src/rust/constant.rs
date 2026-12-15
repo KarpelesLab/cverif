@@ -17,6 +17,8 @@ struct Body {
     core_paths: bool,
 }
 
+const LOCAL_PREFIX: &str = "<const fn ";
+
 struct Source<'a> {
     module: String,
     owner: Option<TypeId>,
@@ -30,6 +32,11 @@ struct Source<'a> {
 
 impl Source<'_> {
     fn scope<'p>(&self, names: &'p Names) -> Result<std::borrow::Cow<'p, Names>> {
+        if self.path.starts_with(LOCAL_PREFIX) {
+            let mut scoped = nested(names)?;
+            scoped.current_impl = None;
+            return Ok(std::borrow::Cow::Owned(scoped));
+        }
         if self.owner.is_none() {
             return Ok(std::borrow::Cow::Borrowed(names));
         }
@@ -155,6 +162,13 @@ impl<'a> Functions<'a> {
                 control: parser.control,
                 core_paths: parser.core_paths,
             };
+            // Calls in this body refer to private paths. Preserve the
+            // nested functions without exporting their lexical aliases.
+            if let std::borrow::Cow::Owned(inner) = parser.names
+                && inner.const_functions.len() > names.const_functions.len()
+            {
+                names.const_functions.extend(inner.const_functions);
+            }
             names.const_functions.get_mut(&d.path).unwrap().body = Some(Arc::new(body));
             false
         });
@@ -376,6 +390,10 @@ pub(super) struct Block {
     pub imports: HashMap<String, String>,
 }
 
+pub(super) fn block_function(c: Cursor<'_>) -> bool {
+    c.peek() == "const" && c.t.get(1).is_some_and(|t| t.text == "fn")
+}
+
 pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Cursor<'a>)>> {
     if c.peek() != "const" || !c.t.get(2).is_some_and(|t| t.text == ":") {
         return Ok(None);
@@ -408,6 +426,56 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    // Reserve a private name before parsing signatures or initializers.
+    // Qualified paths bypass the block imports and still see module items.
+    fn register_block_function(
+        &mut self,
+        functions: &mut Functions<'a>,
+        scan: &mut Cursor<'a>,
+        scope: usize,
+    ) -> Result<()> {
+        let loc = scan.loc();
+        let (mut head, body) = scan.item()?;
+        head.expect("const")?;
+        head.expect("fn")?;
+        let name = head.ident()?;
+        let key = modules::join(self.module, name);
+        let path = format!("{LOCAL_PREFIX}{scope}>::{name}");
+        if head.peek() != "("
+            || primitive_name(name)
+            || matches!(name, "core" | "std" | "Self" | "_")
+            || functions.seen.len() >= 256
+            || !functions.seen.insert(path.clone())
+            || self.names.block.constants.contains_key(name)
+            || self
+                .names
+                .block
+                .imports
+                .get(&key)
+                .is_some_and(|p| !p.starts_with(LOCAL_PREFIX))
+            || self
+                .scope
+                .iter()
+                .any(|&id| macros::spelling(&self.locals[id as usize].name) == name)
+        {
+            return Err(format!("ambiguous or unsupported Rust block function '{name}'"));
+        }
+        Arc::make_mut(&mut self.names.to_mut().block)
+            .imports
+            .insert(key, path.clone());
+        functions.signatures.push(Source {
+            module: self.module.into(),
+            owner: None,
+            bindings: Vec::new(),
+            path,
+            head,
+            body: body.ok_or("missing Rust block function body")?,
+            loc,
+            c_abi: false,
+        });
+        Ok(())
+    }
+
     pub(super) fn enter_block_items(&mut self, mut scan: Cursor<'a>) -> Result<Scope> {
         let outer = self.names.block.clone();
         let imports = if scan.t.iter().any(|t| t.text == "use") {
@@ -423,6 +491,8 @@ impl<'a> Parser<'_, 'a> {
         if types.is_empty() && !scan.t.iter().any(|t| t.text == "const") {
             return Ok(outer);
         }
+        let mut functions = Functions::default();
+        let scope = self.names.const_functions.len();
         let mut pending = Vec::new();
         let mut anonymous = Vec::new();
         while !scan.t.is_empty() {
@@ -431,12 +501,11 @@ impl<'a> Parser<'_, 'a> {
             } else if types::block_type(scan)? {
                 // A const parameter belongs to the declaration, not the block.
                 scan.item()?;
+            } else if block_function(scan) {
+                self.register_block_function(&mut functions, &mut scan, scope)?;
             } else if let Some((name, src)) = block_item(&mut scan)? {
                 if pending.len() + anonymous.len() >= 256 {
                     return Err("too many Rust block constants".into());
-                }
-                if self.generics.is_none() {
-                    return Err("nested Rust block constants".into());
                 }
                 if name == "_" {
                     anonymous.push(src);
@@ -463,10 +532,14 @@ impl<'a> Parser<'_, 'a> {
         // A field or array length can depend on a later constant, whose
         // type or initializer can itself refer to another local alias.
         for _ in 0..64 {
-            let before = pending.len() + types.len();
+            let before = pending.len() + types.len() + functions.len();
+            if functions.len() != 0 {
+                functions.resolve(self.prog, self.names.to_mut());
+            }
             types.retain(|item| self.resolve_block_type(item).is_err());
             pending.retain(|&(name, src)| {
-                let Ok(value) = definition(self.prog, &self.names, self.module, src) else {
+                let Ok(names) = nested(&self.names) else { return true };
+                let Ok(value) = definition(self.prog, &names, self.module, src) else {
                     return true;
                 };
                 self.core_paths |= value.core_paths;
@@ -475,19 +548,19 @@ impl<'a> Parser<'_, 'a> {
                     .insert(name.into(), Some((value.ty, value.bits)));
                 false
             });
-            if pending.is_empty() && types.is_empty() {
+            if pending.is_empty() && types.is_empty() && functions.len() == 0 {
                 if !self.names.types.aliases.is_empty() {
                     aliases::finish(self.names.to_mut());
                 }
                 // Underscore items bind no name, so all of them can use
                 // named constants from anywhere in the enclosing block.
                 for src in anonymous {
-                    let value = read_definition(self.prog, &self.names, self.module, src, true)?;
+                    let value = read_definition(self.prog, &nested(&self.names)?, self.module, src, true)?;
                     self.core_paths |= value.core_paths;
                 }
                 return Ok(outer);
             }
-            if before == pending.len() + types.len() {
+            if before == pending.len() + types.len() + functions.len() {
                 break;
             }
         }

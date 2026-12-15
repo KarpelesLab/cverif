@@ -168,3 +168,42 @@ pub extern "C" fn unit_owners() -> u32 {
     const VALUE: u32 = Offset::<3>::add(1) + Offset::<5>::add(7);
     VALUE
 }
+
+const fn local_value() -> u32 {
+    13
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn block_items() -> u32 {
+    const N: u32 = local_value();
+    const fn local_value() -> u32 {
+        step(4)
+    }
+    const fn step(n: Word) -> Word {
+        if n == 0 { BASE } else { step(n - 1) + 1 }
+    }
+    type Word = u32;
+    const BASE: Word = 3;
+    let inner = {
+        const fn local_value() -> u32 {
+            20
+        }
+        const { local_value() }
+    };
+    N + inner + const { crate::local_value() }
+}
+
+const fn nested_calls(n: u32) -> u32 {
+    const fn twice(v: u32) -> u32 {
+        const fn add(a: u32, b: u32) -> u32 {
+            a + b
+        }
+        add(v, v)
+    }
+    twice(n) + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nested_items() -> u32 {
+    const { nested_calls(11) }
+}

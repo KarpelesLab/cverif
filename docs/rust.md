@@ -709,11 +709,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   in signatures and type aliases. Integer and boolean constants can come
   from an inherent impl, a trait impl or a trait default. A default body
   resolves `Self::N` through the trait, even when `H::N` is inherent.
-  Blocks can declare integer and boolean constants. They are visible
-  throughout the block, including before the declaration, in array
-  lengths, patterns and nested closures. Closures use the constants
+  Blocks can declare scalar constants and non-generic `const fn` items.
+  Both are visible throughout the block, including before their
+  declarations. Constants can appear in array lengths, patterns and
+  nested closures. Closures use the constants
   in scope at the definition. A block constant can shadow a module
-  constant, which remains accessible by its qualified path.
+  constant, which remains accessible by its qualified path. Local
+  functions can call one another during constant evaluation, including
+  recursively. Calling a block-local function at runtime or capturing
+  an enclosing function’s local variables remains unsupported.
   Anonymous block constants can check compile-time conditions, as in
   `const _: () = assert!(core::mem::size_of::<u32>() == 4);`.
   Each assertion must evaluate to true. A failed or unresolved assertion
