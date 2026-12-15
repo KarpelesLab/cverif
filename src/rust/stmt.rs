@@ -565,7 +565,21 @@ impl<'a> Parser<'_, 'a> {
         }
         // Only a final expression without a semicolon returns from the function.
         let saved = *c;
-        let left = if tail && let Some(literal) = self.expected_array(c, self.ret, 0, true)? {
+        let left = if c.peek() == "match" && !self.names.destructors.is_empty() {
+            let input = self.match_input(c, 0)?;
+            if let Some(inner) = option::payload(self.prog, input.test.ty)
+                && self.names.destructors.contains_key(&inner)
+            {
+                if matches!(c.peek(), "." | "?" | "as") {
+                    return Err("unsupported use of a Rust guard match value".into());
+                }
+                let tail = tail && c.t.is_empty() && self.ret != VOID;
+                c.eat(";");
+                return self.guard_match(input, inner, tail, depth);
+            }
+            let value = self.match_value(input, 0)?;
+            self.expression_tail(c, (saved, value), 1, 0, false, tail.then_some(self.ret))?
+        } else if tail && let Some(literal) = self.expected_array(c, self.ret, 0, true)? {
             literal
         } else if tail && let Some(record) = self.contextual_record(c, self.ret, 0, true)? {
             record
@@ -577,6 +591,12 @@ impl<'a> Parser<'_, 'a> {
         }
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));
+        }
+        // A guard-valued tail escapes its block. Even when the caller
+        // discards the result, its cleanup must follow the arm's locals.
+        // Only an explicit statement can drop that temporary here.
+        if c.t.is_empty() && drops::needs_drop(self.prog, &self.names, left.ty) {
+            return Err("unsupported guard-valued Rust block tail".into());
         }
         let block_statement = labels::starts(saved) || matches!(saved.peek(), "match" | "const");
         if !c.t.is_empty() && !(block_statement && left.ty == VOID && c.peek() != ";") {

@@ -1683,13 +1683,28 @@ impl<'a> Parser<'_, 'a> {
         want: Option<TypeId>,
     ) -> Result<Expr> {
         check_depth(depth)?;
-        let mut operand = *c;
-        let mut x = if c.eat("const") {
+        let operand = *c;
+        let x = if c.eat("const") {
             let body = c.group("{")?;
             self.inline_constant(body, want.filter(|_| precedence(c.peek()) < min))?
         } else {
             self.atom(c, depth)?
         };
+        self.expression_tail(c, (operand, x), min, depth, borrowing, want)
+    }
+
+    // Statement matches inspect the scrutinee before deciding whether
+    // their arms require lexical ownership scopes. Continue a normal
+    // match expression here without parsing the scrutinee a second time.
+    pub(super) fn expression_tail(
+        &mut self,
+        c: &mut Cursor<'a>,
+        (mut operand, mut x): (Cursor<'a>, Expr),
+        min: u8,
+        depth: usize,
+        borrowing: bool,
+        want: Option<TypeId>,
+    ) -> Result<Expr> {
         let mut nesting = depth;
         while precedence(c.peek()) >= min {
             nesting += 1;
@@ -1762,6 +1777,9 @@ impl<'a> Parser<'_, 'a> {
                     let name = c.next()?;
                     if matches!(name, "take" | "replace")
                         && (x.ty == INFER_OPTION || option::payload(self.prog, x.ty).is_some())
+                        || matches!(name, "is_some" | "is_none")
+                            && option::payload(self.prog, x.ty)
+                                .is_some_and(|ty| self.names.destructors.contains_key(&ty))
                     {
                         // A block such as { slot } can lower to a load of slot
                         // but the method acts on a separate temporary.

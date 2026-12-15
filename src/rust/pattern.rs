@@ -54,6 +54,13 @@ impl Interval {
     }
 }
 
+pub(super) struct Match<'a> {
+    pub loc: Loc,
+    pub source: Cursor<'a>,
+    pub test: Expr,
+    pub arms: Cursor<'a>,
+}
+
 impl<'a> Parser<'_, 'a> {
     fn pattern_bound(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<i128> {
         let value = self.atom(src, depth + 1)?;
@@ -111,6 +118,11 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn match_expr(&mut self, src: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let input = self.match_input(src, depth)?;
+        self.match_value(input, depth)
+    }
+
+    pub(super) fn match_input(&mut self, src: &mut Cursor<'a>, depth: usize) -> Result<Match<'a>> {
         let loc = src.loc();
         src.expect("match")?;
         let mut source = *src;
@@ -118,7 +130,23 @@ impl<'a> Parser<'_, 'a> {
         source.t = &source.t[..source.t.len() - src.t.len()];
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
-        let mut arms = src.group("{")?;
+        let arms = src.group("{")?;
+        Ok(Match {
+            loc,
+            source,
+            test,
+            arms,
+        })
+    }
+
+    pub(super) fn match_value(&mut self, input: Match<'a>, depth: usize) -> Result<Expr> {
+        let Match {
+            loc,
+            source,
+            test,
+            mut arms,
+        } = input;
+        let ty = test.ty;
         let matched = if memory::is_ref(self.prog, ty) {
             self.prog.pointee(ty).unwrap()
         } else {

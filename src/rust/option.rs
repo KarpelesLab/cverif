@@ -957,6 +957,19 @@ impl<'a> Parser<'_, 'a> {
         (var, Stmt { loc, kind })
     }
 
+    /// Matching a place borrows it for the tag check. Matching a value
+    /// moves it into a temporary whose lifetime spans the selected arm.
+    /// In particular, `{ slot }` and `slot` can both lower to a local load.
+    fn guard_scrutinee(&mut self, x: Expr, source: Cursor<'a>) -> Result<(Option<Stmt>, Expr)> {
+        if matches!(&x.kind, EK::Load(place) if matches!(place.kind, EK::Local(_))) && memory::place_operand(source)? {
+            return Ok((None, x));
+        }
+        let (loc, ty) = (x.loc, x.ty);
+        let (id, init) = self.guard_binding("<guard scrutinee>", x);
+        let place = expr(loc, ty, EK::Local(id));
+        Ok((Some(init), expr(loc, ty, EK::Load(Box::new(place)))))
+    }
+
     pub(super) fn statement_condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Condition> {
         if !c.eat("let") {
             let cond = self.parse_expr(c, 1, depth)?;
@@ -981,7 +994,9 @@ impl<'a> Parser<'_, 'a> {
         }
         let mut pattern = destructure::take_pattern(c, true)?;
         c.expect("=")?;
+        let mut source = *c;
         let x = self.parse_expr(c, 1, depth)?;
+        source.t = &source.t[..source.t.len() - c.t.len()];
         let pat = self.tagged_pattern(&mut pattern, x.ty, 0, &mut 192)?;
         pattern.done()?;
         if let Some(inner) = payload(self.prog, x.ty)
@@ -990,6 +1005,9 @@ impl<'a> Parser<'_, 'a> {
             if let Pattern::Tag(some) = pat {
                 // Some(_) and None only inspect the tag of a local.
                 // A temporary would have its own cleanup scope.
+                if !memory::place_operand(source)? {
+                    return Err("expected an optional guard place".into());
+                }
                 let method = if some { "is_some" } else { "is_none" };
                 return Ok((self.option_method(x, method, None)?, vec![]).into());
             }
@@ -1002,16 +1020,7 @@ impl<'a> Parser<'_, 'a> {
             else {
                 return Err("expected a whole Rust guard binding in Some".into());
             };
-            // A local is borrowed for the test and moved only on Some.
-            // A scrutinee like slot.take() must run exactly once.
-            let (loc, ty) = (x.loc, x.ty);
-            let (setup, source) = if matches!(&x.kind, EK::Load(place) if matches!(place.kind, EK::Local(_))) {
-                (None, x)
-            } else {
-                let (id, init) = self.guard_binding("<guard scrutinee>", x);
-                let place = expr(loc, ty, EK::Local(id));
-                (Some(init), expr(loc, ty, EK::Load(Box::new(place))))
-            };
+            let (setup, source) = self.guard_scrutinee(x, source)?;
             let test = self.option_method(source.clone(), "is_some", None)?;
             let value = self.unwrap_guard(source, inner)?;
             let (id, active) = self.guard_binding(name, value);
@@ -1025,6 +1034,124 @@ impl<'a> Parser<'_, 'a> {
         let (save, value, flag) = self.unpack(x)?;
         let (tests, binding) = self.bind_tagged(&pat, value, flag)?;
         Ok((then(save, self.tagged_test(tests, None)?), binding).into())
+    }
+
+    /// Preserve an arm as a statement block so guard cleanup can observe
+    /// returns, assignments, breaks and the precise end of the arm.
+    fn guard_arm_body(&mut self, arms: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<Stmt> {
+        let body = if arms.peek() == "{" {
+            arms.group("{")?
+        } else {
+            let mut body = *arms;
+            while !arms.t.is_empty() && arms.peek() != "," {
+                match arms.peek() {
+                    "(" | "[" | "{" => {
+                        arms.group(arms.peek())?;
+                    }
+                    ";" => return Err("expected a single Rust match arm expression".into()),
+                    _ => {
+                        arms.next()?;
+                    }
+                }
+            }
+            body.t = &body.t[..body.t.len() - arms.t.len()];
+            if body.t.is_empty() {
+                return Err("missing Rust match arm".into());
+            }
+            body
+        };
+        arms.eat(",");
+        self.block(body, tail, depth + 1)
+    }
+
+    /// A guard option has two cases. Each arm covers one tag, or a
+    /// final catch-all covers all remaining cases. No guard or partial
+    /// pattern may inspect a payload and then resume matching.
+    pub(super) fn guard_match(
+        &mut self,
+        input: pattern::Match<'a>,
+        inner: TypeId,
+        tail: bool,
+        depth: usize,
+    ) -> Result<SK> {
+        let pattern::Match {
+            loc,
+            source,
+            test,
+            mut arms,
+        } = input;
+        let (setup, slot) = self.guard_scrutinee(test, source)?;
+        let present = self.option_method(slot.clone(), "is_some", None)?;
+        let mut steps = Vec::new();
+        steps.extend(setup);
+        let mut first = None;
+        loop {
+            arms.skip_lints()?;
+            let mut scan = arms;
+            scan.eat("mut");
+            let (tag, binding) = if !matches!(scan.peek(), "Some" | "None" | "_" | "true" | "false")
+                && scan.t.get(1).is_some_and(|t| t.text == "=>")
+            {
+                let name = scan.binding_name()?;
+                if self.names.may_be_pattern(self.module, name) {
+                    return Err("ambiguous Rust option binding".into());
+                }
+                arms = scan;
+                (None, Some(self.guard_binding(name, slot.clone())))
+            } else {
+                match self.tagged_pattern(&mut arms, slot.ty, 0, &mut 192)? {
+                    Pattern::Tag(some) => (Some(some), None),
+                    Pattern::Wildcard => (None, None),
+                    Pattern::Payload {
+                        positive: true,
+                        copy: false,
+                        name: Some(name),
+                        ..
+                    } => {
+                        let value = self.unwrap_guard(slot.clone(), inner)?;
+                        (Some(true), Some(self.guard_binding(name, value)))
+                    }
+                    _ => return Err("expected a whole optional Rust guard pattern".into()),
+                }
+            };
+            arms.expect("=>")?;
+            let start = self.scope.len();
+            if let Some((id, _)) = &binding {
+                self.scope.push(*id);
+            }
+            let mut body = self.guard_arm_body(&mut arms, tail, depth)?;
+            self.scope.truncate(start);
+            if let Some((_, init)) = binding {
+                let SK::Block(stmts) = &mut body.kind else {
+                    unreachable!()
+                };
+                stmts.insert(0, init);
+            }
+            if let Some((some, earlier)) = first {
+                if tag == Some(some) {
+                    return Err("duplicate Rust guard match arm".into());
+                }
+                let (yes, no) = if some { (earlier, body) } else { (body, earlier) };
+                steps.push(Stmt {
+                    loc,
+                    kind: SK::If(present, Box::new(yes), Some(Box::new(no))),
+                });
+                break;
+            }
+            if let Some(some) = tag {
+                first = Some((some, body));
+            } else {
+                // Even a wildcard must refer to a live owner.
+                steps.push(Stmt {
+                    loc,
+                    kind: SK::Expr(present),
+                });
+                steps.push(body);
+                break;
+            }
+        }
+        arms.done()?;
+        Ok(SK::Block(steps))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {

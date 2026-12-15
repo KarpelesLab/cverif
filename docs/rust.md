@@ -1887,8 +1887,17 @@ requirements.
   `Some(_)` and `None` can test a local without moving its contents.
   `slot.unwrap()` consumes the option and requires proof that the tag
   is `Some` on every path reaching the call. A possible panic gives
-  `UNSUPPORTED`. Borrowed patterns, partial payload moves, `match`
-  and new guard bindings inside expressions remain unsupported.
+  `UNSUPPORTED`. Borrowed patterns, partial payload moves and new guard
+  bindings inside expressions remain unsupported.
+- A statement `match slot { Some(guard) => drop(guard), None => () }`
+  moves the guard only on the `Some` arm. A named catch-all such as
+  `other => drop(other)` moves the whole option. The patterns `Some(_)`,
+  `None` and `_` leave a local in place. With `match slot.take()` or
+  `match { slot }`, the temporary option owns any guard left after
+  the selected arm and drops it at the end of the match. Arms can
+  also supply the function's return value in a final `match`.
+  Use exhaustive arms without `if` guards. Nested match expressions
+  that bind owners and guard-valued block results remain unsupported.
 - In `while let Some(guard) = slot.take() { ... }`, each test takes
   the current option and leaves the slot empty. A successful iteration
   owns its guard until the end of the body, including `break` and

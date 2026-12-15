@@ -622,7 +622,7 @@ fn optional_guards_require_whole_live_owners_and_private_storage() {
         "let n=core::mem::size_of::<Option<Guard>>();",
         "let n=core::mem::size_of_val(&g);",
         "if let Some(ref a)=g { let b=a.value; }",
-        "match g { Some(a)=>drop(a), None=>() }",
+        "match g { Some(a) if a.value==7=>drop(a), _=>() }",
         "let a=g.unwrap_or(Guard{p,value:8});",
         "let a=g.take_if(|_|true);",
         "let a=g.map(|v|v.value);",
@@ -861,5 +861,110 @@ fn guard_unwrap_requires_a_proven_some_path() {
             matches!(&result, Status::Unsupported(s) if s.contains("unwrap or expect may panic")),
             "{body}: {result:?}"
         );
+    }
+}
+
+#[test]
+fn rustc_optional_guard_match_arms() {
+    rust_source::check_fixture_with("rust_drop_match", 13, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_match.rs"),
+            &[
+                ("move_guard", "guard.value ^= *x", "guard.value ^= 0"),
+                ("move_guard", "value: 2 }", "value: 32 }"),
+                ("move_guard", "*x ^= 3", "*x ^= 13"),
+                ("reversed", "return *x ^ 5", "return *x ^ 6"),
+                ("reversed", "forget(guard)", "drop(guard)"),
+                ("fallback", "drop(guard)", "forget(guard)"),
+                ("fallback", "*x ^= 7", "*x ^= 17"),
+                ("borrowed_tag", "*x ^= 9", "*x ^= 10"),
+                ("borrowed_tag", "value: 8 }", "value: 38 }"),
+                ("take_wild", "match slot.take()", "match slot"),
+                ("take_wild", "*x ^= 12", "*x ^= 22"),
+                ("block_wild", "match { slot }", "match slot"),
+                ("block_wild", "*x ^= 14", "*x ^= 24"),
+                ("replace", "*x ^= 16", "*x ^= 26"),
+                ("replace", "drop(guard)", "forget(guard)"),
+                ("whole_option", "drop(other.take())", "forget(other.take())"),
+                ("whole_option", "*x ^= 18", "*x ^= 8"),
+                ("nested", "pair.a.value ^= *x", "pair.a.value ^= 10"),
+                ("nested", "value: 20 }", "value: 30 }"),
+                ("tail", "*x ^ guard.value", "guard.value"),
+                ("tail", "None => 22", "None => 23"),
+                ("in_loop", "if i == 1", "if i == 0"),
+                ("in_loop", "guard.value ^= i", "guard.value ^= 2"),
+                ("reinsert", "guard.value ^= 25", "guard.value ^= 26"),
+                ("reinsert", "value: 26 }", "value: 36 }"),
+                ("ordinary", "rotate_left(2)", "rotate_left(3)"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn match_patterns_move_only_what_they_bind() {
+    let check = |body: &str| status(&format!("let mut g=Some(Guard{{p,value:7}}); {body}"));
+    for body in [
+        "match g { Some(a)=>drop(a), None=>() }",
+        "match g { None=>(), Some(a)=>{let b=a;} }",
+        "match g { Some(a)=>{g=Some(a);}, _=>() } drop(g);",
+        "match g { Some(_)=>drop(g), None=>() }",
+        "match (g) { None=>(), _=>() } drop(g);",
+        "match g { _=>() } *x=8;",
+        "match {g} { _=>{*x=8;} }",
+        "match g { whole=>drop(whole) }",
+        "match g { None=>(), mut whole=>drop(whole.take()) }",
+        "match g.take() { Some(a)=>drop(a), None=>() } drop(g);",
+        "match g.replace(Guard{p,value:8}) { Some(a)=>{drop(g);drop(a);}, None=>() }",
+        "match g { Some(a)=>{let b=a; return;}, None=>() } drop(g);",
+        "match g { Some(a)=>{Guard{p,value:8}; drop(a);}, _=>() }",
+        "match g { Some(a)=>{match Some(a) {Some(b)=>drop(b), None=>()}}, _=>() }",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "match g { Some(a)=>core::mem::forget(a), None=>() }",
+        "match g { whole=>core::mem::forget(whole) }",
+        "match g { Some(mut a)=>a.value=8, _=>() }",
+        "match {g} { _=>() } *x=8;",
+        "match g.take() { _=>() } *x=8;",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Mismatch(_)), "{body}: {result:?}");
+    }
+    for body in [
+        "match g { Some(a)=>drop(g), _=>() }",
+        "match g { Some(a)=>{drop(a);drop(a);}, _=>() }",
+        "match g { Some(a)=>drop(a), None=>() } drop(g);",
+        "match g { Some(a)=>drop(a), None=>drop(a) }",
+        "match g { Some(a)=>(), _=>() } drop(a);",
+        "match g { whole=>drop(g) }",
+        "match g { whole=>() } drop(g);",
+        "match {g} { _=>() } drop(g);",
+        "drop(g); match g { _=>() }",
+        "drop(g); match g { Some(_)=>(), None=>() }",
+        "if *x==0 { drop(g); } match g { Some(a)=>(), _=>() }",
+        "match g { Some(a)=>() }",
+        "match g { None=>(), None=>() }",
+        "match g { Some(a)=>(), Some(_)=>() }",
+        "match g { _=>(), None=>() }",
+        "match g { Some(a)=>(), None=>(), _=>() }",
+        "match g { Some(ref a)=>(), None=>() }",
+        "match g { Some(Guard{p,value})=>(), None=>() }",
+        "match g { Some(a) if a.value==7=>(), _=>() }",
+        "match g { None if *x==1=>(), _=>() }",
+        "match g { Some(a)=>{let f=||drop(a);}, None=>() }",
+        "match &g { Some(_)=>(), None=>() }",
+        "let y=match g { Some(a)=>a.value, None=>0 };",
+        "match g { Some(a)=>a.value, None=>0 }.wrapping_add(1);",
+        "match g.take() { Some(_)=>{let late=Guard{p,value:8}; Guard{p,value:9}}, None=>Guard{p,value:10} };",
+        "if let Some(_)={g} {}",
+        "let _v={g}.is_some();",
+        "let _v=({g}).is_none();",
+        "for i in 0..2u32 {match g { Some(a)=>(), None=>() }}",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }
