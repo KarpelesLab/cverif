@@ -1024,17 +1024,21 @@ fn rustc_fieldless_variants_from_an_independent_layout_probe() {
     let changed = include_str!("corpus/rust_enum_niches.rs")
         .replacen("    None", "    Some(Ordering::Less)", 1)
         .replace("x.is_some()", "x.is_none()")
-        .replace("Ordering::Greater", "Ordering::Equal")
+        .replace("unwrap_or(Ordering::Greater)", "unwrap_or(Ordering::Equal)")
         .replace("Some(x)", "Some(x.reverse())")
         .replace("unwrap_or(Code::Invalid)", "unwrap_or(Code::Stop)")
         .replace("=> 82", "=> 83")
         .replace("unwrap_or(Code::Start)", "unwrap_or(Code::Invalid)")
         .replace("unwrap_or(Code::Stop)", "unwrap_or(Code::Start)")
-        .replace("if b {", "if !b {");
+        .replace("if b {", "if !b {")
+        .replace("None => 13", "None => 12")
+        .replace("Ok(Code::Invalid) => 22", "Ok(Code::Invalid) => 21")
+        .replace("Err(Code::Stop) => 33", "Err(Code::Stop) => 32")
+        .replace("Poll::Pending => 43", "Poll::Pending => 41");
     let p = cverif::c::parse_text("rust_enum_niches.rs", &changed, &opts).unwrap();
-    rust_source::check_fixture_configured("rust_enum_niches", 11, &opts, |image| {
+    rust_source::check_fixture_configured("rust_enum_niches", 15, &opts, |image| {
         let r = verify(&p, image, &Default::default());
-        assert_eq!(r.funcs.len(), 11);
+        assert_eq!(r.funcs.len(), 15);
         for f in r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }

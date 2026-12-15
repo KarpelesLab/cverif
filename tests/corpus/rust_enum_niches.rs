@@ -67,3 +67,39 @@ pub fn make_reply(b: bool) -> Result<(), Code> {
 pub fn make_poll(b: bool) -> Poll<Code> {
     if b { Poll::Ready(Code::Start) } else { Poll::Pending }
 }
+
+#[unsafe(no_mangle)]
+pub fn ordering_pattern(x: Option<Ordering>) -> u32 {
+    match x {
+        Some(Ordering::Less | Ordering::Greater) => 11,
+        Some(Ordering::Equal) => 12,
+        None => 13,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn reply_pattern(x: Result<Code, ()>) -> u32 {
+    match x {
+        Ok(Code::Start | Code::Stop) => 21,
+        Ok(Code::Invalid) => 22,
+        Err(()) => 23,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn failed_pattern(x: Result<(), Code>) -> u32 {
+    match x {
+        Ok(()) | Err(Code::Invalid) => 31,
+        Err(Code::Start) => 32,
+        Err(Code::Stop) => 33,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn poll_pattern(x: Poll<Code>) -> u32 {
+    match x {
+        Poll::Ready(Code::Invalid) => 41,
+        Poll::Ready(Code::Start | Code::Stop) => 42,
+        Poll::Pending => 43,
+    }
+}
