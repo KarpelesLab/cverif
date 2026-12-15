@@ -3118,3 +3118,64 @@ fn getter_result_is_checked_at_each_call() {
         }
     }
 }
+
+/// A wipe that stores only zeros does not expose the caller's local
+/// to a getter. Storing the address or branching on the actual secret
+/// must still fail. Exercise the ordinary and deadline queues (#74).
+#[test]
+fn linked_wipe_borrows_local() {
+    let src = root().join("tests/corpus/ct_wipe_borrow.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [&[][..], &["KEEP"][..], &["READ_SECRET"][..], &["BAD_RUNTIME"][..]] {
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let linked = obj.with_extension("linked.o");
+            let elf = obj.with_extension("elf");
+            std::fs::write(&linked, minilib::read(&obj)).unwrap();
+            let ok = Command::new("arm-none-eabi-ld")
+                .args(["-e", "entry"])
+                .arg(&linked)
+                .arg("-o")
+                .arg(&elf)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("skipping: arm-none-eabi-ld cannot link");
+                return;
+            }
+            for timed in [false, true] {
+                let mut opts = options();
+                opts.ct
+                    .funcs
+                    .extend([("wipe".into(), vec!["*0".into()]), ("entry".into(), vec!["0".into()])]);
+                if timed {
+                    opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(60));
+                }
+                let r = check_source(&elf, &src, "cortex-m4", &[], defs, opts);
+                assert!(
+                    func(&r, "wipe")
+                        .modulo
+                        .iter()
+                        .any(|(n, v)| n == "explicit_bzero" && (v == "PROVED") != defs.contains(&"BAD_RUNTIME"))
+                );
+                for name in ["consume", "entry"] {
+                    let f = func(&r, name);
+                    assert!(f.paths > 0, "{} {defs:?} {name}", cc.name);
+                    if defs.is_empty() {
+                        assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+                        assert_eq!(claim(f), "proved", "{} {name}", cc.name);
+                    } else {
+                        assert!(
+                            matches!(f.status, Status::CtViolation(_)),
+                            "{} {defs:?} {name} {:?}",
+                            cc.name,
+                            f.status
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

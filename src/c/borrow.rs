@@ -36,6 +36,13 @@ pub fn borrowed_params(prog: &Program) -> Vec<Vec<bool>> {
 /// The same, with nothing assumed about the functions marked in `unknown` (those whose
 /// definition in the source may not be the one that runs).
 pub fn borrowed_params_except(prog: &Program, unknown: &[bool]) -> Vec<Vec<bool>> {
+    borrowed_params_with_wipe(prog, unknown, None)
+}
+
+/// A linked wipe proved to return no value and store only zeros cannot
+/// keep the destination. Identify its declaration by index, never by
+/// the spelling of a call. This lets the same fixpoint check wrappers.
+pub(crate) fn borrowed_params_with_wipe(prog: &Program, unknown: &[bool], wipe: Option<usize>) -> Vec<Vec<bool>> {
     let mut res: Vec<Vec<bool>> = prog
         .funcs
         .iter()
@@ -58,7 +65,7 @@ pub fn borrowed_params_except(prog: &Program, unknown: &[bool]) -> Vec<Vec<bool>
         let mut changed = false;
         for (fid, f) in prog.funcs.iter().enumerate() {
             for i in 0..f.nparams {
-                if res[fid][i] && !only_borrows(prog, f, i as u32, &res) {
+                if res[fid][i] && !only_borrows(prog, f, i as u32, &res, wipe) {
                     res[fid][i] = false;
                     changed = true;
                 }
@@ -73,6 +80,7 @@ pub fn borrowed_params_except(prog: &Program, unknown: &[bool]) -> Vec<Vec<bool>
 struct Walk<'a> {
     prog: &'a Program,
     res: &'a [Vec<bool>],
+    wipe: Option<usize>,
     /// Locals that may hold the pointer or something computed from it.
     held: BTreeSet<u32>,
     grew: bool,
@@ -81,11 +89,12 @@ struct Walk<'a> {
 /// The pointer is kept somewhere the analysis does not follow.
 struct Kept;
 
-fn only_borrows(prog: &Program, f: &Func, param: u32, res: &[Vec<bool>]) -> bool {
+fn only_borrows(prog: &Program, f: &Func, param: u32, res: &[Vec<bool>], wipe: Option<usize>) -> bool {
     let Some(body) = &f.body else { return false };
     let mut w = Walk {
         prog,
         res,
+        wipe,
         held: BTreeSet::from([param]),
         grew: true,
     };
@@ -246,6 +255,8 @@ impl Walk<'_> {
                         if !self.res[g].get(k).copied().unwrap_or(false) {
                             return Err(Kept);
                         }
+                    } else if self.wipe == Some(g) && k == 0 && args.len() == 2 {
+                        continue;
                     } else if RETURNS_FIRST.contains(&name) {
                         first |= k == 0;
                     } else if !ONLY_ACCESS.contains(&name) {

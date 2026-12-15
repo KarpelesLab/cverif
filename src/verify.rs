@@ -13612,6 +13612,66 @@ struct LibraryJob {
     timing: bool,
 }
 
+/// A declaration whose wrappers could borrow their pointer if the
+/// linked wipe proves its contract. Never infer this from a name alone.
+/// In particular a declaration and a definition in separate units, a
+/// replaceable target, or an ambiguous symbol must not qualify (#74).
+fn wipe_job(prog: &Program, image: &Image, env: &CEnv) -> Option<(usize, LibraryJob)> {
+    const NAME: &str = "explicit_bzero";
+    if image.relocatable
+        || image.meta.weak_funcs.iter().any(|n| n == NAME)
+        || image.externals.values().any(|n| n == NAME)
+        || !library_code(image, env, NAME)
+    {
+        return None;
+    }
+    let mut symbols = image.symbols.iter().enumerate().filter(|(_, s)| s.name == NAME);
+    let (symbol, sym) = symbols.next()?;
+    let mut funcs = prog.funcs.iter().enumerate().filter(|(_, f)| &*f.name == NAME);
+    let (fid, f) = funcs.next()?;
+    let [d, n] = f.ty.params.as_slice() else { return None };
+    if symbols.next().is_some()
+        || !sym.global
+        || env.func_addr[fid] != Some(sym.addr)
+        || funcs.next().is_some()
+        || f.body.is_some()
+        || f.is_static
+        || !f.ty.proto
+        || f.ty.variadic
+        || f.ty.ret != VOID
+        || prog.pointee(*d) != Some(VOID)
+        || !matches!(
+            prog.ty(prog.unqual(*n)),
+            Type::Int {
+                size: 4,
+                signed: false,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    Some((
+        fid,
+        LibraryJob {
+            symbol: symbol as u32,
+            timing: true,
+        },
+    ))
+}
+
+/// A bounded timing result is separate from the functional proof.
+/// Require a complete proof for every alignment, with no open calls
+/// or assumptions, before using the wipe's memory effect.
+fn proved_wipe(r: &FuncReport) -> bool {
+    matches!(r.status, Status::Proved)
+        && r.library.is_some()
+        && r.given_align <= 1
+        && r.given.is_none()
+        && r.assumes.is_empty()
+        && r.modulo.is_empty()
+}
+
 /// Select the library symbols that results rest on, and those with a
 /// reference implementation and no source declaration. With `relied`
 /// still unknown, include declared routines that might be needed too.
@@ -13708,10 +13768,19 @@ fn priority_library_jobs(
     opts: &Options,
     selected: &[u32],
 ) -> Vec<LibraryJob> {
-    if opts.deadline.is_none() {
+    let mut jobs = if opts.deadline.is_some() {
+        library_jobs(prog, image, env, opts, None, &BTreeSet::new())
+    } else if opts.ct_spec.is_some()
+        && opts.modular
+        && !opts.ct.no_callees
+        && let Some((fid, job)) = wipe_job(prog, image, env)
+        && env.callers.callers.get(fid).is_some_and(|c| !c.is_empty())
+    {
+        // Its memory effect can inform the callers' timing checks.
+        vec![job]
+    } else {
         return Vec::new();
-    }
-    let mut jobs = library_jobs(prog, image, env, opts, None, &BTreeSet::new());
+    };
     if !opts.only.is_empty() {
         let code: HashMap<_, _> = image
             .symbols
@@ -15694,6 +15763,45 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         record_library(prog, &mut env, &library, outcomes);
         for o in &mut outs {
             settle_library(&mut o.report, &env);
+        }
+    }
+    // A call that only borrowed a local cannot expose it to later
+    // calls. Otherwise a getter returning a public context pointer
+    // could appear to point into that stack buffer (#74). Recheck
+    // affected marked callers before merging their callee requests.
+    if opts.ct_spec.is_some()
+        && opts.modular
+        && !opts.ct.no_callees
+        && let Some((fid, job)) = wipe_job(prog, image, &env)
+        && let Some(Some(o)) = early.get(&job)
+        && proved_wipe(&o.report)
+    {
+        let borrowed = crate::c::borrow::borrowed_params_with_wipe(prog, &env.replaceable, Some(fid));
+        let changed: HashSet<_> = (0..prog.funcs.len())
+            .filter(|&i| borrowed[i] != env.borrowed[i])
+            .map(|i| &*prog.funcs[i].name)
+            .collect();
+        env.borrowed = borrowed;
+        let again: Vec<_> = (0..outs.len() as u32)
+            .filter(|&i| {
+                let r = &outs[i as usize].report;
+                r.constant_time.is_some()
+                    && !matches!(r.status, Status::Mismatch(_))
+                    && r.modulo.iter().any(|(name, _)| changed.contains(name.as_str()))
+            })
+            .collect();
+        let results = run_jobs(&again, opts.jobs, |i| {
+            let fid = todo[i as usize];
+            if env.clones.contains_key(&fid) {
+                verify_clone(prog, image, &env, fid, opts)
+            } else {
+                verify_function(prog, image, &env, fid, opts)
+            }
+        });
+        for (i, o) in again.into_iter().zip(results) {
+            if !o.report.status.detail().contains("time limit") {
+                outs[i as usize] = o;
+            }
         }
     }
     let env = env;
