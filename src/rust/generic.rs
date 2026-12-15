@@ -379,6 +379,11 @@ fn next_field<'a>(list: &mut Option<Cursor<'a>>) -> Option<Cursor<'a>> {
     Some(ty)
 }
 
+fn poll_arguments<'a>(mut c: Cursor<'a>, names: &Names, module: &str) -> Option<Cursor<'a>> {
+    let path = methods::qualified(&mut c, names, module).ok()?;
+    (names.standard_item(&path) == Some("task::Poll") && c.eat("<")).then_some(c)
+}
+
 impl Actual<'_> {
     /// Generic arguments must agree with the linker on every element.
     /// A pointer's layout alone cannot supply its mutability.
@@ -408,8 +413,13 @@ impl Actual<'_> {
             scalar(ty, spelling)
         };
         let text = if tagged::pair(prog, ty) || tagged::tag_only(prog, ty) {
-            let mut payloads =
-                spelling.and_then(|mut c| (matches!(c.next().ok()?, "Option" | "Result") && c.eat("<")).then_some(c));
+            let mut payloads = spelling.and_then(|mut c| {
+                if prog.rust_polls.contains_key(&ty) {
+                    poll_arguments(c, names, module)
+                } else {
+                    (matches!(c.next().ok()?, "Option" | "Result") && c.eat("<")).then_some(c)
+                }
+            });
             let mut payload = |inner| {
                 let spelling = next_field(&mut payloads);
                 if inner == VOID {
@@ -422,9 +432,12 @@ impl Actual<'_> {
             // module named core, even in the presence of an identical path.
             if let Some(inner) = option::payload(prog, ty) {
                 format!("::core::option::Option<{}>", payload(inner)?)
-            } else {
-                let (ok, err) = prog.rust_results[&ty];
+            } else if let Some(&inner) = prog.rust_polls.get(&ty) {
+                format!("::core::task::poll::Poll<{}>", payload(inner)?)
+            } else if let Some(&(ok, err)) = prog.rust_results.get(&ty) {
                 format!("::core::result::Result<{},{}>", payload(ok)?, payload(err)?)
+            } else {
+                return Err("unsupported generic Rust variant".into());
             }
         } else if types::is_tuple(prog, ty) {
             if tagged::scalar_pair(prog, ty).is_none() && !tagged::copy_record(prog, ty) {
@@ -556,6 +569,14 @@ impl Inference<'_, '_> {
             let spelled = actual.spelling.and_then(|mut c| c.group("(").ok());
             return self.fields(formal.group("(")?, spelled, fields.iter().map(|f| f.ty));
         }
+        if let Some(&inner) = self.prog.rust_polls.get(&actual.ty)
+            && let Some(args) = poll_arguments(formal, self.root, &self.def.module)
+        {
+            let spelled = actual
+                .spelling
+                .and_then(|c| poll_arguments(c, self.caller, self.module));
+            return self.fields(args, spelled, [inner].into_iter());
+        }
         if matches!(formal.peek(), "Option" | "Result") && formal.t.get(1).is_some_and(|t| t.text == "<") {
             let name = formal.next()?;
             formal.expect("<")?;
@@ -643,6 +664,7 @@ impl<'a> Calls<'_, 'a> {
             && args.iter().any(|a| {
                 types::is_tuple(prog, a.ty)
                     || option::payload(prog, a.ty).is_some()
+                    || prog.rust_polls.contains_key(&a.ty)
                     || prog.rust_results.contains_key(&a.ty)
             })
         {

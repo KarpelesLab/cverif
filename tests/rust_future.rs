@@ -651,3 +651,40 @@ fn future_impl_bindings_follow_the_owner_and_module() {
         );
     }
 }
+
+#[test]
+fn rustc_generic_poll() {
+    check_mutations(
+        "rust_generic_poll",
+        include_str!("corpus/rust_generic_poll.rs"),
+        &[
+            ("if which { x }", "if which { y }"),
+            ("else { y }", "else { x }"),
+            ("n ^ 21", "n ^ 23"),
+            ("either(x, y, which)", "either(x, x, which)"),
+            ("(x, y, !which)", "(y, y, !which)"),
+            ("State::Ready(v) => v", "State::Ready(v) => other"),
+        ],
+    );
+}
+
+#[test]
+fn poll_generic_arguments_preserve_word_names_and_the_native_abi() {
+    let src = "use core::task::Poll as P;
+        fn pick<T>(x:T)->T { x }
+        #[no_mangle] fn f(x:P<usize>)->P<usize>{ pick(x) }
+        #[no_mangle] fn g(x:P<u32>)->P<u32>{ pick(x) }
+        #[no_mangle] fn h(x:P<()>)->P<()>{ pick(x) }";
+    let p = cverif::rust::parse_text("sample.rs", src).unwrap();
+    for ty in ["usize", "u32", "()"] {
+        let name = format!("sample::pick::<::core::task::poll::Poll<{ty}>>");
+        assert!(
+            p.funcs.iter().any(|f| *f.name == name && f.unsupported.is_none()),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        check(&src.replace("fn pick", "extern \"C\" fn pick")),
+        Status::Unsupported(_)
+    ));
+}

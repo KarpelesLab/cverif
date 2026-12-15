@@ -125,7 +125,7 @@ impl<'s> V0<'s> {
     }
 
     fn argument_type(&mut self) -> Option<String> {
-        if self.rest.starts_with("INtNtC") {
+        if self.rest.starts_with("INtNtC") || self.rest.starts_with("INtNtNtC") {
             // The external crate has its own root. A backreference into
             // the function's local namespace cannot stand for core.
             let mut external = Self::new(self.rest.strip_prefix('I')?);
@@ -139,7 +139,7 @@ impl<'s> V0<'s> {
                 }
             };
             let args = match path.as_str() {
-                "core::option::Option" => payload()?,
+                "core::option::Option" | "core::task::poll::Poll" => payload()?,
                 "core::result::Result" => format!("{},{}", payload()?, payload()?),
                 _ => return None,
             };
@@ -710,6 +710,7 @@ mod tests {
             ("RINtB2_6BuffertKj4_E", "&Buffer<u16,4usize>"),
             ("INtNtC4core6option6OptionjE", "::core::option::Option<usize>"),
             ("INtNtC4core6result6ResultmuE", "::core::result::Result<u32,()>"),
+            ("INtNtNtC4core4task4poll4PollmE", "::core::task::poll::Poll<u32>"),
         ] {
             let symbol = format!("_RINvC3app4pass{encoded}EB2_");
             assert_eq!(path(&symbol), Some(format!("app::pass::<{ty}>")), "{symbol}");
@@ -735,6 +736,8 @@ mod tests {
             "INtNtC4else6option6OptionmE",
             "INtNtC4core6option6OptionmjE",
             "INtNtC4core6result6ResultmE",
+            "INtNtNtC4core4task4fake4PollmE",
+            "INtNtNtC4core4task4poll4PollmmE",
         ] {
             let symbol = format!("_RINvC3app4pass{encoded}EB2_");
             assert_eq!(path(&symbol), None, "{symbol}");

@@ -583,8 +583,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   end can infer types and scalar const arguments from typed operands.
   For example, passing a `&Buffer<usize, 4>` to a parameter declared as
   `&Buffer<T, N>` determines both `T` and `N`. Inference also follows raw
-  pointers, tuple fields and the payloads of supported `Option<T>` and
-  `Result<T, E>` types. Shared and mutable slice arguments
+  pointers, tuple fields and the payloads of supported `Option<T>`,
+  `Poll<T>` and `Result<T, E>` types. Shared and mutable slice arguments
   can supply the element type in `&[T]` and `&mut [T]`. Generic bodies
   can use `len()` and `is_empty()` on these slices. Only fixed arrays
   supply a compile-time length. For example, use `fold::<u32, 4>(a)`
@@ -592,7 +592,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   the distinction between `usize` and `u32` for symbol lookup. Lifetime
   parameters do not affect the machine calling convention.
   A type argument can itself be a fixed array, native scalar tuple,
-  reference, raw pointer or a supported tagged `Option` or `Result`.
+  reference, raw pointer or a supported tagged `Option`, `Poll` or `Result`.
   For example, `pass::<[u8; 4]>(a, b, flag)` and `pass::<&mut [u8]>(a, b, flag)`
   have distinct Rust v0 symbols. Pass an explicit type argument when
   pointer or slice mutability is unavailable from the caller's signature.
