@@ -128,8 +128,8 @@ impl<'a> Functions<'a> {
             };
             if signature(prog, &mut f, &mut head, d.c_abi, &scoped, &d.module).is_err()
                 || !head.t.is_empty()
-                || f.ty.params.iter().any(|&t| !prog.is_integer(t))
-                || f.ty.ret != VOID && !prog.is_integer(f.ty.ret)
+                || f.ty.params.iter().any(|&t| !prog.is_arith(t))
+                || f.ty.ret != VOID && !prog.is_arith(f.ty.ret)
             {
                 self.signatures.push(d);
                 continue;
@@ -240,8 +240,8 @@ pub(super) fn evaluate<'a>(
     ty: TypeId,
     src: &mut Cursor<'a>,
 ) -> Result<Value> {
-    if !prog.is_integer(ty) && !matches!(ty, BOOL | VOID) {
-        return Err("expected integer constant".into());
+    if !prog.is_arith(ty) && ty != VOID {
+        return Err("expected a scalar Rust constant".into());
     }
     let mut parser = parser(prog, names, module, ty, vec![]);
     let value = parser.value(src, Some(ty))?;
@@ -293,7 +293,7 @@ impl<'a> Parser<'_, 'a> {
         let value = inner.value_block(body, 0)?;
         // A suffix or a called function can determine the operand's type
         // independently of the enclosing expression's result type.
-        let value = if value.ty == expr::INFER {
+        let value = if infer::untyped(value.ty) {
             inner.resolve(value, want.ok_or("inline Rust constant needs a type")?)?
         } else {
             value

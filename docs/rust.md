@@ -240,17 +240,17 @@ an import block stops at the first unsupported declaration.
 
 ## Compile-time evaluation
 
-Integer and boolean constants can call non-generic free `const fn` items
-in the same crate or a resolved Cargo library. Re-exported functions
-use the original crate's helpers and constants, even if the caller has
-items with the same names. Inherent functions without a receiver can
+Integer, boolean and floating-point constants can call non-generic free
+`const fn` items in the same crate or a resolved Cargo library.
+Re-exported functions use the original crate's helpers and constants,
+even if the caller has items with the same names. Inherent functions without a receiver can
 use the concrete owner's associated constants and call other functions
 through `Self`. For example, `Buffer::<8>::width()` can use the value of
 `N` from `impl<const N: usize> Buffer<N>`.
 
-The verifier evaluates the typed source, including forward calls, local variables, assignment, `if`, `while`, `loop`, early
-returns and recursion. For example, a constant can use a loop to compute
-a divisor before any code runs on the target.
+The verifier evaluates the typed source, including forward calls, local
+variables, assignment, `if`, `while`, `loop`, early returns and recursion.
+A loop can compute a divisor before any code runs on the target.
 
 ```rust
 const fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -271,7 +271,13 @@ use them. An inline `const { ... }` block can evaluate a scalar result
 or check an assertion. It has no access to surrounding runtime locals.
 Use a suffix or a type annotation when the result type is ambiguous.
 
-Ordinary constant arithmetic checks overflow even in a release build.
+For `f32` and `f64`, each arithmetic operation rounds to its own precision.
+Explicit bit conversions preserve signed zeros and NaN payloads.
+Arithmetic producing a NaN, casts between floating widths on a NaN, and
+`min` or `max` on two differently signed zeros stay unsupported because
+these operations need not produce a unique bit pattern.
+
+Ordinary constant integer arithmetic checks overflow even in a release build.
 Explicit wrapping and saturating operations keep their own semantics.
 Evaluation stops on a reached panic, unsupported operation, uninitialized
 read, or exhaustion of the step or nesting limit. A function depending on
@@ -282,8 +288,8 @@ still use the normal function body and the build's overflow setting.
 
 The verifier compares supported `static` and `static mut` initializers
 with the image. Each function sees the current value of a mutable static,
-which may have changed since initialization. Initializers can use integer
-constant expressions, floating literals, arrays of scalars, and references
+which may have changed since initialization. Initializers can use scalar
+constant expressions, arrays of scalars, and references
 to named scalars and arrays. A static slice can refer to an array in the
 same crate or a resolved Cargo dependency. Nonempty string and byte string
 literals can initialize borrowed strings, slices and byte arrays. An array

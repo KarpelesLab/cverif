@@ -8,20 +8,6 @@ fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, sr
     if prog.is_atomic(ty) {
         return atomic::initializer(prog, names, module, ty, src);
     }
-    if matches!(ty, FLOAT | DOUBLE) {
-        let negative = src.eat("-");
-        let value = expr::literal(src.loc(), src.next()?, &names.types)?;
-        let EK::Const(bits) = value.kind else {
-            return Err("expected floating literal".into());
-        };
-        let bits = match (ty, value.ty) {
-            (FLOAT, expr::INFER_FLOAT) => u64::from((f64::from_bits(bits) as f32).to_bits()),
-            (DOUBLE, expr::INFER_FLOAT) => bits,
-            _ if ty == value.ty => bits,
-            _ => return Err("incompatible Rust float initializer".into()),
-        };
-        return Ok(bits ^ (u64::from(negative) << (prog.bits(ty) - 1)));
-    }
     constant::evaluate(prog, names, module, ty, src).map(|v| v.bits)
 }
 

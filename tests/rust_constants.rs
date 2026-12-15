@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 8, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 10, |image| {
         let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
@@ -236,5 +236,67 @@ fn const_calls_respect_inherent_owners_and_generic_bindings() {
         src.replace("N + 1", "Self::width()"),
     ] {
         assert!(matches!(result(&change, 10), Status::Unsupported(_)));
+    }
+}
+
+#[test]
+fn floating_constants_round_and_cast_at_each_declared_width() {
+    for (expression, n) in [
+        ("(-3.75f64 as i8 + 9) as u32", 6),
+        ("(((-8i8 as f32) + 10.5) * 4.0) as u32", 10),
+        ("(f32::INFINITY as u8) as u32", 255),
+        ("f32::from_bits(0x7fc0_0042).to_bits() & 255", 66),
+        ("f32::from_bits(0x7fc0_0042) as u32", 0),
+        ("(1.0f32 / -0.0).is_sign_negative() as u32", 1),
+        ("(0.0f32 == -0.0) as u32", 1),
+        ("(f32::from_bits(0x7fc0_0000) != 3.0) as u32", 1),
+        ("(f32::from_bits(0x7fc0_0000) <= 0.0) as u32", 0),
+        ("(0.0f32).next_up().to_bits()", 1),
+        ("(3.0f32.copysign(-1.0)).abs() as u32", 3),
+        ("(3.0f32.max(4.0) + 0.5) as u32", 4),
+        ("(3.0f64.clamp(1.0,2.0)) as u32", 2),
+        ("((16777217.0f64 as f32) - 16777216.0) as u32", 0),
+    ] {
+        let src = format!("const VALUE:u32={expression}; #[no_mangle] fn f()->u32 {{ VALUE }}");
+        assert_eq!(result(&src, n), Status::Proved, "{expression}");
+        assert!(matches!(result(&src, n ^ 1), Status::Mismatch(_)), "{expression}");
+    }
+    for expression in [
+        "0.0f32/0.0",
+        "f32::INFINITY - f32::INFINITY",
+        "(-0.0f32).min(0.0)",
+        "f64::from_bits(0x7ff8_0000_0000_0012) as f32",
+        "3.0f32.clamp(3.0,1.0)",
+    ] {
+        let src = format!("const VALUE:f32={expression}; #[no_mangle] fn f()->u32 {{ VALUE.to_bits() }}");
+        assert!(matches!(result(&src, 0), Status::Unsupported(_)), "{expression}");
+    }
+}
+
+#[test]
+fn float_statics_keep_signed_zero_and_exact_nan_payloads() {
+    let src = r#"
+        const fn halve(v:f32)->f32 { v * 0.5 }
+        #[no_mangle] static DATA:[f32;3] = [-0.0,halve(9.0),f32::from_bits(0x7fc0_0011)];
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let bytes = [
+        (-0.0f32).to_le_bytes(),
+        4.5f32.to_le_bytes(),
+        0x7fc0_0011u32.to_le_bytes(),
+    ]
+    .concat();
+    for changed in [None, Some(3), Some(6), Some(8)] {
+        let mut image = bytes.clone();
+        if let Some(i) = changed {
+            image[i] ^= 0x80;
+        }
+        let image = Image::from_raw(&image, 0x1000, "00001000 D DATA\n").unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+        assert_eq!(r.data_issues.is_empty(), changed.is_none(), "{:?}", r.data_issues);
+        if changed.is_none() {
+            assert_eq!(r.data_checked, 1);
+        }
     }
 }

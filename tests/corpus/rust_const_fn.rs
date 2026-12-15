@@ -130,3 +130,27 @@ pub extern "C" fn associated() -> usize {
     const ROOT: usize = model::Packet::words(5);
     ROOT + model::Packet::SIZE
 }
+
+const fn scale(x: f32, n: i32) -> f32 {
+    x * (n as f32) - 0.5
+}
+
+const SCALED: f32 = scale(-1.5, -4);
+const PRECISION: f32 = (16777217u32 as f32 + 1.0) - 16777216.0;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn constant_float(x: u32) -> u32 {
+    x ^ (SCALED + PRECISION).to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn constant_double() -> u32 {
+    const NEG: f64 = -0.0;
+    const LIMIT: f64 = SCALED as f64 / 2.0;
+    const COUNT: u32 = if NEG == 0.0 && NEG.is_sign_negative() {
+        (LIMIT * 12.0) as u32
+    } else {
+        1
+    };
+    COUNT
+}

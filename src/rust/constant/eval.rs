@@ -2,6 +2,7 @@
 //! constant cannot reach a panicking operation. Truncate or sign-extend at
 //! each operand's own width, including when widening a signed value.
 use super::*;
+use crate::fp::{self, Fmt, FpOp};
 
 fn narrow(p: &Program, ty: TypeId, n: u64) -> u64 {
     let shift = 64 - p.bits(ty);
@@ -148,12 +149,13 @@ impl EvalContext<'_> {
         let d = depth + 1;
         let p = self.prog;
         p.types.get(e.ty as usize).ok_or(Invalid)?;
-        if !p.is_integer(e.ty) && !(e.ty == VOID && f.control.is_some()) {
+        if !p.is_integer(e.ty) && !(f.control.is_some() && (e.ty == VOID || p.is_float(e.ty))) {
             return Err(Invalid);
         }
         let n = match &e.kind {
             EK::Const(n) => *n,
-            EK::Cast(x) => self.expr(f, x, d)?,
+            EK::Cast(x) => cast(p, x.ty, e.ty, self.expr(f, x, d)?)?,
+            EK::Neg(x) if p.is_float(x.ty) => self.expr(f, x, d)? ^ Fmt::of(p.bits(x.ty)).sign_bit(),
             EK::Neg(x) => self.expr(f, x, d)?.wrapping_neg(),
             EK::LogNot(x) => (self.expr(f, x, d)? == 0) as u64,
             EK::BitNot(x) => !self.expr(f, x, d)?,
@@ -248,8 +250,50 @@ impl EvalContext<'_> {
     }
 }
 
+fn cast(p: &Program, from: TypeId, to: TypeId, value: u64) -> Eval<u64> {
+    if to == VOID || from == to {
+        return Ok(value);
+    }
+    let (a, b) = (p.bits(from), p.bits(to));
+    let op = match (p.is_float(from), p.is_float(to)) {
+        (false, false) => return Ok(value),
+        (true, false) if p.is_signed(to) => FpOp::FToS,
+        (true, false) => FpOp::FToU,
+        (false, true) if p.is_signed(from) => FpOp::SToF,
+        (false, true) => FpOp::UToF,
+        (true, true) if Fmt::of(a).is_nan(value) => return Err(Invalid),
+        (true, true) if a < b => FpOp::Ext,
+        (true, true) => FpOp::Trunc,
+    };
+    Ok(fp::apply(op, b, a, value, 0))
+}
+
+// Arithmetic and cross-width conversions can choose different NaN
+// encodings in Rust const evaluation. Only bit-preserving operations
+// can supply an exact NaN payload to downstream expressions.
+fn float_binary(w: u8, op: BinOp, x: u64, y: u64) -> Option<u64> {
+    use BinOp::*;
+    use std::cmp::Ordering::{Equal, Less};
+    let fmt = Fmt::of(w);
+    let result = match op {
+        Add => fp::apply(FpOp::Add, w, w, x, y),
+        Sub => fp::apply(FpOp::Add, w, w, x, y ^ fmt.sign_bit()),
+        Mul => fp::apply(FpOp::Mul, w, w, x, y),
+        Div => fp::apply(FpOp::Div, w, w, x, y),
+        Eq => return Some((fp::compare(fmt, x, y) == Some(Equal)) as u64),
+        Ne => return Some((fp::compare(fmt, x, y) != Some(Equal)) as u64),
+        Lt => return Some((fp::compare(fmt, x, y) == Some(Less)) as u64),
+        Le => return Some(matches!(fp::compare(fmt, x, y), Some(Less | Equal)) as u64),
+        _ => return None,
+    };
+    (!fmt.is_nan(result)).then_some(result)
+}
+
 fn binary(p: &Program, ty: TypeId, op: BinOp, x: u64, y: u64) -> Option<u64> {
     use BinOp::*;
+    if p.is_float(ty) {
+        return float_binary(p.bits(ty), op, x, y);
+    }
     let (sx, sy) = (x as i64, y as i64);
     let signed = p.is_signed(ty);
     let w = p.bits(ty);
@@ -291,13 +335,15 @@ fn builtin(p: &Program, name: &str, args: &[Expr], values: &[u64]) -> Eval<u64> 
     let mut tm = crate::term::Terms::new();
     let mut terms = Vec::new();
     for (arg, &value) in args.iter().zip(values) {
-        if !p.is_integer(arg.ty) {
+        if !p.is_arith(arg.ty) {
             return Err(Invalid);
         }
         terms.push((tm.konst(p.bits(arg.ty), value), p.is_signed(arg.ty)));
     }
     let &(x, _) = terms.first().ok_or(Invalid)?;
     let result = match name {
+        "fabs" | "fabsf" => fp::fabs(&mut tm, x),
+        "copysign" | "copysignf" => fp::copysign(&mut tm, x, terms.get(1).ok_or(Invalid)?.0),
         "popcount" | "popcountll" => tm.popcount(x),
         "bswap16" | "bswap32" | "bswap64" => tm.bswap(x),
         n if n.starts_with("rotateleft") || n.starts_with("rotateright") => {
@@ -317,6 +363,14 @@ fn builtin(p: &Program, name: &str, args: &[Expr], values: &[u64]) -> Eval<u64> 
                 }
                 v
             } else {
+                if matches!(method, "float.min" | "float.max" | "float.signum") {
+                    let fmt = Fmt::of(tm.width(x));
+                    if values.iter().any(|&v| fmt.is_nan(v))
+                        || matches!(values, [a, b] if a != b && fp::compare(fmt, *a, *b) == Some(std::cmp::Ordering::Equal))
+                    {
+                        return Err(Invalid);
+                    }
+                }
                 if method.starts_with("char.") || method.starts_with("wrapped.") && values.get(1) == Some(&0) {
                     return Err(Invalid);
                 }
