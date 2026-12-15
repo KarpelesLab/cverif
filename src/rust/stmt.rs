@@ -302,6 +302,20 @@ impl<'a> Parser<'_, 'a> {
         self.return_to_caller(loc, value)
     }
 
+    pub(super) fn let_else(&mut self, c: &mut Cursor<'a>, test: Expr, bindings: Vec<u32>, depth: usize) -> Result<SK> {
+        c.expect("else")?;
+        let failure = self.block(c.group("{")?, false, depth + 1)?;
+        c.expect(";")?;
+        // The pattern names are invisible in the else block. Reaching
+        // the next statement requires successful initialization.
+        if !block_expr::jumps(&failure) {
+            return Err("expected a diverging Rust let-else block".into());
+        }
+        self.scope.extend(bindings);
+        let missing = Self::boolean(test.loc, EK::LogNot(Box::new(test)));
+        Ok(SK::If(missing, Box::new(failure), None))
+    }
+
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         c.skip_lints()?;
         if c.eat(";") {
@@ -333,17 +347,11 @@ impl<'a> Parser<'_, 'a> {
                 || self.variant_path(&mut scan).is_some())
         {
             let (test, binding) = self.condition(c, 0)?;
-            c.expect("else")?;
-            let failure = self.block(c.group("{")?, false, depth + 1)?;
-            c.expect(";")?;
-            // The pattern binding is invisible in the else block.
-            self.scope.extend(binding);
-            let missing = Self::boolean(test.loc, EK::LogNot(Box::new(test)));
-            return Ok(SK::If(missing, Box::new(failure), None));
+            return self.let_else(c, test, binding, depth);
         }
         if c.eat("let") {
             if destructure::starts(*c) {
-                return self.destructure(c);
+                return self.destructure(c, depth);
             }
             c.eat("mut");
             let name = c.binding_name()?;

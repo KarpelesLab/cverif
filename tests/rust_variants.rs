@@ -896,3 +896,76 @@ fn tuple_patterns_need_complete_compatible_fields() {
         assert!(matches!(report(&bad, code).status, Status::Unsupported(_)), "{bad}");
     }
 }
+
+#[test]
+fn rustc_tuple_conditions() {
+    rust_source::check_fixture_with("rust_tuple_conditions", 14, |image| {
+        check_enum_mutations(
+            image,
+            include_str!("corpus/rust_tuple_conditions.rs"),
+            &[
+                ("tuple_branch", "x ^= 11", "x ^= 10"),
+                ("tuple_branch", "8 | 17", "8 | 16"),
+                ("tuple_branch", "(x, { x ^= 11; x }, code)", "({ x ^= 11; x }, x, code)"),
+                ("tuple_early", "*x ^= 3", "*x ^= 2"),
+                ("tuple_early", "return *x ^ 7", "return *x ^ 6"),
+                ("tuple_early", "*x ^= y", "*x ^= 0"),
+                ("tuple_shadow", "return x ^ 13", "return y ^ 13"),
+                ("tuple_shadow", "x ^ 129", "x ^ 128"),
+                ("tuple_nested_let", "1..=LIMIT", "1..LIMIT"),
+                ("tuple_nested_let", "n ^ code", "n ^ 0"),
+                ("tuple_message", "Message::Flag(true)", "Message::Flag(false)"),
+                ("tuple_implicit", "*n ^= 17", "*n ^= 16"),
+                ("tuple_ref", "n @ 1..=4", "n @ 1..=3"),
+                ("tuple_ref_copy", "*n ^= 22", "*n ^= 23"),
+                ("tuple_ref_pattern", "&(11, y)", "&(12, y)"),
+                ("tuple_typed", "(tag, 123)", "(tag, 122)"),
+                ("tuple_iteration", "i != x", "i == x"),
+                ("tuple_while", "n @ 1..=3", "n @ 1..=2"),
+                ("tuple_overflow", "(sum, false)", "(sum, true)"),
+                ("tuple_single", "n @ 1..=7,", "n @ 1..=8,"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn tuple_condition_scope_and_type_errors_are_rejected() {
+    let code = &[0, 0x20, 0x70, 0x47];
+    for body in [
+        "if let (0, n) = (x,y) { 0 } else { n }",
+        "if let (0, n) = (x,y) {} n",
+        "let (0, n) = (x,y) else { return n }; 0",
+        "let (0, n) = (x,y) else {}; 0",
+        "let (0, n) = (x,y) else { if y == 0 { return 0; } }; 0",
+        "let (0, n) = x else { return 0 }; 0",
+        "let (0, n, _) = (x,y) else { return 0 }; 0",
+        "if let (0, n) = x { 0 } else { 0 }",
+        "if let (0) = (x,) { 0 } else { 0 }",
+        "if let (0, n, n) = (x,y,x) { 0 } else { 0 }",
+        "if let (false, n) = (x,y) { 0 } else { 0 }",
+        "if let &(0, n) = (x,y) { 0 } else { 0 }",
+        "let p = (x,y); if let (0, ref n) = &p { 0 } else { 0 }",
+        "if let (0, ref n) = (1u8, 2u8) { 0 } else { 0 }",
+    ] {
+        let src = format!("#[no_mangle] pub fn f(x:u8,y:u8)->u8 {{ {body} }}");
+        let status = report(&src, code).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{body}: {status:?}");
+    }
+}
+
+#[test]
+fn failed_tuple_test_does_not_skip_or_repeat_the_initializer() {
+    let src = "#[no_mangle] pub fn f(mut x:u32)->u32 {
+        let (0, n) = (x, { x ^= 1; x }) else { return x ^ 1 };
+        n ^ 1
+    }";
+    let code = &[0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    for wrong in ["return x", "return x ^ 2"] {
+        assert!(matches!(
+            report(&src.replace("return x ^ 1", wrong), code).status,
+            Status::Mismatch(_)
+        ));
+    }
+}

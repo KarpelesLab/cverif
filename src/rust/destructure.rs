@@ -1,4 +1,4 @@
-//! Irrefutable patterns in let declarations. Parse the initializer in
+//! Patterns in let declarations. Parse the initializer in
 //! the enclosing scope and project fields from a single saved operand.
 
 use super::expr::expr;
@@ -22,7 +22,7 @@ pub(super) fn starts(mut c: Cursor<'_>) -> bool {
 
 /// Keep nested field lists intact. Neither a comma inside a pattern
 /// nor a field rename separates the outer pattern from its initializer.
-fn take_pattern<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<Cursor<'a>> {
+pub(super) fn take_pattern<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<Cursor<'a>> {
     let mut pattern = *c;
     while !matches!(c.peek(), "" | "," | "=") && !(outer && c.peek() == ":") {
         if matches!(c.peek(), "(" | "[" | "{") {
@@ -292,7 +292,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
-    pub(super) fn destructure(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
+    pub(super) fn destructure(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
         let pat = take_pattern(c, true)?;
         let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
         c.expect("=")?;
@@ -303,6 +303,13 @@ impl<'a> Parser<'_, 'a> {
         let mut source = *c;
         let value = self.value(c, if unit { Some(VOID) } else { ty })?;
         source.t = &source.t[..source.t.len() - c.t.len()];
+        // An else inside the initializer (e.g. an if expression)
+        // has already been consumed. Only the trailing else belongs
+        // to the pattern. Keep the single evaluated initializer.
+        if c.peek() == "else" {
+            let (test, bindings) = self.tuple_condition(pat, value, source)?;
+            return self.let_else(c, test, bindings, depth);
+        }
         c.expect(";")?;
         if unit {
             return Ok(SK::Expr(value));

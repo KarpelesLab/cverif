@@ -72,7 +72,7 @@ fn needs_control(stmt: &Stmt) -> bool {
     }
 }
 
-fn jumps(stmt: &Stmt) -> bool {
+pub(super) fn jumps(stmt: &Stmt) -> bool {
     match &stmt.kind {
         SK::Return(_) | SK::Break | SK::Continue | SK::Goto(_) => true,
         SK::Expr(value) => value.ty == expr::NEVER,

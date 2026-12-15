@@ -621,6 +621,18 @@ impl<'a> Parser<'_, 'a> {
             return Ok((self.resolve(cond, BOOL)?, vec![]));
         }
         let mut scan = *c;
+        if scan.eat("&") {
+            scan.eat("mut");
+        }
+        if scan.peek() == "(" {
+            let pattern = destructure::take_pattern(c, true)?;
+            c.expect("=")?;
+            let mut source = *c;
+            let value = self.value_at(c, None, depth + 1)?;
+            source.t = &source.t[..source.t.len() - c.t.len()];
+            return self.tuple_condition(pattern, value, source);
+        }
+        let mut scan = *c;
         if let Some((variant, deref)) = self.variant_path(&mut scan) {
             *c = scan;
             return self.variant_condition(c, &variant, deref, depth);

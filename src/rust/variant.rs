@@ -755,8 +755,18 @@ impl<'a> Parser<'_, 'a> {
         if style.is_empty() {
             return Ok(());
         }
-        let parts = destructure::fields(src.group(style)?)?;
+        let list = src.group(style)?;
+        let parts = destructure::fields(list)?;
         let rest = parts.iter().filter(|part| destructure::rest(part)).count();
+        // (x) is a grouped pattern for the whole value. Only (x,)
+        // projects a single tuple element.
+        if matches!(shape, Constructor::Tuple(_))
+            && parts.len() == 1
+            && rest == 0
+            && list.t.last().is_some_and(|t| t.text != ",")
+        {
+            return Err("expected a comma in a single-element Rust tuple pattern".into());
+        }
         let used = parts.len() - rest;
         if rest > 1 || used > fields.len() || rest == 0 && used != fields.len() {
             return Err("incomplete Rust aggregate pattern".into());
@@ -981,6 +991,45 @@ impl<'a> Parser<'_, 'a> {
         let mut source = *src;
         let value = self.parse_expr(src, 1, depth + 1)?;
         source.t = &source.t[..source.t.len() - src.t.len()];
+        self.aggregate_condition(shape, deref, pattern, value, source)
+    }
+
+    pub(super) fn tuple_condition(
+        &mut self,
+        mut pat: Cursor<'a>,
+        value: Expr,
+        source: Cursor<'a>,
+    ) -> Result<(Expr, Vec<u32>)> {
+        let deref = pat.eat("&");
+        if deref {
+            pat.eat("mut");
+        }
+        let ty = if memory::is_ref(self.prog, value.ty) {
+            self.prog.pointee(value.ty).unwrap()
+        } else {
+            value.ty
+        };
+        if !types::is_tuple(self.prog, ty) {
+            return Err("expected a tuple in a Rust let pattern".into());
+        }
+        check_tuple(self.prog, &self.names, ty, &mut 96, 0)?;
+        let shape = Constructor::Tuple(ty);
+        let pattern = self.aggregate_pattern(shape, &mut pat)?;
+        pat.done()?;
+        if pattern.bindings.iter().any(|b| b.explicit) {
+            self.check_tuple_temporary(&value)?;
+        }
+        self.aggregate_condition(shape, deref, pattern, value, source)
+    }
+
+    fn aggregate_condition(
+        &mut self,
+        shape: Constructor<'_>,
+        deref: bool,
+        pattern: Pattern<'a>,
+        value: Expr,
+        source: Cursor<'a>,
+    ) -> Result<(Expr, Vec<u32>)> {
         let (save, read) = self.aggregate_scrutinee(value, source)?;
         let Arm { mut test, init, scope } = self.test_fields(&read, shape, deref, pattern)?;
         if let Some(init) = init {

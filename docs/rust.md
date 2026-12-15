@@ -1247,9 +1247,13 @@ requirements.
   value or by reference. With a known layout, `ref` and `ref mut`
   bind the original place, including an indexed place. The initializer
   runs once before any binding shadows a name.
-- A `match` or `matches!` expression can inspect tuples of scalars,
-  nested tuples and data enums with known representations. For example,
-  `match (flag, n) { (true, 0..=7) => n, _ => 8 }` checks both fields.
+- Tuple patterns work in `match`, `matches!`, `if let`, `while let`
+  and `let … else`. Fields can be scalars, nested tuples and data enums
+  with known representations. For example,
+  `let (sum, false) = x.overflowing_add(y) else { return 0 };`
+  binds `sum` only if the addition succeeds without overflow. The
+  failure block sees the previous bindings and must leave the current
+  control path, for example with `return`, `break` or `continue`.
   The same scalar patterns work in tuple variants. A single `..` can
   skip fields at any position in a tuple or tuple variant. Tuple
   expressions evaluate their elements once in order. When matching
