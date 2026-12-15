@@ -152,9 +152,11 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
     let library = r#"
         pub fn step(x:u32)->u32 {x.wrapping_add(3)}
         mod macros {
-            #[macro_export] macro_rules! inc { ($v:expr) => { $crate::step($v) }; }
+            #[macro_export] macro_rules! inner { ($v:expr) => { $crate::step($v) }; }
+            #[macro_export] macro_rules! apply { ($v:expr) => { $crate::inner!($v) }; }
             macro_rules! hidden {($v:expr)=>{$v}}
         }
+        pub use crate::apply as inc;
         #[macro_export] macro_rules! extra { ($v:expr)=>{$v.wrapping_add(1)}; }
     "#;
     std::fs::write(&new, library).unwrap();
@@ -171,6 +173,19 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
     let selective = "#[macro_use(add)] extern crate helpers as h;";
     assert_eq!(check(import, "add!(x)").unwrap(), Status::Proved);
     assert_eq!(check(selective, "add!(x)").unwrap(), Status::Proved);
+    for (prefix, expression) in [
+        ("", "helpers::add!(x)"),
+        ("macro_rules! inner { ($x:expr)=>{$x} }", "helpers::add!(x)"),
+        ("use helpers::add as apply;", "apply!(x)"),
+        ("use helpers as lib;", "lib::add!(x)"),
+        ("extern crate helpers as lib;", "lib::add!(x)"),
+    ] {
+        assert_eq!(
+            check(prefix, expression).unwrap(),
+            Status::Proved,
+            "{prefix} {expression}"
+        );
+    }
     assert_eq!(
         check(import, "extra!(add!(x.wrapping_sub(1)))").unwrap(),
         Status::Proved
@@ -180,6 +195,9 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
         (import, "hidden!(x)"),
         (import, "inc!(x)"),
         ("", "add!(x)"),
+        ("", "helpers::inner!(x)"),
+        ("", "math::inc!(x)"),
+        ("macro_rules! add { ($x:expr)=>{$x} }", "unknown::add!(x)"),
     ] {
         assert!(
             matches!(check(prefix, expression), Ok(Status::Unsupported(_))),
@@ -196,10 +214,13 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
         .is_err()
     );
     assert!(check(&format!("{import} unknown_item!();"), "add!(x)").is_err());
+    let generated = "macro_rules! alias { () => { use other as helpers; } } alias!();";
+    assert!(check(generated, "helpers::add!(x)").is_err());
     let shadow = format!("{import} macro_rules! add {{ ($v:expr)=>{{$v}} }}");
     assert!(matches!(check(&shadow, "add!(x)"), Ok(Status::Mismatch(_))));
     std::fs::write(&new, library.replace("wrapping_add(3)", "wrapping_add(4)")).unwrap();
     assert!(matches!(check(import, "add!(x)"), Ok(Status::Mismatch(_))));
+    assert!(matches!(check("", "helpers::add!(x)"), Ok(Status::Mismatch(_))));
 }
 
 #[test]
@@ -463,6 +484,13 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         #[unsafe(no_mangle)]
         pub extern "C" fn answer(x:Number)->Number { inc(x).wrapping_add(my_math::BASE) }
 
+        mod named {
+            my_math::other_function!(item_by_path);
+            use my_math::public::adjust as changed;
+            #[unsafe(no_mangle)]
+            pub extern "C" fn via_import(x:u32)->u32 { changed!(x).wrapping_add(8) }
+        }
+
         mod nested {
             use my_math::prelude::*;
             #[unsafe(no_mangle)]
@@ -481,6 +509,14 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         #[cfg(feature="fast")]
         #[macro_export]
         macro_rules! tweak { ($x:expr) => { $crate::add($x) ^ 7u32 }; }
+        pub mod public { pub use crate::tweak as adjust; }
+        #[macro_export]
+        macro_rules! other_function {
+            ($name:ident) => {
+                #[unsafe(no_mangle)]
+                pub extern "C" fn $name(x:u32)->u32 { $crate::tweak!(x).wrapping_add(13) }
+            };
+        }
         #[macro_export]
         macro_rules! make_function {
             ($name:ident) => {
@@ -552,7 +588,16 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            ["answer", "via_glob", "via_macro", "item_macro"].iter().all(|name| text
+            [
+                "answer",
+                "via_glob",
+                "via_macro",
+                "item_macro",
+                "via_import",
+                "item_by_path"
+            ]
+            .iter()
+            .all(|name| text
                 .lines()
                 .any(|l| l.starts_with(verdict) && l.split_whitespace().nth(1) == Some(name)))
                 && text.contains("Cargo consumer dependency my_math"),

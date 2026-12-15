@@ -184,13 +184,20 @@ resolved Cargo dependency as described above.
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. `#[macro_use] mod helpers;`
 makes macros from a local module visible to subsequent items in its parent.
-This also works for inline modules. With Cargo dependency information,
-a crate root can start with `#[macro_use] extern crate helpers;` or a
-selection such as `#[macro_use(add)] extern crate helpers;`. Item and
-expression macros come from the selected library's `#[macro_export]` declarations
-and public re-exports. A `$crate` path uses the defining library even
-when an intermediate crate renamed the macro. Competing imports and
-external macros needed to discover source modules remain unsupported.
+This also works for inline modules. A `#[macro_export]` definition is
+available at the crate root, including when defined in a child file.
+Item and expression calls can use a path such as `crate::add!(x)` or a
+module-level import such as `use crate::add as inc;`. A textual definition
+in scope takes precedence for an unqualified call.
+
+With Cargo dependency information, `helpers::add!(x)` and
+`use helpers::add as inc;` can use exported macros and public re-exports.
+A crate root can also start with `#[macro_use] extern crate helpers;` or a
+selection such as `#[macro_use(add)] extern crate helpers;`. A `$crate`
+path inside an expansion resolves functions and nested macro calls in
+the defining library, even when an intermediate crate renamed the macro.
+Macro imports through globs, competing imports, and external macros
+needed to discover source modules remain unsupported.
 
 Expansion handles item and expression invocations, common captures and
 nested repetitions. An expression capture can include explicit type

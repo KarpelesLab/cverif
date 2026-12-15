@@ -236,16 +236,35 @@ impl Names {
         exports: &Exports,
         macros: &mut crate::rust::macros::Exports,
     ) -> Result<()> {
-        for name in exports.modules.get("").into_iter().flatten() {
-            if !self.is_imported(name) {
-                continue;
+        'modules: for (module, items) in &exports.modules {
+            // A pub use inside a private module is callable externally
+            // only through a public re-export elsewhere.
+            let mut path = module.as_str();
+            while !path.is_empty() {
+                let (parent, name) = path.rsplit_once("::").unwrap_or(("", path));
+                if !exports.modules.get(parent).is_some_and(|m| m.contains(name)) {
+                    continue 'modules;
+                }
+                path = parent;
             }
-            let Ok(path) = self.resolve("", name) else { continue };
-            if let Ok(Some((lib, item))) = self.dependency_item(&path)
-                && let Some(body) = lib.macros.get(&item)
-                && macros.insert(name.clone(), body.clone()).is_some()
-            {
-                return Err(format!("ambiguous Rust macro re-export '{name}'"));
+            for item in items {
+                let name = join(module, item);
+                if !self.is_imported(&name) {
+                    continue;
+                }
+                let Ok(path) = self.resolve("", &join("crate", &name)) else {
+                    continue;
+                };
+                let body = match self.dependency_item(&path) {
+                    Ok(Some((lib, item))) => lib.macros.get(&item),
+                    Ok(None) => macros.get(&path),
+                    Err(_) => continue,
+                };
+                if let Some(body) = body.cloned()
+                    && macros.insert(name.clone(), body).is_some()
+                {
+                    return Err(format!("ambiguous Rust macro re-export '{name}'"));
+                }
             }
         }
         Ok(())

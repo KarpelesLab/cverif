@@ -41,7 +41,7 @@ impl<'s> Expander<'_, 's> {
         let token = |text| Token {
             text,
             line,
-            fragment: 0,
+            fragment: None,
             local: None,
         };
         let marker = if name.starts_with("debug_") {

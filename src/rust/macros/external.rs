@@ -5,7 +5,12 @@ use super::*;
 
 impl<'s> Expander<'_, 's> {
     pub(super) fn export(&mut self, name: &str, mut group: Tokens<'_, 's>, index: usize) -> Result<()> {
-        if group.t.iter().any(|t| t.fragment != 0 || t.local.is_some()) {
+        // A module left out of the index by an unresolved cfg must
+        // never contribute a macro to a dependent crate.
+        if !self.sources.paths.local.contains_key(name) {
+            return Err(format!("unresolved Rust macro export '{name}'"));
+        }
+        if group.t.iter().any(|t| t.fragment.is_some() || t.local.is_some()) {
             return Err("generated exported Rust macro requires foreign hygiene".into());
         }
         let mut body = Vec::new();
@@ -70,7 +75,7 @@ impl<'s> Expander<'_, 's> {
             return Err(format!("unknown macro in Rust dependency '{name}'"));
         }
         for (name, body) in &lib.macros {
-            if selected.is_some_and(|names| !names.contains(&name.as_str())) {
+            if name.contains("::") || selected.is_some_and(|names| !names.contains(&name.as_str())) {
                 continue;
             }
             if name == "cfg" || builtin::standard(name) || self.defs.iter().any(|d| d.name == name) {
@@ -80,15 +85,7 @@ impl<'s> Expander<'_, 's> {
                 .remaining
                 .checked_sub(body.len())
                 .ok_or("Rust macro import limit")?;
-            let body = body
-                .iter()
-                .map(|text| Token {
-                    text,
-                    line: 0,
-                    fragment: 0,
-                    local: None,
-                })
-                .collect();
+            let body = tokens(body);
             self.defs.push(Definition {
                 name,
                 body,
@@ -97,4 +94,15 @@ impl<'s> Expander<'_, 's> {
         }
         Ok(())
     }
+}
+
+pub(super) fn tokens(body: &[String]) -> Arc<[Token<'_>]> {
+    body.iter()
+        .map(|text| Token {
+            text,
+            line: 0,
+            fragment: None,
+            local: None,
+        })
+        .collect()
 }

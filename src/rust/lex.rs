@@ -1,13 +1,21 @@
 //! Rust tokens, retaining the spelling and source line. Even in items we cannot
 //! verify, braces in comments and literals must never delimit a function body.
 
+/// An opaque fragment can be passed through token trees. A forwarded
+/// meta item can match another meta capture, even with competing arms.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fragment {
+    pub len: u32,
+    pub meta: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Token<'a> {
     pub text: &'a str,
     pub line: u32,
     /// Length in tokens of an opaque macro fragment starting here. Other
     /// macro arms may consume the whole fragment, never its first literal.
-    pub fragment: usize,
+    pub fragment: Option<Fragment>,
     /// Identifiers introduced by separate macro invocations must never
     /// accidentally capture a local with the same spelling.
     pub local: Option<std::sync::Arc<str>>,
@@ -179,7 +187,7 @@ pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
         let (text, rest) = src.split_at(len.map_err(|why| format!("line {line}: {why}"))?);
         if keep {
             out.push(Token {
-                fragment: 0,
+                fragment: None,
                 local: None,
                 text,
                 line: line.try_into().map_err(|_| "too many lines")?,

@@ -33,10 +33,10 @@ impl Source {
 }
 
 fn texts<'s>(sources: &'s [Source], libraries: Option<&'s super::Libraries>) -> macros::Sources<'s> {
-    macros::Sources {
-        files: sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect(),
+    macros::Sources::new(
+        sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect(),
         libraries,
-    }
+    )
 }
 
 /// The loader orders parents before children. Keep inherited definitions
@@ -45,14 +45,21 @@ pub(super) fn tokens<'s>(
     sources: &'s [Source],
     opts: &Options,
     libraries: &'s super::Libraries,
-) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports)> {
-    let files = texts(sources, Some(libraries));
+) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports, macros::Calls)> {
+    let mut files = texts(sources, Some(libraries));
+    let raw = sources
+        .iter()
+        .map(|source| cfg::select(lex::lex(&source.text)?, opts))
+        .collect::<Result<Vec<_>>>()?;
+    files.index(sources, &raw, opts)?;
+    let mut calls = macros::Calls::default();
     let mut exports = macros::Exports::new();
     let mut scopes = HashMap::new();
     let mut tokens = Vec::with_capacity(sources.len());
-    for source in sources {
+    for (source, selected) in sources.iter().zip(raw) {
         let inherited = scopes.remove(&source.module).unwrap_or_default();
-        let expansion = source.expand(opts, inherited, &files)?;
+        let expansion = macros::expand(selected, opts, &source.module, inherited, &files)?;
+        calls.extend(expansion.calls);
         if let Some(module) = expansion.missing {
             return Err(format!("external macro module '{module}' needs a source file"));
         }
@@ -64,7 +71,7 @@ pub(super) fn tokens<'s>(
         tokens.push(expansion.tokens);
         scopes.extend(expansion.children);
     }
-    Ok((tokens, exports))
+    Ok((tokens, exports, calls))
 }
 
 pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<Vec<Source>>>>;

@@ -3,6 +3,7 @@
 //! change the meaning of a valid invocation.
 
 use super::{Result, Token, Tokens, opening};
+use crate::rust::lex::Fragment;
 use std::collections::HashMap;
 
 type Bindings<'s> = HashMap<&'s str, Value<'s>>;
@@ -202,7 +203,7 @@ fn matches<'s>(
             if vars.insert(name, Value::One(value)).is_some() {
                 return Err("duplicate macro capture".into());
             }
-        } else if input.t.first().is_some_and(|t| t.fragment != 0) {
+        } else if input.t.first().is_some_and(|t| t.fragment.is_some()) {
             return Ok(false);
         } else if opening(token) {
             if input.peek() != token {
@@ -223,8 +224,11 @@ fn matches<'s>(
 }
 
 fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
-    if let Some(n) = input.t.first().map(|t| t.fragment).filter(|&n| n > 0) {
-        input.t = input.t.get(n..).ok_or("split Rust macro fragment")?;
+    if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
+        input.t = input
+            .t
+            .get(fragment.len as usize..)
+            .ok_or("split Rust macro fragment")?;
     } else if opening(input.peek()) {
         input.group(input.peek())?;
     } else {
@@ -267,8 +271,10 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
         return Ok(None);
     }
     let first = input.peek();
-    if before[0].fragment != 0 && !matches!(kind, "expr" | "expr_2021" | "tt") {
-        if !last {
+    if let Some(fragment) = before[0].fragment
+        && !matches!(kind, "expr" | "expr_2021" | "tt")
+    {
+        if !last && !(kind == "meta" && fragment.meta) {
             return Err("opaque Rust macro fragment".into());
         }
         tree(input)?;
@@ -299,14 +305,13 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
         "block" => return Ok(None),
         "meta" => {
             // A meta item is a path with optional delimited arguments
-            // or a name-value pair. Keep the fragment opaque if a second
-            // macro receives it. Do not choose between competing arms
-            // without parsing the full attribute expression grammar.
-            if !last {
-                return Err("ambiguous Rust meta fragment".into());
-            }
+            // or a name-value pair. If arms compete, insist on a known
+            // boundary, so a prefix of an expression cannot select an arm.
             input.eat("::");
             if input.ident().is_err() {
+                if !last {
+                    return Err("ambiguous Rust meta fragment".into());
+                }
                 return Ok(None);
             }
             while input.eat("::") {
@@ -314,8 +319,11 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             }
             if opening(input.peek()) {
                 tree(input)?;
-            } else if input.eat("=") && capture("literal", input, true)?.is_none() {
+            } else if input.eat("=") && (input.peek() == "-" || capture("literal", input, true)?.is_none()) {
                 return Err("expected a literal in a Rust meta fragment".into());
+            }
+            if !last && !matches!(input.peek(), "" | ",") {
+                return Err("ambiguous Rust meta fragment".into());
             }
         }
         "expr" | "expr_2021" | "ty" | "path" => {
@@ -347,21 +355,24 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
         captured.insert(
             0,
             Token {
-                fragment: 0,
+                fragment: None,
                 local: None,
                 text: "(",
                 line: before[0].line,
             },
         );
         captured.push(Token {
-            fragment: 0,
+            fragment: None,
             local: None,
             text: ")",
             line: before[0].line,
         });
     }
     if !matches!(kind, "tt" | "ident") {
-        captured[0].fragment = captured.len();
+        captured[0].fragment = Some(Fragment {
+            len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
+            meta: kind == "meta",
+        });
     }
     Ok(Some(captured))
 }
@@ -389,7 +400,7 @@ fn transcribe<'s>(
                         && let Some(text) = rep.sep
                     {
                         out.push(Token {
-                            fragment: 0,
+                            fragment: None,
                             local: None,
                             text,
                             line,
@@ -405,7 +416,7 @@ fn transcribe<'s>(
             if name == "crate" {
                 *remaining = remaining.checked_sub(1).ok_or("Rust macro expansion limit")?;
                 out.push(Token {
-                    fragment: 0,
+                    fragment: None,
                     local: None,
                     text: "crate",
                     line,
@@ -430,7 +441,7 @@ fn transcribe<'s>(
                     || text.starts_with('\'') && !text.ends_with('\'')))
             .then(|| format!("{text}${context}").into());
             out.push(Token {
-                fragment: 0,
+                fragment: None,
                 local,
                 text,
                 line,

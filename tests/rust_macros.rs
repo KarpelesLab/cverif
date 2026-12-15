@@ -178,6 +178,67 @@ fn macro_use_obeys_declaration_order_and_lexical_scope() {
 }
 
 #[test]
+fn exported_macro_paths_and_imports_have_module_scope() {
+    let src = r#"
+        mod calls {
+            macro_rules! pick { () => { 7u32 } }
+            #[no_mangle] pub fn f()->u32 { pick!() + chosen!() + crate::pick!() }
+            use crate::{pick as chosen};
+        }
+        mod definitions {
+            #[macro_export] macro_rules! pick { () => { 3u32 } }
+        }
+    "#;
+    let code = &[13, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("3u32", "4u32"), code),
+        Status::Mismatch(_)
+    ));
+    for bad in [
+        src.replace("crate::pick!", "wrong::pick!"),
+        src.replace("#[macro_export]", ""),
+        src.replace(
+            "use crate::{pick as chosen};",
+            "mod other { use crate::pick as chosen; }",
+        ),
+        src.replace("mod definitions", "#[cfg(unknown)] mod definitions"),
+    ] {
+        assert!(matches!(status(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn recursive_item_macros_preserve_opaque_meta_captures() {
+    let src = r#"
+        #[macro_export] macro_rules! select {
+            (if [$condition:meta] $then:tt else $other:tt) => {
+                $crate::select!(@run [$condition] $then $other);
+            };
+            (if [$condition:meta] $then:tt) => { #[cfg($condition)] $crate::select!(@emit $then); };
+            (@run [any()] $then:tt $other:tt) => { $crate::select!(@emit $then); };
+            (@run [$test:meta] $then:tt $other:tt) => {
+                #[cfg($test)] $crate::select!(@emit $then);
+                #[cfg(not($test))] $crate::select!(@emit $other);
+            };
+            (@emit {$($item:tt)*}) => { $($item)* };
+        }
+        crate::select! {
+            if [target_pointer_width = "32"] { #[no_mangle] fn f()->u32 {3} }
+            else { #[no_mangle] fn f()->u32 {7} }
+        }
+    "#;
+    let code = &[3, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    for predicate in ["any()", "target_pointer_width = \"64\""] {
+        let other = src.replace("target_pointer_width = \"32\"", predicate);
+        assert!(matches!(status(&other, code), Status::Mismatch(_)), "{predicate}");
+    }
+    let ambiguous = src.replace("target_pointer_width = \"32\"", "value = 1 + 2");
+    assert!(cverif::rust::parse_text("app.rs", &ambiguous).is_err());
+}
+
+#[test]
 fn nested_repetitions_preserve_order_lengths_and_precedence() {
     let src = r#"
         macro_rules! calc {
@@ -381,6 +442,11 @@ fn rustc_item_and_expression_macros() {
         macro_rules! descend { () => { mod leaf; } }
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(14) } }
         mod before;
+        mod aliases {
+            macro_rules! shift { ($x:expr) => { $x.wrapping_add(99) } }
+            emit_named!(from_alias);
+            use crate::emit_from_file as emit_named;
+        }
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(15) } }
         mod inner_files { mod after; }
 
@@ -415,6 +481,12 @@ fn rustc_item_and_expression_macros() {
         dir.join("before.rs"),
         r#"
         child!(from_before);
+        #[macro_export] macro_rules! shift { ($x:expr) => { $x.wrapping_add(23) } }
+        #[macro_export] macro_rules! emit_from_file {
+            ($name:ident) => {
+                #[unsafe(no_mangle)] pub fn $name(x:u32)->u32 { $crate::shift!(x) }
+            }
+        }
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(16) } }
         descend!();
     "#,
@@ -496,6 +568,7 @@ fn rustc_item_and_expression_macros() {
         "next_possible",
         "low_bits",
         "from_before",
+        "from_alias",
         "from_after",
         "from_leaf",
         "inside_tools",
@@ -511,6 +584,11 @@ fn rustc_item_and_expression_macros() {
         );
     }
     fs::write(&nested, "macro_rules! adjust { ($x:expr) => { $x.wrapping_add(21) } }").unwrap();
+    let before = dir.join("before.rs");
+    let changed = fs::read_to_string(&before)
+        .unwrap()
+        .replace("wrapping_add(23)", "wrapping_add(24)");
+    fs::write(&before, changed).unwrap();
     fs::write(
         &path,
         src.replace("fn helper()->u32 {3}", "fn helper()->u32 {4}")
@@ -536,6 +614,7 @@ fn rustc_item_and_expression_macros() {
         "first",
         "fifth",
         "from_before",
+        "from_alias",
         "inside_tools",
         "from_tools",
         "checked",

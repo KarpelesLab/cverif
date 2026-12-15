@@ -8,6 +8,8 @@
 
 mod builtin;
 mod external;
+mod paths;
+pub(super) use paths::Calls;
 mod rules;
 
 /// Macro expansion distinguishes local variables and labels from
@@ -40,6 +42,7 @@ pub(super) type Scope<'s> = Vec<Definition<'s>>;
 pub(super) type Exports = HashMap<String, Arc<[String]>>;
 
 pub(super) struct Sources<'s> {
+    paths: paths::Paths<'s>,
     pub files: HashMap<&'s str, &'s str>,
     // The module loader only discovers files. The second pass can use
     // exactly those Cargo dependencies already parsed from frozen inputs.
@@ -49,6 +52,7 @@ pub(super) struct Sources<'s> {
 /// A child file inherits precisely the definitions visible at its mod
 /// declaration. Siblings may see different definitions of the same name.
 pub(super) struct Expansion<'s> {
+    pub calls: Calls,
     pub tokens: Vec<Token<'s>>,
     pub exports: Exports,
     pub children: HashMap<String, Scope<'s>>,
@@ -61,6 +65,7 @@ struct Expander<'o, 's> {
     opts: &'o Options,
     sources: &'o Sources<'s>,
     missing: Option<String>,
+    calls: Calls,
     defs: Scope<'s>,
     exports: Exports,
     imported_calls: HashSet<(String, &'s str)>,
@@ -75,11 +80,45 @@ fn opening(s: &str) -> bool {
     matches!(s, "(" | "[" | "{")
 }
 
-fn invocation(c: Tokens<'_, '_>) -> bool {
-    c.t.len() >= 3
-        && c.t[1].text == "!"
-        && opening(c.t[2].text)
-        && c.peek().starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
+impl<'s> Sources<'s> {
+    pub(super) fn new(files: HashMap<&'s str, &'s str>, libraries: Option<&'s super::Libraries>) -> Self {
+        Self {
+            files,
+            libraries,
+            paths: paths::Paths::default(),
+        }
+    }
+
+    pub(super) fn index(
+        &mut self,
+        files: &[super::files::Source],
+        tokens: &[Vec<Token<'s>>],
+        opts: &Options,
+    ) -> Result<()> {
+        if let Some(libraries) = self.libraries {
+            self.paths = paths::Paths::new(files, tokens, opts, libraries)?;
+        }
+        Ok(())
+    }
+}
+
+// Consume the entire path or nothing. In particular a missing qualified
+// definition must never fall back to a textual macro of the same name.
+fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
+    if !src.t.get(1).is_some_and(|t| matches!(t.text, "!" | "::")) {
+        return None;
+    }
+    let mut c = *src;
+    c.ident().ok()?;
+    while c.eat("::") {
+        c.ident().ok()?;
+    }
+    if c.peek() != "!" || !c.t.get(1).is_some_and(|t| opening(t.text)) {
+        return None;
+    }
+    let path = src.t[..src.t.len() - c.t.len()].iter().map(|t| t.text).collect();
+    *src = c;
+    Some(path)
 }
 
 pub(super) fn expand<'s>(
@@ -90,12 +129,14 @@ pub(super) fn expand<'s>(
     sources: &Sources<'s>,
 ) -> Result<Expansion<'s>> {
     if defs.is_empty()
+        && sources.paths.empty()
         && !tokens.windows(2).any(|t| {
             t[0].text == "macro_use"
                 || (matches!(t[0].text, "macro_rules" | "cfg") || builtin::standard(t[0].text)) && t[1].text == "!"
         })
     {
         return Ok(Expansion {
+            calls: Calls::default(),
             tokens,
             exports: Exports::new(),
             children: HashMap::new(),
@@ -106,6 +147,7 @@ pub(super) fn expand<'s>(
         opts,
         sources,
         missing: None,
+        calls: Calls::default(),
         defs,
         exports: Exports::new(),
         imported_calls: HashSet::new(),
@@ -119,6 +161,7 @@ pub(super) fn expand<'s>(
     expander.items(cursor(&tokens), &mut out, module, 0)?;
     expander.check_imports()?;
     Ok(Expansion {
+        calls: expander.calls,
         exports: expander.exports,
         tokens: out,
         children: expander.children,
@@ -227,9 +270,8 @@ impl<'s> Expander<'_, 's> {
                 continue;
             }
             let attrs = &start[..start.len() - src.t.len()];
-            if invocation(src) {
-                let line = src.loc().line;
-                let name = src.ident()?;
+            let line = src.loc().line;
+            if let Some(name) = invocation(&mut src) {
                 src.expect("!")?;
                 let open = src.peek();
                 let args = src.group(open)?;
@@ -239,12 +281,12 @@ impl<'s> Expander<'_, 's> {
                 if !attrs.is_empty() {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
-                let Some(generated) = self.invoke(name, args, line)? else {
+                let Some(generated) = self.invoke(&name, args, line)? else {
                     // Dependency definitions are available on the second
                     // pass. Only it can accept an imported item expansion.
                     // An external module generated here still requires a
                     // matching frozen source file.
-                    if self.sources.libraries.is_none() && self.defs.iter().any(|d| d.imported) {
+                    if self.sources.libraries.is_none() {
                         continue;
                     }
                     return Err(format!("unsupported Rust item macro '{name}!'"));
@@ -350,14 +392,22 @@ impl<'s> Expander<'_, 's> {
         if name == "cfg" {
             return Ok(cfg::expression(args, self.opts)?.map(|b| {
                 vec![Token {
-                    fragment: 0,
+                    fragment: None,
                     local: None,
                     text: if b { "true" } else { "false" },
                     line,
                 }]
             }));
         }
-        let Some(def) = self.defs.iter().rev().find(|d| d.name == name) else {
+        let def = if let Some(def) = self.defs.iter().rev().find(|d| d.name == name) {
+            def.clone()
+        } else if let Some(def) =
+            self.sources
+                .paths
+                .definition(&mut self.calls, &self.module, name, &mut self.remaining)?
+        {
+            def
+        } else {
             return Ok(None);
         };
         if def.imported {
@@ -374,28 +424,34 @@ impl<'s> Expander<'_, 's> {
         let mut qualified = false;
         while !src.t.is_empty() {
             let start = src.t;
-            if invocation(src) {
-                let line = src.loc().line;
-                let name = src.ident()?;
+            let line = src.loc().line;
+            if let Some(name) = invocation(&mut src) {
+                let len = start.len() - src.t.len();
+                let leaf = name.rsplit("::").next().unwrap();
                 src.expect("!")?;
                 let args = src.group(src.peek())?;
-                if !qualified && let Ok(Some(generated)) = self.invoke(name, args, line) {
+                let expansion = if qualified {
+                    Ok(None)
+                } else {
+                    self.invoke(&name, args, line)
+                };
+                if let Ok(Some(generated)) = expansion {
                     // A macro used as an expression contributes one operand.
                     // Parentheses preserve that boundary in a larger expression.
                     out.push(Token {
-                        fragment: 0,
+                        fragment: None,
                         local: None,
                         text: "(",
                         line,
                     });
                     self.expressions(cursor(&generated), out, depth + 1)?;
                     out.push(Token {
-                        fragment: 0,
+                        fragment: None,
                         local: None,
                         text: ")",
                         line,
                     });
-                } else if !qualified && self.defs.iter().rev().any(|d| d.name == name) {
+                } else if expansion.is_err() && name != "cfg" {
                     // A textual definition has precedence over every
                     // imported and prelude macro. Never let a failed
                     // expansion be recognized later as a builtin.
@@ -403,10 +459,10 @@ impl<'s> Expander<'_, 's> {
                         text: "<unexpanded>",
                         ..start[0].clone()
                     });
-                } else if builtin::standard(name) {
-                    out.extend_from_slice(&start[..3]);
-                    self.standard_args(name, args, line, out, depth + 1)?;
-                    out.push(start[args.t.len() + 3].clone());
+                } else if builtin::standard(leaf) {
+                    out.extend_from_slice(&start[..len + 2]);
+                    self.standard_args(leaf, args, line, out, depth + 1)?;
+                    out.push(start[args.t.len() + len + 2].clone());
                 } else {
                     out.extend_from_slice(&start[..start.len() - src.t.len()]);
                 }

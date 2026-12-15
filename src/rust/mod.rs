@@ -1296,7 +1296,7 @@ pub(crate) fn parse_unit(
     opts: &Options,
     libraries: &mut Libraries,
 ) -> Result<()> {
-    let (tokens, mut macros) = files::tokens(sources, opts, libraries)?;
+    let (tokens, mut macros, macro_calls) = files::tokens(sources, opts, libraries)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
@@ -1327,6 +1327,7 @@ pub(crate) fn parse_unit(
         ));
     }
     let exports = krate.names.finish_imports()?;
+    macro_calls.validate(&krate.names)?;
     krate.names.reexport_macros(&exports, &mut macros)?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());

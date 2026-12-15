@@ -192,7 +192,7 @@ fn attribute<'a>(
     out.extend_from_slice(outer);
     out.extend_from_slice(attr.t);
     out.push(Token {
-        fragment: 0,
+        fragment: None,
         local: None,
         text: "]",
         line: attr.end,
