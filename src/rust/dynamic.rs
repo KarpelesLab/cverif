@@ -3,25 +3,44 @@
 //! from the assumed slot, without guessing a concrete implementation.
 
 use super::{block_expr::sequence, expr::expr, *};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const OBJECT: &str = "<Rust trait object reference>";
 const HEADER_WORDS: u32 = 3;
 
 type Slots = HashMap<String, (u32, Arc<FuncType>)>;
+// Preserve Rust identity even when usize and u32 have the same ABI.
+// The order of associated type equalities is immaterial.
+type Bindings = BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
 pub(super) struct Objects {
-    types: HashMap<String, TypeId>,
+    types: HashMap<String, BTreeMap<Bindings, TypeId>>,
     methods: HashMap<TypeId, Slots>,
     ambiguous: HashSet<String>,
+}
+
+impl Objects {
+    // An unresolved owner can be `dyn Trait` or an alias for it. An
+    // inherent method on &mut self can win over a vtable method on &self.
+    pub(super) fn unresolved_inherent(&mut self, name: &str) {
+        self.ambiguous.insert(name.into());
+    }
 }
 
 pub(super) fn is_object(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(OBJECT))
 }
 
-fn word(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeId> {
+fn word(c: &mut Cursor<'_>, names: &Names, module: &str, associated: &HashMap<&str, TypeId>) -> Result<TypeId> {
+    if c.eat("Self") {
+        c.expect("::")?;
+        let item = c.ident()?;
+        return associated
+            .get(item)
+            .copied()
+            .ok_or_else(|| format!("unknown Rust trait object type 'Self::{item}'"));
+    }
     match c.scalar_type(names, module)? {
         ty @ (INT | UINT) => Ok(ty),
         _ => Err("unsupported Rust trait object method signature".into()),
@@ -57,7 +76,13 @@ fn sized_only(mut c: Cursor<'_>, names: &Names, module: &str) -> Result<bool> {
     Err("unknown Rust trait object method bound".into())
 }
 
-fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> Result<Option<Entry>> {
+fn method(
+    c: &mut Cursor<'_>,
+    names: &Names,
+    module: &str,
+    receiver: TypeId,
+    associated: &HashMap<&str, TypeId>,
+) -> Result<Option<Entry>> {
     c.eat("unsafe");
     c.expect("fn")?;
     let method = c.ident()?.to_owned();
@@ -72,10 +97,14 @@ fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> 
     while args.eat(",") && !args.t.is_empty() {
         args.ident()?;
         args.expect(":")?;
-        params.push(word(&mut args, names, module)?);
+        params.push(word(&mut args, names, module, associated)?);
     }
     args.done()?;
-    let ret = if c.eat("->") { word(c, names, module)? } else { VOID };
+    let ret = if c.eat("->") {
+        word(c, names, module, associated)?
+    } else {
+        VOID
+    };
     c.done()?;
     // By-value self occupies a slot but cannot be moved out of &dyn Trait.
     if !borrowed {
@@ -91,18 +120,14 @@ fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> 
     Ok(Some(Entry::Borrowed(method, Arc::new(sig))))
 }
 
-struct Interface {
+struct Interface<'a> {
+    module: String,
     parents: Vec<String>,
-    methods: Vec<Entry>,
+    associated: Vec<&'a str>,
+    methods: Vec<Cursor<'a>>,
 }
 
-fn interface(
-    mut head: Cursor<'_>,
-    mut body: Cursor<'_>,
-    names: &Names,
-    module: &str,
-    receiver: TypeId,
-) -> Result<Interface> {
+fn interface<'a>(mut head: Cursor<'_>, mut body: Cursor<'a>, names: &Names, module: &str) -> Result<Interface<'a>> {
     let mut parents = Vec::new();
     if head.eat(":") {
         loop {
@@ -114,19 +139,29 @@ fn interface(
     }
     head.done()?;
     let mut methods = Vec::new();
+    let mut associated = Vec::new();
     while !body.t.is_empty() {
         body.skip_lints()?;
-        let (mut header, _) = body.item()?;
-        if let Some(entry) = method(&mut header, names, module, receiver)? {
-            methods.push(entry);
+        let (mut header, block) = body.item()?;
+        if header.eat("type") && block.is_none() {
+            associated.push(header.ident()?);
+            header.done()?;
+        } else {
+            methods.push(header);
         }
     }
-    Ok(Interface { parents, methods })
+    Ok(Interface {
+        module: module.into(),
+        parents,
+        associated,
+        methods,
+    })
 }
 
 #[derive(Default)]
 struct Layout<'a> {
-    visited: HashMap<&'a str, bool>,
+    visited: HashMap<&'a str, (bool, HashMap<&'a str, TypeId>)>,
+    associated: HashSet<&'a str>,
     slots: Slots,
     words: u32,
 }
@@ -135,31 +170,96 @@ impl<'a> Layout<'a> {
     // rustc emits parents before children and visits each trait once. A
     // trait entered before any methods have been emitted shares the vtable
     // prefix. Other nonempty traits get an extra pointer for upcasting.
-    fn append(&mut self, traits: &'a BTreeMap<String, Interface>, path: &'a str) -> Option<bool> {
-        if let Some(&nonempty) = self.visited.get(path) {
-            return Some(nonempty);
+    fn append(
+        &mut self,
+        traits: &'a BTreeMap<String, Interface<'a>>,
+        path: &'a str,
+        names: &Names,
+        receiver: TypeId,
+        bindings: &Bindings,
+    ) -> Option<bool> {
+        if let Some((nonempty, _)) = self.visited.get(path) {
+            return Some(*nonempty);
         }
         let item = traits.get(path)?;
         let secondary = self.words != 0;
-        let mut nonempty = !item.methods.is_empty();
+        let mut nonempty = false;
+        let mut visible = HashMap::new();
         for parent in &item.parents {
             // An inherited method counts even if a sibling already
             // contributed its slot. A truly empty trait needs no pointer.
-            nonempty |= self.append(traits, parent)?;
+            nonempty |= self.append(traits, parent, names, receiver, bindings)?;
+            visible.extend(self.visited[parent.as_str()].1.iter());
         }
-        for entry in &item.methods {
+        // Only an item's own declarations and its ancestors are visible
+        // to its methods. A diamond visits the shared declaration once.
+        // Two distinct declarations with the same name are ambiguous.
+        for &name in &item.associated {
+            if !self.associated.insert(name) {
+                return None;
+            }
+            visible.insert(name, primitive(bindings.get(name)?)?);
+        }
+        for mut header in item.methods.iter().copied() {
+            let Some(entry) = method(&mut header, names, &item.module, receiver, &visible).ok()? else {
+                continue;
+            };
+            nonempty = true;
             if let Entry::Borrowed(name, signature) = entry {
-                self.slots
-                    .insert(name.clone(), (HEADER_WORDS + self.words, signature.clone()));
+                self.slots.insert(name, (HEADER_WORDS + self.words, signature));
             }
             self.words += 1;
         }
         if secondary && nonempty {
             self.words += 1;
         }
-        self.visited.insert(path, nonempty);
+        self.visited.insert(path, (nonempty, visible));
         Some(nonempty)
     }
+}
+
+fn object(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<(String, Bindings)> {
+    let path = methods::qualified(c, names, module)?;
+    let mut bindings = Bindings::new();
+    if c.eat("<") {
+        loop {
+            let item = c.ident()?;
+            c.expect("=")?;
+            let before = c.t;
+            let ty = c.scalar_type(names, module)?;
+            let target = Cursor::new(&before[..before.len() - c.t.len()], c.file);
+            let spelling = associated::primitive_target(names, module, target)
+                .filter(|name| matches!(ty, INT | UINT) && primitive(name) == Some(ty))
+                .ok_or("expected a word-sized integer in a Rust trait object")?;
+            if bindings.insert(item.to_owned(), spelling).is_some() {
+                return Err(format!("duplicate Rust trait object type '{item}'"));
+            }
+            if !c.eat(",") || c.peek() == ">" {
+                c.expect(">")?;
+                break;
+            }
+        }
+    }
+    Ok((path, bindings))
+}
+
+// Install only combinations written in the source. Reparse at the use
+// site so an unsupported binding cannot select a different specialization.
+fn requests(krate: &Crate<'_>) -> BTreeMap<String, BTreeSet<Bindings>> {
+    let mut requested = BTreeMap::<String, BTreeSet<Bindings>>::new();
+    for d in &krate.decls {
+        for src in [Some(d.head), d.body].into_iter().flatten() {
+            for (i, token) in src.t.iter().enumerate() {
+                if token.text == "dyn" {
+                    let mut c = Cursor::new(&src.t[i + 1..], src.file);
+                    if let Ok((path, bindings)) = object(&mut c, &krate.names, &d.module) {
+                        requested.entry(path).or_default().insert(bindings);
+                    }
+                }
+            }
+        }
+    }
+    requested
 }
 
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
@@ -187,34 +287,57 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         // complete_traits already excluded cycles, excessive depth,
         // conditionally selected members and unknown supertraits.
         if krate.names.associated.complete_traits.contains(&path)
-            && let Ok(item) = interface(head, body, &krate.names, &d.module, receiver)
+            && let Ok(item) = interface(head, body, &krate.names, &d.module)
         {
             traits.insert(path, item);
         }
     }
+    let mut requested = if traits.values().any(|item| !item.associated.is_empty()) {
+        requests(krate)
+    } else {
+        BTreeMap::new()
+    };
     for path in traits.keys() {
-        let mut layout = Layout::default();
-        if layout.append(&traits, path).is_none() || layout.slots.is_empty() {
-            continue;
+        let instances = requested.entry(path.clone()).or_default();
+        instances.insert(Bindings::new());
+        for bindings in instances.iter() {
+            let mut layout = Layout::default();
+            if layout.append(&traits, path, &krate.names, receiver, bindings).is_none()
+                || layout.associated.len() != bindings.len()
+                || layout.slots.is_empty()
+            {
+                continue;
+            }
+            let ty = types::layout(
+                prog,
+                OBJECT.into(),
+                vec![("data".into(), receiver), ("vtable".into(), table)],
+            )?;
+            let objects = &mut krate.names.objects;
+            // A local ancestor imported by name is a known candidate
+            // even if only the child appears as an object type.
+            for &ancestor in layout.visited.keys() {
+                objects.types.entry(ancestor.into()).or_default();
+            }
+            objects
+                .types
+                .entry(path.clone())
+                .or_default()
+                .insert(bindings.clone(), ty);
+            objects.methods.insert(ty, layout.slots);
         }
-        let ty = types::layout(
-            prog,
-            OBJECT.into(),
-            vec![("data".into(), receiver), ("vtable".into(), table)],
-        )?;
-        krate.names.objects.types.insert(path.clone(), ty);
-        krate.names.objects.methods.insert(ty, layout.slots);
     }
     Ok(())
 }
 
 impl Tokens<'_, '_> {
     pub(super) fn dyn_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
-        let path = methods::qualified(self, names, module)?;
+        let (path, bindings) = object(self, names, module)?;
         names
             .objects
             .types
             .get(&path)
+            .and_then(|instances| instances.get(&bindings))
             .copied()
             .ok_or_else(|| format!("unsupported Rust trait object '{path}'"))
     }

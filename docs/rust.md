@@ -726,9 +726,17 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   vtable, then `Child`. Methods with `where Self: Sized` take no slot,
   including generic helpers. A method taking `self` by value occupies a
   slot but cannot be called through the borrowed object. A `use` alias
-  can name the object trait or one of its local supertraits. Generic
-  traits, associated types, unresolved ancestors, other generic methods
-  and ambiguous lookups can prevent this check.
+  can name the object trait or one of its local supertraits.
+  For a trait declaring `type Word;`, a parameter such as
+  `&dyn Input<Word = u32>` or `&mut dyn Input<Word = i32>` supplies the
+  type for `Self::Word` in method parameters and results. Local
+  supertraits can declare these types too. Each associated type needs
+  one unambiguous binding to `u32`, `i32`, `usize`, `isize` or an alias
+  for one of those types. The verifier assumes associated types take
+  no vtable slots. A parent containing only type declarations contributes
+  no upcast pointer unless it inherits methods. Generic traits, bounded
+  or generic associated types, unresolved ancestors, other generic
+  methods and ambiguous lookups can prevent this check.
 - Function pointers such as `fn(u32) -> u32` and `unsafe extern "C" fn(i32)`
   use 32-bit integer arguments with a 32-bit integer or unit result.
   The verifier compares both the call target and its arguments. The same

@@ -558,7 +558,9 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                 names.unresolved_operators.insert(op);
             }
             if d.head.peek() == "impl"
-                && !d.head.t.iter().any(|t| t.text == "for")
+                // A higher-ranked bound such as `where for<'a> ...`
+                // can appear in an inherent impl too.
+                && !d.head.t.windows(2).any(|p| p[0].text == "for" && p[1].text != "<")
                 && let Some(body) = d.body
             {
                 let alias = !names.types.aliases.is_empty()
@@ -571,6 +573,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                     });
                 for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {
                     let name = pair[1].text.strip_prefix("r#").unwrap_or(pair[1].text);
+                    names.objects.unresolved_inherent(name);
                     // A comparison method on an unresolved owner could
                     // override implicit dispatch to a derived enum method.
                     if alias || matches!(name, "cmp" | "partial_cmp") {

@@ -8,6 +8,36 @@ fn rustc_dynamic_dispatch() {
     rust_source::check_fixture("rust_dynamic", 6);
 }
 
+#[test]
+fn rustc_dynamic_associated_words() {
+    rust_source::check_fixture_with("rust_dyn_associated", 6, |image| {
+        let src = include_str!("corpus/rust_dyn_associated.rs");
+        for (function, old, new) in [
+            ("unsigned", "op.read(x)", "op.alternate(x)"),
+            ("signed", ">> 3", ">> 4"),
+            ("set_index", "op.set(x)", "op.set(x ^ 1)"),
+            ("inherited", "x ^ 17", "x ^ 18"),
+            ("branch", "op.right(x)", "op.left(x)"),
+            ("branch", "Left + Right", "Right + Left"),
+            ("child", "op.encode(x, index)", "op.encode(x, index ^ 1)"),
+            // Metadata has only an associated type. Adding a method
+            // introduces a slot and a secondary vtable pointer.
+            ("child", "type Key;", "type Key; fn tag(&self) -> Self::Key;"),
+        ] {
+            assert!(src.contains(old));
+            let p = cverif::rust::parse_text("associated.rs", &src.replace(old, new)).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(function.into());
+            let r = verify(&p, image, &opts).funcs.remove(0);
+            assert!(
+                matches!(r.status, Status::Mismatch(_)),
+                "{function} {new} {:?}",
+                r.status
+            );
+        }
+    });
+}
+
 fn check(src: &str) -> cverif::verify::Report {
     let p = cverif::rust::parse_text("dynamic.rs", src).unwrap();
     // ldr r3,[r1,#12] ; mov r1,r2 ; bx r3
@@ -35,6 +65,87 @@ fn vtable_slot_and_input_are_observable() {
     ] {
         assert!(matches!(check(&other).funcs[0].status, Status::Unsupported(_)));
     }
+}
+
+#[test]
+fn object_bindings_must_be_complete_unambiguous_and_in_scope() {
+    let src = "trait Input { type Word; fn read(&self,x:Self::Word)->Self::Word; }
+        trait Extra { type Key; }
+        trait Codec: Input + Extra {}
+        #[no_mangle] pub fn f(t:&dyn Codec<Word=u32,Key=i32>, x:u32)->u32 {t.read(x)}";
+    let report = check(src);
+    assert_eq!(report.funcs[0].status, Status::Proved);
+    assert!(report.funcs[0].assumes.iter().any(|s| s.contains("vtable")));
+    for bindings in [
+        "",
+        "<Word=u32>",
+        "<Word=u32,Word=u32,Key=i32>",
+        "<Word=u32,Key=i32,Unknown=u32>",
+        "<Word=u32,Unknown=i32>",
+        "<u32,Key=i32>",
+        "<Word=i32,Key=i32>",
+        "<Word=u8,Key=i32>",
+        "<Word=u32,Key=u64>",
+        "<Word=u32,Key=Other>",
+        "<Word=u32,Key=_>",
+    ] {
+        let bad = src.replace("<Word=u32,Key=i32>", bindings);
+        assert!(matches!(check(&bad).funcs[0].status, Status::Unsupported(_)), "{bad}");
+    }
+    for bad in [
+        src.replace("Self::Word", "Self::Missing"),
+        src.replace("Self::Word", "Self::Key").replace("Key=i32", "Key=u32"),
+        src.replace("type Key;", "type Key; type Word;"),
+        src.replace("type Key;", "type Key<T>;"),
+        src.replace("type Key;", "type Key where Self: Sized;"),
+        src.replace("type Word;", "type Word: Unknown;"),
+        src.replace("type Word;", "#[cfg(maybe)] type Word;"),
+        src.replace("trait Extra", "trait Extra: Missing"),
+        format!("trait Other {{ fn read(&self,x:u32)->u32; }} {src}"),
+        format!("use other::Unknown; {src}"),
+    ] {
+        assert!(matches!(check(&bad).funcs[0].status, Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn inherent_methods_can_hide_a_vtable_call() {
+    let src = "trait Input { type Word; fn read(&self,x:Self::Word)->Self::Word; }
+        #[no_mangle] pub fn f(t:&mut dyn Input<Word=u32>,x:u32)->u32 { t.read(x) }";
+    let body = "{ fn read(&mut self, x:u32) -> u32 { x ^ 7 } }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    let unrelated = format!("struct Other {{ x:u32 }} impl Other {body} {src}");
+    assert_eq!(check(&unrelated).funcs[0].status, Status::Proved);
+    for owner in [
+        "impl dyn Input<Word=u32> + '_",
+        "impl dyn Input<Word=u32> + '_ where for<'a> &'a u32: Copy",
+        "type Alias<'a> = dyn Input<Word=u32> + 'a; impl Alias<'_>",
+    ] {
+        let other = format!("{src} {owner} {body}");
+        assert!(
+            matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
+            "{owner}"
+        );
+    }
+}
+
+#[test]
+fn object_identity_preserves_word_spelling_and_ignores_binding_order() {
+    let src = "trait Input { type Word; type Key; fn read(&self,x:Self::Word)->Self::Word; }
+        type Count = usize;
+        #[no_mangle] pub fn a(t:&dyn Input<Word=Count,Key=isize>, x:usize)->usize {t.read(x)}
+        #[no_mangle] pub fn b(t:&dyn Input<Key=isize,Word=usize,>, x:usize)->usize {t.read(x)}
+        #[no_mangle] pub fn c(t:&dyn Input<Word=u32,Key=isize>, x:u32)->u32 {t.read(x)}
+        #[no_mangle] pub fn d(t:&dyn Input<Word=usize,Key=i32>, x:usize)->usize {t.read(x)}";
+    let p = cverif::rust::parse_text("object.rs", src).unwrap();
+    let object = |name: &str| {
+        let f = p.funcs.iter().find(|f| &*f.name == name).unwrap();
+        assert!(f.unsupported.is_none(), "{name} {:?}", f.unsupported);
+        f.ty.params[0]
+    };
+    assert_eq!(object("a"), object("b"));
+    assert_ne!(object("a"), object("c"));
+    assert_ne!(object("a"), object("d"));
 }
 
 #[test]
