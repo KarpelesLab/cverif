@@ -1456,6 +1456,7 @@ impl Spec {
             provisional: false,
             entry: (HashSet::new(), HashSet::new(), None),
             violation: None,
+            branch_failures_only: true,
             violations: Vec::new(),
             continued: Vec::new(),
             continued_hyp: Vec::new(),
@@ -1965,6 +1966,9 @@ pub struct Checker {
     entry: (HashSet<T>, HashSet<u32>, Option<u32>),
     /// The first violation found (the verdict's).
     pub violation: Option<Violation>,
+    /// The only timing obligations that failed are branch conditions.
+    /// Such failures leave memory unchanged on each path.
+    pub(crate) branch_failures_only: bool,
     /// Every distinct violation found, the first included, in the order found: at most
     /// [`MAX_VIOLATIONS`], one per instruction and reason (see `Checker::fail`).
     pub violations: Vec<Violation>,
@@ -2561,7 +2565,7 @@ impl Checker {
         }
         if let Some(label) = self.public_at(ctx, dest, 1) {
             let reason = format!("{callee} stores bytes that depend on secrets into {label}, declared public");
-            self.fail(reason, at, "any input".into(), None);
+            self.fail(reason, at, "any input".into(), None, false);
         }
     }
 
@@ -2572,7 +2576,7 @@ impl Checker {
             let reason = format!(
                 "argument {n} of the call to {callee} points to secret memory, and {callee} declares the memory it points to public"
             );
-            self.fail(reason, at, "any input".into(), None);
+            self.fail(reason, at, "any input".into(), None, false);
         }
     }
 
@@ -3272,7 +3276,7 @@ impl Checker {
                         Show::Cond => source_branch(ctx, t),
                         Show::Value => None,
                     };
-                    self.fail(reason, at, witness, cov);
+                    self.fail(reason, at, witness, cov, branch);
                 }
                 self.continue_past(ctx, t, s, branch);
             }
@@ -3298,7 +3302,8 @@ impl Checker {
     /// Record a violation: the first one is the verdict's; later ones are added to
     /// `violations` when no violation of the same instruction with the same reason is there
     /// already (a branch in a loop is reported once), up to [`MAX_VIOLATIONS`].
-    fn fail(&mut self, reason: String, at: u32, witness: String, cov: Option<u32>) {
+    fn fail(&mut self, reason: String, at: u32, witness: String, cov: Option<u32>, branch: bool) {
+        self.branch_failures_only &= branch;
         if self.provisional {
             self.prov_fail.get_or_insert_with(|| format!("{reason} at {at:#x}"));
         } else if self.violations.len() < MAX_VIOLATIONS && self.is_new(at, &reason) {
@@ -3404,7 +3409,7 @@ impl Checker {
                 if self.provisional || self.is_new(at, &reason) {
                     let witness = self.witness(ctx, &env, c, s, Show::Cond);
                     let cov = source_branch(ctx, c);
-                    self.fail(reason, at, witness, cov);
+                    self.fail(reason, at, witness, cov, false);
                 }
                 self.continue_past(ctx, c, s, true);
                 false
@@ -3478,7 +3483,7 @@ impl Checker {
                         let reason = format!(
                             "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
                         );
-                        self.fail(reason, at, "any input".into(), None);
+                        self.fail(reason, at, "any input".into(), None, false);
                     }
                 }
                 Arg::Pointee => {
@@ -3935,7 +3940,7 @@ impl Checker {
         let reason = format!(
             "the call to {callee} may read secrets from memory (stored there by this function, or by a call it gave secrets to), and {callee} is not checked as constant time for that"
         );
-        self.fail(reason, at, "any input".into(), None);
+        self.fail(reason, at, "any input".into(), None, false);
     }
 
     /// The path writes the `n` bytes from `addr` on, for certain: a store of the function's

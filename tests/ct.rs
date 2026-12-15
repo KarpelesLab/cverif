@@ -3021,6 +3021,11 @@ fn static_pointer_getter() {
             &["ALIAS"][..],
             &["MIXED"][..],
             &["OPAQUE"][..],
+            &["BRANCH"][..],
+            &["BRANCH", "OPAQUE"][..],
+            &["BRANCH", "DIRECT"][..],
+            &["BRANCH", "SETTER"][..],
+            &["BRANCH", "ALIAS"][..],
         ] {
             let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
             let mut opts = options();
@@ -3034,8 +3039,9 @@ fn static_pointer_getter() {
             let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
             for name in [caller, "consume"] {
                 let f = func(&r, name);
-                if defs.is_empty() {
-                    assert_eq!(f.status, Status::Proved, "{} {name}", cc.name);
+                if defs.is_empty() || (defs == ["BRANCH"] && name == "consume") {
+                    assert_eq!(f.status, Status::Proved, "{} {defs:?} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {defs:?} {name}", cc.name);
                 } else {
                     assert!(
                         matches!(f.status, Status::CtViolation(_)),

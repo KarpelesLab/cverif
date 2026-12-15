@@ -36,6 +36,11 @@ extern void alter(unsigned value);
 
 unsigned entry(unsigned secret)
 {
+#ifdef BRANCH
+    /* The branch leaks bit one. The getter reads the same pointer on
+     * its path unless a subsequent call or store leaks bit zero. */
+    if (secret & 2) return consume(choices);
+#endif
     State scratch = {secret};
 #ifdef DIRECT
     current = choices + (secret & 1);

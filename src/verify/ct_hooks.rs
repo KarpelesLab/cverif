@@ -393,11 +393,14 @@ pub(super) fn ct_event(
             None => Vec::new(),
         };
         let mut facts = call_facts(ctx, ct, ev, &vals, &pointers);
-        // Past a failed obligation an opaque call may have been given
-        // a secret even though its policy accepts only public arguments.
-        // Do not use such a path to establish a public static pointer.
+        // A branch that depends on secrets remains a violation. For two
+        // runs taking the same path it changes no memory, and the pointer
+        // word must still be public at every call on every path. Keep
+        // withholding the fact after any other failed or open obligation,
+        // including an opaque call given a secret against its policy.
         if !ct.world_secret()
-            && ct.violation.is_none()
+            && ct.branch_failures_only
+            && ct.cut.is_none()
             && ct.unknown.is_none()
             && ct.prov_fail.is_none()
             && ct.unsupported.is_none()
