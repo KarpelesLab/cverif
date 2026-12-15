@@ -1166,7 +1166,19 @@ impl E<'_> {
         let ra = if sn { self.ctx.tm.neg(r) } else { r };
         let lt = self.ctx.tm.ult(ra, self.dg);
         if !self.prove(&pc, lt) {
-            return Err("the remainder returned is not below the divisor".into());
+            if !sn {
+                return Err("the remainder returned is not below the divisor".into());
+            }
+            // Moving the negation to the divisor can avoid a carry chain
+            // through a shifted subtraction. Keep the sign proof, work
+            // budget and deadline when starting the alternative circuit.
+            self.ctx.prover.renew();
+            let bounded = negated_remainder_bound(&mut self.ctx.tm, r, rz, self.dg);
+            let mut facts = pc.clone();
+            facts.push(sign_ok);
+            if !self.prove(&facts, bounded) {
+                return Err("the remainder returned is not below the divisor".into());
+            }
         }
         let qa = if sn != sd { self.ctx.tm.neg(q) } else { q };
         let (pc, from) = self.solved(st, pc);
@@ -1937,4 +1949,32 @@ impl E<'_> {
         self.transport(e.pc.clone(), &st.view, &v1)?;
         Ok(Vec::new())
     }
+}
+
+/// For a negative dividend, compare the magnitude of the remainder
+/// against the nonzero magnitude d. Unsigned negation reverses order
+/// on nonzero words. Zero is its own negation and always below d.
+fn negated_remainder_bound(tm: &mut crate::term::Terms, r: T, rz: T, d: T) -> T {
+    let bound = tm.neg(d);
+    let above = tm.ult(bound, r);
+    tm.or(rz, above)
+}
+
+#[test]
+fn both_remainder_bounds_agree_for_every_nonzero_divisor() {
+    use crate::bv::{Prover, Verdict};
+    let mut tm = crate::term::Terms::new();
+    let r = tm.sym("r", 64);
+    let d = tm.sym("d", 64);
+    let z = tm.konst(64, 0);
+    let rz = tm.eq(r, z);
+    let nonzero = tm.nonzero(d);
+    let magnitude = tm.neg(r);
+    let direct = tm.ult(magnitude, d);
+    let alternate = negated_remainder_bound(&mut tm, r, rz, d);
+    let same = tm.eq(direct, alternate);
+    assert!(matches!(
+        Prover::new().prove(&mut tm, &[nonzero], same),
+        Verdict::Proved
+    ));
 }
