@@ -393,6 +393,9 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
+        if matches!(name, "and" | "or" | "xor") {
+            return self.option_eager(x, name, arg.ok_or("missing Option operand")?);
+        }
         let (save, value, flag) = self.unpack(x)?;
         let (ty, loc) = (value.ty, value.loc);
         let result = match (name, arg) {

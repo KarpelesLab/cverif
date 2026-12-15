@@ -759,6 +759,9 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn result_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
+        if matches!(name, "and" | "or") {
+            return self.result_eager(x, name, arg.ok_or("missing Result operand")?);
+        }
         let (ok, err) = self.prog.rust_results[&x.ty];
         let loc = x.loc;
         let (save, slot, failed) = self.unpack(x)?;

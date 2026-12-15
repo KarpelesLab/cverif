@@ -111,3 +111,83 @@ fn eager_and_lazy_errors_preserve_order_and_panic_paths() {
         Status::Mismatch(_)
     ));
 }
+
+#[test]
+fn rustc_eager_combinators_and_borrowed_callbacks() {
+    rust_source::check_fixture_with("rust_eager", 15, |image| {
+        let source = include_str!("corpus/rust_eager.rs");
+        for (name, from, to) in [
+            ("either", "a.or(b)", "a.xor(b)"),
+            ("both", "a.and(b)", "a.and(b.map(|v| v ^ 1))"),
+            ("exclusive", "a.xor(b)", "a.or(b)"),
+            ("xor_niche", "a.xor(b)", "a.and(b)"),
+            ("and_unit", "a.and(b)", "b"),
+            ("or_default", "Some(7)", "Some(6)"),
+            ("any_result", "x.or(y)", "y"),
+            ("second", "x.and(y)", "y"),
+            ("constant", "7i32", "8i32"),
+            ("other", "8u32", "9u32"),
+            ("ordered", "*p += 5", "*p += 4"),
+            ("inspect", "|n| *p = *n", "|n| *p = *n ^ 1"),
+            ("select", "n > limit", "n >= limit"),
+            ("check", "*p = *err", "*p = *err ^ 1"),
+            ("pass", "|&n| *p = n", "|&n| *p = n ^ 1"),
+        ] {
+            let changed = source.replace(from, to);
+            let p = cverif::rust::parse_text("eager.rs", &changed).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(name.into());
+            let status = verify(&p, image, &opts).funcs.remove(0).status;
+            assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
+        }
+    });
+}
+
+#[test]
+fn eager_arguments_run_even_when_discarded() {
+    for body in [
+        "let _ = Some(7u32).or({x ^= 3; None}); x ^ 3",
+        "let a:Option<u32> = None; let _ = a.and(Some({x ^= 3; x})); x ^ 3",
+        "let a:Result<u32,i32> = Err(7); let _ = a.and(Ok({x ^= 3; x})); x ^ 3",
+        "let a:Result<u32,i32> = Ok(7); let _ = a.or(Err({x ^= 3; x})); x ^ 3",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+        assert!(
+            matches!(check(&body.replace("^= 3", "^= 5")), Status::Mismatch(_)),
+            "{body}"
+        );
+    }
+    for body in [
+        "Some(x).or(Some(1/x)).unwrap()",
+        "let a:Option<u32> = None; a.and(Some(1/x)).unwrap_or(x)",
+        "let a:Result<u32,u32> = Ok(x); a.or(Err(1/x)).unwrap()",
+        "let a:Result<u32,u32> = Err(x); a.and(Ok(1/x)).unwrap_err()",
+    ] {
+        assert!(
+            matches!(check(body), Status::Unsupported(ref msg) if msg.contains("panic")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn inactive_variants_do_not_lend_their_payload() {
+    for body in [
+        "let a:Option<u32> = None; a.inspect(|n| x = 1 / *n); x",
+        "let a:Option<u32> = None; a.filter(|&n| { x ^= 7; n > 0 }); x",
+        "let a:Result<u32,u32> = Ok(0); a.inspect_err(|e| x = 1 / *e); x",
+        "let a:Result<u32,u32> = Err(0); a.inspect(|n| x = 1 / *n); x",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "Some(x).or(Some(7i32)).unwrap()",
+        "Some(x).xor(x).unwrap()",
+        "Some(x).filter(|n| *n).unwrap()",
+        "Some(x).inspect(|n| *n).unwrap()",
+        "let a:Result<u32,i32> = Ok(x); let b:Result<u32,u32> = Ok(x); a.and(b).unwrap()",
+        "let a:Result<i32,u32> = Err(x); let b:Result<u32,u32> = Ok(x); a.or(b).unwrap()",
+    ] {
+        assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+}

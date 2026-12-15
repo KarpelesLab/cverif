@@ -1,4 +1,4 @@
-//! Option and Result callbacks. Evaluate the receiver once, then all
+//! Option and Result combinators. Evaluate the receiver once, then all
 //! argument expressions in order. Only the chosen callback runs.
 
 use super::{block_expr::sequence, expr::expr, *};
@@ -20,6 +20,101 @@ fn first_callback<'a>(args: &mut Cursor<'a>) -> Result<Cursor<'a>> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// Both operands are evaluated, including when the first variant
+    /// determines the answer. Only read payloads inside their active arms.
+    pub(super) fn option_eager(&mut self, x: Expr, name: &str, y: Expr) -> Result<Expr> {
+        let loc = x.loc;
+        let y = if name == "and" { y } else { self.resolve(y, x.ty)? };
+        let inner = option::payload(self.prog, y.ty).ok_or("expected a typed Option operand")?;
+        let (left, value, present) = self.unpack(x)?;
+        let (right, y) = self.save("<second option>", y);
+        let choice = if name == "and" {
+            let none = self.make_option(loc, inner, None)?;
+            self.branch(loc, present, y, none)?
+        } else {
+            let mut selected = self.make_option(loc, inner, Some(value))?;
+            if name == "xor" {
+                let (read, _, both) = self.unpack(y.clone())?;
+                let none = self.make_option(loc, inner, None)?;
+                selected = sequence(read, self.branch(loc, both, none, selected)?);
+            }
+            self.branch(loc, present, selected, y)?
+        };
+        Ok(sequence(left, sequence(right, choice)))
+    }
+
+    pub(super) fn result_eager(&mut self, x: Expr, name: &str, y: Expr) -> Result<Expr> {
+        let loc = x.loc;
+        let (ok, err) = self.prog.rust_results[&x.ty];
+        // The receiver supplies the missing type in and(Ok(v)) and
+        // or(Err(e)). The other operand can change the success or error type.
+        let y = if y.ty == expr::INFER_RESULT {
+            let ty = match (name, &y.kind) {
+                ("and", EK::Cast(v)) => tagged::result_type(self.prog, v.ty, err)?,
+                ("or", EK::BitNot(e)) => tagged::result_type(self.prog, ok, e.ty)?,
+                _ => return Err("expected a typed Result operand".into()),
+            };
+            self.resolve(y, ty)?
+        } else {
+            y
+        };
+        let &(next_ok, next_err) = self.prog.rust_results.get(&y.ty).ok_or("expected a Result operand")?;
+        let (left, slot, failed) = self.unpack(x)?;
+        let (right, y) = self.save("<second result>", y);
+        let choice = match name {
+            "and" if err == next_err => {
+                let error = self.project_result(slot, err);
+                let first = self.make_result(y.ty, error, true)?;
+                self.branch(loc, failed, first, y)?
+            }
+            "or" if ok == next_ok => {
+                let value = self.project_result(slot, ok);
+                let first = self.make_result(y.ty, value, false)?;
+                self.branch(loc, failed, y, first)?
+            }
+            _ => return Err("incompatible Rust Result operands".into()),
+        };
+        Ok(sequence(left, sequence(right, choice)))
+    }
+
+    /// filter and inspect lend the active payload to a callback. Keep
+    /// the snapshot and borrow inside that arm, even for niche values.
+    pub(super) fn borrowed_callback(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let loc = x.loc;
+        let (init, original) = self.save("<inspected value>", x);
+        let (read, slot, flag) = self.unpack(original.clone())?;
+        let (value, active) = if let Some(&(ok, err)) = self.prog.rust_results.get(&original.ty) {
+            if name == "inspect_err" {
+                (self.project_result(slot, err), flag)
+            } else {
+                (
+                    self.project_result(slot, ok),
+                    Self::boolean(loc, EK::LogNot(Box::new(flag))),
+                )
+            }
+        } else {
+            (slot, flag)
+        };
+        let inner = value.ty;
+        if !self.prog.is_scalar(inner) {
+            return Err("expected a scalar Rust callback payload".into());
+        }
+        let mut setup = vec![];
+        let call = self.callback(args, &mut setup)?;
+        let (save, local) = self.save("<borrowed payload>", value);
+        let arg = self.borrow(local)?;
+        let result = self.invoke(call, vec![arg], depth)?;
+        let selected = if name == "filter" {
+            let test = self.resolve(result, BOOL)?;
+            let none = self.make_option(loc, inner, None)?;
+            self.branch(loc, test, original.clone(), none)?
+        } else {
+            sequence(self.resolve(result, VOID)?, original.clone())
+        };
+        let choice = self.branch(loc, active, sequence(save, selected), original)?;
+        Ok(sequence(init, sequence(read, Self::capture_prefix(setup, choice)?)))
+    }
+
     /// An eager method argument must run, even for unit. Do not assign
     /// a unit value to a temporary with storage.
     fn eager_argument(&mut self, arg: Expr) -> (Expr, Expr) {

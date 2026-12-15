@@ -1475,6 +1475,10 @@ requirements.
   `Option::ok_or` evaluates its error argument on both paths.
   `ok_or_else` calls the error closure only for `None`. These conversions
   can feed `?` when the error type is known.
+  Both `Option` and `Result` support `and` and `or`. An `Option` also
+  supports `xor`. Each evaluates its second operand after the receiver,
+  even when the first variant determines the result. Use a typed second
+  operand when the call changes the success or error type.
 - Patterns inside `Some`, `Ok`, `Err` and `Poll::Ready` can test scalar
   literals, named constants, fieldless enum variants and integer or
   character ranges. For example, `Some(Ordering::Less | Ordering::Equal)`
@@ -1577,7 +1581,10 @@ requirements.
   `unwrap_or_else`, `is_ok_and` and `is_err_and`. Both types support
   `map_or` and `map_or_else`. The former evaluates its default before
   calling the mapping closure, even on success. The latter only invokes
-  the default callback on failure. Escaping closures and the layout of
+  the default callback on failure. For scalar payloads, `Option::filter`
+  and `Option::inspect` borrow the value only for `Some`. Likewise,
+  `Result::inspect` runs only for `Ok` and `inspect_err` only for `Err`.
+  Escaping closures and the layout of
   a closure environment remain unsupported.
 - Literal types can come from later uses of a local or range variable.
   An annotation, parameter, return type or slice copy can also supply

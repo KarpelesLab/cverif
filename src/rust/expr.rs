@@ -775,6 +775,11 @@ impl<'a> Parser<'_, 'a> {
                 .ok_or_else(|| format!("unsupported Rust NonZero method '{name}'"))?;
             return self.nonzero_method(method, a, args, depth);
         }
+        if matches!(name, "filter" | "inspect") && option::payload(self.prog, ty).is_some()
+            || matches!(name, "inspect" | "inspect_err") && self.prog.rust_results.contains_key(&ty)
+        {
+            return self.borrowed_callback(a, name, args, depth);
+        }
         if matches!(name, "map_or" | "map_or_else")
             && (option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty))
         {
