@@ -2177,14 +2177,9 @@ fn ct_pass(
             .map(|(n, _)| n.clone())
             .collect();
         let grow_facts: Vec<Option<crate::ct::Facts>> = grow.iter().map(|n| next_facts(n, &want[n])).collect();
-        // The functions that may leave secrets in memory: by their checks, and every one
-        // given secrets that could not be checked.
+        // A function given secrets that could not be checked may leave them anywhere.
+        // Add the stores from the checks below, once we know which checks are stale.
         let mut more = dirty.clone();
-        for o in outs.iter() {
-            if o.report.constant_time.as_ref().is_some_and(|c| c.dirty) {
-                more.insert(base(&o.report.name).to_string());
-            }
-        }
         more.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
         // The functions whose return value may depend on the secrets: likewise.
         let mut more_ret = secret_ret.clone();
@@ -2320,15 +2315,37 @@ fn ct_pass(
         let changed_wr: HashSet<&String> = (more_wr.keys().chain(wr.keys()))
             .filter(|n| more_wr.get(*n) != wr.get(*n))
             .collect();
-        // Results that took one of them not to: checked again.
+        let stale = |c: &Outcome| {
+            c.assumed_clean.iter().any(|n| changed.contains(n))
+                || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
+                || c.used_words.iter().any(|(n, a)| slot_returns.get(n) != Some(a))
+                || c.assumed_written.iter().any(|n| changed_wr.contains(n))
+        };
+        // An earlier check can give a local an unknown value just before
+        // its initializer proves it public. Copying that value through an
+        // unknown pointer would permanently mark all memory secret for
+        // every caller (#74). Defer a new unbounded store if this very
+        // check is already due for replacement. Each deferred check is in
+        // grow or again, so we cannot settle before seeing its replacement.
+        // A store that survives the recheck still invalidates every user.
+        for o in outs.iter() {
+            if let Some(c) = &o.report.constant_time
+                && c.dirty
+                && !stale(c)
+            {
+                let n = base(&o.report.name);
+                if !grow.iter().any(|f| f == n) {
+                    more.insert(n.to_string());
+                }
+            }
+        }
         let again: Vec<usize> = (0..outs.len())
             .filter(|&i| {
-                (outs[i].report.constant_time.iter()).any(|c| {
-                    (c.assumed_clean.iter()).any(|n| more.contains(n) || changed.contains(n))
-                        || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
-                        || c.used_words.iter().any(|(n, a)| slot_returns.get(n) != Some(a))
-                        || c.assumed_written.iter().any(|n| changed_wr.contains(n))
-                })
+                outs[i]
+                    .report
+                    .constant_time
+                    .as_ref()
+                    .is_some_and(|c| c.assumed_clean.iter().any(|n| more.contains(n)) || stale(c))
             })
             .collect();
         let mut restart_jobs: Vec<(u32, Option<u32>)> = Vec::new();
