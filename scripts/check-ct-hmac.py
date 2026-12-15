@@ -10,10 +10,18 @@ def required_calls(chains):
     """Include the independently marked initializers and the shared wipe."""
     calls = {"memzero": set()}
     for chain in chains:
-        if chain == "keccak":
-            calls["keccak_512"] = set()
-            calls["sha3_Update"] = {"keccak_512"}
-            calls["keccak_Final"] = {"keccak_512"}
+        if chain in ("keccak", "ed25519"):
+            if chain == "ed25519":
+                # This caller reuses its context and can invalidate the
+                # wipe's timing verdict even when keccak_512 alone passes.
+                caller = "ed25519_sign_ext_keccak"
+                calls["sha3_512_Init"] = {caller}
+                calls["memzero"].add("sha3_512_Init")
+            else:
+                caller = "keccak_512"
+                calls[caller] = set()
+            calls.setdefault("sha3_Update", set()).add(caller)
+            calls.setdefault("keccak_Final", set()).add(caller)
             calls["memzero"].add("keccak_Final")
         else:
             init = f"hmac_{chain}_Init"
@@ -50,7 +58,7 @@ def check(report, chains):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="cverif JSON from a marked firmware run")
-    parser.add_argument("chains", nargs="+", choices=["sha256", "sha512", "keccak"])
+    parser.add_argument("chains", nargs="+", choices=["sha256", "sha512", "keccak", "ed25519"])
     args = parser.parse_args()
     if not check(json.loads(args.report.read_text()), args.chains):
         raise SystemExit(1)

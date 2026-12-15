@@ -389,6 +389,15 @@ that condition at the offset of `ctx`. Its caller can use the write when it
 proves that the nested address is non-null, as it can for a local context.
 Any secret writes that can overlap the count still make it secret.
 
+A wrapper that forwards its pointer and byte count unchanged to a checked
+wipe on every returning path can pass that guarantee on to its caller.
+For example, a call to `memzero(ctx, 400)` in a Keccak initializer covers
+the count at offset 392. A call with length 395 leaves one byte of that
+word unchecked. When a finalizer uses the count to address another wipe,
+the checker can retry with the earlier initialization result. It checks
+the wipe and its callers again and revisits dependent checks if the
+guarantee changes.
+
 For an unmarked helper called only directly in the source cverif read, each
 checked call that gives it secrets contributes what it can show about its pointer arguments.
 The helper assumes only what all such calls show. If the helper is named in a body cverif

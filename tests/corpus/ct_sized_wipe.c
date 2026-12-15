@@ -37,8 +37,9 @@ NI void init(Context *ctx)
 
 volatile unsigned sink;
 
-NI unsigned finish(const Context *ctx)
+NI unsigned finish(Context *ctx)
 {
+    wipe((unsigned char *)ctx->state + (ctx->rest & 63), 1);
     if (ctx->rest) sink = 1;
     return ctx->rate;
 }

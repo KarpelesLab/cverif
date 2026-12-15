@@ -1777,6 +1777,8 @@ pub(super) fn ct_auto(
     let mut wr: HashMap<String, crate::ct::Writes> = HashMap::new();
     // (What the restart below starts from: the results of the first run, the words found.)
     let mut seed: HashMap<String, crate::ct::Writes> = HashMap::new();
+    // Initializers checked while a wipe still had public arguments.
+    let mut initializers: HashMap<String, crate::ct::Writes> = HashMap::new();
     let mut restarted = false;
     let first: Vec<FuncOutcome> = (outs.iter())
         .map(|o| FuncOutcome {
@@ -1920,6 +1922,26 @@ pub(super) fn ct_auto(
             }
         }
         more_wr.retain(|_, w| !w.is_empty());
+        if !restarted {
+            // A finalizer can use an initialized count as an offset in a
+            // second call to the same wipe. Before that count is known,
+            // this gives the wipe a secret address, invalidating the
+            // initializer's earlier check (#74). Save the result across
+            // all copies for the restart only. All its dependencies must
+            // be checked again before it can support a verdict.
+            for o in outs.iter() {
+                let n = base(&o.report.name);
+                if let Some(w) = more_wr.get(n)
+                    && let Some(c) = &o.report.constant_time
+                    && (!w.sized.is_empty()
+                        || c.assumed_written
+                            .iter()
+                            .any(|f| wr.get(f).is_some_and(|v| !v.sized.is_empty())))
+                {
+                    initializers.insert(n.to_owned(), w.clone());
+                }
+            }
+        }
         let changed_wr: HashSet<&String> = (more_wr.keys().chain(wr.keys()))
             .filter(|n| more_wr.get(*n) != wr.get(*n))
             .collect();
@@ -1948,13 +1970,21 @@ pub(super) fn ct_auto(
             // and the sets above), so a later check of the caller alone could not take it
             // back.  The words found are kept (`seed`): each was found by a check of every
             // path of its function, whatever that function was given, and holds in any run.
-            let wants = |c: &Outcome| c.wants_written.iter().any(|n| wr.contains_key(n));
+            let wants = |c: &Outcome| {
+                c.wants_written
+                    .iter()
+                    .any(|n| wr.contains_key(n) || initializers.contains_key(n))
+            };
             if restarted || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants)) {
                 break;
             }
             restarted = true;
             rounds = 0;
             seed = wr.clone();
+            // These are starting guesses. The first new check of each
+            // initializer replaces its seed, even if the check fails.
+            // A change then schedules every user via assumed_written.
+            seed.extend(std::mem::take(&mut initializers));
             outs.clear();
             outs.extend(first.iter().map(|o| FuncOutcome {
                 report: o.report.clone(),
@@ -2037,7 +2067,11 @@ pub(super) fn ct_auto(
         dparams = more_params;
         dext = more_ext;
         secret_ret = more_ret;
-        wr = more_wr;
+        wr = if restarted && rounds == 1 {
+            seed.clone()
+        } else {
+            more_wr
+        };
         for (n, f) in grow.iter().zip(grow_facts) {
             if let Some(d) = crate::ct::add_need(extra.get_mut(n), &want[n]) {
                 extra.insert(n.clone(), d);

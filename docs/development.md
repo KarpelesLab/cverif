@@ -59,14 +59,16 @@ Check the JSON reports from Trezor 2.13.1 with the chains present in each image.
 
 ```sh
 python3 scripts/check-ct-hmac.py secmon.json sha256
-python3 scripts/check-ct-hmac.py firmware.json sha256 sha512 keccak
+python3 scripts/check-ct-hmac.py firmware.json sha256 sha512 keccak ed25519
 ```
 
 The script checks that the initializers, update and finalization routines and
 shared wipe were reached with the relevant callers. Missing edges, zero paths,
 unchecked timing and timing violations fail the check. It accepts bounded
 timing results for reproducing diagnostics and prints the status of each
-function. Always inspect the report for incomplete proofs and other findings.
+function. The `ed25519` check requires the Keccak calls made by
+`ed25519_sign_ext_keccak`. Its other operations are outside this check.
+Always inspect the report for incomplete proofs and other findings.
 
 `tests/discover.rs` strips the symbols from linked images and measures what
 `--discover` finds against the ELF file (function starts and `$t`/`$d` bytes),
