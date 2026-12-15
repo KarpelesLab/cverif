@@ -83,6 +83,9 @@ fn owner_arguments(
     module: &str,
     mut base: String,
 ) -> Result<(String, Vec<String>)> {
+    if src.peek() != "<" && names.types.aliases.contains_key(&base) {
+        return Ok((base, Vec::new()));
+    }
     let mut depth = 0;
     while names.types.aliases.get(&base).is_some_and(|alias| alias.identity()) {
         let mut inner = *src;
@@ -248,7 +251,13 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
                 // A type argument such as bytes::<Buffer<u16, 4>>() can
                 // be the only concrete mention of Buffer in the crate.
                 // Discover its layout even when both angles share a token.
-                let Some(args) = layout_arguments(Cursor::new(&src.t[i..], src.file)) else {
+                // A bare use has no argument list to discover. Schedule
+                // its possible default layout at the declaration instead.
+                let args = if start > 0 && src.t[start - 1].text == "type" {
+                    Vec::new()
+                } else if let Some(args) = layout_arguments(Cursor::new(&src.t[i..], src.file)) {
+                    args
+                } else {
                     continue;
                 };
                 let args: Vec<_> = args.into_iter().map(|arg| (Some(d.module.clone()), arg)).collect();

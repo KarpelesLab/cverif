@@ -21,9 +21,16 @@ pub(super) fn record_target(names: &Names, mut base: String, mut args: Vec<Sourc
 }
 
 #[derive(Clone)]
+struct Parameter {
+    name: String,
+    length: bool,
+    default: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
 pub(super) struct Definition {
     module: String,
-    params: Vec<(String, bool)>,
+    params: Vec<Parameter>,
     target: Vec<String>,
     // Block aliases share the pending scope while the block's type and
     // constant declarations resolve. Freeze it before reading statements.
@@ -31,15 +38,28 @@ pub(super) struct Definition {
 }
 
 impl Definition {
-    pub(super) fn parse(module: &str, mut head: Cursor<'_>, local: bool) -> Result<Self> {
+    pub(super) fn parse(module: &str, head: Cursor<'_>, local: bool) -> Result<Self> {
+        // The final default can be a nested type adjacent to the alias
+        // assignment. Split joint angles in type syntax, e.g. A<T=Id<u8>>=T.
+        let mut tokens = Vec::new();
+        for token in head.t {
+            let parts: &[&str] = match token.text {
+                ">>=" => &[">", ">", "="],
+                ">=" => &[">", "="],
+                ">>" => &[">", ">"],
+                text => &[text],
+            };
+            tokens.extend(parts.iter().map(|text| Token { text, ..token.clone() }));
+        }
+        let mut head = Cursor::new(&tokens, head.file);
         head.expect("<")?;
-        let mut params = Vec::new();
+        let mut params = Vec::<Parameter>::new();
         loop {
             let length = head.eat("const");
             let name = head.ident()?.to_owned();
             if matches!(name.as_str(), "_" | "Self" | "core" | "std")
                 || primitive_name(&name)
-                || params.iter().any(|(p, _)| p == &name)
+                || params.iter().any(|p| p.name == name)
                 || params.len() >= 32
             {
                 return Err("invalid generic Rust alias parameter".into());
@@ -48,22 +68,42 @@ impl Definition {
                 head.expect(":")?;
                 head.expect("usize")?;
             }
-            params.push((name, length));
-            if !head.eat(",") || matches!(head.peek(), ">" | ">=") {
+            let default = if head.eat("=") {
+                let value = bounds::take_type(&mut head)?;
+                if value.t.is_empty() || value.t.iter().any(|t| matches!(t.text, "Self" | "_")) {
+                    return Err("invalid generic Rust alias default".into());
+                }
+                Some(value.t.iter().map(|t| t.text.to_owned()).collect())
+            } else {
+                if params.last().is_some_and(|p| p.default.is_some()) {
+                    return Err("required alias parameter follows a default".into());
+                }
+                None
+            };
+            params.push(Parameter { name, length, default });
+            if !head.eat(",") || head.peek() == ">" {
                 break;
             }
         }
-        if !head.eat(">=") {
-            head.expect(">")?;
-            head.expect("=")?;
-        }
-        if head.t.is_empty()
-            || head.t.iter().any(|t| t.text == "Self")
-            || params
-                .iter()
-                .any(|(p, length)| !length && !head.t.iter().any(|t| t.text == p))
-        {
+        head.expect(">")?;
+        head.expect("=")?;
+        if head.t.is_empty() || head.t.iter().any(|t| t.text == "Self") {
             return Err("unsupported generic Rust alias target".into());
+        }
+        for (i, param) in params.iter().enumerate() {
+            if !param.length && !head.t.iter().any(|t| t.text == param.name) {
+                return Err("unused Rust alias type parameter".into());
+            }
+            // An unqualified parameter in a default must already be bound.
+            // Never capture an outer name with the same spelling instead.
+            if let Some(value) = &param.default
+                && value
+                    .iter()
+                    .enumerate()
+                    .any(|(j, t)| (j == 0 || value[j - 1] != "::") && params[i..].iter().any(|p| p.name == *t))
+            {
+                return Err("forward reference in Rust alias default".into());
+            }
         }
         Ok(Self {
             module: module.to_owned(),
@@ -74,23 +114,30 @@ impl Definition {
     }
 
     pub(super) fn identity(&self) -> bool {
-        matches!(self.params.as_slice(), [(name, false)] if self.target.as_slice() == std::slice::from_ref(name))
+        matches!(self.params.as_slice(), [p] if !p.length && self.target.as_slice() == std::slice::from_ref(&p.name))
+    }
+
+    fn lexical<'a>(&self, names: &'a Names) -> std::borrow::Cow<'a, Names> {
+        if let Some(scope) = &self.scope
+            && !Arc::ptr_eq(scope, &names.block)
+            && (!scope.imports.is_empty()
+                || !names.block.imports.is_empty()
+                || !scope.constants.is_empty()
+                || !names.block.constants.is_empty())
+        {
+            let mut lexical = names.clone();
+            lexical.block = scope.clone();
+            std::borrow::Cow::Owned(lexical)
+        } else {
+            std::borrow::Cow::Borrowed(names)
+        }
     }
 
     fn record(&self, names: &Names) -> Option<(String, Vec<String>)> {
-        let mut lexical;
-        let scope = if let Some(scope) = &self.scope
-            && (!scope.imports.is_empty() || !names.block.imports.is_empty())
-        {
-            lexical = names.clone();
-            lexical.block = scope.clone();
-            &lexical
-        } else {
-            names
-        };
-        let tokens = self.tokens();
+        let scope = self.lexical(names);
+        let tokens = tokens(&self.target);
         let mut target = Cursor::new(&tokens, 0);
-        let base = methods::qualified(&mut target, scope, &self.module).ok()?;
+        let base = methods::qualified(&mut target, &scope, &self.module).ok()?;
         let args = if target.t.is_empty() {
             Vec::new()
         } else {
@@ -104,11 +151,53 @@ impl Definition {
     // alias. Every argument keeps its own source module through reordering,
     // repeated parameters, fixed arguments and further aliases.
     pub(super) fn forwarded(&self, names: &Names, actual: &[SourceArg]) -> Option<Application> {
-        if actual.len() != self.params.len() {
+        if actual.len() > self.params.len() {
             return None;
         }
+        let mut actual = actual.to_vec();
+        for p in &self.params[actual.len()..] {
+            // Layout discovery uses the same simple path or integer
+            // spellings accepted for generic record arguments.
+            let value = p.default.as_ref()?;
+            let arg = if let [name] = value.as_slice()
+                && let Some(i) = self.params.iter().position(|p| p.name == *name)
+            {
+                actual.get(i)?.clone()
+            } else {
+                let tokens = tokens(value);
+                let mut src = Cursor::new(&tokens, 0);
+                if p.length && src.peek().starts_with(|c: char| c.is_ascii_digit()) {
+                    src.next().ok()?;
+                } else {
+                    src.ident().ok()?;
+                    while src.eat("::") {
+                        src.ident().ok()?;
+                    }
+                }
+                src.done().ok()?;
+                let mut spelling = value.concat();
+                // A qualified trait call can originate in a different
+                // block. Freeze a default before forwarding it to record
+                // lookup there. Layout discovery has no local scope yet.
+                if let std::borrow::Cow::Owned(lexical) = self.lexical(names) {
+                    if p.length {
+                        let mut arg = Cursor::new(&tokens, 0);
+                        spelling = memory::length(&mut arg, &lexical, &self.module).ok()?.to_string();
+                        arg.done().ok()?;
+                    } else if let Some(name) = lexical.primitive_name(&self.module, &spelling) {
+                        spelling = name.to_owned();
+                    } else if lexical.resolve(&self.module, &spelling).ok()?
+                        != names.resolve(&self.module, &spelling).ok()?
+                    {
+                        return None;
+                    }
+                }
+                (Some(self.module.clone()), spelling)
+            };
+            actual.push(arg);
+        }
         if let [name] = self.target.as_slice()
-            && let Some(index) = self.params.iter().position(|(p, length)| !length && p == name)
+            && let Some(index) = self.params.iter().position(|p| !p.length && &p.name == name)
         {
             // An identity alias can name an impl owner too.
             let (origin, spelling) = &actual[index];
@@ -119,7 +208,7 @@ impl Definition {
         let args = args
             .into_iter()
             .map(|name| {
-                if let Some(index) = self.params.iter().position(|(p, _)| p == &name) {
+                if let Some(index) = self.params.iter().position(|p| p.name == name) {
                     actual[index].clone()
                 } else {
                     (Some(self.module.clone()), name)
@@ -137,7 +226,7 @@ impl Definition {
             return false;
         };
         args.len() == self.params.len()
-            && args.iter().zip(&self.params).all(|(a, (name, _))| a == name)
+            && args.iter().zip(&self.params).all(|(a, p)| *a == p.name)
             && names.types.instances.get(&base).is_some_and(|instances| {
                 instances.iter().any(|(actual, owner)| {
                     *owner == ty
@@ -145,22 +234,21 @@ impl Definition {
                         && actual
                             .iter()
                             .zip(&self.params)
-                            .all(|(value, (_, length))| value.value.is_some() == *length)
+                            .all(|(value, p)| value.value.is_some() == p.length)
                 })
             })
     }
+}
 
-    fn tokens(&self) -> Vec<Token<'_>> {
-        self.target
-            .iter()
-            .map(|text| Token {
-                text,
-                line: 1,
-                fragment: None,
-                local: None,
-            })
-            .collect()
-    }
+fn tokens(text: &[String]) -> Vec<Token<'_>> {
+    text.iter()
+        .map(|text| Token {
+            text,
+            line: 1,
+            fragment: None,
+            local: None,
+        })
+        .collect()
 }
 
 /// Pre-scan local aliases for record layout requests only. The body
@@ -230,7 +318,7 @@ pub(super) fn read(c: &mut Tokens<'_, '_>, prog: &mut Program, names: &Names, mo
     let Ok(path) = methods::qualified(&mut scan, names, module) else {
         return Ok(None);
     };
-    if scan.peek() != "<" || !names.types.aliases.contains_key(&path) {
+    if !names.types.aliases.contains_key(&path) {
         return Ok(None);
     }
     let ty = instantiate(&mut scan, prog, names, module, &path)?;
@@ -267,56 +355,60 @@ pub(super) fn instantiate(
     scoped.types.active_aliases.push(path.to_owned());
 
     let mut args = Cursor::new(c.t, c.file);
-    args.expect("<")?;
-    for (i, (param, length)) in definition.params.iter().enumerate() {
-        if i > 0 {
-            args.expect(",")?;
-        }
-        let (tokens, joint) = bounds::type_tokens(&mut args, true)?;
-        let mut split;
-        let mut arg = if joint {
-            split = tokens.t.to_vec();
-            split.last_mut().unwrap().text = ">";
-            Cursor::new(&split, tokens.file)
+    let mut closed = !args.eat("<") || args.eat(">");
+    for param in &definition.params {
+        let mut owned;
+        // Explicit arguments use the caller. Omitted ones use the
+        // definition's scope with all preceding arguments installed.
+        let (mut arg, source, origin) = if closed {
+            let default = param.default.as_ref().ok_or("missing generic Rust alias argument")?;
+            owned = tokens(default);
+            (Cursor::new(&owned, c.file), &scoped, definition.module.as_str())
         } else {
-            tokens
+            let (mut value, joint) = bounds::type_tokens(&mut args, true)?;
+            if joint {
+                owned = value.t.to_vec();
+                owned.last_mut().unwrap().text = ">";
+                value = Cursor::new(&owned, value.file);
+            }
+            closed = joint || args.eat(">");
+            if !closed {
+                args.expect(",")?;
+                closed = args.eat(">");
+            }
+            (value, &caller, module)
         };
-        if *length {
+        if param.length {
             if arg.peek().starts_with(|c: char| c.is_ascii_digit())
                 && !arg.peek().ends_with("usize")
-                && expr::literal(arg.loc(), arg.peek(), &caller.types)?.ty != expr::INFER
+                && expr::literal(arg.loc(), arg.peek(), &source.types)?.ty != expr::INFER
             {
                 return Err("expected a usize alias argument".into());
             }
-            let n = memory::length(&mut arg, &caller, module)?;
+            let n = memory::length(&mut arg, source, origin)?;
             Arc::make_mut(&mut scoped.block)
                 .constants
-                .insert(param.clone(), Some((UINT, n.into())));
+                .insert(param.name.clone(), Some((UINT, n.into())));
         } else {
             let spelling = arg;
-            let ty = tagged::signature_type(&mut arg, prog, &caller, module, false)?;
+            let ty = tagged::signature_type(&mut arg, prog, source, origin, false)?;
             // A type parameter can shadow an item. The qualified spelling
             // self::T must continue to name that item, even in this alias.
-            let key = format!("<alias{}>::{param}", caller.types.alias_depth);
-            Arc::make_mut(&mut scoped.block)
-                .imports
-                .insert(modules::join(&definition.module, param), key.clone());
-            if let Some(name) = associated::primitive_target(&caller, module, spelling) {
+            let key = format!("<alias{}>::{}", caller.types.alias_depth, param.name);
+            if let Some(name) = associated::primitive_target(source, origin, spelling) {
                 scoped.primitive_names.insert(key.clone(), name);
             }
+            Arc::make_mut(&mut scoped.block)
+                .imports
+                .insert(modules::join(&definition.module, &param.name), key.clone());
             scoped.types.named.insert(key, ty);
         }
         arg.done()?;
-        if i + 1 == definition.params.len() {
-            if !joint {
-                args.eat(",");
-                args.expect(">")?;
-            }
-        } else if joint {
-            return Err("missing generic Rust alias argument".into());
-        }
     }
-    let tokens = definition.tokens();
+    if !closed {
+        return Err("too many generic Rust alias arguments".into());
+    }
+    let tokens = tokens(&definition.target);
     let mut target = Cursor::new(&tokens, c.file);
     let ty = tagged::signature_type(&mut target, prog, &scoped, &definition.module, false)?;
     target.done()?;

@@ -1356,6 +1356,9 @@ impl<'a> Parser<'_, 'a> {
                         {
                             let alias = self.names.types.aliases.contains_key(&path);
                             let owner = if alias {
+                                if c.t.get(1).is_some_and(|t| t.text == ">") {
+                                    return Err("Rust alias expression needs explicit arguments".into());
+                                }
                                 let ty = aliases::instantiate(c, self.prog, &self.names, self.module, &path)?;
                                 let Some(owner) = self.names.types.paths.get(&ty) else {
                                     c.expect("::")?;

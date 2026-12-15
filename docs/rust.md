@@ -554,14 +554,20 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   still names the module item. An alias keeps the original type's methods
   and layout requirements.
 - Generic type aliases can declare type and `const N: usize` parameters at
-  module or block scope. For example, `type Buffer<T, const N: usize> =
-  [T; N];` lets a function use `&Buffer<u16, 4>`. Arguments resolve at
-  the use site. The alias target uses its defining scope, including local
-  constants and qualified paths such as `self::Word`. Aliases can refer to
-  other aliases, forward arguments to generic records, and use supported
-  arrays, pointers, tuples, `Option` and `Result` types. Expansion stops
-  at 24 levels or 128 applications. Cycles, parameter defaults, bounds and
-  const expressions beyond supported array lengths remain unsupported.
+  module or block scope. Trailing defaults can use earlier parameters.
+  For example, `type Buffer<T = u8, const N: usize = 4> = [T; N];`
+  makes `Buffer` an array of four bytes. `Buffer<u16>` changes the element
+  type and `Buffer<u16, 2>` also changes the length. With
+  `type Pair<T, U = T> = (T, U);`, `Pair<u16>` has two `u16` fields.
+  Explicit arguments resolve at the use site. Defaults and the target
+  use the alias's defining scope, including local constants and qualified
+  paths such as `self::Word`. In expressions, the verifier cannot assume
+  that inference chose a default in a call like `Alias::new()`.
+  Aliases can refer to other aliases, forward arguments to generic records,
+  and use supported arrays, pointers, tuples, `Option` and `Result` types.
+  Expansion stops at 24 levels or 128 applications. Cycles, forward
+  references between parameters, bounds and const expressions beyond
+  supported array lengths remain unsupported.
   An unresolved inherent impl on a generic alias can block implicit
   method calls with the same name. An explicit trait path still identifies
   which implementation to use.

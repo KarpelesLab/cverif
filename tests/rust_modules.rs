@@ -674,7 +674,7 @@ fn block_aliases_do_not_fall_back_to_outer_declarations() {
         "type Word = u8; type Word = u8; 0",
         "type Word = u8; struct Word(u32); 0",
         "use core::mem::size_of as Word; type Word = u32; 0",
-        "type Word<T=u8> = T; 0",
+        "type Word<T: Copy=u8> = T; 0",
         "type Word = u8 extra; 0",
         "type u8 = u16; 0",
         "#[cfg(maybe)] type Word = u8; 0",
@@ -809,4 +809,99 @@ fn unreadable_inherent_alias_impl_cannot_select_a_derived_method() {
     };
     assert!(matches!(report("f"), Status::Unsupported(_)));
     assert_eq!(report("g"), Status::Proved);
+}
+
+#[test]
+fn rustc_defaults_bind_earlier_parameters_and_keep_the_alias_scope() {
+    rust_source::check_fixture_with("rust_alias_defaults", 17, |image| {
+        let source = include_str!("corpus/rust_alias_defaults.rs");
+        let compact = source
+            .replace("Word<T>> = (T, U)", "Word<T>>=(T, U)")
+            .replace("Pair<u8> =", "Pair<u8,> =")
+            .replace("y: Word =", "y: Word<> =");
+        let p = cverif::rust::parse_text("defaults.rs", &compact).unwrap();
+        for f in verify(&p, image, &Default::default()).funcs {
+            assert_eq!(f.status, Status::Proved, "{}", f.name);
+        }
+
+        let changed = source
+            .replace("Word<T = u16>", "Word<T = u8>")
+            .replace("U = T>", "U = u32>")
+            .replace("M: usize = N", "M: usize = 2")
+            .replace("U = Word<T>>", "U = u32>")
+            .replace("x[1]", "x[0]")
+            .replace("COUNT: usize = 5", "COUNT: usize = 3")
+            .replace("LENGTH: usize = 4", "LENGTH: usize = 2")
+            .replace("x: 17", "x: 19")
+            .replace("type Element = u16;", "type Element = u8;")
+            .replace("B = A>", "B = u32>");
+        let p = cverif::rust::parse_text("defaults.rs", &changed).unwrap();
+        let reports = verify(&p, image, &Default::default()).funcs;
+        let status = |name| &reports.iter().find(|f| f.name == name).unwrap().status;
+        for name in [
+            "default_word",
+            "default_pair",
+            "earlier_type",
+            "bare_size",
+            "earlier_const",
+            "nested",
+            "nested_argument",
+            "read",
+            "defining_module",
+            "defining_block",
+            "overridden",
+            "default_record",
+            "partial_record",
+            "scoped_trait",
+        ] {
+            assert!(matches!(status(name), Status::Mismatch(_)), "{name} {:?}", status(name));
+        }
+        for name in ["explicit", "fallible", "direct_trait"] {
+            assert_eq!(*status(name), Status::Proved, "{name}");
+        }
+    });
+}
+
+#[test]
+fn unsupported_generic_alias_defaults_never_use_outer_bindings() {
+    for body in [
+        "type A<T=u8, U> = (T,U); 0",
+        "type A<T=,> = T; 0",
+        "type A<T=T> = T; 0",
+        "type A<T=U,U=u8> = (T,U); 0",
+        "type A<const N:usize=M,const M:usize=2>=[u8;N]; 0",
+        "type A<T=A> = T; let y:A = 0; y",
+        "type A<T=B> = T; type B<U=A> = U; let y:A = 0; y",
+        "type A<T=Missing> = T; let y:A = 0; y",
+        "type A<T=3> = T; let y:A = 0; y",
+        "type A<const N:usize=3u8> = [u8; N]; size_of::<A>() as u32",
+        "type A<const N:usize=3+1> = [u8; N]; size_of::<A>() as u32",
+        "type A<const N:usize=u32> = [u8; N]; size_of::<A>() as u32",
+        "type A<T,U=T> = (T,U); let y:A = Default::default(); y.0",
+        "type A<T=u8> = T; let y:A<u8,u32> = 0; y",
+        "type A<T=u8> = T; A::<>::default()",
+    ] {
+        let src = format!(
+            "use core::mem::size_of; type T=u32; type U=u32; const M:usize=3; #[no_mangle] fn f()->u32 {{ {body} }}"
+        );
+        let p = cverif::rust::parse_text("defaults.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{body}");
+    }
+}
+
+#[test]
+fn defaulted_alias_impl_with_unknown_owner_blocks_inherent_fallback() {
+    let source = r#"
+        #[repr(C)] #[derive(Default)] struct Wrap<T> { value: T }
+        type Id<T> = T;
+        type Alias<T = Id<u32>> = Wrap<T>;
+        impl Alias { fn default() -> Self { Self { value: 7 } } }
+        #[no_mangle] fn f() -> u32 { Wrap::<u32>::default().value }
+    "#;
+    let p = cverif::rust::parse_text("defaults.rs", source).unwrap();
+    let img = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert!(matches!(
+        verify(&p, &img, &Default::default()).funcs[0].status,
+        Status::Unsupported(_)
+    ));
 }

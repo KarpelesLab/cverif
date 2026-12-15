@@ -528,7 +528,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                     t.text != "::"
                         && (i == 0 || d.head.t[i - 1].text != "::")
                         && qualified(&mut probe, names, &d.module)
-                            .is_ok_and(|path| probe.peek() == "<" && names.types.aliases.contains_key(&path))
+                            .is_ok_and(|path| names.types.aliases.contains_key(&path))
                 })
             {
                 for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {

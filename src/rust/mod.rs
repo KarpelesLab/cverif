@@ -432,7 +432,7 @@ impl<'s> Tokens<'_, 's> {
             return Ok(ty);
         }
         let mut path = names.resolve(module, &name)?;
-        if self.peek() == "<" {
+        if self.peek() == "<" || names.types.aliases.contains_key(&path) {
             if names.standard_item(&path) == Some("num::NonZero") {
                 return nonzero::generic(self, names, module, 0);
             }
