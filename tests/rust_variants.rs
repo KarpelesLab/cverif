@@ -173,35 +173,44 @@ fn sparse_tags_and_payload_offsets_matter() {
     ));
 }
 
+fn check_enum_mutations(image: &Image, src: &str, changes: &[(&str, &str, &str)]) {
+    for &(function, old, new) in changes {
+        assert!(src.contains(old), "{function} missing {old}");
+        let p = cverif::rust::parse_text("abi.rs", &src.replace(old, new)).unwrap();
+        let mut opts = cverif::verify::Options::default();
+        opts.only.push(function.into());
+        let r = verify(&p, image, &opts).funcs.remove(0);
+        assert!(
+            matches!(r.status, Status::Mismatch(_)),
+            "{function} {new} {:?}",
+            r.status
+        );
+    }
+}
+
 #[test]
 fn rustc_data_enum_abi() {
     rust_source::check_fixture_with("rust_enum_abi", 12, |image| {
         let src = include_str!("corpus/rust_enum_abi.rs");
-        for (function, old, new) in [
-            ("native_word", "n ^ x", "n ^ x ^ 2"),
-            ("word_on_stack", "c ^ n", "b ^ n"),
-            ("c_word", "wrapping_add(x)", "wrapping_sub(x)"),
-            ("native_byte", "=> n,", "=> n & 1,"),
-            ("c_byte", "=> Byte::Empty", "=> Byte::Number(0)"),
-            ("reverse_three", "Triple::Values(b, a)", "Triple::Values(a, b)"),
-            ("native_shared", "value ^ 7", "value ^ 8"),
-            ("native_shared", "Shared::Byte(b ^ 2)", "Shared::Byte(b)"),
-            ("c_shared", "value ^ b", "value ^ a"),
-            ("native_wide", "n ^ x as u64", "n ^ x as u64 ^ 0x100000000"),
-            ("c_wide", "=> x as u64", "=> 3u64"),
-            ("long_tag", "0x1_0000_0000", "0x1_0000_0001"),
-            ("float_sample", "Value(-x)", "Value(x)"),
-        ] {
-            let p = cverif::rust::parse_text("abi.rs", &src.replace(old, new)).unwrap();
-            let mut opts = cverif::verify::Options::default();
-            opts.only.push(function.into());
-            let r = verify(&p, image, &opts).funcs.remove(0);
-            assert!(
-                matches!(r.status, Status::Mismatch(_)),
-                "{function} {new} {:?}",
-                r.status
-            );
-        }
+        check_enum_mutations(
+            image,
+            src,
+            &[
+                ("native_word", "n ^ x", "n ^ x ^ 2"),
+                ("word_on_stack", "c ^ n", "b ^ n"),
+                ("c_word", "wrapping_add(x)", "wrapping_sub(x)"),
+                ("native_byte", "=> n,", "=> n & 1,"),
+                ("c_byte", "=> Byte::Empty", "=> Byte::Number(0)"),
+                ("reverse_three", "Triple::Values(b, a)", "Triple::Values(a, b)"),
+                ("native_shared", "value ^ 7", "value ^ 8"),
+                ("native_shared", "Shared::Byte(b ^ 2)", "Shared::Byte(b)"),
+                ("c_shared", "value ^ b", "value ^ a"),
+                ("native_wide", "n ^ x as u64", "n ^ x as u64 ^ 0x100000000"),
+                ("c_wide", "=> x as u64", "=> 3u64"),
+                ("long_tag", "0x1_0000_0000", "0x1_0000_0001"),
+                ("float_sample", "Value(-x)", "Value(x)"),
+            ],
+        );
     });
 }
 
@@ -446,7 +455,10 @@ fn unsupported_enum_signature_shapes_stay_rejected() {
     for src in [
         "#[repr(u8)] enum V { A(), B{} }",
         "#[repr(C)] enum V { A(u32), B }",
-        "#[repr(u8)] enum V { A([u8; 5]), B }",
+        "#[repr(u8)] enum V { A([u8; 0]), B }",
+        "struct S(u8); #[repr(u8)] enum V { A(S), B }",
+        "#[repr(C, align(16))] struct S(u16); #[repr(u8)] enum V { A(S), B }",
+        "#[repr(C)] struct S(*const u8); #[repr(u8)] enum V { A(S), B }",
     ] {
         let src = format!("{src} #[no_mangle] pub fn f(v:V)->V {{ v }}");
         assert!(
@@ -492,4 +504,109 @@ fn indirect_return_requires_only_the_active_bytes_within_the_buffer() {
         outside.splice(6..6, [1, 0x72]);
         assert!(matches!(report(&src, &outside).status, Status::Mismatch(_)));
     }
+}
+
+#[test]
+fn rustc_aggregate_enum_payloads() {
+    rust_source::check_fixture_with("rust_enum_aggregates", 13, |image| {
+        let src = include_str!("corpus/rust_enum_aggregates.rs");
+        check_enum_mutations(
+            image,
+            src,
+            &[
+                ("flip", "[bytes[1], bytes[0]]", "[bytes[0], bytes[1]]"),
+                ("sample", "bytes[4]", "bytes[3]"),
+                ("sample", "data[0] ^ data[1]", "data[1] ^ data[1]"),
+                ("packet", "[x, 42]", "[x, 43]"),
+                ("change", "data[1] ^=", "data[0] ^="),
+                ("decode", "record.1[1]", "record.1[2]"),
+                ("adjust", "r.0.kind ^= x", "r.0.kind ^= 0"),
+                ("write_header", "[3, b, 17]", "[3, b, 18]"),
+                ("get_single", "=> s.0", "=> s.0 ^ 1"),
+                ("get_word", "=> w.0", "=> w.0 ^ 2"),
+                ("get_array", "=> a[0]", "=> a[0] ^ 4"),
+                ("local_array", "=> a[1]", "=> a[0]"),
+                ("packed", "=> p.0 as u32", "=> p.0 as u32 ^ 1"),
+                ("aligned", "x ^ a.0", "x ^ a.0 ^ 3"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn nested_bool_array_validity_is_guarded_by_the_discriminant() {
+    for abi in ["", "extern \"C\""] {
+        let src = format!(
+            "#[repr(C)] struct Flags([bool; 2]);
+             #[repr(u8)] enum V {{ Flags(Flags), Raw([u8; 2]) }}
+             #[no_mangle] pub {abi} fn f(v:V)->V {{ v }}"
+        );
+        // lsls r2,r0,#31; bmi 1f; movs r1,#2; lsls r1,r1,#16; bics r0,r1; 1: bx lr
+        // Bit 17 is always zero for a bool and unrestricted for a raw byte.
+        let mut code = [0xc2, 7, 2, 0xd4, 2, 0x21, 9, 4, 0x88, 0x43, 0x70, 0x47];
+        assert_eq!(report(&src, &code).status, Status::Proved);
+        code[3] = 0xd5; // bpl, mask the raw byte instead
+        assert!(matches!(report(&src, &code).status, Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn nested_struct_assignment_and_return_leave_padding_unobserved() {
+    let decl = "#[repr(C)] #[derive(Copy, Clone)] struct Header(u8,u16);
+        #[repr(u8)] #[derive(Copy, Clone)] enum V { Data(Header), Empty }";
+    // Copy the tag at 0, the byte at 2 and halfword at 4. The
+    // enclosing enum has padding at 1 and Header has padding at 3.
+    for function in ["fn f(v:V)->V { v }", "fn f(d:&mut V,s:&V) { *d = *s; }"] {
+        let src = format!("{decl} #[no_mangle] pub {function}");
+        let mut code = [
+            0x0a, 0x78, 2, 0x70, 0x8a, 0x78, 0x82, 0x70, 0x8a, 0x88, 0x82, 0x80, 0x70, 0x47,
+        ];
+        assert_eq!(report(&src, &code).status, Status::Proved, "{function}");
+        code[4] = 0xca; // copy the padding byte instead of the first field
+        assert!(matches!(report(&src, &code).status, Status::Mismatch(_)));
+    }
+    // A direct constructor can also receive an existing padded record.
+    let src = format!("{decl} #[no_mangle] pub fn f(d:&mut V,s:&Header) {{ *d = V::Data(*s); }}");
+    let code = [
+        0x0a, 0x78, 0x4b, 0x88, 0x82, 0x70, 0x83, 0x80, 0, 0x22, 2, 0x70, 0x70, 0x47,
+    ];
+    assert_eq!(report(&src, &code).status, Status::Proved);
+}
+
+#[test]
+fn enum_payloads_cannot_hide_a_destructor() {
+    for repr in ["", "#[repr(u8)]"] {
+        let src = format!(
+            "#[repr(C)] struct Guard(u8);
+             impl Drop for Guard {{ fn drop(&mut self) {{}} }}
+             {repr} enum V {{ Empty, Data(Guard) }}"
+        );
+        assert!(cverif::rust::parse_text("drop.rs", &src).is_err());
+    }
+}
+
+#[test]
+fn packed_payload_validity_spans_three_input_words() {
+    let src = "#[repr(u64)] enum Key { A = 1, B = 0x8000000000000001 }
+        #[repr(C, packed)] struct Packed(Key);
+        #[repr(u8)] enum V { Key(Packed), Bytes([u8; 8]) }
+        #[no_mangle] pub fn f(v:V)->V { v }";
+    // Copy bytes 0..8 from r1 to r0, then retain only bit 7 in byte 8
+    // on the Key path. That byte contains the top bits of the u64 at 1.
+    let check = |branch, mask| {
+        let mut code = Vec::new();
+        for off in 0..8u16 {
+            code.extend((0x780a | (off << 6)).to_le_bytes()); // ldrb r2,[r1,#off]
+            code.extend((0x7002 | (off << 6)).to_le_bytes()); // strb r2,[r0,#off]
+        }
+        code.extend([
+            0x0a, 0x7a, 0x0b, 0x78, 0, 0x2b, 1, branch, mask, 0x23, 0x1a, 0x40, 2, 0x72, 0x70, 0x47,
+        ]);
+        report(src, &code).status
+    };
+    assert_eq!(check(0xd1, 128), Status::Proved);
+    // Discarding bit 7 loses a valid Key. Reversing the branch
+    // instead discards high bits of the unrestricted Bytes variant.
+    assert!(matches!(check(0xd1, 0), Status::Mismatch(_)));
+    assert!(matches!(check(0xd0, 128), Status::Mismatch(_)));
 }

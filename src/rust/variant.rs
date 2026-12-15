@@ -1,4 +1,4 @@
-//! Data enums with scalar fields. An integer representation specifies the tag
+//! Data enums with scalar or aggregate fields. An integer representation specifies the tag
 //! and payload layout. Other enums get a private layout for local use only.
 
 use super::{block_expr::sequence, expr::expr, *};
@@ -6,7 +6,8 @@ use crate::term::{T, Terms};
 use std::collections::HashSet;
 
 /// The tag is the only common field of the logical record. Keep all
-/// alternatives in declaration order, with absolute offsets in that record.
+/// alternatives in declaration order. Each contains the scalar leaves
+/// of its payload, with absolute offsets in that record. Omit padding.
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     pub tag_ty: TypeId,
@@ -18,17 +19,73 @@ pub(crate) struct Layout {
 
 type Alternative = (u64, Vec<Field>);
 
+/// The source keeps the aggregate for patterns and constructors. For
+/// entry validity, return comparison and assignment through a reference,
+/// enumerate the individual values without touching struct padding.
+fn payload_fields(
+    p: &Program,
+    types: &types::Types,
+    field: &Field,
+    out: &mut Vec<Field>,
+    remaining: &mut u32,
+    depth: usize,
+) -> Result<()> {
+    if depth > 64 {
+        return Err("Rust enum payload nesting limit".into());
+    }
+    let ty = field.ty;
+    if p.is_arith(ty) {
+        *remaining = remaining.checked_sub(1).ok_or("Rust enum payload expansion limit")?;
+        out.push(field.clone());
+    } else if let Some((elem, len)) = memory::fixed(p, ty) {
+        if !p.is_arith(elem) || len == 0 || len > *remaining {
+            return Err("unsupported Rust enum array field".into());
+        }
+        *remaining -= len;
+        let stride = p.size_of(elem).unwrap();
+        out.extend((0..len).map(|i| Field {
+            name: format!("{}[{i}]", field.name).into(),
+            ty: elem,
+            offset: field.offset + i * stride,
+            ..field.clone()
+        }));
+    } else if types.is_struct(ty) && p.align_of(ty) <= 8 {
+        types.require_layout(ty)?;
+        let Type::Record(id) = *p.ty(ty) else { unreachable!() };
+        for child in &p.records[id as usize].fields {
+            let nested = Field {
+                name: format!("{}.{}", field.name, child.name).into(),
+                offset: field.offset + child.offset,
+                ..child.clone()
+            };
+            payload_fields(p, types, &nested, out, remaining, depth + 1)?;
+        }
+    } else {
+        return Err("unsupported Rust enum payload".into());
+    }
+    Ok(())
+}
+
+/// An array or repr(C) record stays an aggregate even with one scalar
+/// leaf. Only repr(transparent) forwards its field's scalar ABI.
+fn scalar_payload(p: &Program, fields: &[Field]) -> Option<Field> {
+    let [field] = fields else { return None };
+    let mut payload = field.clone();
+    while let Some(&inner) = p.rust_transparent.get(&payload.ty) {
+        payload.ty = inner;
+    }
+    p.is_arith(payload.ty).then_some(payload)
+}
+
 /// rustc can pass the payload independently of the tag if every
 /// nonempty variant has just one scalar of the same width, position
 /// and register class. Unit variants leave that scalar unspecified.
 /// This is a Rust ABI assumption, independent of the specified layout.
-fn scalar_pair(p: &Program, mut tag: Field, variants: &[Alternative]) -> Option<[Field; 2]> {
-    let mut nonempty = variants.iter().filter(|(_, fs)| !fs.is_empty());
-    let [first] = nonempty.next()?.1.as_slice() else {
-        return None;
-    };
-    for (_, fields) in nonempty {
-        let [f] = fields.as_slice() else { return None };
+fn scalar_pair<'a>(p: &Program, mut tag: Field, variants: impl Iterator<Item = &'a [Field]>) -> Option<[Field; 2]> {
+    let mut nonempty = variants.filter(|fs| !fs.is_empty());
+    let mut first = scalar_payload(p, nonempty.next()?)?;
+    for fields in nonempty {
+        let f = scalar_payload(p, fields)?;
         if f.offset != first.offset || p.bits(f.ty) != p.bits(first.ty) || p.is_float(f.ty) != p.is_float(first.ty) {
             return None;
         }
@@ -36,14 +93,14 @@ fn scalar_pair(p: &Program, mut tag: Field, variants: &[Alternative]) -> Option<
     // Only an unsigned byte tag with range 0..=1 becomes an i1.
     // In contrast, a bool payload remains an i8 even if every variant
     // contains one. Higher argument bits remain unconstrained.
-    if p.bits(tag.ty) == 8 && !p.is_signed(tag.ty) && variants.len() == 2 && variants.iter().all(|(k, _)| *k <= 1) {
+    let tags = &p.rust_enums[&tag.ty];
+    if p.bits(tag.ty) == 8 && !p.is_signed(tag.ty) && tags.len() == 2 && tags.iter().all(|&k| k <= 1) {
         tag.ty = BOOL;
     }
-    let mut payload = first.clone();
-    if payload.ty == BOOL {
-        payload.ty = UCHAR;
+    if first.ty == BOOL {
+        first.ty = UCHAR;
     }
-    Some([tag, payload])
+    Some([tag, first])
 }
 
 /// Validate the by-value input in memory order, after any native scalar
@@ -54,13 +111,20 @@ pub(crate) fn assume_input(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T],
         return;
     };
     let read = |tm: &mut Terms, ty, off: u32| {
-        let i = (off / 4) as usize;
-        let w = p.bits(ty);
-        if w == 64 {
-            tm.concat(words[i + 1], words[i])
-        } else {
-            tm.extract(words[i], (off % 4) as u8 * 8, w)
+        // A packed payload can straddle words even for a single scalar.
+        let mut i = (off / 4) as usize;
+        let width = p.bits(ty);
+        let shift = (off % 4) as u8 * 8;
+        let mut taken = width.min(32 - shift);
+        let mut value = tm.extract(words[i], shift, taken);
+        while taken < width {
+            i += 1;
+            let n = (width - taken).min(32);
+            let high = tm.trunc(words[i], n);
+            value = tm.concat(high, value);
+            taken += n;
         }
+        value
     };
     let tag = read(tm, layout.tag_ty, 0);
     let mut valid = tm.fals();
@@ -148,6 +212,10 @@ pub(super) struct Variant {
 }
 
 impl Variant {
+    pub(super) fn contains(&self, ty: TypeId) -> bool {
+        self.fields.iter().any(|f| f.ty == ty)
+    }
+
     fn tag(&self, loc: Loc) -> Expr {
         expr(loc, self.tag_ty, EK::Const(self.tag))
     }
@@ -199,8 +267,8 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
                 };
                 let ty = fields.ty(prog, names, &d.module)?;
                 field_count += 1;
-                if !prog.is_arith(ty) || field_count > 96 {
-                    return Err("unsupported Rust enum payload".into());
+                if field_count > 96 {
+                    return Err("Rust enum field limit".into());
                 }
                 members.push((field, ty));
                 if !fields.eat(",") {
@@ -231,6 +299,21 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     if variants.is_empty() || variants.len() > 96 {
         return Err("unsupported number of Rust variants".into());
     }
+    let offset = if d.export.repr_c_tag {
+        types::align(tag_size, payload_align)?
+    } else {
+        0
+    };
+    let mut remaining = memory::MAX_ELEMENTS;
+    let mut alternatives = Vec::new();
+    for (_, _, tag, fields) in &mut variants {
+        let mut leaves = Vec::new();
+        for field in fields {
+            field.offset += offset;
+            payload_fields(prog, &names.types, field, &mut leaves, &mut remaining, 0)?;
+        }
+        alternatives.push((*tag, leaves));
+    }
     let tag_ty = if let Some(repr) = repr {
         let ty = prog.distinct_copy(repr);
         prog.rust_enums.insert(ty, variants.iter().map(|v| v.2).collect());
@@ -238,32 +321,22 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     } else {
         UINT
     };
-    let offset = if d.export.repr_c_tag {
-        types::align(tag_size, payload_align)?
-    } else {
-        0
-    };
     // Only the tag has a type common to all variants. Keep overlapping
     // payload fields on the individual variants, including their offsets.
     let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
     record.align = record.align.max(payload_align);
     record.size = types::align(size + offset, record.align)?;
-    for (_, _, _, fields) in &mut variants {
-        for field in fields {
-            field.offset += offset;
-        }
-    }
     let tag_field = record.fields[0].clone();
     let ty = types::install_record(prog, format!("Rust enum::{path}"), record);
     // Empty tuple/record variants with no payload anywhere can instead
     // have a scalar calling convention. Keep those off this path.
     if repr.is_some() && field_count > 0 {
-        let alternatives: Vec<_> = variants.iter().map(|(_, _, k, fields)| (*k, fields.clone())).collect();
+        let pair = scalar_pair(prog, tag_field, variants.iter().map(|v| v.3.as_slice()));
         prog.rust_data_enums.insert(
             ty,
             Layout {
                 tag_ty,
-                pair: scalar_pair(prog, tag_field, &alternatives),
+                pair,
                 variants: alternatives,
                 core_paths,
             },
@@ -327,8 +400,8 @@ impl<'a> Parser<'_, 'a> {
                 if !seen.insert(field.offset) {
                     return Err("duplicate variant field".into());
                 }
-                let value = self.parse_expr(&mut fields, 1, depth + 1)?;
-                items.push((field.offset, self.resolve(value, field.ty)?));
+                let value = self.value_at(&mut fields, Some(field.ty), depth + 1)?;
+                items.push((field.offset, value));
                 if !fields.eat(",") {
                     fields.done()?;
                 }
@@ -353,13 +426,15 @@ impl<'a> Parser<'_, 'a> {
             return Err("unsupported Rust enum replacement".into());
         }
         self.names.types.require_layout(ty)?;
-        // A direct constructor already has fresh storage. Avoid creating
-        // a branch and a separate object per variant for this common case.
+        // A direct scalar or array constructor already has fresh storage.
+        // An embedded struct can still contain padding copied from its source.
         let fresh = if let EK::Load(place) = &value.kind
             && let EK::Compound { zero: false, items, .. } = &place.kind
             && let Some((0, tag)) = items.first()
         {
-            self.prog.rust_enums.contains_key(&tag.ty) && matches!(tag.kind, EK::Const(_))
+            self.prog.rust_enums.contains_key(&tag.ty)
+                && matches!(tag.kind, EK::Const(_))
+                && !items.iter().any(|(_, item)| self.names.types.is_struct(item.ty))
         } else {
             false
         };
@@ -398,7 +473,13 @@ impl<'a> Parser<'_, 'a> {
         steps.push(statement(init));
         let mut rebuild = |variant: &Variant| {
             let mut items = vec![(0, variant.tag(loc))];
-            for f in &variant.fields {
+            let fields = self
+                .prog
+                .rust_data_enums
+                .get(&ty)
+                .and_then(|layout| layout.variants.iter().find(|(tag, _)| *tag == variant.tag))
+                .map_or(&variant.fields, |(_, leaves)| leaves);
+            for f in fields {
                 items.push((f.offset, member(base, f.ty, f.offset)));
             }
             store(self.aggregate(loc, ty, items))

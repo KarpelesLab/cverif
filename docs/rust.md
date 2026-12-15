@@ -869,13 +869,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   or `(if flag { a } else { b }).value`. The verifier evaluates the
   expression once and keeps borrowed temporary fields separate from the
   original inputs.
-- Data enums with an explicit integer tag and scalar fields support
-  by-value arguments and results. Under `extern "C"` they use AAPCS
-  aggregate layout. A result larger than four bytes uses a private
-  buffer aligned for the enum and passed in `r0`.
+- Data enums with an explicit integer tag and supported scalar,
+  array or struct fields can be passed and returned by value.
+  Under `extern "C"` they use AAPCS aggregate layout. A result larger
+  than four bytes uses a private buffer aligned for the enum and
+  passed in `r0`.
 - Under the native Rust ABI, cverif assumes a scalar pair if each
-  variant with data contains one field and those fields all have
-  the same width, offset and register class. For example,
+  variant with data contains one scalar field and those fields
+  all have the same width, offset and register class. For example,
   `#[repr(u8)] enum Event { Empty, Word(u32) }` passes its tag and
   payload as separate arguments. The result uses `r0` and `r1`.
   Floating-point payloads follow the selected AAPCS convention.
@@ -884,6 +885,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   a `u8` tag and exactly the discriminants 0 and 1, the tag argument
   is zero-extended and the tag result uses bit zero of `r0`. Other
   tags use their full width. A `bool` payload occupies a byte.
+  A `repr(transparent)` wrapper around a scalar follows the scalar
+  convention. An array or `repr(C)` struct remains an aggregate
+  even when it contains a single scalar.
 - Other native data enums, including variants with multiple fields,
   use one core word up to four bytes. Larger values use the same
   private copy and result buffers as native arrays, aligned for the
@@ -1138,19 +1142,26 @@ requirements.
   assumption. A `match` expression can use literals, byte ranges, constants,
   alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
   enum cases can list all values explicitly.
-- Data enums can have unit, tuple and named variants with scalar fields.
+- Data enums can have unit, tuple and named variants. Fields may be
+  scalars, nonempty fixed arrays of scalars, or nested `repr(C)` and
+  `repr(transparent)` structs made of these types. Packed fields and
+  struct alignments up to eight bytes are supported. Pointer fields,
+  nested destructors and structs with unspecified layouts remain
+  unsupported. Across all variants cverif expands up to 16,384 scalar
+  fields and array elements.
   With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
   cverif supports size and alignment queries and passing the enum by
-  reference or by value. An integer representation lays out each variant with its
-  own tag and fields. Adding `C` places a single payload union after
-  the tag. Patterns on `&E` and `&mut E` bind references to the active
-  fields, including for updates through a mutable reference. Matching
-  `*e` or using an explicit `&` or `&mut` pattern copies scalar bindings
-  by default. An explicit `ref` or `ref mut` in those patterns borrows
-  the original field. Assignment through `&mut E` can also replace the
-  whole enum, as in `*e = Event::Word(n);`. The verifier compares the
-  new tag and all active fields. Padding and inactive payload bytes may
-  be overwritten or left unchanged. Without a supported integer
+  reference or by value. An integer representation lays out each
+  variant with its own tag and fields. Adding `C` places a single
+  payload union after the tag. Patterns on `&E` and `&mut E` bind
+  references to the active fields, including for updates through a
+  mutable reference. Matching `*e` or using an explicit `&` or `&mut`
+  pattern binds fields by value unless `ref` or `ref mut` borrows
+  the original field. Assignment through `&mut E` can also replace
+  the whole enum, as in `*e = Event::Word(n);`. The verifier compares the
+  new tag and all active fields, including every array element.
+  Padding within nested records and inactive payload bytes may be
+  overwritten or left unchanged. Without a supported integer
   representation these enums stay local to a function.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`

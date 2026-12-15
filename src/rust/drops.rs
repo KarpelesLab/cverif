@@ -74,7 +74,11 @@ pub(super) fn owners<'a>(
         // Register the destructor even when its layout is unknown. Both
         // the receiver signature and the borrow in drop_call require a
         // known layout before any verification can use the body.
-        if prog.records.iter().any(|r| r.fields.iter().any(|f| f.ty == owner)) {
+        // An enum's common record only contains its tag. Check its
+        // variant fields too, including those of local-only enums.
+        if prog.records.iter().any(|r| r.fields.iter().any(|f| f.ty == owner))
+            || names.types.variants.values().any(|v| v.contains(owner))
+        {
             return Err("nested Rust destructor".into());
         }
     }
