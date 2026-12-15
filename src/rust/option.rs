@@ -86,6 +86,9 @@ impl<'a> Parser<'_, 'a> {
             c.ty(self.prog, &self.names, self.module)?
         };
         c.expect(">")?;
+        if self.names.destructors.contains_key(&inner) {
+            return self.guard_option_type(inner);
+        }
         option_type(self.prog, inner)
     }
 
@@ -112,6 +115,9 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn make_option(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
+        if self.names.destructors.contains_key(&inner) {
+            return self.guard_option_value(loc, inner, value);
+        }
         if nonzero::base(inner).is_some() || self.prog.rust_non_null.contains_key(&inner) {
             let ty = option_type(self.prog, inner)?;
             return Ok(match value {
@@ -137,15 +143,25 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn option_constructor(
         &mut self,
         name: &str,
+        inner: Option<TypeId>,
         loc: Loc,
         c: &mut Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
         if name == "None" {
-            return Ok(expr(loc, INFER_OPTION, EK::Const(0)));
+            return match inner {
+                Some(ty) => self.make_option(loc, ty, None),
+                None => Ok(expr(loc, INFER_OPTION, EK::Const(0))),
+            };
+        }
+        if name != "Some" {
+            return Err("unsupported Rust Option constructor".into());
         }
         let mut args = c.group("(")?;
-        let value = self.parse_expr(&mut args, 1, depth + 1)?;
+        let value = match inner {
+            Some(ty) => self.value_at(&mut args, Some(ty), depth + 1)?,
+            None => self.parse_expr(&mut args, 1, depth + 1)?,
+        };
         args.eat(",");
         args.done()?;
         if matches!(
@@ -238,6 +254,11 @@ impl<'a> Parser<'_, 'a> {
     /// Save the receiver before reading both fields, even when the
     /// receiver itself is a conditional or has side effects.
     pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
+        // Unpacking copies a payload. A guard can only move as part of
+        // the whole binding until payload moves are tracked separately.
+        if payload(self.prog, x.ty).is_some_and(|inner| self.names.destructors.contains_key(&inner)) {
+            return Err("unpacking an optional Rust guard".into());
+        }
         let loc = x.loc;
         let poll = self.prog.rust_polls.contains_key(&x.ty);
         let inner = payload(self.prog, x.ty)
@@ -393,6 +414,28 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
+        if drops::needs_drop(self.prog, &self.names, x.ty)
+            && let Some(inner) = payload(self.prog, x.ty)
+        {
+            // A tag query borrows a live local without moving its payload.
+            if arg.is_some() || !matches!(name, "is_some" | "is_none") {
+                return Err("unsupported optional Rust guard operation".into());
+            }
+            let EK::Load(place) = x.kind else {
+                return Err("expected an optional guard local".into());
+            };
+            if !matches!(place.kind, EK::Local(_)) {
+                return Err("expected an optional guard local".into());
+            }
+            let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
+            let slot = expr(x.loc, BOOL, EK::Member(place, offset));
+            let flag = expr(x.loc, BOOL, EK::Load(Box::new(slot)));
+            return Ok(if name == "is_some" {
+                flag
+            } else {
+                Self::boolean(x.loc, EK::LogNot(Box::new(flag)))
+            });
+        }
         if matches!(name, "and" | "or" | "xor") {
             return self.option_eager(x, name, arg.ok_or("missing Option operand")?);
         }

@@ -366,6 +366,9 @@ fn ownership_cannot_hide_in_unsupported_positions() {
     let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     for function in [
         "fn f(v:W){}",
+        "fn f(v:Option<G>){}",
+        "fn f()->Option<G> { Some(G(1)) }",
+        "fn f(v:&Option<G>){}",
         "fn f(v:[W;2]){}",
         "fn f()->[G;2] { [G(1), G(2)] }",
         "fn f()->W { W(Pair{a:G(1),b:G(2)}) }",
@@ -537,4 +540,120 @@ fn guard_array_expansion_charges_every_nested_owner() {
     let body = |n| format!("let _a=[{}];", "[Guard{p,value:7}],".repeat(n));
     assert_eq!(status(&body(2)), Status::Proved);
     assert!(matches!(status(&body(64)), Status::Unsupported(_)));
+}
+
+#[test]
+fn rustc_optional_guard_cleanup() {
+    rust_source::check_fixture_with("rust_drop_option", 11, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_option.rs"),
+            &[
+                ("at_exit", "value: 1 }", "value: 101 }"),
+                ("at_exit", "value: 2 }", "value: 102 }"),
+                ("explicit", "drop(maybe)", "forget(maybe)"),
+                ("skip", "forget(a)", "drop(a)"),
+                ("replace", "*x ^ 6", "*x ^ 7"),
+                ("replace", "if keep", "if !keep"),
+                ("reinit", "core::mem::forget(g)", "drop(g)"),
+                ("reinit", "*x ^ 8", "*x ^ 9"),
+                ("transfer", "let moved = v;", "forget(v);"),
+                ("clear", "g.is_none()", "g.is_some()"),
+                ("temporary", "*x ^= 12", "*x ^= 10"),
+                ("temporary", "drop(Some", "forget(Some"),
+                ("early", "if end", "if !end"),
+                ("replace_from", "first.is_some()", "first.is_none()"),
+                ("replace_from", "value: 15 }", "value: 16 }"),
+                ("nested", "value: 17 }", "value: 117 }"),
+                ("nested", "value: 18 }", "value: 118 }"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn optional_guards_require_whole_live_owners_and_private_storage() {
+    let check = |body: &str| status(&format!("let mut g:Option<Guard>=Some(Guard{{p,value:7}}); {body}"));
+    assert_eq!(check(""), Status::Proved);
+    assert_eq!(check("let h=g; drop(h);"), Status::Proved);
+    assert_eq!(check("g=None;"), Status::Proved);
+    assert!(matches!(
+        check("core::mem::forget::<Option<Guard>>(g);"),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        status("let g:Option<Guard>=None; drop(g);"),
+        Status::Mismatch(_)
+    ));
+    for body in [
+        "let b=g; let c=g;",
+        "let b=g; let present=g.is_some();",
+        "drop(g); drop(g);",
+        "core::mem::forget(g); drop(g);",
+        "if *x==0 { drop(g); } let v=g.is_none();",
+        "if *x==0 { core::mem::forget(g); } let b=g;",
+        "for i in 0..2u32 { let b=g; }",
+        "let a=Guard{p,value:7}; g=Some(a); drop(a);",
+        "let a=Guard{p,value:7}; g=Some(a); let b=Some(a);",
+        "let a=Guard{p,value:7}; g=Some(a); let v=a.value;",
+        "let r=&g;",
+        "let r=&mut g;",
+        "let n=core::mem::size_of::<Option<Guard>>();",
+        "let n=core::mem::size_of_val(&g);",
+        "if let Some(a)=g { drop(a); }",
+        "match g { Some(a)=>drop(a), None=>() }",
+        "let a=g.unwrap();",
+        "let a=g.take();",
+        "let a=g.map(|v|v.value);",
+        "let a=g.is_some_and(|v|v.value==7);",
+        "let a=g.filter(|v|v.value==7);",
+        "let a=g.and(Some(1u32));",
+        "let a=g.or(None);",
+        "let a=g.xor(None);",
+        "let a=g.ok_or(1u32);",
+        "let a=g.inspect(|_|{});",
+        "let a=Some::<u32>(g);",
+        "let a=Some::<Guard>(7u32);",
+        "let a=Option::<Guard>::Some(g);",
+        "let a=(g,0u32);",
+        "let h=Guard{p,value:8}; let f=||drop(g);",
+        "let f=move ||g;",
+        "let a=false.then(||g);",
+        "let a=Guard{p,value:3}; let b=false.then(||a);",
+        "let a=Guard{p,value:3}; let b=Some(1u32).map(|_|a);",
+        "let a=Guard{p,value:3}; let b=false.then_some(a);",
+        "let a=g.value;",
+        "let a=g.present;",
+        "drop::<Guard>(g);",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
+fn optional_guards_check_layout_and_prelude_resolution() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |attrs: &str, shadow: &str, body: &str| {
+        let src = format!(
+            "{attrs} struct G(u32);
+            impl Drop for G {{ fn drop(&mut self) {{ self.0 = 0; }} }}
+            {shadow}
+            #[no_mangle] fn f() {{ {body} }}"
+        );
+        let p = cverif::rust::parse_text("optional.rs", &src).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let empty = "let a:Option<G>=None;";
+    assert_eq!(check("#[repr(C)]", "", empty), Status::Proved);
+    assert!(matches!(check("", "", empty), Status::Unsupported(_)));
+    for (shadow, body) in [
+        ("use other::Option;", empty),
+        ("use other::Option;", "let a=Option::<G>::Some(G(1));"),
+        ("use other::Some;", "let a=Some::<G>(G(1));"),
+        ("use other::None;", "let a=None::<G>;"),
+    ] {
+        let result = check("#[repr(C)]", shadow, body);
+        assert!(matches!(result, Status::Unsupported(_)), "{shadow} {body}: {result:?}");
+    }
 }

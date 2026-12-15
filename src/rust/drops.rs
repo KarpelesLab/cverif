@@ -72,8 +72,8 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
     Ok(owners)
 }
 
-/// Array types can first appear in local initializers, long after all
-/// Drop impls were registered. Their elements determine ownership.
+/// Arrays and optional guards can first appear in local initializers,
+/// after all Drop impls were registered. Their contents determine ownership.
 pub(super) fn needs_drop(prog: &Program, names: &Names, mut ty: TypeId) -> bool {
     if names.destructors.is_empty() {
         return false;
@@ -81,7 +81,7 @@ pub(super) fn needs_drop(prog: &Program, names: &Names, mut ty: TypeId) -> bool 
     while let Some((elem, _)) = memory::fixed(prog, ty) {
         ty = elem;
     }
-    names.destructors.contains_key(&ty)
+    names.destructors.contains_key(&option::payload(prog, ty).unwrap_or(ty))
 }
 
 /// Keep every enclosing struct on the owner path, even when only its
@@ -207,6 +207,62 @@ const DROP_ARG: &str = "<drop argument>";
 const FORGET_ARG: &str = "<forget argument>";
 
 impl Parser<'_, '_> {
+    // Private payload plus a boolean. No Rust layout is inferred for
+    // Option<Guard>, and its storage must never cross an ABI boundary.
+    pub(super) fn guard_option_type(&mut self, inner: TypeId) -> Result<TypeId> {
+        if !self.names.destructors.contains_key(&inner) || !self.names.types.is_struct(inner) {
+            return Err("expected a struct owning a Rust guard".into());
+        }
+        self.names.types.require_borrow(self.prog, inner)?;
+        if let Some((&ty, _)) = self.prog.rust_options.iter().find(|(_, t)| **t == inner) {
+            return Ok(ty);
+        }
+        let ty = types::layout(
+            self.prog,
+            "<Rust optional guard>".into(),
+            vec![("value".into(), inner), ("present".into(), BOOL)],
+        )?;
+        self.prog.rust_options.insert(ty, inner);
+        Ok(ty)
+    }
+
+    // Accept an explicit drop::<Option<Guard>> or forget::<Option<Guard>>.
+    // Other uses of a type argument (e.g. size_of) must not have access
+    // to the private representation.
+    pub(super) fn guard_option_argument(&mut self, c: &mut Cursor<'_>) -> Result<Option<TypeId>> {
+        let mut scan = *c;
+        if self.names.destructors.is_empty()
+            || !scan.eat("<")
+            || !scan.eat("Option")
+            || !self.unshadowed_prelude("Option")
+            || !scan.eat("<")
+        {
+            return Ok(None);
+        }
+        let Ok(inner) = scan.ty(self.prog, &self.names, self.module) else {
+            return Ok(None);
+        };
+        if !self.names.destructors.contains_key(&inner) {
+            return Ok(None);
+        }
+        nonzero::finish(&mut scan, 2)?;
+        *c = scan;
+        self.guard_option_type(inner).map(Some)
+    }
+
+    pub(super) fn guard_option_value(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
+        let ty = self.guard_option_type(inner)?;
+        let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
+        let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
+        let mut fields = vec![];
+        // None has no initializer that could take ownership.
+        if let Some(value) = value {
+            fields.push((0, self.resolve(value, inner)?));
+        }
+        fields.push((offset, flag));
+        Ok(self.aggregate(loc, ty, fields))
+    }
+
     /// Both functions take ownership by value and return unit. Preserve
     /// the argument's evaluation, even when it has no destructor. For a
     /// guard, keep the move into private argument storage visible until
@@ -214,7 +270,8 @@ impl Parser<'_, '_> {
     pub(super) fn consume_value(&mut self, value: Expr, forget: bool) -> Result<Expr> {
         let ty = value.ty;
         if needs_drop(self.prog, &self.names, ty) {
-            self.names.types.require_borrow(self.prog, ty)?;
+            let owner = option::payload(self.prog, ty).unwrap_or(ty);
+            self.names.types.require_borrow(self.prog, owner)?;
             let (store, _) = self.save(if forget { FORGET_ARG } else { DROP_ARG }, value);
             Ok(expr::cast(store, VOID))
         } else if ty == VOID || self.prog.is_scalar(ty) {
@@ -273,6 +330,22 @@ impl Parser<'_, '_> {
         match &mut value.kind {
             EK::Load(place) => match &mut place.kind {
                 EK::Compound { items, .. } => {
+                    if let Some(inner) = option::payload(self.prog, value.ty) {
+                        // Only direct constructors own an optional payload.
+                        // A dynamically chosen constructor is represented by
+                        // EK::Cond and each arm transfers ownership separately.
+                        let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
+                        let valid = |at: u32, flag: &Expr, n| {
+                            at == offset && flag.ty == BOOL && matches!(flag.kind, EK::Const(k) if k == n)
+                        };
+                        return match items.as_mut_slice() {
+                            [(at, flag)] if valid(*at, flag, 0) => Ok(()),
+                            [(0, payload), (at, flag)] if payload.ty == inner && valid(*at, flag, 1) => {
+                                self.transfer_guard(payload, owners, loop_start)
+                            }
+                            _ => Err("incomplete optional Rust guard".into()),
+                        };
+                    }
                     if let Some((elem, count)) = memory::fixed(self.prog, value.ty) {
                         let stride = self.prog.size_of(elem).ok_or("unknown Rust guard size")?;
                         if count == 0
@@ -346,6 +419,19 @@ impl Parser<'_, '_> {
         }
         *remaining -= 1;
         let (loc, ty) = (place.loc, place.ty);
+        if let Some(inner) = option::payload(self.prog, ty) {
+            // A live option is distinct from a live payload. Moving or
+            // forgetting the entire binding suppresses this test as well.
+            let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
+            let slot = expr(loc, BOOL, EK::Member(Box::new(place.clone()), offset));
+            let present = expr(loc, BOOL, EK::Load(Box::new(slot)));
+            let payload = expr(loc, inner, EK::Member(Box::new(place), 0));
+            let cleanup = self.drop_calls(payload, remaining, depth + 1)?;
+            return Ok(Stmt {
+                loc,
+                kind: SK::If(present, Box::new(cleanup), None),
+            });
+        }
         let mut calls = Vec::new();
         if let Some((elem, count)) = memory::fixed(self.prog, ty) {
             // An array owns each element in increasing index order,

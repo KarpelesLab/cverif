@@ -225,19 +225,27 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
         let mut captures = vec![];
         closure.moved = moved;
-        if moved {
+        if moved || !self.names.destructors.is_empty() {
             // Move closures snapshot captured scalar values at definition,
             // even if a Copy variable is assigned again before the call.
             let mut seen = std::collections::HashSet::new();
             for slot in closure.scope.iter_mut().rev() {
                 let local = self.locals[*slot as usize].clone();
                 let captured = &*local.name;
+                let owner = drops::needs_drop(self.prog, &self.names, local.ty);
                 if !seen.insert(local.name.clone())
+                    || !moved && !owner
                     || tagged::unit(self.prog, local.ty)
                     || closure.params.iter().any(|p| p.pattern.binds(captured))
                     || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
                     continue;
+                }
+                // Even a closure without `move` can take ownership,
+                // for example || drop(g). Cleanup then depends on the
+                // lifetime of the closure, even if it is never called.
+                if owner {
+                    return Err("unsupported Rust guard capture".into());
                 }
                 if self.closures.contains_key(slot)
                     || self.futures.marker(*slot)

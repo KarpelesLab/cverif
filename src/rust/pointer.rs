@@ -383,6 +383,10 @@ impl<'a> Parser<'_, 'a> {
             && let Some(slice) = non_null::slice_argument(c, self.prog, &self.names, self.module, 0)
         {
             Some(slice)
+        } else if matches!(path, "mem::drop" | "mem::forget")
+            && let Some(ty) = self.guard_option_argument(c)?
+        {
+            Some(ty)
         } else {
             c.type_argument(self.prog, &self.names, self.module, of_value)?
         };

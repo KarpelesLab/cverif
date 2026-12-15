@@ -1730,8 +1730,19 @@ requirements.
   Initialize each element explicitly. A repetition such as `[guard; 1]`
   works only for length one. Dynamic indices, slice views, partial
   construction and partial moves of these arrays remain unsupported.
-- Misaligned owner fields, enum payloads of guards, partial moves and
-  passing owners by value across a function boundary remain unsupported.
+- A local `Option<Guard>` can hold a known-layout guard or a struct
+  that owns guards. Use `Some(g)`, `None` or an explicit constructor such
+  as `Some::<Guard>(g)` or `Option::<Guard>::None`. The whole option
+  can move to another local. At scope exit, on `drop` and on replacement,
+  only a live `Some` runs the payload's cleanup. For example, `slot = None;`
+  drops the old guard if present. The replacement is evaluated before
+  cleanup. Passing the option to `core::mem::forget` suppresses cleanup.
+  A live binding supports `is_some()` and `is_none()`. Its tag is private
+  to the verifier. Borrowing the option, inspecting its layout and
+  extracting or matching its payload remain unsupported.
+- Misaligned owner fields, guard payloads of user-defined enums,
+  closure captures of guards, partial moves and passing owners by
+  value across a function boundary remain unsupported.
   A cleanup can visit up to 128 owners across 32 levels of nesting.
   The array itself and each element count toward that limit.
 - General generic instantiation, arbitrary enum layouts and procedural

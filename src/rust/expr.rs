@@ -1369,11 +1369,23 @@ impl<'a> Parser<'_, 'a> {
                     ));
                 }
                 if c.peek() != "::" && matches!(name, "Some" | "None") && self.unshadowed_prelude(name) {
-                    return self.option_constructor(name, loc, c, depth);
+                    return self.option_constructor(name, None, loc, c, depth);
                 }
                 let mut name = name.to_owned();
                 while c.eat("::") {
                     if c.peek() == "<" {
+                        if matches!(name.as_str(), "Some" | "None" | "Option") && self.unshadowed_prelude(&name) {
+                            let inner = c
+                                .type_argument(self.prog, &self.names, self.module, false)?
+                                .ok_or("expected a Rust Option payload type")?;
+                            let variant = if name == "Option" {
+                                c.expect("::")?;
+                                c.ident()?
+                            } else {
+                                &name
+                            };
+                            return self.option_constructor(variant, Some(inner), loc, c, depth);
+                        }
                         let path = self.names.resolve(self.module, &name)?;
                         if let Some(method) = self.names.conversion_trait(self.module, &name, &path) {
                             c.expect("<")?;
