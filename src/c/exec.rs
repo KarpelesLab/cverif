@@ -12264,6 +12264,7 @@ impl<'a> CExec<'a> {
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
             ctx.rust.native_enum_abi |= a.native_enum_abi;
+            ctx.rust.native_tagged_abi |= a.native_tagged_abi;
             ctx.rust.c_enum_abi |= a.c_enum_abi;
             ctx.rust.enum_values |= a.enum_values;
             ctx.rust.char_values |= a.char_values;

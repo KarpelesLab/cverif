@@ -751,8 +751,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `words.iter().copied().filter_map(NonZeroU32::new)`.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
 - Native `Option<T>`, `Result<T, E>` and `Poll<T>` with 8-, 16- or 32-bit integer
-  payloads use a tag word followed by a payload word. If both variants
-  carry integers they must have equal width. The tag is zero for `None`
+  payloads of a single width use a tag word followed by a payload word.
+  The tag is zero for `None`
   or `Ok`, one for `Some` or `Err`. For `Poll`, zero means `Ready` and one
   means `Pending`. For byte payloads the incoming tag
   is zero extended and the returned tag uses a single bit. For 16- and
@@ -770,6 +770,17 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Each type keeps its own identity, so `?` cannot silently skip a
   user-defined conversion. Custom defaults, destructors and standalone
   arguments of these types remain unsupported.
+- Native `Result` also supports integer payloads of different widths.
+  On Thumb the verifier assumes an unsigned tag at offset zero as wide
+  as the smaller integer. Each variant aligns its field independently.
+  For example, `Result<u16, u8>` occupies one word. Its `Ok` value starts
+  at byte two and its `Err` value at byte one. Larger mixed results
+  use private aligned copies for arguments and a result buffer in `r0`.
+  Only the tag and bytes of the selected payload are checked.
+  For `Option`, `Poll` and `Result` where every non-unit payload is a
+  64-bit integer, the tag and value are separate 64-bit arguments.
+  Results use a 16-byte buffer aligned to eight bytes. These native
+  layouts are build assumptions and can vary between compilers.
 - For a private function that always returns the same variant, rustc can
   omit the tag and return the integer payload alone in `r0`. Confirm the
   convention independently from the exact build, for example by inspecting

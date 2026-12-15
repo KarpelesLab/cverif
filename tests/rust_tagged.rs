@@ -25,9 +25,11 @@ fn payload_is_checked_exactly_when_present() {
     let absent = src.replace("Some(x)", "None");
     assert_eq!(status(&absent, none), Status::Proved);
     assert!(matches!(status(&absent, broken), Status::Mismatch(_)));
+    // Option<u64> needs an aligned return buffer. Setting r0 alone
+    // leaves its discriminant unconstrained.
     assert!(matches!(
         status(&absent.replace("u32", "u64"), none),
-        Status::Unsupported(_)
+        Status::Mismatch(_)
     ));
 }
 
@@ -211,7 +213,7 @@ fn narrow_tag_and_payload_bits() {
         status(&present.replace("u8", "u16"), identity),
         Status::Mismatch(_)
     ));
-    for ty in ["Result<u16,u8>", "Result<i8,u32>", "Option<bool>"] {
+    for ty in ["Result<u16,bool>", "Result<char,u32>", "Option<bool>"] {
         let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
         assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
     }
@@ -334,4 +336,63 @@ fn joint_type_delimiters_leave_operators_intact() {
     for s in [source.replace(">>= 1", ">>= 2"), source.replace(">=1", ">=2")] {
         assert!(matches!(status(&s, code), Status::Mismatch(_)));
     }
+}
+
+#[test]
+fn rustc_mixed_results_and_doubleword_payloads() {
+    let mut changed = include_str!("corpus/rust_mixed_result.rs").to_owned();
+    let edits = [
+        ("if ok {", "if !ok {"),
+        ("n ^ 7", "n ^ 6"),
+        ("n != 17", "n != 18"),
+        ("u16::from(x?) ^ 40", "u16::from(x?) ^ 41"),
+        ("y ^ 23", "y ^ 22"),
+        ("x.map(u32::from)", "x.map(|n| u32::from(n ^ 2))"),
+        (
+            "x.map(i64::from).map_err(u32::from)",
+            "x.map(i64::from).map_err(|e| u32::from(e ^ 1))",
+        ),
+        ("unwrap_or(300)", "unwrap_or(301)"),
+        ("x? ^ 18", "x? ^ 19"),
+        ("e as u64 ^ 15", "e as u64 ^ 16"),
+        ("n ^ 3", "n ^ 0x100000003"),
+        ("n ^ 12", "n ^ 13"),
+        ("n ^ 14", "n ^ 15"),
+        ("if x == 0", "if x == 1"),
+        ("unwrap_or(101)", "unwrap_or(102)"),
+    ];
+    for (from, to) in edits {
+        assert_eq!(changed.matches(from).count(), 1, "{from}");
+        changed = changed.replace(from, to);
+    }
+    let p = cverif::rust::parse_text("mixed.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_mixed_result", edits.len(), |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), edits.len());
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn packed_results_check_only_the_tag_and_live_bytes() {
+    let src = "#[no_mangle] fn f(x:Result<u16,u8>)->Result<u16,u8>{x}";
+    assert_eq!(status(src, &[0x70, 0x47]), Status::Proved);
+    // uxth r0,r0 ; bx lr loses the Ok field.
+    let clear_high = &[0x80, 0xb2, 0x70, 0x47];
+    assert!(matches!(status(src, clear_high), Status::Mismatch(_)));
+    // A constant Err occupies bytes 0 and 1, leaving bytes 2 and 3 free.
+    let constant = "#[no_mangle] fn f()->Result<u16,u8>{Err(0)}";
+    // movs r0,#1 ; rsbs r0,r0,#0 ; lsls r0,r0,#16 ; adds r0,#1 ; bx lr
+    let dirty = &[1, 0x20, 0x40, 0x42, 0, 4, 1, 0x30, 0x70, 0x47];
+    assert_eq!(status(constant, dirty), Status::Proved);
+    for body in ["Err(1)", "Ok(65535)"] {
+        assert!(matches!(
+            status(&constant.replace("Err(0)", body), dirty),
+            Status::Mismatch(_)
+        ));
+    }
+    // An aggregate's tag uses all eight bits even for just two variants.
+    assert!(matches!(status(constant, &[3, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
 }

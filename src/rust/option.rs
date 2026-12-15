@@ -30,7 +30,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     let ty = if let Some(raw) = nonzero::base(inner) {
         prog.distinct_copy(raw)
     } else {
-        tagged::layout(prog, OPTION, inner, "present")?
+        tagged::layout(prog, OPTION, [VOID, inner], "present")?
     };
     prog.rust_options.insert(ty, inner);
     Ok(ty)
@@ -221,6 +221,26 @@ impl<'a> Parser<'_, 'a> {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(member)))
         };
+        if let Some(layout) = self.prog.rust_data_enums.get(&local.ty) {
+            let flag = expr::cast(read(layout.tag_ty, 0), BOOL);
+            // Read only the active field. Cast to the common slot before
+            // the conditional and back to the selected payload at use.
+            let arm = |k: usize| match layout.variants[k].1.first() {
+                Some(field) => expr::cast(read(field.ty, field.offset), inner),
+                None => expr(loc, inner, EK::Const(0)),
+            };
+            let value = expr(
+                loc,
+                inner,
+                EK::Cond(Box::new(flag.clone()), Box::new(arm(1)), Box::new(arm(0))),
+            );
+            let flag = if poll {
+                Self::boolean(loc, EK::LogNot(Box::new(flag)))
+            } else {
+                flag
+            };
+            return Ok((save, value, flag));
+        }
         let (value, offset) = if tagged::unit(self.prog, inner) {
             (expr(loc, inner, EK::Const(0)), 0)
         } else {
@@ -253,8 +273,18 @@ impl<'a> Parser<'_, 'a> {
         if tagged::unit(self.prog, value.ty) {
             return Ok(self.aggregate(value.loc, ty, vec![(0, then(value, present))]));
         }
-        let width = self.prog.size_of(value.ty).ok_or("unsized Option value")?;
-        Ok(self.aggregate(value.loc, ty, vec![(0, value), (width, present)]))
+        self.tagged_value(ty, value, present)
+    }
+
+    pub(super) fn tagged_value(&mut self, ty: TypeId, value: Expr, flag: Expr) -> Result<Expr> {
+        let loc = value.loc;
+        let width = self.prog.size_of(value.ty).ok_or("unsized Rust variant payload")?;
+        let items = if let Some(layout) = self.prog.rust_data_enums.get(&ty) {
+            vec![(width, value), (0, expr::cast(flag, layout.tag_ty))]
+        } else {
+            vec![(0, value), (width, flag)]
+        };
+        Ok(self.aggregate(loc, ty, items))
     }
 
     /// The receiver is already saved. Evaluate the message even on success

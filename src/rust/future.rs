@@ -35,7 +35,7 @@ pub(super) fn poll_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     {
         return Err("unsupported Rust Poll payload".into());
     }
-    let ty = tagged::layout(prog, "<Rust Poll>", inner, "pending")?;
+    let ty = tagged::layout(prog, "<Rust Poll>", [inner, VOID], "pending")?;
     prog.rust_polls.insert(ty, inner);
     Ok(ty)
 }
@@ -192,8 +192,7 @@ impl<'a> Parser<'_, 'a> {
         if tagged::unit(self.prog, inner) {
             return Ok(self.aggregate(loc, ty, vec![(0, sequence(value, flag))]));
         }
-        let width = self.prog.size_of(inner).ok_or("unsized Rust Poll payload")?;
-        Ok(self.aggregate(loc, ty, vec![(0, value), (width, flag)]))
+        self.tagged_value(ty, value, flag)
     }
 
     pub(super) fn poll_constructor(&mut self, loc: Loc, ready: bool, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {

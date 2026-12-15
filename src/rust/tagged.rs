@@ -1,6 +1,6 @@
-//! Native Rust pair arguments and results. Only accept the concrete
-//! scalar layouts modeled here. The execution IR keeps its own logical
-//! fields (payload, tag) independently of the register order (tag, payload).
+//! Native Rust tagged arguments and results. Small scalar pairs use a
+//! private (payload, tag) record. Wider and mixed-width variants share
+//! the native data enum layout and active-field checks.
 use super::expr::{cast, expr};
 use super::*;
 
@@ -107,7 +107,72 @@ pub(crate) fn tag_only(p: &Program, ty: TypeId) -> bool {
             .is_some_and(|&(ok, err)| unit(p, ok) && unit(p, err))
 }
 
-pub(super) fn layout(prog: &mut Program, name: &str, slot: TypeId, tag: &str) -> Result<TypeId> {
+/// Represent mixed-width integer alternatives at their native offsets.
+/// The tag has the width of the narrower payload. Each variant aligns
+/// its own field after the tag, so the two offsets can differ. A 64-bit
+/// scalar pair also needs this layout for the caller's return buffer.
+fn integer_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<TypeId> {
+    let width = arms
+        .iter()
+        .filter(|&&t| !unit(prog, t))
+        .map(|&t| prog.bits(t))
+        .min()
+        .unwrap();
+    let tag_ty = match width {
+        8 => UCHAR,
+        16 => USHORT,
+        32 => UINT,
+        64 => ULLONG,
+        _ => return Err("unsupported Rust variant tag".into()),
+    };
+    let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
+    let start = record.size;
+    let mut variants = Vec::new();
+    let mut pair = None;
+    for (k, ty) in arms.into_iter().enumerate() {
+        let fields = if unit(prog, ty) {
+            vec![]
+        } else {
+            let alt = types::fields_layout(prog, vec![("value".into(), ty)], start, None)?;
+            record.size = record.size.max(alt.size);
+            record.align = record.align.max(alt.align);
+            if width == 64 {
+                pair = Some([record.fields[0].clone(), alt.fields[0].clone()]);
+            }
+            alt.fields
+        };
+        variants.push((k as u64, fields));
+    }
+    let ty = types::install_record(prog, name.into(), record);
+    prog.rust_data_enums.insert(
+        ty,
+        variant::Layout {
+            tag_ty,
+            variants,
+            pair,
+            core_paths: false,
+        },
+    );
+    Ok(ty)
+}
+
+fn integer_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
+    [a, b].iter().all(|&t| unit(prog, t) || expr::integer(t))
+}
+
+pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
+    prog.rust_data_enums.contains_key(&ty)
+        && (prog.rust_options.contains_key(&ty)
+            || prog.rust_polls.contains_key(&ty)
+            || prog.rust_results.contains_key(&ty))
+}
+
+pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &str) -> Result<TypeId> {
+    let [a, b] = arms;
+    if integer_arms(prog, a, b) && !compatible(prog, a, b) {
+        return integer_layout(prog, name, arms);
+    }
+    let slot = storage(prog, a, b);
     let mut fields = vec![];
     if !unit(prog, slot) {
         fields.push(("value".into(), slot));
@@ -133,10 +198,13 @@ pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
     pair_bytes(p, ty).is_some()
 }
 
-/// The private slot stores either variant. A unit variant has no bits
-/// of its own, so use the type of the other variant for the slot.
+/// The logical slot preserves the bits of either alternative.
 pub(super) fn storage(p: &Program, ok: TypeId, err: TypeId) -> TypeId {
-    if unit(p, ok) { err } else { ok }
+    if unit(p, ok) || expr::integer(err) && expr::integer(ok) && p.bits(err) > p.bits(ok) {
+        err
+    } else {
+        ok
+    }
 }
 
 /// Read a variant from a previously saved Result. Never interpret the
@@ -254,13 +322,15 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
-    if ok != err && !compatible(prog, ok, err) && slice_result(prog, ok, err).is_none() {
+    if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
+        || ok != err && !integer_arms(prog, ok, err) && slice_result(prog, ok, err).is_none()
+    {
         return Err("unsupported Rust Result payload types".into());
     }
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
         return Ok(ty);
     }
-    let ty = layout(prog, "<Rust Result>", storage(prog, ok, err), "error")?;
+    let ty = layout(prog, "<Rust Result>", [ok, err], "error")?;
     prog.rust_results.insert(ty, (ok, err));
     Ok(ty)
 }
@@ -281,7 +351,7 @@ pub(super) fn signature_type(
         let inner = payload_type(&mut path, prog, names, module)?;
         path.eat(",");
         path.expect(">")?;
-        if !word(inner) && !unit(prog, inner) {
+        if !expr::integer(inner) && !unit(prog, inner) {
             return Err("unsupported Rust Poll calling convention".into());
         }
         *c = path;
@@ -324,7 +394,7 @@ pub(super) fn signature_type(
             let err = payload_type(c, prog, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if !compatible(prog, inner, err) && slice_result(prog, inner, err).is_none() {
+            if !integer_arms(prog, inner, err) && slice_result(prog, inner, err).is_none() {
                 return Err("unsupported Rust Result representation".into());
             }
             return result_type(prog, inner, err);
@@ -332,7 +402,12 @@ pub(super) fn signature_type(
         c.eat(",");
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
-        if !pair(prog, ty) && !tag_only(prog, ty) && !nonzero::niche(prog, ty) && slice_variant(prog, ty).is_none() {
+        if !pair(prog, ty)
+            && !native_tagged(prog, ty)
+            && !tag_only(prog, ty)
+            && !nonzero::niche(prog, ty)
+            && slice_variant(prog, ty).is_none()
+        {
             return Err("unsupported Rust Option calling convention".into());
         }
         return Ok(ty);
@@ -414,6 +489,16 @@ impl Parser<'_, '_> {
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));
+        if let Some(layout) = self.prog.rust_data_enums.get(&ty) {
+            let flag = cast(flag, layout.tag_ty);
+            let fields = &layout.variants[usize::from(error)].1;
+            let items = if let Some(field) = fields.first() {
+                vec![(field.offset, value), (0, flag)]
+            } else {
+                vec![(0, block_expr::sequence(value, flag))]
+            };
+            return Ok(self.aggregate(loc, ty, items));
+        }
         let slot = storage(self.prog, ok, err);
         if unit(self.prog, slot) {
             return Ok(self.aggregate(loc, ty, vec![(0, block_expr::sequence(value, flag))]));

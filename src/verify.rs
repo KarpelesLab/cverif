@@ -12122,6 +12122,11 @@ fn verify_attempt(
     if ctx.rust.core_paths {
         out.report.assumes.push(RUST_CORE_PATHS.into());
     }
+    if ctx.rust.native_tagged_abi {
+        out.report.assumes.push(
+            "Rust mixed-width Result and 64-bit Option, Result and Poll use a leading unsigned tag as wide as the smallest non-unit payload. Each payload follows at its own natural alignment".into(),
+        );
+    }
     if ctx.rust.native_enum_abi {
         out.report.assumes.push(
             "Rust native data enums with a common scalar payload pass separate tag and payload scalars. \

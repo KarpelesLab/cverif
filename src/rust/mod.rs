@@ -101,6 +101,7 @@ pub(crate) struct Assumptions {
     pub native_array_abi: bool,
     pub native_record_abi: bool,
     pub native_enum_abi: bool,
+    pub native_tagged_abi: bool,
     pub c_enum_abi: bool,
     pub mangled: bool,
     pub method: bool,
@@ -1346,6 +1347,12 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 || !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
             enum_values: enum_abi,
             native_enum_abi: enum_abi && !c_abi,
+            native_tagged_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .any(|&t| tagged::native_tagged(prog, t)),
             c_enum_abi: enum_abi && c_abi,
             char_values,
             str_boundary: false,
