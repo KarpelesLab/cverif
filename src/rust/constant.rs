@@ -251,13 +251,17 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn enter_block_items(&mut self, mut scan: Cursor<'a>) -> Result<Scope> {
         let outer = self.names.block.clone();
-        if scan.t.iter().any(|t| t.text == "use") {
-            self.enter_imports(scan)?;
-        }
-        if scan.t.iter().any(|t| t.text == "struct") {
-            self.enter_records(scan)?;
-        }
-        if !scan.t.iter().any(|t| t.text == "const") {
+        let imports = if scan.t.iter().any(|t| t.text == "use") {
+            self.enter_imports(scan)?
+        } else {
+            Default::default()
+        };
+        let mut types = if scan.t.iter().any(|t| matches!(t.text, "struct" | "type")) {
+            self.block_types(scan, &imports)?
+        } else {
+            Vec::new()
+        };
+        if types.is_empty() && !scan.t.iter().any(|t| t.text == "const") {
             return Ok(outer);
         }
         let mut pending = Vec::new();
@@ -294,8 +298,11 @@ impl<'a> Parser<'_, 'a> {
                 scan.next()?;
             }
         }
+        // A field or array length can depend on a later constant, whose
+        // type or initializer can itself refer to another local alias.
         for _ in 0..64 {
-            let before = pending.len();
+            let before = pending.len() + types.len();
+            types.retain(|item| self.resolve_block_type(item).is_err());
             pending.retain(|&(name, src)| {
                 let Ok(value) = definition(self.prog, &self.names, self.module, src) else {
                     return true;
@@ -306,7 +313,7 @@ impl<'a> Parser<'_, 'a> {
                     .insert(name.into(), Some((value.ty, value.bits)));
                 false
             });
-            if pending.is_empty() {
+            if pending.is_empty() && types.is_empty() {
                 // Underscore items bind no name, so all of them can use
                 // named constants from anywhere in the enclosing block.
                 for src in anonymous {
@@ -315,10 +322,10 @@ impl<'a> Parser<'_, 'a> {
                 }
                 return Ok(outer);
             }
-            if before == pending.len() {
+            if before == pending.len() + types.len() {
                 break;
             }
         }
-        Err("unresolved Rust block constants".into())
+        Err("unresolved Rust block types or constants".into())
     }
 }

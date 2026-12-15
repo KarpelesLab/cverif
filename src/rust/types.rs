@@ -120,6 +120,9 @@ fn record(prog: &mut Program, names: &Names, decl: &Decl<'_>, path: &str, mut he
             n.to_owned()
         };
         let ty = src.ty(prog, names, &decl.module)?;
+        if names.destructors.contains_key(&ty) {
+            return Err("nested Rust destructor".into());
+        }
         if !prog.is_scalar(ty)
             && !names.types.is_struct(ty)
             && !memory::fixed(prog, ty).is_some_and(|(_, n)| n > 0 && n <= memory::MAX_ELEMENTS)
@@ -478,40 +481,73 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     Err("Rust type and constant dependency limit".into())
 }
 
-pub(super) fn block_record(mut scan: Cursor<'_>) -> Result<bool> {
+pub(super) struct BlockType<'a> {
+    path: String,
+    decl: Decl<'a>,
+}
+
+pub(super) fn block_type(mut scan: Cursor<'_>) -> Result<bool> {
     while scan.eat("#") {
         scan.group("[")?;
     }
-    Ok(scan.peek() == "struct")
+    Ok(matches!(scan.peek(), "struct" | "type"))
 }
 
 impl<'a> Parser<'_, 'a> {
-    /// Reserve the entire block's type names before resolving fields.
-    /// Only the aliases have lexical scope. Private canonical paths let
-    /// the type survive in an inferred value after its block has ended.
-    pub(super) fn enter_records(&mut self, mut scan: Cursor<'a>) -> Result<()> {
+    /// Reserve names before reading the right hand sides. An alias in a
+    /// nested block can hide a module item, import or outer block alias.
+    /// Qualified paths through self, super and crate bypass these bindings.
+    pub(super) fn block_types(
+        &mut self,
+        mut scan: Cursor<'a>,
+        imports: &HashSet<String>,
+    ) -> Result<Vec<BlockType<'a>>> {
         let mut items = Vec::new();
+        let mut declared = HashSet::new();
+        // Every resolved declaration installs one private name, including
+        // aliases that allocate no new type. Closures retain the old paths.
+        let scope = self.names.types.named.len() + self.names.types.markers.len();
         while !scan.t.is_empty() {
             if matches!(scan.peek(), "(" | "{" | "[") {
                 scan.group(scan.peek())?;
-            } else if block_record(scan)? {
+            } else if block_type(scan)? {
                 let loc = scan.loc();
                 let export = scan.attributes(self.module, &mut String::new())?;
                 let (head, body) = scan.item()?;
-                let mut fields = head;
-                fields.expect("struct")?;
-                let name = fields.ident()?;
+                let mut tail = head;
+                let kind = tail.next()?;
+                let name = tail.ident()?;
                 let key = modules::join(self.module, name);
                 if export.unsupported.is_some()
                     || primitive_name(name)
                     || items.len() >= 128
-                    || matches!(name, "core" | "std" | "Self")
+                    || matches!(name, "core" | "std" | "Self" | "_")
                     || self.names.block.constants.contains_key(name)
-                    || self.names.is_imported(&key)
-                    || self.names.primitive_params.contains(name)
+                    || !declared.insert(key.clone())
+                    || imports.contains(&key)
+                    || self.names.primitive_params.contains(&key)
+                    || self.names.associated.bounds.contains_key(name)
                     || self.names.imported_macro(self.module, name)?
                 {
-                    return Err(format!("unsupported Rust block struct '{name}'"));
+                    return Err(format!("ambiguous or unsupported Rust block type '{name}'"));
+                }
+                if kind == "type"
+                    && (body.is_some()
+                        || !tail.eat("=")
+                        || !export.derives.is_empty()
+                        || export.repr.is_some()
+                        || export.repr_align.is_some()
+                        || export.symbol.is_some()
+                        || tail.t.iter().any(|t| {
+                            t.text == "Self"
+                                || self
+                                    .names
+                                    .primitive_params
+                                    .contains(&modules::join(self.module, t.text))
+                                || self.names.associated.bounds.contains_key(t.text)
+                        }))
+                {
+                    return Err(format!("unsupported Rust block alias '{name}'"));
                 }
                 let decl = Decl {
                     bindings: vec![],
@@ -524,40 +560,56 @@ impl<'a> Parser<'_, 'a> {
                     loc,
                     export,
                 };
-                let path = format!("<block{}>::{name}", self.prog.records.len());
+                let path = format!("<block{scope}>::{name}");
                 Arc::make_mut(&mut self.names.to_mut().block)
                     .imports
                     .insert(key, path.clone());
-                items.push((decl, fields, path));
+                items.push(BlockType { decl, path });
             } else {
                 scan.next()?;
             }
         }
-        for (decl, fields, path) in items {
-            let names = self.names.to_mut();
-            let traits = derive::traits(names, &decl)?;
-            let ty = record(self.prog, names, &decl, &path, fields)?;
-            let Type::Record(id) = *self.prog.ty(ty) else {
-                unreachable!()
-            };
-            if self.prog.records[id as usize]
-                .fields
-                .iter()
-                .any(|f| names.destructors.contains_key(&f.ty))
+        Ok(items)
+    }
+
+    pub(super) fn resolve_block_type(&mut self, item: &BlockType<'a>) -> Result<()> {
+        let BlockType { decl, path } = item;
+        let mut tail = decl.head;
+        let kind = tail.next()?;
+        tail.ident()?;
+        if kind == "type" {
+            tail.expect("=")?;
+            let mut marker = tail;
+            if let Some(ty) = marker.marker_type(&self.names, self.module)
+                && marker.t.is_empty()
             {
-                return Err("nested Rust destructor".into());
+                self.names.to_mut().types.markers.insert(path.clone(), ty);
+                return Ok(());
             }
-            names.types.register_record(self.prog, ty, &decl.export);
-            names.types.paths.insert(ty, path.clone());
-            names.types.named.insert(path, ty);
-            if traits.contains(&"Default") && !names.core_shadowed {
-                let interface = derive::DEFAULT;
-                names.interfaces.entry(ty).or_default().push(interface.into());
-                let base = names.item_path(Some(ty), None, self.module, "default");
-                names.associated.method(base, Some(interface.into()));
-                let method = names.item_path(Some(ty), Some(interface), self.module, "default");
-                names.derived_defaults.insert(method, ty);
+            let spelling = tail;
+            let ty = self.local_type(&mut tail)?;
+            tail.done()?;
+            let names = self.names.to_mut();
+            if let Some(name) = associated::primitive_target(names, self.module, spelling) {
+                names.primitive_names.insert(path.clone(), name);
             }
+            // An alias preserves the original owner's method and ABI paths.
+            names.types.named.insert(path.clone(), ty);
+            return Ok(());
+        }
+        let names = self.names.to_mut();
+        let traits = derive::traits(names, decl)?;
+        let ty = record(self.prog, names, decl, path, tail)?;
+        names.types.register_record(self.prog, ty, &decl.export);
+        names.types.paths.insert(ty, path.clone());
+        names.types.named.insert(path.clone(), ty);
+        if traits.contains(&"Default") && !names.core_shadowed {
+            let interface = derive::DEFAULT;
+            names.interfaces.entry(ty).or_default().push(interface.into());
+            let base = names.item_path(Some(ty), None, self.module, "default");
+            names.associated.method(base, Some(interface.into()));
+            let method = names.item_path(Some(ty), Some(interface), self.module, "default");
+            names.derived_defaults.insert(method, ty);
         }
         Ok(())
     }

@@ -628,3 +628,86 @@ fn block_imports_do_not_guess_at_unknown_or_ambiguous_bindings() {
         assert!(p.funcs[0].unsupported.is_some(), "{item}");
     }
 }
+
+#[test]
+fn rustc_block_aliases_follow_the_defining_scope() {
+    #[path = "support/rust_source.rs"]
+    mod rust_source;
+    rust_source::check_fixture_with("rust_block_aliases", 14, |image| {
+        let source = include_str!("corpus/rust_block_aliases.rs");
+        let changed = source
+            .replace("type Byte = u8;", "type Byte = u16;")
+            .replace("type Word = u8;", "type Word = u16;")
+            .replace("type Temp = u8;", "type Temp = u16;")
+            .replace("View::default().n", "<View as Default>::default().n")
+            .replace("type Other = u32;", "type Other = u16;")
+            .replace("type W = u16;", "type W = u8;")
+            .replace("type Ty = u16;", "type Ty = u8;")
+            .replace("const N: usize = 2;", "const N: usize = 3;")
+            .replace("type Item = u32;", "type Item = u16;");
+        let p = cverif::rust::parse_text("rust_block_aliases.rs", &changed).unwrap();
+        let reports = verify(&p, image, &Default::default()).funcs;
+        for name in [
+            "forward",
+            "nested",
+            "blocks",
+            "defaults",
+            "local",
+            "dependencies",
+            "import",
+            "primitive",
+            "associated",
+            "via_nested_const",
+        ] {
+            let status = &reports.iter().find(|f| f.name == name).unwrap().status;
+            assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
+        }
+    });
+}
+
+#[test]
+fn block_aliases_do_not_fall_back_to_outer_declarations() {
+    for body in [
+        "type Word = Word; 0",
+        "type Word = Other; type Other = Word; 0",
+        "type Word = [u8;N]; const N:usize = core::mem::size_of::<Word>(); 0",
+        "type Word = Missing; 0",
+        "type Word = u8; type Word = u8; 0",
+        "type Word = u8; struct Word(u32); 0",
+        "use core::mem::size_of as Word; type Word = u32; 0",
+        "type Word<T> = T; 0",
+        "type Word = u8 extra; 0",
+        "type u8 = u16; 0",
+        "#[cfg(maybe)] type Word = u8; 0",
+        "#[derive(Default)] type Word = u8; 0",
+        "type Alias = Tuple; Alias(0).0",
+        "let n={ type Byte=u8; 0u32 }; let x:Byte=0; n",
+        "type Word = Missing; let x:Word = Default::default(); x",
+    ] {
+        let src = format!("type Word=u32; const N:usize=1; struct Tuple(u32); #[no_mangle] fn f()->u32 {{ {body} }}");
+        let p = cverif::rust::parse_text("aliases.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{body}");
+    }
+}
+
+#[test]
+fn local_aliases_shadow_imports_and_preserve_qualified_paths() {
+    let source = r#"
+        mod widths { pub type Item = u32; }
+        use crate::widths::Item;
+        use core::mem::size_of;
+        #[no_mangle] fn f()->usize {
+            type Item = u16;
+            let read = || size_of::<Item>();
+            let n = { type Item=u8; read() + size_of::<Item>() };
+            n + size_of::<Item>() + size_of::<self::Item>()
+        }
+    "#;
+    let p = cverif::rust::parse_text("aliases.rs", source).unwrap();
+    let run = |n| {
+        let img = Image::from_raw(&[n, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &img, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(run(9), Status::Proved);
+    assert!(matches!(run(8), Status::Mismatch(_)));
+}

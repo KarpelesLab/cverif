@@ -116,7 +116,7 @@ impl super::Parser<'_, '_> {
     /// declarations. Resolve their targets before installing any aliases.
     /// Never modify module aliases, which also serve qualified paths and
     /// code defined outside this block.
-    pub(super) fn enter_imports(&mut self, mut scan: Cursor<'_>) -> Result<()> {
+    pub(super) fn enter_imports(&mut self, mut scan: Cursor<'_>) -> Result<HashSet<String>> {
         let mut items = Names::default();
         let visible = Visibility::Local(self.module.into());
         while !scan.t.is_empty() {
@@ -157,10 +157,11 @@ impl super::Parser<'_, '_> {
             }
             resolved.push((key, path));
         }
+        let declared = resolved.iter().map(|(key, _)| key.clone()).collect();
         if !resolved.is_empty() {
             Arc::make_mut(&mut self.names.to_mut().block).imports.extend(resolved);
         }
-        Ok(())
+        Ok(declared)
     }
 
     pub(super) fn unshadowed_prelude(&self, name: &str) -> bool {

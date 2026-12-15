@@ -546,6 +546,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   introduce a different alias while `self::name` still names the module
   item. Block-local glob imports, anonymous imports and unresolved
   targets stay unsupported.
+- Concrete type aliases inside a block are visible before the declaration.
+  A local alias can name another alias or a struct declared later in the
+  block. For example, `type Buffer = [Word; N];` can precede both
+  `type Word = u16;` and `const N: usize = 4;`. Nested blocks can shadow
+  the alias. Closures use the binding at their definition, and `self::Word`
+  still names the module item. An alias keeps the original type's methods
+  and layout requirements. Generic block aliases and cyclic definitions
+  remain unsupported.
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.

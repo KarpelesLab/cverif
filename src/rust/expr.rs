@@ -1249,6 +1249,20 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.primitive_item(loc, ty, c, depth);
                 }
+                // A block alias names the same primitive or logical
+                // aggregate. Record methods use the owner's ordinary
+                // associated path, including any inherent overrides.
+                if c.peek() == "::"
+                    && let Some(path) = self.names.block.imports.get(&modules::join(self.module, name))
+                    && let Some(&ty) = self.names.types.named.get(path)
+                    && !self.names.types.paths.contains_key(&ty)
+                    && (self.names.primitive_names.contains_key(path)
+                        || self.names.types.is_wide(ty)
+                        || c.t.get(1).is_some_and(|t| t.text == "default"))
+                {
+                    c.next()?;
+                    return self.primitive_item(loc, ty, c, depth);
+                }
                 if !matches!(c.peek(), "::" | "!")
                     && let Some(value) = self.names.block.constants.get(name)
                 {
@@ -1464,6 +1478,12 @@ impl<'a> Parser<'_, 'a> {
                 if let Some(&ty) = self.names.types.named.get(&path)
                     && self.names.types.is_struct(ty)
                 {
+                    // An alias only introduces a type name. Using it in
+                    // call syntax cannot construct a tuple struct and
+                    // might refer to a function in the value namespace.
+                    if c.peek() == "(" && self.names.types.paths.get(&ty) != Some(&path) {
+                        return Err("a Rust type alias is not a tuple constructor".into());
+                    }
                     return self.construct(loc, ty, c, depth);
                 }
                 if c.peek() == "("
