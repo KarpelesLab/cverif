@@ -549,7 +549,11 @@ fn signature(
             }
             args.expect(":")?;
             let mut spelling = args;
-            let ty = tagged::signature_type(&mut args, prog, names, module, c_abi)?;
+            let ty = if !c_abi && future::context_ref(&mut args, names, module) {
+                names.types.context_ref
+            } else {
+                tagged::signature_type(&mut args, prog, names, module, c_abi)?
+            };
             spelling.t = &spelling.t[..spelling.t.len() - args.t.len()];
             if let Some(mutable) = memory::slice_borrow(prog, names, module, ty, spelling) {
                 borrows.push((params.len(), mutable));
@@ -1414,7 +1418,7 @@ pub(crate) fn parse_unit(
             let naked = f.opaque;
             let mut parser = Parser {
                 control: Default::default(),
-                futures: Default::default(),
+                futures: future::State::new(&f.locals, names),
                 async_fns: Some(&krate.async_fns),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
@@ -1432,7 +1436,7 @@ pub(crate) fn parse_unit(
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
                 unchecked: false,
-                core_paths: false,
+                core_paths: f.ty.params.contains(&names.types.context_ref),
                 overflow_checks: opts.overflow_checks,
                 array_traits: declared != trait_count
                     || incomplete.contains(&module)

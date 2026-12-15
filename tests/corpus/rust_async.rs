@@ -151,3 +151,54 @@ pub fn argument_order(mut x: u32) -> u32 {
         _ => x,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn supplied_context(x: u32, cx: &mut Context<'_>) -> u32 {
+    let p = pin!(async move { ready(x).await.rotate_left(5) }).poll(cx);
+    match p {
+        Poll::Ready(v) => v,
+        Poll::Pending => 9,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn pin_later(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let f = async move { x.wrapping_add(3) };
+    x = x.swap_bytes();
+    let f = pin!(f);
+    match f.poll(&mut cx) {
+        Poll::Ready(v) => v ^ x,
+        Poll::Pending => 9,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn poll_callback(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut f = pin!(poll_fn(move |_| {
+        x = x.wrapping_add(1);
+        Poll::Ready(x)
+    }));
+    let Poll::Ready(left) = f.as_mut().poll(&mut cx) else {
+        return 0;
+    };
+    match f.poll(&mut cx) {
+        Poll::Ready(right) => left ^ right,
+        Poll::Pending => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn delay_pin(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let f = task::fun({
+        x ^= 3;
+        x
+    });
+    x = x.swap_bytes();
+    match pin!(f).poll(&mut cx) {
+        Poll::Ready(y) => x ^ y,
+        _ => 0,
+    }
+}

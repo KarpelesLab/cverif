@@ -29,6 +29,7 @@ pub(super) struct Types {
     structs: HashSet<TypeId>,
     pub wide: [TypeId; 2],
     pub ordering: TypeId,
+    pub context_ref: TypeId,
 }
 
 impl Types {
@@ -291,6 +292,9 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let names = &mut krate.names;
     names.types.wide = wide::install(prog)?;
+    // A polling context can only be passed through as an opaque pointer.
+    let pointer = prog.ptr_to(VOID);
+    names.types.context_ref = prog.distinct_copy(pointer);
     // A private Ordering value preserves Less = -1, Equal = 0,
     // Greater = 1 without allowing integer operations on the enum.
     names.types.ordering = prog.distinct_copy(SCHAR);

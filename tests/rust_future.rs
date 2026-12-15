@@ -44,7 +44,7 @@ fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
     let changed = source.replace("a ^ b", "a ^ b ^ 1");
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 7, |image| {
+    rust_source::check_fixture_with("rust_async", 11, |image| {
         let report = verify(&mutant, image, &Default::default());
         let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
         assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
@@ -101,6 +101,30 @@ fn unsupported_future_uses() {
     }
     assert!(matches!(
         check("#[no_mangle] pub async fn f(x:u32)->u32 { x }"),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn constructing_a_future_and_pinning_it_are_separate() {
+    let src = "let f = async move {x}; x = 8; let mut f = pin!(f);
+        match f.as_mut().poll(&mut cx) {Poll::Ready(y)=>y, _=>0}";
+    assert_eq!(executor(src), Status::Proved);
+    assert!(matches!(executor(&src.replace("{x}", "{x^3}")), Status::Mismatch(_)));
+    assert_eq!(executor("let _f=ready({x ^= 3; x}); x ^ 3"), Status::Proved);
+    assert!(matches!(executor("let _f=ready({x ^= 3; x}); x"), Status::Mismatch(_)));
+    assert!(matches!(
+        executor("let f=async{x}; let _p=f.poll(&mut cx); x"),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn polling_context_stays_opaque() {
+    let src = "use core::task::Context; #[no_mangle] pub fn f(x:u32, cx:&mut Context<'_>)->u32 { cx as u32 }";
+    assert!(matches!(check(src), Status::Unsupported(_)));
+    assert!(matches!(
+        check(&src.replace("core::", "other::").replace("cx as u32", "x")),
         Status::Unsupported(_)
     ));
 }

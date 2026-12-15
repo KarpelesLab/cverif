@@ -9,6 +9,7 @@ use super::*;
 pub(super) struct State {
     pub polls: HashMap<TypeId, TypeId>,
     contexts: std::collections::HashSet<u32>,
+    pinned: HashMap<u32, u32>,
     machines: std::collections::BTreeMap<u32, Machine>,
     active: Option<Resume>,
 }
@@ -119,9 +120,48 @@ struct Machine {
     code: Vec<Stmt>,
 }
 
+/// Recognize only a thin, mutable reference to the standard context.
+/// Neither its contents nor the waker it carries are read by these futures.
+pub(super) fn context_ref(c: &mut Cursor<'_>, names: &Names, module: &str) -> bool {
+    let mut scan = *c;
+    if !scan.eat("&") {
+        return false;
+    }
+    if scan.peek().starts_with('\'') {
+        let _ = scan.next();
+    }
+    if !scan.eat("mut") {
+        return false;
+    }
+    let Ok(path) = methods::qualified(&mut scan, names, module) else {
+        return false;
+    };
+    if names.standard_item(&path) != Some("task::Context") {
+        return false;
+    }
+    if scan.eat("<") && !(scan.peek().starts_with('\'') && scan.next().is_ok() && scan.eat(">")) {
+        return false;
+    }
+    *c = scan;
+    true
+}
+
 impl State {
+    pub(super) fn new(params: &[Local], names: &Names) -> Self {
+        let contexts = params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.ty == names.types.context_ref)
+            .map(|(i, _)| i as u32)
+            .collect();
+        Self {
+            contexts,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn marker(&self, id: u32) -> bool {
-        self.contexts.contains(&id) || self.machines.contains_key(&id)
+        self.contexts.contains(&id) || self.machines.contains_key(&id) || self.pinned.contains_key(&id)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -195,7 +235,6 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn bind_future(&mut self, name: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Option<SK>> {
-        let loc = c.loc();
         let mut scan = *c;
         let Some(path) = self.future_path(&mut scan) else {
             return Ok(None);
@@ -220,63 +259,121 @@ impl<'a> Parser<'_, 'a> {
                 Ok(Some(SK::Empty))
             }
             Some("pin::pin") if scan.eat("!") => {
-                if self.futures.active() || self.futures.machines.len() >= 64 {
-                    return Err("nested Rust executor or too many futures".into());
+                let operand = scan.group("(")?;
+                if !scan.eat(";") {
+                    return Ok(None);
                 }
-                let mut operand = scan.group("(")?;
-                scan.expect(";")?;
                 *c = scan;
-                self.core_paths = true;
-                let state = self.slot("<future state>", UINT);
-                let pending = self.fresh_label();
-                self.futures.active = Some(Resume {
-                    state,
-                    labels: vec![],
-                    pending: pending.clone(),
-                });
-                let mut setup = vec![init(state, word(loc, 0))];
-                let value = self
-                    .future_operand(&mut operand, &mut setup, depth + 1, true)?
-                    .ok_or("unsupported pinned Rust future")?;
-                operand.eat(",");
-                operand.done()?;
-                let resume = self.futures.active.take().unwrap();
-                let entry = self.fresh_label();
-                let finish = self.fresh_label();
-                let stmt = |kind| Stmt { loc, kind };
-                let mut code = vec![stmt(SK::Label(entry.clone()))];
-                for (n, label) in resume.labels.into_iter().enumerate() {
-                    code.push(dispatch(loc, state, n + 1, label));
-                }
-                // Repolling a completed async block or Ready future panics.
-                let initial = self.binary("==", read(loc, state, UINT), word(loc, 0))?;
-                let ready = self.poll_value(loc, value.ty, Some(value))?;
-                let ty = ready.ty;
-                let output = self.slot("<poll output>", ty);
-                let ready = self.require_variant(ready, initial, None)?;
-                code.push(init(output, ready));
-                code.push(init(state, word(loc, u32::MAX as usize)));
-                code.push(stmt(SK::Goto(finish.clone())));
-                code.push(stmt(SK::Label(pending)));
-                code.push(init(output, self.poll_value(loc, self.futures.polls[&ty], None)?));
-                code.push(stmt(SK::Label(finish)));
-                let site = self.slot("<poll site>", UINT);
-                let id = self.slot(name, UCHAR);
+                let (id, setup) = self.pin_operand(name, operand, depth)?;
                 self.scope.push(id);
-                self.futures.machines.insert(
-                    id,
-                    Machine {
-                        entry,
-                        site,
-                        output,
-                        returns: vec![],
-                        code,
-                    },
-                );
+                Ok(Some(SK::Block(setup)))
+            }
+            item if !self.futures.active()
+                && (c.peek() == "async"
+                    || matches!(item, Some("future::ready" | "future::pending" | "future::poll_fn"))
+                    || self.async_fns.is_some_and(|functions| functions.contains_key(&path))) =>
+            {
+                let (id, setup) = self.construct_future(name, c, depth)?;
+                c.expect(";")?;
+                self.scope.push(id);
                 Ok(Some(SK::Block(setup)))
             }
             _ => Ok(None),
         }
+    }
+
+    // Pinning a previously constructed local moves that future without
+    // evaluating its arguments or move captures a second time.
+    fn pin_operand(&mut self, name: &str, mut operand: Cursor<'a>, depth: usize) -> Result<(u32, Vec<Stmt>)> {
+        self.core_paths = true;
+        let result = if operand.t.get(1).is_none_or(|t| t.text == ",")
+            && let Some(&source) = self
+                .scope
+                .iter()
+                .rev()
+                .find(|&&i| &*self.locals[i as usize].name == operand.local_name())
+            && self.futures.machines.contains_key(&source)
+            && !self.futures.pinned.values().any(|&machine| machine == source)
+        {
+            operand.next()?;
+            let id = self.slot(name, UCHAR);
+            self.futures.pinned.insert(id, source);
+            (id, vec![])
+        } else {
+            let (id, setup) = self.construct_future(name, &mut operand, depth)?;
+            self.futures.pinned.insert(id, id);
+            (id, setup)
+        };
+        operand.eat(",");
+        operand.done()?;
+        Ok(result)
+    }
+
+    pub(super) fn poll_temporary(&mut self, loc: Loc, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let (id, setup) = self.pin_operand("<pinned temporary>", c.group("(")?, depth)?;
+        let result = self.poll_local(id, loc, c)?;
+        Self::capture_prefix(setup, result)
+    }
+
+    fn construct_future(&mut self, name: &str, operand: &mut Cursor<'a>, depth: usize) -> Result<(u32, Vec<Stmt>)> {
+        if self.futures.active() || self.futures.machines.len() >= 64 {
+            return Err("nested Rust executor or too many futures".into());
+        }
+        let loc = operand.loc();
+        let mut scan = *operand;
+        let reusable = self
+            .future_path(&mut scan)
+            .is_some_and(|path| self.names.standard_item(&path) == Some("future::poll_fn"));
+        self.core_paths = true;
+        let state = self.slot("<future state>", UINT);
+        let pending = self.fresh_label();
+        self.futures.active = Some(Resume {
+            state,
+            labels: vec![],
+            pending: pending.clone(),
+        });
+        let mut setup = vec![init(state, word(loc, 0))];
+        let value = self
+            .future_operand(operand, &mut setup, depth + 1, true)?
+            .ok_or("unsupported pinned Rust future")?;
+        let resume = self.futures.active.take().unwrap();
+        let entry = self.fresh_label();
+        let finish = self.fresh_label();
+        let stmt = |kind| Stmt { loc, kind };
+        let mut code = vec![stmt(SK::Label(entry.clone()))];
+        for (n, label) in resume.labels.into_iter().enumerate() {
+            code.push(dispatch(loc, state, n + 1, label));
+        }
+        // Repolling a completed async block or Ready future panics.
+        let initial = self.binary("==", read(loc, state, UINT), word(loc, 0))?;
+        let ready = self.poll_value(loc, value.ty, Some(value))?;
+        let ty = ready.ty;
+        let output = self.slot("<poll output>", ty);
+        let ready = self.require_variant(ready, initial, None)?;
+        code.push(init(output, ready));
+        // PollFn delegates each new poll to its callback, even
+        // after Ready. Async blocks and Ready are single-use.
+        let next = if reusable { 0 } else { u32::MAX as usize };
+        code.push(init(state, word(loc, next)));
+        code.push(stmt(SK::Goto(finish.clone())));
+        code.push(stmt(SK::Label(pending)));
+        code.push(init(output, self.poll_value(loc, self.futures.polls[&ty], None)?));
+        code.push(stmt(SK::Label(finish)));
+        let site = self.slot("<poll site>", UINT);
+        let id = self.slot(name, UCHAR);
+
+        self.futures.machines.insert(
+            id,
+            Machine {
+                entry,
+                site,
+                output,
+                returns: vec![],
+                code,
+            },
+        );
+
+        Ok((id, setup))
     }
 
     pub(super) fn poll_local(&mut self, id: u32, loc: Loc, c: &mut Cursor<'a>) -> Result<Expr> {
@@ -289,8 +386,10 @@ impl<'a> Parser<'_, 'a> {
         }
         c.expect("poll")?;
         let mut args = c.group("(")?;
-        args.expect("&")?;
-        args.expect("mut")?;
+        let borrowed = args.eat("&");
+        if borrowed {
+            args.expect("mut")?;
+        }
         let name = args.binding_name()?;
         args.eat(",");
         args.done()?;
@@ -299,10 +398,14 @@ impl<'a> Parser<'_, 'a> {
             .iter()
             .rev()
             .find(|&&i| &*self.locals[i as usize].name == name)
-            .is_some_and(|i| self.futures.contexts.contains(i))
+            .is_some_and(|i| {
+                self.futures.contexts.contains(i)
+                    && (borrowed || self.locals[*i as usize].ty == self.names.types.context_ref)
+            })
         {
             return Err("expected a local Rust polling context".into());
         }
+        let id = *self.futures.pinned.get(&id).ok_or("expected a pinned Rust future")?;
         let ret = self.fresh_label();
         let machine = self
             .futures
@@ -465,7 +568,7 @@ impl<'a> Parser<'_, 'a> {
                 Ok(Some(self.suspend(loc, expr(loc, BOOL, EK::Const(0)), value)))
             }
             _ => {
-                if pinned || ty.is_some() {
+                if ty.is_some() {
                     return Err("unsupported Rust poll_fn constructor".into());
                 }
                 // The callback must ignore the context. Captures are

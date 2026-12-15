@@ -959,15 +959,19 @@ requirements.
   Passing a `Poll` across an ABI boundary or taking its address is unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a
   call to a non-generic async function in the same crate, `ready(x)` or
-  `pending::<T>()` with `core::pin::pin!`. Use a local
-  `Context::from_waker(Waker::noop())` with `f.poll(&mut cx)` or
-  `f.as_mut().poll(&mut cx)`. Construction evaluates the arguments and
-  move captures. Polling runs the body and returns a local `Poll`.
+  `pending::<T>()` with `core::pin::pin!`. The wrapper can pin at
+  construction or move an existing local into the pin. Construction
+  evaluates the arguments and move captures once. Poll with a local
+  `Context::from_waker(Waker::noop())` using `f.poll(&mut cx)` or
+  `f.as_mut().poll(&mut cx)`. A wrapper that takes `cx: &mut Context<'_>`
+  can also call `pin!(future).poll(cx)`. Only the opaque pointer crosses
+  that boundary. Polling runs the body and returns a local `Poll`.
   Awaiting another such function, block, `ready`, `pending`, or
   `poll_fn(|_| …)` can suspend the outer computation. The next poll
   resumes at that await point and preserves the callback's state.
   The verifier follows emitted v0 closure code in the caller and checks
-  that completed futures are never polled again. Separately exported
+  that completed async blocks and `ready` futures are never polled again.
+  A directly pinned `poll_fn` calls its closure on every poll. Separately exported
   async constructors, escaping futures, cancellation with destructors,
   custom wakers and user-defined `Future` implementations are unsupported.
 - Local closures can use their definition scope or capture scalar values
