@@ -227,6 +227,11 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
 
 pub(crate) fn native_scalar_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
     let abi = p.rust.get(&fid)?;
+    if abi.native_enum_abi
+        && let Some(layout) = p.rust_data_enums.get(&ty)
+    {
+        return layout.pair.as_ref();
+    }
     if abi.int128_abi && wide::is_wide(p, ty) {
         // On Thumb each half starts on an even core register or an
         // 8-byte stack boundary. A result uses the same private buffer

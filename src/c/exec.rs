@@ -9059,6 +9059,8 @@ impl<'a> CExec<'a> {
                 || a.unit_tag_abi
                 || a.native_array_abi
                 || a.native_record_abi
+                || a.native_enum_abi
+                || a.c_enum_abi
         }) && self
             .frames
             .last()
@@ -9218,6 +9220,11 @@ impl<'a> CExec<'a> {
             })
         {
             return self.unsupported("out-of-line native Rust indirect or floating aggregate call", e);
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.native_enum_abi || a.c_enum_abi) {
+            // An opaque event has no way to condition the observable
+            // fields on the tag or represent a native enum scalar pair.
+            return self.unsupported("out-of-line Rust data enum call", e);
         }
         if p.rust.get(&fid).is_some_and(|a| a.nonzero_values) {
             return self.unsupported("out-of-line Rust NonZero call", e);
@@ -12256,6 +12263,10 @@ impl<'a> CExec<'a> {
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
+            ctx.rust.native_enum_abi |= a.native_enum_abi;
+            ctx.rust.c_enum_abi |= a.c_enum_abi;
+            ctx.rust.enum_values |= a.enum_values;
+            ctx.rust.char_values |= a.char_values;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.pin_drop |= a.pin_drop;
             ctx.rust.pin_poll |= a.pin_poll;

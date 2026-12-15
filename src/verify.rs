@@ -2100,6 +2100,69 @@ fn prove_eq(ctx: &mut Ctx, c: T, b: T, what: &str) -> R<()> {
     prove_eq_as(ctx, c, b, what, false)
 }
 
+/// A data enum's ordinary record contains only its common tag. The
+/// observable payload bytes depend on that tag, even for a packed
+/// register result. Native scalar pairs can also split across core
+/// and VFP registers, regardless of the offsets in the memory layout.
+fn prove_enum_result(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &mut CExec,
+    m: &Machine,
+    value: T,
+    layout: &crate::rust::variant::Layout,
+) -> R<()> {
+    let p = job.prog;
+    let ty = p.funcs[job.fid as usize].ty.ret;
+    let pair = crate::rust::tagged::native_word_pair(p, job.fid, ty);
+    let binary = |ctx: &mut Ctx, offset: u32, ty| {
+        let bits = p.bits(ty);
+        if let Some(slot) = job.ret_slot {
+            let addr = ctx.tm.add_const(slot, u64::from(offset));
+            let mut init = image_init(job.image, m.mem.epoch, None);
+            ctx.mem_read(&m.mem, addr, bits / 8, &mut init)
+        } else if let Some([tag, _]) = pair {
+            if offset == 0 && tag.ty == crate::c::ast::BOOL {
+                let bit = ctx.tm.trunc(m.regs[0], 1);
+                ctx.tm.zext(bit, bits)
+            } else {
+                let reg = if job.hard && p.is_float(ty) {
+                    m.fregs[0]
+                } else {
+                    m.regs[usize::from(offset != 0)]
+                };
+                ctx.tm.trunc(reg, bits)
+            }
+        } else {
+            ctx.tm.extract(m.regs[0], offset as u8 * 8, bits)
+        }
+    };
+    let bits = p.bits(layout.tag_ty);
+    let tag = cx.read_bytes(ctx, value, bits / 8);
+    let got = binary(ctx, 0, layout.tag_ty);
+    prove_eq(ctx, tag, got, "Rust return discriminant")?;
+    for (k, fields) in &layout.variants {
+        let v = ctx.tm.konst(bits, *k);
+        let active = ctx.tm.eq(tag, v);
+        if ctx.tm.as_const(active) == Some(0) {
+            continue;
+        }
+        for f in fields {
+            let addr = ctx.tm.add_const(value, u64::from(f.offset));
+            let want = cx.read_bytes(ctx, addr, p.bits(f.ty) / 8);
+            let got = binary(ctx, f.offset, f.ty);
+            let actual = ctx.tm.ite(active, got, want);
+            prove_eq(
+                ctx,
+                want,
+                actual,
+                &format!("Rust return payload field {} at offset {}", f.name, f.offset),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Most questions `Ctx::prove_eq_by_cases` asks for one comparison.
 const CASES_BUDGET: usize = 2048;
 
@@ -8506,6 +8569,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         prove_eq(ctx, ptr, m.regs[0], what)?;
                     }
                 } else if let Some(v) = ret
+                    && let Some(layout) = p.rust_data_enums.get(&ret_ty)
+                {
+                    prove_enum_result(ctx, job, &mut cx, &m, v, layout)?;
+                } else if let Some(v) = ret
                     && let Some(fields) = crate::rust::tagged::native_word_pair(p, job.fid, ret_ty)
                 {
                     // Under AAPCS-VFP each register bank starts at zero.
@@ -10913,9 +10980,9 @@ fn verify_attempt(
     {
         let slot = ctx.private_base("RET0");
         regs[0] = slot;
-        // Native Rust guarantees the type's alignment for the result
-        // location. In particular a byte array can begin at any address.
-        let align = if native_result_layout {
+        // Rust guarantees the type's alignment for native results and
+        // C ABI data enums. A byte array can begin at any address.
+        let align = if native_result_layout || prog.rust_data_enums.contains_key(&f.ty.ret) {
             prog.align_of(f.ty.ret)
         } else {
             4
@@ -10991,6 +11058,7 @@ fn verify_attempt(
                 .map(|j| ctx.named_sym(&format!("copy_arg{i}.{j}"), 32))
                 .collect();
             crate::rust::nonzero::assume_array(prog, ty, &mut ctx.tm, &data, &mut pre);
+            crate::rust::variant::assume_input(prog, ty, &mut ctx.tm, &data, &mut pre);
             param_words.push(data.clone());
             copy_slots.push((struct_args.len(), size));
             struct_args.push((base, data));
@@ -11086,6 +11154,7 @@ fn verify_attempt(
                     words.pop();
                 }
             }
+            crate::rust::variant::assume_input(prog, ty, &mut ctx.tm, &words, &mut pre);
             struct_args.push((base, words));
             args.push(base);
             continue;
@@ -12052,6 +12121,24 @@ fn verify_attempt(
     }
     if ctx.rust.core_paths {
         out.report.assumes.push(RUST_CORE_PATHS.into());
+    }
+    if ctx.rust.native_enum_abi {
+        out.report.assumes.push(
+            "Rust native data enums with a common scalar payload pass separate tag and payload scalars. \
+             A u8 tag with values 0 and 1 is zero-extended on entry and returns in bit 0. \
+             Pairs containing a 64-bit field return through an aligned buffer in r0. \
+             Other enum layouts use one core word up to four bytes and private aligned buffers above four bytes"
+                .into(),
+        );
+    }
+    if ctx.rust.c_enum_abi {
+        out.report.assumes.push("Rust data enums under the C ABI use AAPCS aggregates and return through an aligned buffer in r0 above four bytes".into());
+    }
+    if ctx.rust.native_enum_abi || ctx.rust.c_enum_abi {
+        out.report.assumes.push(
+            "Rust data enum inputs have valid active fields. Only the tag and active fields are observable in results"
+                .into(),
+        );
     }
     if ctx.rust.native_record_abi {
         out.report.assumes.push(

@@ -174,11 +174,40 @@ fn sparse_tags_and_payload_offsets_matter() {
 }
 
 #[test]
-fn enum_layout_does_not_imply_a_calling_convention() {
+fn rustc_data_enum_abi() {
+    rust_source::check_fixture_with("rust_enum_abi", 12, |image| {
+        let src = include_str!("corpus/rust_enum_abi.rs");
+        for (function, old, new) in [
+            ("native_word", "n ^ x", "n ^ x ^ 2"),
+            ("word_on_stack", "c ^ n", "b ^ n"),
+            ("c_word", "wrapping_add(x)", "wrapping_sub(x)"),
+            ("native_byte", "=> n,", "=> n & 1,"),
+            ("c_byte", "=> Byte::Empty", "=> Byte::Number(0)"),
+            ("reverse_three", "Triple::Values(b, a)", "Triple::Values(a, b)"),
+            ("native_shared", "value ^ 7", "value ^ 8"),
+            ("native_shared", "Shared::Byte(b ^ 2)", "Shared::Byte(b)"),
+            ("c_shared", "value ^ b", "value ^ a"),
+            ("native_wide", "n ^ x as u64", "n ^ x as u64 ^ 0x100000000"),
+            ("c_wide", "=> x as u64", "=> 3u64"),
+            ("long_tag", "0x1_0000_0000", "0x1_0000_0001"),
+            ("float_sample", "Value(-x)", "Value(x)"),
+        ] {
+            let p = cverif::rust::parse_text("abi.rs", &src.replace(old, new)).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(function.into());
+            let r = verify(&p, image, &opts).funcs.remove(0);
+            assert!(
+                matches!(r.status, Status::Mismatch(_)),
+                "{function} {new} {:?}",
+                r.status
+            );
+        }
+    });
+}
+
+#[test]
+fn borrowed_pattern_modifiers_still_need_an_explicit_dereference() {
     for function in [
-        "fn f(v: V) -> u32 { 42 }",
-        "extern \"C\" fn f(v: V) -> u32 { 42 }",
-        "fn f(v: &V) -> V { V::Byte(7) }",
         "fn f(v: &V) -> u8 { match v { V::Byte(mut n) => n, _ => 0 } }",
         "fn f(v: &V) -> u8 { match v { V::Byte(ref n) => *n, _ => 0 } }",
     ] {
@@ -333,5 +362,134 @@ fn mixed_representation_checks_all_tag_bytes_and_the_shared_offset() {
         let mut bad = code;
         bad[index] = replacement;
         assert!(matches!(report(src, &bad).status, Status::Mismatch(_)), "{index}");
+    }
+}
+
+#[test]
+fn native_enum_tag_and_payload_are_independent() {
+    let src = "#[repr(u8)] enum V { Empty, Number(u8) }
+        #[no_mangle] pub fn f(v:V)->V { v }";
+    let unchanged = &[0x70, 0x47]; // bx lr
+    let plus_two = &[2, 0x30, 0x70, 0x47]; // adds r0, #2
+    let plus_one = &[1, 0x30, 0x70, 0x47];
+    let changed_payload = &[1, 0x31, 0x70, 0x47];
+    let r = report(src, unchanged);
+    assert_eq!(r.status, Status::Proved);
+    assert!(r.assumes.iter().any(|s| s.contains("native data enums")));
+    assert!(r.assumes.iter().any(|s| s.contains("valid discriminants")));
+    // Only the low bit of a returned native u8 tag in 0..=1 matters.
+    assert_eq!(report(src, plus_two).status, Status::Proved);
+    for code in [plus_one, changed_payload] {
+        assert!(matches!(report(src, code).status, Status::Mismatch(_)));
+    }
+    for src in [src.replace("repr(u8)", "repr(i8)"), src.replace("Empty,", "Empty = 3,")] {
+        assert!(matches!(report(&src, plus_two).status, Status::Mismatch(_)));
+    }
+    // An inactive payload may contain anything, even if the caller passed a value.
+    let empty = src.replace("{ v }", "{ V::Empty }");
+    assert_eq!(report(&empty, &[0, 0x20, 0x70, 0x47]).status, Status::Proved);
+}
+
+#[test]
+fn c_enum_returns_the_packed_tag_and_payload() {
+    let src = "#[repr(u8)] enum V { Empty, Number(u8) }
+        #[no_mangle] pub extern \"C\" fn f(v:V)->V { v }";
+    // Changing r1 does nothing. Changing bit 1 of r0 corrupts the
+    // tag, bit 8 alters a live payload and bit 16 is beyond the value.
+    let r = report(src, &[1, 0x31, 0x70, 0x47]);
+    assert_eq!(r.status, Status::Proved);
+    assert!(r.assumes.iter().any(|s| s.contains("AAPCS aggregates")));
+    assert!(matches!(
+        report(src, &[2, 0x30, 0x70, 0x47]).status,
+        Status::Mismatch(_)
+    ));
+    // movs r1,#1; lsls r1,r1,#8 or #16; eors r0,r1; bx lr
+    let toggle = |shift| report(src, &[1, 0x21, 0x09, shift, 0x48, 0x40, 0x70, 0x47]).status;
+    assert!(matches!(toggle(2), Status::Mismatch(_)));
+    assert_eq!(toggle(4), Status::Proved);
+}
+
+#[test]
+fn native_enum_checks_only_active_input_restrictions() {
+    // mov r0,r1; bx lr
+    let byte = &[8, 0x46, 0x70, 0x47];
+    let src = "#[repr(u8)] enum V { Flag(bool), Byte(u8) }
+        #[no_mangle] pub fn f(v:V)->u8 {
+            match v { V::Flag(b) => b as u8, V::Byte(n) => n }
+        }";
+    assert_eq!(report(src, byte).status, Status::Proved);
+    let wrong = src.replace("=> n", "=> n & 1");
+    assert!(matches!(report(&wrong, byte).status, Status::Mismatch(_)));
+    // A bool payload in a scalar pair still uses all eight bits of r1.
+    let src = "#[repr(u8)] enum V { Empty, Flag(bool) }
+        #[no_mangle] pub fn f(v:V)->V { v }";
+    assert!(matches!(
+        report(src, &[2, 0x31, 0x70, 0x47]).status,
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn native_enum_float_payload_register_depends_on_float_abi() {
+    let src = "#[repr(u8)] enum V { Empty, Number(f32) }
+        #[no_mangle] pub fn f(v:V)->V { v }";
+    let p = cverif::rust::parse_text("abi.rs", src).unwrap();
+    let mut image = Image::from_raw(&[1, 0x31, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |image: &Image| verify(&p, image, &Default::default()).funcs.remove(0).status;
+    assert!(matches!(check(&image), Status::Mismatch(_)));
+    image.hard_float = true;
+    assert_eq!(check(&image), Status::Proved);
+}
+
+#[test]
+fn unsupported_enum_signature_shapes_stay_rejected() {
+    for src in [
+        "#[repr(u8)] enum V { A(), B{} }",
+        "#[repr(C)] enum V { A(u32), B }",
+        "#[repr(u8)] enum V { A([u8; 5]), B }",
+    ] {
+        let src = format!("{src} #[no_mangle] pub fn f(v:V)->V {{ v }}");
+        assert!(
+            matches!(report(&src, &[0x70, 0x47]).status, Status::Unsupported(_)),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn identity_assumes_only_the_declared_tags_and_live_values() {
+    let src = "#[repr(u8)] enum V { Flag(bool), Byte(u8) }
+        #[no_mangle] pub fn f(v:V)->V { v }";
+    // cmp r0,#0; bne 1f; movs r2,#1; ands r1,r2; 1: bx lr
+    // There is no match (or other typed field read) in this source.
+    let mut binary = [0, 0x28, 1, 0xd1, 1, 0x22, 0x11, 0x40, 0x70, 0x47];
+    assert_eq!(report(src, &binary).status, Status::Proved);
+    binary[3] = 0xd0; // beq, now incorrectly masks the Byte field
+    assert!(matches!(report(src, &binary).status, Status::Mismatch(_)));
+
+    let src = src.replace("Flag(bool), Byte(u8)", "Flag(bool) = 4, Byte(u8) = 6");
+    // movs r2,#6; ands r0,r2; bx lr
+    let mask = |m| report(&src, &[m, 0x22, 0x10, 0x40, 0x70, 0x47]).status;
+    assert_eq!(mask(6), Status::Proved);
+    assert!(matches!(mask(4), Status::Mismatch(_)));
+}
+
+#[test]
+fn indirect_return_requires_only_the_active_bytes_within_the_buffer() {
+    for abi in ["", "extern \"C\""] {
+        let src = format!(
+            "#[repr(C, u8)] enum V {{ Byte(u8), Word(u32) }}
+             #[no_mangle] pub {abi} fn f(x:u32)->V {{ V::Byte(x as u8) }}"
+        );
+        // movs r2,#0; strb r2,[r0]; strb r1,[r0,#4]; bx lr
+        let code = [0, 0x22, 2, 0x70, 1, 0x71, 0x70, 0x47];
+        assert_eq!(report(&src, &code).status, Status::Proved);
+        let mut wrong = code;
+        wrong[4] = 0x41; // missing the active byte at offset 4
+        assert!(matches!(report(&src, &wrong).status, Status::Mismatch(_)));
+        // An extra store right after the 8-byte buffer.
+        let mut outside = code.to_vec();
+        outside.splice(6..6, [1, 0x72]);
+        assert!(matches!(report(&src, &outside).status, Status::Mismatch(_)));
     }
 }

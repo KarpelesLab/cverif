@@ -50,7 +50,7 @@ mod string;
 pub(crate) mod symbols;
 pub(crate) mod tagged;
 mod types;
-mod variant;
+pub(crate) mod variant;
 mod wide;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
@@ -99,6 +99,8 @@ pub(crate) struct Assumptions {
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
+    pub native_enum_abi: bool,
+    pub c_enum_abi: bool,
     pub mangled: bool,
     pub method: bool,
 }
@@ -140,7 +142,13 @@ pub(crate) fn unwrap_transparent(prog: &Program, ty: TypeId) -> TypeId {
 /// bytes (even for floats under AAPCS-VFP) or by private pointer above.
 pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
     prog.rust.get(&fid).is_some_and(|a| {
-        a.native_array_abi && memory::fixed(prog, ty).is_some() || a.native_record_abi && tagged::copy_record(prog, ty)
+        a.native_array_abi && memory::fixed(prog, ty).is_some()
+            || a.native_record_abi && tagged::copy_record(prog, ty)
+            || a.native_enum_abi
+                && prog
+                    .rust_data_enums
+                    .get(&ty)
+                    .is_some_and(|layout| layout.pair.is_none())
     })
 }
 
@@ -602,8 +610,8 @@ fn signature(
             return Err("128-bit integer passed by value across the Rust C ABI".into());
         }
         names.types.require_layout(ty)?;
-        if names.types.variant_count.contains_key(&ty) {
-            return Err("Rust data enum passed by value".into());
+        if names.types.variant_count.contains_key(&ty) && !prog.rust_data_enums.contains_key(&ty) {
+            return Err("unsupported Rust data enum calling convention".into());
         }
         if names.types.modified_layout.contains(&ty) {
             return Err("passing a packed or explicitly aligned Rust record by value".into());
@@ -1224,7 +1232,19 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
     let mut int128_abi = false;
     let mut nonzero_values = false;
     let mut nonzero_option = false;
+    let mut enum_abi = false;
+    let mut enum_core_paths = false;
+    let mut char_values = false;
     for &t in ty.params.iter().chain([&ty.ret]) {
+        if let Some(layout) = prog.rust_data_enums.get(&t) {
+            enum_abi = true;
+            enum_core_paths |= layout.core_paths;
+            for f in layout.variants.iter().flat_map(|(_, fields)| fields) {
+                nonzero_values |= nonzero::base(f.ty).is_some();
+                nonzero_option |= nonzero::niche(prog, f.ty);
+                char_values |= f.ty == RUST_CHAR;
+            }
+        }
         let stored = nonzero::stored(prog, t);
         nonzero_values |= nonzero::base(stored).is_some();
         nonzero_option |= nonzero::niche(prog, stored);
@@ -1262,7 +1282,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             pin_drop: false,
             pin_poll: false,
             unchecked: false,
-            core_paths: nonzero_values || nonzero_option || poll_abi,
+            core_paths: nonzero_values || nonzero_option || poll_abi || enum_core_paths,
             poll_abi,
             return_variant: None,
             nonzero_values,
@@ -1291,8 +1311,10 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             float_signum: false,
             float_abi: float_pair_abi
                 || !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
-            enum_values: false,
-            char_values: false,
+            enum_values: enum_abi,
+            native_enum_abi: enum_abi && !c_abi,
+            c_enum_abi: enum_abi && c_abi,
+            char_values,
             str_boundary: false,
             native_abi: !c_abi,
             track_caller: abi == Abi::TrackCaller,

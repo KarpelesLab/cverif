@@ -827,6 +827,27 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   or `(if flag { a } else { b }).value`. The verifier evaluates the
   expression once and keeps borrowed temporary fields separate from the
   original inputs.
+- Data enums with an explicit integer tag and scalar fields support
+  by-value arguments and results. Under `extern "C"` they use AAPCS
+  aggregate layout. A result larger than four bytes uses a private
+  buffer aligned for the enum and passed in `r0`.
+- Under the native Rust ABI, cverif assumes a scalar pair if each
+  variant with data contains one field and those fields all have
+  the same width, offset and register class. For example,
+  `#[repr(u8)] enum Event { Empty, Word(u32) }` passes its tag and
+  payload as separate arguments. The result uses `r0` and `r1`.
+  Floating-point payloads follow the selected AAPCS convention.
+  A 64-bit tag or payload uses doubleword alignment on entry and
+  requires a private result buffer in `r0`. For scalar pairs with
+  a `u8` tag and exactly the discriminants 0 and 1, the tag argument
+  is zero-extended and the tag result uses bit zero of `r0`. Other
+  tags use their full width. A `bool` payload occupies a byte.
+- Other native data enums, including variants with multiple fields,
+  use one core word up to four bytes. Larger values use the same
+  private copy and result buffers as native arrays, aligned for the
+  enum. In both calling conventions only the tag and the active
+  fields must be valid on entry and match on return. Calls carrying
+  data enums by value require following the callee body.
 
 ## Semantics and limits
 
@@ -1067,7 +1088,7 @@ requirements.
 - Data enums can have unit, tuple and named variants with scalar fields.
   With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
   cverif supports size and alignment queries and passing the enum by
-  reference. An integer representation lays out each variant with its
+  reference or by value. An integer representation lays out each variant with its
   own tag and fields. Adding `C` places a single payload union after
   the tag. Patterns on `&E` and `&mut E` bind references to the active
   fields, including for updates through a mutable reference. Matching
@@ -1076,9 +1097,8 @@ requirements.
   the original field. Assignment through `&mut E` can also replace the
   whole enum, as in `*e = Event::Word(n);`. The verifier compares the
   new tag and all active fields. Padding and inactive payload bytes may
-  be overwritten or left unchanged. Passing a data enum by value remains
-  unsupported. Without a supported integer representation these enums
-  stay local to a function.
+  be overwritten or left unchanged. Without a supported integer
+  representation these enums stay local to a function.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`
   to return early for `None` or a matching error type, including in a

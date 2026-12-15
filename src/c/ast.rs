@@ -849,6 +849,8 @@ pub struct Program {
     pub(crate) rust_transparent: std::collections::BTreeMap<TypeId, TypeId>,
     /// Valid discriminants for integer-representation Rust enums.
     pub(crate) rust_enums: std::collections::BTreeMap<TypeId, Vec<u64>>,
+    /// Overlapping active fields and calling convention of Rust data enums.
+    pub(crate) rust_data_enums: std::collections::BTreeMap<TypeId, crate::rust::variant::Layout>,
     /// Source static definitions for which the initial value could not be read.
     pub(crate) rust_unverified_statics: Vec<String>,
     /// Static objects with a Rust-mangled symbol (crate and module path).

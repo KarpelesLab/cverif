@@ -635,6 +635,9 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
         d.debug(&prog.rust_layouts);
     }
     d.debug(&prog.rust_enums);
+    if !prog.rust_data_enums.is_empty() {
+        d.debug(&prog.rust_data_enums);
+    }
     d.debug(&prog.rust_transparent);
     d.debug(&prog.rust_statics);
     d.debug(&prog.rust_unverified_statics);

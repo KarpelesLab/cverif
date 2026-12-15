@@ -2,7 +2,101 @@
 //! and payload layout. Other enums get a private layout for local use only.
 
 use super::{block_expr::sequence, expr::expr, *};
+use crate::term::{T, Terms};
 use std::collections::HashSet;
+
+/// The tag is the only common field of the logical record. Keep all
+/// alternatives in declaration order, with absolute offsets in that record.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub tag_ty: TypeId,
+    pub variants: Vec<Alternative>,
+    pub core_paths: bool,
+    /// Separate native scalar arguments, or None for a copy of the record.
+    pub pair: Option<[Field; 2]>,
+}
+
+type Alternative = (u64, Vec<Field>);
+
+/// rustc can pass the payload independently of the tag if every
+/// nonempty variant has just one scalar of the same width, position
+/// and register class. Unit variants leave that scalar unspecified.
+/// This is a Rust ABI assumption, independent of the specified layout.
+fn scalar_pair(p: &Program, mut tag: Field, variants: &[Alternative]) -> Option<[Field; 2]> {
+    let mut nonempty = variants.iter().filter(|(_, fs)| !fs.is_empty());
+    let [first] = nonempty.next()?.1.as_slice() else {
+        return None;
+    };
+    for (_, fields) in nonempty {
+        let [f] = fields.as_slice() else { return None };
+        if f.offset != first.offset || p.bits(f.ty) != p.bits(first.ty) || p.is_float(f.ty) != p.is_float(first.ty) {
+            return None;
+        }
+    }
+    // Only an unsigned byte tag with range 0..=1 becomes an i1.
+    // In contrast, a bool payload remains an i8 even if every variant
+    // contains one. Higher argument bits remain unconstrained.
+    if p.bits(tag.ty) == 8 && !p.is_signed(tag.ty) && variants.len() == 2 && variants.iter().all(|(k, _)| *k <= 1) {
+        tag.ty = BOOL;
+    }
+    let mut payload = first.clone();
+    if payload.ty == BOOL {
+        payload.ty = UCHAR;
+    }
+    Some([tag, payload])
+}
+
+/// Validate the by-value input in memory order, after any native scalar
+/// arguments have been packed. A bool in one alternative must never
+/// restrict a byte belonging to another alternative or to padding.
+pub(crate) fn assume_input(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T], pre: &mut Vec<T>) {
+    let Some(layout) = p.rust_data_enums.get(&ty) else {
+        return;
+    };
+    let read = |tm: &mut Terms, ty, off: u32| {
+        let i = (off / 4) as usize;
+        let w = p.bits(ty);
+        if w == 64 {
+            tm.concat(words[i + 1], words[i])
+        } else {
+            tm.extract(words[i], (off % 4) as u8 * 8, w)
+        }
+    };
+    let tag = read(tm, layout.tag_ty, 0);
+    let mut valid = tm.fals();
+    for (k, fields) in &layout.variants {
+        let value = tm.konst(p.bits(layout.tag_ty), *k);
+        let mut arm = tm.eq(tag, value);
+        for f in fields {
+            let field = |tm: &mut Terms| read(tm, f.ty, f.offset);
+            let ok = if f.ty == BOOL {
+                let b = field(tm);
+                let one = tm.konst(8, 1);
+                tm.ule(b, one)
+            } else if f.ty == RUST_CHAR {
+                let ch = field(tm);
+                character::valid(tm, ch)
+            } else if nonzero::base(f.ty).is_some() {
+                let n = field(tm);
+                tm.nonzero(n)
+            } else if let Some(tags) = p.rust_enums.get(&f.ty) {
+                let n = field(tm);
+                let mut allowed = tm.fals();
+                for &k in tags {
+                    let v = tm.konst(p.bits(f.ty), k);
+                    let is = tm.eq(n, v);
+                    allowed = tm.or(allowed, is);
+                }
+                allowed
+            } else {
+                continue;
+            };
+            arm = tm.and(arm, ok);
+        }
+        valid = tm.or(valid, arm);
+    }
+    pre.push(valid);
+}
 
 impl<'s> Tokens<'_, 's> {
     pub(super) fn variant_name(&mut self) -> Result<&'s str> {
@@ -154,12 +248,29 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
     record.align = record.align.max(payload_align);
     record.size = types::align(size + offset, record.align)?;
-    let ty = types::install_record(prog, format!("Rust enum::{path}"), record);
-    names.types.variant_count.insert(ty, variants.len());
-    for (path, style, tag, mut fields) in variants {
-        for field in &mut fields {
+    for (_, _, _, fields) in &mut variants {
+        for field in fields {
             field.offset += offset;
         }
+    }
+    let tag_field = record.fields[0].clone();
+    let ty = types::install_record(prog, format!("Rust enum::{path}"), record);
+    // Empty tuple/record variants with no payload anywhere can instead
+    // have a scalar calling convention. Keep those off this path.
+    if repr.is_some() && field_count > 0 {
+        let alternatives: Vec<_> = variants.iter().map(|(_, _, k, fields)| (*k, fields.clone())).collect();
+        prog.rust_data_enums.insert(
+            ty,
+            Layout {
+                tag_ty,
+                pair: scalar_pair(prog, tag_field, &alternatives),
+                variants: alternatives,
+                core_paths,
+            },
+        );
+    }
+    names.types.variant_count.insert(ty, variants.len());
+    for (path, style, tag, fields) in variants {
         names.types.variants.insert(
             path,
             Variant {
