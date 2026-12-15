@@ -404,6 +404,84 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
+    // Ordering predicates can appear as standalone functions, or as
+    // the argument of is_some_and and the owner of FnOnce::call_once.
+    // Decode nested paths in place so their backreferences retain the
+    // offsets of the enclosing symbol.
+    fn ordering_method(&mut self, predicate: bool) -> Option<()> {
+        if !self.eat("NvM") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if self.namespace()? != "core::cmp" || self.namespace()? != "core::cmp::Ordering" {
+            return None;
+        }
+        match self.ident()? {
+            "is_lt" | "is_le" | "is_gt" | "is_ge" | "is_eq" | "is_ne" => Some(()),
+            "as_raw" | "reverse" if !predicate => Some(()),
+            _ => None,
+        }
+    }
+
+    // In a size-optimized build, <Ordering as PartialOrd>::lt may
+    // call partial_cmp, then Option::is_some_and(Ordering::is_lt).
+    fn ordering_helper(mut self) -> Option<()> {
+        if self.eat("INvM") {
+            if self.eat("s") {
+                self.number()?;
+            }
+            if self.namespace()? != "core::option"
+                || !self.eat("I")
+                || self.namespace()? != "core::option::Option"
+                || self.namespace()? != "core::cmp::Ordering"
+                || !self.eat("E")
+                || self.ident()? != "is_some_and"
+            {
+                return None;
+            }
+            self.ordering_method(true)?;
+            if !self.eat("E") {
+                return None;
+            }
+        } else if self.eat("NvY") {
+            if self.rest.starts_with("NvM") {
+                self.ordering_method(true)?;
+                if !self.eat("I")
+                    || self.namespace()? != "core::ops::function::FnOnce"
+                    || !self.eat("T")
+                    || self.namespace()? != "core::cmp::Ordering"
+                    || !self.eat("EE")
+                    || self.ident()? != "call_once"
+                {
+                    return None;
+                }
+            } else if self.namespace()? != "core::cmp::Ordering"
+                || self.namespace()? != "core::cmp::PartialOrd"
+                || !matches!(self.ident()?, "lt" | "le" | "gt" | "ge")
+            {
+                return None;
+            }
+        } else if self.eat("NvX") {
+            if self.eat("s") {
+                self.number()?;
+            }
+            match self.namespace()?.as_str() {
+                "core::cmp" if self.namespace()? == "core::cmp::Ordering" => (),
+                "core::cmp::impls" if self.scalar(false)? == "i8" => (),
+                _ => return None,
+            }
+            match (self.namespace()?.as_str(), self.ident()?) {
+                ("core::cmp::PartialOrd", "partial_cmp") | ("core::cmp::Ord", "cmp") => (),
+                _ => return None,
+            }
+        } else {
+            self.ordering_method(false)?;
+        }
+        self.end_of_core_helper()
+    }
+
     // At -Oz the modular inverse can be a separate nested function.
     // Both enclosing value namespaces are part of its identity.
     fn align_offset_helper(mut self) -> Option<()> {
@@ -589,6 +667,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         V0::new(s).nonzero_helper().is_some()
             || V0::new(s).variant_helper().is_some()
             || V0::new(s).align_offset_helper().is_some()
+            || V0::new(s).ordering_helper().is_some()
     })
 }
 
@@ -826,6 +905,52 @@ mod tests {
             format!("{name}.llvm"),
         ] {
             assert!(!follow_code(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn ordering_helpers_require_complete_owners_traits_and_callbacks() {
+        let lt = "_RNvYNtNtCshGx1OQvg5xJ_4core3cmp8OrderingNtB4_10PartialOrd2ltB6_";
+        let cmp = "_RNvXs8_NtCshGx1OQvg5xJ_4core3cmpNtB5_8OrderingNtB5_10PartialOrd11partial_cmpB7_";
+        let raw = "_RNvXs18_NtNtCshGx1OQvg5xJ_4core3cmp5implsaNtB8_10PartialOrd11partial_cmpBa_";
+        let predicate = "_RNvMNtCshGx1OQvg5xJ_4core3cmpNtB2_8Ordering5is_ltB4_";
+        let wrapped =
+            "_RINvMNtCshGx1OQvg5xJ_4core6optionINtB3_6OptionNtNtB5_3cmp8OrderingE11is_some_andNvMBK_BI_5is_ltEB5_";
+        let call =
+            "_RNvYNvMNtCshGx1OQvg5xJ_4core3cmpNtB5_8Ordering5is_ltINtNtNtB7_3ops8function6FnOnceTBu_EE9call_onceB7_";
+        for name in [
+            lt,
+            cmp,
+            raw,
+            predicate,
+            &predicate.replace("5is_lt", "6as_raw"),
+            wrapped,
+            call,
+        ] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("3cmp", "3ops")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        for name in [
+            lt.replace("8Ordering", "8Anything"),
+            lt.replace("B6_", "B4_"),
+            lt.replace("2lt", "2eq"),
+            cmp.replace("10PartialOrd", "3Ord"),
+            cmp.replace("B5_", "B7_"),
+            raw.replace("5implsa", "5implsh"),
+            raw.replace("11partial_cmp", "2lt"),
+            predicate.replace("5is_lt", "5is_ok"),
+            wrapped.replace("6Option", "6Result"),
+            wrapped.replace("11is_some_and", "11is_none_and"),
+            wrapped.replace("BK_", "BI_"),
+            wrapped.replace("5is_lt", "6as_raw"),
+            call.replace("6FnOnce", "5FnMut"),
+            call.replace("TBu_E", "TB5_E"),
+            call.replace("TBu_E", "TBu_aE"),
+            call.replace("9call_once", "4call"),
+        ] {
+            assert!(!runtime_helper(&name), "{name}");
         }
     }
 

@@ -143,3 +143,32 @@ fn rustc_ordered_calls() {
             .any(|f| f.name == "receiver" && matches!(f.status, Status::Mismatch(_)))
     );
 }
+
+#[test]
+fn out_of_line_comparison_needs_the_actual_helper_code() {
+    let helper = "_RNvYNtNtCshGx1OQvg5xJ_4core3cmp8OrderingNtB4_10PartialOrd2ltB6_";
+    let p = cverif::rust::parse_text("order.rs", "#[no_mangle] fn f(a:i8,b:i8)->bool { a < b }").unwrap();
+    let status = |image: &Image| verify(&p, image, &Default::default()).funcs.remove(0).status;
+    // A synthetic caller passes the two bytes directly in r0 and r1.
+    // The helper's name permits following its code without assuming an ABI.
+    let mut bytes: Vec<_> = [0xb580u16, 0xf000, 0xf801, 0xbd80]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut import = Image::from_raw(&bytes, 0x1000, "00001000 T f\n").unwrap();
+    import.externals.insert(0x1008, helper.into());
+    assert!(matches!(status(&import), Status::Unsupported(_)));
+
+    let linked = |bytes: &[u8]| {
+        status(&Image::from_raw(bytes, 0x1000, &format!("00001000 T f\n00001008 T {helper}\n")).unwrap())
+    };
+    // Sign-extend each byte, subtract and return the sign of the difference.
+    bytes.extend(
+        [0xb240u16, 0xb249, 0x1a40, 0x0fc0, 0x4770]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    assert_eq!(linked(&bytes), Status::Proved);
+    bytes[12] = 0x08; // subs r0, r1, r0
+    assert!(matches!(linked(&bytes), Status::Mismatch(_)));
+}
