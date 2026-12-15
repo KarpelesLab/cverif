@@ -1308,6 +1308,9 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.atomic_fence(item, c.group("(")?);
                 }
+                if c.peek() == "(" && self.names.standard_item(&path) == Some("future::Future::poll") {
+                    return self.future_poll(loc, c.group("(")?, depth);
+                }
                 if c.peek() == "!" && self.names.standard_item(&path) == Some("pin::pin") {
                     c.next()?;
                     return self.poll_temporary(loc, c, depth);

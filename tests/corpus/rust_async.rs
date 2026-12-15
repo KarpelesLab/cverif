@@ -287,3 +287,17 @@ pub fn deferred(x: u32, cx: &mut Context<'_>) -> u32 {
         _ => 9,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn qualified_poll(x: u32) -> u32 {
+    let waker = Waker::noop();
+    let mut future = pin!(pause(x.reverse_bits()));
+    if Future::poll(future.as_mut(), &mut Context::from_waker(waker)).is_ready() {
+        return 1;
+    }
+    let mut cx = Context::from_waker(waker);
+    match core::future::Future::poll(future, &mut cx) {
+        Poll::Ready(v) => v ^ 33,
+        _ => 0,
+    }
+}

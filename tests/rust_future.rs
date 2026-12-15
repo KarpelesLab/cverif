@@ -63,14 +63,15 @@ fn rustc_async() {
         ("e.reverse_bits(),", "e.swap_bytes(),"),
         ("Poll::Ready(x.checked_add(4))", "Poll::Ready(x.checked_add(5))"),
         ("let c = ready(value);", "let c = ready(value ^ 2);"),
+        ("v ^ 33", "v ^ 45"),
     ] {
         assert_eq!(source.matches(from).count(), 1, "{from}");
         changed = changed.replace(from, to);
     }
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 17, |image| {
+    rust_source::check_fixture_with("rust_async", 18, |image| {
         let report = verify(&mutant, image, &Default::default());
-        assert_eq!(report.funcs.len(), 17);
+        assert_eq!(report.funcs.len(), 18);
         for result in report.funcs {
             assert!(
                 matches!(result.status, Status::Mismatch(_)),
@@ -239,4 +240,18 @@ fn unpolled_async_local_should_not_suspend_parent() {
     let body = "let f=pin!(async { let _later=async {pending::<u32>().await}; x });
         match f.poll(&mut cx) {Poll::Ready(v)=>v,_=>0}";
     assert_eq!(executor(body), Status::Proved);
+}
+
+#[test]
+fn qualified_poll_checks_the_receiver_and_context() {
+    let body =
+        "match Future::poll(pin!(ready(x)), &mut Context::from_waker(Waker::noop())) { Poll::Ready(y)=>y, _=>0 }";
+    assert_eq!(executor(body), Status::Proved);
+    for changed in [
+        body.replace("Waker::noop()", "custom()"),
+        body.replace("Future::poll", "other::Future::poll"),
+        body.replace("pin!(ready(x))", "x"),
+    ] {
+        assert!(matches!(executor(&changed), Status::Unsupported(_)));
+    }
 }

@@ -974,7 +974,9 @@ requirements.
   construction or move an existing local into the pin. Construction
   evaluates the arguments and move captures once. Poll with a local
   `Context::from_waker(Waker::noop())` using `f.poll(&mut cx)` or
-  `f.as_mut().poll(&mut cx)`. A wrapper that takes `cx: &mut Context<'_>`
+  `f.as_mut().poll(&mut cx)`. The equivalent `Future::poll` call with
+  an imported or qualified trait can also take a temporary pin or
+  context. A wrapper that takes `cx: &mut Context<'_>`
   can also call `pin!(future).poll(cx)`. Only the opaque pointer crosses
   that boundary. Polling runs the body and returns a local `Poll`.
   Awaiting another such function, block, `ready`, `pending`, or

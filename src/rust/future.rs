@@ -9,6 +9,7 @@ use super::*;
 pub(super) struct State {
     pub polls: HashMap<TypeId, TypeId>,
     contexts: std::collections::HashSet<u32>,
+    wakers: std::collections::HashSet<u32>,
     pinned: HashMap<u32, u32>,
     // A future owned by an async frame can be consumed by a later
     // await. Keep its expression until that use, preserving its locals.
@@ -223,6 +224,7 @@ impl State {
 
     pub(super) fn marker(&self, id: u32) -> bool {
         self.contexts.contains(&id)
+            || self.wakers.contains(&id)
             || self.machines.contains_key(&id)
             || self.pinned.contains_key(&id)
             || self.deferred.contains_key(&id)
@@ -298,26 +300,55 @@ impl<'a> Parser<'_, 'a> {
         self.names.resolve(self.module, &path).ok()
     }
 
+    fn scoped_id(&self, name: &str) -> Option<u32> {
+        self.scope
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| &*self.locals[id as usize].name == name)
+    }
+
+    fn context_waker(&self, mut args: Cursor<'a>) -> Result<()> {
+        if self
+            .scoped_id(args.local_name())
+            .is_some_and(|id| self.futures.wakers.contains(&id))
+        {
+            args.next()?;
+        } else {
+            let waker = self.future_path(&mut args).ok_or("unknown Rust waker")?;
+            if self.names.standard_item(&waker) != Some("task::Waker::noop") {
+                return Err("unsupported Rust waker".into());
+            }
+            args.group("(")?.done()?;
+        }
+        args.eat(",");
+        args.done()
+    }
+
     pub(super) fn bind_future(&mut self, name: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Option<SK>> {
         let mut scan = *c;
         let Some(path) = self.future_path(&mut scan) else {
             return Ok(None);
         };
         match self.names.standard_item(&path) {
-            Some("task::Context::from_waker") if scan.peek() == "(" => {
-                let mut args = scan.group("(")?;
-                let waker = self.future_path(&mut args).ok_or("unknown Rust waker")?;
-                if self.names.standard_item(&waker) != Some("task::Waker::noop") {
-                    return Err("unsupported Rust waker".into());
+            Some(item @ ("task::Context::from_waker" | "task::Waker::noop")) if scan.peek() == "(" => {
+                let context = item == "task::Context::from_waker";
+                let args = scan.group("(")?;
+                if context {
+                    self.context_waker(args)?;
+                } else {
+                    args.done()?;
                 }
-                args.group("(")?.done()?;
-                args.eat(",");
-                args.done()?;
                 scan.expect(";")?;
                 *c = scan;
-                // Opaque, usable only as an otherwise unobserved poll argument.
+                // Neither the waker nor the context can escape into an
+                // ordinary value expression.
                 let id = self.slot(name, UCHAR);
-                self.futures.contexts.insert(id);
+                if context {
+                    self.futures.contexts.insert(id);
+                } else {
+                    self.futures.wakers.insert(id);
+                }
                 self.scope.push(id);
                 self.core_paths = true;
                 Ok(Some(SK::Empty))
@@ -480,26 +511,57 @@ impl<'a> Parser<'_, 'a> {
             c.expect(".")?;
         }
         c.expect("poll")?;
-        let mut args = c.group("(")?;
+        self.poll_call(id, loc, c.group("(")?)
+    }
+
+    pub(super) fn future_poll(&mut self, loc: Loc, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let mut scan = args;
+        let (id, setup) = if self
+            .future_path(&mut scan)
+            .is_some_and(|path| self.names.standard_item(&path) == Some("pin::pin"))
+            && scan.eat("!")
+        {
+            let operand = scan.group("(")?;
+            args = scan;
+            self.pin_operand("<pinned temporary>", operand, depth)?
+        } else {
+            let id = self.scoped_id(args.binding_name()?).ok_or("unknown Rust pin")?;
+            if args.eat(".") {
+                args.expect("as_mut")?;
+                self.check_memory_method("as_mut")?;
+                args.group("(")?.done()?;
+            }
+            (id, vec![])
+        };
+        args.expect(",")?;
+        let result = self.poll_call(id, loc, args)?;
+        Self::capture_prefix(setup, result)
+    }
+
+    fn poll_call(&mut self, id: u32, loc: Loc, mut args: Cursor<'a>) -> Result<Expr> {
         let borrowed = args.eat("&");
         if borrowed {
             args.expect("mut")?;
         }
-        let name = args.binding_name()?;
+        let mut scan = args;
+        if borrowed
+            && self
+                .future_path(&mut scan)
+                .is_some_and(|path| self.names.standard_item(&path) == Some("task::Context::from_waker"))
+        {
+            self.context_waker(scan.group("(")?)?;
+            args = scan;
+        } else {
+            let name = args.binding_name()?;
+            if !self.scoped_id(name).is_some_and(|i| {
+                self.futures.contexts.contains(&i)
+                    && (borrowed || self.locals[i as usize].ty == self.names.types.context_ref)
+            }) {
+                return Err("expected a Rust polling context".into());
+            }
+        }
         args.eat(",");
         args.done()?;
-        if !self
-            .scope
-            .iter()
-            .rev()
-            .find(|&&i| &*self.locals[i as usize].name == name)
-            .is_some_and(|i| {
-                self.futures.contexts.contains(i)
-                    && (borrowed || self.locals[*i as usize].ty == self.names.types.context_ref)
-            })
-        {
-            return Err("expected a local Rust polling context".into());
-        }
         let id = *self.futures.pinned.get(&id).ok_or("expected a pinned Rust future")?;
         let ret = self.fresh_label();
         let machine = self
