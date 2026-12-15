@@ -3,6 +3,7 @@
 //! the native data enum layout and active-field checks.
 use super::expr::{cast, expr};
 use super::*;
+use crate::term::{T, Terms};
 
 /// A private function returning a single variant can have its constant
 /// discriminant removed by the optimizer. This is a build input. The
@@ -421,8 +422,14 @@ fn numeric_scalar(ty: TypeId) -> bool {
     expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)
 }
 
-fn pair_field(ty: TypeId) -> bool {
-    ty == BOOL || numeric_scalar(ty)
+// Fieldless enums have a scalar representation but retain their type
+// identity. Keep this separate from arithmetic and variant ABI rules.
+fn aggregate_scalar(p: &Program, ty: TypeId) -> bool {
+    numeric_scalar(ty) || p.rust_enums.contains_key(&ty)
+}
+
+fn pair_field(p: &Program, ty: TypeId) -> bool {
+    ty == BOOL || aggregate_scalar(p, ty)
 }
 
 /// Native tuples and repr(C) records with two scalar fields pass each
@@ -438,7 +445,7 @@ pub(super) fn scalar_pair(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
         return None;
     }
     let pair: &[Field; 2] = rec.fields.as_slice().try_into().ok()?;
-    pair.iter().all(|f| pair_field(f.ty)).then_some(pair)
+    pair.iter().all(|f| pair_field(p, f.ty)).then_some(pair)
 }
 
 /// Native repr(C) structs other than scalar pairs follow the same
@@ -451,15 +458,58 @@ pub(super) fn copy_record(p: &Program, ty: TypeId) -> bool {
     let fields = &rec.fields;
     if p.rust_transparent.contains_key(&ty)
         || matches!(fields.len(), 0 | 2)
-        || !fields.iter().all(|f| numeric_scalar(f.ty))
+        || !fields.iter().all(|f| aggregate_scalar(p, f.ty))
     {
         return false;
     }
     if types::is_tuple(p, ty) {
         let bits = p.bits(fields[0].ty);
-        return fields.len() >= 3 && fields.iter().all(|f| p.bits(f.ty) == bits);
+        // rustc can reorder all but the final field according to the
+        // available invalid bit patterns, even at equal alignment.
+        // Retain declaration order only for ordinary numeric fields or
+        // repetitions of one enum type in that prefix.
+        let prefix = &fields[..fields.len() - 1];
+        return fields.len() >= 3
+            && fields.iter().all(|f| p.bits(f.ty) == bits)
+            && (prefix.iter().all(|f| numeric_scalar(f.ty)) || prefix.iter().all(|f| f.ty == fields[0].ty));
     }
     rec.name.as_deref().is_some_and(|s| s.starts_with("Rust::"))
+}
+
+/// Direct enum components of supported native structs and tuples.
+/// A data enum has separate rules for its active fields.
+pub(super) fn enum_fields(p: &Program, ty: TypeId) -> impl Iterator<Item = &Field> {
+    let fields = match *p.ty(ty) {
+        Type::Record(id) if scalar_pair(p, ty).is_some() || copy_record(p, ty) => &p.records[id as usize].fields[..],
+        _ => &[],
+    };
+    fields.iter().filter(|field| p.rust_enums.contains_key(&field.ty))
+}
+
+/// Validate every enum in the incoming copy, including when the body
+/// returns that copy untouched. Pair arguments have already been packed
+/// into source order. Only the field bits are constrained, never padding
+/// or the unspecified high bits of a narrow argument register.
+pub(crate) fn assume_enum_fields(p: &Program, fid: u32, ty: TypeId, tm: &mut Terms, words: &[T], pre: &mut Vec<T>) {
+    if !p.rust.get(&fid).is_some_and(|abi| abi.native_abi && abi.enum_values) {
+        return;
+    }
+    for field in enum_fields(p, ty) {
+        let width = p.bits(field.ty);
+        let index = (field.offset / 4) as usize;
+        let value = if width == 64 {
+            tm.concat(words[index + 1], words[index])
+        } else {
+            tm.extract(words[index], (field.offset % 4) as u8 * 8, width)
+        };
+        let mut valid = tm.fals();
+        for &tag in &p.rust_enums[&field.ty] {
+            let k = tm.konst(width, tag);
+            let matches = tm.eq(value, k);
+            valid = tm.or(valid, matches);
+        }
+        pre.push(valid);
+    }
 }
 
 pub(crate) fn native_scalar_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Field; 2]> {
@@ -537,7 +587,7 @@ pub(super) fn signature_type(
         let mut fields = Vec::new();
         while !elements.t.is_empty() {
             let field = elements.scalar_type(names, module)?;
-            if !pair_field(field) {
+            if !pair_field(prog, field) {
                 return Err("unsupported Rust tuple calling convention".into());
             }
             fields.push(field);

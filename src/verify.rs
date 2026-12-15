@@ -8676,9 +8676,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             &mut core
                         };
                         let reg = *regs.next().unwrap();
-                        let got = if field.ty == crate::c::ast::BOOL {
+                        let got = if crate::rust::tagged::boolean_scalar(p, field.ty) {
                             // A register pair returns an unextended i1. A Rust
-                            // caller masks bit zero. A bool in a memory result
+                            // caller masks bit zero. An i1 in a memory result
                             // still occupies a full byte, checked below.
                             let bit = ctx.tm.trunc(reg, 1);
                             ctx.tm.zext(bit, bits)
@@ -11210,6 +11210,7 @@ fn verify_attempt(
                 .collect();
             crate::rust::nonzero::assume_array(prog, ty, &mut ctx.tm, &data, &mut pre);
             crate::rust::variant::assume_input(prog, ty, &mut ctx.tm, &data, &mut pre);
+            crate::rust::tagged::assume_enum_fields(prog, fid, ty, &mut ctx.tm, &data, &mut pre);
             param_words.push(data.clone());
             copy_slots.push((struct_args.len(), size));
             struct_args.push((base, data));
@@ -11255,11 +11256,14 @@ fn verify_attempt(
                 if prog.rust_non_null.contains_key(&a.ty) {
                     pre.push(ctx.tm.nonzero(words[0]));
                 }
-                // Unlike pair results, each incoming bool is zero extended
+                // Unlike pair results, each incoming i1 is zero extended
                 // to its whole word. Check before packing narrow fields or
                 // inserting a gap next to a 64-bit field in the source.
                 for (field, word) in [(a, words[0]), (b, *words.last().unwrap())] {
-                    if field.ty == crate::c::ast::BOOL {
+                    if field.ty == crate::c::ast::BOOL
+                        || !prog.rust_data_enums.contains_key(&ty)
+                            && crate::rust::tagged::boolean_scalar(prog, field.ty)
+                    {
                         let one = ctx.tm.konst(32, 1);
                         pre.push(ctx.tm.ule(word, one));
                     }
@@ -11315,6 +11319,7 @@ fn verify_attempt(
                 }
             }
             crate::rust::variant::assume_input(prog, ty, &mut ctx.tm, &words, &mut pre);
+            crate::rust::tagged::assume_enum_fields(prog, fid, ty, &mut ctx.tm, &words, &mut pre);
             struct_args.push((base, words));
             args.push(base);
             continue;
@@ -12244,7 +12249,7 @@ fn verify_attempt(
             .push("Rust native integer pairs pass separate scalar arguments in field order with doubleword alignment for 64-bit fields. Results use the low bits of r0 and r1 or an 8-byte aligned private buffer via r0 for pairs containing a 64-bit field".into());
     }
     if ctx.rust.bool_pair_abi {
-        out.report.assumes.push("Rust native pairs with bool pass separate scalar arguments with zero-extended booleans. A bool result uses bit 0 of its register or a full byte in a private buffer via r0 for pairs containing a 64-bit field".into());
+        out.report.assumes.push("Rust native pairs with bool or a repr(u8) enum with exactly the tags 0 and 1 pass separate scalar arguments with that field zero-extended. The field in a result uses bit 0 of its register or a full byte in a private buffer via r0 for pairs containing a 64-bit field".into());
     }
     if ctx.rust.float_pair_abi {
         let registers = if hard {
@@ -12344,7 +12349,7 @@ fn verify_attempt(
     }
     if ctx.rust.native_record_abi {
         out.report.assumes.push(
-            "Rust native numeric aggregates with one or at least three fields use declaration order, one core word up to four bytes \
+            "Rust native numeric aggregates with one or at least three fields, including fieldless enums with integer representations, use declaration order, one core word up to four bytes \
              and distinct private aligned buffers above four bytes (argument copies by pointer, result space in r0)"
                 .into(),
         );

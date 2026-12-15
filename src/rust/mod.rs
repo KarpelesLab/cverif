@@ -1358,7 +1358,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             if wide::is_wide(prog, t) {
                 int128_abi = true;
             } else if let Some(pair) = tagged::scalar_pair(prog, t) {
-                let has_bool = pair.iter().any(|f| f.ty == BOOL);
+                let has_bool = pair.iter().any(|f| tagged::boolean_scalar(prog, f.ty));
                 let has_float = pair.iter().any(|f| prog.is_float(f.ty));
                 bool_pair_abi |= has_bool;
                 float_pair_abi |= has_float;
@@ -1421,7 +1421,13 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             float_abi: float_pair_abi
                 || enum_float_abi
                 || !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
-            enum_values: enum_abi,
+            enum_values: enum_abi
+                || !c_abi
+                    && ty
+                        .params
+                        .iter()
+                        .chain([&ty.ret])
+                        .any(|&t| tagged::enum_fields(prog, t).next().is_some()),
             native_enum_abi: enum_abi && !c_abi,
             native_tagged_abi: !c_abi
                 && ty
@@ -1662,11 +1668,11 @@ pub(crate) fn parse_unit(
                 ret: f.ty.ret,
                 unchecked: false,
                 core_paths: f.ty.params.contains(&names.types.context_ref)
-                    || f.ty
-                        .params
-                        .iter()
-                        .chain([&f.ty.ret])
-                        .any(|&ty| ty == names.types.ordering || prog.pointee(ty) == Some(names.types.ordering)),
+                    || f.ty.params.iter().chain([&f.ty.ret]).any(|&ty| {
+                        ty == names.types.ordering
+                            || prog.pointee(ty) == Some(names.types.ordering)
+                            || tagged::enum_fields(prog, ty).any(|f| f.ty == names.types.ordering)
+                    }),
                 overflow_checks: opts.overflow_checks,
                 array_traits: declared != trait_count || incomplete.contains(&module),
                 prog,

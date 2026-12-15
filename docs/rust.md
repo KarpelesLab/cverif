@@ -795,6 +795,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   sum in `r0` and the overflow flag in bit 0 of `r1`. A 64-bit field
   requires a private result buffer as for integer pairs. In this case
   the verifier checks the full byte containing the boolean.
+- Each field of a native pair can also be a fieldless enum with an
+  integer representation, including `core::cmp::Ordering`. For example,
+  a `#[repr(C)]` struct containing an enum with `#[repr(i8)]` followed
+  by a `u32` returns the tag in the low byte of `r0` and the number in
+  `r1`. The input tag must be a declared discriminant, even if the
+  function only copies the pair. A `#[repr(u8)]` enum with exactly
+  the two discriminants zero and one follows the boolean pair convention
+  above. A signed byte enum with the same discriminants uses all eight
+  bits of its result field.
 - The verifier recognizes `core::num::NonZero<T>`, named aliases such as
   `NonZeroU8` and `NonZeroI64`, and their `std::num` re-exports. The integer
   can be signed or unsigned with 8, 16, 32 or 64 bits. `usize` and `isize`
@@ -1024,9 +1033,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   floats on hard-float targets. For example, a `repr(C)` struct of three
   `f32` fields uses private buffers under native Rust and three VFP
   registers under `extern "C"` with AAPCS-VFP. Returns compare every field
-  and ignore padding. Native tuples of at least three equal-width numeric
-  fields use the same native convention under an explicit assumption
-  of declaration order. Larger mixed-width tuples remain unsupported.
+  and ignore padding. Fieldless enums with an integer representation
+  can take the place of numeric fields. Each enum occupies its full
+  declared width in an aggregate copy.
+  Native tuples of at least three equal-width fields use the same
+  convention under an explicit assumption of declaration order.
+  Their final field can be numeric or an enum. All preceding fields
+  must be numeric or all have the same enum type. For example,
+  `(Mode, Mode, u8)` works for a byte-sized `Mode`, but rustc can
+  reorder the first two fields of `(u8, Mode, u8)`. Larger mixed-width
+  tuples remain unsupported.
   Local field operations can use the default layout when offsets stay private.
   Fields can be read directly from temporary values such as `pair(x).1`
   or `(if flag { a } else { b }).value`. The verifier evaluates the
