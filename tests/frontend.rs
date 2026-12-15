@@ -379,6 +379,48 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
         .status
 }
 
+/// Explicit memory built-ins have their own prototypes in freestanding C (#167).
+#[test]
+fn freestanding_memory_builtins() {
+    let text = r#"
+        void copy_word(unsigned *dst, const unsigned *src) {
+            __builtin_memcpy(dst, src, sizeof *dst);
+        }
+        void clear_word(unsigned *dst) {
+            __builtin_memset(dst, 0, sizeof *dst);
+        }
+        void *move_word(unsigned *dst, const unsigned *memmove) {
+            return __builtin_memmove(dst, memmove, sizeof *dst);
+        }
+    "#;
+    let src = write("fw_memory_builtins.c", text);
+    let changed = write(
+        "fw_memory_builtins_changed.c",
+        &text.replace("src, sizeof *dst", "src, 3").replace("dst, 0,", "dst, 1,"),
+    );
+    for cc in [GCC, CLANG] {
+        let Some(obj) = compile(cc, &src, "os", &["-Os"]) else {
+            continue;
+        };
+        for hosted in [None, Some(false)] {
+            let mut opts = cverif::c::Options::default();
+            opts.hosted = hosted;
+            let r = check(&obj, std::slice::from_ref(&src), opts.clone());
+            all_proved(&r, cc[0]);
+            let r = check(&obj, std::slice::from_ref(&changed), opts);
+            for f in ["copy_word", "clear_word"] {
+                assert!(
+                    matches!(status(&r, f), Status::Mismatch(_)),
+                    "{f} {}\n{}",
+                    cc[0],
+                    describe(&r)
+                );
+            }
+            assert_eq!(status(&r, "move_word"), &Status::Proved, "{}", describe(&r));
+        }
+    }
+}
+
 /// An empty declaration inside a structure (`;;`, a macro ending in `;` used as `M(x);`),
 /// as in Trezor One's `config.h`: GCC accepts it, and so the layout must be GCC's.
 #[test]

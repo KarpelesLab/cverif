@@ -3657,29 +3657,42 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The same for a variable-length array (storage at local `ptr`, size in bytes in local
-    /// `size`): the compilers fill it with a call to the library's `memset` (`__aeabi_memset`
-    /// or `__aeabi_memclr` with clang), which belongs to the declaration.
-    fn vla_fill(&mut self, ptr: u32, size: u32, byte: u8, loc: Loc) -> Stmt {
+    /// The compiler knows the library prototype even without `<string.h>`. Use the
+    /// external symbol without looking up or declaring the ordinary name in C scope.
+    fn memory_builtin(&mut self, plain: &str, loc: Loc) -> Expr {
         let vp = self.prog.ptr_to(VOID);
         let ft = Rc::new(FuncType {
             ret: vp,
-            params: vec![vp, INT, UINT],
+            params: vec![vp, if plain == "memset" { INT } else { vp }, UINT],
             variadic: false,
             proto: true,
             nonsecure: false,
         });
-        let name: Rc<str> = "memset".into();
-        let id = match self.lookup(&name) {
+        let id = match self.externs.get(plain) {
             Some(Sym::Func(id)) => *id,
-            _ => self.declare_func(&name, None, ft.clone(), &Spec::default(), loc),
+            _ => {
+                let name: Rc<str> = plain.into();
+                let id = self.prog.funcs.len() as u32;
+                self.prog
+                    .funcs
+                    .push(Func::declaration(name.clone(), ft.clone(), false, false, loc));
+                self.externs.entry(name).or_insert(Sym::Func(id));
+                id
+            }
         };
-        let fty = self.prog.intern(Type::Func(ft));
-        let callee = Expr {
+        Expr {
             kind: EK::Func(id),
-            ty: fty,
+            ty: self.prog.intern(Type::Func(ft)),
             loc,
-        };
+        }
+    }
+
+    /// Fill a variable-length array (storage at local `ptr`, size in bytes in local
+    /// `size`): the compilers fill it with a call to the library's `memset` (`__aeabi_memset`
+    /// or `__aeabi_memclr` with clang), which belongs to the declaration.
+    fn vla_fill(&mut self, ptr: u32, size: u32, byte: u8, loc: Loc) -> Stmt {
+        let vp = self.prog.ptr_to(VOID);
+        let callee = self.memory_builtin("memset", loc);
         let callee = self.rval(callee);
         let load = |i: u32, ty: TypeId| Expr {
             kind: EK::Load(Box::new(Expr {
@@ -6069,6 +6082,9 @@ impl<'a> Parser<'a> {
                             });
                             let id = self.declare_func(&bn.into(), None, ft, &Spec::default(), loc);
                             Sym::Func(id)
+                        } else if let Some(plain @ ("memcpy" | "memmove" | "memset")) = name.strip_prefix("__builtin_")
+                        {
+                            return Ok(self.memory_builtin(plain, loc));
                         } else if let Some(plain) = name.strip_prefix("__builtin_")
                             && let Some(s) = self.lookup(plain)
                         {
