@@ -280,6 +280,21 @@ fn borrowed_secrets(
             return None;
         }
         marks[i] = obj.pre.iter().filter_map(|p| p.2).any(|v| ct.mentions(ctx, v));
+        // A pointee mark reapplies after each call. For a record of
+        // several fields a nested call can initialize one and leave a
+        // different one secret. Keep the word-by-word memory summary
+        // across those calls (e.g. a count beside a digest in #74).
+        if marks[i]
+            && let Type::Record(r) = job.prog.ty(obj.ty?)
+            && job.prog.records[*r as usize].fields.len() > 1
+            && f.body
+                .as_ref()?
+                .blocks
+                .iter()
+                .any(|b| (0..=b.ops.len()).any(|k| !crate::c::exec::site_calls(b, k).is_empty()))
+        {
+            return None;
+        }
     }
     marks.contains(&true).then_some(marks)
 }
