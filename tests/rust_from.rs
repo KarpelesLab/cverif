@@ -496,7 +496,7 @@ fn only_an_absent_non_null_slice_has_an_unobservable_length() {
 }
 
 fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
-    let mut changed = source.to_owned();
+    let mut changed = source.replace("\r\n", "\n");
     for &(from, to) in edits {
         assert_eq!(changed.matches(from).count(), 1, "{from}");
         changed = changed.replace(from, to);

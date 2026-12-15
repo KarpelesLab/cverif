@@ -249,6 +249,8 @@ fn lifetime_only_guards_require_known_layout_and_check_writeback() {
 }
 
 fn check_mutations(image: &Image, src: &str, changes: &[(&str, &str, &str)]) {
+    // include_str! preserves the checkout's line endings.
+    let src = src.replace("\r\n", "\n");
     for &(function, old, new) in changes {
         assert!(src.contains(old), "missing {old}");
         let mutated = cverif::rust::parse_text("guard.rs", &src.replace(old, new)).unwrap();
