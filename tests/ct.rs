@@ -3179,3 +3179,52 @@ fn linked_wipe_borrows_local() {
         }
     }
 }
+
+#[test]
+fn indirect_call_separates_only_the_unverified_continuation() {
+    let src = root().join("tests/corpus/ct_after_indirect.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [&[][..], &["DIRECT"][..]] {
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let mut opts = options();
+            for name in ["one", "retry"] {
+                opts.ct.funcs.push((name.into(), vec!["0".into()]));
+            }
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            let caller = func(&r, "retry");
+            assert!(matches!(caller.status, Status::CtViolation(_)), "{caller:?}");
+            let c = caller.constant_time.as_ref().unwrap();
+            assert!(
+                c.violations.iter().any(|(v, _)| v.reason.contains("<indirect call>")),
+                "{c:?}"
+            );
+            assert!(
+                c.after_indirect
+                    .iter()
+                    .any(|v| v.starts_with("later: ") && v.contains("address")),
+                "{c:?}"
+            );
+            let consume = func(&r, "consume");
+            if defs.is_empty() {
+                assert_eq!(claim(func(&r, "one")), "proved");
+                assert_eq!(claim(consume), "proved");
+                assert!(
+                    consume
+                        .constant_time
+                        .as_ref()
+                        .unwrap()
+                        .note
+                        .contains("before unchecked indirect calls")
+                );
+            } else {
+                assert!(
+                    matches!(consume.status, Status::CtViolation(_)) || caller.status.detail().contains("address"),
+                    "{caller:?} {consume:?}"
+                );
+            }
+        }
+    }
+}

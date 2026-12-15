@@ -327,11 +327,21 @@ same structure, cverif can also check up to eight groups with distinct
 memory marks. For example, one caller may write secret data to a state
 array and another to a count used in a branch. A separate proof can
 establish the first caller's claim while the second retains its violation.
-All paths of a single caller stay together. Each separate check covers
+Each separate check covers
 the group's secret bytes and registers. It applies to helpers with a single body that leave no new secrets
 in memory and depend only on checked library routines. The caller's timing note
 records the separate check. The helper keeps its combined verdict, as do callers
 that may pass a secret argument value.
+
+An unchecked indirect call that can read secrets is a violation. Its
+memory effects are unknown. For example, a callback might change a
+global pointer before a retry. cverif keeps checking the caller with
+secret memory and checks the subsequent calls together in a separate
+pass. The failing caller lists these conditional findings under
+`after_indirect` in JSON. They include any witnesses, incomplete checks
+and work limits. The findings establish no timing guarantee for the
+continuation. The ordinary checks for this caller cover calls before
+the unchecked indirect call, including paths that never reach it.
 
 A shared getter may return a public pointer for one caller even when
 another has stored a secret pointer. For this distinction the machine

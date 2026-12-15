@@ -9011,6 +9011,7 @@ fn ct_same_summary(a: &crate::ct::Outcome, b: &crate::ct::Outcome) -> bool {
     a.claim == b.claim
         && rests(a) == rests(b)
         && a.needs == b.needs
+        && a.later == b.later
         && a.dirty == b.dirty
         && a.dirty_params == b.dirty_params
         && a.store_masks == b.store_masks

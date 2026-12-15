@@ -455,6 +455,13 @@ pub(super) fn ct_event(
         let passed = ct.call(ctx, m.at, name, &args);
         if memory {
             ct.memory_to(m.at, name);
+            if name == crate::c::exec::INDIRECT && !is_ct && ct.violation.is_some() {
+                // No contract describes the memory the target leaves.
+                // Only a path whose caller already fails can enter this
+                // context. Keep the violation and check later callees
+                // for the unknown memory separately (#74).
+                ct.after_indirect = true;
+            }
         }
         if let Some((dest, w)) = write {
             // A linked wipe can be called through a wrapper whose length
@@ -562,7 +569,9 @@ pub(super) fn ct_event(
     if let Some((r, _)) = ev.ret
         && write.is_none()
     {
-        if body.is_some() && spec.returns_public(name) {
+        if ct.after_indirect {
+            results.push(r);
+        } else if body.is_some() && spec.returns_public(name) {
             ct.public_return(name);
         } else if let Some(addr) = public_result_word {
             ct.used_words.insert(name.to_string(), addr);
@@ -612,6 +621,13 @@ pub(super) fn ct_event(
                 ct.world_secret_from(ctx, ev.epoch + 1);
             }
         }
+        return;
+    }
+    // No summary from the ordinary check applies to a call made
+    // after an unchecked callback. Keep all its results secret.
+    if ct.after_indirect {
+        results.extend(contents.iter().flatten().map(|p| p.2));
+        ct.secret_results(ctx, &results, ev.epoch + 1, &havoc);
         return;
     }
     // A callee that stores secrets only behind pointer parameters leaves nothing new in
@@ -1093,6 +1109,8 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         rests_on,
         needs: c.needs.iter().map(|(n, d)| (n.clone(), d.clone())).collect(),
         checked_for: Vec::new(),
+        later: c.later.clone(),
+        after_indirect: Vec::new(),
         dirty: c.dirty,
         fixed_stores: c.fixed_stores.clone(),
         dirty_params: c.dirty_params.iter().copied().collect(),
@@ -1791,6 +1809,96 @@ pub(super) fn ct_auto(
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
 ) {
+    ct_pass(prog, image, env, opts, outs, fids, ats, None);
+    let mut late = BTreeMap::new();
+    let mut callers = Vec::new();
+    for (i, o) in outs.iter().enumerate() {
+        let Some(c) = &o.report.constant_time else { continue };
+        if c.later.is_empty() || c.violation.is_none() {
+            continue;
+        }
+        callers.push(i);
+        for (n, d) in &c.later {
+            if let Some(d) = crate::ct::add_need(late.get_mut(n), d) {
+                late.insert(n.clone(), d);
+            }
+        }
+    }
+    if late.is_empty() {
+        return;
+    }
+    // A single additional fixed point covers the union of these
+    // uncertain contexts, including nested callbacks. Nothing from
+    // it enters the ordinary summaries, proof or coverage.
+    let mut checks = Vec::new();
+    ct_pass(
+        prog,
+        image,
+        env,
+        opts,
+        &mut checks,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&late),
+    );
+    let mut diagnostics: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for o in &checks {
+        let f = &o.report;
+        let name = f.name.split_once(" @ 0x").map_or(f.name.as_str(), |s| s.0);
+        let messages = diagnostics.entry(name).or_default();
+        if let Some(c) = &f.constant_time {
+            let e = edges.entry(name).or_default();
+            e.extend(c.needs.iter().map(|(n, _)| n.as_str()));
+            e.extend(c.later.keys().map(String::as_str));
+            for (v, src) in &c.violations {
+                messages.push(format!("{}: {}", f.name, v.text(image, src.as_ref())));
+            }
+            if let Some(cut) = &c.cut_short {
+                messages.push(format!("{}: {cut}", f.name));
+            }
+        } else {
+            messages.push(format!("{}: timing not checked", f.name));
+        }
+        if !matches!(f.status, Status::Proved | Status::CtViolation(_)) {
+            messages.push(format!("{}: {} ({})", f.name, f.status.label(), f.status.detail()));
+        }
+    }
+    for i in callers {
+        let c = outs[i].report.constant_time.as_mut().unwrap();
+        let list = c.later.keys().cloned().collect::<Vec<_>>().join(", ");
+        c.after_indirect.push(format!(
+            "Memory effects of the indirect call are unknown. The combined check of later calls including {list} gives no timing guarantee."
+        ));
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<_> = c.later.keys().map(String::as_str).collect();
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if let Some(v) = diagnostics.get(name) {
+                c.after_indirect.extend(v.iter().cloned());
+            } else {
+                c.after_indirect.push(format!("{name}: timing not checked"));
+            }
+            if let Some(e) = edges.get(name) {
+                todo.extend(e.iter().copied());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ct_pass(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    outs: &mut Vec<FuncOutcome>,
+    fids: &mut Vec<u32>,
+    ats: &mut Vec<Option<u32>>,
+    late: Option<&BTreeMap<String, crate::ct::Need>>,
+) {
     let Some(spec) = opts.ct_spec.clone() else { return };
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
@@ -1822,9 +1930,11 @@ pub(super) fn ct_auto(
     let mut rounds = 0;
     const ROUNDS: usize = 64;
     loop {
-        let mut want: BTreeMap<String, crate::ct::Need> = BTreeMap::new();
+        let mut want = late.cloned().unwrap_or_default();
         for o in outs.iter() {
-            for (n, d) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
+            let Some(c) = &o.report.constant_time else { continue };
+            let nested = c.later.iter().filter(|_| late.is_some());
+            for (n, d) in c.needs.iter().map(|(n, d)| (n, d)).chain(nested) {
                 if let Some(d) = crate::ct::add_need(want.get_mut(n), d) {
                     want.insert(n.clone(), d);
                 }
@@ -2232,6 +2342,11 @@ pub(super) fn ct_auto(
             callers.entry(n.clone()).or_default().insert(o.report.name.clone());
         }
     }
+    let split: BTreeSet<_> = outs
+        .iter()
+        .filter(|o| o.report.constant_time.as_ref().is_some_and(|c| !c.later.is_empty()))
+        .map(|o| o.report.name.clone())
+        .collect();
     for o in outs.iter_mut() {
         let base = base(&o.report.name).to_string();
         let marked = spec.is_ct(&base);
@@ -2239,7 +2354,18 @@ pub(super) fn ct_auto(
             continue;
         };
         ct.checked_for = by.iter().cloned().collect();
-        let list = ct.checked_for.join(", ");
+        let list = ct
+            .checked_for
+            .iter()
+            .map(|n| {
+                if split.contains(n) {
+                    format!("{n} (before unchecked indirect calls)")
+                } else {
+                    n.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         ct.note = if marked {
             format!("{}, checked for the secrets of caller {list} too", ct.note)
         } else {

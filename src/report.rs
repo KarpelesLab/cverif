@@ -487,6 +487,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 }
                 o.push(']');
             }
+            if !ct.after_indirect.is_empty() {
+                let list: Vec<String> = ct.after_indirect.iter().map(|n| json_str(n)).collect();
+                let _ = write!(o, ",\"after_indirect\":[{}]", list.join(","));
+            }
             if let Some(cut) = &ct.cut_short {
                 let _ = write!(o, ",\"violations_cut_short\":{}", json_str(cut));
             }

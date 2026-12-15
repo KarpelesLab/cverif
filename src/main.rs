@@ -1252,6 +1252,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             for more in own.chain(callees) {
                 println!("{:<12} {:<width$}  also: {more}", "", "");
             }
+            for more in &ct.after_indirect {
+                println!("{:<12} {:<width$}  conditional: {more}", "", "");
+            }
             // (Said when the list is not complete: checks past the first were not all made.)
             if let Some(cut) = &ct.cut_short {
                 println!("{:<12} {:<width$}  also: {cut}", "", "");

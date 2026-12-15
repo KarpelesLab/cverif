@@ -1460,6 +1460,8 @@ impl Spec {
             entry: (HashSet::new(), HashSet::new(), None),
             violation: None,
             branch_failures_only: true,
+            after_indirect: false,
+            later: BTreeMap::new(),
             violations: Vec::new(),
             continued: Vec::new(),
             continued_hyp: Vec::new(),
@@ -1974,6 +1976,11 @@ pub struct Checker {
     /// The only timing obligations that failed are branch conditions.
     /// Such failures leave memory unchanged on each path.
     pub(crate) branch_failures_only: bool,
+    /// This path went through an unchecked indirect call that could
+    /// read secrets. All its effects remain secret. Further calls are
+    /// checked separately, never used to establish a proof (#74).
+    pub(crate) after_indirect: bool,
+    pub(crate) later: BTreeMap<String, Need>,
     /// Every distinct violation found, the first included, in the order found: at most
     /// [`MAX_VIOLATIONS`], one per instruction and reason (see `Checker::fail`).
     pub violations: Vec<Violation>,
@@ -2185,12 +2192,16 @@ pub struct Secrets {
     epochs: BTreeSet<u32>,
     from: Option<u32>,
     footprint: BTreeSet<(u32, T, u32)>,
+    after_indirect: bool,
+    nonbranch_failure: bool,
 }
 
 impl Secrets {
     /// Is everything `o` takes as secret secret here as well?
     pub fn covers(&self, o: &Secrets) -> bool {
-        o.secret.is_subset(&self.secret)
+        (self.after_indirect || !o.after_indirect)
+            && (self.nonbranch_failure || !o.nonbranch_failure)
+            && o.secret.is_subset(&self.secret)
             && o.epochs.is_subset(&self.epochs)
             && o.from.is_none_or(|f| self.from.is_some_and(|g| g <= f))
             && o.footprint.is_subset(&self.footprint)
@@ -3282,6 +3293,7 @@ impl Checker {
             return;
         }
         if self.past() && !self.is_new(at, &what()) {
+            self.branch_failures_only &= branch;
             return;
         }
         match self.indep_past(ctx, t, true) {
@@ -3674,10 +3686,7 @@ impl Checker {
         if need.is_empty() && self.spec.objects.is_empty() {
             return false;
         }
-        self.callees.insert(callee.to_string());
-        if let Some(n) = add_need(self.needs.get_mut(callee), &need) {
-            self.needs.insert(callee.to_string(), n);
-        }
+        self.record_need(callee, &need);
         true
     }
 
@@ -3692,9 +3701,19 @@ impl Checker {
             regs,
             ..Default::default()
         };
-        self.callees.insert(callee.to_string());
-        if let Some(n) = add_need(self.needs.get_mut(callee), &need) {
-            self.needs.insert(callee.to_string(), n);
+        self.record_need(callee, &need);
+    }
+
+    fn record_need(&mut self, callee: &str, need: &Need) {
+        let needs = if self.after_indirect {
+            debug_assert!(self.violation.is_some());
+            &mut self.later
+        } else {
+            self.callees.insert(callee.to_string());
+            &mut self.needs
+        };
+        if let Some(n) = add_need(needs.get_mut(callee), need) {
+            needs.insert(callee.to_string(), n);
         }
     }
 
@@ -4694,6 +4713,8 @@ impl Checker {
     /// A path from the function entry starts.
     pub fn begin_entry(&mut self, ctx: &mut Ctx) {
         self.provisional = false;
+        self.after_indirect = false;
+        self.branch_failures_only = true;
         self.failing = false;
         self.written.clear();
         self.path_guards.clear();
@@ -4716,6 +4737,8 @@ impl Checker {
     /// The path arrives at a loop's cut point: add what is secret here to `seen`, the join of
     /// the arrivals there (see [`Checker::begin_step_from`]).
     pub fn arrived(&self, seen: &mut Secrets) {
+        seen.after_indirect |= self.after_indirect;
+        seen.nonbranch_failure |= !self.branch_failures_only;
         seen.secret.extend(self.secret.iter().copied());
         seen.epochs.extend(self.epochs.iter().copied());
         if let Some(f) = self.from {
@@ -4760,6 +4783,8 @@ impl Checker {
     /// secret than an arrival did only adds obligations.
     pub fn begin_step_from(&mut self, ctx: &mut Ctx, fresh: &[T], world: Option<u32>, start: &Secrets) {
         self.provisional = true;
+        self.after_indirect = start.after_indirect && self.violation.is_some();
+        self.branch_failures_only = !start.nonbranch_failure;
         self.failing = false;
         self.steps = true;
         self.written.clear();
@@ -5185,6 +5210,10 @@ pub struct Outcome {
     /// Functions with code in the image this one gives secrets to, with what it gives them
     /// (they are checked as constant time for it).
     pub needs: Vec<(String, Need)>,
+    pub(crate) later: BTreeMap<String, Need>,
+    /// Timing diagnostics for calls made after an unchecked indirect
+    /// call may have left secrets anywhere. Never a proof.
+    pub after_indirect: Vec<String>,
     /// The callers that gave this function secrets, for which it was checked as constant time
     /// (in addition to its own marks, if any).
     pub checked_for: Vec<String>,
