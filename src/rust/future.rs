@@ -439,7 +439,7 @@ impl<'a> Parser<'_, 'a> {
         let local = c.local_name();
         let mut path = c.ident().ok()?.to_owned();
         if !matches!(c.peek(), "::" | "!")
-            && (self.names.block_constants.contains_key(&path)
+            && (self.names.block.constants.contains_key(&path)
                 || self.scope.iter().any(|&id| &*self.locals[id as usize].name == local))
         {
             return None;
@@ -848,7 +848,7 @@ impl<'a> Parser<'_, 'a> {
             let previous = std::mem::replace(&mut self.names, std::borrow::Cow::Borrowed(names));
             let module = std::mem::replace(&mut self.module, &f.module);
             let caller_traits = self.array_traits;
-            self.array_traits |= self.names.may_import_trait(self.module) || f.body.t.iter().any(|t| t.text == "use");
+            self.array_traits |= self.names.may_import_trait(self.module);
             let result = self.async_block(scope, Some(f.output), f.body, false, setup, depth);
             self.module = module;
             self.names = previous;

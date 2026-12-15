@@ -46,7 +46,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let loc = c.loc();
         let start = self.scope.len();
-        let constants = self.enter_constants(c)?;
+        let items = self.enter_block_items(c)?;
         let mut stmts = Vec::new();
         while !c.t.is_empty() {
             let loc = c.loc();
@@ -59,7 +59,7 @@ impl<'a> Parser<'_, 'a> {
             })?;
             stmts.push(Stmt { kind, loc });
         }
-        self.restore_constants(constants);
+        self.restore_block_items(items);
         self.scope.truncate(start);
         let mut tree = Stmt {
             kind: SK::Block(stmts),
@@ -278,6 +278,17 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
         c.skip_lints()?;
         if c.eat(";") {
+            return Ok(SK::Empty);
+        }
+        if c.eat("use") {
+            // enter_block_items parsed and checked the full use tree.
+            while !c.eat(";") {
+                if c.peek() == "{" {
+                    c.group("{")?;
+                } else {
+                    c.next()?;
+                }
+            }
             return Ok(SK::Empty);
         }
         if constant::block_item(c)?.is_some() {

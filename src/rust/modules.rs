@@ -40,7 +40,7 @@ pub(super) fn join(module: &str, name: &str) -> String {
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Value>,
     pub const_names: HashSet<String>,
-    pub block_constants: super::constant::Scope,
+    pub block: super::constant::Scope,
     pub statics: HashMap<String, Result<u32>>,
     pub current_impl: Option<super::TypeId>,
     pub associated: super::associated::Scope,
@@ -109,6 +109,57 @@ fn absolute(module: &str, path: &str) -> Result<String> {
 }
 
 impl super::Parser<'_, '_> {
+    /// Block items are visible throughout the block, including to earlier
+    /// declarations. Resolve their targets before installing any aliases.
+    /// Never modify module aliases, which also serve qualified paths and
+    /// code defined outside this block.
+    pub(super) fn enter_imports(&mut self, mut scan: Cursor<'_>) -> Result<()> {
+        let mut items = Names::default();
+        let visible = Visibility::Local(self.module.into());
+        while !scan.t.is_empty() {
+            if scan.eat("use") {
+                items.import(self.module, &visible, &mut scan)?;
+            } else if matches!(scan.peek(), "{" | "(" | "[") {
+                scan.group(scan.peek())?;
+            } else {
+                scan.next()?;
+            }
+        }
+        if !items.globs.pending.is_empty() || !items.anonymous_imports.is_empty() {
+            return Err("unsupported Rust block glob or anonymous import".into());
+        }
+        let mut resolved = Vec::new();
+        for (key, alias) in items.aliases {
+            let name = key.rsplit("::").next().unwrap();
+            let root = alias.path.split("::").next().unwrap();
+            if !matches!(root, "core" | "std" | "crate" | "self" | "super")
+                || matches!(name, "core" | "std" | "Self" | "self" | "super" | "crate")
+                || self.names.block.constants.contains_key(name)
+                || self.names.primitive_params.contains(name)
+                || self.names.imported_macro(self.module, name)?
+                || self
+                    .scope
+                    .iter()
+                    .any(|&id| super::macros::spelling(&self.locals[id as usize].name) == name)
+            {
+                return Err(format!("ambiguous or unsupported Rust block import '{name}'"));
+            }
+            let path = self.names.resolve(self.module, &alias.path)?;
+            if !self.names.known_import(&path)
+                && !self.functions.contains_key(&path)
+                && !self.names.constants.contains_key(&path)
+                && !self.async_fns.is_some_and(|items| items.contains_key(&path))
+            {
+                return Err(format!("unresolved Rust block import '{}'", alias.path));
+            }
+            resolved.push((key, path));
+        }
+        if !resolved.is_empty() {
+            Arc::make_mut(&mut self.names.to_mut().block).imports.extend(resolved);
+        }
+        Ok(())
+    }
+
     pub(super) fn unshadowed_prelude(&self, name: &str) -> bool {
         !self.names.prelude_shadows.contains(&join(self.module, name))
             && !self.names.may_be_pattern(self.module, name)
@@ -394,90 +445,94 @@ impl Names {
                     return false;
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
-                if self.standard_trait(&path)
-                    || self.standard_item(&path).and_then(super::nonzero::path).is_some()
-                    || matches!(
-                        self.standard_item(&path),
-                        Some(
-                            "cmp"
-                                | "cmp::min"
-                                | "cmp::max"
-                                | "cmp::Ord"
-                                | "cmp::Ordering"
-                                | "num"
-                                | "num::NonZero"
-                                | "option::Option"
-                                | "future"
-                                | "future::Future"
-                                | "future::ready"
-                                | "future::pending"
-                                | "future::poll_fn"
-                                | "pin"
-                                | "pin::Pin"
-                                | "pin::pin"
-                                | "task"
-                                | "task::Context"
-                                | "task::Waker"
-                                | "task::ready"
-                                | "task::Poll"
-                                | "task::Poll::Ready"
-                                | "task::Poll::Pending"
-                        )
-                    )
-                {
-                    return false;
-                }
-                !matches!(
-                    self.core_path(&path).or_else(|| self.memory_item(&path)),
-                    Some(
-                        "ptr"
-                            | "str"
-                            | "str::Utf8Error"
-                            | "slice"
-                            | "mem"
-                            | "arch"
-                            | "arch::asm"
-                            | "arch::naked_asm"
-                            | "mem::offset_of"
-                            | "mem::size_of"
-                            | "mem::size_of_val"
-                            | "mem::align_of"
-                            | "mem::align_of_val"
-                            | "mem::transmute"
-                            | "mem::transmute_copy"
-                            | "mem::swap"
-                            | "mem::replace"
-                            | "slice::from_raw_parts"
-                            | "slice::from_raw_parts_mut"
-                            | "ptr::read"
-                            | "ptr::read_unaligned"
-                            | "ptr::read_volatile"
-                            | "ptr::write"
-                            | "ptr::write_unaligned"
-                            | "ptr::write_volatile"
-                            | "ptr::copy"
-                            | "ptr::copy_nonoverlapping"
-                            | "ptr::write_bytes"
-                            | "ptr::swap"
-                            | "ptr::swap_nonoverlapping"
-                            | "ptr::replace"
-                            | "ptr::from_ref"
-                            | "ptr::from_mut"
-                            | "ptr::null"
-                            | "ptr::null_mut"
-                            | "ptr::eq"
-                            | "ptr::addr_eq"
-                            | "ptr::with_exposed_provenance"
-                            | "ptr::with_exposed_provenance_mut"
-                            | "ptr::without_provenance"
-                            | "ptr::without_provenance_mut"
-                    )
-                )
+                !self.known_import(&path)
             })
     }
 
+    fn known_import(&self, path: &str) -> bool {
+        if self.standard_trait(path)
+            || self.standard_item(path).and_then(super::nonzero::path).is_some()
+            || matches!(
+                self.standard_item(path),
+                Some(
+                    "cmp"
+                        | "cmp::min"
+                        | "cmp::max"
+                        | "cmp::Ord"
+                        | "cmp::Ordering"
+                        | "num"
+                        | "num::NonZero"
+                        | "option::Option"
+                        | "future"
+                        | "future::Future"
+                        | "future::ready"
+                        | "future::pending"
+                        | "future::poll_fn"
+                        | "pin"
+                        | "pin::Pin"
+                        | "pin::pin"
+                        | "task"
+                        | "task::Context"
+                        | "task::Waker"
+                        | "task::ready"
+                        | "task::Poll"
+                        | "task::Poll::Ready"
+                        | "task::Poll::Pending"
+                )
+            )
+        {
+            return true;
+        }
+        matches!(
+            self.core_path(path).or_else(|| self.memory_item(path)),
+            Some(
+                "ptr"
+                    | "str"
+                    | "str::Utf8Error"
+                    | "slice"
+                    | "mem"
+                    | "arch"
+                    | "arch::asm"
+                    | "arch::naked_asm"
+                    | "mem::offset_of"
+                    | "mem::size_of"
+                    | "mem::size_of_val"
+                    | "mem::align_of"
+                    | "mem::align_of_val"
+                    | "mem::transmute"
+                    | "mem::transmute_copy"
+                    | "mem::swap"
+                    | "mem::replace"
+                    | "slice::from_raw_parts"
+                    | "slice::from_raw_parts_mut"
+                    | "ptr::read"
+                    | "ptr::read_unaligned"
+                    | "ptr::read_volatile"
+                    | "ptr::write"
+                    | "ptr::write_unaligned"
+                    | "ptr::write_volatile"
+                    | "ptr::copy"
+                    | "ptr::copy_nonoverlapping"
+                    | "ptr::write_bytes"
+                    | "ptr::swap"
+                    | "ptr::swap_nonoverlapping"
+                    | "ptr::replace"
+                    | "ptr::from_ref"
+                    | "ptr::from_mut"
+                    | "ptr::null"
+                    | "ptr::null_mut"
+                    | "ptr::eq"
+                    | "ptr::addr_eq"
+                    | "ptr::with_exposed_provenance"
+                    | "ptr::with_exposed_provenance_mut"
+                    | "ptr::without_provenance"
+                    | "ptr::without_provenance_mut"
+            )
+        )
+    }
+
     pub(super) fn has_imports(&self) -> bool {
-        !self.anonymous_imports.is_empty() || !self.aliases.is_empty()
+        !self.anonymous_imports.is_empty() || !self.aliases.is_empty() || !self.block.imports.is_empty()
     }
 
     pub(super) fn primitive_name<'a>(&'a self, module: &str, name: &'a str) -> Option<&'a str> {
@@ -511,7 +566,7 @@ impl Names {
         let path = join(module, super::macros::spelling(name));
         self.is_imported(&path)
             || self.const_names.contains(&path)
-            || self.block_constants.contains_key(super::macros::spelling(name))
+            || self.block.constants.contains_key(super::macros::spelling(name))
     }
 
     // Implicit method lookup can only select a trait in scope. An alias
@@ -529,7 +584,7 @@ impl Names {
     }
 
     pub(super) fn is_imported(&self, path: &str) -> bool {
-        self.aliases.contains_key(path)
+        self.aliases.contains_key(path) || self.block.imports.contains_key(path)
     }
 
     /// Substitute aliases one segment at a time. Re-exports work across
@@ -542,7 +597,14 @@ impl Names {
     /// Its last segment names that definition, even when the use looks
     /// like a self-reference in the ordinary item namespace.
     pub(super) fn resolve_until(&self, module: &str, path: &str, terminal: &dyn Fn(&str) -> bool) -> Result<String> {
-        let mut full = if let Some(ty) = self.current_impl
+        // A block import applies only to a bare first segment. A path
+        // through crate, self or super still names the module item.
+        let first = path.split("::").next().unwrap();
+        let mut full = if !self.block.imports.is_empty()
+            && let Some(target) = self.block.imports.get(&join(module, first))
+        {
+            format!("{}{}", target, &path[first.len()..])
+        } else if let Some(ty) = self.current_impl
             && (path == "Self" || path.starts_with("Self::"))
         {
             format!("{}{}", self.types.paths[&ty], &path[4..])

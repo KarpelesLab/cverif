@@ -554,3 +554,60 @@ fn primitive_module_paths_preserve_shadowing() {
         assert!(cverif::rust::parse_text("names.rs", &src).is_err(), "{prefix}");
     }
 }
+
+#[test]
+fn block_imports_resolve_at_definition_and_do_not_leak() {
+    let source = r#"
+        mod math {
+            pub const MASK: u32 = 7;
+            pub fn transform(x:u32)->u32 { x ^ MASK }
+            pub fn other(x:u32)->u32 { x ^ 3 }
+        }
+        fn transform(x:u32)->u32 { x ^ 5 }
+        #[no_mangle] pub fn f(x:u32)->u32 {
+            const KEY:u32 = OFFSET;
+            let from_outer = || transform(x);
+            use crate::math::{transform, MASK as OFFSET};
+            let n = {
+                use crate::math::other as transform;
+                from_outer() ^ transform(x)
+            };
+            n ^ transform(x) ^ self::transform(x) ^ crate::transform(x) ^ 3 ^ KEY ^ 7
+        }
+    "#;
+    let check = |src: &str| {
+        let p = cverif::rust::parse_text("app.rs", src).unwrap();
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(source), Status::Proved);
+    for (a, b) in [
+        ("other as transform", "transform"),
+        ("|| transform(x)", "|| self::transform(x)"),
+        ("n ^ transform(x)", "n ^ crate::transform(x)"),
+        ("^ self::transform(x)", "^ transform(x)"),
+        ("^ crate::transform(x)", "^ transform(x)"),
+        ("MASK: u32 = 7", "MASK: u32 = 9"),
+    ] {
+        let status = check(&source.replace(a, b));
+        assert!(matches!(status, Status::Mismatch(_)), "{a} {status:?}");
+    }
+}
+
+#[test]
+fn block_imports_do_not_guess_at_unknown_or_ambiguous_bindings() {
+    for item in [
+        "use other::task::ready;",
+        "use crate::missing;",
+        "use core::mem::*;",
+        "use core::cmp::min as x;",
+        "use core::cmp::{min as test, max as test};",
+        "use core::cmp as core;",
+        "use core::ptr::Pointee;",
+        "use core::cmp::min as _;",
+    ] {
+        let src = format!("#[no_mangle] pub fn f(x:u32)->u32 {{ {item} x }}");
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{item}");
+    }
+}

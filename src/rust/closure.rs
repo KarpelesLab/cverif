@@ -62,7 +62,7 @@ fn pattern<'a>(c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
 #[derive(Clone)]
 pub(super) struct Closure<'a> {
     scope: Vec<u32>,
-    constants: constant::Scope,
+    items: constant::Scope,
     moved: bool,
     block: bool,
     params: Vec<Param<'a>>,
@@ -162,7 +162,7 @@ impl<'a> Parser<'_, 'a> {
         }
         Ok(Closure {
             scope: self.scope.clone(),
-            constants: self.names.block_constants.clone(),
+            items: self.names.block.clone(),
             moved: false,
             block: false,
             params,
@@ -184,7 +184,7 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         let mut call = Closure {
             scope,
-            constants: self.names.block_constants.clone(),
+            items: self.names.block.clone(),
             moved: false,
             block: true,
             params: vec![],
@@ -362,14 +362,14 @@ impl<'a> Parser<'_, 'a> {
             target: loops::Target::Pending,
             label: format!("<closure {}>", self.control.labels).into(),
         });
-        let caller_constants = self.names.block_constants.clone();
-        self.restore_constants(call.constants);
+        let caller_items = self.names.block.clone();
+        self.restore_block_items(call.items);
         let parsed = if call.block {
             self.value_block(body, depth + 1)
         } else {
             self.parse_expr(&mut body, 1, depth + 1)
         };
-        self.restore_constants(caller_constants);
+        self.restore_block_items(caller_items);
         let mut exit = std::mem::replace(&mut self.control.closure, outer_exit).unwrap();
         self.control.target = outer;
         self.control.named = outer_labels;

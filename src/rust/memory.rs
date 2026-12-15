@@ -131,7 +131,7 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
         } else {
             let mut name = c.ident()?.to_owned();
             if c.peek() != "::"
-                && let Some(value) = names.block_constants.get(&name)
+                && let Some(value) = names.block.constants.get(&name)
             {
                 let Some((UINT, n)) = *value else {
                     return Err("expected usize block constant".into());

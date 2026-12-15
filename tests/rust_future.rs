@@ -102,6 +102,7 @@ fn rustc_async() {
             ("Poll::Ready(x.checked_add(4))", "Poll::Ready(x.checked_add(5))"),
             ("let c = ready(value);", "let c = ready(value ^ 2);"),
             ("v ^ 33", "v ^ 45"),
+            ("greater(n, 19u32)", "greater(n, 20u32)"),
         ],
     );
 }

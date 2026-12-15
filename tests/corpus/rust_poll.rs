@@ -1,6 +1,5 @@
 #![no_std]
 use core::task::Poll::{self, Pending, Ready};
-use core::task::ready as require;
 
 #[unsafe(no_mangle)]
 pub fn select(x: u32) -> u32 {
@@ -37,6 +36,7 @@ pub fn unit(mut x: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub fn task_ready(x: u32) -> u32 {
+    use core::task::ready as require;
     let step = || {
         let p = if x == 3 { Pending } else { Ready(x) };
         let v = require!(p);

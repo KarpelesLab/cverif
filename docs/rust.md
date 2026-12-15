@@ -515,6 +515,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
+- Block-local `use` declarations can name known `core` and `std` items
+  or functions and constants reached through `crate`, `self` and `super`.
+  Groups and aliases such as `use core::task::{Poll, ready as require};`
+  are visible throughout their block, including before the declaration.
+  Closures retain imports from their definition. A nested block can
+  introduce a different alias while `self::name` still names the module
+  item. Block-local glob imports, anonymous imports and unresolved
+  targets stay unsupported.
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.

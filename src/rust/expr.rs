@@ -1178,7 +1178,7 @@ impl<'a> Parser<'_, 'a> {
                     return self.primitive_item(loc, ty, c, depth);
                 }
                 if !matches!(c.peek(), "::" | "!")
-                    && let Some(value) = self.names.block_constants.get(name)
+                    && let Some(value) = self.names.block.constants.get(name)
                 {
                     let (ty, bits) = value.ok_or("unresolved Rust block constant")?;
                     return Ok(expr(loc, ty, EK::Const(bits)));

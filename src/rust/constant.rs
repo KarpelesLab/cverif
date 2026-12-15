@@ -208,7 +208,13 @@ pub(super) fn escape(raw: &str) -> Result<u8> {
 /// name before evaluating an initializer, so a forward reference can never
 /// pick an outer constant of the same name. Closures keep their defining
 /// scope, independently of the block evaluating the call.
-pub(super) type Scope = Arc<HashMap<String, Option<(TypeId, u64)>>>;
+pub(super) type Scope = Arc<Block>;
+
+#[derive(Default, Clone)]
+pub(super) struct Block {
+    pub constants: HashMap<String, Option<(TypeId, u64)>>,
+    pub imports: HashMap<String, String>,
+}
 
 pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Cursor<'a>)>> {
     if c.peek() != "const" || !c.t.get(2).is_some_and(|t| t.text == ":") {
@@ -236,14 +242,17 @@ impl<'a> Parser<'_, 'a> {
         }))
     }
 
-    pub(super) fn restore_constants(&mut self, scope: Scope) {
-        if !Arc::ptr_eq(&scope, &self.names.block_constants) {
-            self.names.to_mut().block_constants = scope;
+    pub(super) fn restore_block_items(&mut self, scope: Scope) {
+        if !Arc::ptr_eq(&scope, &self.names.block) {
+            self.names.to_mut().block = scope;
         }
     }
 
-    pub(super) fn enter_constants(&mut self, mut scan: Cursor<'a>) -> Result<Scope> {
-        let outer = self.names.block_constants.clone();
+    pub(super) fn enter_block_items(&mut self, mut scan: Cursor<'a>) -> Result<Scope> {
+        let outer = self.names.block.clone();
+        if scan.t.iter().any(|t| t.text == "use") {
+            self.enter_imports(scan)?;
+        }
         if !scan.t.iter().any(|t| t.text == "const") {
             return Ok(outer);
         }
@@ -264,6 +273,7 @@ impl<'a> Parser<'_, 'a> {
                     continue;
                 }
                 if primitive_name(name)
+                    || self.names.block.imports.contains_key(&modules::join(self.module, name))
                     || pending.iter().any(|(n, _)| *n == name)
                     || self
                         .scope
@@ -272,7 +282,9 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return Err(format!("ambiguous Rust block constant '{name}'"));
                 }
-                Arc::make_mut(&mut self.names.to_mut().block_constants).insert(name.into(), None);
+                Arc::make_mut(&mut self.names.to_mut().block)
+                    .constants
+                    .insert(name.into(), None);
                 pending.push((name, src));
             } else {
                 scan.next()?;
@@ -285,7 +297,8 @@ impl<'a> Parser<'_, 'a> {
                     return true;
                 };
                 self.core_paths |= value.core_paths;
-                Arc::make_mut(&mut self.names.to_mut().block_constants)
+                Arc::make_mut(&mut self.names.to_mut().block)
+                    .constants
                     .insert(name.into(), Some((value.ty, value.bits)));
                 false
             });

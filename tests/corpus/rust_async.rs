@@ -301,3 +301,22 @@ pub fn qualified_poll(x: u32) -> u32 {
         _ => 0,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn block_imports(x: u32) -> u32 {
+    use core::{
+        future::{Future as PollFuture, ready as immediate},
+        pin::pin as scoped_pin,
+        task::{Context as Cx, Poll::{Pending as Wait, Ready as Done}, Waker as Wake},
+    };
+    let mut ctx = Cx::from_waker(Wake::noop());
+    let f = scoped_pin!(async move {
+        use core::cmp::max as greater;
+        let n = immediate(x).await;
+        greater(n, 19u32)
+    });
+    match PollFuture::poll(f, &mut ctx) {
+        Done(n) => n,
+        Wait => 0,
+    }
+}

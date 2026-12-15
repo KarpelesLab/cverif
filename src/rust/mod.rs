@@ -1465,9 +1465,7 @@ pub(crate) fn parse_unit(
                 unchecked: false,
                 core_paths: f.ty.params.contains(&names.types.context_ref),
                 overflow_checks: opts.overflow_checks,
-                array_traits: declared != trait_count
-                    || incomplete.contains(&module)
-                    || body.t.iter().any(|t| t.text == "use"),
+                array_traits: declared != trait_count || incomplete.contains(&module),
                 prog,
             };
             let tree = if naked {
