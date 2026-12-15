@@ -42,12 +42,43 @@ fn unknown_poll_path_is_never_standard() {
 #[test]
 fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
-    let changed = source.replace("a ^ b", "a ^ b ^ 1");
+    // Change one observable choice in each executor. This includes
+    // argument order, callback state, and both ready and pending paths.
+    let mut changed = source.to_owned();
+    for (from, to) in [
+        ("task::fun(!x)", "task::fun(x)"),
+        ("v.swap_bytes()", "v.reverse_bits()"),
+        ("Poll::Pending => 11", "Poll::Pending => 12"),
+        ("once = false;", "once = true;"),
+        ("a ^ b\n    });", "a ^ b ^ 1\n    });"),
+        ("x ^= 0x123", "x ^= 0x122"),
+        ("combine(x, {", "combine(x ^ 2, {"),
+        ("rotate_left(5)", "rotate_left(6)"),
+        ("x.wrapping_add(3)", "x.wrapping_add(4)"),
+        ("left ^ right", "left ^ right ^ 1"),
+        ("x ^= 3;", "x ^= 2;"),
+        ("result.unwrap_or(29)", "result.unwrap_or(28)"),
+        ("r.unwrap_or(1)", "r.unwrap_or(2)"),
+        ("|(a, b)| a ^ b", "|(a, b)| a ^ b ^ 1"),
+        ("e.reverse_bits(),", "e.swap_bytes(),"),
+        ("Poll::Ready(x.checked_add(4))", "Poll::Ready(x.checked_add(5))"),
+        ("let c = ready(value);", "let c = ready(value ^ 2);"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        changed = changed.replace(from, to);
+    }
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
     rust_source::check_fixture_with("rust_async", 17, |image| {
         let report = verify(&mutant, image, &Default::default());
-        let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
-        assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
+        assert_eq!(report.funcs.len(), 17);
+        for result in report.funcs {
+            assert!(
+                matches!(result.status, Status::Mismatch(_)),
+                "{}: {:?}",
+                result.name,
+                result.status
+            );
+        }
     });
 }
 
