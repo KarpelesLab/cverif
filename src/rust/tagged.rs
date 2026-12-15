@@ -27,6 +27,7 @@ fn compatible(p: &Program, ok: TypeId, err: TypeId) -> bool {
 /// With no payload on either path, the tag is the entire value.
 pub(crate) fn tag_only(p: &Program, ty: TypeId) -> bool {
     option::payload(p, ty).is_some_and(|t| unit(p, t))
+        || p.rust_polls.get(&ty).is_some_and(|&t| unit(p, t))
         || p.rust_results
             .get(&ty)
             .is_some_and(|&(ok, err)| unit(p, ok) && unit(p, err))
@@ -42,7 +43,7 @@ pub(super) fn layout(prog: &mut Program, name: &str, slot: TypeId, tag: &str) ->
 }
 
 pub(crate) fn pair_bytes(p: &Program, ty: TypeId) -> Option<u8> {
-    let payload = if let Some(&t) = p.rust_options.get(&ty) {
+    let payload = if let Some(&t) = p.rust_options.get(&ty).or_else(|| p.rust_polls.get(&ty)) {
         t
     } else {
         let &(ok, err) = p.rust_results.get(&ty)?;
@@ -192,6 +193,21 @@ pub(super) fn signature_type(
     module: &str,
     c_abi: bool,
 ) -> Result<TypeId> {
+    let mut path = *c;
+    if !c_abi
+        && let Ok(name) = methods::qualified(&mut path, names, module)
+        && names.standard_item(&name) == Some("task::Poll")
+    {
+        path.expect("<")?;
+        let inner = payload_type(&mut path, prog, names, module)?;
+        path.eat(",");
+        path.expect(">")?;
+        if !word(inner) && !unit(prog, inner) {
+            return Err("unsupported Rust Poll calling convention".into());
+        }
+        *c = path;
+        return future::poll_type(prog, inner);
+    }
     if c.peek() == "(" && !c_abi {
         let mut elements = c.group("(")?;
         let mut fields = Vec::new();
@@ -252,7 +268,7 @@ impl Parser<'_, '_> {
         if self.generics.is_none() {
             return Err("unsupported Rust ? return destination".into());
         }
-        if self.futures.polls.contains_key(&value.ty) {
+        if self.prog.rust_polls.contains_key(&value.ty) {
             return self.poll_try(value);
         }
         let ret = self.return_type();
@@ -267,8 +283,8 @@ impl Parser<'_, '_> {
             let error = project(self.prog, payload.clone(), err);
             payload = project(self.prog, payload, ok);
             let failure = match ret {
-                Some(ret) if self.futures.polls.contains_key(&ret) => {
-                    let inner = self.futures.polls[&ret];
+                Some(ret) if self.prog.rust_polls.contains_key(&ret) => {
+                    let inner = self.prog.rust_polls[&ret];
                     let result = if let Some(item) = option::payload(self.prog, inner) {
                         let err = self.make_result(item, error, true)?;
                         self.make_option(loc, item, Some(err))?

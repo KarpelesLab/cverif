@@ -156,6 +156,7 @@ pub(super) fn private_layout(prog: &Program, ty: TypeId) -> bool {
     is_tuple(prog, ty)
         || memory::slice_elem(prog, ty).is_some()
         || prog.rust_results.contains_key(&ty)
+        || prog.rust_polls.contains_key(&ty)
         || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty)
 }
 

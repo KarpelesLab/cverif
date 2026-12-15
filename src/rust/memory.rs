@@ -453,7 +453,7 @@ impl<'a> Parser<'_, 'a> {
         if self.prog.is_ptr(x.ty)
             || slice_elem(self.prog, x.ty).is_some()
             || option::payload(self.prog, x.ty).is_some()
-            || self.futures.polls.contains_key(&x.ty)
+            || self.prog.rust_polls.contains_key(&x.ty)
         {
             return Err("nested Rust references".into());
         }

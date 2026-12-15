@@ -81,7 +81,7 @@ impl Parser<'_, '_> {
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
             || (*current == expr::INFER_ARRAY && memory::fixed(self.prog, ty).is_some())
             || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())
-            || (*current == expr::INFER_POLL && self.futures.polls.contains_key(&ty))
+            || (*current == expr::INFER_POLL && self.prog.rust_polls.contains_key(&ty))
             || (*current == expr::INFER_RESULT && self.prog.rust_results.contains_key(&ty))
             || *current == ty)
         {

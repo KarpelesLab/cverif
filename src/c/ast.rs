@@ -840,6 +840,8 @@ pub struct Program {
     pub(crate) rust_tuples: HashMap<Vec<TypeId>, TypeId>,
     /// Payload identity of Rust Option values, including types with no storage.
     pub(crate) rust_options: std::collections::BTreeMap<TypeId, TypeId>,
+    /// The Ready payload of a Rust Poll. Its stored tag is one for Pending.
+    pub(crate) rust_polls: std::collections::BTreeMap<TypeId, TypeId>,
     /// Success and error types of Rust Result values.
     pub(crate) rust_results: std::collections::BTreeMap<TypeId, (TypeId, TypeId)>,
     /// The single field of each Rust repr(transparent) wrapper. Its ABI

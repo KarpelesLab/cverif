@@ -237,11 +237,11 @@ impl<'a> Parser<'_, 'a> {
             };
         }
         if (x.ty == INFER_OPTION && option::payload(self.prog, ty).is_some())
-            || (x.ty == INFER_POLL && self.futures.polls.contains_key(&ty))
+            || (x.ty == INFER_POLL && self.prog.rust_polls.contains_key(&ty))
         {
             let poll = x.ty == INFER_POLL;
             let inner = if poll {
-                self.futures.polls[&ty]
+                self.prog.rust_polls[&ty]
             } else {
                 option::payload(self.prog, ty).unwrap()
             };
@@ -605,7 +605,7 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
-        if self.futures.polls.contains_key(&ty) {
+        if self.prog.rust_polls.contains_key(&ty) {
             if matches!(name, "map" | "map_ok" | "map_err") {
                 return self.poll_map(a, name, args, depth);
             }

@@ -414,3 +414,56 @@ fn custom_poll_checks_state_across_calls_and_keeps_context_opaque() {
         assert!(matches!(status, Status::Unsupported(_)), "{from} {status:?}");
     }
 }
+
+#[test]
+fn rustc_native_poll() {
+    check_mutations(
+        "rust_poll_abi",
+        include_str!("corpus/rust_poll_abi.rs"),
+        &[
+            ("x ^ 2", "x ^ 8"),
+            ("x == 12", "x == 17"),
+            ("x ^ 4", "x ^ 6"),
+            ("x == 14", "x == 16"),
+            ("Pending => 3", "Pending => 9"),
+            ("Pending => 4", "Pending => 9"),
+            ("Pending => 5", "Pending => 9"),
+            ("p.is_pending()", "p.is_ready()"),
+            ("n.reverse_bits()", "n.swap_bytes()"),
+        ],
+    );
+}
+
+#[test]
+fn native_poll_requires_an_exact_tag_and_only_compares_a_live_payload() {
+    let check = |arm: &str, code: &[u8]| {
+        let src = format!("use core::task::Poll; #[no_mangle] pub fn f()->Poll<u32>{{Poll::{arm}}}");
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        let i = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &i, &Default::default()).funcs.remove(0)
+    };
+    // movs r0, #tag; movs r1, #payload; bx lr
+    let code = |tag, payload| [tag, 0x20, payload, 0x21, 0x70, 0x47];
+    let r = check("Ready(17)", &code(0, 17));
+    assert_eq!(r.status, Status::Proved);
+    assert!(r.assumes.iter().any(|s| s.contains("tag 0 for Ready")));
+    for payload in [0, 17, 42] {
+        assert_eq!(check("Pending", &code(1, payload)).status, Status::Proved);
+    }
+    for (arm, tag, payload) in [
+        ("Ready(17)", 1, 17),
+        ("Ready(17)", 0, 14),
+        ("Pending", 0, 0),
+        ("Pending", 3, 1),
+    ] {
+        assert!(matches!(check(arm, &code(tag, payload)).status, Status::Mismatch(_)));
+    }
+    for src in [
+        "use other::task::Poll; #[no_mangle] pub fn f(p:Poll<u32>)->u32{0}",
+        "use core::task::Poll; #[no_mangle] pub fn f(p:Poll<bool>)->u32{0}",
+        "use core::task::Poll; #[no_mangle] pub extern \"C\" fn f(p:Poll<u32>)->u32{0}",
+    ] {
+        let p = cverif::rust::parse_text("app.rs", src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{src}");
+    }
+}

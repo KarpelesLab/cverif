@@ -199,8 +199,9 @@ impl<'a> Parser<'_, 'a> {
     /// receiver itself is a conditional or has side effects.
     pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
+        let poll = self.prog.rust_polls.contains_key(&x.ty);
         let inner = payload(self.prog, x.ty)
-            .or_else(|| self.futures.polls.get(&x.ty).copied())
+            .or_else(|| self.prog.rust_polls.get(&x.ty).copied())
             .or_else(|| {
                 self.prog
                     .rust_results
@@ -220,10 +221,20 @@ impl<'a> Parser<'_, 'a> {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(member)))
         };
-        if tagged::unit(self.prog, inner) {
-            return Ok((save, expr(loc, inner, EK::Const(0)), read(BOOL, 0)));
-        }
-        Ok((save, read(inner, 0), read(BOOL, self.prog.size_of(inner).unwrap())))
+        let (value, offset) = if tagged::unit(self.prog, inner) {
+            (expr(loc, inner, EK::Const(0)), 0)
+        } else {
+            (read(inner, 0), self.prog.size_of(inner).unwrap())
+        };
+        // Pattern matching and ready! use a positive Ready predicate.
+        // Rust's discriminant is zero on that path.
+        let flag = read(BOOL, offset);
+        let flag = if poll {
+            Self::boolean(loc, EK::LogNot(Box::new(flag)))
+        } else {
+            flag
+        };
+        Ok((save, value, flag))
     }
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
@@ -444,7 +455,7 @@ impl<'a> Parser<'_, 'a> {
         flag: &Expr,
     ) -> Result<(Expr, Option<u32>)> {
         if !matches!(pat, Pattern::Wildcard)
-            && self.futures.polls.contains_key(&ty) != matches!(pat, Pattern::Ready(..) | Pattern::Pending)
+            && self.prog.rust_polls.contains_key(&ty) != matches!(pat, Pattern::Ready(..) | Pattern::Pending)
         {
             return Err("pattern and scrutinee types differ".into());
         }
@@ -507,7 +518,7 @@ impl<'a> Parser<'_, 'a> {
         flag: &Expr,
     ) -> Result<(Expr, Option<u32>, Expr)> {
         if let Pattern::Nested { poll, inner } = pat {
-            if *poll && !self.futures.polls.contains_key(&ty) || !*poll && payload(self.prog, ty).is_none() {
+            if *poll && !self.prog.rust_polls.contains_key(&ty) || !*poll && payload(self.prog, ty).is_none() {
                 return Err("wrong outer variant in nested Rust pattern".into());
             }
             let ty = value.ty;

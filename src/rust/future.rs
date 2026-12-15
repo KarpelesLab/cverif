@@ -1,5 +1,5 @@
-//! Local futures and the logical value returned from polling. These
-//! records never describe the representation of a Rust ABI argument.
+//! Local futures and the logical value returned from polling. A native
+//! Poll signature additionally needs a supported tag and payload ABI.
 
 use super::block_expr::sequence;
 use super::expr::{INFER_POLL, expr};
@@ -9,7 +9,6 @@ pub(super) mod custom;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub polls: HashMap<TypeId, TypeId>,
     contexts: std::collections::HashSet<u32>,
     pub receivers: std::collections::HashSet<u32>,
     wakers: std::collections::HashSet<u32>,
@@ -21,26 +20,30 @@ pub(super) struct State {
     active: Option<Resume>,
 }
 
+pub(super) fn poll_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
+    if let Some((&ty, _)) = prog.rust_polls.iter().find(|(_, v)| **v == inner) {
+        return Ok(ty);
+    }
+    if prog.types.get(inner as usize).is_none()
+        || !(tagged::unit(prog, inner)
+            || prog.is_scalar(inner)
+            || option::payload(prog, inner).is_some()
+            || prog.rust_results.contains_key(&inner)
+            || memory::slice_elem(prog, inner).is_some()
+            || types::is_tuple(prog, inner)
+            || wide::is_wide(prog, inner))
+    {
+        return Err("unsupported Rust Poll payload".into());
+    }
+    let ty = tagged::layout(prog, "<Rust Poll>", inner, "pending")?;
+    prog.rust_polls.insert(ty, inner);
+    Ok(ty)
+}
+
 impl<'a> Parser<'_, 'a> {
     fn poll_type(&mut self, inner: TypeId) -> Result<TypeId> {
         self.core_paths = true;
-        if let Some((&ty, _)) = self.futures.polls.iter().find(|(_, v)| **v == inner) {
-            return Ok(ty);
-        }
-        if self.prog.types.get(inner as usize).is_none()
-            || !(tagged::unit(self.prog, inner)
-                || self.prog.is_scalar(inner)
-                || option::payload(self.prog, inner).is_some()
-                || self.prog.rust_results.contains_key(&inner)
-                || memory::slice_elem(self.prog, inner).is_some()
-                || types::is_tuple(self.prog, inner)
-                || wide::is_wide(self.prog, inner))
-        {
-            return Err("unsupported Rust Poll payload".into());
-        }
-        let ty = tagged::layout(self.prog, "<Rust Poll>", inner, "ready")?;
-        self.futures.polls.insert(ty, inner);
-        Ok(ty)
+        poll_type(self.prog, inner)
     }
 
     pub(super) fn output_argument(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
@@ -101,7 +104,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn ready_macro(&mut self, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let value = self.parse_expr(&mut args, 1, depth + 1)?;
         args.done()?;
-        if !self.futures.polls.contains_key(&value.ty) {
+        if !self.prog.rust_polls.contains_key(&value.ty) {
             return Err("expected a Rust Poll inside ready!".into());
         }
         self.core_paths = true;
@@ -109,8 +112,8 @@ impl<'a> Parser<'_, 'a> {
         let pending = match self.return_type() {
             Some(ret) => {
                 let inner = *self
-                    .futures
-                    .polls
+                    .prog
+                    .rust_polls
                     .get(&ret)
                     .ok_or("ready! requires a Poll return type")?;
                 self.poll_value(loc, inner, None)?
@@ -170,7 +173,7 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn poll_value(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
         let ty = self.poll_type(inner)?;
-        let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
+        let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_none())));
         let value = value.unwrap_or_else(|| self.poll_placeholder(loc, inner));
         if tagged::unit(self.prog, inner) {
             return Ok(self.aggregate(loc, ty, vec![(0, sequence(value, flag))]));
@@ -639,7 +642,7 @@ impl<'a> Parser<'_, 'a> {
         code.push(init(state, word(loc, next)));
         code.push(stmt(SK::Goto(finish.clone())));
         code.push(stmt(SK::Label(pending)));
-        code.push(init(output, self.poll_value(loc, self.futures.polls[&ty], None)?));
+        code.push(init(output, self.poll_value(loc, self.prog.rust_polls[&ty], None)?));
         code.push(stmt(SK::Label(finish)));
         let site = self.slot("<poll site>", UINT);
         let id = self.slot(name, UCHAR);
@@ -912,7 +915,7 @@ impl<'a> Parser<'_, 'a> {
                 pattern.expect("|")?;
                 let call = self.callback(args, setup)?;
                 let poll = self.invoke(call, vec![expr(loc, VOID, EK::Const(0))], depth + 1)?;
-                if !self.futures.polls.contains_key(&poll.ty) {
+                if !self.prog.rust_polls.contains_key(&poll.ty) {
                     return Err("expected a Rust Poll result from poll_fn".into());
                 }
                 let (save, value, ready) = self.unpack(poll)?;

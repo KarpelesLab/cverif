@@ -702,18 +702,19 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   example `word.map_or(0, NonZeroU32::get)` or
   `words.iter().copied().filter_map(NonZeroU32::new)`.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
-- Native `Option<T>` and `Result<T, E>` with 8-, 16- or 32-bit integer
+- Native `Option<T>`, `Result<T, E>` and `Poll<T>` with 8-, 16- or 32-bit integer
   payloads use a tag word followed by a payload word. If both variants
   carry integers they must have equal width. The tag is zero for `None`
-  or `Ok`, one for `Some` or `Err`. For byte payloads the incoming tag
+  or `Ok`, one for `Some` or `Err`. For `Poll`, zero means `Ready` and one
+  means `Pending`. For byte payloads the incoming tag
   is zero extended and the returned tag uses a single bit. For 16- and
   32-bit payloads the tag occupies as many low bits as the payload.
   Only the payload's low bits are checked on paths carrying an integer.
   The report records the assumed register convention. For `Result<(), E>`
   or `Result<T, ()>`, the unit variant leaves that word unspecified,
-  as does `None` in an `Option`.
+  as do `None` and `Pending`.
   An opaque call returning this pair can remain unsupported.
-  When every variant has zero payload bytes, as in `Option<()>` and
+  When every variant has zero payload bytes, as in `Option<()>`, `Poll<()>` and
   `Result<(), ()>`, the entire value is a single zero-extended boolean
   tag. The verifier checks the full register on return.
   A plain unit struct such as `struct TooShort;` can also be a payload,
@@ -1088,7 +1089,9 @@ requirements.
   on the matching result. A match can distinguish all four outcomes,
   including with guarded arms such as `Ready(Some(Ok(n))) if n == 0`.
   The tag and value have private storage.
-  Passing a `Poll` across an ABI boundary or taking its address is unsupported.
+  Only unit and the [native integer payloads](#function-names-and-calling-conventions) described
+  above can cross a native function boundary. Borrowing a `Poll` or
+  using it in a C signature stays unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a
   call to a non-generic async function in the same crate, `ready(x)` or
   `pending::<T>()` with `core::pin::pin!`. The wrapper can pin at

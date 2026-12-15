@@ -69,6 +69,7 @@ pub(crate) struct Assumptions {
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
+    pub poll_abi: bool,
     pub unit_tag_abi: bool,
     pub integer_pair_abi: bool,
     pub float_pair_abi: bool,
@@ -1228,13 +1229,19 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         .iter()
         .chain([&ty.ret])
         .any(|&t| memory::fixed(prog, t).is_some());
+    let poll_abi = ty
+        .params
+        .iter()
+        .chain([&ty.ret])
+        .any(|ty| prog.rust_polls.contains_key(ty));
     prog.rust.insert(
         id,
         Assumptions {
             panic_abort: false,
             pin_drop: false,
             unchecked: false,
-            core_paths: nonzero_values || nonzero_option,
+            core_paths: nonzero_values || nonzero_option || poll_abi,
+            poll_abi,
             nonzero_values,
             nonzero_option,
             pair_abi: ty.params.iter().chain([&ty.ret]).any(|&t| tagged::pair(prog, t)),

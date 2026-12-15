@@ -8557,6 +8557,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let payload = ctx.tm.trunc(m.regs[1], bits);
                     let present = ctx.tm.nonzero(tag);
                     let got = match p.rust_results.get(&ret_ty) {
+                        None if p.rust_polls.contains_key(&ret_ty) => ctx.tm.ite(present, value, payload),
                         Some(&(_, err)) if crate::rust::tagged::unit(p, err) => ctx.tm.ite(present, value, payload),
                         Some(&(ok, _)) if crate::rust::tagged::unit(p, ok) => ctx.tm.ite(present, payload, value),
                         None => ctx.tm.ite(present, payload, value),
@@ -12010,12 +12011,17 @@ fn verify_attempt(
     if ctx.rust.unit_tag_abi {
         out.report
             .assumes
-            .push("Rust Option<()> and Result<(), ()> use a zero-extended boolean tag".into());
+            .push("Rust unit variants use a zero-extended boolean tag".into());
     }
     if ctx.rust.pair_abi {
-        out.report.assumes.push(
-            "Rust Option and Result use separate tag and payload words (u8: i1 tag, u16: i16 tag, u32: i32 tag)".into(),
-        );
+        out.report
+            .assumes
+            .push("Rust variants use separate tag and payload words (u8: i1 tag, u16: i16 tag, u32: i32 tag)".into());
+    }
+    if ctx.rust.poll_abi {
+        out.report
+            .assumes
+            .push("Rust Poll uses tag 0 for Ready and 1 for Pending".into());
     }
     if ctx.rust.pin_drop {
         out.report
