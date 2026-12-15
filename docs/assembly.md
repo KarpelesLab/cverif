@@ -36,6 +36,13 @@ and a Thumb `bl` of the image reaches it: calls to it are compared as calls,
 and the routine is verified like a typed one. Its extent runs to the next
 symbol that is not a local label, or to the end of its section.
 
+When a routine occurs at several addresses under one name, the verifier
+checks each address independently. The lowest address uses the plain name
+and later entries appear as `name @ address`. Selecting `--only name`
+includes every copy. For replicated routines in the same assembly source,
+the verifier pairs copies by increasing address for branch targets and
+shared literal pools. Aliases at one address get a single verdict.
+
 Supported: labels, numeric local labels, `.` (the location counter: `b .`,
 `bne . + 4`, `ldr r0, =.`, `.word . - start` for labels of the routine),
 `.equ`/`.set` (a name may be used before the statement that gives it its value,

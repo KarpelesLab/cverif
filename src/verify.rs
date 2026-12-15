@@ -9013,6 +9013,17 @@ fn assembly_outcome(
 fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> Vec<FuncOutcome> {
     use crate::thumb::asm::Item;
     let mut out = Vec::new();
+    if opts.asm_sources.is_empty() {
+        return out;
+    }
+    let mut entries: HashMap<&str, Vec<u32>> = HashMap::new();
+    for sym in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        entries.entry(&sym.name).or_default().push(sym.addr);
+    }
+    for addresses in entries.values_mut() {
+        addresses.sort_unstable();
+        addresses.dedup();
+    }
     let mut seen: HashSet<u32> = HashSet::new();
     for (file, text) in &opts.asm_sources {
         let src = match crate::thumb::asm::parse(text) {
@@ -9022,7 +9033,23 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
                 continue;
             }
         };
-        let is_func = |n: &str| image.func(n).filter(|s| s.kind == SymKind::Func);
+        // The same section may be present more than once in a raw image.
+        // Match its named entries in address order. Keep a separate binding
+        // and pool for each copy, including when only one name is requested.
+        let mut copies = vec![(HashMap::new(), Vec::new())];
+        for l in &src.lines {
+            if let Item::Label(name) = &l.item
+                && let Some(addresses) = entries.get(name.as_str())
+                && addresses.len() > 1
+            {
+                if addresses.len() > copies.len() {
+                    copies.resize_with(addresses.len(), || (HashMap::new(), Vec::new()));
+                }
+                for ((bindings, _), &addr) in copies.iter_mut().zip(addresses) {
+                    bindings.insert(name.as_str(), addr);
+                }
+            }
+        }
         let defined = |n: &str| {
             (prog.funcs.iter().enumerate())
                 .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
@@ -9035,61 +9062,67 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
         // a later routine, these words are the source's there (see
         // `thumb::asm::compare_in_section`).  Every routine is compared for this, also
         // those `--only` leaves out of the report.
-        let mut placed: Vec<(usize, u32)> = Vec::new();
         for i in 0..src.lines.len() {
             let Item::Label(name) = &src.lines[i].item else {
                 continue;
             };
-            let Some(sym) = is_func(name) else { continue };
+            let Some(addresses) = entries.get(name.as_str()) else {
+                continue;
+            };
             if defined(name) {
                 continue;
             }
-            // Several names for one entry (aliases): one routine.
-            if !seen.insert(sym.addr) {
-                continue;
-            }
-            // Up to the next routine: a label that is a function at another address, or a
-            // change of section.
-            let mut j = i + 1;
-            while j < src.lines.len() {
-                match &src.lines[j].item {
-                    Item::Section => break,
-                    Item::Label(n) if is_func(n).is_some_and(|s| s.addr != sym.addr) => break,
-                    _ => j += 1,
+            for (copy, &addr) in addresses.iter().enumerate() {
+                // Several names for one entry (aliases): one routine.
+                if !seen.insert(addr) {
+                    continue;
                 }
+                let (bindings, placed) = &mut copies[copy];
+                // Up to the next routine: a label that is a function at another address, or a
+                // change of section.
+                let mut j = i + 1;
+                while j < src.lines.len() {
+                    match &src.lines[j].item {
+                        Item::Section => break,
+                        Item::Label(n) if entries.get(n.as_str()).is_some_and(|v| !v.contains(&addr)) => break,
+                        _ => j += 1,
+                    }
+                }
+                // The words of the section not placed yet: those of statements after the last
+                // `.ltorg` / `.pool` (or change of section, whose words go to another pool)
+                // before this routine.  They are placed at this routine's first `.ltorg`, or
+                // after it when nothing of the section follows it in the file (GNU `as` places
+                // a section's last pool at the end of the file, after the section's last
+                // statement).  A section entered again further on is not followed: its words
+                // are not offered here, and a pool that holds them is a MISMATCH, never a
+                // wrong PROVED.
+                let since = (0..i)
+                    .rev()
+                    .find(|&k| matches!(src.lines[k].item, Item::Pool | Item::Section))
+                    .map_or(0, |k| k + 1);
+                let pending: Vec<u32> = (placed.iter())
+                    .filter(|&&(k, _)| k >= since && k < i)
+                    .map(|&(_, a)| a)
+                    .collect();
+                let flush_at_end = j == src.lines.len() || matches!(src.lines[j].item, Item::Section);
+                let m = crate::thumb::asm::compare_in_section(
+                    image,
+                    &src.lines[i..j],
+                    addr,
+                    lenient,
+                    &pending,
+                    flush_at_end,
+                    bindings,
+                );
+                if let Ok(m) = &m {
+                    placed.extend(m.literals.iter().map(|&(k, a)| (i + k, a)));
+                }
+                if !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
+                    continue;
+                }
+                let display = if copy == 0 { name.clone() } else { copy_name(name, addr) };
+                out.push(assembly_outcome(image, &display, addr, m));
             }
-            // The words of the section not placed yet: those of statements after the last
-            // `.ltorg` / `.pool` (or change of section, whose words go to another pool)
-            // before this routine.  They are placed at this routine's first `.ltorg`, or
-            // after it when nothing of the section follows it in the file (GNU `as` places
-            // a section's last pool at the end of the file, after the section's last
-            // statement).  A section entered again further on is not followed: its words
-            // are not offered here, and a pool that holds them is a MISMATCH, never a
-            // wrong PROVED.
-            let since = (0..i)
-                .rev()
-                .find(|&k| matches!(src.lines[k].item, Item::Pool | Item::Section))
-                .map_or(0, |k| k + 1);
-            let pending: Vec<u32> = (placed.iter())
-                .filter(|&&(k, _)| k >= since && k < i)
-                .map(|&(_, a)| a)
-                .collect();
-            let flush_at_end = j == src.lines.len() || matches!(src.lines[j].item, Item::Section);
-            let m = crate::thumb::asm::compare_in_section(
-                image,
-                &src.lines[i..j],
-                sym.addr & !1,
-                lenient,
-                &pending,
-                flush_at_end,
-            );
-            if let Ok(m) = &m {
-                placed.extend(m.literals.iter().map(|&(k, a)| (i + k, a)));
-            }
-            if !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
-                continue;
-            }
-            out.push(assembly_outcome(image, name, sym.addr, m));
         }
     }
     out

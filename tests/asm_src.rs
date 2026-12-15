@@ -1154,3 +1154,70 @@ fn dual_and_table_operand_errors_fail_closed() {
         Err(Fail::Unsupported(_))
     ));
 }
+
+#[test]
+fn raw_assembly_copies_are_compared_at_each_distinct_address() {
+    let source = ".syntax unified\n.thumb\n.global first\nfirst:\n adds r0, #3\n bx lr\n";
+    let nm = "00010004 4 T first\n00010000 4 T first\n00010000 4 T first\n";
+    let mut code = [3, 0x30, 0x70, 0x47, 3, 0x30, 0x70, 0x47];
+    for bad in [false, true] {
+        if bad {
+            code[4] = 4;
+        }
+        let image = Image::from_raw(&code, 0x10000, nm).unwrap();
+        let r = check(&image, &no_c(), &[("twice.s", source)]);
+        assert_eq!(r.funcs.len(), 2, "{}", describe(&r));
+        assert_eq!(status(&r, "first"), &Status::Proved);
+        let other = status(&r, "first @ 0x10004");
+        if bad {
+            assert!(matches!(other, Status::Mismatch(_)), "{}", describe(&r));
+            assert_eq!(r.bin, (4, 8));
+        } else {
+            assert_eq!(other, &Status::Proved);
+            assert_eq!(r.bin, (8, 8));
+        }
+    }
+}
+
+#[test]
+fn repeated_assembly_sections_have_separate_branch_targets_and_pools() {
+    let source = ".syntax unified\n.thumb\nhead:\n ldr r0, =0x12345678\n bx lr\ntail:\n bl head\n.ltorg\n";
+    let nm = "10000 4 T head\n10004 8 T tail\n1000c 4 T head\n10010 8 T tail\n";
+    // Each tail runs on into the pool used by the preceding head. Even
+    // with --only tail the word there must be checked in that same copy.
+    let section = [1, 0x48, 0x70, 0x47, 0xff, 0xf7, 0xfc, 0xff, 0x78, 0x56, 0x34, 0x12];
+    for (pos, byte) in [(None, 0), (Some(20), 0x79), (Some(18), 0xf6)] {
+        let mut code = section.repeat(2);
+        if let Some(k) = pos {
+            // Change the second literal, or redirect the second branch to the first head.
+            code[k] = byte;
+        }
+        let image = Image::from_raw(&code, 0x10000, nm).unwrap();
+        let p = cverif::c::parse_files(&no_c(), &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.asm_sources.push(("copies.s".into(), source.into()));
+        for filtered in [false, true] {
+            if filtered {
+                opts.only.push("tail".into());
+            }
+            let r = verify(&p, &image, &opts);
+            assert_eq!(r.funcs.len(), if filtered { 2 } else { 4 }, "{}", describe(&r));
+            assert_eq!(status(&r, "tail"), &Status::Proved, "{}", describe(&r));
+            let second = status(&r, "tail @ 0x10010");
+            if pos.is_some() {
+                assert!(matches!(second, Status::Mismatch(_)), "{}", describe(&r));
+            } else {
+                assert_eq!(second, &Status::Proved, "{}", describe(&r));
+            }
+            if !filtered {
+                assert_eq!(status(&r, "head"), &Status::Proved, "{}", describe(&r));
+                let second_head = status(&r, "head @ 0x1000c");
+                if pos == Some(20) {
+                    assert!(matches!(second_head, Status::Mismatch(_)));
+                } else {
+                    assert_eq!(second_head, &Status::Proved, "{}", describe(&r));
+                }
+            }
+        }
+    }
+}
