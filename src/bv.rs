@@ -1776,6 +1776,9 @@ impl Prover {
                 out
             }
             Node::Fp(op, a, b) => {
+                if let Some(exact) = crate::fp::conversion_bits(tm, op, a, w as u8) {
+                    return self.blast(tm, exact);
+                }
                 let (a, b) = (get(self, a), get(self, b));
                 self.fp_app(op, a, b, Vec::new(), w)
             }

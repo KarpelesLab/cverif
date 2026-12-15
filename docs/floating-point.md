@@ -3,11 +3,12 @@
 Floating point is supported for code built for software floating point (the
 default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
 units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
-(FPv5-SP). Values are IEEE bit patterns; comparisons, negation and `fabs` are
-exact bit-level formulas, as are `fmin`/`fmax` (maxNum/minNum), while
-addition, multiplication, division, square root, fused multiply-add, rounding
-to an integral value and the conversions are functions the prover knows nothing about except that equal
-operands give equal results. The runtime routines a soft-float binary calls
+(FPv5-SP). Values are IEEE bit patterns. Comparisons, negation, `fabs`,
+`fmin`/`fmax` (maxNum/minNum) and conversions from signed or unsigned
+32-bit integers to either format use exact bit-level formulas. The prover
+models addition, multiplication, division, square root, fused multiply-add,
+rounding to an integral value and other conversions as functions for which
+equal operands give equal results. The runtime routines a soft-float binary calls
 (`__aeabi_fadd`, `__aeabi_dcmplt`, `__aeabi_f2iz`, … and their libgcc names) and
 the instructions of the floating-point unit (`VADD`, `VCMP` + `VMRS`, `VCVT`,
 `VSQRT`, `VFMA`, `VRINTZ`, `VMAXNM`, `VSEL`, …) denote the same functions, so a
@@ -16,6 +17,13 @@ proof therefore never relies on reassociation, on a reciprocal, or on any other
 "fast-math" identity, and a counterexample is confirmed with exact IEEE
 arithmetic before it is reported. Converting an out-of-range value to an
 integer is undefined behaviour.
+
+The verifier can check the linked code of `__aeabi_i2f`, `__aeabi_ui2f`,
+`__aeabi_i2d`, `__aeabi_ui2d` and their libgcc aliases. A 32-bit integer
+fits exactly in double precision. For single precision the verifier rounds
+to nearest with ties to even, including carries into the exponent. It
+checks the result bits in the core registers even on a hard-float target.
+A caller only gets a proof when the linked helper passes its check.
 
 Which NaN (sign, payload) an operation returns is left open, as in C, and
 compilers rely on it: GCC turns `x * 1.0f` into `x`, which keeps a signalling

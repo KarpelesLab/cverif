@@ -1778,8 +1778,8 @@ library unproved: __aeabi_fadd (1052 bytes) (no contract their code is proved ag
   is then not a proof: a caller that would be `PROVED` is `INCONCLUSIVE`, naming the
   routine (a call of a program's own function is different: both sides call the same code,
   and nothing is assumed of what it does).
-* A routine cverif models at call sites but has no contract for (soft-float arithmetic and
-  conversions, the atomic library) is never verified: every result that
+* A routine cverif models at call sites but has no contract for (soft-float arithmetic,
+  some conversions, the atomic library) is never verified: every result that
   rests on it is `INCONCLUSIVE`, and the routine is listed, with its size.  Nothing is taken
   from a name.
 
@@ -1790,11 +1790,12 @@ for non-zero arguments only, as the built-ins are undefined for zero and a call 
 routine is too),
 the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq`, ..., where
 the image uses the base calling standard: their texts are C's comparisons, which the model
-gives exactly for every input, NaNs included), library functions written as loops over bytes
+gives exactly for every input, NaNs included), [conversions from 32-bit integers to
+single or double precision](floating-point.md), library functions written as loops over bytes
 (the size-optimised C libraries), memory routines whose loops do not pair with a loop over
 bytes (below), the 32-bit division routines (below), 64-bit division in Rust's
 compiler_builtins and unsigned long division in libgcc (below), and the routine through which GCC calls
-into the non-secure state ([below](#calls-into-the-non-secure-state-cmse_nonsecure_call)).  Not proved: soft-float arithmetic and conversions (the
+into the non-secure state ([below](#calls-into-the-non-secure-state-cmse_nonsecure_call)).  Not proved: soft-float arithmetic and some conversions (the
 model keeps their IEEE rounding as functions it knows nothing of, so no code can be proved to
 compute them), libgcc's signed 64-bit division, and 64-bit multiplication on cores without
 a long multiply.

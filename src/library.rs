@@ -20,7 +20,7 @@
 //! * `Sign`: only the sign of the result is specified (`strcmp`, `memcmp`); the text returns
 //!   one permitted value, so a proof is a proof but a difference in the returned value proves
 //!   nothing and is not reported as one.
-//! * A routine with no text here (soft-float arithmetic and conversions, whose IEEE rounding
+//! * A routine with no text here (soft-float arithmetic and some conversions, whose IEEE rounding
 //!   the model of `fp` keeps as functions it knows nothing of, 64-bit division) is not
 //!   verified: the results that rest on its meaning are not PROVED (see
 //!   `verify::unproved_library`), and it is listed among what they rest on.
@@ -202,6 +202,33 @@ pub const SPECS: &[Spec] = &[
         what: "64-bit count of leading redundant sign bits",
         kind: Kind::Exact,
         text: "int NAME(s64 x) { return __builtin_clrsbll(x); }",
+    },
+    // RTABI conversion helpers use core registers even on a hard-float
+    // image. Return the IEEE bits as integer words so the contract has the
+    // base calling convention. The solver expands the casts in fp::conversion_bits.
+    Spec {
+        names: &["__aeabi_i2f", "__floatsisf"],
+        what: "signed 32-bit integer to single precision",
+        kind: Kind::Exact,
+        text: "u32 NAME(int x) { union { float f; u32 u; } r; r.f = (float)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_ui2f", "__floatunsisf"],
+        what: "unsigned 32-bit integer to single precision",
+        kind: Kind::Exact,
+        text: "u32 NAME(u32 x) { union { float f; u32 u; } r; r.f = (float)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_i2d", "__floatsidf"],
+        what: "signed 32-bit integer to double precision",
+        kind: Kind::Exact,
+        text: "u64 NAME(int x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
+    },
+    Spec {
+        names: &["__aeabi_ui2d", "__floatunsidf"],
+        what: "unsigned 32-bit integer to double precision",
+        kind: Kind::Exact,
+        text: "u64 NAME(u32 x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
     },
     // The run-time ABI's floating-point comparisons (RTABI 4.1.2): 1 where the relation
     // holds, 0 where it does not or an operand is a NaN (1 for `cmpun` exactly where one is).

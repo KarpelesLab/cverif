@@ -14,8 +14,9 @@
 //! Comparisons, negation, `fabs` and the test against zero are built from plain bit-vector
 //! operations and are therefore exact for every input, NaNs included.
 //!
-//! Addition, multiplication, division and the conversions are [`Node::Fp`] applications.  The
-//! prover treats them as functions it knows nothing about except that equal arguments give
+//! Addition, multiplication, division and conversions are [`Node::Fp`] applications. The
+//! prover expands conversions from 32-bit integers into exact bit-vector operations.
+//! Other applications are functions it knows nothing about except that equal arguments give
 //! equal results, plus the true value at every concrete point a candidate counterexample
 //! visits (see `Prover::refine_fp`).  A proof therefore never depends on the arithmetic
 //! being right; a reported counterexample is always checked against the real arithmetic.
@@ -823,6 +824,57 @@ pub fn from_int(tm: &mut Terms, x: T, signed: bool, w: u8) -> T {
     let signed = signed && tm.ubound(x, 0) >= 1u64 << (wx - 1);
     let op = if signed { FpOp::SToF } else { FpOp::UToF };
     node(tm, op, x, x, w)
+}
+
+/// Expand a conversion when the solver needs its bits. Keep the original
+/// floating-point node until then so exact widenings remain recognizable.
+pub(crate) fn conversion_bits(tm: &mut Terms, op: FpOp, x: T, w: u8) -> Option<T> {
+    match (op, tm.width(x), w) {
+        (FpOp::SToF | FpOp::UToF, 32, 32 | 64) => Some(word_to_float(tm, x, op == FpOp::SToF, Fmt::of(w))),
+        _ => None,
+    }
+}
+
+// Every nonzero magnitude is normal in both formats. Normalize so the
+// implicit one lands at bit 31, giving an exponent of 31 - leading zeros.
+fn word_to_float(tm: &mut Terms, x: T, signed: bool, f: Fmt) -> T {
+    let w = f.width();
+    let sign = if signed { tm.extract(x, 31, 1) } else { tm.fals() };
+    // Modular negation also gives the right magnitude for i32::MIN.
+    let neg = tm.neg(x);
+    let magnitude = tm.ite(sign, neg, x);
+    let zeros = tm.clz(magnitude);
+    let normalized = tm.shl(magnitude, zeros);
+    let top = tm.konst(32, f.bias() as u64 + 31);
+    let exp = tm.sub(top, zeros);
+    let exp = tm.zext(exp, w);
+    let exponent = tm.shl_c(exp, f.mbits);
+    let fraction = tm.extract(normalized, 0, 31);
+    let fraction = tm.zext(fraction, w);
+    let significand = if f == F64 {
+        tm.shl_c(fraction, 52 - 31)
+    } else {
+        tm.lshr_c(fraction, 31 - 23)
+    };
+    let mut bits = tm.or(exponent, significand);
+    if f == F32 {
+        // Round up above halfway, or exactly halfway with an odd low
+        // retained bit. Add to the packed value so a carry raises the exponent.
+        let guard = tm.extract(normalized, 7, 1);
+        let tail = tm.extract(normalized, 0, 7);
+        let sticky = tm.nonzero(tail);
+        let odd = tm.extract(normalized, 8, 1);
+        let round = tm.or(odd, sticky);
+        let up = tm.and(guard, round);
+        let inc = tm.zext(up, w);
+        bits = tm.add(bits, inc);
+    }
+    let sign = tm.zext(sign, w);
+    let sign = tm.shl_c(sign, u32::from(w - 1));
+    let bits = tm.or(sign, bits);
+    let nz = tm.nonzero(x);
+    let zero = tm.konst(w, 0);
+    tm.ite(nz, bits, zero)
 }
 
 /// Float `x` to an integer of width `w`, truncating.
@@ -1655,6 +1707,40 @@ mod tests {
             assert!(!F32.is_nan(a) || F64.is_nan(apply(FpOp::Ext, 64, 32, a, a)));
             let d = r.float(F64);
             assert!(!F64.is_nan(d) || F32.is_nan(apply(FpOp::Trunc, 32, 64, d, d)));
+        }
+    }
+
+    #[test]
+    fn word_conversion_formulas_match_software_arithmetic() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let mut env = crate::term::Env::default();
+        let mut r = Rng(0x3270_ce86_9120_da10);
+        for op in [FpOp::SToF, FpOp::UToF] {
+            for w in [32, 64] {
+                let bits = conversion_bits(&mut tm, op, x, w).unwrap();
+                let mut check = |n: u32| {
+                    let n = u64::from(n);
+                    env.syms.insert(id, n);
+                    let got = tm.eval(bits, &env, &mut Default::default());
+                    assert_eq!(got, apply(op, w, 32, n, n), "{op:?} {n:#x} -> {w}");
+                };
+                for e in 0..32 {
+                    let base = 1u32 << e;
+                    // Even and odd ties, neighbors and significand carries.
+                    let half = base >> 24;
+                    for n in [base, base + half, base + 3 * half] {
+                        for a in [n - 1, n, n + 1] {
+                            check(a);
+                            check(a.wrapping_neg());
+                        }
+                    }
+                }
+                for _ in 0..4096 {
+                    check(r.next() as u32);
+                }
+            }
         }
     }
 

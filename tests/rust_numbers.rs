@@ -1162,6 +1162,92 @@ fn rustc_native_float_abi() {
     }
 }
 
+fn link_conversions(target: &str, src: &str, names: &[&str]) -> Option<Image> {
+    let lib = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&lib.stdout).trim()).is_dir() {
+        return None;
+    }
+    let dir = output_dir(names[0], target);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("conversions.rs");
+    let elf = dir.join("conversions.elf");
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new("rustc")
+        .args(["--edition=2024", "--target", target, "-O", "-Cpanic=abort"])
+        .arg(format!("-Clink-arg=--entry={}", names[0]))
+        .args(names[1..].iter().map(|name| format!("-Clink-arg=-u{name}")))
+        .arg(path)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Some(Image::from_elf(&std::fs::read(elf).unwrap()).unwrap())
+}
+
+#[test]
+fn rustc_linked_integer_to_float() {
+    let src = r#"#![no_std]
+        #![no_main]
+        #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+        #[unsafe(no_mangle)] pub fn signed_single(x: i32) -> f32 { x as f32 }
+        #[unsafe(no_mangle)] pub fn unsigned_single(x: u32) -> f32 { x as f32 }
+        #[unsafe(no_mangle)] pub fn signed_double(x: i32) -> f64 { x as f64 }
+        #[unsafe(no_mangle)] pub fn unsigned_double(x: u32) -> f64 { x as f64 }
+    "#;
+    let names = ["signed_single", "unsigned_single", "signed_double", "unsigned_double"];
+    for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(mut image) = link_conversions(target, src, &names) else {
+            continue;
+        };
+        let r = check(&image, src);
+        for (caller, helper) in names
+            .into_iter()
+            .zip(["__aeabi_i2f", "__aeabi_ui2f", "__aeabi_i2d", "__aeabi_ui2d"])
+        {
+            let f = r.funcs.iter().find(|f| f.name == caller).unwrap();
+            assert_eq!(f.status, Status::Proved, "{target}: {f:?}");
+            if image.hard_float && caller.ends_with("single") {
+                continue;
+            }
+            let h = r.funcs.iter().find(|f| f.name == helper).unwrap();
+            assert!(h.library.is_some() && h.status == Status::Proved, "{target}: {h:?}");
+            assert!(f.modulo.iter().any(|(n, s)| n == helper && s == "PROVED"), "{f:?}");
+        }
+        if target != "thumbv7em-none-eabi" {
+            continue;
+        }
+        changed_function_mismatches(&image, src, "signed_single", "x as f32", "x as u32 as f32");
+        // Alter the linked helper without changing either caller or symbol.
+        // Remove rounding on rustc 1.100, otherwise return the raw argument.
+        let h = image.func("__aeabi_ui2f").unwrap();
+        let (start, size) = (h.addr, h.size as usize);
+        let seg = image
+            .segments
+            .iter_mut()
+            .find(|s| s.addr <= start && ((start - s.addr) as usize) < s.data.len())
+            .unwrap();
+        let offset = (start - seg.addr) as usize;
+        let code = &mut seg.data[offset..offset + size];
+        if let Some(i) = code.windows(4).step_by(2).position(|b| b == [0x00, 0xeb, 0xd2, 0x70]) {
+            code[2 * i..2 * i + 4].copy_from_slice(&[0x00, 0xbf, 0x00, 0xbf]); // two nops
+        } else {
+            code[..2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+        }
+        let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
+        let mut opts = Options::default();
+        opts.only.push("unsigned_single".into());
+        let bad = verify(&p, &image, &opts);
+        let h = bad.funcs.iter().find(|f| f.name == "__aeabi_ui2f").unwrap();
+        assert!(matches!(h.status, Status::Mismatch(_)), "{h:?}");
+        let f = bad.funcs.iter().find(|f| f.name == "unsigned_single").unwrap();
+        assert!(matches!(f.status, Status::Inconclusive(_)), "{f:?}");
+    }
+}
+
 #[test]
 fn rustc_linked_float_comparisons() {
     let src = r#"#![no_std]
