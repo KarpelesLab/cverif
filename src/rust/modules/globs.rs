@@ -18,7 +18,7 @@ pub(in crate::rust) enum Visibility {
 }
 
 impl Visibility {
-    fn contains(&self, module: &str) -> bool {
+    pub(in crate::rust) fn contains(&self, module: &str) -> bool {
         match self {
             Self::Public => true,
             Self::Local(scope) => inside(module, scope),

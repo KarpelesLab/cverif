@@ -302,6 +302,18 @@ impl<'s> Expander<'_, 's> {
                 head.group("(")?;
             }
             if head.peek() == "use" {
+                if self.sources.libraries.is_some() {
+                    let mut import = head;
+                    import.next()?;
+                    if import.t.is_empty()
+                        && let Some(group) = body
+                    {
+                        import = group;
+                    }
+                    self.sources
+                        .paths
+                        .check_import(&mut self.calls, module, import, &self.defs)?;
+                }
                 if whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
                     return Err("a Rust import may shadow cfg!".into());
                 }

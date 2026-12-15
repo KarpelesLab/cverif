@@ -9,25 +9,56 @@ use crate::rust::{Cursor, Libraries, modules::Names};
 pub(super) struct Paths<'s> {
     names: Names,
     pub(super) local: HashMap<String, Definition<'s>>,
+    private: HashMap<String, (Definition<'s>, modules::Visibility)>,
     deps: HashMap<String, &'s modules::Library>,
 }
 
 #[derive(Default)]
-pub(in crate::rust) struct Calls(HashMap<(String, String), String>);
+pub(in crate::rust) struct Calls {
+    resolved: HashMap<(String, String), String>,
+    private: HashSet<String>,
+}
 
 impl Calls {
     pub(in crate::rust) fn extend(&mut self, calls: Self) {
-        self.0.extend(calls.0);
+        self.resolved.extend(calls.resolved);
+        self.private.extend(calls.private);
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
-        for ((module, path), expected) in &self.0 {
-            if names.resolve(module, path)? != *expected {
+        for ((module, path), expected) in &self.resolved {
+            if names.resolve_until(module, path, &|name| self.private.contains(name))? != *expected {
                 return Err(format!("item expansion changed the Rust macro path '{path}'"));
             }
         }
         Ok(())
     }
+}
+
+// Only a bare name in a use declaration can name a textual definition.
+// A self:: prefix already requires a path-based binding.
+fn bare_imports<'s>(mut head: Tokens<'_, 's>) -> Result<Vec<(&'s str, &'s str)>> {
+    let mut imports = Vec::new();
+    // Descend through unqualified groups. A group after a path prefix
+    // belongs entirely to that path, so skip its balanced tokens.
+    while !matches!(head.peek(), "" | ";") {
+        if head.eat("{") || head.eat("}") || head.eat(",") {
+            continue;
+        }
+        let name = head.ident()?;
+        let alias = if head.eat("as") { head.ident()? } else { name };
+        if alias != "_" && matches!(head.peek(), "" | ";" | "," | "}") {
+            imports.push((name, alias));
+        }
+        while !matches!(head.peek(), "" | ";" | "," | "}") {
+            if opening(head.peek()) {
+                head.group(head.peek())?;
+            } else {
+                head.next()?;
+            }
+        }
+    }
+    Ok(imports)
 }
 
 impl<'s> Paths<'s> {
@@ -45,7 +76,7 @@ impl<'s> Paths<'s> {
                 paths.deps.insert(alias.clone(), lib);
             }
         }
-        if paths.deps.is_empty() && !tokens.iter().flatten().any(|t| t.text == "macro_export") {
+        if paths.deps.is_empty() && !tokens.iter().flatten().any(|t| t.text == "macro_rules") {
             return Ok(paths);
         }
         paths.names.attach(opts, libraries, tokens)?;
@@ -64,6 +95,7 @@ impl<'s> Paths<'s> {
         if depth > 48 {
             return Err("Rust module nesting limit".into());
         }
+        let mut textual = HashMap::<&str, Definition<'s>>::new();
         while !src.t.is_empty() {
             let mut exported = false;
             let mut uncertain = false;
@@ -82,12 +114,20 @@ impl<'s> Paths<'s> {
             let mut head = Cursor::new(src.t, src.file);
             let visible = modules::visibility(&mut head, module)?;
             if head.eat("use") {
+                if visible != modules::Visibility::Public {
+                    for (name, alias) in bare_imports(head)? {
+                        if let Some(def) = textual.get(name) {
+                            self.private
+                                .insert(modules::join(module, alias), (def.clone(), visible.clone()));
+                        }
+                    }
+                }
                 self.names.import(module, &visible, &mut head)?;
                 src.t = &src.t[src.t.len() - head.t.len()..];
                 continue;
             }
             src.t = &src.t[src.t.len() - head.t.len()..];
-            if exported && src.eat("macro_rules") {
+            if src.t.get(1).is_some_and(|t| t.text == "!") && src.eat("macro_rules") {
                 src.expect("!")?;
                 let name = src.ident()?;
                 let group = src.group(src.peek())?;
@@ -96,7 +136,8 @@ impl<'s> Paths<'s> {
                     imported: false,
                     body: group.t.into(),
                 };
-                if self.local.insert(name.to_owned(), def).is_some() {
+                textual.insert(name, def.clone());
+                if exported && self.local.insert(name.to_owned(), def).is_some() {
                     return Err(format!("duplicate exported Rust macro '{name}'"));
                 }
                 continue;
@@ -115,7 +156,35 @@ impl<'s> Paths<'s> {
     }
 
     pub(super) fn empty(&self) -> bool {
-        self.local.is_empty() && self.deps.is_empty()
+        self.local.is_empty() && self.private.is_empty() && self.deps.is_empty()
+    }
+
+    /// Confirm the indexed binding at the declaration, after expanding
+    /// preceding items. A generated definition or #[macro_use] can shadow
+    /// it. Compare the original token in the frozen source, since a later
+    /// definition can have exactly the same spelling.
+    pub(super) fn check_import(
+        &self,
+        calls: &mut Calls,
+        module: &str,
+        head: Tokens<'_, 's>,
+        defs: &Scope<'s>,
+    ) -> Result<()> {
+        for (name, alias) in bare_imports(head)? {
+            let key = modules::join(module, alias);
+            let actual = defs.iter().rev().find(|d| !d.imported && d.name == name);
+            if let Some((def, _)) = self.private.get(&key) {
+                if !actual.is_some_and(|d| std::ptr::eq(d.name, def.name)) {
+                    return Err(format!("item expansion changed the Rust macro import '{key}'"));
+                }
+                calls.private.insert(key);
+            } else if let Some(actual) = actual
+                && !self.local.get(name).is_some_and(|d| std::ptr::eq(d.name, actual.name))
+            {
+                return Err(format!("unresolved textual Rust macro import '{key}'"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn definition(
@@ -128,7 +197,9 @@ impl<'s> Paths<'s> {
         if self.empty() {
             return Ok(None);
         }
-        let target = self.names.resolve(module, path)?;
+        let target = self
+            .names
+            .resolve_until(module, path, &|name| self.private.contains_key(name))?;
         let def = if let Some((dep, item)) = target.strip_prefix('@').and_then(|p| p.split_once("::")) {
             let Some((name, body)) = self.deps.get(dep).and_then(|lib| lib.macros.get_key_value(item)) else {
                 return Ok(None);
@@ -139,12 +210,17 @@ impl<'s> Paths<'s> {
                 imported: false,
                 body: external::tokens(body),
             }
+        } else if let Some((def, visible)) = self.private.get(&target) {
+            if !visible.contains(module) {
+                return Err(format!("private Rust macro '{path}'"));
+            }
+            def.clone()
         } else if let Some(def) = self.local.get(&target) {
             def.clone()
         } else {
             return Ok(None);
         };
-        calls.0.insert((module.into(), path.into()), target);
+        calls.resolved.insert((module.into(), path.into()), target);
         Ok(Some(def))
     }
 }

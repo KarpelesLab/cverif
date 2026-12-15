@@ -188,7 +188,11 @@ This also works for inline modules. A `#[macro_export]` definition is
 available at the crate root, including when defined in a child file.
 Item and expression calls can use a path such as `crate::add!(x)` or a
 module-level import such as `use crate::add as inc;`. A textual definition
-in scope takes precedence for an unqualified call.
+in scope takes precedence for an unqualified call. A module can also
+expose a private macro with `pub(crate) use add;` or
+`pub(super) use add as inc;`. These imports bind the definition visible
+at the `use` in the same module. A later definition with the same name
+does not change the imported macro.
 
 With Cargo dependency information, `helpers::add!(x)` and
 `use helpers::add as inc;` can use exported macros and public re-exports.

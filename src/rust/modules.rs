@@ -3,8 +3,7 @@
 
 mod globs;
 use super::{Cursor, Result, primitive, primitive_name};
-use globs::Visibility;
-pub(super) use globs::visibility;
+pub(super) use globs::{Visibility, visibility};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -532,6 +531,13 @@ impl Names {
     /// Substitute aliases one segment at a time. Re-exports work across
     /// modules without granting a name visibility in every module.
     pub(super) fn resolve(&self, module: &str, path: &str) -> Result<String> {
+        self.resolve_until(module, path, &|_| false)
+    }
+
+    /// A use of a textual macro introduces a path in the macro namespace.
+    /// Its last segment names that definition, even when the use looks
+    /// like a self-reference in the ordinary item namespace.
+    pub(super) fn resolve_until(&self, module: &str, path: &str, terminal: &dyn Fn(&str) -> bool) -> Result<String> {
         let mut full = if let Some(ty) = self.current_impl
             && (path == "Self" || path.starts_with("Self::"))
         {
@@ -549,6 +555,9 @@ impl Names {
                 }
                 prefix.push_str(segment);
                 if let Some(alias) = self.aliases.get(&prefix) {
+                    if prefix == full && terminal(&prefix) {
+                        return Ok(full);
+                    }
                     if !followed.insert(prefix.clone()) {
                         return Err(format!("cyclic Rust import of '{prefix}'"));
                     }

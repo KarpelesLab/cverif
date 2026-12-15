@@ -209,6 +209,43 @@ fn exported_macro_paths_and_imports_have_module_scope() {
 }
 
 #[test]
+fn private_imports_bind_the_definition_at_the_use() {
+    let src = r#"
+        use tools::plus as add;
+        #[no_mangle] pub fn f() -> u32 { add!() + tools::plus!() + tools::later!() }
+        mod tools {
+            macro_rules! plus { () => { 3u32 } }
+            pub(crate) use plus;
+            macro_rules! plus { () => { 5u32 } }
+            pub(super) use plus as later;
+        }
+    "#;
+    let code = &[11, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    let grouped = src
+        .replace("use plus;", "use {plus};")
+        .replace("use plus as later;", "use {plus as later, core::mem::{size_of}};");
+    assert_eq!(status(&grouped, code), Status::Proved);
+    for change in [src.replace("3u32", "4u32"), src.replace("5u32", "6u32")] {
+        assert!(matches!(status(&change, code), Status::Mismatch(_)));
+    }
+    for change in [
+        src.replace("pub(crate) use plus;", ""),
+        src.replace("pub(super)", "pub(self)"),
+        src.replace("pub(crate) use plus;", "pub(crate) use self::plus;"),
+    ] {
+        assert!(matches!(status(&change, code), Status::Unsupported(_)), "{change}");
+    }
+    for replacement in [
+        "macro_rules! change { () => {macro_rules! plus { () => {7u32} }} } change!();",
+        "#[macro_use] mod nested { macro_rules! plus { () => {7u32} } }",
+    ] {
+        let changed = src.replace("pub(crate)", &format!("{replacement} pub(crate)"));
+        assert!(cverif::rust::parse_text("app.rs", &changed).is_err(), "{changed}");
+    }
+}
+
+#[test]
 fn recursive_item_macros_preserve_opaque_meta_captures() {
     let src = r#"
         #[macro_export] macro_rules! select {
@@ -443,6 +480,8 @@ fn rustc_item_and_expression_macros() {
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(14) } }
         mod before;
         mod aliases {
+            use crate::before::{offset as delta, emit_private};
+            emit_private!(from_private);
             macro_rules! shift { ($x:expr) => { $x.wrapping_add(99) } }
             emit_named!(from_alias);
             use crate::emit_from_file as emit_named;
@@ -481,6 +520,15 @@ fn rustc_item_and_expression_macros() {
         dir.join("before.rs"),
         r#"
         child!(from_before);
+        macro_rules! bias { ($v:expr) => { $v.wrapping_add(27) } }
+        pub(crate) use bias as offset;
+        macro_rules! bias { ($v:expr) => { $v.wrapping_add(29) } }
+        macro_rules! emit_private {
+            ($name:ident) => {
+                #[unsafe(no_mangle)] pub fn $name(x:u32)->u32 { delta!(x) }
+            }
+        }
+        pub(super) use emit_private;
         #[macro_export] macro_rules! shift { ($x:expr) => { $x.wrapping_add(23) } }
         #[macro_export] macro_rules! emit_from_file {
             ($name:ident) => {
@@ -569,6 +617,7 @@ fn rustc_item_and_expression_macros() {
         "low_bits",
         "from_before",
         "from_alias",
+        "from_private",
         "from_after",
         "from_leaf",
         "inside_tools",
@@ -587,7 +636,8 @@ fn rustc_item_and_expression_macros() {
     let before = dir.join("before.rs");
     let changed = fs::read_to_string(&before)
         .unwrap()
-        .replace("wrapping_add(23)", "wrapping_add(24)");
+        .replace("wrapping_add(23)", "wrapping_add(24)")
+        .replace("wrapping_add(27)", "wrapping_add(28)");
     fs::write(&before, changed).unwrap();
     fs::write(
         &path,
@@ -615,6 +665,7 @@ fn rustc_item_and_expression_macros() {
         "fifth",
         "from_before",
         "from_alias",
+        "from_private",
         "inside_tools",
         "from_tools",
         "checked",
