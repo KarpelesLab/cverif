@@ -11,6 +11,26 @@ fn real_thumb_templates() {
     rust_source::check_fixture("rust_naked", 6);
 }
 
+#[test]
+fn svc_local_arrays_and_registers() {
+    let source = include_str!("corpus/rust_svc.rs");
+    rust_source::check_fixture_with("rust_svc", 2, |image| {
+        for (name, altered) in [
+            ("svc_pair", source.replace("[x, 7u32]", "[x, 8u32]")),
+            ("svc_pair", source.replace("pair[1]", "7")),
+            ("svc_pair", source.replace("svc #2", "svc #4")),
+            ("svc_interior", source.replace("x => result", "x ^ 1 => result")),
+            ("svc_interior", source.replace("result ^ pair[0]", "x ^ pair[0]")),
+            ("svc_interior", source.replace("add(1)", "add(0)")),
+        ] {
+            let p = cverif::rust::parse_text("svc.rs", &altered).unwrap();
+            let r = verify(&p, image, &Default::default());
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{altered} -> {:?}", f.status);
+        }
+    });
+}
+
 fn raw(source: &str, code: &[u8]) -> Status {
     let p = cverif::rust::parse_text("asm.rs", source).unwrap();
     let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
@@ -102,6 +122,10 @@ fn reject_unavailable_or_clobbered_registers_and_unknown_constraints() {
         r#""adds {0}, {0}, #1", inout(reg) x, options(preserves_flags)"#,
         r#""ldr {0}, [{0}]", inout(reg) x, options(nomem)"#,
         r#""b 2f", "2: nop""#,
+        r#""svc #2", in("r4") x"#,
+        r#""mov r0, {0}", "svc #2", in(reg) x, out("r0") _"#,
+        r#""svc #2", in("r0") x, options(nomem)"#,
+        r#""svc #2", in("r0") x, options(readonly)"#,
         r#""nop", clobber_abi("C")"#,
         r#""", inout("r0") x => y"#,
         r#""nop", options(noreturn)"#,

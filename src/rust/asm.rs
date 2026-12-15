@@ -338,7 +338,7 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
         asm.clobbers.push("cc".into());
     }
     let body = format_template(text, &slots, &named, Some(fixed))?;
-    let memory_access = validate(&body, inputs, outputs, late, &opts)?;
+    let memory_access = validate(&body, inputs, outputs, late, fixed, &opts)?;
     // rustc's integrated assembler uses unified syntax even on Thumb-1.
     asm.template = format!(".syntax unified\n{body}");
     Ok((asm, memory_access))
@@ -402,8 +402,8 @@ fn format_template(
 }
 
 // Return whether the template accesses ordinary memory.
-fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Options) -> Result<bool> {
-    use crate::c::exec::asm::check_insn;
+fn validate(text: &str, inputs: u16, outputs: u16, late: u16, fixed: u16, opts: &Options) -> Result<bool> {
+    use crate::c::exec::asm::{SVC_REGS, check_insn};
     if !text
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ",#_+-.[]".contains(c))
@@ -424,6 +424,7 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
     if code.insns.is_empty() && outputs != 0 {
         return Err("Rust asm output on an empty template".into());
     }
+    let mut available = inputs;
     let mut live = available;
     let mut memory_access = false;
     for &(addr, _, _) in &code.insns {
@@ -485,6 +486,20 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
                 }
                 memory_access = true;
                 assembler::regs_of(&op).ok_or("unknown Rust asm register effects")?
+            }
+            Op::Svc(_) => {
+                // The shared executor hands the handler every assigned SVC
+                // register and takes all declared outputs back. A temporary
+                // chosen here for `reg` need not be the one rustc used.
+                let regs = SVC_REGS.iter().fold(0u16, |mask, r| mask | (1 << r));
+                if inputs | outputs != fixed || fixed & !regs != 0 {
+                    return Err("expected explicit r0-r3 or r12 operands for Rust svc".into());
+                }
+                if opts.nomem || opts.readonly {
+                    return Err("Rust svc requires a memory clobber".into());
+                }
+                memory_access = true;
+                (available, outputs)
             }
             Op::Sys(sys) if !opts.pure && sys.event_name().is_some() => match sys {
                 SysOp::Mrs { rd, .. } => (0, 1 << rd),

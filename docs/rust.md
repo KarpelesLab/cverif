@@ -496,6 +496,22 @@ and an output. The other supported options are `nostack` and
 stack access, branches, labels, carry inputs, `sym` and `clobber_abi`
 remain unsupported.
 
+A [supervisor call](assembly.md#system-instructions) (`svc`) requires
+the default memory clobber and explicit registers (`"r0"` through
+`"r3"` or `"r12"`) for all register operands. For example, this call
+passes a pointer to a local array and discards the returned register.
+The verifier checks both words before the call and allows the handler
+to change them.
+
+```rust
+unsafe fn request(x: u32) -> u32 {
+    let mut pair = [x, 7u32];
+    let p = pair.as_mut_ptr();
+    unsafe { core::arch::asm!("svc #2", inout("r0") p => _, options(nostack)) }
+    pair[1]
+}
+```
+
 ## Naked Thumb functions
 
 A function marked `#[unsafe(naked)]` can contain one call to
