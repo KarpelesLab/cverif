@@ -359,7 +359,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     // from i8 so that only its three discriminants are valid inputs.
     names.types.ordering = prog.distinct_copy(SCHAR);
     prog.rust_enums.insert(names.types.ordering, vec![u64::MAX, 0, 1]);
-    let mut functions = constant::Functions::collect(&krate.decls)?;
+    let mut functions = constant::Functions::collect(names, &krate.decls)?;
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();
     for d in &krate.decls {
@@ -516,8 +516,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             // A projection can unlock a type alias used as an impl
             // owner. Discover those items before allowing implicit
             // trait lookup to select a competing default.
-            let items = associated::collect(names, &krate.decls, &mut seen)?;
-            if !items.is_empty() {
+            let count = functions.len();
+            let items = associated::collect(names, &krate.decls, &mut seen, &mut functions)?;
+            if !items.is_empty() || count != functions.len() {
                 associated.extend(items);
                 continue;
             }

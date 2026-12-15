@@ -243,8 +243,12 @@ an import block stops at the first unsupported declaration.
 Integer and boolean constants can call non-generic free `const fn` items
 in the same crate or a resolved Cargo library. Re-exported functions
 use the original crate's helpers and constants, even if the caller has
-items with the same names. The verifier evaluates the typed source, including
-forward calls, local variables, assignment, `if`, `while`, `loop`, early
+items with the same names. Inherent functions without a receiver can
+use the concrete owner's associated constants and call other functions
+through `Self`. For example, `Buffer::<8>::width()` can use the value of
+`N` from `impl<const N: usize> Buffer<N>`.
+
+The verifier evaluates the typed source, including forward calls, local variables, assignment, `if`, `while`, `loop`, early
 returns and recursion. For example, a constant can use a loop to compute
 a divisor before any code runs on the target.
 

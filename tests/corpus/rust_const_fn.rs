@@ -89,3 +89,44 @@ pub extern "C" fn inline(x: u32) -> u32 {
     let offset = const { gcd(48, 18) };
     x.wrapping_add(value).wrapping_sub(offset)
 }
+
+#[repr(C)]
+pub struct Buffer<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> Buffer<N> {
+    const fn width() -> usize {
+        Self::adjust(N)
+    }
+    const fn adjust(n: usize) -> usize {
+        n + Self::EXTRA
+    }
+    const EXTRA: usize = 1;
+}
+
+type Small = Buffer<3>;
+const COUNT: usize = Small::width();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn owner_width() -> usize {
+    const LARGE: usize = Buffer::<8>::width();
+    COUNT + LARGE
+}
+
+mod model {
+    pub struct Packet;
+    impl Packet {
+        pub const fn words(n: usize) -> usize {
+            Self::bytes(n) / 4
+        }
+        const fn bytes(n: usize) -> usize {
+            n * 8
+        }
+        pub const SIZE: usize = Self::words(11);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn associated() -> usize {
+    const ROOT: usize = model::Packet::words(5);
+    ROOT + model::Packet::SIZE
+}

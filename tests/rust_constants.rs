@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 6, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 8, |image| {
         let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
@@ -211,4 +211,30 @@ fn alias_defaults_need_braces_around_compound_counts() {
         result(&source.replace("{ 16 >> 2 }", "3+1"), 4),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn const_calls_respect_inherent_owners_and_generic_bindings() {
+    let src = r#"
+        #[repr(C)] struct Packet<const N:usize>([u8;N]);
+        impl<const N:usize> Packet<N> {
+            const fn width()->usize { N + 1 }
+        }
+        type A=Packet<2>;
+        type B=Packet<6>;
+        const SIZE:usize = A::width() + <B>::width();
+        #[no_mangle] fn f()->usize { SIZE }
+    "#;
+    assert_eq!(result(src, 10), Status::Proved);
+    assert!(matches!(
+        result(&src.replace("<B>::", "<A>::"), 10),
+        Status::Mismatch(_)
+    ));
+    for change in [
+        src.replace("const fn", "fn"),
+        src.replace("const fn", "#[cfg(unknown)] const fn"),
+        src.replace("N + 1", "Self::width()"),
+    ] {
+        assert!(matches!(result(&change, 10), Status::Unsupported(_)));
+    }
 }

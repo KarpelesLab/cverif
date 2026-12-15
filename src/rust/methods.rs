@@ -303,7 +303,7 @@ pub(super) fn implementations<'d, 'a>(
     Some(result)
 }
 
-fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>, names: &Names) -> Result<()> {
+pub(super) fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>, names: &Names) -> Result<()> {
     if bindings.is_empty() {
         return Ok(());
     }

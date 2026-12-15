@@ -256,6 +256,7 @@ pub(super) fn collect<'a>(
     names: &mut Names,
     decls: &[Decl<'a>],
     seen: &mut HashSet<(usize, TypeId)>,
+    functions: &mut constant::Functions<'a>,
 ) -> Result<Vec<Pending<'a>>> {
     let traits = methods::traits(decls)?;
     let parents = methods::complete_traits(names, &traits);
@@ -311,6 +312,9 @@ pub(super) fn collect<'a>(
             }
             if !seen.insert((index, owner)) {
                 continue;
+            }
+            if interface.is_none() && !unresolved && d.export.unsupported.is_none() {
+                functions.inherent(names, d, owner, &bindings)?;
             }
             let mut overridden = HashSet::new();
             for (i, decl) in std::iter::once(d).chain(default).enumerate() {

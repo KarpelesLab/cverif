@@ -17,34 +17,101 @@ struct Body {
     core_paths: bool,
 }
 
-/// Register signatures before parsing bodies. A call can name a later
-/// function or recurse. Both passes may have to wait for an alias or item.
-pub(super) struct Functions<'d, 'a> {
-    signatures: Vec<(&'d Decl<'a>, String, Cursor<'a>)>,
-    bodies: Vec<(&'d Decl<'a>, String, Func)>,
+struct Source<'a> {
+    module: String,
+    owner: Option<TypeId>,
+    bindings: impls::Bindings<'a>,
+    path: String,
+    head: Cursor<'a>,
+    body: Cursor<'a>,
+    loc: Loc,
+    c_abi: bool,
 }
 
-impl<'d, 'a> Functions<'d, 'a> {
-    pub(super) fn collect(decls: &'d [Decl<'a>]) -> Result<Self> {
-        let mut signatures = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+impl Source<'_> {
+    fn scope<'p>(&self, names: &'p Names) -> Result<std::borrow::Cow<'p, Names>> {
+        if self.owner.is_none() {
+            return Ok(std::borrow::Cow::Borrowed(names));
+        }
+        let mut scoped = impls::bind(names, &self.module, &self.bindings)?;
+        scoped.current_impl = self.owner;
+        Ok(std::borrow::Cow::Owned(scoped))
+    }
+}
+
+/// Register signatures before parsing bodies. A call can name a later
+/// function or recurse. Both passes may have to wait for an alias or item.
+#[derive(Default)]
+pub(super) struct Functions<'a> {
+    seen: std::collections::HashSet<String>,
+    signatures: Vec<Source<'a>>,
+    bodies: Vec<(Source<'a>, Func)>,
+}
+
+impl<'a> Functions<'a> {
+    pub(super) fn collect(names: &Names, decls: &[Decl<'a>]) -> Result<Self> {
+        let mut functions = Self::default();
         for d in decls {
-            let mut head = d.head;
-            if !head.eat("const") || !head.eat("fn") {
+            functions.register(names, d)?;
+        }
+        Ok(functions)
+    }
+
+    fn register(&mut self, names: &Names, d: &Decl<'a>) -> Result<()> {
+        let mut head = d.head;
+        if !head.eat("const") {
+            return Ok(());
+        }
+        let c_abi = head.eat("extern");
+        if c_abi {
+            head.eat("\"C\"");
+        }
+        if !head.eat("fn") {
+            return Ok(());
+        }
+        let path = names.item_path(d.owner, None, &d.module, head.ident()?);
+        if !self.seen.insert(path.clone()) {
+            return Err(format!("ambiguous Rust const fn '{path}'"));
+        }
+        if head.peek() == "("
+            && let Some(body) = d.body
+            && d.export.unsupported.is_none()
+            && !d.export.skip_native
+        {
+            self.signatures.push(Source {
+                module: d.module.clone(),
+                owner: d.owner,
+                bindings: d.bindings.clone(),
+                path,
+                head,
+                body,
+                loc: d.loc,
+                c_abi,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn inherent(
+        &mut self,
+        names: &mut Names,
+        d: &Decl<'a>,
+        owner: TypeId,
+        bindings: &impls::Bindings<'a>,
+    ) -> Result<()> {
+        if !d.body.is_some_and(|body| body.t.iter().any(|t| t.text == "const")) {
+            return Ok(());
+        }
+        for (name, mut item) in methods::members(d, owner, None, &mut String::new())? {
+            if item.head.peek() != "const" {
                 continue;
             }
-            let path = modules::join(&d.module, head.ident()?);
-            if !seen.insert(path.clone()) {
-                return Err(format!("ambiguous Rust const fn '{path}'"));
-            }
-            if head.peek() == "(" && d.body.is_some() && d.export.unsupported.is_none() && !d.export.skip_native {
-                signatures.push((d, path, head));
-            }
+            let path = names.item_path(Some(owner), None, &d.module, name);
+            names.associated.method(path, None);
+            methods::specialize(&mut item, bindings, names)?;
+            self.register(names, &item)?;
         }
-        Ok(Self {
-            signatures,
-            bodies: Vec::new(),
-        })
+        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
@@ -52,29 +119,34 @@ impl<'d, 'a> Functions<'d, 'a> {
     }
 
     pub(super) fn resolve(&mut self, prog: &mut Program, names: &mut Names) {
-        self.signatures.retain(|(d, path, head)| {
-            let mut head = *head;
-            let mut f = declaration(path.as_str().into(), d.loc);
-            if signature(prog, &mut f, &mut head, false, names, &d.module).is_err()
+        for d in std::mem::take(&mut self.signatures) {
+            let mut head = d.head;
+            let mut f = declaration(d.path.as_str().into(), d.loc);
+            let Ok(scoped) = d.scope(names) else {
+                self.signatures.push(d);
+                continue;
+            };
+            if signature(prog, &mut f, &mut head, d.c_abi, &scoped, &d.module).is_err()
                 || !head.t.is_empty()
                 || f.ty.params.iter().any(|&t| !prog.is_integer(t))
                 || f.ty.ret != VOID && !prog.is_integer(f.ty.ret)
             {
-                return true;
+                self.signatures.push(d);
+                continue;
             }
             names.const_functions.insert(
-                path.clone(),
+                d.path.clone(),
                 Function {
                     ty: f.ty.clone(),
                     body: None,
                 },
             );
-            self.bodies.push((d, path.clone(), f));
-            false
-        });
-        self.bodies.retain(|(d, path, f)| {
-            let mut parser = parser(prog, names, &d.module, f.ty.ret, f.locals.clone());
-            let Ok(tree) = parser.block(d.body.unwrap(), true, 0) else {
+            self.bodies.push((d, f));
+        }
+        self.bodies.retain(|(d, f)| {
+            let Ok(scoped) = d.scope(names) else { return true };
+            let mut parser = parser(prog, &scoped, &d.module, f.ty.ret, f.locals.clone());
+            let Ok(tree) = parser.block(d.body, true, 0) else {
                 return true;
             };
             let body = Body {
@@ -83,7 +155,7 @@ impl<'d, 'a> Functions<'d, 'a> {
                 control: parser.control,
                 core_paths: parser.core_paths,
             };
-            names.const_functions.get_mut(path).unwrap().body = Some(Arc::new(body));
+            names.const_functions.get_mut(&d.path).unwrap().body = Some(Arc::new(body));
             false
         });
     }
