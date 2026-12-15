@@ -57,7 +57,8 @@ fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &s
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file).with_extension("o");
-    let src = std::fs::read_to_string(&source).unwrap();
+    // Mutations can match a complete line. Normalize CRLF as rustc does.
+    let src = std::fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
     let p = cverif::rust::parse_text(file, &src).unwrap();
     for level in ["2", "s"] {
         let output = Command::new("rustc")
