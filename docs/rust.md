@@ -51,6 +51,61 @@ when a directory also contains other crates or generated sources.
 Give the build's crate name with
 `--crate-name` when it differs from the file stem.
 
+## Checking a local future
+
+An async function constructs a future. To check the value it eventually
+produces, verify the wrapper that polls it. In this example the first
+poll must suspend. The second poll must see the updated capture and
+return the reversed word. Save the example as `once.rs`.
+
+```rust
+#![no_std]
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::{Context, Poll};
+
+async fn pause(x: u32) -> u32 {
+    let mut first = true;
+    poll_fn(move |_| {
+        if first {
+            first = false;
+            Poll::Pending
+        } else {
+            Poll::Ready(x.reverse_bits())
+        }
+    }).await
+}
+
+#[unsafe(no_mangle)]
+pub fn poll_twice(x: u32, cx: &mut Context<'_>) -> u32 {
+    let mut f = pin!(pause(x));
+    if f.as_mut().poll(cx).is_ready() {
+        return 0;
+    }
+    match f.poll(cx) {
+        Poll::Ready(word) => word,
+        Poll::Pending => 1,
+    }
+}
+```
+
+```sh
+rustc --edition=2024 --crate-type=lib --target thumbv7em-none-eabi \
+      -C opt-level=s --emit=obj once.rs -o once.o
+cverif once.o once.rs
+```
+
+Expect `PROVED` for `poll_twice`. To check the suspension behavior,
+change `first = false;` to `first = true;` and run cverif again on the
+same object. The second poll now stays pending. For `x = 0` the source
+returns 1 and the binary returns 0.
+
+The proof covers the wrapper and the code it executes. Rustc may also
+emit unused helpers or omit the separate constructor for `pause`. Check
+`-v` for unmatched symbols and the coverage of the whole object. A
+constructor retained as a separate entry point has a compiler-private
+return layout and remains unsupported.
+
 ## Cargo builds
 
 Capture the build messages for the firmware you are checking. For example,
