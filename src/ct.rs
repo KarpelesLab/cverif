@@ -3657,7 +3657,7 @@ impl Checker {
         regs: u64,
         facts: Option<Facts>,
     ) -> bool {
-        self.call_body_masks(ctx, at, callee, args, nparams, memory, public, places, regs, facts)
+        self.call_body_masks(ctx, at, callee, args, nparams, memory, public, places, regs, facts, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3673,6 +3673,7 @@ impl Checker {
         places: &BTreeSet<u32>,
         regs: u64,
         facts: Option<Facts>,
+        borrowed: &[bool],
     ) -> bool {
         let memory = memory || places.len() > PLACE_WORDS as usize;
         let places = if memory { BTreeSet::new() } else { places.clone() };
@@ -3695,7 +3696,8 @@ impl Checker {
                 });
                 continue;
             }
-            let pointee = !declared.contains(&i) && self.points_secret(ctx, v);
+            let pointee =
+                !declared.contains(&i) && (self.points_secret(ctx, v) || borrowed.get(i).copied().unwrap_or(false));
             let mask = if words || pointee {
                 public.get(i).copied().map(Into::into).unwrap_or(0)
             } else {
@@ -3708,7 +3710,15 @@ impl Checker {
                 public_high: (mask >> PUBLIC_WORDS) as u64,
             };
         }
-        self.last_pointees = need.marks.iter().map(|m| m.pointee).collect();
+        // The callee must treat a borrowed local as secret. On return,
+        // the caller still checks every store into that local, including
+        // writes to fields which were public at the call (#74).
+        self.last_pointees = need
+            .marks
+            .iter()
+            .enumerate()
+            .map(|(i, m)| m.pointee && !borrowed.get(i).copied().unwrap_or(false))
+            .collect();
         // (With secret objects, the callee may read them whatever it is given.)
         if need.is_empty() && self.spec.objects.is_empty() {
             return false;

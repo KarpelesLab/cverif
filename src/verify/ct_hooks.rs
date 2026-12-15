@@ -218,6 +218,72 @@ fn secret_words_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Eve
     ct.secret_words_in_memory(ctx, &writes, &contents)
 }
 
+/// When all the secrets left in memory are in private stack objects
+/// handed to this callee alone, check the callee with those pointers'
+/// contents secret. A nested call that receives none of them need not
+/// treat unrelated globals as secret (#74).
+///
+/// `match_call` has checked the binary arguments, the stack slots'
+/// contents and their separation. `CExec::escapes` leaves a local out
+/// of `exposed` only if it was never handed over and the call only
+/// borrows its address. Another route to the local (even bits of its
+/// address in another object or argument) would expose it. Require a
+/// single direct argument for each local, and fall back for any other
+/// possible source of secrets in memory.
+fn borrowed_secrets(
+    ctx: &mut Ctx,
+    job: &Job,
+    ct: &mut Checker,
+    m: &Machine,
+    ev: &Event,
+    fid: u32,
+    vals: &[T],
+) -> Option<Vec<bool>> {
+    let f = &job.prog.funcs[fid as usize];
+    if ev.escaped.is_empty()
+        || !ev.exposed.is_empty()
+        || !ev.writes.is_empty()
+        || !m.mem.world.is_empty()
+        || ct.secret_in_memory(ctx, &[], &[])
+        || !f.ty.proto
+        || f.ty.variadic
+        || f.nparams != ev.args.len()
+        || f.nparams != vals.len()
+        || f.ty.params.len() != vals.len()
+        || f.ty.params.iter().any(|&ty| !job.prog.is_ptr(ty))
+        || ev.name != *f.name
+        || !ev.arg_masks.is_empty()
+        || job.call_map.borrow().is_some()
+        || !ct.spec().public_params(&f.name).is_empty()
+    {
+        return None;
+    }
+    let borrowed = job.env.borrowed.get(fid as usize)?;
+    let mut marks = vec![false; vals.len()];
+    for obj in &ev.escaped {
+        if obj.dynamic.is_some() || obj.pre.iter().any(|p| p.2.is_none()) {
+            return None;
+        }
+        let i = ev.args.iter().position(|a| a.0 == obj.base)?;
+        let v = vals[i];
+        if !*borrowed.get(i)?
+            || unused_param(job.env, fid, i)
+            || ctx.tm.width(v) != 32
+            || ctx.tm.const_diff(v, job.regs[13]).is_none()
+            || ct.points_secret(ctx, v)
+            || ev
+                .args
+                .iter()
+                .enumerate()
+                .any(|(j, a)| j != i && ctx.address_bases(a.0).contains(&obj.base))
+        {
+            return None;
+        }
+        marks[i] = obj.pre.iter().filter_map(|p| p.2).any(|v| ct.mentions(ctx, v));
+    }
+    marks.contains(&true).then_some(marks)
+}
+
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
 /// unless the callee is constant time with respect to the parameters receiving secrets.
 /// `name` is the source's callee, `routine` the binary's (another entry point of the same
@@ -420,17 +486,21 @@ pub(super) fn ct_event(
             .get(name)
             .copied()
             .filter(|a| facts.public_slots.contains(a));
+        let borrowed = callee
+            .filter(|_| all)
+            .and_then(|fid| borrowed_secrets(ctx, job, ct, m, ev, fid, &vals));
         if !ct.call_body_masks(
             ctx,
             m.at,
             name,
             &vals,
             nparams,
-            all,
+            all && borrowed.is_none(),
             &public,
             &places,
             regs,
             Some(facts),
+            borrowed.as_deref().unwrap_or_default(),
         ) {
             return;
         }

@@ -3260,3 +3260,44 @@ fn indirect_call_separates_only_the_unverified_continuation() {
         }
     }
 }
+
+#[test]
+fn borrowed_stack_secrets() {
+    let src = root().join("tests/corpus/ct_borrowed_secret.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        for (caller, helper) in [
+            ("entry", "consume"),
+            ("leak_direct", "direct"),
+            ("leak_offset", "through_pointer"),
+            ("leak_overlap", "through_pointer"),
+            ("leak_integer", "through_integer"),
+            ("leak_holder", "through_holder"),
+            ("leak_saved", "through_saved"),
+            ("leak_global", "consume"),
+            ("leak_after_return", "write_other"),
+        ] {
+            let mut opts = options();
+            opts.ct.funcs.push((caller.into(), vec!["0".into()]));
+            let r = check_source(&obj, &src, "cortex-m4", &[], &[], opts);
+            for name in [caller, helper] {
+                let f = func(&r, name);
+                assert!(f.paths > 0, "{} {caller} {name} {:?}", cc.name, f.status);
+                if caller == "entry" || name == "write_other" {
+                    assert_eq!(f.status, Status::Proved, "{} {caller} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {caller} {name}", cc.name);
+                } else {
+                    assert!(
+                        matches!(f.status, Status::CtViolation(_)),
+                        "{} {caller} {name} {:?}",
+                        cc.name,
+                        f.status
+                    );
+                }
+            }
+        }
+    }
+}
