@@ -36,6 +36,20 @@ pub(super) fn join(module: &str, name: &str) -> String {
     }
 }
 
+// Import trees record their own bindings. In the remaining item headers
+// only an extern crate alias binds a name after `as`. A projection like
+// `<Word as core::ops::Add>::Output` uses the standard crate name.
+pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
+    let extern_crate = head.peek() == "extern" && head.t.get(1).is_some_and(|t| t.text == "crate");
+    head.t.windows(2).any(|pair| {
+        let keyword = pair[0].text;
+        (matches!(keyword, "mod" | "enum" | "trait" | "struct" | "union" | "type")
+            || extern_crate && keyword == "as"
+            || root == "core" && keyword == "crate")
+            && pair[1].text.trim_start_matches("r#") == root
+    })
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Value>,
@@ -286,12 +300,7 @@ impl Names {
         {
             self.std_shadowed |= self.dependencies.contains_key("core");
         } else {
-            self.std_shadowed |= head.t.windows(2).any(|pair| {
-                matches!(
-                    pair[0].text,
-                    "mod" | "as" | "enum" | "trait" | "struct" | "union" | "type"
-                ) && matches!(pair[1].text, "std" | "r#std")
-            });
+            self.std_shadowed |= shadows_root(head, "std");
         }
         if self.dependencies.is_empty() {
             return Ok(());

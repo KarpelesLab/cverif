@@ -41,7 +41,7 @@ impl Sub<Word> for Word {
 }
 
 #[unsafe(no_mangle)]
-pub fn combine(x: u32, y: u32) -> <Word as Sub>::Output {
+pub fn combine(x: u32, y: u32) -> <Word as core::ops::Sub>::Output {
     (Word(x) + Word(y) + 3) - Word(y)
 }
 

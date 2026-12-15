@@ -997,12 +997,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             return Err(format!("unsupported attribute on extern crate on line {}", loc.line));
         }
         krate.names.note_item(module, &visible, head, body)?;
-        krate.names.core_shadowed |= head.t.windows(2).any(|pair| {
-            matches!(
-                pair[0].text,
-                "mod" | "crate" | "as" | "enum" | "trait" | "struct" | "union" | "type"
-            ) && matches!(pair[1].text, "core" | "r#core")
-        });
+        krate.names.core_shadowed |= modules::shadows_root(head, "core");
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.

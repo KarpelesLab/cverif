@@ -86,6 +86,21 @@ fn operators_select_imported_standard_traits_and_concrete_input_types() {
 }
 
 #[test]
+fn qualified_output_types_do_not_declare_aliases_for_standard_crates() {
+    for root in ["core", "std"] {
+        let src = BASIC.replace("core::ops::Add", &format!("{root}::ops::Add")).replace(
+            "fn f(x: u32) -> u32",
+            &format!("fn f(x: u32) -> <W as {root}::ops::Add>::Output"),
+        );
+        assert_eq!(status(&src), Status::Proved, "{src}");
+        for alias in ["extern crate other as", "use other as"] {
+            let shadowed = format!("{alias} {root}; {src}");
+            assert!(matches!(status(&shadowed), Status::Unsupported(_)), "{shadowed}");
+        }
+    }
+}
+
+#[test]
 fn infix_operators_ignore_unrelated_methods_and_traits() {
     let inherent = "impl W { fn add(self, rhs: Self) -> u32 { self.0 ^ rhs.0 ^ 1 } }";
     let local = "trait Add { type Output; fn add(self, rhs: Self) -> Self::Output; }
