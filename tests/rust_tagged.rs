@@ -698,3 +698,37 @@ fn optional_pointer_and_referenced_bytes_are_separate_secrets() {
     let f = check(test, &code, "*x");
     assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
 }
+
+#[test]
+fn linked_option_method_checks_both_arms() {
+    let helper = "_RNvMNtCshGx1OQvg5xJ_4core6optionINtB2_6OptionmE9unwrap_orB4_";
+    let source = "#[no_mangle] fn f(x:Option<u32>,d:u32)->u32{x.unwrap_or(d)}";
+    let p = cverif::rust::parse_text("unwrap.rs", source).unwrap();
+    let check = |image: &Image| {
+        verify(&p, image, &Default::default())
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    let mut external = Image::from_raw(&[0xff, 0xe7], 0x1000, "00001000 T f\n").unwrap();
+    external.externals.insert(0x1002, helper.into());
+    assert!(matches!(check(&external), Status::Unsupported(_)));
+    for (fallback, correct) in [(0x4610, true), (0x4608, false)] {
+        // Tail call. Return r1 for Some and r2 for None. The changed
+        // helper incorrectly returns the unspecified r1 for None.
+        let bytes: Vec<_> = [0xe7ffu16, 0x2800, 0xd001, 0x4608, 0x4770, fallback, 0x4770]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let symbols = format!("00001000 T f\n00001002 T {helper}\n");
+        let linked = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+        let status = check(&linked);
+        if correct {
+            assert_eq!(status, Status::Proved);
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+        }
+    }
+}

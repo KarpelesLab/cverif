@@ -1100,7 +1100,10 @@ requirements.
   The target is little-endian. Checked and overflowing integer operations
   can produce local `Option` and tuple values. An `unwrap()` requires proof
   that the value is present. The argument to `unwrap_or` is evaluated even
-  when the value is present.
+  when the value is present. If rustc emits a separate core method
+  for `unwrap_or` or the `Try` and `FromResidual` operations behind
+  `?`, the verifier can follow its linked instructions for supported
+  `Option` and `Result` payloads.
 - Integers, including `i128` and `u128`, and both floating types
   support `to_le_bytes`, `to_be_bytes`, `to_ne_bytes` and the corresponding
   `from_*` functions. For example, `u32::from_be_bytes(*packet)` reads a

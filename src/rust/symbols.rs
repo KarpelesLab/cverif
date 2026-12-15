@@ -348,6 +348,63 @@ impl<'s> V0<'s> {
         {
             return None;
         }
+        self.end_of_core_helper()
+    }
+
+    // The owner and the Try residual can both refer back to the
+    // variant type. Decode those backreferences in the original path.
+    fn variant_helper(mut self) -> Option<()> {
+        let inherent = self.eat("NvM");
+        if !inherent && !self.eat("NvX") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        let (owner, result) = match self.namespace()?.as_str() {
+            "core::option" => ("core::option::Option", false),
+            "core::result" => ("core::result::Result", true),
+            _ => return None,
+        };
+        if !self.eat("I") || self.namespace()? != owner {
+            return None;
+        }
+        for _ in 0..=usize::from(result) {
+            if !self.eat("u") {
+                self.argument(true)?;
+            }
+        }
+        if !self.eat("E") {
+            return None;
+        }
+        if inherent {
+            match self.ident()? {
+                "unwrap_or" | "unwrap_or_default" | "copied" | "cloned" => (),
+                "is_none" | "is_some" if !result => (),
+                "is_err" | "is_ok" | "ok" | "err" if result => (),
+                _ => return None,
+            }
+        } else if self.eat("I") {
+            if self.namespace()? != "core::ops::try_trait::FromResidual"
+                || !self.eat("I")
+                || self.namespace()? != owner
+                || self.namespace()? != "core::convert::Infallible"
+            {
+                return None;
+            }
+            if result && !self.eat("u") {
+                self.argument(true)?;
+            }
+            if !self.eat("EE") || self.ident()? != "from_residual" {
+                return None;
+            }
+        } else if self.namespace()? != "core::ops::try_trait::Try" || self.ident()? != "branch" {
+            return None;
+        }
+        self.end_of_core_helper()
+    }
+
+    fn end_of_core_helper(mut self) -> Option<()> {
         if self.rest.starts_with('B') {
             return (self.namespace()? == "core" && self.rest.is_empty()).then_some(());
         }
@@ -517,7 +574,9 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
     matches!(
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
-    ) || symbol.starts_with("_RNvM") && V0::new(&symbol[2..]).nonzero_helper().is_some()
+    ) || symbol
+        .strip_prefix("_R")
+        .is_some_and(|s| V0::new(s).nonzero_helper().is_some() || V0::new(s).variant_helper().is_some())
 }
 
 /// A closure, async block or runtime helper can be emitted as a separate piece of
@@ -754,6 +813,29 @@ mod tests {
             format!("{name}.llvm"),
         ] {
             assert!(!follow_code(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn follow_only_complete_core_variant_methods() {
+        let unwrap = "_RNvMNtCshGx1OQvg5xJ_4core6optionINtB2_6OptionmE9unwrap_orB4_";
+        let branch = "_RNvXsJ_NtCshGx1OQvg5xJ_4core6optionINtB5_6OptionRtENtNtNtB7_3ops9try_trait3Try6branchB7_";
+        let residual = "_RNvXsK_NtCshGx1OQvg5xJ_4core6optionINtB5_6OptiontEINtNtNtB7_3ops9try_trait12FromResidualIBy_NtNtB7_7convert10InfallibleEE13from_residualB7_";
+        let result = unwrap.replace("6option", "6result").replace("6Optionm", "6Resultmu");
+        for name in [unwrap, branch, residual, &result] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        for name in [
+            unwrap.replace("B2_", "B4_"),
+            branch.replace("3Try", "3Map"),
+            branch.replace("6branch", "6broken"),
+            residual.replace("By_", "B7_"),
+            residual.replace("10Infallible", "5Error"),
+            result.replace("6Resultmu", "6Resultm"),
+        ] {
+            assert!(!runtime_helper(&name), "{name}");
         }
     }
 
