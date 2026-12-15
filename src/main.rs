@@ -213,6 +213,8 @@ OPTIONS:
     --cargo-crate <NAME>   Select this crate and its resolved library dependencies
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
+    --rust-src <LIBRARY>   Matching rust-src library directory (currently only the
+                           default core::ops::Drop::pin_drop method)
     --rust-layout <SPEC>   Borrowed struct layout for one standalone crate, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
@@ -591,6 +593,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
+            "--rust-src" => a.copts.rust.set_rust_src(std::path::Path::new(
+                &it.next().ok_or("--rust-src needs a library directory")?,
+            ))?,
             "--rust-layout" => a
                 .copts
                 .rust

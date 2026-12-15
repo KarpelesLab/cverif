@@ -42,6 +42,7 @@ mod order;
 mod pattern;
 mod pointer;
 pub mod project;
+mod standard;
 mod statics;
 mod stmt;
 mod string;
@@ -63,6 +64,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct Assumptions {
     pub unchecked: bool,
     pub panic_abort: bool,
+    pub pin_drop: bool,
     pub enum_values: bool,
     pub core_paths: bool,
     pub pair_abi: bool,
@@ -1157,6 +1159,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         id,
         Assumptions {
             panic_abort: false,
+            pin_drop: false,
             unchecked: false,
             core_paths: nonzero_values || nonzero_option,
             nonzero_values,
@@ -1250,6 +1253,7 @@ pub(crate) fn parse_unit(
 ) -> Result<()> {
     let (tokens, mut macros) = files::tokens(sources, opts, libraries)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
+    let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
         templates: generic::Templates::default(),
         name,
@@ -1309,6 +1313,9 @@ pub(crate) fn parse_unit(
         }
     }
     functions(prog, externs, &mut krate)?;
+    if let (Some(source), Some(core)) = (&opts.rust_src, &core) {
+        standard::install(prog, &mut krate, &source.drop_path, core)?;
+    }
     let mut functions = HashMap::new();
     for i in &krate.items {
         let path = krate

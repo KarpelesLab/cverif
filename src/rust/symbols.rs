@@ -168,13 +168,15 @@ impl<'s> V0<'s> {
         Some(format!("<{}>", args.join(",")))
     }
 
-    fn interface(&mut self, may_drop: bool) -> Option<String> {
+    fn interface(&mut self, drop_method: Option<&str>) -> Option<String> {
         // A Drop impl names core as a second crate. Parse its path in
         // isolation so a backreference to the owner cannot supply it,
         // and leave the original root for the instantiating crate.
-        if may_drop && self.rest.starts_with("NtNtNtC") {
+        if let Some(method) = drop_method
+            && self.rest.starts_with("NtNtNtC")
+        {
             let mut external = Self::new(self.rest);
-            if external.namespace()? != super::drops::TRAIT || ident(external.rest, true)?.0 != "drop" {
+            if external.namespace()? != super::drops::TRAIT || ident(external.rest, true)?.0 != method {
                 return None;
             }
             self.rest = external.rest;
@@ -215,7 +217,9 @@ impl<'s> V0<'s> {
             return None;
         }
         if implementation || default {
-            let interface = self.interface(implementation && !generic)?;
+            // X denotes the concrete impl, Y a default method from the trait.
+            let drop_method = (!generic).then_some(if implementation { "drop" } else { "pin_drop" });
+            let interface = self.interface(drop_method)?;
             let root = self.root.as_deref()?;
             let owner = name.strip_prefix(root)?.strip_prefix("::")?;
             name = format!("{root}::<{owner} as {interface}>");

@@ -1411,22 +1411,28 @@ fn assemble(
             ids.push(id);
         }
         let d = if let Some(src) = &pre.rust {
-            crate::rust::parse_unit(
-                &mut prog,
-                &mut externs,
-                &ids,
-                src,
-                opts.rust_options(path),
-                &mut libraries,
-            )
-            // A requested layout must resolve. Lenient mode cannot skip
-            // the crate and continue as if the option had not been given.
-            .map_err(|e| {
-                vec![(
-                    at.filter(|_| opts.rust.layouts.is_empty()),
-                    format!("{}: {e}", path.display()),
-                )]
-            })?;
+            // Cargo normally copies the build's rust-src selection into each
+            // target. Library callers can also configure it after loading Cargo.
+            let rust = opts.rust_options(path);
+            let configured;
+            let rust = if rust.rust_src.is_none() && opts.rust.rust_src.is_some() {
+                configured = crate::rust::Options {
+                    rust_src: opts.rust.rust_src.clone(),
+                    ..rust.clone()
+                };
+                &configured
+            } else {
+                rust
+            };
+            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, rust, &mut libraries)
+                // A requested layout must resolve. Lenient mode cannot skip
+                // the crate and continue as if the option had not been given.
+                .map_err(|e| {
+                    vec![(
+                        at.filter(|_| opts.rust.layouts.is_empty()),
+                        format!("{}: {e}", path.display()),
+                    )]
+                })?;
             parse::UnitDecls::default()
         } else {
             let toks = (pre.toks.iter().cloned())

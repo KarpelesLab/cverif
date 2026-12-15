@@ -259,6 +259,36 @@ the struct, passing or returning it by value and Cargo inputs remain
 unsupported by this option. Without a layout, borrowing a struct with
 unspecified field order stays unsupported.
 
+## Standard-library sources
+
+A binary can contain an instantiation of a default method whose body
+lives in the Rust standard library. Use `--rust-src` with the `library`
+directory of the **same toolchain that produced the image**. For
+example, with the matching toolchain active and its `rust-src` component
+installed, the following command also checks the default pinned destructor
+emitted for the guard above.
+
+```sh
+library="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
+cverif arrayvec.o src/lib.rs --crate-name arrayvec --rust-cfg arm.cfg \
+    --rust-layout 'arrayvec::arrayvec::WritebackGuard size=8 align=4 target@0 len@4' \
+    --rust-src "$library" --rust-panic-abort
+```
+
+The current reader handles only the empty default
+`core::ops::drop::Drop::pin_drop(self: Pin<&mut Self>)`. It follows
+plain module declarations from `core/src/lib.rs` through `ops/mod.rs`
+to `ops/drop.rs`. A toolchain without this method, a changed body or a
+conditional declaration is unsupported. Omit the option for those builds.
+
+The application must define an ordinary `Drop::drop` implementation
+with a known receiver layout. The verifier matches the exact Rust v0
+symbol for the trait default and checks the instructions against its
+source, including the absence of externally visible writes. The report
+records the assumptions that the supplied source matches the build and
+that the pinned reference passes as one pointer word. Without this input
+the default stays outside the source comparison.
+
 ## Checking panic paths
 
 By default cverif requires a proof that each runtime check succeeds.

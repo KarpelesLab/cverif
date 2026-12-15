@@ -11994,6 +11994,11 @@ fn verify_attempt(
             .assumes
             .push("Rust Option and Result word pairs use a 32-bit tag followed by the payload".into());
     }
+    if ctx.rust.pin_drop {
+        out.report
+            .assumes
+            .push("Rust core matches the supplied rust-src and Pin<&mut Self> uses one pointer word".into());
+    }
     if ctx.rust.core_paths {
         out.report.assumes.push(RUST_CORE_PATHS.into());
     }
