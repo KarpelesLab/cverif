@@ -310,6 +310,27 @@ fn generic_record_impl_supplies_supertrait_arguments() {
 }
 
 #[test]
+fn generic_caller_checks_the_actual_receiver_before_dispatch() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait Input<U> { fn get(&self)->U; }
+        trait Source<U>: Input<U> {}
+        impl Input<u32> for Value { fn get(&self)->u32 { self.0 } }
+        impl Source<u32> for Value {}
+        trait Custom { fn swap_bytes(self)->Self; }
+        impl Custom for u32 { fn swap_bytes(self)->Self { self } }
+        fn via<U:Custom, R:Source<U>>(x:&R,y:U)->U { x.get() }
+        #[no_mangle] pub extern "C" fn f(x:&Value,y:u32)->u32 { via(x,y) }
+    "#;
+    assert_eq!(check(src, &[0, 0x68, 0x70, 0x47]), Status::Proved);
+    let builtin = &[8, 0xba, 0x70, 0x47]; // rev r0, r1; bx lr
+    for bad in ["y.swap_bytes()", "let x=y; x.swap_bytes()", "let r=x; r.get()"] {
+        let changed = src.replace("x.get()", bad);
+        assert!(matches!(check(&changed, builtin), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
 fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -457,6 +478,10 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         #[unsafe(no_mangle)] pub fn typed_word(x:&Data)->usize { by_type(x) }
         #[unsafe(no_mangle)] pub fn typed_value(x:&Data)->u32 { by_value(x) }
         #[unsafe(no_mangle)] pub fn typed_parent(x:&Data)->usize { by_parent(x) }
+        #[inline(never)] fn choose<U,R:chain::Child<U>>(x:&R,d:U,flag:bool)->U {
+            if flag { x.base() } else { d }
+        }
+        #[unsafe(no_mangle)] pub fn typed_choice(x:&Data,d:usize,f:bool)->usize { choose(x,d,f) }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-associated");
     fs::create_dir_all(&dir).unwrap();
@@ -492,6 +517,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .replace("OFFSET:u32=7", "OFFSET:u32=17")
         .replace("wrapping_add(27)", "wrapping_add(28)")
         .replace("SHIFT:u32=19", "SHIFT:u32=20")
+        .replace("if flag { x.base() }", "if !flag { x.base() }")
         .replace("by_parent<T:chain::Child<usize>>", "by_parent<T:chain::Child<u32>>");
     for (source, expected) in [(src.to_owned(), 0), (changed, 1)] {
         fs::write(&path, source).unwrap();
@@ -539,6 +565,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "typed_word",
                 "typed_value",
                 "typed_parent",
+                "typed_choice",
                 "basic::<Data as Scale<usize>>::scale",
                 "basic::<Data as Scale<usize>>::base",
                 "basic::<Data as Scale<u32>>::base",
@@ -547,6 +574,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::by_type::<Data>",
                 "basic::by_value::<Data>",
                 "basic::by_parent::<Data>",
+                "basic::choose::<usize,Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(
@@ -569,6 +597,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Data as Scale<usize>>::scale",
                 "basic::by_value::<Data>",
                 "basic::by_parent::<Data>",
+                "basic::choose::<usize,Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(

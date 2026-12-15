@@ -562,7 +562,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   With `trait Source<T>: Get<T> {}`, a bound of `Source<usize>` selects
   `Get<usize>` even when the same record also implements `Get<u32>`.
   Each level can reorder or repeat parameters, as in
-  `trait Child<A, B>: Parent<B, A, B> {}`.
+  `trait Child<A, B>: Parent<B, A, B> {}`. A function like
+  `fn read<U, R: Source<U>>(x: &R) -> U { x.get() }` can call the
+  inherited method on the record when the caller supplies `U`.
   If two paths lead to the same ancestor, it contributes its items once.
   If different traits declare the same name, use a qualified call like
   `<T as Input>::read(x)`. Missing local impls, cycles, projections such

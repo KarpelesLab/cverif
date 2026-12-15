@@ -207,11 +207,17 @@ impl Template<'_> {
         // Primitive scalars have no inherent len or is_empty to select
         // instead of a trait method. Slice and array receivers still pass
         // the ordinary checks for competing traits in array_method.
-        let has_calls = self
-            .body
-            .t
-            .windows(3)
-            .any(|t| t[0].text == "." && t[2].text == "(" && !matches!(t[1].text, "len" | "is_empty"));
+        // In `fn read<U, R: Source<U>>(x: &R) -> U`, U can be
+        // primitive even though the call is on R. For a name declared
+        // by a local trait, method_path checks the receiver's bounds
+        // and check_builtin_method rejects any primitive fallback.
+        let has_record = args.iter().any(|arg| root.types.is_struct(arg.ty));
+        let has_calls = self.body.t.windows(3).any(|t| {
+            t[0].text == "."
+                && t[2].text == "("
+                && !matches!(t[1].text, "len" | "is_empty")
+                && !(has_record && root.builtin_shadows.contains(t[1].text))
+        });
         for (param, arg) in self.params.iter().zip(args) {
             if param.constant.is_some() {
                 continue;
