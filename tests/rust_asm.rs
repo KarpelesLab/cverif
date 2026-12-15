@@ -7,6 +7,7 @@ mod rust_source;
 #[test]
 fn real_thumb_templates() {
     rust_source::check_fixture("rust_asm", 12);
+    rust_source::check_fixture("rust_asm_memory", 8);
     rust_source::check_fixture("rust_naked", 6);
 }
 
@@ -48,6 +49,47 @@ fn check_operands_and_instruction_effects() {
 }
 
 #[test]
+fn memory_operands_preserve_address_width_and_effects() {
+    let load = r#"
+        #[no_mangle] unsafe fn f(p:*const u32) -> u32 {
+            let x: u32;
+            core::arch::asm!("ldr {0}, [{1}, #{2}]", lateout(reg) x, in(reg) p, const 4,
+                options(pure, readonly, nostack));
+            x
+        }
+    "#;
+    let ldr = &[0x40, 0x68, 0x70, 0x47]; // ldr r0, [r0, #4]; bx lr
+    assert_eq!(raw(load, ldr), Status::Proved);
+    for altered in [load.replace("const 4", "const 0"), load.replace("ldr ", "ldrb ")] {
+        let status = raw(&altered, ldr);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+    for altered in [
+        load.replace("readonly", "nomem"),
+        load.replace("*const u32", "&u32"),
+        load.replace("*const u32", "fn()"),
+        load.replace("in(reg) p", "in(reg) (0x40000000usize as *const u32)"),
+        load.replace("const 4", "const (4 as *const u32)"),
+    ] {
+        let status = raw(&altered, ldr);
+        assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+    }
+
+    let store = r#"
+        #[no_mangle] unsafe fn f(p:*mut u16, x:u32) {
+            core::arch::asm!("strh {0}, [{1}]", in(reg) x, in(reg) p, options(nostack));
+        }
+    "#;
+    let strh = &[0x01, 0x80, 0x70, 0x47]; // strh r1, [r0]; bx lr
+    assert_eq!(raw(store, strh), Status::Proved);
+    // A narrower store, a different destination, and an omitted store.
+    for code in [&[1, 0x70, 0x70, 0x47][..], &[0x41, 0x80, 0x70, 0x47], &[0x70, 0x47]] {
+        let status = raw(store, code);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+}
+
+#[test]
 fn reject_unavailable_or_clobbered_registers_and_unknown_constraints() {
     for body in [
         r#""rev {0}, r0", inout(reg) x"#,
@@ -63,7 +105,14 @@ fn reject_unavailable_or_clobbered_registers_and_unknown_constraints() {
         r#""nop", clobber_abi("C")"#,
         r#""", inout("r0") x => y"#,
         r#""nop", options(noreturn)"#,
-        r#""nop", options(readonly)"#,
+        r#""nop", options(readonly, nomem)"#,
+        r#""str {0}, [{1}]", in(reg) x, in(reg) y, options(readonly)"#,
+        r#""str {0}, [{1}]", in(reg) x, in(reg) y, options(nomem)"#,
+        r#""ldr {0}, [{1}]", out(reg) x, out(reg) y"#,
+        r#""ldr {0}, [{1}, r2]", out(reg) x, in(reg) y"#,
+        r#""ldr {0}, [{1}], #4", out(reg) x, inout(reg) y"#,
+        r#""ldr {0}, [sp]", out(reg) x"#,
+        r#""ldr {0}, [{1}]", "str {0}, [{1}]", lateout(reg) x, in(reg) y"#,
         r#""nop", options(pure, nomem)"#,
         r#""rev {0}, {0}", inout(sreg) x"#,
         r#""rev {name}, {name}", inout(reg) x"#,

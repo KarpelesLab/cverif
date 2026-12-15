@@ -7,7 +7,7 @@ use super::expr::expr;
 use super::*;
 use crate::thumb::{
     assembler::{self, Target},
-    decode::{self, Cond, DpOp, Op, Operand, Shift, SysOp},
+    decode::{self, Addr, Cond, DpOp, Op, Operand, Shift, SysOp},
 };
 
 #[derive(Default)]
@@ -24,6 +24,7 @@ struct Argument<'a> {
 #[derive(Default)]
 struct Options {
     nomem: bool,
+    readonly: bool,
     pure: bool,
     preserves_flags: bool,
     nostack: bool,
@@ -37,6 +38,7 @@ impl Options {
                 "raw" if naked => &mut self.raw,
                 other if naked => return Err(format!("unsupported naked_asm option '{other}'")),
                 "nomem" => &mut self.nomem,
+                "readonly" => &mut self.readonly,
                 "pure" => &mut self.pure,
                 "preserves_flags" => &mut self.preserves_flags,
                 "nostack" => &mut self.nostack,
@@ -67,7 +69,10 @@ impl<'a> Parser<'_, 'a> {
         if value.ty == expr::INFER && !infer::reads_local(&value) {
             value = self.resolve(value, INT)?;
         }
-        if !matches!(value.ty, UINT | INT) || self.effects(&value) {
+        let raw_pointer = matches!(self.prog.types.get(value.ty as usize),
+            Some(Type::Ptr(to)) if !matches!(self.prog.ty(*to), Type::Func(_)))
+            && !memory::is_ref(self.prog, value.ty);
+        if !(matches!(value.ty, UINT | INT) || raw_pointer) || self.effects(&value) {
             return Err("expected a side-effect-free Rust asm word operand".into());
         }
         Ok(value)
@@ -102,6 +107,9 @@ impl<'a> Parser<'_, 'a> {
         let kind = c.ident()?;
         if kind == "const" {
             let x = self.asm_input(c, depth)?;
+            if !matches!(x.ty, UINT | INT) {
+                return Err("expected an integer Rust asm immediate".into());
+            }
             let value = constant::fold(self.prog, &x).ok_or("non-constant Rust asm immediate")?;
             arg.immediate = Some(value as i64);
             return Ok(arg);
@@ -205,7 +213,10 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         c.done()?;
-        let asm = instantiate(&text, args, options, naked)?;
+        let (asm, memory_access) = instantiate(&text, args, options, naked)?;
+        // A memory operand can access bytes of any type, including part
+        // of the object behind a pointer used elsewhere in Rust.
+        self.prog.strict_aliasing_off |= memory_access;
         if naked {
             // Like top-level assembly, a naked function can name callees
             // that the direct-call graph cannot see. Include the resolved
@@ -225,7 +236,7 @@ fn place(value: Expr) -> Result<Expr> {
     Err("expected a named word local for Rust asm output".into())
 }
 
-fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) -> Result<Asm> {
+fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) -> Result<(Asm, bool)> {
     let mut fixed = 0u16;
     for r in args.iter().filter_map(|arg| arg.fixed) {
         if fixed & (1 << r) != 0 {
@@ -312,10 +323,13 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
             }
         }
         asm.template = format!(".syntax unified\n{body}");
-        return Ok(asm);
+        return Ok((asm, false));
     }
-    if opts.pure && (!opts.nomem || outputs == 0) {
-        return Err("expected pure Rust asm with nomem and an output".into());
+    if opts.readonly && opts.nomem {
+        return Err("conflicting Rust asm memory options".into());
+    }
+    if opts.pure && (!(opts.nomem || opts.readonly) || outputs == 0) {
+        return Err("expected pure Rust asm with nomem or readonly and an output".into());
     }
     if !opts.nomem {
         asm.clobbers.push("memory".into());
@@ -324,10 +338,10 @@ fn instantiate(text: &str, args: Vec<Argument<'_>>, opts: Options, naked: bool) 
         asm.clobbers.push("cc".into());
     }
     let body = format_template(text, &slots, &named, Some(fixed))?;
-    validate(&body, inputs, outputs, late, &opts)?;
+    let memory_access = validate(&body, inputs, outputs, late, &opts)?;
     // rustc's integrated assembler uses unified syntax even on Thumb-1.
     asm.template = format!(".syntax unified\n{body}");
-    Ok(asm)
+    Ok((asm, memory_access))
 }
 
 fn format_template(
@@ -387,11 +401,12 @@ fn format_template(
     Ok(out)
 }
 
-fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Options) -> Result<()> {
+// Return whether the template accesses ordinary memory.
+fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Options) -> Result<bool> {
     use crate::c::exec::asm::check_insn;
     if !text
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ",#_+-.".contains(c))
+        .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ",#_+-.[]".contains(c))
         || text.lines().any(|s| s.trim_start().starts_with('.'))
     {
         return Err("unsupported Rust asm template syntax".into());
@@ -410,6 +425,7 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
         return Err("Rust asm output on an empty template".into());
     }
     let mut live = available;
+    let mut memory_access = false;
     for &(addr, _, _) in &code.insns {
         let op = decode::decode(&code.bytes[addr as usize..], addr, false)
             .ok_or("truncated Rust asm")?
@@ -445,6 +461,23 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
             | Op::Rev16 { .. }
             | Op::Revsh { .. }
             | Op::Nop => assembler::regs_of(&op).ok_or("unknown Rust asm register effects")?,
+            // The shared executor runs these transfers on the same memory
+            // as surrounding Rust reads and writes. Refuse writeback where
+            // register overlap can change the meaning of the instruction.
+            Op::Load {
+                addr: Addr::Base { wback: false, .. },
+                ..
+            }
+            | Op::Store {
+                addr: Addr::Base { wback: false, .. },
+                ..
+            } => {
+                if opts.nomem || (opts.readonly && matches!(op, Op::Store { .. })) {
+                    return Err("Rust asm access conflicts with memory options".into());
+                }
+                memory_access = true;
+                assembler::regs_of(&op).ok_or("unknown Rust asm register effects")?
+            }
             Op::Sys(sys) if !opts.pure && sys.event_name().is_some() => match sys {
                 SysOp::Mrs { rd, .. } => (0, 1 << rd),
                 SysOp::Msr { rn, .. } => (1 << rn, 0),
@@ -467,5 +500,5 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
     if outputs & !available != 0 {
         return Err("unwritten Rust asm output".into());
     }
-    Ok(())
+    Ok(memory_access)
 }

@@ -269,17 +269,36 @@ fn reverse(x: u32) -> u32 {
 }
 ```
 
-Use side-effect-free 32-bit integer inputs and explicitly typed local
-outputs. Operands can use `in`, `out`, `inout`, `lateout` and `inlateout`.
+Use side-effect-free 32-bit integer or raw pointer inputs and explicitly
+typed local outputs. Operands can use `in`, `out`, `inout`, `lateout` and
+`inlateout`.
 Raw register names in instructions require an explicit register operand.
 A late output can share an input register, so a later instruction that
 still needs the original input can prevent verification.
 
-Supported templates contain straight-line integer instructions, hints and
-selected system instructions. The default includes a memory clobber.
-Options are limited to `nomem`, `nostack`, `pure` with `nomem`, and
-`preserves_flags`. Branches, labels, carry inputs, memory operands, stack
-access, `sym` and `clobber_abi` remain unsupported.
+Supported templates contain straight-line integer instructions, hints,
+selected system instructions and single-register loads and stores. An
+ordinary memory access can use a base register and an immediate or
+register offset, including a scaled index. These instructions share
+memory with the surrounding Rust code.
+
+```rust
+unsafe fn read_word(ptr: *const u32) -> u32 {
+    let x: u32;
+    unsafe {
+        core::arch::asm!("ldr {0}, [{1}]", lateout(reg) x, in(reg) ptr,
+            options(readonly, nostack, preserves_flags));
+    }
+    x
+}
+```
+
+The default includes a memory clobber. `readonly` permits loads and
+forbids stores. `nomem` forbids both. Use `pure` with either option
+and an output. The other supported options are `nostack` and
+`preserves_flags`. Address writeback, exclusive or peripheral accesses,
+stack access, branches, labels, carry inputs, `sym` and `clobber_abi`
+remain unsupported.
 
 ## Naked Thumb functions
 
