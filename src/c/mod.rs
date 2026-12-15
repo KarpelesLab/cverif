@@ -1390,6 +1390,7 @@ fn assemble(
     }
     let mut decls = Vec::with_capacity(pres.len());
     let mut prog = ast::Program::new();
+    prog.rust_char_empty = opts.rust.char_empty;
     prog.int_enums = opts.short_enums == Some(false);
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
     prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);

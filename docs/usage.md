@@ -23,7 +23,8 @@ Rust support targets Thumb code compiled by rustc. See
 [Checking Rust on ARM Thumb](rust.md) for the supported subset, including Cargo
 messages, `--cfg`, `--rust-cfg`, `--crate-name`, `--rust-overflow-checks`,
 [`--rust-panic-abort`](rust.md#checking-panic-paths),
-[`--rust-layout`](rust.md#borrowed-struct-layouts) and
+[`--rust-layout`](rust.md#borrowed-struct-layouts),
+[`--rust-char-empty`](rust.md#function-names-and-calling-conventions) and
 [`--rust-src`](rust.md#standard-library-sources).
 
 ## Inputs

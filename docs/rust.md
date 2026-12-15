@@ -834,13 +834,22 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   separate tag and value arguments.
   Validity checks apply only to the active field. For example, in
   `Result<char, u32>` the value `0xd800` is legal in `Err` even though
-  it cannot be a Rust `char`. Native `Option<char>`, `Poll<char>` and
-  `Result<char, ()>` remain unsupported because the encoding of the
-  empty variant varies between rustc versions.
+  it cannot be a Rust `char`.
   For `Option`, `Poll` and `Result` where every non-unit payload is a
   64-bit integer, the tag and value are separate 64-bit arguments.
   Results use a 16-byte buffer aligned to eight bytes. These native
   layouts are build assumptions and can vary between compilers.
+- For native `Option<char>`, `Poll<char>`, `Result<char, ()>` and
+  `Result<(), char>`, supply the build's empty word with
+  `--rust-char-empty 0x110000` or `--rust-char-empty 0xffffffff`.
+  These were observed with rustc 1.95 and 1.100 respectively on Thumb.
+  Confirm the value independently with the same compiler and target,
+  for example by emitting LLVM IR for a separate function that returns
+  `None::<char>`. Look for `ret i32 1114112` or `ret i32 -1`.
+  The choice applies to the whole build and appears in the verdict.
+  All other valid inputs must be Unicode scalar values. Without this
+  option these signatures stay unsupported. Local character conversions
+  such as `char::from_u32(n).unwrap_or('?')` need no layout setting.
 - Native `Option`, `Poll` and `Result` can hold `f32` or `f64`. When all
   non-unit payloads have the same floating-point type, the tag and
   payload are separate arguments. An `Option<f32>` result uses `r0` for

@@ -4,6 +4,22 @@ use super::expr::expr;
 use super::*;
 use crate::term::{T, Terms};
 
+impl Options {
+    /// Declare the build's encoding of a unit alternative beside a char.
+    /// This is a fact about the entire Rust build, including dependencies.
+    pub fn set_char_empty(&mut self, word: &str) -> Result<()> {
+        if self.char_empty.is_some() {
+            return Err("duplicate --rust-char-empty".into());
+        }
+        self.char_empty = Some(match word {
+            "0x110000" => 0x110000,
+            "0xffffffff" => u32::MAX,
+            _ => return Err("expected --rust-char-empty 0x110000 or 0xffffffff".into()),
+        });
+        Ok(())
+    }
+}
+
 pub(super) fn unicode_escape(digits: &str) -> Result<char> {
     if digits.starts_with('_') {
         return Err("leading underscore in Unicode escape".into());

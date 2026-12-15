@@ -175,6 +175,8 @@ fn niche_arms(prog: &Program, a: TypeId, b: TypeId) -> Option<(TypeId, u64)> {
     };
     if field == BOOL {
         Some((UCHAR, EMPTY_BOOL))
+    } else if field == RUST_CHAR {
+        prog.rust_char_empty.map(|word| (UINT, u64::from(word)))
     } else {
         nonzero::base(field).map(|raw| (raw, 0))
     }
@@ -187,6 +189,11 @@ pub(super) fn niche(prog: &Program, ty: TypeId) -> Option<(TypeId, u64)> {
         let &(a, b) = prog.rust_results.get(&ty)?;
         niche_arms(prog, a, b)
     }
+}
+
+pub(crate) fn char_empty(prog: &Program, ty: TypeId) -> Option<u64> {
+    let word = u64::from(prog.rust_char_empty?);
+    (niche(prog, ty) == Some((UINT, word))).then_some(word)
 }
 
 pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
@@ -221,8 +228,15 @@ pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
 
 pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &str) -> Result<TypeId> {
     let [a, b] = arms;
-    if let Some((raw, _)) = niche_arms(prog, a, b) {
-        return Ok(prog.distinct_copy(raw));
+    if let Some((raw, empty)) = niche_arms(prog, a, b) {
+        let ty = prog.distinct_copy(raw);
+        if arms.contains(&RUST_CHAR) {
+            // Also keys the proof cache on the build's chosen encoding.
+            prog.rust_layouts.insert(ty, format!(
+                "Rust variants with a char and an empty arm use a Unicode scalar value or {empty:#x} for the empty arm"
+            ));
+        }
+        return Ok(ty);
     }
     if explicit_tag_arms(prog, a, b) && !compatible(prog, a, b) {
         return explicit_tag_layout(prog, name, arms);
@@ -455,8 +469,7 @@ pub(super) fn signature_type(
         let inner = last_payload(&mut path, prog, names, module)?;
         if !numeric_scalar(inner)
             && !unit(prog, inner)
-            && inner != BOOL
-            && nonzero::base(inner).is_none()
+            && niche_arms(prog, inner, VOID).is_none()
             && !borrowed(prog, inner)
             && !raw_pointer(prog, inner)
         {
@@ -512,10 +525,9 @@ pub(super) fn signature_type(
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
         if !pair(prog, ty)
-            && !bool_niche(prog, ty)
+            && niche(prog, ty).is_none()
             && !native_tagged(prog, ty)
             && !tag_only(prog, ty)
-            && !nonzero::niche(prog, ty)
             && borrow_variant(prog, ty).is_none()
         {
             return Err("unsupported Rust Option calling convention".into());

@@ -217,6 +217,7 @@ OPTIONS:
                            default core::ops::Drop::pin_drop method)
     --rust-layout <SPEC>   Struct or async constructor layout for one standalone crate, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
+    --rust-char-empty <N>  Empty variant beside a Rust char (0x110000 or 0xffffffff)
     --rust-return <SPEC>   Local Rust symbol returning only a payload in r0, e.g.
                            'app::read=Some' (Ready, Some, Ok or Err, repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
@@ -602,6 +603,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .rust
                 .add_layout(&it.next().ok_or("--rust-layout needs a specification")?)?,
+            "--rust-char-empty" => a
+                .copts
+                .rust
+                .set_char_empty(&it.next().ok_or("--rust-char-empty needs a value")?)?,
             "--rust-return" => a
                 .copts
                 .rust

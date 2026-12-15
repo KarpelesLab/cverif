@@ -11244,6 +11244,12 @@ fn verify_attempt(
             words[0]
         };
         let v = ctx.tm.trunc(raw, w);
+        if let Some(empty) = crate::rust::tagged::char_empty(prog, ty) {
+            let scalar = crate::rust::character::valid(&mut ctx.tm, v);
+            let word = ctx.tm.konst(32, empty);
+            let absent = ctx.tm.eq(v, word);
+            pre.push(ctx.tm.or(scalar, absent));
+        }
         if crate::rust::tagged::bool_niche(prog, ty) {
             let max = ctx.tm.konst(8, crate::rust::tagged::EMPTY_BOOL);
             pre.push(ctx.tm.ule(v, max));

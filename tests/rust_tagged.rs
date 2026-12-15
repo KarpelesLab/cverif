@@ -775,3 +775,131 @@ fn raw_pointer_null_and_absent_are_distinct() {
     assert!(matches!(status(src, some_null), Status::Mismatch(_)));
     assert_eq!(status(src, absent), Status::Proved);
 }
+
+#[test]
+fn char_variants_use_only_the_declared_empty_word() {
+    let minus_one = [1, 0x20, 0x40, 0x42, 0x70, 0x47]; // movs r0,#1 ; rsbs r0,r0,#0 ; bx lr
+    let limit = [17, 0x20, 0, 4, 0x70, 0x47]; // movs r0,#17 ; lsls r0,r0,#16 ; bx lr
+    for (empty, yes, no) in [("0x110000", limit, minus_one), ("0xffffffff", minus_one, limit)] {
+        let mut opts = cverif::c::Options::default();
+        assert!(opts.rust.set_char_empty("0x10ffff").is_err());
+        assert!(opts.rust.set_char_empty("0xd800").is_err());
+        opts.rust.set_char_empty(empty).unwrap();
+        assert!(opts.rust.set_char_empty(empty).is_err());
+        let check = |signature: &str, code: &[u8]| {
+            let src = format!("use core::task::Poll; #[no_mangle] fn f{signature}");
+            let p = cverif::c::parse_text("tagged.rs", &src, &opts).unwrap();
+            let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+            verify(&p, &image, &Default::default()).funcs.remove(0)
+        };
+        for (ty, unit) in [
+            ("Option<char>", "None"),
+            ("Result<char,()>", "Err(())"),
+            ("Result<(),char>", "Ok(())"),
+            ("Poll<char>", "Poll::Pending"),
+        ] {
+            let sig = format!("()->{ty}{{{unit}}}");
+            let f = check(&sig, &yes);
+            assert_eq!(f.status, Status::Proved, "{sig} {f:?}");
+            assert!(f.assumes.iter().any(|s| s.contains(empty)), "{f:?}");
+            assert!(matches!(check(&sig, &no).status, Status::Mismatch(_)), "{sig}");
+            let id = format!("(x:{ty})->{ty}{{x}}");
+            assert_eq!(check(&id, &[0x70, 0x47]).status, Status::Proved);
+        }
+        // Surrogates never occur as live characters. Both a present NUL
+        // and the empty word must remain possible on entry.
+        let zero = &[0, 0x20, 0x70, 0x47];
+        let sig = "(x:Option<char>)->bool{match x {Some(c)=>c as u32 == 55296, None=>false}}";
+        assert_eq!(check(sig, zero).status, Status::Proved);
+        for changed in [sig.replace("55296", "0"), sig.replace("false", "true")] {
+            assert!(matches!(check(&changed, zero).status, Status::Mismatch(_)));
+        }
+        // An unrestricted u32 input to from_u32 can be a surrogate.
+        let sig = "(x:u32)->Option<char>{char::from_u32(x)}";
+        assert!(matches!(check(sig, &[0x70, 0x47]).status, Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn char_variant_input_domains_have_distinct_cache_entries() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-char-cache-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let mut opts = cverif::verify::Options::default();
+    opts.cache = Some(dir);
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let src = "#[no_mangle] fn f(x:Option<char>)->Option<char>{x}";
+    for word in ["0xffffffff", "0x110000"] {
+        let mut input = cverif::c::Options::default();
+        input.rust.set_char_empty(word).unwrap();
+        let p = cverif::c::parse_text("app.rs", src, &input).unwrap();
+        for cached in [false, true] {
+            let f = verify(&p, &image, &opts).funcs.remove(0);
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+            assert_eq!(f.cached, cached, "{f:?}");
+            assert!(f.assumes.iter().any(|s| s.contains(word)), "{f:?}");
+        }
+    }
+}
+
+#[test]
+fn rustc_character_variants_from_an_independent_layout_probe() {
+    use std::{path::Path, process::Command};
+    let target = "thumbv7em-none-eabi";
+    let libs = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libs.stdout).trim()).is_dir() {
+        return;
+    }
+    // Obtain the build fact from a separate crate compiled with the same
+    // toolchain. The object being verified never determines its own ABI.
+    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("empty_char_{}.rs", std::process::id()));
+    std::fs::write(
+        &probe,
+        "#![no_std]\n#[no_mangle] pub fn missing()->Option<char>{ None }",
+    )
+    .unwrap();
+    let out = Command::new("rustc")
+        .args([
+            "--target",
+            target,
+            "--crate-type=lib",
+            "--emit=llvm-ir",
+            "-O",
+            "-o",
+            "-",
+        ])
+        .arg(&probe)
+        .output()
+        .unwrap();
+    std::fs::remove_file(probe).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8(out.stdout).unwrap();
+    let word = match ir.lines().find_map(|line| line.trim().strip_prefix("ret i32 ")) {
+        Some("1114112") => "0x110000",
+        Some("-1") => "0xffffffff",
+        other => panic!("unknown Option<char> encoding {other:?}"),
+    };
+    let mut opts = cverif::c::Options::default();
+    opts.rust.set_char_empty(word).unwrap();
+    let changed = include_str!("corpus/rust_char_variants.rs")
+        .replace("from_u32(n)", "from_u32(n ^ 1)")
+        .replace("unwrap_or('A')", "unwrap_or('B')")
+        .replace("if b {", "if !b {")
+        .replace("x.err()", "None")
+        .replace("=> 41", "=> 42")
+        .replace("^ 32", "^ 33")
+        .replace("^ 7", "^ 8")
+        .replace("c != 'z'", "c == 'z'");
+    let p = cverif::c::parse_text("changed.rs", &changed, &opts).unwrap();
+    rust_source::check_fixture_configured("rust_char_variants", 10, &opts, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 10);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}

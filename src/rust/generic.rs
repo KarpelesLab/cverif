@@ -418,6 +418,7 @@ impl Actual<'_> {
             || tagged::tag_only(prog, ty)
             || tagged::native_tagged(prog, ty)
             || tagged::bool_niche(prog, ty)
+            || tagged::char_empty(prog, ty).is_some()
         {
             let mut payloads = spelling.and_then(|mut c| {
                 if prog.rust_polls.contains_key(&ty) {
