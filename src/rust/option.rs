@@ -18,6 +18,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && !tagged::unit(prog, inner)
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
+        && !tagged::raw_pointer(prog, inner)
         && memory::slice_elem(prog, inner).is_none()
         && !wide::is_wide(prog, inner)
         && !prog.rust_results.contains_key(&inner)

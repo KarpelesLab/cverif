@@ -98,7 +98,7 @@ fn scalar_payload(p: &Program, fields: &[Field]) -> Option<Field> {
     while let Some(&inner) = p.rust_transparent.get(&payload.ty) {
         payload.ty = inner;
     }
-    p.is_arith(payload.ty).then_some(payload)
+    (p.is_arith(payload.ty) || tagged::raw_pointer(p, payload.ty)).then_some(payload)
 }
 
 /// rustc can pass the payload independently of the tag if every

@@ -193,12 +193,20 @@ pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
     niche(prog, ty) == Some((UCHAR, EMPTY_BOOL))
 }
 
+// Unlike a reference or a function pointer, a raw data pointer can be
+// null. A variant containing one needs a separate discriminant.
+pub(super) fn raw_pointer(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Ptr(elem)) if !matches!(prog.ty(*elem), Type::Func(_)))
+        && !memory::is_ref(prog, ty)
+}
+
 fn explicit_tag_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
-    let data = |t| numeric_scalar(t) || matches!(t, BOOL | RUST_CHAR) || nonzero::base(t).is_some();
+    let scalar = |t| numeric_scalar(t) || raw_pointer(prog, t);
+    let data = |t| scalar(t) || matches!(t, BOOL | RUST_CHAR) || nonzero::base(t).is_some();
     // An empty arm can occupy an invalid bit pattern of a bool,
     // char or NonZero. Only explicit tags belong on this path.
     if unit(prog, a) || unit(prog, b) {
-        [a, b].iter().all(|&t| unit(prog, t) || numeric_scalar(t))
+        [a, b].iter().all(|&t| unit(prog, t) || scalar(t))
     } else {
         data(a) && data(b)
     }
@@ -299,14 +307,32 @@ pub(crate) fn thin_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
     borrow_variant(p, ty).filter(|&(inner, _)| memory::is_ref(p, inner))
 }
 
+/// The second word of these native variants is a single data pointer
+/// whenever it is live. A mixed Result has no unique pointee type.
+pub(crate) fn raw_variant(p: &Program, ty: TypeId) -> Option<TypeId> {
+    let t = if let Some(&t) = p.rust_options.get(&ty).or_else(|| p.rust_polls.get(&ty)) {
+        t
+    } else {
+        let &(ok, err) = p.rust_results.get(&ty)?;
+        if ok == err || unit(p, err) {
+            ok
+        } else if unit(p, ok) {
+            err
+        } else {
+            return None;
+        }
+    };
+    raw_pointer(p, t).then_some(t)
+}
+
 fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
     if c.peek() == "(" {
         c.group("(")?.done()?;
         Ok(VOID)
-    } else if c.peek() == "&" {
+    } else if matches!(c.peek(), "&" | "*") {
         let ty = c.ty(prog, names, module)?;
-        if !borrowed(prog, ty) {
-            return Err("unsupported Rust borrowed variant payload".into());
+        if !borrowed(prog, ty) && !raw_pointer(prog, ty) {
+            return Err("unsupported Rust pointer variant payload".into());
         }
         Ok(ty)
     } else {
@@ -432,6 +458,7 @@ pub(super) fn signature_type(
             && inner != BOOL
             && nonzero::base(inner).is_none()
             && !borrowed(prog, inner)
+            && !raw_pointer(prog, inner)
         {
             return Err("unsupported Rust Poll calling convention".into());
         }

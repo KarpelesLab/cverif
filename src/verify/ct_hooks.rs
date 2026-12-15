@@ -1194,7 +1194,9 @@ pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine,
     ct.return_written(ctx);
     let Some(v) = ret else { return };
     let ret_ty = crate::rust::unwrap_transparent(p, f.ty.ret);
-    let got = if !job.result_unused && crate::rust::native_slice_result(p, job.fid) {
+    let got = if !job.result_unused
+        && (crate::rust::native_slice_result(p, job.fid) || crate::rust::tagged::raw_variant(p, ret_ty).is_some())
+    {
         Some(ctx.tm.concat(m.regs[1], m.regs[0]))
     } else if !job.result_unused && crate::rust::tagged::thin_variant(p, ret_ty).is_some() {
         // The private tag and pointer have one observable ABI word.

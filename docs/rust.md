@@ -902,8 +902,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   expected storage and cannot refer to an expired local. The verifier
   assumes that incoming references are non-null when present and their
   one-past addresses do not wrap. For constant-time checks on a parameter
-  `x`, mark `x` for the pointer or `*x` for the referenced bytes. Raw
-  pointers inside `Option` can themselves be null and remain unsupported.
+  `x`, mark `x` for the pointer or `*x` for the referenced bytes.
+- Native Rust uses a separate tag for raw data pointers in `Option`,
+  `Poll` and `Result`. For example, `Option<*const u32>` returns its
+  tag in `r0` and its pointer in `r1`. A tag of one and a null pointer
+  means `Some(null)`. A tag of zero means `None` regardless of the second
+  word. Mixed results such as `Result<*mut u8, u8>` follow the mixed
+  payload rules above. For an argument `x` whose non-unit alternatives
+  have the same raw pointer type, the timing mark `x` covers both tag
+  and pointer. Use `*x` for the bytes behind the pointer.
 - Native Rust can pass or return a borrowed slice or string in an
   `Option`, a `Poll` or a `Result` whose other variant is unit. For example,
   `Option<&mut [u32]>`, `Result<&str, ()>` and `Result<(), &[u8]>` use

@@ -666,7 +666,7 @@ fn borrowed_variants_reject_invalid_references_and_unknown_layouts() {
         "#[no_mangle] fn f()->Option<&'static u32>{let n=8u32; Some(&n)}",
         "#[no_mangle] fn f(x:*const u32)->Option<&'static u32>{Some(unsafe{&*x})}",
         "#[no_mangle] fn f(x:Result<&u32,u32>)->Result<&u32,u32>{x}",
-        "#[no_mangle] fn f(x:Option<*const u32>)->Option<*const u32>{x}",
+        "#[no_mangle] extern \"C\" fn f(x:Option<*const u32>)->Option<*const u32>{x}",
         "#[no_mangle] extern \"C\" fn f(x:Option<&u32>)->Option<&u32>{x}",
     ] {
         let s = status(src, &[0x70, 0x47]);
@@ -684,11 +684,13 @@ fn optional_pointer_and_referenced_bytes_are_separate_secrets() {
         cverif::ct::validate(&p, &options.ct).unwrap();
         verify(&p, &image, &options).funcs.remove(0)
     };
-    let src = "#[no_mangle] fn f(x:Option<&u32>)->Option<&u32>{x}";
-    for (mark, public) in [("x", false), ("*x", true)] {
-        let f = check(src, &[0x70, 0x47], mark);
-        assert_eq!(f.status, Status::Proved, "{f:?}");
-        assert_eq!(f.constant_time.as_ref().unwrap().public_return, public, "{f:?}");
+    for ptr in ["&u32", "*const u32"] {
+        let src = format!("#[no_mangle] fn f(x:Option<{ptr}>)->Option<{ptr}>{{x}}");
+        for (mark, public) in [("x", false), ("*x", true)] {
+            let f = check(&src, &[0x70, 0x47], mark);
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+            assert_eq!(f.constant_time.as_ref().unwrap().public_return, public, "{f:?}");
+        }
     }
     // Return zero for None, otherwise branch on the loaded word.
     let test = "#[no_mangle] fn f(x:Option<&u32>)->u32{
@@ -697,6 +699,14 @@ fn optional_pointer_and_referenced_bytes_are_separate_secrets() {
     let code = [0, 0x28, 3, 0xd0, 0, 0x68, 0, 0x28, 0, 0xd0, 1, 0x20, 0x70, 0x47];
     let f = check(test, &code, "*x");
     assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+    // The explicit Option tag arrives in r0, with the raw pointer in r1.
+    // ldr r0,[r1] must see the secret behind the second word.
+    let raw = test.replace("fn f", "unsafe fn f").replace("&u32", "*const u32");
+    let code = [0, 0x28, 3, 0xd0, 8, 0x68, 0, 0x28, 0, 0xd0, 1, 0x20, 0x70, 0x47];
+    for mark in ["x", "*x"] {
+        let f = check(&raw, &code, mark);
+        assert!(matches!(f.status, Status::CtViolation(_)), "{mark} {f:?}");
+    }
 }
 
 #[test]
@@ -731,4 +741,37 @@ fn linked_option_method_checks_both_arms() {
             assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
         }
     }
+}
+
+#[test]
+fn rustc_raw_pointers_keep_their_tag() {
+    let edits = [
+        ("if live", "if !live"),
+        ("{ 3 }", "{ 11 }"),
+        ("x.unwrap_or(y)", "y"),
+        ("wrapping_add(2)", "wrapping_add(1)"),
+        ("n ^ 17", "n ^ 18"),
+        ("x.ok()", "None"),
+        ("Err(p) => Ok(p)", "Err(p) => Err(())"),
+        ("e ^ 19", "e ^ 20"),
+        ("^ 23", "^ 24"),
+        ("if x { Ok(p)", "if x { Ok(q)"),
+        ("if ready", "if !ready"),
+        ("Pending => 37", "Pending => 38"),
+        ("None => 53", "None => 54"),
+    ];
+    check_mutations("rust_raw_variants", include_str!("corpus/rust_raw_variants.rs"), &edits);
+}
+
+#[test]
+fn raw_pointer_null_and_absent_are_distinct() {
+    let src = "#[no_mangle] fn f()->Option<*const u32>{Some(0usize as *const u32)}";
+    // movs r0,#1 ; movs r1,#0 ; bx lr. Some(null) uses two words.
+    let some_null = &[1, 0x20, 0, 0x21, 0x70, 0x47];
+    let absent = &[0, 0x20, 7, 0x21, 0x70, 0x47];
+    assert_eq!(status(src, some_null), Status::Proved);
+    assert!(matches!(status(src, absent), Status::Mismatch(_)));
+    let src = "#[no_mangle] fn f()->Option<*const u32>{None}";
+    assert!(matches!(status(src, some_null), Status::Mismatch(_)));
+    assert_eq!(status(src, absent), Status::Proved);
 }

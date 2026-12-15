@@ -595,6 +595,7 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
                 && !prog.is_ptr(ty)
                 && crate::rust::slice_max_len(prog, ty).is_none()
                 && crate::rust::tagged::borrow_variant(prog, ty).is_none()
+                && crate::rust::tagged::raw_variant(prog, ty).is_none()
             {
                 return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
             }
@@ -1568,17 +1569,19 @@ impl Spec {
             let slice = crate::rust::slice_max_len(prog, ty).is_some()
                 || crate::rust::tagged::slice_variant(prog, ty).is_some();
             let thin = crate::rust::tagged::thin_variant(prog, ty);
+            let raw = crate::rust::tagged::raw_variant(prog, ty);
             let mut leaves: Vec<T> = Vec::new();
             let w = words.get(i).map_or(&[][..], |w| &w[..]);
             if prog.is_integer(ty) && w == [a] && ctx.tm.width(a) == 32 && matches!(ctx.tm.node(a), Node::Sym(_)) {
                 c.count_params.insert(a, i);
             }
-            if slice && (mark.pointee || mark.value) && w.len() != 2 {
-                c.unsupported = Some(format!("expected both words of Rust slice parameter {name}"));
+            if (slice || raw.is_some()) && (mark.pointee || mark.value) && w.len() != 2 {
+                c.unsupported = Some(format!("expected both words of Rust parameter {name}"));
             }
             for (j, &x) in w.iter().enumerate() {
                 let label = match w.len() {
                     1 => name.clone(),
+                    2 if raw.is_some() => format!("{name}.{}", ["tag", "data"][j]),
                     2 if slice => format!("{name}.{}", ["data", "len"][j]),
                     2 => format!("{name}.{}", ["lo", "hi"][j]),
                     _ => format!("{name}.word{j}"),
@@ -1614,6 +1617,13 @@ impl Spec {
                     c.entry_public.insert(l, mark.public_mask());
                 }
             }
+            // The value mark covers both words. For an explicit tag
+            // followed by a pointer, only word 1 addresses memory.
+            if raw.is_some()
+                && let Some(&data) = w.get(1)
+            {
+                leaves = sym_leaves(ctx, data);
+            }
             // The value of a slice includes the count, but only its
             // first word points to the elements marked by *parameter.
             if mark.pointee {
@@ -1626,10 +1636,14 @@ impl Spec {
                 }
             }
             // What is declared public behind a pointer parameter (see `Checker::public_at`).
-            let pointer_ty = thin.map_or(ty, |(inner, _)| inner);
+            let pointer_ty = thin.map_or(raw.unwrap_or(ty), |(inner, _)| inner);
             if prog.is_ptr(pointer_ty) {
-                if let &[word] = w
-                    && (thin.is_some() || word == a)
+                let word = match *w {
+                    [_, data] if raw.is_some() => Some(data),
+                    [data] if thin.is_some() || data == a => Some(data),
+                    _ => None,
+                };
+                if let Some(word) = word
                     && ctx.tm.width(word) == 32
                     && matches!(ctx.tm.node(word), Node::Sym(_))
                 {
