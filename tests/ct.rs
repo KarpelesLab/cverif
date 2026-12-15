@@ -2430,6 +2430,54 @@ fn path_fixed_values() {
 
 // ----- secrets left in memory at fixed places (`ct_places.c`, #114) ----------------------------
 
+/// A linked leaf has no timing contract. Its writes through r0 can still
+/// be bounded independently (#74). A changed offset can write the count.
+/// A changed base makes the entire footprint unknown.
+#[test]
+fn linked_leaf_writes() {
+    let src = root().join("tests/corpus/ct_leaf.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for (entry, flags) in [
+            ("entry", &[][..]),
+            ("entry", &["WRONG"]),
+            ("entry", &["OTHER"]),
+            ("entry", &["OUTSIDE"]),
+            ("local", &[]),
+            ("local", &["EARLIER"]),
+            ("local", &["OUTSIDE"]),
+        ] {
+            let obj = cc.try_compile_with(&src, "cortex-m33", "-Os", flags).unwrap();
+            let mut opts = options();
+            opts.ct.funcs.push((entry.into(), vec!["1".into()]));
+            opts.ct.funcs.push(("consume".into(), vec![]));
+            let r = check_source(&obj, &src, "cortex-m33", &[], flags, opts);
+            let direct = if entry == "entry" { "process" } else { entry };
+            let status = &func(&r, direct).status;
+            assert!(
+                matches!(status, Status::CtViolation(s) if s.contains("leaf may read secrets")),
+                "{} {flags:?} {direct}: {status:?}",
+                cc.name
+            );
+            assert!(matches!(func(&r, entry).status, Status::CtViolation(_)));
+            let f = func(&r, "consume");
+            if flags.is_empty() {
+                assert_eq!(f.status, Status::Proved, "{} {flags:?}", cc.name);
+                assert_eq!(claim(f), "proved", "{} {flags:?}", cc.name);
+            } else {
+                assert!(
+                    matches!(f.status, Status::CtViolation(_)),
+                    "{} {flags:?}: {:?}",
+                    cc.name,
+                    f.status
+                );
+            }
+        }
+    }
+}
+
 /// A fixed-address secret beside a public pointer and count must not make
 /// either value secret in a helper (#74). Another caller that stores a secret
 /// in the field itself must still be accounted for, even with both marked.

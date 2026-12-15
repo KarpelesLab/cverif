@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod ct_hooks;
 mod div64;
 mod euclid;
+mod leaf_writes;
 mod loops;
 mod poly;
 mod progress;
@@ -604,6 +605,8 @@ struct Job<'a> {
     /// Routines of the program the binary calls, by address: the caller-saved registers each
     /// provably leaves alone (`code_keeps`).
     asm_keeps: std::cell::RefCell<HashMap<u32, u16>>,
+    /// Linked leaves' possible writes through r0, by code address.
+    leaf_writes: std::cell::RefCell<HashMap<u32, Option<u32>>>,
     /// Recursive calls have the value the binary's code computes (see `CExec::machine_model`).
     self_model: bool,
     /// Constant-time obligations, for a function marked constant time.
@@ -7978,7 +7981,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     job.hypothetical.set(true);
                 }
                 if let Some(ct) = &job.ct {
-                    ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name, &entry);
+                    ct_event(ctx, job, &mut ct.borrow_mut(), &mut m, ev, k, &name, &entry, called);
                 }
                 if ev.keeps_world {
                     // (World memory as it was, on both sides.)
@@ -11127,6 +11130,7 @@ fn verify_attempt(
         rt_cands,
         rt_map: Default::default(),
         asm_keeps: Default::default(),
+        leaf_writes: Default::default(),
         self_model,
         ct,
         cut_miss: Default::default(),

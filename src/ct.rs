@@ -4499,9 +4499,10 @@ impl Checker {
     /// that way: the caller must then keep what memory held secret before the call (see
     /// [`Checker::keep_secret_stores`]), or take all of it as secret.
     ///
-    /// Soundness.  The routine writes nothing but the `len` bytes from `dest` on (see
-    /// [`mem_write`]; its code is checked to, `verify::library_routines`), and `len` is at most
-    /// the bound on this path: the place covers every byte it wrote, wherever `dest` points
+    /// Soundness.  The routine writes only within the `len` bytes from `dest` on.
+    /// The library contract (`verify::library_routines`) or a separate proof of the
+    /// leaf's stores (`verify::leaf_writes`) establishes this. The bound on `len`
+    /// on this path thus covers every byte it wrote, wherever `dest` points
     /// (a load not shown apart from it is secret, see [`Checker::keep_secret_stores`]).
     pub fn copied_to_len(
         &mut self,

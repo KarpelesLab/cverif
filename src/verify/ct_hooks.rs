@@ -232,6 +232,7 @@ pub(super) fn ct_event(
     k: usize,
     name: &str,
     routine: &str,
+    called: Option<u32>,
 ) {
     // (An assembly statement that may change memory, in a function checked with all of
     // memory secret but some words: it is not checked here, so memory after it is secret as
@@ -313,7 +314,8 @@ pub(super) fn ct_event(
     let body = spec.body(name);
     // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
     let mut pointees: Vec<bool> = Vec::new();
-    // A memory routine that stores secrets only into secret memory: its destination.
+    // Where a memory routine or linked leaf may leave new secrets,
+    // and an upper bound on the bytes from there when known.
     let mut secret_copy = None;
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
@@ -525,6 +527,18 @@ pub(super) fn ct_event(
             });
         } else if !passed && !memory {
             return;
+        } else if !is_ct
+            && !mem
+            && memory
+            && ct.violation.is_some()
+            && let Some(addr) = called
+            && matches!(locs.first(), Some(Some(ArgLoc::Reg(0))))
+            && vals.first() == Some(&m.regs[0])
+            && let Some(n) = leaf_writes::extent(ctx, job, ct, ev, addr, m.regs[0])
+        {
+            // The unchecked call remains a violation. Bound only the
+            // memory it can leave secret for later checks (#74).
+            secret_copy = Some((m.regs[0], Some(n)));
         }
         if is_ct {
             ct.callees.insert(routine.to_string());
@@ -578,7 +592,8 @@ pub(super) fn ct_event(
         // (Secrets in memory before the call stay where they were: memory after it is a new
         // snapshot, see `ct::Checker::keep_secret_stores`.)
         let memory = secret_in_memory(ctx, ct, m, ev);
-        if ct.copied_to_len(ctx, dest, len, &results, &havoc, ev.epoch + 1) && memory {
+        // A leaf writing into a local still starts a new world snapshot.
+        if (ct.copied_to_len(ctx, dest, len, &results, &havoc, ev.epoch + 1) || write.is_none()) && memory {
             let all = m.mem.world.iter().chain(&ev.writes);
             let havoc = all.clone().any(|w| w.havoc.is_some());
             let stores: Vec<(T, T)> = all.filter(|w| w.havoc.is_none()).map(|w| (w.addr, w.val)).collect();
