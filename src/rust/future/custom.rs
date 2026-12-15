@@ -222,7 +222,6 @@ impl<'a> Parser<'_, 'a> {
         local: Option<u32>,
     ) -> Result<Expr> {
         let loc = src.loc();
-        let method = &self.poll_methods.unwrap()[&owner];
         let value = if let Some(id) = local {
             src.next()?;
             read(loc, id, owner)
@@ -230,7 +229,21 @@ impl<'a> Parser<'_, 'a> {
             self.future_path(src).ok_or("unknown Rust future constructor")?;
             self.construct(loc, owner, src, depth + 1)?
         };
-        let receiver = self.slot("self", owner);
+        self.poll_receiver(owner, value, setup, depth)
+    }
+
+    // pin! owns the value. Pin::new borrows it, so in that case keep
+    // the pointer in the machine and update the caller's original fields.
+    pub(super) fn poll_receiver(
+        &mut self,
+        owner: TypeId,
+        value: Expr,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let loc = value.loc;
+        let method = &self.poll_methods.unwrap()[&owner];
+        let receiver = self.slot("self", value.ty);
         self.futures.receivers.insert(receiver);
         setup.push(init(receiver, value));
         let mut scope = vec![receiver];

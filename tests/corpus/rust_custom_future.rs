@@ -87,3 +87,44 @@ pub fn repoll(x: u32, cx: &mut Context<'_>) -> u32 {
         Poll::Pending => 2,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn reborrow(x: u32, cx: &mut Context<'_>) -> u32 {
+    let mut work = steps::Once { word: x, first: true };
+    if Pin::new(&mut work).poll(cx).is_ready() {
+        return 5;
+    }
+    let before = work.word;
+    work.word ^= 31;
+    match Future::poll(Pin::new(&mut work), cx) {
+        Poll::Ready(n) => n ^ before,
+        Poll::Pending => 4,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn borrowed(work: &mut steps::Once, cx: &mut Context<'_>) -> u32 {
+    let mut f = Pin::new(&mut *work);
+    let _ = f.as_mut().poll(cx);
+    let _ = f.poll(cx);
+    work.word ^= 17;
+    42
+}
+
+#[unsafe(no_mangle)]
+pub fn borrowed_callback(x: u32, cx: &mut Context<'_>) -> u32 {
+    let mut first = true;
+    let mut f = core::future::poll_fn(move |_| {
+        if first {
+            first = false;
+            Poll::Pending
+        } else {
+            Poll::Ready(x ^ 53)
+        }
+    });
+    let _ = Pin::new(&mut f).poll(cx);
+    match Pin::new(&mut f).poll(cx) {
+        Poll::Ready(n) => n,
+        Poll::Pending => 7,
+    }
+}

@@ -1314,8 +1314,10 @@ impl<'a> Parser<'_, 'a> {
                 if c.peek() == "(" && self.names.standard_item(&path) == Some("future::Future::poll") {
                     return self.future_poll(loc, c.group("(")?, depth);
                 }
-                if c.peek() == "!" && self.names.standard_item(&path) == Some("pin::pin") {
-                    c.next()?;
+                if matches!(
+                    (c.peek(), self.names.standard_item(&path)),
+                    ("!", Some("pin::pin")) | ("(", Some("pin::Pin::new"))
+                ) {
                     return self.poll_temporary(loc, c, depth);
                 }
                 if c.peek() == "!" && self.names.standard_item(&path) == Some("task::ready") {

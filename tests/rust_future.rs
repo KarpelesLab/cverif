@@ -367,6 +367,9 @@ fn rustc_custom_future() {
             ("STEP: u32 = 13", "STEP: u32 = 14"),
             ("a ^ b ^ 123", "a ^ b ^ 124"),
             ("wrapping_add(1)", "wrapping_add(2)"),
+            ("work.word ^= 31", "work.word ^= 30"),
+            ("work.word ^= 17", "work.word ^= 16"),
+            ("x ^ 53", "x ^ 51"),
         ],
     );
 }
@@ -467,5 +470,54 @@ fn native_poll_requires_an_exact_tag_and_only_compares_a_live_payload() {
     ] {
         let p = cverif::rust::parse_text("app.rs", src).unwrap();
         assert!(p.funcs[0].unsupported.is_some(), "{src}");
+    }
+}
+
+#[test]
+fn new_pins_reuse_state_and_require_a_mutable_future() {
+    let src = "let mut r=ready(x);
+        let p = core::pin::Pin::new(&mut r);
+        match p.poll(&mut cx) {Poll::Ready(y)=>y, _=>0}";
+    assert_eq!(executor(src), Status::Proved);
+    assert!(matches!(
+        executor(&src.replace("ready(x)", "ready(x ^ 1)")),
+        Status::Mismatch(_)
+    ));
+    for changed in [
+        src.replace("core::pin", "other::pin"),
+        src.replace("&mut r", "&r"),
+        src.replace("&mut r", "&mut x"),
+        src.replace("ready(x)", "async {x}"),
+        src.replace("let p =", "let _ = core::pin::Pin::new(&mut r).poll(&mut cx); let p ="),
+    ] {
+        assert!(matches!(executor(&changed), Status::Unsupported(_)), "{changed}");
+    }
+}
+
+#[test]
+fn borrowed_poll_writes_are_observable_even_with_a_constant_return() {
+    let src = r#"
+        use core::{future::Future, pin::Pin, task::{Context, Poll}};
+        #[repr(C)] struct Step(u32);
+        impl Future for Step {
+            type Output=u32;
+            fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                self.0 ^= 13;
+                Poll::Pending
+            }
+        }
+        #[no_mangle] pub fn f(s:&mut Step, cx:&mut Context<'_>) {
+            let _ = Pin::new(s).poll(cx);
+        }
+    "#;
+    // bx lr returns unit but omits the store, even on Pending.
+    assert!(matches!(check(src), Status::Mismatch(_)));
+    assert_eq!(check(&src.replace("^= 13", "^= 0")), Status::Proved);
+    for changed in [
+        src.replace("#[repr(C)]", ""),
+        src.replace("Pin::new(s)", "other::Pin::new(s)"),
+        src.replace("Pin::new(s)", "Pin::new(cx)"),
+    ] {
+        assert!(matches!(check(&changed), Status::Unsupported(_)), "{changed}");
     }
 }

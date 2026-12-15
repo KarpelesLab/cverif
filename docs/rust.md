@@ -1116,6 +1116,9 @@ requirements.
   context. A wrapper that takes `cx: &mut Context<'_>`
   can also call `pin!(future).poll(cx)`. Only the opaque pointer crosses
   that boundary. Polling runs the body and returns a local `Poll`.
+  For a local `ready`, `pending` or `poll_fn` future,
+  `Pin::new(&mut future)` borrows its existing state. Borrowing it again
+  resumes that same state. Async blocks and async functions need `pin!`.
   Awaiting another such function, block, `ready`, `pending`, or
   `poll_fn(|_| …)` can suspend the outer computation. The next poll
   resumes at that await point and preserves the callback's state.
@@ -1130,6 +1133,9 @@ requirements.
 - A local struct can implement `core::future::Future` with a concrete
   `type Output` and a method returning `Poll<Self::Output>`. Pin a direct
   constructor or an existing local, or consume one with `.await`.
+  With a known layout, `Pin::new(&mut work)` borrows a local and
+  `Pin::new(work)` takes an existing mutable reference. The caller sees
+  writes through either pin, including on a poll returning `Pending`.
   The verifier executes the method in the scope of its implementation.
   Each poll starts the method again with the same pinned fields, including
   after `Ready` if the caller polls again. The body can access `self.field`
