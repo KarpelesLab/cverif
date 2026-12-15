@@ -69,6 +69,7 @@ pub(super) struct Names {
     // can itself name an alias, or refer to a dependency's extern name.
     aliases: HashMap<String, Alias>,
     globs: globs::Globs,
+    macro_bindings: globs::MacroMembers,
     dependencies: HashMap<String, Option<Arc<Library>>>,
     local_names: HashSet<String>,
 }
@@ -646,7 +647,7 @@ impl Names {
         self.core_shadowed |= local == "core";
         self.std_shadowed |= local == "std";
         let key = join(module, local);
-        self.globs.declare(module, local, visible);
+        self.globs.named.insert(key.clone(), visible.clone());
         // Check invalid super paths even if the import is never used.
         absolute(module, &path)?;
         let alias = Alias {

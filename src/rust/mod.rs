@@ -1330,7 +1330,9 @@ pub(crate) fn parse_unit(
             krate.name
         ));
     }
-    let exports = krate.names.finish_imports()?;
+    let exports = krate
+        .names
+        .finish_imports(&macro_calls.exported, &macro_calls.private)?;
     macro_calls.validate(&krate.names)?;
     krate.names.reexport_macros(&exports, &mut macros)?;
     if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {

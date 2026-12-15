@@ -52,6 +52,9 @@ pub(super) struct Globs {
     // module -> declared name -> visibility. Keep unsupported declarations
     // too since they still take precedence over an imported item.
     members: BTreeMap<String, BTreeMap<String, Visibility>>,
+    // Delay named imports until the macro namespace has been collected.
+    // A macro-only import must not displace an ordinary item or vice versa.
+    pub(super) named: BTreeMap<String, Visibility>,
     pub(super) pending: Vec<(String, String, Visibility)>,
     traits: HashSet<String>,
     enums: HashSet<String>,
@@ -161,8 +164,14 @@ pub(in crate::rust) struct Exports {
     traits: HashSet<String>,
 }
 
+mod macros;
+use macros::MacroBinding;
+pub(super) use macros::MacroMembers;
+
+type ExportedMembers = (BTreeMap<String, Visibility>, BTreeMap<String, MacroBinding>);
+
 impl Names {
-    fn dependency_glob(&self, path: &str) -> Result<BTreeMap<String, Visibility>> {
+    fn dependency_glob(&self, path: &str) -> Result<ExportedMembers> {
         let (name, rest) = path.split_once("::").unwrap_or((path, ""));
         let mut lib = self
             .dependencies
@@ -213,7 +222,14 @@ impl Names {
             }
             members.insert(item.clone(), Visibility::Public);
         }
-        Ok(members)
+        let mut macros = BTreeMap::new();
+        for (item, body) in &lib.macros {
+            let (parent, name) = item.rsplit_once("::").unwrap_or(("", item));
+            if parent == module {
+                macros.insert(name.to_owned(), MacroBinding::external(lib, item, body));
+            }
+        }
+        Ok((members, macros))
     }
 
     fn same_glob_target(&self, left: &str, right: &str) -> Result<bool> {
@@ -229,72 +245,36 @@ impl Names {
         }
     }
 
-    /// Public aliases in a dependency can forward macro definitions
-    /// through an intermediate crate, including a compatibility version.
-    pub(in crate::rust) fn reexport_macros(
-        &self,
-        exports: &Exports,
-        macros: &mut crate::rust::macros::Exports,
-    ) -> Result<()> {
-        'modules: for (module, items) in &exports.modules {
-            // A pub use inside a private module is callable externally
-            // only through a public re-export elsewhere.
-            let mut path = module.as_str();
-            while !path.is_empty() {
-                let (parent, name) = path.rsplit_once("::").unwrap_or(("", path));
-                if !exports.modules.get(parent).is_some_and(|m| m.contains(name)) {
-                    continue 'modules;
-                }
-                path = parent;
-            }
-            for item in items {
-                let name = join(module, item);
-                if !self.is_imported(&name) {
-                    continue;
-                }
-                let Ok(path) = self.resolve("", &join("crate", &name)) else {
-                    continue;
-                };
-                let body = match self.dependency_item(&path) {
-                    Ok(Some((lib, item))) => lib.macros.get(&item),
-                    Ok(None) => macros.get(&path),
-                    Err(_) => continue,
-                };
-                if let Some(body) = body.cloned()
-                    && macros.insert(name.clone(), body).is_some()
-                {
-                    return Err(format!("ambiguous Rust macro re-export '{name}'"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::rust) fn finish_imports(&mut self) -> Result<Exports> {
-        let Globs {
-            mut members,
-            pending,
-            traits,
-            enums,
-            opaque,
-        } = std::mem::take(&mut self.globs);
+    pub(in crate::rust) fn finish_imports(
+        &mut self,
+        exported: &HashSet<String>,
+        private: &HashSet<String>,
+    ) -> Result<Exports> {
+        let mut globs = std::mem::take(&mut self.globs);
+        let mut deferred = self.classify_imports(&mut globs, exported, private)?;
         let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
-        for (module, path, visible) in pending {
+        for module in deferred.keys() {
+            imports.entry(module.clone()).or_default();
+        }
+        for (module, path, visible) in std::mem::take(&mut globs.pending) {
             // Even a single segment can designate a crate in a use path.
             let mut source = self.qualify(&module, &path, Some("*"))?;
             if !source.starts_with('@') {
                 source = self.resolve(&module, &path)?;
             }
             if let Some(dependency) = source.strip_prefix('@') {
-                if !members.contains_key(&source) {
-                    members.insert(source.clone(), self.dependency_glob(dependency)?);
+                if !globs.members.contains_key(&source) {
+                    let (items, macros) = self.dependency_glob(dependency)?;
+                    self.macro_bindings.insert(source.clone(), macros);
+                    globs.members.insert(source.clone(), items);
                 }
                 imports.entry(module).or_default().push((source, visible));
                 continue;
             }
             let mut parent = String::new();
             for name in source.split("::").filter(|s| !s.is_empty()) {
-                if !members
+                if !globs
+                    .members
                     .get(&parent)
                     .and_then(|m| m.get(name))
                     .is_some_and(|scope| scope.contains(&module))
@@ -303,8 +283,8 @@ impl Names {
                 }
                 parent = join(&parent, name);
             }
-            if opaque.contains(&source)
-                || !source.is_empty() && !self.modules.contains(&source) && !enums.contains(&source)
+            if globs.opaque.contains(&source)
+                || !source.is_empty() && !self.modules.contains(&source) && !globs.enums.contains(&source)
             {
                 return Err(format!("unresolved Rust glob import '{path}::*'"));
             }
@@ -315,17 +295,34 @@ impl Names {
         while !imports.is_empty() {
             let ready = imports
                 .iter()
-                .filter(|(_, sources)| sources.iter().all(|(src, _)| !imports.contains_key(src)))
+                .filter(|(module, sources)| {
+                    sources.iter().all(|(src, _)| !imports.contains_key(src))
+                        && deferred
+                            .get(*module)
+                            .into_iter()
+                            .flatten()
+                            .all(|d| d.source == module.as_str() || !imports.contains_key(&d.source))
+                })
                 .map(|(module, _)| module.clone())
                 .collect::<Vec<_>>();
             if ready.is_empty() {
                 return Err("cyclic Rust glob imports".into());
             }
             for module in ready {
+                let sources = imports.remove(&module).unwrap();
+                let aliases = deferred.remove(&module).unwrap_or_default();
+                for alias in aliases.iter().filter(|a| a.source != module) {
+                    self.import_deferred(alias, &mut globs, &sources)?;
+                }
+                self.import_macros(&module, &sources)?;
+                for alias in aliases.iter().filter(|a| a.source == module) {
+                    self.import_deferred(alias, &mut globs, &sources)?;
+                }
                 let mut selected = BTreeMap::<String, (String, Visibility)>::new();
-                for (source, visible) in imports.remove(&module).unwrap() {
-                    for (name, scope) in members.get(&source).into_iter().flatten() {
-                        if !scope.contains(&module) || members.get(&module).is_some_and(|m| m.contains_key(name)) {
+                for (source, visible) in sources {
+                    for (name, scope) in globs.members.get(&source).into_iter().flatten() {
+                        if !scope.contains(&module) || globs.members.get(&module).is_some_and(|m| m.contains_key(name))
+                        {
                             continue;
                         }
                         if primitive_name(name) {
@@ -363,7 +360,7 @@ impl Names {
                         path,
                     };
                     self.aliases.insert(join(&module, &name), alias);
-                    members.entry(module.clone()).or_default().insert(name, scope);
+                    globs.members.entry(module.clone()).or_default().insert(name, scope);
                 }
             }
         }
@@ -377,11 +374,12 @@ impl Names {
         }
         let mut exports = Exports {
             modules: BTreeMap::new(),
-            traits,
+            traits: globs.traits,
         };
         for module in self.modules.iter().map(String::as_str).chain([""]) {
-            if !opaque.contains(module) {
-                let names = members
+            if !globs.opaque.contains(module) {
+                let names = globs
+                    .members
                     .remove(module)
                     .unwrap_or_default()
                     .into_iter()

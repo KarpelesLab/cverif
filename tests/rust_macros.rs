@@ -246,6 +246,116 @@ fn private_imports_bind_the_definition_at_the_use() {
 }
 
 #[test]
+fn macro_globs_resolve_separately_from_ordinary_items() {
+    let src = r#"
+        mod defs {
+            macro_rules! pick { () => { 3u32 } }
+            pub(crate) use pick;
+        }
+        mod values { pub fn pick() -> u32 { 7 } }
+        mod bridge { pub(crate) use crate::defs::*; }
+        #[no_mangle] pub fn f()->u32 { pick!() + pick() }
+        IMPORTS
+    "#;
+    let code = &[10, 0x20, 0x70, 0x47];
+    for imports in [
+        "use defs::*; use values::*;",
+        "use defs::pick; use values::*;",
+        "use defs::*; use values::pick;",
+        "use bridge::*; use values::*;",
+        "use bridge::pick; use values::*;",
+        "mod chain { pub(crate) use crate::bridge::pick; } use chain::*; use values::*;",
+        "mod chain { pub(crate) use crate::bridge::*; pub(crate) use pick as again; } use chain::again as pick; use values::*;",
+        "use crate::{bridge::*, defs::*, values::*};",
+        "use defs::*; fn pick()->u32 {7}",
+    ] {
+        let source = src.replace("IMPORTS", imports);
+        assert_eq!(status(&source, code), Status::Proved, "{imports}");
+        let changed = source.replace("3u32", "4u32");
+        assert!(matches!(status(&changed, code), Status::Mismatch(_)), "{imports}");
+    }
+    let private = src.replace(
+        "IMPORTS",
+        "mod chain { use crate::bridge::*; pub(crate) use pick as again; } use chain::again as pick; use values::*;",
+    );
+    assert!(cverif::rust::parse_text("app.rs", &private).is_err());
+    let direct = src.replace("IMPORTS", "use defs::*; use values::*;");
+    for hidden in [
+        direct.replace("pub(crate) use pick", "pub(self) use pick"),
+        direct.replace("use defs::*;", "mod child { use crate::defs::*; }"),
+        direct.replace("pub(crate) use pick;", ""),
+    ] {
+        assert!(matches!(status(&hidden, code), Status::Unsupported(_)), "{hidden}");
+    }
+}
+
+#[test]
+fn macro_globs_obey_visibility_precedence_and_definition_identity() {
+    let src = r#"
+        mod one { macro_rules! m { () => { 3u32 } } pub(crate) use m; }
+        mod two { macro_rules! m { () => { 7u32 } } pub(crate) use m; }
+        mod calls {
+            use crate::one::*;
+            IMPORTS
+            #[no_mangle] pub fn f() -> u32 { m!() }
+        }
+    "#;
+    let code = &[7, 0x20, 0x70, 0x47];
+    for imports in [
+        "use crate::two::m;",
+        "mod bridge { pub(crate) use crate::two::*; } use bridge::m;",
+        "use crate::two::*; use crate::two::m;",
+        "macro_rules! m { () => { 7u32 } }",
+    ] {
+        assert_eq!(
+            status(&src.replace("IMPORTS", imports), code),
+            Status::Proved,
+            "{imports}"
+        );
+    }
+    for imports in [
+        "use crate::two::*;",
+        "macro_rules! change { () => { use crate::two::m; } } change!();",
+    ] {
+        let changed = src.replace("IMPORTS", imports);
+        assert!(cverif::rust::parse_text("app.rs", &changed).is_err(), "{changed}");
+    }
+    let root = r#"
+        mod calls { use crate::*; #[no_mangle] fn f()->u32 { root!() } }
+        mod private { #[macro_export] macro_rules! root { () => { 7u32 } } }
+    "#;
+    assert_eq!(status(root, code), Status::Proved);
+    let custom = r#"
+        mod flags {
+            macro_rules! answer { ($v:expr, _) => { false } }
+            pub(crate) use answer as matches;
+        }
+        use flags::*;
+        #[no_mangle] fn f() -> u32 { core::matches!(1u32, _) as u32 + matches!(1u32, _) as u32 }
+    "#;
+    let one = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(status(custom, one), Status::Proved);
+    let generated = custom.replace(
+        "use flags::*;",
+        "macro_rules! import {() => {use flags::*;}} import!();",
+    );
+    assert!(matches!(status(&generated, one), Status::Unsupported(_)));
+    let restricted = r#"
+        mod outer {
+            pub mod inner { macro_rules! test { () => { 7u32 } } pub(super) use test; }
+            pub mod facade { pub(crate) use super::inner::*; }
+        }
+        use outer::facade::*;
+        #[no_mangle] pub fn f()->u32 { test!() }
+    "#;
+    assert!(matches!(status(restricted, code), Status::Unsupported(_)));
+    assert_eq!(
+        status(&restricted.replace("pub(super)", "pub(crate)"), code),
+        Status::Proved
+    );
+}
+
+#[test]
 fn recursive_item_macros_preserve_opaque_meta_captures() {
     let src = r#"
         #[macro_export] macro_rules! select {
@@ -479,6 +589,11 @@ fn rustc_item_and_expression_macros() {
         macro_rules! descend { () => { mod leaf; } }
         macro_rules! adjust { ($x:expr) => { $x.wrapping_add(14) } }
         mod before;
+        mod glob_calls {
+            use crate::before::*;
+            fn offset(x:u32)->u32 { x.wrapping_add(13) }
+            local_factory!(from_glob);
+        }
         mod aliases {
             use crate::before::{offset as delta, emit_private};
             emit_private!(from_private);
@@ -529,6 +644,12 @@ fn rustc_item_and_expression_macros() {
             }
         }
         pub(super) use emit_private;
+        macro_rules! local_factory {
+            ($name:ident) => {
+                #[unsafe(no_mangle)] pub fn $name(x:u32)->u32 { offset(offset!(x)) }
+            }
+        }
+        pub(super) use local_factory;
         #[macro_export] macro_rules! shift { ($x:expr) => { $x.wrapping_add(23) } }
         #[macro_export] macro_rules! emit_from_file {
             ($name:ident) => {
@@ -618,6 +739,7 @@ fn rustc_item_and_expression_macros() {
         "from_before",
         "from_alias",
         "from_private",
+        "from_glob",
         "from_after",
         "from_leaf",
         "inside_tools",
@@ -666,6 +788,7 @@ fn rustc_item_and_expression_macros() {
         "from_before",
         "from_alias",
         "from_private",
+        "from_glob",
         "inside_tools",
         "from_tools",
         "checked",

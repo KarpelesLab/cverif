@@ -16,18 +16,20 @@ pub(super) struct Paths<'s> {
 #[derive(Default)]
 pub(in crate::rust) struct Calls {
     resolved: HashMap<(String, String), String>,
-    private: HashSet<String>,
+    pub(in crate::rust) private: HashSet<String>,
+    pub(in crate::rust) exported: HashSet<String>,
 }
 
 impl Calls {
     pub(in crate::rust) fn extend(&mut self, calls: Self) {
         self.resolved.extend(calls.resolved);
         self.private.extend(calls.private);
+        self.exported.extend(calls.exported);
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
         for ((module, path), expected) in &self.resolved {
-            if names.resolve_until(module, path, &|name| self.private.contains(name))? != *expected {
+            if names.resolve_macro(module, path)? != *expected {
                 return Err(format!("item expansion changed the Rust macro path '{path}'"));
             }
         }
@@ -87,6 +89,12 @@ impl<'s> Paths<'s> {
         }
         for (file, tokens) in files.iter().zip(tokens) {
             paths.index(&file.module, cursor(tokens), 0)?;
+        }
+        if !paths.empty() {
+            paths.names.finish_imports(
+                &paths.local.keys().cloned().collect(),
+                &paths.private.keys().cloned().collect(),
+            )?;
         }
         Ok(paths)
     }
@@ -197,9 +205,7 @@ impl<'s> Paths<'s> {
         if self.empty() {
             return Ok(None);
         }
-        let target = self
-            .names
-            .resolve_until(module, path, &|name| self.private.contains_key(name))?;
+        let target = self.names.resolve_macro(module, path)?;
         let def = if let Some((dep, item)) = target.strip_prefix('@').and_then(|p| p.split_once("::")) {
             let Some((name, body)) = self.deps.get(dep).and_then(|lib| lib.macros.get_key_value(item)) else {
                 return Ok(None);

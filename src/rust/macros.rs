@@ -256,6 +256,9 @@ impl<'s> Expander<'_, 's> {
                     // name it defines, or expand into other items.
                     return Err(format!("unresolved attribute on macro '{name}'"));
                 }
+                if exported && self.sources.paths.local.contains_key(name) {
+                    self.calls.exported.insert(name.to_owned());
+                }
                 if exported
                     && self.opts.cargo
                     && let Some(libraries) = self.sources.libraries

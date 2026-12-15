@@ -92,8 +92,8 @@ direct `--cargo-crate` selection must still name an unambiguous version.
 
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of
-ordinary functions, primitive type aliases, scalar constants, statics or
-modules. Private and `pub(crate)` items stay inside their crate. Multiple
+ordinary functions, primitive type aliases, scalar constants, statics,
+declarative macros or modules. Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
 they reach the same library and item. An unresolved export, a trait, or
 a name that might shadow primitive types or the standard `Option` and
@@ -200,8 +200,12 @@ A crate root can also start with `#[macro_use] extern crate helpers;` or a
 selection such as `#[macro_use(add)] extern crate helpers;`. A `$crate`
 path inside an expansion resolves functions and nested macro calls in
 the defining library, even when an intermediate crate renamed the macro.
-Macro imports through globs, competing imports, and external macros
-needed to discover source modules remain unsupported.
+A glob such as `use helpers::*;` or `use crate::tools::*;` imports
+visible path-based macros, including public re-exports. A macro and a
+function with the same name can coexist. An explicit macro import takes
+precedence over a glob. Globs that supply different macros under the same
+name, cyclic glob dependencies, and external macros needed to discover
+source modules remain unsupported.
 
 Expansion handles item and expression invocations, common captures and
 nested repetitions. An expression capture can include explicit type

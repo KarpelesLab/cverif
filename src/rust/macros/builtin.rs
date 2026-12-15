@@ -111,6 +111,9 @@ impl<'a> Parser<'_, 'a> {
         c.expect("!")?;
         let mut args = c.group(c.peek())?;
         let name = spelling.rsplit("::").next().unwrap();
+        if self.names.imported_macro(self.module, spelling)? {
+            return Err(format!("unexpanded Rust macro '{spelling}!'"));
+        }
         if spelling.contains("::") || self.names.is_imported(&modules::join(self.module, name)) {
             if self.names.core_path(path) != Some(name) {
                 return Err(format!("unknown Rust macro '{spelling}!'"));

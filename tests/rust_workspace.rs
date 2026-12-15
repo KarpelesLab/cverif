@@ -177,6 +177,8 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
         ("", "helpers::add!(x)"),
         ("macro_rules! inner { ($x:expr)=>{$x} }", "helpers::add!(x)"),
         ("use helpers::add as apply;", "apply!(x)"),
+        ("use helpers::*;", "add!(x)"),
+        ("mod bridge {pub(crate) use helpers::*;} use bridge::*;", "add!(x)"),
         ("use helpers as lib;", "lib::add!(x)"),
         ("extern crate helpers as lib;", "lib::add!(x)"),
     ] {
@@ -334,7 +336,10 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
             pub(crate) const RESTRICTED:u32 = 3;
             pub(super) trait Hidden { fn wrapping_add(self, x:u32)->u32; }
         }
-        pub mod api { pub use crate::inner::*; }
+        #[macro_export] macro_rules! adjust {
+            ($x:expr) => { $crate::bump($x).wrapping_add($crate::STEP) }
+        }
+        pub mod api { pub use crate::{inner::*, adjust}; }
         pub use api as prelude;
         pub use api::*;
         const PRIVATE:u32 = 7;
@@ -377,6 +382,15 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
         "extern crate math as other; use other::*;",
         "mod local { pub use math::prelude::*; } use local::*;",
     ] {
+        assert_eq!(
+            check("math@1", imports, "adjust!(x)").unwrap(),
+            Status::Proved,
+            "{imports}"
+        );
+        assert!(
+            matches!(check("math@2", imports, "adjust!(x)"), Ok(Status::Mismatch(_))),
+            "{imports}"
+        );
         let body = "let y:Word=bump(x); y.wrapping_add(STEP)";
         assert_eq!(check("math@1", imports, body).unwrap(), Status::Proved, "{imports}");
         assert!(
@@ -388,6 +402,11 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
         "use via::*; use math::api::*;",
         "use math::prelude::*; use via::layer::*;",
     ] {
+        assert_eq!(
+            check("math@1", imports, "adjust!(x)").unwrap(),
+            Status::Proved,
+            "{imports}"
+        );
         let body = "bump(x) + STEP";
         assert_eq!(check("math@1", imports, body).unwrap(), Status::Proved);
         assert!(
@@ -491,8 +510,14 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
             pub extern "C" fn via_import(x:u32)->u32 { changed!(x).wrapping_add(8) }
         }
 
+        mod factory {
+            use my_math::*;
+            create_glob!(item_from_glob);
+        }
         mod nested {
             use my_math::prelude::*;
+            #[unsafe(no_mangle)]
+            pub extern "C" fn macro_from_glob(x:Word)->Word { changed!(x).wrapping_add(31) }
             #[unsafe(no_mangle)]
             pub extern "C" fn via_glob(x:Word)->Word { add(x) ^ BASE }
         }
@@ -505,7 +530,14 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         #[cfg(all(feature="fast", feature="more"))]
         #[inline(always)]
         pub fn add(x:u32)->u32 { x.wrapping_add(1) }
-        pub mod prelude { pub use crate::{add, Word, BASE}; }
+        pub mod prelude { pub use crate::{add, Word, BASE, tweak as changed}; }
+        #[macro_export]
+        macro_rules! create_glob {
+            ($name:ident) => {
+                #[unsafe(no_mangle)]
+                pub extern "C" fn $name(x:u32)->u32 { $crate::tweak!(x).wrapping_add(37) }
+            };
+        }
         #[cfg(feature="fast")]
         #[macro_export]
         macro_rules! tweak { ($x:expr) => { $crate::add($x) ^ 7u32 }; }
@@ -594,7 +626,9 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
                 "via_macro",
                 "item_macro",
                 "via_import",
-                "item_by_path"
+                "item_by_path",
+                "item_from_glob",
+                "macro_from_glob"
             ]
             .iter()
             .all(|name| text
