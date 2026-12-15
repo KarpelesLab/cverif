@@ -412,6 +412,9 @@ fn pair_field(ty: TypeId) -> bool {
 pub(super) fn scalar_pair(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
     let Type::Record(id) = *p.ty(ty) else { return None };
     let rec = &p.records[id as usize];
+    if non_null::slice_pointer(p, ty).is_some() {
+        return rec.fields.as_slice().try_into().ok();
+    }
     if !types::is_tuple(p, ty) && !rec.name.as_deref()?.starts_with("Rust::") {
         return None;
     }

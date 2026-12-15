@@ -8685,6 +8685,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         } else {
                             ctx.tm.trunc(reg, bits)
                         };
+                        if p.rust_non_null.contains_key(&field.ty) {
+                            let valid = ctx.tm.nonzero(got);
+                            let yes = ctx.tm.konst(1, 1);
+                            prove_eq(ctx, yes, valid, "Rust NonNull slice result validity")?;
+                        }
                         prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
@@ -11230,6 +11235,11 @@ fn verify_attempt(
             // Passed by value: the C side sees an object holding the words the caller passed.
             let base = ctx.private_base(&format!("&arg{i}"));
             if let Some([a, b]) = fields {
+                // A NonNull slice is a pair with a nonzero first word.
+                // Its raw length has no reference or allocation bound.
+                if prog.rust_non_null.contains_key(&a.ty) {
+                    pre.push(ctx.tm.nonzero(words[0]));
+                }
                 // Unlike pair results, each incoming bool is zero extended
                 // to its whole word. Check before packing narrow fields or
                 // inserting a gap next to a 64-bit field in the source.

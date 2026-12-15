@@ -649,6 +649,9 @@ fn signature(
         {
             return Err("passing a Rust tuple or variant through the C ABI".into());
         }
+        if c_abi && non_null::slice_pointer(prog, ty).is_some() {
+            return Err("passing a NonNull slice through the C ABI".into());
+        }
         if c_abi && wide::is_wide(prog, ty) {
             return Err("128-bit integer passed by value across the Rust C ABI".into());
         }
@@ -1339,7 +1342,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         }
         let stored = nonzero::stored(prog, t);
         nonzero_values |= nonzero::base(stored).is_some();
-        non_null_values |= prog.rust_non_null.contains_key(&stored);
+        non_null_values |= prog.rust_non_null.contains_key(&stored) || non_null::slice_pointer(prog, stored).is_some();
         non_null_option |= non_null::niche(prog, stored);
         nonzero_option |= tagged::nonzero_niche(prog, stored);
         enum_core_paths |= tagged::enum_niche(prog, stored).is_some();

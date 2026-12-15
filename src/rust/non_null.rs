@@ -31,6 +31,77 @@ fn pointer(prog: &mut Program, names: &Names, elem: TypeId) -> Result<TypeId> {
     Ok(ty)
 }
 
+// NonNull<[T]> has a nonzero data word and an unrestricted length.
+// It is not a slice reference. Even a dangling pointer with usize::MAX
+// elements can be inspected, but accessing it would require a valid borrow.
+const SLICE: &str = "<Rust NonNull slice>";
+const RAW_SLICE: &str = "<Rust raw slice pointer>";
+
+fn data_field(prog: &Program, ty: TypeId, name: &str) -> Option<TypeId> {
+    let Type::Record(id) = *prog.types.get(ty as usize)? else {
+        return None;
+    };
+    let record = &prog.records[id as usize];
+    (record.name.as_deref() == Some(name)).then(|| record.fields[0].ty)
+}
+
+pub(super) fn slice_pointer(prog: &Program, ty: TypeId) -> Option<TypeId> {
+    data_field(prog, ty, SLICE)
+}
+
+pub(super) fn raw_slice_pointer(prog: &Program, ty: TypeId) -> Option<TypeId> {
+    data_field(prog, ty, RAW_SLICE)
+}
+
+fn slice_type(prog: &mut Program, thin: TypeId) -> Result<TypeId> {
+    let Some(&elem) = prog.rust_non_null.get(&thin) else {
+        return Err("expected a thin NonNull data pointer".into());
+    };
+    if !integer(elem) && !matches!(elem, FLOAT | DOUBLE) && !wide::is_wide(prog, elem) {
+        return Err("unsupported NonNull slice element".into());
+    }
+    slice_record(prog, thin, SLICE)
+}
+
+fn slice_record(prog: &mut Program, data: TypeId, name: &str) -> Result<TypeId> {
+    if let Some(&ty) = prog
+        .rust_layouts
+        .keys()
+        .find(|&&ty| data_field(prog, ty, name) == Some(data))
+    {
+        return Ok(ty);
+    }
+    let ty = types::layout(prog, name.into(), vec![("data".into(), data), ("len".into(), UINT)])?;
+    let assumption = if name == SLICE {
+        "Rust NonNull<[T]> uses a non-null address and an element count"
+    } else {
+        "Rust raw slice pointers use an address and an element count"
+    };
+    prog.rust_layouts.insert(ty, assumption.into());
+    Ok(ty)
+}
+
+// Parse only <[T]> here. The ordinary type argument parser handles
+// arrays with lengths, such as NonNull<[T; 4]>.
+pub(super) fn slice_argument(
+    c: &mut Tokens<'_, '_>,
+    prog: &mut Program,
+    names: &Names,
+    module: &str,
+    outer: usize,
+) -> Option<TypeId> {
+    let mut scan = *c;
+    scan.expect("<").ok()?;
+    let mut array = scan.group("[").ok()?;
+    let elem = array.scalar_type(names, module).ok()?;
+    array.done().ok()?;
+    nonzero::finish(&mut scan, outer + 1).ok()?;
+    let thin = pointer(prog, names, elem).ok()?;
+    let ty = slice_type(prog, thin).ok()?;
+    *c = scan;
+    Some(ty)
+}
+
 pub(super) fn word(
     c: &mut Tokens<'_, '_>,
     prog: &mut Program,
@@ -51,6 +122,10 @@ pub(super) fn word(
         *c = scan;
         return Some(ty);
     }
+    if let Some(ty) = slice_argument(&mut scan, prog, names, module, outer) {
+        *c = scan;
+        return Some(ty);
+    }
     scan.expect("<").ok()?;
     let elem = if scan.peek() == "(" {
         scan.group("(").ok()?.done().ok()?;
@@ -67,7 +142,118 @@ pub(super) fn word(
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn non_null_slice_value(&mut self, data: Expr, len: Expr, expected: Option<TypeId>) -> Result<Expr> {
+        let ty = if let Some(ty) = expected {
+            ty
+        } else if data.ty == INFER_NON_NULL {
+            // NonNull::slice_from_raw_parts(NonNull::dangling(), n)
+            // can acquire its element type from the result.
+            return Ok(expr(
+                data.loc,
+                INFER_NON_NULL,
+                EK::Compound {
+                    var: 0,
+                    zero: false,
+                    items: vec![(0, data), (4, len)],
+                },
+            ));
+        } else {
+            slice_type(self.prog, data.ty)?
+        };
+        let thin = slice_pointer(self.prog, ty).ok_or("expected a NonNull slice target")?;
+        let data = self.resolve(data, thin)?;
+        Ok(self.aggregate(data.loc, ty, vec![(0, data), (4, len)]))
+    }
+
+    // Save the receiver before taking either field, even if only one of
+    // them is read. Both arguments of slice_from_raw_parts may have effects.
+    fn non_null_slice_parts(&mut self, value: Expr) -> Result<(Expr, Expr, Expr)> {
+        let thin = slice_pointer(self.prog, value.ty)
+            .or_else(|| raw_slice_pointer(self.prog, value.ty))
+            .ok_or("expected a slice pointer")?;
+        let loc = value.loc;
+        let (save, read) = self.save("<non-null slice>", value);
+        let EK::Load(place) = read.kind else { unreachable!() };
+        let field = |ty, offset| {
+            let member = expr(loc, ty, EK::Member(place.clone(), offset));
+            expr(loc, ty, EK::Load(Box::new(member)))
+        };
+        Ok((save, field(thin, 0), field(UINT, 4)))
+    }
+
+    pub(super) fn raw_slice_data(&mut self, value: Expr) -> Result<Expr> {
+        let (save, data, _) = self.non_null_slice_parts(value)?;
+        Ok(block_expr::sequence(save, data))
+    }
+
+    pub(super) fn non_null_slice_method(
+        &mut self,
+        value: Expr,
+        name: &str,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.core_paths = true;
+        let ty = value.ty;
+        let (save, data, len) = self.non_null_slice_parts(value)?;
+        if matches!(name, "len" | "is_empty") {
+            args.done()?;
+            let result = if name == "len" {
+                len
+            } else {
+                self.binary("==", len, expr(data.loc, UINT, EK::Const(0)))?
+            };
+            return Ok(block_expr::sequence(save, result));
+        }
+        if raw_slice_pointer(self.prog, ty).is_some() {
+            args.done()?;
+            if !matches!(name, "addr" | "expose_provenance" | "is_null") {
+                return Err(format!("unsupported Rust raw slice pointer method '{name}'"));
+            }
+            let elem = self.prog.pointee(data.ty).unwrap();
+            let result = self.pointer_method(data, elem, name, None)?;
+            return Ok(block_expr::sequence(save, result));
+        }
+        let elem = self.prog.rust_non_null[&data.ty];
+        let result = match name {
+            "map_addr" => {
+                let data = self.map_addr(data, args, depth)?;
+                self.non_null_slice_value(data, len, Some(ty))?
+            }
+            "with_addr" | "byte_add" | "byte_sub" | "byte_offset" => {
+                let address = self.parse_expr(&mut args, 1, depth + 1)?;
+                args.eat(",");
+                args.done()?;
+                let data = self.non_null_method(data, elem, name, Some(address))?;
+                self.non_null_slice_value(data, len, Some(ty))?
+            }
+            _ => {
+                args.done()?;
+                match name {
+                    "as_ptr" => {
+                        let raw = cast(data, self.prog.ptr_to(elem));
+                        let ty = slice_record(self.prog, raw.ty, RAW_SLICE)?;
+                        self.aggregate(raw.loc, ty, vec![(0, raw), (4, len)])
+                    }
+                    "as_ref" | "as_mut" => {
+                        let raw = cast(data, self.prog.ptr_to(elem));
+                        self.slice_value(raw, len)
+                    }
+                    "addr" | "expose_provenance" | "cast" => self.non_null_method(data, elem, name, None)?,
+                    _ => return Err(format!("unsupported Rust NonNull slice method '{name}'")),
+                }
+            }
+        };
+        Ok(block_expr::sequence(save, result))
+    }
+
     pub(super) fn non_null_reference(&mut self, value: Expr, expected: Option<TypeId>) -> Result<Expr> {
+        if let Some(elem) = memory::slice_elem(self.prog, value.ty).filter(|_| !memory::is_str(self.prog, value.ty)) {
+            let (data, len) = self.array_parts(value)?;
+            let thin = pointer(self.prog, &self.names, elem)?;
+            let data = self.builtin("__builtin_rust.non_null".into(), thin, vec![data]);
+            return self.non_null_slice_value(data, len, expected);
+        }
         if !memory::is_ref(self.prog, value.ty) {
             return Err("expected a thin reference for NonNull".into());
         }
@@ -127,6 +313,13 @@ impl<'a> Parser<'_, 'a> {
             return Ok(expr(loc, INFER_NON_NULL, kind));
         }
         let value = self.parse_expr(&mut args, 1, depth + 1)?;
+        if method == "slice_from_raw_parts" {
+            args.expect(",")?;
+            let len = self.value_at(&mut args, Some(UINT), depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            return self.non_null_slice_value(value, len, expected);
+        }
         args.eat(",");
         args.done()?;
         match method {
@@ -159,7 +352,12 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn non_null_cast(&mut self, value: Expr, to: TypeId) -> Result<Expr> {
         self.core_paths = true;
-        Ok(cast(value, pointer(self.prog, &self.names, to)?))
+        let target = pointer(self.prog, &self.names, to)?;
+        if slice_pointer(self.prog, value.ty).is_some() {
+            let (save, data, _) = self.non_null_slice_parts(value)?;
+            return Ok(block_expr::sequence(save, cast(data, target)));
+        }
+        Ok(cast(value, target))
     }
 
     pub(super) fn non_null_method(&mut self, value: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {

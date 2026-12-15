@@ -295,6 +295,9 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
         }
+        if non_null::slice_pointer(self.prog, target).is_some() {
+            return self.non_null_reference(value, Some(target));
+        }
         if let Some(&elem) = self.prog.rust_non_null.get(&target) {
             return self.non_null_reference(value, Some(elem));
         }

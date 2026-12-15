@@ -341,6 +341,97 @@ fn non_null_address_inference_requires_a_matching_target() {
     }
 }
 
+#[test]
+fn rustc_non_null_slices() {
+    let edits = [
+        (
+            "NonNull::slice_from_raw_parts(data, n)",
+            "NonNull::slice_from_raw_parts(data, n ^ 1)",
+        ),
+        ("view.len()\n}", "view.len() ^ 3\n}"),
+        ("    view.is_empty()\n", "    !view.is_empty()\n"),
+        ("view.len() == usize::MAX", "false"),
+        ("view.addr().get() & 1", "0"),
+        ("view.cast::<u8>()", "NonNull::dangling()"),
+        ("view.cast()", "NonNull::dangling()"),
+        (
+            "NonNull::from(view)",
+            "NonNull::slice_from_raw_parts(NonNull::dangling(), view.len())",
+        ),
+        (
+            "view.into()",
+            "NonNull::slice_from_raw_parts(NonNull::dangling(), view.len())",
+        ),
+        (
+            "NonNull::slice_from_raw_parts(NonNull::dangling(), n)",
+            "NonNull::slice_from_raw_parts(NonNull::dangling(), 0)",
+        ),
+        (
+            "Slice::slice_from_raw_parts(NonNull::dangling(), n)",
+            "Slice::slice_from_raw_parts(NonNull::dangling(), n ^ 1)",
+        ),
+        ("view.with_addr(addr)", "view"),
+        ("original.min(addr)", "original.max(addr)"),
+        ("view.as_ref()[0]", "view.as_ref()[0] ^ 1"),
+        ("view.as_mut()[0] = 8", "view.as_mut()[0] = 9"),
+        ("p.len() ^ p.expose_provenance().get()", "p.len()"),
+        ("wrapping_mul(2)", "wrapping_mul(3)"),
+        ("view.as_ptr() as *mut u16", "core::ptr::null_mut::<u16>()"),
+        ("raw.len()", "raw.len() ^ 4"),
+        ("view.as_ptr().cast::<u8>()", "core::ptr::null_mut::<u8>()"),
+        ("view.byte_add(8)", "view.byte_add(4)"),
+    ];
+    check_non_null_mutations(
+        "rust_non_null_slices",
+        include_str!("corpus/rust_non_null_slices.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn non_null_slices_are_distinct_from_references_and_thin_pointers() {
+    let src = "use core::ptr::NonNull as P; #[no_mangle] fn f(p:P<u16>, n:usize)->P<[u16]> { BODY }";
+    let ret = &[0x70, 0x47];
+    for body in [
+        "P::slice_from_raw_parts(p,n)",
+        "P::<[u16]>::slice_from_raw_parts(p,n)",
+        "let s = P::slice_from_raw_parts(p,n); s",
+    ] {
+        assert_eq!(status(&src.replace("BODY", body), ret), Status::Proved, "{body}");
+    }
+    for body in [
+        "p",
+        "P::dangling()",
+        "P::slice_from_raw_parts(p,n as u16)",
+        "P::slice_from_raw_parts(p.as_ptr(),n)",
+        "P::<u16>::slice_from_raw_parts(p,n)",
+        "P::<[u8]>::slice_from_raw_parts(p,n)",
+        "P::slice_from_raw_parts(p.cast::<u8>(),n)",
+        "unsafe { core::slice::from_raw_parts(p.as_ptr(),n) }",
+    ] {
+        let got = status(&src.replace("BODY", body), ret);
+        assert!(matches!(got, Status::Unsupported(_)), "{body}: {got:?}");
+    }
+    let src = src.replace("BODY", "P::slice_from_raw_parts(p,n)");
+    assert!(matches!(
+        status(&src.replace("fn f", "extern \"C\" fn f"), ret),
+        Status::Unsupported(_)
+    ));
+    let src = "use core::ptr::NonNull as P; #[no_mangle] fn f(p:P<[u32]>)->P<[u32]> { p }";
+    let change_null = &[0, 0x28, 0, 0xd1, 1, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, change_null), Status::Proved);
+    // Even a length of zero leaves the pointer observable.
+    let change_empty = &[0, 0x29, 0, 0xd1, 1, 0x20, 0x70, 0x47];
+    assert!(matches!(status(src, change_empty), Status::Mismatch(_)));
+    for wrong in [
+        [0, 0x20, 0x70, 0x47], // movs r0, #0
+        [0, 0x21, 0x70, 0x47], // movs r1, #0
+        [1, 0x31, 0x70, 0x47], // adds r1, #1
+    ] {
+        assert!(matches!(status(src, &wrong), Status::Mismatch(_)));
+    }
+}
+
 fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
     let mut changed = source.to_owned();
     for &(from, to) in edits {

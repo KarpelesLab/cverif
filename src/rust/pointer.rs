@@ -34,9 +34,14 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
-        if self.prog.rust_non_null.contains_key(&x.ty) {
+        if self.prog.rust_non_null.contains_key(&x.ty) || non_null::slice_pointer(self.prog, x.ty).is_some() {
             return self.non_null_cast(x, to);
         }
+        let x = if non_null::raw_slice_pointer(self.prog, x.ty).is_some() {
+            self.raw_slice_data(x)?
+        } else {
+            x
+        };
         if !(self.prog.is_arith(to) || wide::is_wide(self.prog, to) || memory::numeric_array(self.prog, to))
             || to == BOOL
             || !matches!(self.prog.types.get(x.ty as usize), Some(Type::Ptr(_)))
@@ -374,7 +379,13 @@ impl<'a> Parser<'_, 'a> {
         }
         let layout = matches!(path, "mem::size_of" | "mem::align_of");
         let of_value = matches!(path, "mem::size_of_val" | "mem::align_of_val");
-        let expected = c.type_argument(self.prog, &self.names, self.module, of_value)?;
+        let expected = if path == "ptr::NonNull"
+            && let Some(slice) = non_null::slice_argument(c, self.prog, &self.names, self.module, 0)
+        {
+            Some(slice)
+        } else {
+            c.type_argument(self.prog, &self.names, self.module, of_value)?
+        };
         let non_null = if path == "ptr::NonNull" {
             c.expect("::")?;
             Some(c.next()?)

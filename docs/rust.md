@@ -1109,8 +1109,7 @@ requirements.
   In particular, `NonNull::new(p)` preserves the null case, while
   `unsafe { NonNull::new_unchecked(p) }` requires a non-null input.
   The verifier follows a defined callee with a bare `NonNull` argument
-  or result. Opaque imports with that signature and pointers to
-  dynamically sized targets remain unsupported.
+  or result. Opaque imports with that signature remain unsupported.
 - Construct a `NonNull` from a reference with `NonNull::from`,
   `NonNull::from_ref`, `NonNull::from_mut` or a typed `into()`.
   For example, a local `let p: NonNull<u32> = x.into();` can supply
@@ -1127,6 +1126,17 @@ requirements.
   These operations preserve address bits. Proving an address calculation
   does not establish permission to access memory. As with raw pointers,
   the validity of any unsafe access is a source requirement.
+- For numeric elements, `NonNull<[T]>` passes a non-null address
+  and an element count in the native Rust ABI. Construct it with
+  `NonNull::slice_from_raw_parts(data, len)` or from a borrowed
+  slice. The length is an unrestricted `usize` even when the data
+  pointer is dangling. `len`, `is_empty`, `addr` and casts can inspect
+  this pair without reading the data. Byte offsets, `with_addr` and
+  `map_addr` preserve the length. A local `as_ptr()` result supports
+  length and address queries and casts to thin raw pointers.
+  `as_ref` and `as_mut` require the usual validity of a slice borrow.
+  The C ABI, `Option<NonNull<[T]>>` and other dynamically sized
+  `NonNull` targets remain unsupported.
 - A concrete `impl From<Input> for LocalType` can supply the conversion
   for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
   is checked with its declared argument and return types. A conversion

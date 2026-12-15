@@ -181,6 +181,10 @@ impl<'a> Parser<'_, 'a> {
             }
             return match x.kind {
                 EK::Const(0) if x.ty == INFER_DEFAULT => self.default_value(x.loc, ty),
+                EK::Compound { items, .. } if x.ty == INFER_NON_NULL => {
+                    let [(_, data), (_, len)] = items.try_into().map_err(|_| "invalid inferred NonNull slice")?;
+                    self.non_null_slice_value(data, len, Some(ty))
+                }
                 EK::Const(0) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, None),
                 EK::Cast(address) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, Some(*address)),
                 EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL) => {
@@ -788,6 +792,9 @@ impl<'a> Parser<'_, 'a> {
             )
         {
             return self.option_closure(a, name, args, depth);
+        }
+        if non_null::slice_pointer(self.prog, ty).is_some() || non_null::raw_slice_pointer(self.prog, ty).is_some() {
+            return self.non_null_slice_method(a, name, args, depth);
         }
         if name == "map_addr" && self.prog.rust_non_null.contains_key(&ty) {
             return self.map_addr(a, args, depth);
@@ -1465,7 +1472,12 @@ impl<'a> Parser<'_, 'a> {
                     && !self.functions.contains_key(&path)
                     && let Some((owner, method)) = path.rsplit_once("::")
                     && let Some(ty) = self.names.types.named.get(owner)
-                    && let Some(&elem) = self.prog.rust_non_null.get(ty)
+                    && let Some(elem) = self
+                        .prog
+                        .rust_non_null
+                        .get(ty)
+                        .copied()
+                        .or_else(|| non_null::slice_pointer(self.prog, *ty).map(|_| *ty))
                 {
                     self.core_paths = true;
                     return self.non_null_constructor(method, Some(elem), c, depth);
@@ -1658,6 +1670,12 @@ impl<'a> Parser<'_, 'a> {
                 "?" => self.propagate(x)?,
                 "as" => {
                     let to = c.ty(self.prog, &self.names, self.module)?;
+                    if non_null::raw_slice_pointer(self.prog, x.ty).is_some() {
+                        if !tagged::raw_pointer(self.prog, to) {
+                            return Err("a raw slice pointer must first be cast to a thin pointer".into());
+                        }
+                        x = self.raw_slice_data(x)?;
+                    }
                     if x.ty == INFER {
                         x = self.resolve(x, INT)?;
                     }
