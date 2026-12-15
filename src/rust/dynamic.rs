@@ -3,14 +3,17 @@
 //! from the assumed slot, without guessing a concrete implementation.
 
 use super::{block_expr::sequence, expr::expr, *};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const OBJECT: &str = "<Rust trait object reference>";
+const HEADER_WORDS: u32 = 3;
+
+type Slots = HashMap<String, (u32, Arc<FuncType>)>;
 
 #[derive(Clone, Default)]
 pub(super) struct Objects {
     types: HashMap<String, TypeId>,
-    methods: HashMap<TypeId, HashMap<String, (u32, Arc<FuncType>)>>,
+    methods: HashMap<TypeId, Slots>,
     ambiguous: HashSet<String>,
 }
 
@@ -52,8 +55,76 @@ fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> 
     Ok((method, Arc::new(sig)))
 }
 
+struct Interface {
+    parents: Vec<String>,
+    methods: Vec<(String, Arc<FuncType>)>,
+}
+
+fn interface(
+    mut head: Cursor<'_>,
+    mut body: Cursor<'_>,
+    names: &Names,
+    module: &str,
+    receiver: TypeId,
+) -> Result<Interface> {
+    let mut parents = Vec::new();
+    if head.eat(":") {
+        loop {
+            parents.push(methods::qualified(&mut head, names, module)?);
+            if !head.eat("+") || head.t.is_empty() {
+                break;
+            }
+        }
+    }
+    head.done()?;
+    let mut methods = Vec::new();
+    while !body.t.is_empty() {
+        body.skip_lints()?;
+        let (mut header, _) = body.item()?;
+        methods.push(method(&mut header, names, module, receiver)?);
+    }
+    Ok(Interface { parents, methods })
+}
+
+#[derive(Default)]
+struct Layout<'a> {
+    visited: HashMap<&'a str, bool>,
+    slots: Slots,
+    words: u32,
+}
+
+impl<'a> Layout<'a> {
+    // rustc emits parents before children and visits each trait once. A
+    // trait entered before any methods have been emitted shares the vtable
+    // prefix. Other nonempty traits get an extra pointer for upcasting.
+    fn append(&mut self, traits: &'a BTreeMap<String, Interface>, path: &'a str) -> Option<bool> {
+        if let Some(&nonempty) = self.visited.get(path) {
+            return Some(nonempty);
+        }
+        let item = traits.get(path)?;
+        let secondary = self.words != 0;
+        let mut nonempty = !item.methods.is_empty();
+        for parent in &item.parents {
+            // An inherited method counts even if a sibling already
+            // contributed its slot. A truly empty trait needs no pointer.
+            nonempty |= self.append(traits, parent)?;
+        }
+        for (name, signature) in &item.methods {
+            self.slots
+                .insert(name.clone(), (HEADER_WORDS + self.words, signature.clone()));
+            self.words += 1;
+        }
+        if secondary && nonempty {
+            self.words += 1;
+        }
+        self.visited.insert(path, nonempty);
+        Some(nonempty)
+    }
+}
+
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
     let mut seen = HashSet::new();
+    let mut traits = BTreeMap::new();
     let receiver = prog.ptr_to(UCHAR);
     let table = prog.ptr_to(UINT);
     for d in &krate.decls {
@@ -62,32 +133,25 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         if !head.eat("trait") {
             continue;
         }
-        let Some(mut body) = d.body else { continue };
+        let Some(body) = d.body else { continue };
         for tokens in body.t.windows(2) {
             if tokens[0].text == "fn" && !seen.insert(tokens[1].text) {
                 krate.names.objects.ambiguous.insert(tokens[1].text.to_owned());
             }
         }
         let Ok(name) = head.ident() else { continue };
-        // Supertraits, generic bounds, cfg-selected methods and associated
-        // items can change the slot order. Require a complete declaration.
-        if !head.t.is_empty() || d.export.unsupported.is_some() {
-            continue;
+        let path = modules::join(&d.module, name);
+        // complete_traits already excluded cycles, excessive depth,
+        // conditionally selected members and unknown supertraits.
+        if krate.names.associated.complete_traits.contains(&path)
+            && let Ok(item) = interface(head, body, &krate.names, &d.module, receiver)
+        {
+            traits.insert(path, item);
         }
-        let mut slots = HashMap::new();
-        while !body.t.is_empty() {
-            let Ok((mut header, _)) = body.item() else {
-                slots.clear();
-                break;
-            };
-            let Ok((name, signature)) = method(&mut header, &krate.names, &d.module, receiver) else {
-                slots.clear();
-                break;
-            };
-            let index = slots.len() as u32 + 3;
-            slots.insert(name, (index, signature));
-        }
-        if slots.is_empty() {
+    }
+    for path in traits.keys() {
+        let mut layout = Layout::default();
+        if layout.append(&traits, path).is_none() || layout.slots.is_empty() {
             continue;
         }
         let ty = types::layout(
@@ -95,20 +159,15 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             OBJECT.into(),
             vec![("data".into(), receiver), ("vtable".into(), table)],
         )?;
-        let path = modules::join(&d.module, name);
-        krate.names.objects.types.insert(path, ty);
-        krate.names.objects.methods.insert(ty, slots);
+        krate.names.objects.types.insert(path.clone(), ty);
+        krate.names.objects.methods.insert(ty, layout.slots);
     }
     Ok(())
 }
 
 impl Tokens<'_, '_> {
     pub(super) fn dyn_type(&mut self, names: &Names, module: &str) -> Result<TypeId> {
-        let mut path = self.ident()?.to_owned();
-        while self.eat("::") {
-            path = modules::join(&path, self.ident()?);
-        }
-        let path = names.resolve(module, &path)?;
+        let path = methods::qualified(self, names, module)?;
         names
             .objects
             .types

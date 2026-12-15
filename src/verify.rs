@@ -12042,7 +12042,7 @@ fn verify_attempt(
             .push("Rust atomic operations use the single-threaded access and barrier model".into());
     }
     if ctx.rust.object_abi {
-        out.report.assumes.push("Rust trait references use data and vtable words, with methods in declaration order after three header words".into());
+        out.report.assumes.push("Rust trait references use data and vtable words. After three header words the vtable uses rustc supertrait order, declaration order within each trait and upcast pointers for secondary nonempty traits".into());
     }
     if ctx.rust.transparent_abi {
         out.report

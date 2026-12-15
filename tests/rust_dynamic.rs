@@ -36,3 +36,54 @@ fn vtable_slot_and_input_are_observable() {
         assert!(matches!(check(&other).funcs[0].status, Status::Unsupported(_)));
     }
 }
+
+#[test]
+fn rustc_dynamic_supertraits() {
+    rust_source::check_fixture_with("rust_dyn_parents", 6, |image| {
+        let src = include_str!("corpus/rust_dyn_parents.rs");
+        for (function, old, new) in [
+            ("shared", "op.base(x)", "op.other(x)"),
+            ("first_branch", "Left + branches::Right", "Right + branches::Left"),
+            ("second_branch", "op.right(x)", "op.right(x ^ 1)"),
+            ("after_parents", " + branches::Inherited", ""),
+            ("nested", "Extra + Joint", "Joint + Extra"),
+            ("nested_parent", "op.last(x)", "op.base(x)"),
+        ] {
+            let p = cverif::rust::parse_text("parents.rs", &src.replace(old, new)).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(function.into());
+            let r = verify(&p, image, &opts).funcs.remove(0);
+            assert!(
+                matches!(r.status, Status::Mismatch(_)),
+                "{function} {new} {:?}",
+                r.status
+            );
+        }
+    });
+}
+
+#[test]
+fn dynamic_lookup_requires_complete_unambiguous_parents() {
+    let src = "trait Parent { fn a(&self,x:u32)->u32; }
+        trait Child: Parent {}
+        #[no_mangle] pub fn f(t:&dyn Child,x:u32)->u32 { t.a(x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    for other in [
+        src.replace("trait Parent {", "trait Parent: Child {"),
+        src.replace("trait Parent {", "trait Parent: Missing {"),
+        src.replace("trait Parent {", "trait Parent { type Item;"),
+        src.replace("fn a", "#[cfg(feature=\"a\")] fn extra(&self); fn a"),
+        src.replace("fn a", "#[track_caller] fn a"),
+        src.replace(
+            "trait Child: Parent",
+            "trait B { fn a(&self,x:u32)->u32; } trait Child: Parent + B",
+        ),
+        src.replace("trait Parent", "trait Parent<T>")
+            .replace("Child: Parent", "Child: Parent<u32>"),
+    ] {
+        assert!(
+            matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
+            "{other}"
+        );
+    }
+}

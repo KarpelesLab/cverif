@@ -607,10 +607,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   a body unsupported.
 - A native function can receive `&dyn Trait` or `&mut dyn Trait` for a
   simple local trait. cverif assumes a data pointer followed by a vtable
-  pointer. It checks the indirect target at the method's declared position
-  after three vtable header words, and passes the data pointer as `self`.
-  The assumption appears in the report. Supertraits, associated types,
-  generic methods and ambiguous imports can prevent this check.
+  pointer. It checks the indirect target at the method's slot and passes
+  the data pointer as `self`. The report records the assumed rustc layout.
+  After three header words, local supertraits precede the child's methods.
+  Each trait contributes its methods once in declaration order, even when
+  two parents share an ancestor. A secondary supertrait with its own or
+  inherited methods adds a pointer for upcasting. For example, if
+  `Left: Base`, `Right: Base` and `Child: Left + Right`, each with one
+  method, the order is `Base`, `Left`, `Right`, a pointer to the `Right`
+  vtable, then `Child`. Generic traits, associated types, unresolved
+  ancestors, generic methods and ambiguous lookups can prevent this check.
 - Function pointers such as `fn(u32) -> u32` and `unsafe extern "C" fn(i32)`
   use 32-bit integer arguments with a 32-bit integer or unit result.
   The verifier compares both the call target and its arguments. The same
