@@ -3394,3 +3394,36 @@ fn record_alignment_requires_a_known_order_and_calling_convention() {
         assert!(matches!(raw(&src, code), Status::Unsupported(_)), "{repr}");
     }
 }
+
+#[test]
+fn linked_alignment_helper_requires_the_correct_inverse() {
+    let symbol = "_RNvNvNtCs77lLW6x7EPN_4core3ptr12align_offset7mod_inv";
+    let src = "#[no_mangle] fn f(p:*const [u8;3])->usize{p.align_offset(4)}";
+    let p = cverif::rust::parse_text("alignment.rs", src).unwrap();
+    let status = |i: &Image| {
+        verify(&p, i, &Options::default())
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    // Save p, call mod_inv(3, 4), then return (-p * inverse) & 3.
+    let mut bytes: Vec<_> = [
+        0xb510u16, 0x4604, 0x2003, 0x2104, 0xf000, 0xf805, 0x4360, 0x4240, 0x2103, 0x4008, 0xbd10,
+    ]
+    .into_iter()
+    .flat_map(u16::to_le_bytes)
+    .collect();
+    let mut i = Image::from_raw(&bytes, 0x1000, "00001000 T f\n").unwrap();
+    i.externals.insert(0x1016, symbol.into());
+    assert!(matches!(status(&i), Status::Unsupported(_)));
+    let symbols = format!("00001000 T f\n00001016 t {symbol}\n");
+    // Three is its own inverse modulo four.
+    bytes.extend([3, 0x20, 0x70, 0x47]);
+    let correct = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+    assert_eq!(status(&correct), Status::Proved);
+    bytes[0x16] = 1;
+    let wrong = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+    assert!(matches!(status(&wrong), Status::Mismatch(_)));
+}

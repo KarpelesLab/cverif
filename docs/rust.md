@@ -1455,7 +1455,9 @@ requirements.
   of elements to the next aligned address or `usize::MAX` if no such
   offset exists. The requested alignment must be a power of two on
   every path that reaches the call. Alignment alone does not establish
-  that an address is valid to access.
+  that an address is valid to access. When rustc emits
+  `core::ptr::align_offset::mod_inv` out of line, supply the linked
+  image so the verifier can execute its instructions.
   The `core::ptr::addr_of!` and `addr_of_mut!` macros work like
   `&raw const` and `&raw mut` for scalar and fixed numeric array
   places. They evaluate the place without loading its value.

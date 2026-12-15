@@ -404,6 +404,17 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
+    // At -Oz the modular inverse can be a separate nested function.
+    // Both enclosing value namespaces are part of its identity.
+    fn align_offset_helper(mut self) -> Option<()> {
+        (self.eat("NvNv")
+            && self.namespace()? == "core::ptr"
+            && self.ident()? == "align_offset"
+            && self.ident()? == "mod_inv"
+            && self.rest.is_empty())
+        .then_some(())
+    }
+
     fn end_of_core_helper(mut self) -> Option<()> {
         if self.rest.starts_with('B') {
             return (self.namespace()? == "core" && self.rest.is_empty()).then_some(());
@@ -574,9 +585,11 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
     matches!(
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
-    ) || symbol
-        .strip_prefix("_R")
-        .is_some_and(|s| V0::new(s).nonzero_helper().is_some() || V0::new(s).variant_helper().is_some())
+    ) || symbol.strip_prefix("_R").is_some_and(|s| {
+        V0::new(s).nonzero_helper().is_some()
+            || V0::new(s).variant_helper().is_some()
+            || V0::new(s).align_offset_helper().is_some()
+    })
 }
 
 /// A closure, async block or runtime helper can be emitted as a separate piece of
@@ -813,6 +826,22 @@ mod tests {
             format!("{name}.llvm"),
         ] {
             assert!(!follow_code(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn follow_only_the_nested_alignment_helper() {
+        let symbol = "_RNvNvNtCs77lLW6x7EPN_4core3ptr12align_offset7mod_inv";
+        assert!(runtime_helper(symbol));
+        for other in [
+            symbol.replace("4core", "4user"),
+            symbol.replace("NvNv", "NvNt"),
+            symbol.replace("3ptr", "3num"),
+            symbol.replace("12align_offset", "7another"),
+            symbol.replace("7mod_inv", "7mod_mul"),
+            format!("{symbol}.llvm"),
+        ] {
+            assert!(!runtime_helper(&other), "{other}");
         }
     }
 
