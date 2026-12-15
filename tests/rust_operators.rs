@@ -6,6 +6,25 @@ use cverif::{
 #[path = "support/rust_source.rs"]
 mod rust_source;
 
+fn check_operators(name: &str, count: usize, changed: &str) {
+    let p = parse_text(&format!("{name}.rs"), changed).unwrap();
+    // Some implementations are deliberately out of line. Older rustc
+    // versions default to legacy symbol mangling even in edition 2024.
+    rust_source::check_fixture_with_flags(
+        name,
+        count,
+        &Default::default(),
+        &["-C", "symbol-mangling-version=v0"],
+        |image| {
+            let r = verify(&p, image, &Default::default());
+            assert_eq!(r.funcs.len(), count, "{:?}", r.absent);
+            for f in r.funcs {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+            }
+        },
+    );
+}
+
 #[test]
 fn rustc_operators_use_the_selected_body_and_preserve_operand_order() {
     let changed = include_str!("corpus/rust_operators.rs")
@@ -17,22 +36,7 @@ fn rustc_operators_use_the_selected_body_and_preserve_operand_order() {
         .replace("wrapping_add(7)", "wrapping_add(8)")
         .replace("wrapping_sub(13)", "wrapping_sub(14)")
         .replace("^ 67", "^ 66");
-    let p = parse_text("rust_operators.rs", &changed).unwrap();
-    // Five implementations are deliberately out of line. Older rustc
-    // versions default to legacy symbol mangling even in edition 2024.
-    rust_source::check_fixture_with_flags(
-        "rust_operators",
-        12,
-        &Default::default(),
-        &["-C", "symbol-mangling-version=v0"],
-        |image| {
-            let r = verify(&p, image, &Default::default());
-            assert_eq!(r.funcs.len(), 12, "{:?}", r.absent);
-            for f in r.funcs {
-                assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
-            }
-        },
-    );
+    check_operators("rust_operators", 12, &changed);
 }
 
 fn status(src: &str) -> Status {
@@ -206,5 +210,64 @@ fn unary_dispatch_requires_a_complete_by_value_trait_method() {
     ] {
         let result = status(&s);
         assert!(matches!(result, Status::Unsupported(_)), "{s} {result:?}");
+    }
+}
+
+#[test]
+fn rustc_compound_assignments_capture_the_place_before_the_rhs() {
+    let changed = include_str!("corpus/rust_op_assign.rs")
+        .replace("^ 17", "^ 16")
+        .replace("rotate_right(5)", "rotate_right(6)")
+        .replace("^ 11", "^ 10");
+    check_operators("rust_op_assign", 8, &changed);
+}
+
+#[test]
+fn compound_assignments_use_only_the_mutable_unit_returning_trait() {
+    let src = "#[repr(transparent)] struct W(u32);
+        use core::ops::AddAssign as Update;
+        impl Update<u32> for W { fn add_assign(&mut self, rhs:u32) { self.0 ^= rhs; } }
+        #[no_mangle] fn f(x:u32) -> u32 { let mut a=W(x); a += 0; a.0 }";
+    for body in [
+        "a += 0",
+        "a.add_assign(0)",
+        "Update::add_assign(&mut a, 0)",
+        "<W as Update<u32>>::add_assign(&mut a, 0)",
+        "let _:() = { a += 0 }",
+    ] {
+        let result = status(&src.replace("a += 0", body));
+        assert_eq!(result, Status::Proved, "{body}");
+    }
+    assert_eq!(status(&src.replace("core::ops", "std::ops")), Status::Proved);
+    let competing = format!(
+        "{src}
+        impl W {{fn add_assign(&mut self, rhs:u32) {{self.0 ^= rhs ^ 1;}}}}
+        impl core::ops::Add<u32> for W {{type Output=Self; fn add(self,rhs:u32)->Self {{Self(self.0 ^ rhs ^ 2)}}}}"
+    );
+    assert_eq!(status(&competing), Status::Proved);
+    for body in ["W::add_assign(&mut a, 0)", "a = a + 0"] {
+        let result = status(&competing.replace("a += 0", body));
+        assert!(matches!(result, Status::Mismatch(_)), "{body} {result:?}");
+    }
+    for source in [
+        src.replace("core::ops::AddAssign", "other::core::ops::AddAssign"),
+        src.replace("core::ops::AddAssign", "core::ops::Add"),
+        src.replace("core::ops::AddAssign", "core::ops::SubAssign"),
+        src.replace("fn add_assign", "fn add"),
+        src.replace("&mut self", "&self"),
+        src.replace("&mut self", "mut self"),
+        src.replace("rhs:u32", "rhs:u8"),
+        src.replace("for W", "for &mut W"),
+        src.replace("impl Update", "impl<T> Update"),
+        src.replace("fn add_assign", "type Output=u32; fn add_assign"),
+        src.replace(") { self.0 ^= rhs; }", ") -> u32 { self.0 ^ rhs }"),
+        src.replace("fn add_assign", "#[cfg(feature=\"unknown\")] fn add_assign"),
+        src.replace("a += 0", "a += W(0)"),
+        src.replace("a += 0", "a -= 0"),
+        src.replace("a += 0", "Update::add_assign(a, 0)"),
+        format!("{src} impl Update<usize> for W {{ fn add_assign(&mut self, rhs:usize) {{ self.0 = rhs as u32; }} }}"),
+    ] {
+        let result = status(&source);
+        assert!(matches!(result, Status::Unsupported(_)), "{source} {result:?}");
     }
 }

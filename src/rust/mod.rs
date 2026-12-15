@@ -1232,7 +1232,7 @@ fn functions<'a>(
             if let (Some(owner), Some(path)) = (owner, interface.as_deref())
                 && let Some(op) = operators::standard(methods::base(path))
             {
-                op.signature(names, owner, path, &f.ty)?;
+                op.signature(prog, names, owner, path, &f.ty)?;
             }
             Ok(borrows)
         });

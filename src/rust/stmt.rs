@@ -554,6 +554,20 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn assignment(&mut self, c: &mut Cursor<'a>, left: Expr, loc: Loc) -> Result<SK> {
+        // An overloaded compound assignment is a method call. Evaluate
+        // the destination's address once before the RHS. The operator
+        // body reads and writes that place through its mutable receiver.
+        if self.names.types.is_struct(left.ty)
+            && let Some(op) = operators::assignment(c.peek())
+        {
+            c.next()?;
+            let receiver = self.borrow(left)?;
+            let right = self.parse_expr(c, 1, 0)?;
+            if !c.t.is_empty() {
+                c.expect(";")?;
+            }
+            return Ok(SK::Expr(self.operator_call(op, receiver, Some(right))?));
+        }
         let EK::Load(mut lv) = left.kind else {
             return Err("unsupported assignment target".into());
         };

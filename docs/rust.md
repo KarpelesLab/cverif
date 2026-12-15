@@ -606,9 +606,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   and `Add::add(word, x)` use the trait implementation. A qualified path
   such as `<Word as Add<u32>>::Output` can name the result type.
   The usual by-value layout and ABI limits apply. Borrowed operands,
-  generic implementations, overloaded compound assignments and ambiguous
-  operand types such as competing `Add<usize>` and `Add<u32>` remain
-  unsupported for infix calls.
+  generic implementations and ambiguous operand types such as competing
+  `Add<usize>` and `Add<u32>` remain unsupported for infix calls.
+- The corresponding compound assignments use their own traits, such as
+  `AddAssign` for `+=` and `ShlAssign` for `<<=`. Each method takes
+  `&mut self`, a concrete right operand by value, and returns unit.
+  For an overloaded assignment, the verifier evaluates the destination
+  address once before the right operand. The method then updates that
+  place. Built-in assignments on primitives evaluate the right operand
+  first.
 - Built-in `#[derive(PartialEq, Eq, Clone, Copy)]` on a local struct
   or a fieldless enum with an explicit integer representation can
   supply `==`, `!=`, `eq`, `ne`, `clone` and `clone_from`. This includes

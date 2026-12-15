@@ -1,11 +1,13 @@
 //! Resolve Rust operator traits directly, independently of the methods
 //! in scope for dot syntax. Unary and binary operators consume their inputs.
+//! Compound assignments borrow the destination and return unit.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Unary,
     Binary,
+    Assignment,
 }
 
 pub(super) struct Operator {
@@ -43,6 +45,16 @@ const OPERATORS: &[Operator] = &[
     operator!(Binary, "^", "bitxor", "bit", "BitXor"),
     operator!(Binary, "<<", "shl", "bit", "Shl"),
     operator!(Binary, ">>", "shr", "bit", "Shr"),
+    operator!(Assignment, "+=", "add_assign", "arith", "AddAssign"),
+    operator!(Assignment, "-=", "sub_assign", "arith", "SubAssign"),
+    operator!(Assignment, "*=", "mul_assign", "arith", "MulAssign"),
+    operator!(Assignment, "/=", "div_assign", "arith", "DivAssign"),
+    operator!(Assignment, "%=", "rem_assign", "arith", "RemAssign"),
+    operator!(Assignment, "&=", "bitand_assign", "bit", "BitAndAssign"),
+    operator!(Assignment, "|=", "bitor_assign", "bit", "BitOrAssign"),
+    operator!(Assignment, "^=", "bitxor_assign", "bit", "BitXorAssign"),
+    operator!(Assignment, "<<=", "shl_assign", "bit", "ShlAssign"),
+    operator!(Assignment, ">>=", "shr_assign", "bit", "ShrAssign"),
 ];
 
 pub(super) fn import(names: &Names, path: &str) -> Option<&'static Operator> {
@@ -60,6 +72,12 @@ pub(super) fn unary(token: &str) -> Option<&'static Operator> {
 
 pub(super) fn binary(token: &str) -> Option<&'static Operator> {
     OPERATORS.iter().find(|op| op.kind == Kind::Binary && op.token == token)
+}
+
+pub(super) fn assignment(token: &str) -> Option<&'static Operator> {
+    OPERATORS
+        .iter()
+        .find(|op| op.kind == Kind::Assignment && op.token == token)
 }
 
 // Called only for impls still unreadable after all aliases and records
@@ -153,13 +171,31 @@ impl Operator {
 
     // Check the declaration once, before either infix or qualified calls
     // can reach the body. The signature parser has resolved Self::Output.
-    pub(super) fn signature(&self, names: &Names, owner: TypeId, path: &str, ft: &FuncType) -> Result<()> {
-        let output = names.item_path(Some(owner), Some(path), "", "Output");
-        if names.types.named.get(&output) != Some(&ft.ret) || ft.params.first() != Some(&owner) {
-            return Err("unsupported Rust operator signature".into());
-        }
+    pub(super) fn signature(
+        &self,
+        prog: &Program,
+        names: &Names,
+        owner: TypeId,
+        path: &str,
+        ft: &FuncType,
+    ) -> Result<()> {
+        let receiver = if self.kind == Kind::Assignment {
+            if ft.ret != VOID {
+                return Err("Rust compound assignment must return unit".into());
+            }
+            *prog
+                .rust_refs
+                .get(&owner)
+                .ok_or("expected a mutable Rust operator receiver")?
+        } else {
+            let output = names.item_path(Some(owner), Some(path), "", "Output");
+            if names.types.named.get(&output) != Some(&ft.ret) {
+                return Err("unsupported Rust operator result".into());
+            }
+            owner
+        };
         if !self.has_rhs() {
-            return if ft.params.len() == 1 && path == self.interface {
+            return if ft.params == [receiver] && path == self.interface {
                 Ok(())
             } else {
                 Err("unsupported unary Rust operator signature".into())
@@ -176,7 +212,7 @@ impl Operator {
                 .or_else(|| names.types.named.get(arg).copied())
                 .ok_or("unknown Rust operator type")?
         };
-        if ft.params != [owner, rhs] {
+        if ft.params != [receiver, rhs] {
             return Err("unsupported Rust operator signature".into());
         }
         Ok(())
@@ -198,7 +234,12 @@ impl Operator {
             } else if !method && block.is_some() && head.eat("fn") {
                 head.expect(self.method)?;
                 head.expect("(")?;
-                head.eat("mut");
+                if self.kind == Kind::Assignment {
+                    head.expect("&")?;
+                    head.expect("mut")?;
+                } else {
+                    head.eat("mut");
+                }
                 head.expect("self")?;
                 if self.has_rhs() {
                     head.expect(",")?;
@@ -211,7 +252,8 @@ impl Operator {
                 return Err("unknown Rust operator member".into());
             }
         }
-        if !output || !method {
+        let requires_output = self.kind != Kind::Assignment;
+        if output != requires_output || !method {
             return Err("incomplete Rust operator implementation".into());
         }
         Ok(())
@@ -220,7 +262,14 @@ impl Operator {
 
 impl Parser<'_, '_> {
     pub(super) fn operator_call(&mut self, op: &Operator, left: Expr, right: Option<Expr>) -> Result<Expr> {
-        let owner = left.ty;
+        let owner = if op.kind == Kind::Assignment {
+            if !memory::is_ref(self.prog, left.ty) {
+                return Err("expected Rust compound assignment reference".into());
+            }
+            self.prog.pointee(left.ty).unwrap()
+        } else {
+            left.ty
+        };
         if self.names.core_shadowed || self.names.unresolved_operator(owner, op.method) {
             return Err(format!("unresolved Rust operator '{}'", op.token));
         }
