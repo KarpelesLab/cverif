@@ -45,7 +45,8 @@ impl<'a> Parser<'_, 'a> {
             x
         };
         let ty = x.ty;
-        if !(self.ordered_scalar(ty) || method == "partial_cmp" && float(ty)) {
+        if !(self.ordered_scalar(ty) || self.names.enum_comparison(ty, method) || method == "partial_cmp" && float(ty))
+        {
             return Err("unsupported Rust scalar comparison".into());
         }
         let y = if args.eat("&") {

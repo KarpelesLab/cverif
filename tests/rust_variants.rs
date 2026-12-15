@@ -973,7 +973,7 @@ fn failed_tuple_test_does_not_skip_or_repeat_the_initializer() {
 #[test]
 fn rustc_derived_enum_comparisons() {
     let source = include_str!("corpus/rust_enum_comparisons.rs");
-    rust_source::check_fixture_with("rust_enum_comparisons", 12, |image| {
+    rust_source::check_fixture_with("rust_enum_comparisons", 15, |image| {
         for (function, old, new) in [
             ("signed_lt", "a < b", "a >= b"),
             ("signed_ge", "a >= Alias::Warm", "a > Alias::Warm"),
@@ -990,6 +990,9 @@ fn rustc_derived_enum_comparisons() {
             ("nested_eq", "a == b", "a != b"),
             ("evaluate_once", "advance(x) > advance(x)", "advance(x) < advance(x)"),
             ("evaluate_once", "*x ^ 1", "*x ^ 2"),
+            ("rank", "a.cmp(b)", "b.cmp(a)"),
+            ("order_code", ".unwrap().is_ge()", ".unwrap().is_gt()"),
+            ("order_first", "&Alias::Warm", "&Alias::Cold"),
         ] {
             assert!(source.contains(old));
             let p = cverif::rust::parse_text("comparisons.rs", &source.replace(old, new)).unwrap();
@@ -1066,6 +1069,17 @@ fn enum_operators_require_the_corresponding_builtin_derive() {
     "#;
     assert_eq!(check(traits, hidden, same), Status::Proved);
     assert_eq!(check(traits, hidden, order), Status::Proved);
+    assert_eq!(
+        check(traits, hidden, "(a:Mode)->bool { Ord::cmp(&a,&a).is_eq() }"),
+        Status::Proved
+    );
+    for (traits, f) in [
+        ("PartialEq", "(a:Mode)->bool { a.partial_cmp(&a).is_some() }"),
+        ("PartialEq, PartialOrd", "(a:Mode)->bool { a.cmp(&a).is_eq() }"),
+        ("PartialEq, Eq, Ord", "(a:Mode)->bool { a.cmp(&a).is_eq() }"),
+    ] {
+        assert!(matches!(check(traits, "", f), Status::Unsupported(_)));
+    }
     for f in [
         "(a:Mode)->bool { a.cmp(&a).is_eq() }",
         "(a:Mode)->bool { a.partial_cmp(&a).is_some() }",

@@ -513,7 +513,7 @@ impl<'a> Parser<'_, 'a> {
                 self.core_paths = true;
             } else if memory::is_ref(self.prog, a.ty)
                 && let Some(ty) = self.prog.pointee(a.ty)
-                && self.names.enum_comparison(ty, s)
+                && (ty == self.names.types.ordering || self.names.enum_comparison(ty, s))
             {
                 return self.compare_enum_refs(s, ty, a, b);
             }
@@ -651,6 +651,21 @@ impl<'a> Parser<'_, 'a> {
             return Ok(conversion::defer(a));
         }
         if self.names.types.paths.contains_key(&owner) {
+            // A derived method can be hidden by an inherent method,
+            // including one on a type alias. Qualified Ord calls do
+            // not use this method lookup.
+            if matches!(name, "cmp" | "partial_cmp")
+                && self.names.enum_comparison(owner, name)
+                && self.names.associated.bounds.is_empty()
+                && !self.names.associated.unresolved_alias_methods.contains(name)
+                && !self
+                    .names
+                    .method_candidates
+                    .contains(&self.names.item_path(Some(owner), None, self.module, name))
+            {
+                self.check_memory_method(name)?;
+                return self.scalar_cmp(name, a, args, depth);
+            }
             let path = self.method_path(owner, name, &a)?;
             if self.names.derived_method(owner, name) && self.names.associated.bounds.is_empty() {
                 // An unreadable trait could have an earlier receiver in

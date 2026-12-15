@@ -507,6 +507,10 @@ impl Names {
 
     fn known_import(&self, path: &str) -> bool {
         if self.types.named.contains_key(path)
+            || self.constants.get(path).is_some_and(|c| {
+                path.rsplit_once("::")
+                    .is_some_and(|(owner, _)| self.types.named.get(owner) == Some(&c.ty))
+            })
             || self.types.aliases.contains_key(path)
             || self.standard_trait(path)
             || self.standard_item(path).and_then(super::nonzero::path).is_some()

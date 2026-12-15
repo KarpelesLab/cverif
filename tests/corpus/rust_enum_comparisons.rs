@@ -82,3 +82,12 @@ fn advance(x: &mut u32) -> State {
 
 #[unsafe(no_mangle)]
 pub fn evaluate_once(x: &mut u32) -> bool { advance(x) > advance(x) }
+
+#[unsafe(no_mangle)]
+pub fn rank(a: &Alias, b: &State) -> core::cmp::Ordering { a.cmp(b) }
+
+#[unsafe(no_mangle)]
+pub fn order_code(a: Code, b: Code) -> bool { a.partial_cmp(&b).unwrap().is_ge() }
+
+#[unsafe(no_mangle)]
+pub fn order_first(a: State) -> i8 { Ord::cmp(&a, &Alias::Warm) as i8 }

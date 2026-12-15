@@ -1335,7 +1335,8 @@ requirements.
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this
   assumption. On these fieldless enums, derived `PartialEq` enables
-  `==` and `!=`, and derived `PartialOrd` enables `<`, `<=`, `>` and `>=`.
+  `==` and `!=`, and derived `PartialOrd` enables `<`, `<=`, `>`, `>=`
+  and `partial_cmp`. Deriving both `PartialOrd` and `Ord` enables `cmp`.
   Comparisons use the numeric discriminants with their declared width
   and signedness, even when the declaration lists them out of order.
   This covers type aliases, references to the enum and derived equality
