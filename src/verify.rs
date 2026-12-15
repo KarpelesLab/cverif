@@ -7760,6 +7760,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         "binary calls {name}, whose code is not in the input, for what the source does itself"
                     ))
                 };
+                if p.rust.contains_key(&job.fid)
+                    && crate::rust::symbols::unaligned_helper(&name)
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && called.is_none_or(|a| !code_at(job.image, a))
+                {
+                    return Err(no_code(&name));
+                }
                 // Some soft-float rustc targets lower min/max to C23
                 // helpers with different choices for signed zeros and
                 // NaNs. We have no verified contract for those calls.

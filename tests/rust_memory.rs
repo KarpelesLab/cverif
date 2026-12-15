@@ -3149,28 +3149,26 @@ fn thumbv6m_linked_compiler_builtins_copy() {
     linked_copy("thumbv6m-none-eabi");
 }
 
-fn linked_copy(target: &str) {
+fn linked_runtime(target: &str, file: &str, flags: &[&str]) -> Option<(String, Image)> {
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
         .output()
         .unwrap();
     if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
-        eprintln!("skipping runtime copy test, install the {target} target");
-        return;
+        eprintln!("skipping runtime test, install the {target} target");
+        return None;
     }
-    let file = "rust_runtime_copy.rs";
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
-    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rust_runtime_copy-{target}.elf"));
+    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{file}-{target}.elf"));
     let output = Command::new("rustc")
         .args([
             "--edition=2024",
             "--crate-type=bin",
             "--target",
             target,
-            "-O",
             "-Cpanic=abort",
-            "-Clink-arg=--entry=copy",
         ])
+        .args(flags)
         .arg(&source)
         .arg("-o")
         .arg(&elf)
@@ -3178,8 +3176,53 @@ fn linked_copy(target: &str) {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let src = std::fs::read_to_string(source).unwrap();
-    let prog = cverif::rust::parse_text(file, &src).unwrap();
     let image = Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
+    Some((src, image))
+}
+
+#[test]
+fn thumbv6m_packed_access_executes_linked_helpers() {
+    let file = "rust_runtime_unaligned.rs";
+    let flags = [
+        "-Copt-level=z",
+        "-Clink-arg=--entry=read4",
+        "-Clink-arg=-uread8",
+        "-Clink-arg=-uwrite4",
+        "-Clink-arg=-uwrite8",
+    ];
+    let Some((src, image)) = linked_runtime("thumbv6m-none-eabi", file, &flags) else {
+        return;
+    };
+    let prog = cverif::rust::parse_text(file, &src).unwrap();
+    let report = verify(&prog, &image, &Options::default());
+    for name in ["read4", "read8", "write4", "write8"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        // Some compilers inline the byte accesses. When they emit a
+        // call, returning from that helper immediately must fail.
+        let Some(helper) = image.func(&format!("__aeabi_u{name}")) else {
+            continue;
+        };
+        let mut mutant = image.clone();
+        let seg = mutant
+            .segments
+            .iter_mut()
+            .find(|s| helper.addr >= s.addr && ((helper.addr - s.addr) as usize) < s.data.len())
+            .unwrap();
+        let at = (helper.addr - seg.addr) as usize;
+        seg.data[at..at + 2].copy_from_slice(&0x4770u16.to_le_bytes());
+        let broken = verify(&prog, &mutant, &Options::default());
+        let f = broken.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+fn linked_copy(target: &str) {
+    let file = "rust_runtime_copy.rs";
+    let Some((src, image)) = linked_runtime(target, file, &["-O", "-Clink-arg=--entry=copy"]) else {
+        return;
+    };
+    let prog = cverif::rust::parse_text(file, &src).unwrap();
     let mut opts = Options::default();
     opts.only.push("copy".into());
     opts.rust_panic_abort = true;

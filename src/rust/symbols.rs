@@ -484,11 +484,20 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// A closure, async block or core helper can be emitted as a separate piece of
+/// Thumbv6-M can lower a packed field access to a runtime call at -Oz.
+pub(crate) fn unaligned_helper(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
+    )
+}
+
+/// A closure, async block or runtime helper can be emitted as a separate piece of
 /// machine code. This classification only permits executing its bytes.
 /// It never binds the symbol to a source function or assumes its ABI.
 pub(crate) fn follow_code(symbol: &str) -> bool {
-    closure(symbol)
+    unaligned_helper(symbol)
+        || closure(symbol)
         || symbol.strip_prefix("_R").is_some_and(|s| {
             V0::new(s).ready_poll().is_some()
                 || V0::new(s).reference_eq().is_some()

@@ -902,6 +902,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   following a `u8` starts at offset 2 with `#[repr(C, packed(2))]`.
   `align(N)` raises the alignment of the whole struct and can add trailing
   padding. These rules apply to nested fields, size and offset queries.
+  If rustc turns a packed access into an Arm runtime call, cverif
+  follows the linked instructions of `__aeabi_uread4`, `__aeabi_uread8`,
+  `__aeabi_uwrite4` or `__aeabi_uwrite8`. Supply the linked ELF so the
+  verifier can check the bytes loaded or stored.
   Passing or returning such a struct by value remains unsupported.
 - For `repr(C)` structs passed by value under the native ABI, the
   pair conventions above apply to two numeric or boolean fields. Structs with
