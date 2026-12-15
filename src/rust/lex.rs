@@ -1,12 +1,19 @@
 //! Rust tokens, retaining the spelling and source line. Even in items we cannot
 //! verify, braces in comments and literals must never delimit a function body.
 
-/// An opaque fragment can be passed through token trees. A forwarded
-/// meta item can match another meta capture, even with competing arms.
+/// Opaque fragments survive forwarding through a token tree. Some
+/// kinds can also be recaptured when competing macro arms are present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentKind {
+    Meta,
+    Pattern,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Fragment {
     pub len: u32,
-    pub meta: bool,
+    pub kind: FragmentKind,
 }
 
 #[derive(Clone, Debug)]

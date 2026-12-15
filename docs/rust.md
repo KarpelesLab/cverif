@@ -359,7 +359,13 @@ or recursive module files prevent reading the crate. Reading a source
 string with `rust::parse_text` still requires all modules to be inline.
 
 Expansion handles item and expression invocations, common captures and
-nested repetitions. An expression capture can include explicit type
+nested repetitions. A `pat` capture can include alternatives such as
+`5..=9 | 17` and stops before a guard or initializer. Use
+`$($p:pat_param)|+` to capture separate alternatives. Combining `pat`
+and a literal `|` in a matcher is edition-dependent and unsupported.
+A forwarded pattern stays opaque to literal matching, even through
+a `tt` capture. A `lifetime` capture keeps its spelling and can name
+a label at the call site. An expression capture can include explicit type
 arguments such as `read::<u32, u8>(x)`. Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture
 can carry an attribute path, delimited arguments or a literal name-value

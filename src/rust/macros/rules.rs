@@ -3,7 +3,7 @@
 //! change the meaning of a valid invocation.
 
 use super::{Result, Token, Tokens, opening};
-use crate::rust::lex::Fragment;
+use crate::rust::lex::{Fragment, FragmentKind};
 use std::collections::HashMap;
 
 type Bindings<'s> = HashMap<&'s str, Value<'s>>;
@@ -140,6 +140,17 @@ pub(super) fn expand<'s>(
         let mut vars = Bindings::new();
         let mut input = args;
         let unique = !alternative(arms, args)?;
+        // An older edition can interpret a bar after pat as a matcher
+        // separator. Without the definition's edition, do not guess how
+        // many times to repeat or which pattern the caller passed.
+        if pattern.t.iter().any(|t| t.text == "|")
+            && pattern
+                .t
+                .windows(4)
+                .any(|t| t[0].text == "$" && t[2].text == ":" && t[3].text == "pat")
+        {
+            return Err("edition-dependent Rust macro pattern separator".into());
+        }
         if matches(pattern, &mut input, &mut vars, unique, 0, remaining)? && input.t.is_empty() {
             let mut out = Vec::new();
             transcribe(body, &vars, &mut out, line, context, remaining, &mut Vec::new())?;
@@ -265,6 +276,47 @@ fn turbofish(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
+// Rust's pattern follow set leaves a guard or an initializer to the
+// matcher. A pat_param also leaves a top-level bar for a repetition.
+// Delimited subpatterns and forwarded fragments are each a single tree.
+fn pattern(kind: &str, input: &mut Tokens<'_, '_>, unique: bool) -> Result<()> {
+    let start = input.t.len();
+    let mut after_bar = false;
+    while let Some(token) = input.t.first() {
+        if let Some(fragment) = token.fragment {
+            // With competing arms only one complete forwarded pattern
+            // establishes a match. Two trees can belong to a later arm.
+            if !unique && (fragment.kind != FragmentKind::Pattern || start != input.t.len()) {
+                return Err("opaque Rust macro fragment".into());
+            }
+            tree(input)?;
+            after_bar = false;
+            continue;
+        }
+        if matches!(token.text, "," | "=>" | "=" | "if" | "in") || kind == "pat_param" && token.text == "|" {
+            break;
+        }
+        if !unique {
+            return Err("ambiguous Rust macro pattern".into());
+        }
+        if after_bar && token.text == "|" {
+            return Err("missing Rust pattern after '|'".into());
+        }
+        after_bar = token.text == "|";
+        if token.text == "::" && input.t.get(1).is_some_and(|t| t.text == "<") {
+            turbofish(input)?;
+        } else if matches!(token.text, ";" | "||" | "<" | "<<" | ">" | ">>" | "+" | "/" | ":") {
+            return Err("unsupported Rust macro pattern boundary".into());
+        } else {
+            tree(input)?;
+        }
+    }
+    if after_bar {
+        return Err("missing Rust pattern after '|'".into());
+    }
+    Ok(())
+}
+
 fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Option<Vec<Token<'s>>>> {
     let before = input.t;
     if before.is_empty() {
@@ -272,9 +324,12 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
     }
     let first = input.peek();
     if let Some(fragment) = before[0].fragment
-        && !matches!(kind, "expr" | "expr_2021" | "tt")
+        && !matches!(kind, "expr" | "expr_2021" | "tt" | "pat" | "pat_param")
     {
-        if !last && !(kind == "meta" && fragment.meta) {
+        if kind == "lifetime" {
+            return Ok(None);
+        }
+        if !last && !(kind == "meta" && fragment.kind == FragmentKind::Meta) {
             return Err("opaque Rust macro fragment".into());
         }
         tree(input)?;
@@ -282,6 +337,20 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
     }
     match kind {
         "tt" => tree(input)?,
+        "lifetime" => {
+            // The lexer keeps character literals and their suffixes
+            // together. A lifetime contains only the initial quote.
+            if !first.starts_with('\'') || first[1..].contains('\'') {
+                return Ok(None);
+            }
+            input.next()?;
+        }
+        "pat" | "pat_param" => {
+            pattern(kind, input, last)?;
+            if before.len() == input.t.len() {
+                return Ok(None);
+            }
+        }
         "ident" => {
             if first.starts_with("r#") && !first.contains('"') {
                 input.next()?;
@@ -368,10 +437,14 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             line: before[0].line,
         });
     }
-    if !matches!(kind, "tt" | "ident") {
+    if !matches!(kind, "tt" | "ident" | "lifetime") {
         captured[0].fragment = Some(Fragment {
             len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
-            meta: kind == "meta",
+            kind: match kind {
+                "meta" => FragmentKind::Meta,
+                "pat" | "pat_param" => FragmentKind::Pattern,
+                _ => FragmentKind::Other,
+            },
         });
     }
     Ok(Some(captured))

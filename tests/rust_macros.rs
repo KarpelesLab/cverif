@@ -4,6 +4,73 @@ use cverif::image::Image;
 use cverif::verify::{Status, verify};
 use std::{fs, path::Path, process::Command};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+#[test]
+fn thumb_macro_patterns_and_lifetimes() {
+    let mut changed = include_str!("corpus/rust_macro_patterns.rs").to_owned();
+    for (old, new) in [
+        ("n > 30", "n > 31"),
+        ("5..=9 | 17", "5..=9 | 18"),
+        ("3..=6", "3..=7"),
+        ("left ^ right", "left + right"),
+        ("19u32", "20u32"),
+        ("send_lifetime!('static)", "send_lifetime!('b)"),
+        ("break $dest $value", "break 'outer $value"),
+    ] {
+        assert_eq!(changed.matches(old).count(), 1);
+        changed = changed.replace(old, new);
+    }
+    let p = cverif::rust::parse_text("rust_macro_patterns.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_macro_patterns", 7, |image| {
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 7);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn pattern_fragments_respect_matcher_boundaries() {
+    let src = r#"
+        macro_rules! test {
+            ($p:pat in $value:expr, $(if $guard:expr)?) => { matches!($value, $p $(if $guard)?) as u32 }
+        }
+        #[no_mangle] pub fn f()->u32 { test!(Some(v) in Some(7u32), if v == 7) }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("v == 7", "v == 8"), code),
+        Status::Mismatch(_)
+    ));
+    let adjacent = r#"
+        macro_rules! inner { ($p:pat) => { 1u32 }; ($a:tt $b:tt) => { 2u32 }; }
+        macro_rules! outer { ($a:pat, $b:pat) => { inner!($a $b) }; }
+        #[no_mangle] fn f()->u32 { outer!(3, 4) }
+    "#;
+    assert!(matches!(status(adjacent, code), Status::Unsupported(_)));
+    let src = "macro_rules! m { (PAT) => { 1u32 } } #[no_mangle] fn f()->u32 { m!(ARG) }";
+    for (pat, arg) in [
+        ("$p:pat", ""),
+        ("$p:pat", "1 |"),
+        ("$p:pat", "x + y"),
+        ("$p:pat", "1 || 2"),
+        ("$p:pat", "A::<T,U"),
+        ("$p:pat", "1; 2"),
+        ("$p:pat_param", "1 | 2"),
+        ("$($p:pat)|+", "1 | 2"),
+        ("$a:lifetime", "'a'"),
+        ("$a:lifetime", "name"),
+    ] {
+        let invalid = src.replace("PAT", pat).replace("ARG", arg);
+        let result = status(&invalid, code);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid}: {result:?}");
+    }
+}
+
 fn status(src: &str, code: &[u8]) -> Status {
     let p = cverif::rust::parse_text("app.rs", src).unwrap();
     let i = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
