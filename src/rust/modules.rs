@@ -23,6 +23,7 @@ pub(crate) struct Library {
 
 #[derive(Clone)]
 struct Alias {
+    glob: bool,
     module: String,
     path: String,
 }
@@ -233,6 +234,7 @@ impl Names {
                 self.local_names.insert(key.clone());
                 if self.dependencies.contains_key(name) {
                     let alias = Alias {
+                        glob: false,
                         module: String::new(),
                         path: format!("@{name}"),
                     };
@@ -651,6 +653,7 @@ impl Names {
         // Check invalid super paths even if the import is never used.
         absolute(module, &path)?;
         let alias = Alias {
+            glob: false,
             module: module.to_owned(),
             path,
         };

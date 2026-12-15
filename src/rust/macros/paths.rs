@@ -16,6 +16,7 @@ pub(super) struct Paths<'s> {
 #[derive(Default)]
 pub(in crate::rust) struct Calls {
     resolved: HashMap<(String, String), String>,
+    pub(super) prelude: HashMap<(String, String), Arc<[String]>>,
     pub(in crate::rust) private: HashSet<String>,
     pub(in crate::rust) exported: HashSet<String>,
 }
@@ -23,11 +24,18 @@ pub(in crate::rust) struct Calls {
 impl Calls {
     pub(in crate::rust) fn extend(&mut self, calls: Self) {
         self.resolved.extend(calls.resolved);
+        self.prelude.extend(calls.prelude);
         self.private.extend(calls.private);
         self.exported.extend(calls.exported);
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
+        for (key, origin) in &self.prelude {
+            let (module, name) = key;
+            if !names.prelude_compatible(module, name, origin, self.resolved.contains_key(key)) {
+                return Err(format!("ambiguous Rust external macro import '{name}'"));
+            }
+        }
         for ((module, path), expected) in &self.resolved {
             if names.resolve_macro(module, path)? != *expected {
                 return Err(format!("item expansion changed the Rust macro path '{path}'"));
@@ -141,7 +149,7 @@ impl<'s> Paths<'s> {
                 let group = src.group(src.peek())?;
                 let def = Definition {
                     name,
-                    imported: false,
+                    prelude: None,
                     body: group.t.into(),
                 };
                 textual.insert(name, def.clone());
@@ -180,7 +188,7 @@ impl<'s> Paths<'s> {
     ) -> Result<()> {
         for (name, alias) in bare_imports(head)? {
             let key = modules::join(module, alias);
-            let actual = defs.iter().rev().find(|d| !d.imported && d.name == name);
+            let actual = defs.iter().rev().find(|d| d.prelude.is_none() && d.name == name);
             if let Some((def, _)) = self.private.get(&key) {
                 if !actual.is_some_and(|d| std::ptr::eq(d.name, def.name)) {
                     return Err(format!("item expansion changed the Rust macro import '{key}'"));
@@ -213,7 +221,7 @@ impl<'s> Paths<'s> {
             *remaining = remaining.checked_sub(body.len()).ok_or("Rust macro import limit")?;
             Definition {
                 name,
-                imported: false,
+                prelude: None,
                 body: external::tokens(body),
             }
         } else if let Some((def, visible)) = self.private.get(&target) {

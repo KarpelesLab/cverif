@@ -30,21 +30,6 @@ impl<'s> Expander<'_, 's> {
         Ok(())
     }
 
-    // A named import or glob can take precedence over the external macro
-    // prelude, even if declared after a call in the same module.
-    pub(super) fn check_imports(&self) -> Result<()> {
-        for (module, name) in &self.imported_calls {
-            if self
-                .imports
-                .get(module)
-                .is_some_and(|i| i.contains("*") || i.contains(name))
-            {
-                return Err(format!("ambiguous Rust external macro import '{name}'"));
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn import_crate(&mut self, mut head: Tokens<'_, 's>, selected: Option<&[&str]>) -> Result<()> {
         head.expect("extern")?;
         head.expect("crate")?;
@@ -64,7 +49,7 @@ impl<'s> Expander<'_, 's> {
             self.defs.push(Definition {
                 name: "<pending import>",
                 body: Arc::from([]),
-                imported: true,
+                prelude: Some(Arc::from([])),
             });
             return Ok(());
         };
@@ -85,11 +70,10 @@ impl<'s> Expander<'_, 's> {
                 .remaining
                 .checked_sub(body.len())
                 .ok_or("Rust macro import limit")?;
-            let body = tokens(body);
             self.defs.push(Definition {
                 name,
-                body,
-                imported: true,
+                body: tokens(body),
+                prelude: Some(body.clone()),
             });
         }
         Ok(())

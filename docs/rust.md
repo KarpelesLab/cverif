@@ -258,8 +258,9 @@ the defining library, even when an intermediate crate renamed the macro.
 A glob such as `use helpers::*;` or `use crate::tools::*;` imports
 visible path-based macros, including public re-exports. A macro and a
 function with the same name can coexist. An explicit macro import takes
-precedence over a glob. Globs that supply different macros under the same
-name, cyclic glob dependencies, and external macros needed to discover
+precedence over a glob or a `#[macro_use]` crate import. A glob can
+repeat the same export as `#[macro_use]`. Competing definitions from
+globs, cyclic glob dependencies, and external macros needed to discover
 source modules remain unsupported.
 
 Expansion handles item and expression invocations, common captures and

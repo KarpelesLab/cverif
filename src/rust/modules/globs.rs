@@ -356,6 +356,7 @@ impl Names {
                         join("crate", &target)
                     };
                     let alias = Alias {
+                        glob: true,
                         module: String::new(),
                         path,
                     };

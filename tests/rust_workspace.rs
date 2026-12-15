@@ -173,6 +173,31 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
     let selective = "#[macro_use(add)] extern crate helpers as h;";
     assert_eq!(check(import, "add!(x)").unwrap(), Status::Proved);
     assert_eq!(check(selective, "add!(x)").unwrap(), Status::Proved);
+    for other in [
+        "use helpers::*;",
+        "use helpers::add as unrelated;",
+        "mod values { pub fn add(){} } use values::*;",
+    ] {
+        assert_eq!(
+            check(&format!("{import} {other}"), "add!(x)").unwrap(),
+            Status::Proved,
+            "{other}"
+        );
+    }
+    assert!(matches!(
+        check(&format!("{import} use helpers::extra as add;"), "add!(x)"),
+        Ok(Status::Mismatch(_))
+    ));
+    let conflict = "mod other { pub(crate) use helpers::extra as add; }";
+    for use_glob in [
+        "use other::*;",
+        "macro_rules! grab { () => { use other::*; } } grab!();",
+    ] {
+        assert!(
+            check(&format!("{import} {conflict} {use_glob}"), "add!(x)").is_err(),
+            "{use_glob}"
+        );
+    }
     for (prefix, expression) in [
         ("", "helpers::add!(x)"),
         ("macro_rules! inner { ($x:expr)=>{$x} }", "helpers::add!(x)"),
@@ -513,6 +538,8 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         mod factory {
             use my_math::*;
             create_glob!(item_from_glob);
+            #[unsafe(no_mangle)]
+            pub extern "C" fn prelude_glob(x:u32)->u32 { tweak!(x).wrapping_add(45) }
         }
         mod nested {
             use my_math::prelude::*;
@@ -628,6 +655,7 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
                 "via_import",
                 "item_by_path",
                 "item_from_glob",
+                "prelude_glob",
                 "macro_from_glob"
             ]
             .iter()

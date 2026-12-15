@@ -33,7 +33,8 @@ use std::{
 pub(super) struct Definition<'s> {
     name: &'s str,
     body: Arc<[Token<'s>]>,
-    imported: bool,
+    // The original export identifies the same macro across re-exports.
+    prelude: Option<Arc<[String]>>,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -68,8 +69,6 @@ struct Expander<'o, 's> {
     calls: Calls,
     defs: Scope<'s>,
     exports: Exports,
-    imported_calls: HashSet<(String, &'s str)>,
-    imports: HashMap<String, HashSet<&'s str>>,
     module: String,
     children: HashMap<String, Scope<'s>>,
     remaining: usize,
@@ -150,8 +149,6 @@ pub(super) fn expand<'s>(
         calls: Calls::default(),
         defs,
         exports: Exports::new(),
-        imported_calls: HashSet::new(),
-        imports: HashMap::new(),
         module: String::new(),
         children: HashMap::new(),
         remaining: 200_000,
@@ -159,7 +156,6 @@ pub(super) fn expand<'s>(
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, module, 0)?;
-    expander.check_imports()?;
     Ok(Expansion {
         calls: expander.calls,
         exports: expander.exports,
@@ -240,7 +236,9 @@ impl<'s> Expander<'_, 's> {
                 }
                 // Exported macros can be visible at the crate root
                 // outside their textual scope, even from a child file.
-                if exported && (builtin::standard(name) || self.defs.iter().any(|d| d.imported && d.name == name)) {
+                if exported
+                    && (builtin::standard(name) || self.defs.iter().any(|d| d.prelude.is_some() && d.name == name))
+                {
                     return Err(format!("an exported macro may shadow {name}!"));
                 }
                 let open = src.peek();
@@ -267,7 +265,7 @@ impl<'s> Expander<'_, 's> {
                 }
                 self.defs.push(Definition {
                     name,
-                    imported: false,
+                    prelude: None,
                     body: group.t.into(),
                 });
                 continue;
@@ -319,12 +317,6 @@ impl<'s> Expander<'_, 's> {
                 }
                 if whole.iter().any(|t| matches!(t.text, "cfg" | "r#cfg")) {
                     return Err("a Rust import may shadow cfg!".into());
-                }
-                if self.defs.iter().any(|d| d.imported) {
-                    self.imports
-                        .entry(module.to_owned())
-                        .or_default()
-                        .extend(whole.iter().map(|t| t.text.strip_prefix("r#").unwrap_or(t.text)));
                 }
             }
             let import = macro_use.is_some();
@@ -414,7 +406,13 @@ impl<'s> Expander<'_, 's> {
                 }]
             }));
         }
-        let def = if let Some(def) = self.defs.iter().rev().find(|d| d.name == name) {
+        let lexical = self.defs.iter().rev().find(|d| d.name == name);
+        if let Some(origin) = lexical.and_then(|d| d.prelude.as_ref()) {
+            self.calls
+                .prelude
+                .insert((self.module.clone(), name.into()), origin.clone());
+        }
+        let def = if let Some(def) = lexical.filter(|d| d.prelude.is_none()) {
             def.clone()
         } else if let Some(def) =
             self.sources
@@ -422,12 +420,11 @@ impl<'s> Expander<'_, 's> {
                 .definition(&mut self.calls, &self.module, name, &mut self.remaining)?
         {
             def
+        } else if let Some(def) = lexical {
+            def.clone()
         } else {
             return Ok(None);
         };
-        if def.imported {
-            self.imported_calls.insert((self.module.clone(), def.name));
-        }
         self.context = self.context.checked_add(1).ok_or("Rust macro invocation limit")?;
         rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining).map(Some)
     }

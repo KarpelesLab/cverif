@@ -10,6 +10,7 @@ pub(in crate::rust::modules) type MacroMembers = BTreeMap<String, BTreeMap<Strin
 pub(in crate::rust::modules) struct MacroBinding {
     target: String,
     visible: Visibility,
+    glob: bool,
     body: Option<Arc<[String]>>,
 }
 
@@ -18,6 +19,7 @@ impl MacroBinding {
         Self {
             target: format!("@${}::{item}", lib.macro_root),
             visible: Visibility::Public,
+            glob: false,
             body: Some(body.clone()),
         }
     }
@@ -53,6 +55,23 @@ impl Names {
     fn macro_binding(&self, key: &str) -> Option<&MacroBinding> {
         let (module, name) = split(key);
         self.macro_bindings.get(module)?.get(name)
+    }
+
+    /// An explicit macro import wins over #[macro_use]. A glob may
+    /// repeat the very same export, but competing origins are ambiguous.
+    /// Also reject a named import whose definition was never resolved.
+    pub(in crate::rust) fn prelude_compatible(
+        &self,
+        module: &str,
+        name: &str,
+        origin: &Arc<[String]>,
+        resolved: bool,
+    ) -> bool {
+        let key = join(module, name);
+        if let Some(binding) = self.macro_binding(&key) {
+            return resolved && !binding.glob || binding.body.as_ref().is_some_and(|body| Arc::ptr_eq(body, origin));
+        }
+        self.aliases.get(&key).is_none_or(|alias| alias.glob)
     }
 
     pub(in crate::rust) fn resolve_macro(&self, module: &str, path: &str) -> Result<String> {
@@ -113,6 +132,7 @@ impl Names {
                 MacroBinding {
                     target: name.clone(),
                     visible: Visibility::Public,
+                    glob: false,
                     body: None,
                 },
             );
@@ -152,6 +172,7 @@ impl Names {
                         Visibility::Public
                     },
                     target,
+                    glob: false,
                     body: None,
                 }
             } else if let Some(binding) = self.external_macro(&target) {
@@ -207,6 +228,7 @@ impl Names {
             if !binding.visible.contains(module) {
                 return Err(format!("private Rust macro import '{}'", alias.key));
             }
+            binding.glob = false;
             binding.visible = binding.visible.max(alias.visible.clone());
             self.macro_bindings
                 .entry(module.into())
@@ -243,6 +265,7 @@ impl Names {
                     return Err("a Rust glob may shadow cfg!".into());
                 }
                 let mut binding = binding.clone();
+                binding.glob = true;
                 binding.visible = binding.visible.max(visible.clone());
                 if let Some(prior) = selected.get_mut(name) {
                     if !prior.same(&binding) {
