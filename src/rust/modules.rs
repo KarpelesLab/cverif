@@ -471,13 +471,7 @@ impl Names {
         let item = self.standard_item(path)?;
         matches!(
             item,
-            "cmp::min"
-                | "cmp::max"
-                | "cmp::Ord::min"
-                | "cmp::Ord::max"
-                | "cmp::Ord::clamp"
-                | "cmp::Ord::cmp"
-                | "cmp::PartialOrd::partial_cmp"
+            "cmp::min" | "cmp::max" | "cmp::Ord::min" | "cmp::Ord::max" | "cmp::Ord::clamp"
         )
         .then_some(item)
     }

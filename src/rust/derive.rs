@@ -336,14 +336,6 @@ fn member(base: &Expr, ty: TypeId, offset: u32) -> Result<Expr> {
 }
 
 impl Parser<'_, '_> {
-    pub(super) fn compare_enum_refs(&mut self, op: &str, ty: TypeId, a: Expr, b: Expr) -> Result<Expr> {
-        let (left, a) = self.save("<enum lhs>", a);
-        let (right, b) = self.save("<enum rhs>", b);
-        let a = self.load_pointee(a.loc, ty, a);
-        let b = self.load_pointee(b.loc, ty, b);
-        Ok(sequence(left, sequence(right, self.binary(op, a, b)?)))
-    }
-
     pub(super) fn derived_equality(&self, ty: TypeId) -> bool {
         let owner = if memory::is_ref(self.prog, ty) {
             self.prog.pointee(ty).unwrap()

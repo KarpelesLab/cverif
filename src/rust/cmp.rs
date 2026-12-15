@@ -3,6 +3,27 @@ use super::block_expr::sequence;
 use super::expr::{INFER, cast, expr, float, integer};
 use super::*;
 
+pub(super) fn comparison_op(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "eq" => "==",
+        "ne" => "!=",
+        "lt" => "<",
+        "le" => "<=",
+        "gt" => ">",
+        "ge" => ">=",
+        _ => return None,
+    })
+}
+
+fn comparison_trait(method: &str) -> Option<&'static str> {
+    match method {
+        "cmp" => Some("Ord"),
+        "eq" | "ne" => Some("PartialEq"),
+        "partial_cmp" | "lt" | "le" | "gt" | "ge" => Some("PartialOrd"),
+        _ => None,
+    }
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(super) fn ordered_scalar(&self, ty: TypeId) -> bool {
         integer(ty)
@@ -15,6 +36,112 @@ impl<'a> Parser<'_, 'a> {
             || non_null::niche(self.prog, ty)
     }
 
+    pub(super) fn compare_scalar_refs(&mut self, op: &str, ty: TypeId, a: Expr, b: Expr) -> Result<Expr> {
+        let (left, a) = self.save("<comparison lhs>", a);
+        let (right, b) = self.save("<comparison rhs>", b);
+        let a = self.load_pointee(a.loc, ty, a);
+        let b = self.load_pointee(b.loc, ty, b);
+        Ok(sequence(left, sequence(right, self.binary(op, a, b)?)))
+    }
+
+    fn comparison_path(&self, spelling: &str, path: &str, method: &str) -> bool {
+        let Some(interface) = comparison_trait(method) else {
+            return false;
+        };
+        if let Some(item) = self.names.standard_item(path) {
+            return item.strip_prefix("cmp::") == Some(interface);
+        }
+        spelling == interface
+            && path == modules::join(self.module, spelling)
+            && !self.names.is_imported(path)
+            && self.unshadowed_prelude(interface)
+    }
+
+    /// Resolve a fully qualified scalar method before the lookup for
+    /// nominal owners. Keep type parameters in the bound resolver.
+    pub(super) fn qualified_cmp(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
+        let mut scan = *c;
+        scan.expect("<")?;
+        let owner = scan.peek();
+        if owner == "Self" || self.names.primitive_params.contains(&modules::join(self.module, owner)) {
+            return Ok(None);
+        }
+        let Ok(ty) = scan.scalar_type(&self.names, self.module) else {
+            return Ok(None);
+        };
+        if !scan.eat("as") {
+            return Ok(None);
+        }
+        let spelling = scan.peek();
+        let Ok(path) = methods::qualified(&mut scan, &self.names, self.module) else {
+            return Ok(None);
+        };
+        if !scan.eat(">") || !scan.eat("::") || !self.comparison_path(spelling, &path, scan.peek()) {
+            return Ok(None);
+        }
+        let method = scan.next()?;
+        if !(self.ordered_scalar(ty)
+            || float(ty)
+            || self.names.enum_comparison(ty, comparison_op(method).unwrap_or(method)))
+        {
+            return Ok(None);
+        }
+        *c = scan;
+        self.cmp_refs(method, Some(ty), c.group("(")?, depth).map(Some)
+    }
+
+    pub(super) fn comparison_item(
+        &mut self,
+        spelling: &str,
+        path: &str,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        let Some((owner, method)) = path.rsplit_once("::") else {
+            return Ok(None);
+        };
+        let prefix = spelling.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+        if self.comparison_path(prefix, owner, method) {
+            return self.cmp_refs(method, None, c.group("(")?, depth).map(Some);
+        }
+        let ty = self.names.types.ordering;
+        if self.names.standard_item(owner) != Some("cmp::Ordering") && self.names.types.named.get(owner) != Some(&ty) {
+            return Ok(None);
+        }
+        let mut args = c.group("(")?;
+        if comparison_trait(method).is_some() {
+            self.check_memory_method(method)?;
+            return self.cmp_refs(method, Some(ty), args, depth).map(Some);
+        }
+        let x = if method == "clone" {
+            self.comparison_operand(&mut args, Some(ty), depth)?
+        } else {
+            self.value_at(&mut args, Some(ty), depth + 1)?
+        };
+        if !args.t.is_empty() {
+            args.expect(",")?;
+        }
+        if matches!(method, "min" | "max" | "clamp") {
+            self.check_memory_method(method)?;
+            return self.ord_call(method, x, args, depth).map(Some);
+        }
+        self.ordering_method(x, method, args, depth).map(Some)
+    }
+
+    /// Consume an explicit borrow directly, including promoted constants.
+    /// An existing reference must point to the expected type.
+    fn comparison_operand(&mut self, args: &mut Cursor<'a>, owner: Option<TypeId>, depth: usize) -> Result<Expr> {
+        if args.eat("&") {
+            args.eat("mut");
+            return self.value_at(args, owner, depth + 1);
+        }
+        let r = self.parse_expr(args, 1, depth + 1)?;
+        if !memory::is_ref(self.prog, r.ty) || owner.is_some_and(|ty| self.prog.pointee(r.ty) != Some(ty)) {
+            return Err("expected a reference to the compared Rust type".into());
+        }
+        Ok(self.load_pointee(r.loc, self.prog.pointee(r.ty).unwrap(), r))
+    }
+
     /// A type-qualified or trait-qualified comparison takes both
     /// arguments by reference. A concrete receiver must agree with the
     /// type written at the call site.
@@ -25,17 +152,12 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
-        let receiver = self.parse_expr(&mut args, 1, depth + 1)?;
-        if !memory::is_ref(self.prog, receiver.ty) || owner.is_some_and(|ty| self.prog.pointee(receiver.ty) != Some(ty))
-        {
-            return Err("expected a Rust comparison reference".into());
-        }
+        let receiver = self.comparison_operand(&mut args, owner, depth)?;
         args.expect(",")?;
         self.scalar_cmp(method, receiver, args, depth)
     }
 
-    /// Compare typed scalars only. Handle the borrowed operand directly
-    /// when the borrow is consumed here, including a promoted constant.
+    /// Compare the receiver with one borrowed operand, in source order.
     pub(super) fn scalar_cmp(&mut self, method: &str, x: Expr, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.core_paths = true;
         let loc = x.loc;
@@ -45,24 +167,22 @@ impl<'a> Parser<'_, 'a> {
             x
         };
         let ty = x.ty;
-        if !(self.ordered_scalar(ty) || self.names.enum_comparison(ty, method) || method == "partial_cmp" && float(ty))
+        let op = comparison_op(method);
+        if !(self.ordered_scalar(ty)
+            || self.names.enum_comparison(ty, op.unwrap_or(method))
+            || method != "cmp" && float(ty)
+            || matches!(method, "eq" | "ne") && self.derived_equality(ty))
         {
             return Err("unsupported Rust scalar comparison".into());
         }
-        let y = if args.eat("&") {
-            args.eat("mut");
-            self.value_at(&mut args, Some(ty), depth + 1)?
-        } else {
-            let r = self.parse_expr(&mut args, 1, depth + 1)?;
-            if !memory::is_ref(self.prog, r.ty) || self.prog.pointee(r.ty) != Some(ty) {
-                return Err("expected a reference to the compared Rust type".into());
-            }
-            self.load_pointee(r.loc, ty, r)
-        };
+        let y = self.comparison_operand(&mut args, Some(ty), depth)?;
         args.eat(",");
         args.done()?;
         let (first, x) = self.save("<comparison receiver>", x);
         let (second, y) = self.save("<comparison operand>", y);
+        if let Some(op) = op {
+            return Ok(sequence(first, sequence(second, self.binary(op, x, y)?)));
+        }
         let less = self.binary("<", x.clone(), y.clone())?;
         let more = self.binary(">", x.clone(), y.clone())?;
         let ordering = self.names.types.ordering;
@@ -96,6 +216,10 @@ impl<'a> Parser<'_, 'a> {
             return Ok(sequence(save, sequence(setup, value)));
         }
         args.done()?;
+        if name == "clone" {
+            self.check_memory_method(name)?;
+            return Ok(a);
+        }
         if name == "reverse" {
             return Ok(cast(expr(loc, SCHAR, EK::Neg(Box::new(cast(a, SCHAR)))), ty));
         }
@@ -145,11 +269,6 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn cmp_item(&mut self, item: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let method = item.strip_prefix("cmp::").ok_or("expected Rust cmp item")?;
-        match method {
-            "Ord::cmp" => return self.cmp_refs("cmp", None, c.group("(")?, depth),
-            "PartialOrd::partial_cmp" => return self.cmp_refs("partial_cmp", None, c.group("(")?, depth),
-            _ => {}
-        }
         let method = method.strip_prefix("Ord::").unwrap_or(method);
         let args_type = if c.peek() == "<" && c.t.get(1).is_some_and(|t| t.text == "_") {
             c.expect("<")?;

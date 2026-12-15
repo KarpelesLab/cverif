@@ -3551,6 +3551,68 @@ fn rustc_ordering_and_comparison_chains() {
 }
 
 #[test]
+fn rustc_comparison_methods_and_borrowed_scalars() {
+    let src = r#"#![no_std]
+        use core::cmp::{Ordering, PartialOrd as Compare};
+        use Ordering::*;
+        #[unsafe(no_mangle)] pub fn static_call(x:u32,y:u32)->bool { <u32 as Ord>::cmp(&x,&y).is_eq() }
+        #[unsafe(no_mangle)] pub fn method(x:u32,y:u32)->bool { x.gt(&y) }
+        #[unsafe(no_mangle)] pub fn first(x:u32,y:u32)->bool { PartialEq::eq(&x,&y) }
+        #[unsafe(no_mangle)] pub fn explicit(x:i32,y:i32)->bool { core::cmp::PartialOrd::gt(&x,&y) }
+        #[unsafe(no_mangle)] pub fn reverse(x:Ordering)->Ordering { Ordering::reverse(x) }
+        #[unsafe(no_mangle)] pub fn predicate(x:Ordering)->bool { Ordering::is_le(x) }
+        #[unsafe(no_mangle)] pub fn local(x:Ordering)->bool { x.clone().is_ge() }
+        #[unsafe(no_mangle)] pub fn chain(x:Ordering,y:Ordering)->Ordering { Ordering::then(x,y) }
+        #[unsafe(no_mangle)] pub fn same(x:&u32,y:&u32)->bool { x==y }
+        #[unsafe(no_mangle)] pub fn by_ref(x:&i16,y:&i16)->bool { x<y }
+        #[unsafe(no_mangle)] pub fn alias(x:&u16,y:&u16)->bool { <u16 as Compare>::ge(x,y) }
+        #[unsafe(no_mangle)] pub fn promoted(x:u32)->bool { u32::lt(&5,&x) }
+        #[unsafe(no_mangle)] pub fn stack(a:u32,b:u32,c:u32,d:u32,x:i32,y:i32)->bool { x.le(&y) && a.ne(&b) && c.eq(&d) }
+        #[unsafe(no_mangle)] pub fn variants(x:Ordering)->u8 { match Ordering::clone(&x) { Less=>2, Equal=>1, Greater=>7 } }
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv6m-none-eabi"] {
+        let Some(image) = compile("cmp-methods", src, target, false) else {
+            continue;
+        };
+        proved(check(&image, src), src);
+        for (name, old, replacement) in [
+            ("static_call", "is_eq", "is_ne"),
+            ("method", "gt", "ge"),
+            ("first", "::eq", "::ne"),
+            ("explicit", "::gt", "::lt"),
+            ("reverse", "Ordering::reverse(x)", "x"),
+            ("predicate", "is_le", "is_lt"),
+            ("local", "is_ge", "is_gt"),
+            ("chain", "then(x,y)", "then(y,x)"),
+            ("same", "x==y", "x!=y"),
+            ("by_ref", "x<y", "x<=y"),
+            ("alias", "::ge", "::gt"),
+            ("promoted", "&5", "&6"),
+            ("stack", "x.le", "x.lt"),
+            ("variants", "Less=>2", "Less=>3"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, replacement);
+        }
+    }
+}
+
+#[test]
+fn ordering_globs_respect_explicit_names() {
+    let image = Image::from_raw(&[0x01, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for root in ["std", "core"] {
+        let source = format!(
+            "mod inner {{ use {root}::cmp::Ordering::*; use {root}::cmp::Ordering::Greater as Less; #[no_mangle] pub fn f()->i8 {{ Less as i8 }} }}"
+        );
+        assert_eq!(check(&image, &source).funcs[0].status, Status::Proved);
+        let changed = source.replace("Greater as Less", "Equal as Less");
+        assert!(matches!(check(&image, &changed).funcs[0].status, Status::Mismatch(_)));
+        let hidden =
+            format!("mod {root} {{}} use {root}::cmp::Ordering::*; #[no_mangle] fn f()->i8 {{ Greater as i8 }}");
+        assert!(cverif::rust::parse_text("shadow.rs", &hidden).is_err());
+    }
+}
+
+#[test]
 fn rustc_partial_and_total_float_ordering() {
     let src = r#"#![no_std]
         use core::cmp::Ordering;
@@ -3559,6 +3621,8 @@ fn rustc_partial_and_total_float_ordering() {
         #[unsafe(no_mangle)] pub fn zeros(a:f32,b:f32)->bool{core::cmp::PartialOrd::partial_cmp(&a,&b).unwrap_or(Ordering::Less).is_eq()}
         #[unsafe(no_mangle)] pub fn flipped(a:f32,b:f32)->Ordering{a.total_cmp(&b).reverse()}
         #[unsafe(no_mangle)] pub fn classify(a:f32,b:f32)->u32{match a.partial_cmp(&b){Some(Ordering::Less)=>1, Some(Ordering::Greater)=>2, Some(Ordering::Equal)=>3, None=>4}}
+        #[unsafe(no_mangle)] pub fn unordered(a:f32,b:f32)->bool{a.ne(&b)}
+        #[unsafe(no_mangle)] pub fn le_ref(a:&f64,b:&f64)->bool{f64::le(a,b)}
     "#;
     let Some(image) = compile("float-ordering", src, "thumbv7em-none-eabihf", true) else {
         return;
@@ -3575,6 +3639,8 @@ fn rustc_partial_and_total_float_ordering() {
     );
     changed_function_mismatches(&image, src, "flipped", ".reverse()", "");
     changed_function_mismatches(&image, src, "classify", "None=>4", "None=>3");
+    changed_function_mismatches(&image, src, "unordered", "a.ne(&b)", "a.lt(&b) || a.gt(&b)");
+    changed_function_mismatches(&image, src, "le_ref", "::le", "::lt");
 }
 
 #[test]
@@ -3584,6 +3650,14 @@ fn comparisons_require_known_types_traits_and_layouts() {
         "trait Ext { fn cmp(self, y:&u32)->bool; } #[no_mangle] fn f(x:u32)->bool{x.cmp(&0)}",
         "use unknown::Ext; #[no_mangle] fn f(x:u32)->bool{x.cmp(&0).is_eq()}",
         "struct Ord; #[no_mangle] fn f(x:u32)->bool{Ord::cmp(&x,&x).is_lt()}",
+        "struct PartialOrd; #[no_mangle] fn f(x:u32)->bool{PartialOrd::gt(&x,&x)}",
+        "trait Ext { fn gt(self, y:&u32)->bool; } #[no_mangle] fn f(x:u32)->bool{x.gt(&0)}",
+        "use unknown::Cmp as PartialEq; #[no_mangle] fn f(x:u32)->bool{PartialEq::eq(&x,&x)}",
+        "struct Ord; #[no_mangle] fn f(x:u32)->bool{<u32 as Ord>::cmp(&x,&x).is_eq()}",
+        "#[no_mangle] fn f(x:u32)->bool{<u32 as PartialOrd>::gt(x,&x)}",
+        "#[no_mangle] fn f(x:u32)->bool{u32::ne(&x,x)}",
+        "#[no_mangle] fn f(x:u32,y:i32)->bool{PartialEq::eq(&x,&y)}",
+        "#[no_mangle] fn f(x:u32)->bool{<i32 as PartialEq>::eq(&x,&x)}",
         "mod core {} #[no_mangle] fn f()->i8{core::cmp::Ordering::Less as i8}",
         "#[repr(i8)] enum Ordering{Less=-1,Equal,Greater} #[no_mangle] fn f(x:Ordering)->bool{x.is_le()}",
         "#[no_mangle] fn f(x:Option<core::cmp::Ordering>)->bool{x.is_none()}",

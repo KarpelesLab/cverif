@@ -1240,10 +1240,16 @@ requirements.
   [target model and its limits](limits.md), including NaN handling.
   Soft-float helpers must be available to the verifier.
 - Use `cmp` or `partial_cmp` to compare integers, booleans, characters
-  and supported nonzero values. The verifier recognizes
+  and supported nonzero values. Comparison methods include `eq`, `ne`,
+  `lt`, `le`, `gt` and `ge`. These work with dot syntax, as in
+  `x.gt(&y)`, and with explicit calls such as `PartialEq::eq(&x, &y)`
+  and `<u32 as Ord>::cmp(&x, &y)`. When two references to supported
+  scalars are compared, the verifier compares the values they point to.
+- The verifier recognizes
   `core::cmp::Ordering` in signatures, comparisons, integer casts and
   patterns. It checks `Less`, `Equal` and `Greater` as the signed byte
-  values −1, 0 and 1. Predicates such as `is_lt()`, `reverse()` and
+  values −1, 0 and 1. A module can bring all three variants into scope
+  with `use core::cmp::Ordering::*;`. Predicates such as `is_lt()`, `reverse()` and
   chained comparisons are supported. In `a.cmp(&b).then_with(|| c.cmp(&d))`
   the second comparison runs only on a tie. With `then`, the argument
   runs even when the first comparison decides the result.

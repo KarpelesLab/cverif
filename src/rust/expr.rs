@@ -521,9 +521,9 @@ impl<'a> Parser<'_, 'a> {
                 self.core_paths = true;
             } else if memory::is_ref(self.prog, a.ty)
                 && let Some(ty) = self.prog.pointee(a.ty)
-                && (ty == self.names.types.ordering || self.names.enum_comparison(ty, s))
+                && (self.ordered_scalar(ty) || float(ty) || self.names.enum_comparison(ty, s))
             {
-                return self.compare_enum_refs(s, ty, a, b);
+                return self.compare_scalar_refs(s, ty, a, b);
             }
             // Raw thin pointers compare addresses. References normally
             // compare their contents, potentially through a user trait.
@@ -724,7 +724,9 @@ impl<'a> Parser<'_, 'a> {
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
         }
-        if matches!(name, "cmp" | "partial_cmp") && (self.ordered_scalar(owner) || float(owner)) {
+        if (matches!(name, "cmp" | "partial_cmp") || cmp::comparison_op(name).is_some())
+            && (self.ordered_scalar(owner) || float(owner))
+        {
             self.check_memory_method(name)?;
             return self.scalar_cmp(name, a, args, depth);
         }
@@ -1084,7 +1086,7 @@ impl<'a> Parser<'_, 'a> {
     /// primitive items. A type-qualified call supplies the receiver
     /// explicitly, unlike dot syntax with automatic dereferencing.
     fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
-        if matches!(c.peek(), "cmp" | "partial_cmp") {
+        if matches!(c.peek(), "cmp" | "partial_cmp") || cmp::comparison_op(c.peek()).is_some() {
             let method = c.next()?;
             self.check_memory_method(method)?;
             return self.cmp_refs(method, Some(ty), c.group("(")?, depth);
@@ -1157,6 +1159,9 @@ impl<'a> Parser<'_, 'a> {
             "<" => {
                 if let Some((input, output)) = self.qualified_conversion(c)? {
                     return self.convert_call(c, Some(input), Some(output), depth);
+                }
+                if let Some(value) = self.qualified_cmp(c, depth)? {
+                    return Ok(value);
                 }
                 let mut scan = *c;
                 scan.next()?;
@@ -1483,12 +1488,10 @@ impl<'a> Parser<'_, 'a> {
                     return self.non_null_constructor(method, Some(elem), c, depth);
                 }
                 if c.peek() == "("
-                    && let Some((interface, method)) = name.split_once("::")
-                    && matches!((interface, method), ("Ord", "cmp") | ("PartialOrd", "partial_cmp"))
-                    && self.unshadowed_prelude(interface)
                     && !self.functions.contains_key(&path)
+                    && let Some(value) = self.comparison_item(&name, &path, c, depth)?
                 {
-                    return self.cmp_refs(method, None, c.group("(")?, depth);
+                    return Ok(value);
                 }
                 if c.peek() == "("
                     && let Some((interface, method @ ("from" | "into"))) = path.rsplit_once("::")

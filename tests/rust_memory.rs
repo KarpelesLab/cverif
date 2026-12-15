@@ -978,7 +978,7 @@ fn reference_comparisons_do_not_compare_addresses() {
     let f = "#[no_mangle] fn f(p:&u32,q:&u32)->u32 { (p == q) as u32 }";
     let cmp = &[0x88, 0x42, 0x01, 0xd0, 0, 0x20, 0x70, 0x47, 1, 0x20, 0x70, 0x47];
     assert_eq!(raw(&f.replace("&u32", "*const u32"), cmp), Status::Proved);
-    assert!(matches!(raw(f, cmp), Status::Unsupported(_) | Status::Mismatch(_)));
+    assert!(matches!(raw(f, cmp), Status::Mismatch(_)));
 }
 
 #[test]

@@ -262,6 +262,13 @@ impl Names {
             if !source.starts_with('@') {
                 source = self.resolve(&module, &path)?;
             }
+            if self.standard_item(&source) == Some("cmp::Ordering") {
+                for variant in ["Less", "Equal", "Greater"] {
+                    globs.declare(&source, variant, &Visibility::Public);
+                }
+                imports.entry(module).or_default().push((source, visible));
+                continue;
+            }
             if let Some(dependency) = source.strip_prefix('@') {
                 if !globs.members.contains_key(&source) {
                     let (items, macros) = self.dependency_glob(dependency)?;
