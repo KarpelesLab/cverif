@@ -441,7 +441,7 @@ impl<'a> Parser<'_, 'a> {
         {
             return Err("nested Rust references".into());
         }
-        self.names.types.require_layout(x.ty)?;
+        self.names.types.require_borrow(self.prog, x.ty)?;
         let ty = reference(self.prog, x.ty);
         self.prog.strict_aliasing_off = true;
         Ok(expr(x.loc, ty, EK::Addr(place)))

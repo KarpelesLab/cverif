@@ -434,6 +434,8 @@ pub struct Ctx {
     pub(crate) overflow_guessed: bool,
     /// Assumptions of the Rust bodies this check has entered.
     pub(crate) rust: crate::rust::Assumptions,
+    /// Borrowed record layouts used by the Rust bodies entered on this check.
+    pub(crate) rust_layouts: std::collections::BTreeSet<crate::c::ast::TypeId>,
     /// This execution entered Rust source, where moving a float preserves
     /// the bits even for NaNs. Require bit-exact comparisons in that case.
     pub(crate) rust_seen: bool,
@@ -755,6 +757,7 @@ impl Ctx {
             hang_dropped: false,
             overflow_guessed: false,
             rust: Default::default(),
+            rust_layouts: Default::default(),
             rust_seen: false,
             rust_panic_abort: false,
             stack_guard: None,

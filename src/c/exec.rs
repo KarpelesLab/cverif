@@ -7056,6 +7056,10 @@ impl<'a> CExec<'a> {
 
     fn lvalue(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
         let p = self.prog();
+        // Also catches projections through temporary references, e.g. get().field.
+        if !p.rust_layouts.is_empty() && p.rust_layouts.contains_key(&e.ty) {
+            ctx.rust_layouts.insert(e.ty);
+        }
         match &e.kind {
             EK::Local(i) => {
                 let base = self.frames.last().unwrap().locals[*i as usize];
@@ -12192,6 +12196,14 @@ impl<'a> CExec<'a> {
         }
         if let Some(a) = p.rust.get(&fid) {
             ctx.rust_seen = true;
+            if !p.rust_layouts.is_empty() {
+                for ty in f.locals.iter().map(|v| v.ty).chain([f.ty.ret]) {
+                    let ty = p.pointee(ty).unwrap_or(ty);
+                    if p.rust_layouts.contains_key(&ty) {
+                        ctx.rust_layouts.insert(ty);
+                    }
+                }
+            }
             ctx.rust.unchecked |= a.unchecked;
             ctx.rust.native_abi |= a.native_abi;
             ctx.rust.track_caller |= a.track_caller;

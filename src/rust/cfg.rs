@@ -15,6 +15,7 @@ pub struct Options {
     pub complete: bool,
     /// Ordinary integer arithmetic is checked for overflow by the build.
     pub overflow_checks: bool,
+    pub(crate) layouts: std::collections::BTreeMap<String, layout::Layout>,
     pub(crate) cargo: bool,
     /// A same-named Cargo dependency supplies all runtime definitions.
     pub(crate) reexport_only: bool,

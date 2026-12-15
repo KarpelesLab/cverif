@@ -1372,6 +1372,11 @@ fn assemble(
     opts: &Options,
     pres: &[&Pre],
 ) -> Result<(ast::Program, Vec<parse::UnitDecls>), Vec<(Option<usize>, String)>> {
+    if !opts.rust.layouts.is_empty()
+        && (!opts.rust_targets.is_empty() || pres.iter().filter(|p| p.rust.is_some()).count() != 1)
+    {
+        return Err(vec![(None, "--rust-layout requires one standalone Rust crate".into())]);
+    }
     let mut decls = Vec::with_capacity(pres.len());
     let mut prog = ast::Program::new();
     prog.int_enums = opts.short_enums == Some(false);
@@ -1414,7 +1419,14 @@ fn assemble(
                 opts.rust_options(path),
                 &mut libraries,
             )
-            .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
+            // A requested layout must resolve. Lenient mode cannot skip
+            // the crate and continue as if the option had not been given.
+            .map_err(|e| {
+                vec![(
+                    at.filter(|_| opts.rust.layouts.is_empty()),
+                    format!("{}: {e}", path.display()),
+                )]
+            })?;
             parse::UnitDecls::default()
         } else {
             let toks = (pre.toks.iter().cloned())

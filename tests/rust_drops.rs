@@ -208,6 +208,14 @@ fn lifetime_only_guards_require_known_layout_and_check_writeback() {
         assert_eq!(r.funcs.len(), 2, "{:?}", r.absent);
         r.funcs
     };
+    let layout = |image: &Image, facts: &str| {
+        let mut opts = cverif::c::Options::default();
+        opts.rust
+            .add_layout(&format!("writeback::WritebackGuard size=8 align=4 {facts}"))
+            .unwrap();
+        let p = cverif::c::parse_text("writeback.rs", &unknown, &opts).unwrap();
+        verify(&p, image, &Default::default()).funcs
+    };
     thumb_objects("writeback", src, |image, level| {
         for text in [src, &named] {
             for f in check(text, image) {
@@ -220,6 +228,21 @@ fn lifetime_only_guards_require_known_layout_and_check_writeback() {
                 "{level} {f:?}"
             );
         }
+        // The repr(C) fixture independently fixes the offsets of the
+        // image. Check the same source without a representation attribute.
+        let functions = layout(image, "target@0 len@4");
+        assert_eq!(functions.len(), 2);
+        for f in functions {
+            assert_eq!(f.status, Status::Proved, "{level} {f:?}");
+            assert!(
+                f.assumes
+                    .iter()
+                    .any(|a| a.contains("Rust layout writeback::WritebackGuard"))
+            );
+        }
+        let swapped = layout(image, "target@4 len@0");
+        let drop = swapped.iter().find(|f| f.name.ends_with("::drop")).unwrap();
+        assert!(matches!(drop.status, Status::Mismatch(_)), "{level} {drop:?}");
     });
     thumb_objects("writeback", &wrong, |image, level| {
         for f in check(src, image) {

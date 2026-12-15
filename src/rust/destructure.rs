@@ -194,7 +194,7 @@ impl<'a> Bindings<'a> {
         }
         let ty = value.ty;
         if borrowed || pat.t.iter().any(|t| t.text == "ref") {
-            p.names.types.require_layout(ty)?;
+            p.names.types.require_borrow(p.prog, ty)?;
             if types::is_tuple(p.prog, ty) {
                 return Err("borrowing a tuple pattern needs a known layout".into());
             }

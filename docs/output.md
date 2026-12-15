@@ -295,6 +295,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `(hazard: read below the stack pointer)` | [Hazards](how-it-works.md#hazards-accesses-below-the-stack-pointer) |
 | `no-snan` | [Floating point](floating-point.md) |
 | `Rust panic=abort, ignoring diagnostic arguments and assuming unresolved core panic imports terminate` | [Rust panic paths](rust.md#checking-panic-paths) |
+| `Rust layout app::Guard size=8 align=4 target@0 len@4` | [Rust borrowed struct layouts](rust.md#borrowed-struct-layouts) |
 | `Rust -C overflow-checks=off` | [Rust integer operations](rust.md#semantics-and-limits) |
 | `Rust NonZero values use one nonzero integer of the underlying width` | [Rust NonZero integers](rust.md#function-names-and-calling-conventions) |
 | `Rust Option<NonZero> uses the underlying integer with zero for None` | [Rust optional NonZero integers](rust.md#function-names-and-calling-conventions) |

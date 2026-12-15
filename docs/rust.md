@@ -217,6 +217,48 @@ must prove the invocation is unreachable. This also works in expressions
 such as a final wildcard arm of a match. Formatting and unwinding on a
 panic path remain unsupported.
 
+## Borrowed struct layouts
+
+Rust can reorder fields of a struct with the default representation.
+For references to such a struct in a standalone crate, supply the layout
+from the exact build with `--rust-layout`. Repeat the option for each
+struct. For example, this command uses the layout of a guard in
+`arrayvec` 0.7.9 for a particular Thumb build.
+
+```sh
+cverif arrayvec.o src/lib.rs --crate-name arrayvec --rust-cfg arm.cfg \
+    --rust-layout 'arrayvec::arrayvec::WritebackGuard size=8 align=4 target@0 len@4' \
+    --only 'arrayvec::<arrayvec::WritebackGuard as core::ops::drop::Drop>::drop'
+```
+
+Use the defining crate, module and struct names. The size, alignment
+and each `field@offset` are decimal byte counts. Include every field
+once. A field named `size` can be written as `size@0`. The verifier
+checks each field's type, alignment, bounds and separation from other
+fields. It reports the supplied layout as a build assumption.
+
+Obtain these facts independently of the instructions under verification.
+For example, the following compile-time checks in the defining module
+confirm the values for the guard above. Use the same compiler, target,
+configuration and layout options as the build you are checking.
+
+```rust
+const _: () = {
+    type Guard = WritebackGuard<'static>;
+    assert!(core::mem::size_of::<Guard>() == 8);
+    assert!(core::mem::align_of::<Guard>() == 4);
+    assert!(core::mem::offset_of!(Guard, target) == 0);
+    assert!(core::mem::offset_of!(Guard, len) == 4);
+};
+```
+
+This option accepts plain structs with named scalar fields, including
+thin references. Lifetime parameters are allowed. Type and const
+parameters, tuple structs, explicit representations, raw pointers to
+the struct, passing or returning it by value and Cargo inputs remain
+unsupported by this option. Without a layout, borrowing a struct with
+unspecified field order stays unsupported.
+
 ## Checking panic paths
 
 By default cverif requires a proof that each runtime check succeeds.
@@ -569,6 +611,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
+  For named fields in a standalone crate, see [borrowed struct layouts](#borrowed-struct-layouts).
   A transparent wrapper with one field of type `bool`, `f32`, `f64` or
   an 8- to 64-bit integer uses that field's calling convention. Narrow
   integers follow the extension rules of the selected ABI, while `bool`
@@ -950,8 +993,8 @@ requirements.
   primitive type parameters or `usize` const parameters. Lifetime-only
   records such as `#[repr(C)] struct Guard<'a> { out: &'a mut u32, len: usize }`
   keep one type identity for `Guard<'_>` and `Guard<'a>`. A guard with
-  unspecified field order leaves both the destructor and a caller that
-  constructs the guard unsupported.
+  unspecified field order needs [explicit build facts](#borrowed-struct-layouts)
+  for both the destructor and a caller that constructs the guard.
   When rustc emits a separate destructor, the v0 symbol must identify
   the guard and the complete `core::ops::drop::Drop::drop` path.
   The verifier runs destructors in reverse binding

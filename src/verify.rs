@@ -11889,6 +11889,9 @@ fn verify_attempt(
             .assumes
             .push("no exception between a load-exclusive and its store-exclusive".into());
     }
+    for ty in &ctx.rust_layouts {
+        out.report.assumes.push(prog.rust_layouts[ty].clone());
+    }
     if ctx.rust.panic_abort {
         out.report.assumes.push(
             "Rust panic=abort, ignoring diagnostic arguments and assuming unresolved core panic imports terminate"

@@ -1,0 +1,188 @@
+//! Layout is an independent build input. No choice of offsets is tried
+//! against the machine code to decide which representation to use.
+use cverif::c::{Options as SourceOptions, parse_text};
+use cverif::image::Image;
+use cverif::verify::{Options, Status, verify};
+use std::{fs, path::Path, process::Command};
+
+const SRC: &str = r#"
+mod buffer {
+    pub struct Header { pub size: u32, pub align: u32 }
+    #[unsafe(no_mangle)]
+    pub fn load(h: &Header) -> u32 { h.align }
+}
+"#;
+const FACT: &str = "app::buffer::Header size=8 align=4 size@4 align@0";
+// ldr r0, [r0] ; bx lr
+const LOAD: &[u8] = &[0, 0x68, 0x70, 0x47];
+const SYMBOL: &str = "00001000 T load\n";
+
+fn options(fact: &str) -> SourceOptions {
+    let mut opts = SourceOptions::default();
+    opts.rust.add_layout(fact).unwrap();
+    opts
+}
+
+#[test]
+fn supplied_offsets_control_proof_and_cache() {
+    let image = Image::from_raw(LOAD, 0x1000, SYMBOL).unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-layout-cache");
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let mut opts = Options::default();
+    opts.cache = Some(dir);
+    let check = |source: &SourceOptions| {
+        let p = parse_text("app.rs", SRC, source).unwrap();
+        verify(&p, &image, &opts).funcs.remove(0)
+    };
+    assert!(matches!(check(&Default::default()).status, Status::Unsupported(_)));
+    let correct = options(FACT);
+    let f = check(&correct);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(f.assumes.iter().any(|a| a == &format!("Rust layout {FACT}")));
+    assert!(check(&correct).cached);
+    let swapped = check(&options("app::buffer::Header size=8 align=4 size@0 align@4"));
+    assert!(!swapped.cached);
+    assert!(matches!(swapped.status, Status::Mismatch(_)), "{swapped:?}");
+    let padded = check(&options("app::buffer::Header size=12 align=4 size@4 align@0"));
+    assert!(!padded.cached);
+    assert!(padded.assumes.iter().any(|s| s.contains("size=12")));
+}
+
+#[test]
+fn layouts_require_exact_paths_and_valid_field_ranges() {
+    for fact in [
+        "Header size=8 align=4 size@4 align@0",
+        "app::::Header size=8 align=4 size@4 align@0",
+        "app::buffer::Header size=8 align=0 size@4 align@0",
+        "app::buffer::Header size=8 align=3 size@4 align@0",
+        "app::buffer::Header size=10 align=4 size@4 align@0",
+        "app::buffer::Header size=8 align=4 size@4 size@0",
+        "app::buffer::Header size=8 align=4 size@-1 align@0",
+        "app::buffer::Header size=4294967296 align=4 size@0 align@4",
+        "app::buffer::Header size=8 align=4",
+    ] {
+        assert!(SourceOptions::default().rust.add_layout(fact).is_err(), "{fact}");
+    }
+    assert!(options(FACT).rust.add_layout(FACT).is_err());
+    for fact in [
+        "other::buffer::Header size=8 align=4 size@4 align@0",
+        "app::other::Header size=8 align=4 size@4 align@0",
+        "app::buffer::Header size=8 align=4 size@4",
+        "app::buffer::Header size=8 align=4 size@4 width@0",
+        "app::buffer::Header size=8 align=4 size@4 align@0 other@0",
+        "app::buffer::Header size=8 align=2 size@4 align@0",
+        "app::buffer::Header size=8 align=4 size@2 align@0",
+        "app::buffer::Header size=8 align=4 size@0 align@0",
+        "app::buffer::Header size=8 align=4 size@8 align@0",
+    ] {
+        assert!(parse_text("app.rs", SRC, &options(fact)).is_err(), "{fact}");
+    }
+    let opts = options(FACT);
+    for decl in [
+        "#[repr(C)] struct Header {size:u32,align:u32}",
+        "struct Header<T> {size:T,align:u32}",
+        "struct Header<const N:usize> {size:u32,align:u32}",
+        "struct Header(u32,u32);",
+        "struct Header {size:u32,size:u32}",
+        "struct Header {size:u32,align:u32} struct Header {size:u32,align:u32}",
+        "struct Record {size:u32,align:u32} type Header=Record;",
+    ] {
+        let src = format!("mod buffer {{ {decl} }}");
+        assert!(parse_text("app.rs", &src, &opts).is_err(), "{decl}");
+    }
+    assert!(cverif::rust::project::parse("", &opts.rust, None).is_err());
+}
+
+#[test]
+fn a_borrow_layout_does_not_select_a_calling_convention() {
+    let image = Image::from_raw(LOAD, 0x1000, SYMBOL).unwrap();
+    for src in [
+        SRC.replace("&Header", "Header"),
+        SRC.replace("&Header", "*const Header")
+            .replace("h.align", "unsafe { (*h).align }"),
+        SRC.replace("-> u32 { h.align }", "-> Header { loop {} }"),
+        SRC.replace("pub fn load(h: &Header)", "pub extern \"C\" fn load(h: Header)"),
+    ] {
+        let p = parse_text("app.rs", &src, &options(FACT)).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{src}: {r:?}");
+    }
+}
+
+#[test]
+fn cli_rejects_a_layout_without_its_defining_crate() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-layout-cli");
+    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("probe.bin");
+    let sym = dir.join("probe.sym");
+    let src = dir.join("app.rs");
+    fs::write(&bin, LOAD).unwrap();
+    fs::write(&sym, SYMBOL).unwrap();
+    fs::write(&src, SRC).unwrap();
+    let run = |fact: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&bin)
+            .args(["--base", "1000", "--symbols"])
+            .arg(&sym)
+            .arg(&src)
+            .args(["--rust-layout", fact])
+            .output()
+            .unwrap()
+    };
+    let out = run(FACT);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("PROVED") && text.contains(FACT), "{text}");
+    let out = run(&FACT.replace("app::", "another::"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another::buffer::Header"));
+}
+
+#[test]
+fn same_named_structs_in_other_modules_keep_separate_assumptions() {
+    let src = format!(
+        r#"{SRC}
+        mod other {{
+            pub struct Header {{ pub size:u32, pub align:u32 }}
+            #[unsafe(no_mangle)]
+            pub fn load2(h:&Header) -> u32 {{ h.size }}
+        }}
+        #[unsafe(no_mangle)]
+        pub fn unchanged(x:u32)->u32 {{ x }}
+    "#
+    );
+    let image = Image::from_raw(
+        &[LOAD, LOAD, &[0x70, 0x47]].concat(),
+        0x1000,
+        "00001000 T load\n00001004 T load2\n00001008 T unchanged\n",
+    )
+    .unwrap();
+    let mut opts = options(FACT);
+    let check = |opts: &SourceOptions| {
+        let p = parse_text("app.rs", &src, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs
+    };
+    let partial = check(&opts);
+    assert!(matches!(
+        partial.iter().find(|f| f.name == "load2").unwrap().status,
+        Status::Unsupported(_)
+    ));
+    opts.rust
+        .add_layout("app::other::Header size=8 align=4 size@0 align@4")
+        .unwrap();
+    let complete = check(&opts);
+    assert_eq!(complete.len(), 3);
+    for f in complete {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert_eq!(
+            f.assumes.iter().any(|a| a.contains("app::buffer::Header")),
+            f.name == "load"
+        );
+        assert_eq!(
+            f.assumes.iter().any(|a| a.contains("app::other::Header")),
+            f.name == "load2"
+        );
+    }
+}

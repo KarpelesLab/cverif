@@ -90,6 +90,9 @@ pub fn parse_with_metadata(
     base: &Options,
     only: Option<&str>,
 ) -> Result<Vec<Target>, String> {
+    if !base.layouts.is_empty() {
+        return Err("--rust-layout requires a standalone Rust crate".into());
+    }
     let mut scripts = BTreeMap::new();
     let mut targets = Vec::new();
     for (n, line) in text.lines().enumerate() {

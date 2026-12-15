@@ -28,6 +28,7 @@ mod impls;
 mod infer;
 mod iterator;
 mod labels;
+mod layout;
 mod lex;
 mod loops;
 mod macros;
@@ -322,10 +323,11 @@ impl<'s> Tokens<'_, 's> {
         } else {
             self.scalar_type(names, module)?
         };
-        if borrow || ptr {
+        if ptr {
             names.types.require_layout(ty)?;
         }
         if borrow {
+            names.types.require_borrow(prog, ty)?;
             Ok(memory::reference(prog, ty))
         } else if ptr
             && ty != BOOL
@@ -533,7 +535,7 @@ fn signature(
         let ty = if macros::spelling(name) == "self" && params.is_empty() && args.peek() != ":" {
             let owner = names.current_impl.ok_or("self outside an impl")?;
             if borrow {
-                names.types.require_layout(owner)?;
+                names.types.require_borrow(prog, owner)?;
                 memory::reference(prog, owner)
             } else {
                 owner
@@ -1291,6 +1293,7 @@ pub(crate) fn parse_unit(
         item.head = Cursor::new(sig, item.head.file);
     }
     types::collect(prog, &mut krate)?;
+    layout::apply(prog, &krate, opts)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
     // A trait inside a block or an unreadable module may never reach

@@ -213,6 +213,8 @@ OPTIONS:
     --cargo-crate <NAME>   Select this crate and its resolved library dependencies
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
+    --rust-layout <SPEC>   Borrowed struct layout for one standalone crate, e.g.
+                           'app::Guard size=8 align=4 target@0 len@4' (repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
     --rust-panic-abort     Check panic paths to core imports or linked spin loops,
                            ignoring diagnostics (requires a panic=abort build)
@@ -589,6 +591,10 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
+            "--rust-layout" => a
+                .copts
+                .rust
+                .add_layout(&it.next().ok_or("--rust-layout needs a specification")?)?,
             "--rust-overflow-checks" => a.copts.rust.overflow_checks = true,
             "--rust-panic-abort" => a.opts.rust_panic_abort = true,
             "--rust-cfg" => {

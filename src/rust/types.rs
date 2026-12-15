@@ -64,6 +64,14 @@ impl Types {
         self.wide.contains(&ty)
     }
 
+    pub fn require_borrow(&self, prog: &Program, ty: TypeId) -> Result<()> {
+        if prog.rust_layouts.contains_key(&ty) {
+            Ok(())
+        } else {
+            self.require_layout(ty)
+        }
+    }
+
     pub fn require_layout(&self, ty: TypeId) -> Result<()> {
         if self.local_only.contains(&ty) {
             if self.paths.get(&ty).is_some_and(|path| self.markers.contains_key(path)) {

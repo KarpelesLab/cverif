@@ -1,0 +1,157 @@
+//! Explicit build facts for borrowed Rust records. The binary being
+//! verified supplies neither the choice of record nor any of its offsets.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Layout {
+    size: u32,
+    align: u32,
+    fields: BTreeMap<String, u32>,
+}
+
+fn identifier(s: &str) -> bool {
+    s != "_"
+        && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn bytes(s: &str) -> Result<u32> {
+    s.parse::<u32>()
+        .ok()
+        .filter(|&n| n <= i32::MAX as u32 && s.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| format!("invalid Rust layout byte count '{s}'"))
+}
+
+impl Options {
+    /// Record a standalone build's layout for a borrowed struct. Supply its
+    /// full Rust path, size, alignment and every field offset in bytes, e.g.
+    /// `app::buf::Guard size=8 align=4 target@0 len@4`.
+    pub fn add_layout(&mut self, fact: &str) -> Result<()> {
+        if self.cargo {
+            return Err("--rust-layout requires a standalone Rust crate".into());
+        }
+        let mut words = fact.split_ascii_whitespace();
+        let path = words.next().ok_or("expected Rust layout path")?;
+        if !path.contains("::") || !path.split("::").all(identifier) {
+            return Err(format!("expected a crate-qualified Rust struct path, found '{path}'"));
+        }
+        let size = bytes(
+            words
+                .next()
+                .and_then(|w| w.strip_prefix("size="))
+                .ok_or("expected size=N")?,
+        )?;
+        let align = bytes(
+            words
+                .next()
+                .and_then(|w| w.strip_prefix("align="))
+                .ok_or("expected align=N")?,
+        )?;
+        if size == 0 || !align.is_power_of_two() || align > 1 << 29 || !size.is_multiple_of(align) {
+            return Err(format!("invalid Rust layout size or alignment for '{path}'"));
+        }
+        let mut fields = BTreeMap::new();
+        for word in words {
+            let (field, off) = word.split_once('@').ok_or("expected field@offset")?;
+            if !identifier(field) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
+                return Err(format!(
+                    "invalid or duplicate field '{field}' in Rust layout for '{path}'"
+                ));
+            }
+        }
+        if fields.is_empty() {
+            return Err(format!("missing field offsets in Rust layout for '{path}'"));
+        }
+        if self.layouts.contains_key(path) {
+            return Err(format!("duplicate Rust layout for '{path}'"));
+        }
+        self.layouts.insert(path.to_owned(), Layout { size, align, fields });
+        Ok(())
+    }
+}
+
+impl Layout {
+    fn install(&self, prog: &mut Program, ty: TypeId, path: &str) -> Result<()> {
+        let Type::Record(id) = *prog.ty(ty) else {
+            return Err("expected a Rust record".into());
+        };
+        let record = &prog.records[id as usize];
+        let mut fields = BTreeSet::new();
+        let mut spans = Vec::new();
+        for f in &record.fields {
+            let name = f.name.as_ref();
+            if !fields.insert(name) || !prog.is_scalar(f.ty) {
+                return Err(format!("duplicate or non-scalar field '{name}'"));
+            }
+            let &start = self.fields.get(name).ok_or_else(|| format!("missing field '{name}'"))?;
+            let size = prog.size_of(f.ty).filter(|&n| n > 0).ok_or("unknown field size")?;
+            let align = prog.align_of(f.ty);
+            if align > self.align || !start.is_multiple_of(align) {
+                return Err(format!("misaligned field '{name}'"));
+            }
+            let end = start
+                .checked_add(size)
+                .filter(|&end| end <= self.size)
+                .ok_or_else(|| format!("field '{name}' exceeds the record size"))?;
+            spans.push((start, end));
+        }
+        if fields.len() != self.fields.len() {
+            return Err("unexpected field in layout".into());
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err("overlapping fields".into());
+        }
+        let record = &mut prog.records[id as usize];
+        record.align = self.align;
+        record.size = self.size;
+        let mut fact = format!("Rust layout {path} size={} align={}", self.size, self.align);
+        for f in &mut record.fields {
+            f.offset = self.fields[f.name.as_ref()];
+            write!(fact, " {}@{}", f.name, f.offset).unwrap();
+        }
+        prog.rust_layouts.insert(ty, fact);
+        Ok(())
+    }
+}
+
+/// Resolve only the defining path after the crate's type aliases and
+/// fields have been checked. Leave the type local-only for raw pointers,
+/// by-value signatures, embedding in another record and layout intrinsics.
+pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Result<()> {
+    for (full, layout) in &opts.layouts {
+        let (root, path) = full.split_once("::").unwrap();
+        let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
+        let mut matching = krate.decls.iter().filter(|d| {
+            d.module == module
+                && matches!(d.head.peek(), "struct" | "enum" | "type" | "union")
+                && d.head.t.get(1).is_some_and(|t| t.text == name)
+        });
+        let invalid = || format!("Rust layout '{full}' needs one plain named-field struct in this crate");
+        let d = matching.next().ok_or_else(invalid)?;
+        let mut head = d.head;
+        if root != krate.name
+            || matching.next().is_some()
+            || !head.eat("struct")
+            || d.export.repr.is_some()
+            || d.export.repr_align.is_some()
+            || d.export.unsupported.is_some()
+            || d.body.is_none()
+        {
+            return Err(invalid());
+        }
+        head.ident()?;
+        generic::erase_lifetimes(&mut head);
+        let types = &krate.names.types;
+        let &ty = types.named.get(path).ok_or_else(invalid)?;
+        if !head.t.is_empty() || !types.is_struct(ty) || types.paths.get(&ty).map(String::as_str) != Some(path) {
+            return Err(invalid());
+        }
+        layout
+            .install(prog, ty, full)
+            .map_err(|e| format!("Rust layout '{full}': {e}"))?;
+    }
+    Ok(())
+}
