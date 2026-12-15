@@ -32,9 +32,14 @@ impl Tokens<'_, '_> {
     }
 }
 
-// Only the trait's own items are collected. Supertraits with arguments,
-// lifetime bounds or where clauses require additional substitutions.
-fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<String>> {
+struct Supertrait {
+    path: String,
+    args: Vec<String>,
+}
+
+// Keep primitive arguments in source form until aliases in the declaring
+// module have been resolved. A parameterized child would need substitution.
+fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<Supertrait>> {
     head.expect(":")?;
     let mut traits = Vec::new();
     loop {
@@ -42,7 +47,12 @@ fn simple_supertraits(mut head: Cursor<'_>) -> Result<Vec<String>> {
         while head.eat("::") {
             path = modules::join(&path, head.ident()?);
         }
-        traits.push(path);
+        let args = if head.peek() == "<" {
+            impls::arguments(&mut head, false)?
+        } else {
+            Vec::new()
+        };
+        traits.push(Supertrait { path, args });
         if !head.eat("+") || head.t.is_empty() {
             head.done()?;
             return Ok(traits);
@@ -96,7 +106,7 @@ fn members<'a>(
 pub(super) struct Trait<'d, 'a> {
     declaration: &'d Decl<'a>,
     params: Vec<generic::Param<'a>>,
-    supertraits: Option<Vec<String>>,
+    supertraits: Option<Vec<Supertrait>>,
 }
 
 pub(super) type Traits<'d, 'a> = HashMap<String, Trait<'d, 'a>>;
@@ -307,13 +317,26 @@ pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap
             continue;
         }
         let mut local = Vec::new();
-        for spelling in parents {
+        for Supertrait { path: spelling, args } in parents {
             let Ok(parent) = names.resolve(&d.module, spelling) else {
                 continue 'item;
             };
-            if traits.contains_key(&parent) {
-                local.push(parent);
+            if let Some(decl) = traits.get(&parent) {
+                if args.len() != decl.params.len() {
+                    continue 'item;
+                }
+                if args.is_empty() {
+                    local.push(parent);
+                } else {
+                    let Some(args) = trait_args(names, &d.module, args, &[]) else {
+                        continue 'item;
+                    };
+                    local.push(impls::path(&parent, &args));
+                }
                 continue;
+            }
+            if !args.is_empty() {
+                continue 'item;
             }
             let prelude = matches!(
                 spelling.as_str(),
@@ -344,7 +367,7 @@ pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap
     for _ in 0..64 {
         let mut ready = Vec::new();
         waiting.retain_mut(|(path, parents)| {
-            if parents.iter().all(|t| known.contains_key(t)) {
+            if parents.iter().all(|t| known.contains_key(base(t))) {
                 ready.push(((*path).clone(), std::mem::take(parents)));
                 false
             } else {

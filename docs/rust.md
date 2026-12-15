@@ -551,11 +551,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Input` declares `read` and `Word`, a function with `T: Codec` can use
   `x.read()`, `T::read(x)` and `T::Word`. A default body can use
   `self.read()` and `Self::Word`. The concrete implementation of `Input`
-  supplies any overrides. If two paths lead to the same ancestor, it
-  contributes its items once. If different traits declare the same name,
-  use a qualified call like `<T as Input>::read(x)`. Missing local impls,
-  cycles and supertrait arguments that require substitution can prevent
-  resolution.
+  supplies any overrides. A supertrait can fix primitive arguments, as
+  in `trait Source: Get<usize> {}`. Its arguments select the implementation
+  even when another one has an equal-width type like `Get<u32>`.
+  If two paths lead to the same ancestor, it contributes its items once.
+  If different traits declare the same name, use a qualified call like
+  `<T as Input>::read(x)`. Missing local impls, cycles and supertraits
+  that depend on a child's type parameters can prevent resolution.
   An empty enum such as `enum BigEndian {}` can own static methods and
   associated items. This allows `BigEndian::read(x)` and
   `<BigEndian as Codec>::read(x)` without assuming any values or layout

@@ -220,6 +220,35 @@ fn inherited_associated_types_match_source_spelling() {
 }
 
 #[test]
+fn supertrait_arguments_select_the_exact_impl() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait Read<T> { fn read(&self)->T; }
+        impl Read<usize> for Value { fn read(&self)->usize { (self.0 as usize) + 1 } }
+        impl Read<u32> for Value { fn read(&self)->u32 { self.0 + 2 } }
+        trait Source: Read<usize> {}
+        impl Source for Value {}
+        fn via<T:Source>(x:&T)->u32 { x.read() as u32 }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { via(x) }
+    "#;
+    let code = &[0, 0x68, 1, 0x30, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let replace = |parent: &str| src.replace("Source: Read<usize>", &format!("Source: {parent}"));
+    assert!(matches!(check(&replace("Read<u32>"), code), Status::Mismatch(_)));
+    for bad in [
+        "Read<u16>",
+        "Read<Unknown>",
+        "Read<usize> + Read<u32>",
+        "Read",
+        "Read<u32,u32>",
+    ] {
+        assert!(matches!(check(&replace(bad), code), Status::Unsupported(_)), "{bad}");
+    }
+    let qualified = replace("Read<u32> + Read<usize>").replace("x.read()", "<T as Read<usize>>::read(x)");
+    assert_eq!(check(&qualified, code), Status::Proved);
+}
+
+#[test]
 fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
@@ -254,6 +283,16 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         impl Get<usize> for Sample { #[inline(never)] fn get(&self)->usize { (self.0 as usize).wrapping_add(2) } }
         impl<T:Copy> Get<T> for Pair<T> { #[inline(never)] fn get(&self)->T { self.1 } }
         #[inline(never)] pub fn named<T:Get<usize>>(p:&T)->usize { p.get() ^ 7 }
+        mod selectors {
+            use super::Get as Read;
+            type Count = usize;
+            pub trait FromIndex: Read<Count> {}
+        }
+        impl selectors::FromIndex for Sample {}
+        #[inline(never)] pub fn typed<T: selectors::FromIndex>(x:&T)->usize {
+            (x.get() as usize).wrapping_add(11)
+        }
+        #[unsafe(no_mangle)] pub fn selected(x:&Sample)->usize { typed(x) }
         #[unsafe(no_mangle)] pub extern "C" fn word(v:&Sample)->u32 { <Sample as Get<u32>>::get(v) }
         #[unsafe(no_mangle)] pub extern "C" fn index(v:&Sample)->usize { Get::<usize>::get(v) }
         #[unsafe(no_mangle)] pub extern "C" fn bound(v:&Sample)->usize { named(v) }
@@ -349,6 +388,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .replace("N:u32=3", "N:u32=5")
         .replace("wrapping_add(2)", "wrapping_add(4)")
         .replace("self.1", "self.0")
+        .replace("Count = usize", "Count = u32")
         .replace("self.0 ^ 0x55", "self.0 ^ 0x54")
         .replace("self.0 + 3", "self.0 + 5")
         .replace("OFFSET:u32=7", "OFFSET:u32=17");
@@ -381,6 +421,8 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
                 "basic::named::<Sample>",
+                "selected",
+                "basic::typed::<Sample>",
                 "inherited",
                 "projected",
                 "via_default",
@@ -407,6 +449,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Big as Codec>::read",
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
+                "basic::typed::<Sample>",
                 "basic::<Data as base::Source>::read",
                 "basic::<Data as base::Source>::score",
                 "basic::<Data as layers::Read>::adjust",
