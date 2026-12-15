@@ -244,6 +244,11 @@ fn a_changed_option_invalidates_everything() {
         },
         {
             let mut built = opts.clone();
+            built.limits.max_steps = 90_000;
+            built
+        },
+        {
+            let mut built = opts.clone();
             built.modular = false;
             built
         },

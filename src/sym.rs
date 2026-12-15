@@ -191,7 +191,7 @@ pub struct Limits {
     pub max_depth: usize,
     /// Maximum number of paths per function.
     pub max_paths: usize,
-    /// Maximum number of executed C blocks / instructions per path.
+    /// Maximum number of executed source blocks and machine instructions per path.
     pub max_steps: u64,
     pub max_call_depth: usize,
     /// An access below the stack pointer is a difference, not a hazard (`--strict-stack`).
@@ -1194,7 +1194,10 @@ impl Ctx {
     pub fn step(&mut self) -> R<()> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
-            return Err(Stop::Truncated("step limit".into()));
+            return Err(Stop::Truncated(format!(
+                "step limit (--max-steps {})",
+                self.limits.max_steps
+            )));
         }
         self.check_deadline()
     }

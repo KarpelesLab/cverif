@@ -119,6 +119,7 @@ OPTIONS:
                            are marked (cached)
     --max-paths <N>        Maximum number of paths explored per function (default 2000)
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
+    --max-steps <N>        Maximum source blocks and instructions per path (default 20000)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
@@ -511,6 +512,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--only" => a.opts.only.push(it.next().ok_or("--only needs a function name")?),
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
+            "--max-steps" => a.opts.limits.max_steps = num(it.next(), "--max-steps")?,
             "--no-modular" => a.opts.modular = false,
             "--no-merge" => a.opts.merge = false,
             "--merge-only" => a.opts.merge_only = true,

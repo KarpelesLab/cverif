@@ -3089,7 +3089,7 @@ fn explore_paths(
                         // A step limit is local to this path. Stop the blind
                         // search without replaying it, but still try directed
                         // samples. Only the subsequent proof checks the paths.
-                        if why == "step limit" {
+                        if why.starts_with("step limit") {
                             at.over = true;
                         } else if why != "work limit" || ctx.work() > whole {
                             out = Err(why);

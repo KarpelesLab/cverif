@@ -521,9 +521,15 @@ starts and as it ends (`-` for the standard error), so a run that is stopped (ki
 interrupted) leaves what it established and shows which functions were still running
 (see [output.md](output.md#progress-log)).
 (The symbolic summaries of machine code, those of unproved code with `-v` and
-`--dump-binary`, have a short time budget of their own; they affect no status.) `--max-paths` (default 2000) and `--max-depth` (undetermined branches per
-path, default 40) bound the exploration of each function. `--only <function>` (repeatable)
-verifies only the functions named.
+`--dump-binary`, have a short time budget of their own; they affect no status.)
+
+`--max-paths` (default 2000) bounds the paths explored per function. Each
+path also has a limit on undetermined branches (`--max-depth`, default 40)
+and on executed source blocks and machine instructions (`--max-steps`,
+default 20000). A long fixed-size loop can reach the step limit on a
+single path. For example, `cverif --max-steps 90000 steps.o steps.c`
+allows more steps while keeping the work and time limits in effect.
+`--only <function>` (repeatable) verifies only the functions named.
 
 ## Certified answers
 
@@ -654,7 +660,7 @@ unknown mark rather than ignored.
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
 | `--cpu`, `--fpu`, `--unalign-trp-clear` | [The core](#the-core) |
-| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--only` | [Speed and limits](#speed-and-limits) |
+| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
 | `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |

@@ -161,3 +161,76 @@ fn progress_log_has_a_line_for_each_start_and_end() {
         "one start and one end each:\n{text}"
     );
 }
+
+/// GCC 16.2.1's Cortex-M3 -Os code from #162. The fixed trip count needs
+/// many steps on a single path, even without undetermined branches.
+#[test]
+fn max_steps_bounds_each_path_independently_of_work_and_time() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("steps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("steps.bin"),
+        [
+            0x42, 0x1e, 0x00, 0xf6, 0xff, 0x73, 0x00, 0x20, 0x12, 0xf8, 0x01, 0x1f, 0x9a, 0x42, 0x08, 0x44, 0xfa, 0xd1,
+            0x70, 0x47,
+        ],
+    )
+    .unwrap();
+    std::fs::write(dir.join("steps.nm"), "00010000 00000014 T total\n").unwrap();
+    std::fs::write(
+        dir.join("steps.c"),
+        "unsigned total(const unsigned char *p) {
+            unsigned x = 0;
+            for (unsigned i = 0; i < 4096; ++i) x += p[i];
+            return x;
+        }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("steps.rs"),
+        "#![no_std]
+        #[unsafe(no_mangle)]
+        pub fn total(p: &[u8; 4096]) -> u32 {
+            let mut x = 0u32;
+            for i in 0..4096 { x += p[i] as u32; }
+            x
+        }",
+    )
+    .unwrap();
+    let run = |source: &str, options: &[&str], code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "steps.nm"])
+            .args(options)
+            .args(["steps.bin", source])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        text
+    };
+    let text = run("steps.c", &[], 0);
+    assert!(
+        text.starts_with("BOUNDED") && text.contains("step limit (--max-steps 20000)"),
+        "{text}"
+    );
+    assert!(run("steps.c", &["--max-steps", "-1"], 2).contains("--max-steps needs a number"));
+    for source in ["steps.c", "steps.rs"] {
+        let text = run(source, &["--max-steps", "50"], 0);
+        assert!(
+            text.starts_with("BOUNDED") && text.contains("step limit (--max-steps 50)"),
+            "{text}"
+        );
+        let text = run(source, &["--max-steps", "90000"], 0);
+        assert!(text.starts_with("PROVED"), "{text}");
+        for (option, value, cause) in [("--work-limit", "1", "work limit"), ("--time-limit", "0", "time limit")] {
+            let text = run(source, &["--max-steps", "90000", option, value], 0);
+            assert!(text.starts_with("BOUNDED") && text.contains(cause), "{text}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
