@@ -17,7 +17,11 @@ pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)
         return;
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/corpus/{fixture}.rs"));
-    let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{fixture}.o"));
+    // Concurrent invocations of this suite can share CARGO_TARGET_TMPDIR.
+    // rustc also writes intermediate object files beside its output.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{fixture}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let obj = dir.join(format!("{fixture}.o"));
     let p = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
     for level in ["opt-level=2", "opt-level=s"] {
         let result = Command::new("rustc")
@@ -48,4 +52,6 @@ pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)
         assert!(bad.is_empty(), "{level}: {bad:?}");
         extra(&i);
     }
+    std::fs::remove_file(obj).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
