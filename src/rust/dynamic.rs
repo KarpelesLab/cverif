@@ -175,8 +175,11 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
         }
         let Some(body) = d.body else { continue };
         for tokens in body.t.windows(2) {
-            if tokens[0].text == "fn" && !seen.insert(tokens[1].text) {
-                krate.names.objects.ambiguous.insert(tokens[1].text.to_owned());
+            if tokens[0].text == "fn" {
+                let name = tokens[1].text.strip_prefix("r#").unwrap_or(tokens[1].text);
+                if !seen.insert(name) {
+                    krate.names.objects.ambiguous.insert(name.to_owned());
+                }
             }
         }
         let Ok(name) = head.ident() else { continue };
@@ -236,7 +239,13 @@ impl<'a> Parser<'_, 'a> {
         else {
             return Err(format!("unknown Rust vtable method '{name}'"));
         };
-        if self.names.objects.ambiguous.contains(name) || self.names.may_import_trait(self.module) {
+        // Imports of complete local object traits cannot introduce an
+        // unseen candidate. All of their names went through collect above.
+        if self.names.objects.ambiguous.contains(name)
+            || self
+                .names
+                .may_import_trait_except(self.module, |path| self.names.objects.types.contains_key(path))
+        {
             return Err("ambiguous Rust trait object method resolution".into());
         }
         let (save, read) = self.save("<receiver>", object);

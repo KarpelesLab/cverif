@@ -43,7 +43,7 @@ fn rustc_dynamic_supertraits() {
         let src = include_str!("corpus/rust_dyn_parents.rs");
         for (function, old, new) in [
             ("shared", "op.base(x)", "op.other(x)"),
-            ("first_branch", "Left + branches::Right", "Right + branches::Left"),
+            ("first_branch", "First + branches::Right", "branches::Right + First"),
             ("second_branch", "op.right(x)", "op.right(x ^ 1)"),
             ("after_parents", " + branches::Inherited", ""),
             ("nested", "Extra + Joint", "Joint + Extra"),
@@ -117,6 +117,28 @@ fn sized_only_methods_do_not_shift_other_slots() {
         assert!(
             matches!(check(&hidden).funcs[0].status, Status::Unsupported(_)),
             "{hidden}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_aliases_require_known_candidates() {
+    let src = "mod traits {
+            pub trait Parent { fn a(&self,x:u32)->u32; }
+            pub trait Child: Parent {}
+        }
+        use traits::Child as Local;
+        #[no_mangle] pub fn f(t:&dyn Local,x:u32)->u32 { t.a(x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    for more in [
+        "use other::Unknown;",
+        "use other::Unknown as _;",
+        "trait Other { fn a(&self, x:u32)->u32; }",
+        "trait Other { fn r#a(&self, x:u32)->u32; }",
+    ] {
+        assert!(
+            matches!(check(&format!("{more} {src}")).funcs[0].status, Status::Unsupported(_)),
+            "{more}"
         );
     }
 }

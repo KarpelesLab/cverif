@@ -453,6 +453,10 @@ impl Names {
     /// from the standard library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
     pub(super) fn may_import_trait(&self, module: &str) -> bool {
+        self.may_import_trait_except(module, |_| false)
+    }
+
+    pub(super) fn may_import_trait_except(&self, module: &str, known: impl Fn(&str) -> bool) -> bool {
         self.anonymous_imports.contains(module)
             || self.aliases.iter().any(|(name, alias)| {
                 // For a glob, alias.module is the base for resolving its
@@ -464,7 +468,7 @@ impl Names {
                     return false;
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
-                !self.known_import(&path)
+                !self.known_import(&path) && !known(&path)
             })
     }
 

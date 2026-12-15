@@ -22,7 +22,9 @@ pub mod branches {
     }
 }
 
-pub trait Joint: branches::Left + branches::Right + branches::Inherited + branches::Empty {
+use branches::Left as First;
+
+pub trait Joint: First + branches::Right + branches::Inherited + branches::Empty {
     fn last(&self, x: u32) -> u32 {
         x
     }
