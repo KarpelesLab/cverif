@@ -17,6 +17,7 @@ impl Parser<'_, '_> {
             return Some(item);
         }
         let item = match spelling {
+            "drop" => "mem::drop",
             "size_of" => "mem::size_of",
             "align_of" => "mem::align_of",
             "size_of_val" => "mem::size_of_val",
@@ -448,6 +449,12 @@ impl<'a> Parser<'_, 'a> {
             return self.non_null_reference(c, expected, depth);
         }
         let mut args = c.group("(")?;
+        if matches!(path, "mem::drop" | "mem::forget") {
+            let value = self.value_at(&mut args, expected, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            return self.consume_value(value, path == "mem::forget");
+        }
         if layout {
             args.done()?;
             let ty = expected.ok_or("expected an explicit Rust type for layout query")?;

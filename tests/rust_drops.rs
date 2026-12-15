@@ -368,6 +368,8 @@ fn ownership_cannot_hide_in_unsupported_positions() {
         "fn f() { let g=G(3); let p=Pair{a:g,b:g}; }",
         "fn f() { let g=G(3); let p=Pair{a:g,b:G(g.0)}; }",
         "fn f() { let p=Pair{a:G(1),b:G(2)}; let g=p.a; }",
+        "fn f() { let p=Pair{a:G(1),b:G(2)}; drop(p.a); }",
+        "fn f() { let p=Pair{a:G(1),b:G(2)}; core::mem::forget(p.b); }",
         "fn f() { let mut p=Pair{a:G(1),b:G(2)}; let w=W(p); p.b=G(4); }",
         "fn f() { let p=Pair{a:G(1),b:G(2)}; let w=W(p); let v=p.a.0; }",
     ] {
@@ -375,5 +377,80 @@ fn ownership_cannot_hide_in_unsupported_positions() {
         let p = cverif::rust::parse_text("owner.rs", &src).unwrap();
         let r = verify(&p, &image, &Default::default()).funcs.remove(0);
         assert!(matches!(r.status, Status::Unsupported(_)), "{function}: {:?}", r.status);
+    }
+}
+
+#[test]
+fn rustc_explicit_drop_and_forget() {
+    rust_source::check_fixture_with("rust_drop_explicit", 9, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_explicit.rs"),
+            &[
+                ("explicit", "drop(g);", "leak(g);"),
+                ("explicit", "value: 2 }", "value: 20 }"),
+                ("one_path", "core::mem::forget(a);", "drop(a);"),
+                ("one_path", "core::mem::drop::<Guard>(b,);", "leak(b);"),
+                ("reuse", "forget as drop", "drop as drop"),
+                ("reuse", "*x ^ 4", "value ^ 4"),
+                ("explicit_pair", "leak(pair)", "release(pair)"),
+                ("explicit_pair", "release(pair)", "leak(pair)"),
+                ("temporary", "*x ^= 7", "*x ^= 6"),
+                ("temporary", "leak(Guard", "drop(Guard"),
+                ("temporary", "*x ^ 8", "*x ^ 18"),
+                ("selection", "if left", "if !left"),
+                ("selection", "drop(if left", "leak(if left"),
+                ("borrowed", "g.value ^= 10", "g.value ^= 11"),
+                ("borrowed", "*x ^= 11", "*x ^= 10"),
+                ("shadowed", "*x ^= 12", "*x ^= 13"),
+                ("local", "n ^ 13", "n ^ 12"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn explicit_destruction_consumes_exactly_one_live_argument() {
+    let check = |body: &str| status(&format!("let mut g=Guard{{p,value:7}}; {body}"));
+    assert_eq!(check("drop(g);"), Status::Proved);
+    assert_eq!(check("std::mem::drop(g)"), Status::Proved);
+    assert_eq!(check("return drop(g);"), Status::Proved);
+    assert_eq!(check("drop(g); g=Guard{p,value:7};"), Status::Proved);
+    assert!(matches!(check("core::mem::forget(g);"), Status::Mismatch(_)));
+    assert_eq!(check("drop(&g); g.value=7;"), Status::Proved);
+    for wrong in [
+        "drop(g); drop(g);",
+        "drop(g); let a=g;",
+        "core::mem::forget(g); g.value=3;",
+        "core::mem::forget(g); let r=&g;",
+        "if *x==0 { drop(g); } let v=g.value;",
+        "if *x==0 { core::mem::forget(g); } drop(g);",
+        "drop();",
+        "drop(g,g);",
+        "drop::<u32>(g);",
+        "forget(g);",
+        "let r=&g; drop(*r);",
+        "let tmp=drop(g); let v=g.value;",
+        "for i in 0..2u32 { core::mem::forget(g); }",
+    ] {
+        let result = check(wrong);
+        assert!(matches!(result, Status::Unsupported(_)), "{wrong}: {result:?}");
+    }
+}
+
+#[test]
+fn shadowed_drop_does_not_fall_back_to_the_prelude() {
+    let i = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |shadow: &str| {
+        let src = format!("{shadow} #[no_mangle] fn f(x:u32) {{ drop(x); }}");
+        let p = cverif::rust::parse_text("shadow.rs", &src).unwrap();
+        verify(&p, &i, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(""), Status::Proved);
+    // An extern declaration requires a real call in the binary.
+    assert!(matches!(check("extern \"C\" {fn drop(x:u32);}"), Status::Mismatch(_)));
+    for shadow in ["use other::drop;", "use other::release as drop;", "struct drop;"] {
+        let r = check(shadow);
+        assert!(matches!(r, Status::Unsupported(_)), "{shadow}: {r:?}");
     }
 }

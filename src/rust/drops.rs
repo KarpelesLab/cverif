@@ -195,7 +195,61 @@ fn alternatives<T>(
     Ok(())
 }
 
+const DROP_ARG: &str = "<drop argument>";
+const FORGET_ARG: &str = "<forget argument>";
+
 impl Parser<'_, '_> {
+    /// Both functions take ownership by value and return unit. Preserve
+    /// the argument's evaluation, even when it has no destructor. For a
+    /// guard, keep the move into private argument storage visible until
+    /// the enclosing statement's ownership state is known.
+    pub(super) fn consume_value(&mut self, value: Expr, forget: bool) -> Result<Expr> {
+        let ty = value.ty;
+        if self.names.destructors.contains_key(&ty) {
+            self.names.types.require_borrow(self.prog, ty)?;
+            let (store, _) = self.save(if forget { FORGET_ARG } else { DROP_ARG }, value);
+            Ok(expr::cast(store, VOID))
+        } else if ty == VOID || self.prog.is_scalar(ty) {
+            Ok(expr::cast(value, VOID))
+        } else {
+            Err("unsupported Rust drop or forget argument".into())
+        }
+    }
+
+    /// Only direct statement calls are recognized. A nested use still
+    /// contains an owner assignment and fails the ordinary use check.
+    fn consume_statement(
+        &mut self,
+        value: &mut Expr,
+        owners: &mut Vec<Owner>,
+        loop_start: usize,
+    ) -> Result<Option<SK>> {
+        let EK::Cast(store) = &mut value.kind else {
+            return Ok(None);
+        };
+        let EK::Assign(dst, rhs) = &mut store.kind else {
+            return Ok(None);
+        };
+        let EK::Local(var) = dst.kind else { return Ok(None) };
+        let drop = match &*self.locals[var as usize].name {
+            DROP_ARG => true,
+            FORGET_ARG => false,
+            _ => return Ok(None),
+        };
+        self.transfer_guard(rhs, owners, loop_start)?;
+        let cleanup = if drop {
+            Some(self.drop_calls(*dst.clone(), &mut 128, 0)?)
+        } else {
+            None
+        };
+        let mut steps = vec![Stmt {
+            loc: value.loc,
+            kind: SK::Expr(*store.clone()),
+        }];
+        steps.extend(cleanup);
+        Ok(Some(SK::Block(steps)))
+    }
+
     fn check_drop_use(&self, value: &Expr, place: bool, owners: &[Owner]) -> Result<()> {
         if self.names.destructors.contains_key(&value.ty) {
             match value.kind {
@@ -457,7 +511,13 @@ impl Parser<'_, '_> {
             SK::Expr(value) if self.names.destructors.contains_key(&value.ty) => {
                 stmt.kind = self.guard_statement(value, owners, loop_start)?;
             }
-            SK::Expr(value) => self.check_drop_use(value, false, owners)?,
+            SK::Expr(value) => {
+                if let Some(kind) = self.consume_statement(value, owners, loop_start)? {
+                    stmt.kind = kind;
+                } else {
+                    self.check_drop_use(value, false, owners)?;
+                }
+            }
             SK::Empty => {}
             _ => return Err("unsupported control flow with Rust destructors".into()),
         }

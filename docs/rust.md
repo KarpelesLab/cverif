@@ -1583,6 +1583,13 @@ requirements.
   reaches the read. A loop can replace a live outer guard and move
   guards declared within the iteration. Moving an outer guard across
   a loop boundary and unwinding remain unsupported.
+- A direct `drop(g);` or `core::mem::drop(g);` statement consumes the
+  guard and runs its cleanup immediately. `core::mem::forget(g);`
+  consumes it without running cleanup. Both evaluate the argument once,
+  including when it constructs a temporary guard. Passing a reference
+  such as `drop(&g);` leaves the guard live. The corresponding `std`
+  paths and import aliases also work. A local definition of `drop`
+  takes precedence over the prelude.
 - A struct with a known layout can own other guards, including via
   `repr(transparent)` wrappers. Its own `Drop` method runs first, then
   fields are destroyed recursively in declaration order. This also
