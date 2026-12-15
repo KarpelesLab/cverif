@@ -753,8 +753,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   pointer. It checks the indirect target at the method's slot and passes
   the data pointer as `self`. The report records the assumed rustc layout.
   After three header words, local supertraits precede the child's methods.
-  Each trait contributes its methods once in declaration order, even when
-  two parents share an ancestor. A secondary supertrait with its own or
+  Each trait instance contributes its methods once in declaration order,
+  even when two parents share it. A secondary supertrait with its own or
   inherited methods adds a pointer for upcasting. For example, if
   `Left: Base`, `Right: Base` and `Child: Left + Right`, each with one
   method, the order is `Base`, `Left`, `Right`, a pointer to the `Right`
@@ -767,9 +767,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   and returns a `u32` at the call. Arguments can be `u32`, `i32`, `usize`,
   `isize` or aliases for those types. Simple bounds such as `T: Copy`
   are checked for each argument. A supertrait can take fixed arguments
-  or reuse the child's parameters in any order. Two paths to the same
-  ancestor must supply identical Rust types. For example, `Input<u32>`
-  and `Input<usize>` can occupy different slots on a 32-bit target.
+  or reuse the child's parameters in any order. The verifier follows up
+  to 256 trait instances per object. If multiple ancestors declare the
+  same method, name its declaring trait, as in `Left::read(op, x)`.
+  For `trait Both: Input<u32> + Input<usize> {}`, the two instances have
+  separate slots even on a 32-bit target. Select one with
+  `Input::<u32>::read(op, x)` or `<dyn Both as Input<usize>>::read(op, n)`.
+  These qualified calls require explicit trait arguments. The receiver
+  must already have the specified object type. Upcasts can change the
+  vtable pointer and remain unsupported.
   For a trait declaring `type Word;`, a parameter such as
   `&dyn Input<Word = u32>` or `&mut dyn Input<Word = i32>` supplies the
   type for `Self::Word` in method parameters and results. Local

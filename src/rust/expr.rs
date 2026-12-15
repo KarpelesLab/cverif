@@ -657,7 +657,7 @@ impl<'a> Parser<'_, 'a> {
             return self.atomic_method(receiver, owner, name, args, depth);
         }
         if dynamic::is_object(self.prog, ty) {
-            return self.dynamic_call(a, name, args, depth);
+            return self.dynamic_call(a, None, name, args, depth);
         }
         if name == "into"
             && self
@@ -1174,6 +1174,7 @@ impl<'a> Parser<'_, 'a> {
             return self.nonzero_item(loc, item, c, depth);
         }
         match c.peek() {
+            "<" if c.t.get(1).is_some_and(|t| t.text == "dyn") => self.qualified_dynamic_call(c, depth),
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => {
                 if let Some((input, output)) = self.qualified_conversion(c)? {
@@ -1437,15 +1438,15 @@ impl<'a> Parser<'_, 'a> {
                             let value = self.poll_constructor(loc, ready, c, depth)?;
                             return self.resolve(value, ty);
                         }
-                        if self
-                            .names
-                            .interfaces
-                            .values()
-                            .flatten()
-                            .any(|t| methods::base(t) == path)
+                        // A function and a trait can have the same name.
+                        // Only consume the arguments for Trait::<T>::item.
+                        let mut probe = *c;
+                        if self.names.known_trait(&path)
+                            && let Ok(interface) =
+                                methods::application(&mut probe, &self.names, self.module, path.clone(), false)
+                            && probe.eat("::")
                         {
-                            let interface = methods::application(c, &self.names, self.module, path, false)?;
-                            c.expect("::")?;
+                            *c = probe;
                             let callee = modules::join(&interface, c.ident()?);
                             return self.direct_call(loc, &callee, None, c.group("(")?, depth);
                         }

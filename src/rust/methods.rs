@@ -678,6 +678,10 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
 }
 
 impl Names {
+    pub(super) fn known_trait(&self, path: &str) -> bool {
+        self.objects.contains_trait(path) || self.interfaces.values().flatten().any(|t| t == path || base(t) == path)
+    }
+
     pub fn item_path(&self, owner: Option<TypeId>, interface: Option<&str>, module: &str, name: &str) -> String {
         let base = owner.map_or(module, |ty| &self.types.paths[&ty]);
         match interface {
@@ -821,16 +825,14 @@ impl<'a> Parser<'_, 'a> {
             && let Some((interface, name)) = path.rsplit_once("::")
             && operators::standard(interface).is_none()
             && (self.names.trait_methods.contains(name) || derive::standard(interface))
-            && self
-                .names
-                .interfaces
-                .values()
-                .flatten()
-                .any(|t| t == interface || base(t) == interface)
+            && self.names.known_trait(interface)
         {
             let x = self.parse_expr(&mut args, 1, depth + 1)?;
             if !args.eat(",") {
                 args.done()?;
+            }
+            if dynamic::is_object(self.prog, x.ty) {
+                return self.dynamic_call(x, Some(interface), name, args, depth);
             }
             let owner = if memory::is_ref(self.prog, x.ty) {
                 self.prog.pointee(x.ty).unwrap()

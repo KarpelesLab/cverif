@@ -22,6 +22,28 @@ fn rustc_dynamic_dispatch() {
 }
 
 #[test]
+fn rustc_dynamic_qualified_calls() {
+    rust_source::check_fixture_with("rust_dyn_qualified", 9, |image| {
+        let src = include_str!("corpus/rust_dyn_qualified.rs");
+        for (function, old, new) in [
+            ("first", "Reader::<u32>::get(op, x)", "Reader::<u32>::get(op, x ^ 1)"),
+            ("first", "Input<u32> + Input<usize>", "Input<usize> + Input<u32>"),
+            ("second", "Input<u32> + Input<usize>", "Input<usize> + Input<u32>"),
+            ("set", "x ^ 3", "x ^ 4"),
+            ("after", "fn set(&mut self", "fn extra(&self); fn set(&mut self"),
+            ("left", "Left::map", "stream::Right::map"),
+            ("right", "as stream::Right", "as Left"),
+            ("right", "Left + Right", "Right + Left"),
+            ("count", "fn count(&self)", "fn pad(&self); fn count(&self)"),
+            ("convert", ">> 5", ">> 7"),
+            ("write", "x ^ 6", "x ^ 2"),
+        ] {
+            mismatch(image, src, function, old, new);
+        }
+    });
+}
+
+#[test]
 fn rustc_dynamic_generic_traits() {
     rust_source::check_fixture_with("rust_dyn_generic", 9, |image| {
         let src = include_str!("corpus/rust_dyn_generic.rs");
@@ -181,7 +203,51 @@ fn generic_objects_require_matching_word_arguments_and_bounds() {
 }
 
 #[test]
-fn shared_generic_ancestors_require_identical_rust_arguments() {
+fn qualified_dynamic_calls_require_the_declaring_trait_and_exact_receiver() {
+    let src = "trait Input<T> { fn read(&self,x:T)->T; }
+        trait Child: Input<u32> {}
+        trait Other { fn read(&self,x:u32)->u32; }
+        #[no_mangle] pub fn f(t:&dyn Child,x:u32)->u32 { Input::<u32>::read(t,x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    let replace = |call: &str| src.replace("Input::<u32>::read(t,x)", call);
+    let full = replace("<dyn Child as Input<u32>>::read(t,x)");
+    assert_eq!(check(&full).funcs[0].status, Status::Proved);
+    for call in [
+        "t.read(x)",
+        "Other::read(t,x)",
+        "Child::read(t,x)",
+        "Input::<usize>::read(t,x)",
+        "Input::<u32>::read(x,x)",
+        "<dyn Child as Input<usize>>::read(t,x)",
+        "<dyn Input<u32> as Input<u32>>::read(t,x)",
+        "<dyn Child as Other>::read(t,x)",
+    ] {
+        assert!(
+            matches!(check(&replace(call)).funcs[0].status, Status::Unsupported(_)),
+            "{call}"
+        );
+    }
+    // In a call to Input::read the argument can select a blanket impl
+    // for usize even though the object's only vtable slot is Input<u32>.
+    let inferred = "trait Input<T> { fn read(&self,x:T)->T; }
+        trait Child: Input<u32> {}
+        impl<T: ?Sized> Input<usize> for T { fn read(&self,x:usize)->usize { x ^ 7 } }
+        #[no_mangle] pub fn f(t:&dyn Child,x:usize)->usize { Input::read(t,x) }";
+    assert!(matches!(check(inferred).funcs[0].status, Status::Unsupported(_)));
+}
+
+#[test]
+fn a_function_and_trait_can_share_a_name() {
+    let src = "trait Input<T> { fn read(&self,x:T)->T; }
+        fn Input<T>(x:T)->T {x}
+        #[no_mangle] pub fn f(t:&dyn Input<u32>,x:u32)->u32 {
+            Input::<u32>::read(t,Input::<u32>(x))
+        }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+}
+
+#[test]
+fn dot_calls_require_identical_rust_arguments_on_shared_generic_ancestors() {
     let src = "type T = i32; type P = i32; type Word = u32;
         trait Input<T> { fn read(&self,x:T)->T; }
         trait Left<P>: Input<P> {}
@@ -196,6 +262,8 @@ fn shared_generic_ancestors_require_identical_rust_arguments() {
             matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
             "{word}"
         );
+        let qualified = other.replace("t.read(x)", "Input::<u32>::read(t,x)");
+        assert_eq!(check(&qualified).funcs[0].status, Status::Proved);
     }
 }
 

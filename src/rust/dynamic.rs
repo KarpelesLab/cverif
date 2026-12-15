@@ -7,8 +7,18 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const OBJECT: &str = "<Rust trait object reference>";
 const HEADER_WORDS: u32 = 3;
+// Reordering type parameters across several parents can produce an
+// exponential number of distinct instantiations in an acyclic hierarchy.
+const MAX_TRAIT_INSTANCES: usize = 256;
 
-type Slots = HashMap<String, (u32, Arc<FuncType>)>;
+#[derive(Clone)]
+struct Slot {
+    interface: String,
+    index: u32,
+    signature: Arc<FuncType>,
+}
+
+type Slots = HashMap<String, Vec<Slot>>;
 // Preserve Rust identity even when usize and u32 have the same ABI.
 // Only the positional arguments have a significant order.
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -25,6 +35,10 @@ pub(super) struct Objects {
 }
 
 impl Objects {
+    pub(super) fn contains_trait(&self, path: &str) -> bool {
+        self.types.contains_key(methods::base(path))
+    }
+
     // An unresolved owner can be `dyn Trait` or an alias for it. An
     // inherent method on &mut self can win over a vtable method on &self.
     pub(super) fn unresolved_inherent(&mut self, name: &str) {
@@ -196,21 +210,20 @@ fn interface<'a>(mut head: Cursor<'a>, mut body: Cursor<'a>, names: &Names, modu
 }
 
 struct Visit<'a> {
-    args: Vec<String>,
     nonempty: bool,
     associated: HashMap<&'a str, TypeId>,
 }
 
 #[derive(Default)]
 struct Layout<'a> {
-    visited: HashMap<&'a str, Visit<'a>>,
+    visited: HashMap<String, Visit<'a>>,
     associated: HashSet<&'a str>,
     slots: Slots,
     words: u32,
 }
 
 impl<'a> Layout<'a> {
-    // rustc emits parents before children and visits each trait once. A
+    // rustc emits parents before children and visits each instance once. A
     // trait entered before any methods have been emitted shares the vtable
     // prefix. Other nonempty traits get an extra pointer for upcasting.
     fn append(
@@ -221,11 +234,16 @@ impl<'a> Layout<'a> {
         receiver: TypeId,
         args: &[String],
         associated: &BTreeMap<String, String>,
-    ) -> Option<bool> {
-        if let Some(previous) = self.visited.get(path) {
-            // A diamond shares slots only for the same instantiation.
-            // Different arguments can create separate method candidates.
-            return (previous.args == args).then_some(previous.nonempty);
+    ) -> Option<&Visit<'a>> {
+        // A diamond shares slots only for the same instantiation. Use
+        // the same canonical name as an explicit Trait::<T> call.
+        let interface = if args.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}<{}>", args.join(","))
+        };
+        if self.visited.contains_key(&interface) {
+            return self.visited.get(&interface);
         }
         let item = traits.get(path)?;
         if item.params.len() != args.len() {
@@ -254,8 +272,12 @@ impl<'a> Layout<'a> {
                 .collect::<Option<Vec<_>>>()?;
             // An inherited method counts even if a sibling already
             // contributed its slot. A truly empty trait needs no pointer.
-            nonempty |= self.append(traits, parent, names, receiver, &parent_args, associated)?;
-            types.associated.extend(self.visited[parent.as_str()].associated.iter());
+            let inherited = self.append(traits, parent, names, receiver, &parent_args, associated)?;
+            nonempty |= inherited.nonempty;
+            types.associated.extend(inherited.associated.iter());
+        }
+        if self.visited.len() >= MAX_TRAIT_INSTANCES {
+            return None;
         }
         // Only an item's own declarations and its ancestors are visible
         // to its methods. A diamond visits the shared declaration once.
@@ -272,22 +294,21 @@ impl<'a> Layout<'a> {
             };
             nonempty = true;
             if let Entry::Borrowed(name, signature) = entry {
-                self.slots.insert(name, (HEADER_WORDS + self.words, signature));
+                self.slots.entry(name).or_default().push(Slot {
+                    interface: interface.clone(),
+                    index: HEADER_WORDS + self.words,
+                    signature,
+                });
             }
             self.words += 1;
         }
         if secondary && nonempty {
             self.words += 1;
         }
-        self.visited.insert(
-            path,
-            Visit {
-                args: args.to_vec(),
-                nonempty,
-                associated: types.associated,
-            },
-        );
-        Some(nonempty)
+        Some(self.visited.entry(interface).or_insert(Visit {
+            nonempty,
+            associated: types.associated,
+        }))
     }
 }
 
@@ -411,8 +432,8 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             let objects = &mut krate.names.objects;
             // A local ancestor imported by name is a known candidate
             // even if only the child appears as an object type.
-            for &ancestor in layout.visited.keys() {
-                objects.types.entry(ancestor.into()).or_default();
+            for ancestor in layout.visited.keys() {
+                objects.types.entry(methods::base(ancestor).into()).or_default();
             }
             objects
                 .types
@@ -439,33 +460,64 @@ impl Tokens<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn qualified_dynamic_call(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        c.expect("<")?;
+        c.expect("dyn")?;
+        let ty = c.dyn_type(&self.names, self.module)?;
+        c.expect("as")?;
+        let path = methods::qualified(c, &self.names, self.module)?;
+        let interface = methods::application(c, &self.names, self.module, path, true)?;
+        c.expect("::")?;
+        let name = c.ident()?;
+        let mut args = c.group("(")?;
+        let object = self.parse_expr(&mut args, 1, depth + 1)?;
+        if !args.eat(",") {
+            args.done()?;
+        }
+        // An upcast can replace the vtable pointer. Only use the
+        // receiver's original slots when the object type is unchanged.
+        if object.ty != ty {
+            return Err("unsupported Rust trait object coercion".into());
+        }
+        self.dynamic_call(object, Some(&interface), name, args, depth)
+    }
+
     pub(super) fn dynamic_call(
         &mut self,
         object: Expr,
+        interface: Option<&str>,
         name: &str,
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
         let loc = object.loc;
-        let Some((index, ft)) = self
+        // A qualified call selects the declaring trait and its exact
+        // arguments. Inferring a missing generic argument could choose
+        // a blanket impl instead of the corresponding vtable method.
+        let mut candidates = self
             .names
             .objects
             .methods
             .get(&object.ty)
             .and_then(|m| m.get(name))
-            .cloned()
-        else {
+            .into_iter()
+            .flatten()
+            .filter(|slot| interface.is_none_or(|path| slot.interface == path));
+        let Some(slot) = candidates.next() else {
             return Err(format!("unknown Rust vtable method '{name}'"));
         };
         // Imports of complete local object traits cannot introduce an
         // unseen candidate. All of their names went through collect above.
-        if self.names.objects.ambiguous.contains(name)
-            || self
-                .names
-                .may_import_trait_except(self.module, |path| self.names.objects.types.contains_key(path))
+        if candidates.next().is_some()
+            || interface.is_none()
+                && (self.names.objects.ambiguous.contains(name)
+                    || self
+                        .names
+                        .may_import_trait_except(self.module, |path| self.names.objects.types.contains_key(path)))
         {
             return Err("ambiguous Rust trait object method resolution".into());
         }
+        let (index, ft) = (slot.index, slot.signature.clone());
         let (save, read) = self.save("<receiver>", object);
         let EK::Load(place) = read.kind else { unreachable!() };
         let member = |ty, off| {
