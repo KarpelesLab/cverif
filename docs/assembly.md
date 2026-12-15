@@ -63,14 +63,23 @@ comma always does), `\p`, `\()` and `\@` in the body, `.exitm`, `.purgem`,
 invocations inside macros), `.rept n` and `.irp p, values` up to `.endr`,
 and the instructions of the Thumb decoder: data processing with
 immediate, register and shifted-register operands, `movw movt mul mla mls udiv
-sdiv umull umlal umaal smull smlal ubfx sbfx bfi bfc`, loads and stores in every addressing mode, `push pop ldm stm`,
-branches, `cbz cbnz`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
-the system instructions of the table below. In the older divided syntax
+sdiv umull umlal umaal smull smlal ubfx sbfx bfi bfc`, loads and stores,
+`push pop ldm ldmdb stm stmdb`, branches, `cbz cbnz tbb tbh`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
+the system instructions of the table below.
+
+For `ldrd` and `strd`, the reader checks both registers, the immediate
+offset and any writeback. GNU spelling can omit the second register
+when it follows the first, as in `ldrd r0, [r1]`. For `tbb` and `tbh`,
+the reader checks the base and index registers and compares each table
+entry in the source with the corresponding byte or halfword. Expressions
+like `.byte (target - table)/2` require both labels in the same routine.
+
+In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
 without `s` is the flag-setting one. Not supported: `.irpc`, `.altmacro`,
 macro arguments whose meaning depends on GNU's blank and quote stripping
 otherwise (an error, not a guess), conditional assembly, expressions with symbols beyond
-symbol ± constant (and one symbol less another), comparisons and `&& ||` in
+symbol ± constant and the label differences above, comparisons and `&& ||` in
 expressions, ARM state, floating point.
 
 ## Assembly statements inside a C function

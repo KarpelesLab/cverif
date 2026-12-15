@@ -31,7 +31,8 @@
 //! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt` (also of
 //! `#:lower16:value` / `#:upper16:value`), `mul mla mls
 //! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
-//! labels and `=value`, `push pop ldm stm`, `b bl bx blx cbz cbnz` and conditional branches,
+//! labels and `=value`, `ldrd strd push pop ldm ldmdb stm`, `b bl bx blx cbz cbnz tbb tbh`
+//! and conditional branches,
 //! `it` blocks, `adr`, `uxtb uxth sxtb sxth rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
 //! wfe sev yield dsb dmb isb cpsid cpsie mrs msr`.
 
@@ -49,6 +50,8 @@ pub enum Val {
     /// The difference of two labels of the routine, plus addend (`. - start`): a constant
     /// once the routine is laid out.
     Diff(String, String, i32),
+    /// A jump-table entry in halfwords, `(target - table)/2`.
+    HalfDiff(String, String),
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +157,8 @@ const BASES: &[(&str, bool)] = &[
     ("ldrsh", false),
     ("ldmia", false),
     ("ldmfd", false),
+    ("ldmdb", false),
+    ("ldmea", false),
     ("stmia", false),
     ("stmdb", false),
     ("stmfd", false),
@@ -162,8 +167,10 @@ const BASES: &[(&str, bool)] = &[
     ("yield", false),
     ("ldrb", false),
     ("ldrh", false),
+    ("ldrd", false),
     ("strb", false),
     ("strh", false),
+    ("strd", false),
     ("push", false),
     ("movw", false),
     ("movt", false),
@@ -209,6 +216,8 @@ const BASES: &[(&str, bool)] = &[
     ("pop", false),
     ("blx", false),
     ("cbz", false),
+    ("tbb", false),
+    ("tbh", false),
     ("adr", false),
     ("nop", false),
     ("svc", false),
@@ -361,6 +370,23 @@ impl Parser {
         })
     }
 
+    fn data_value(&self, s: &str) -> Result<Val, String> {
+        // GCC emits one parenthesized label difference per table entry.
+        // Keep the division outside the difference until both labels have
+        // addresses. In particular, a bare `a-b/2` has a different meaning.
+        if let Some((diff, divisor)) = s.rsplit_once('/')
+            && divisor.trim() == "2"
+            && let Some(inner) = diff.trim().strip_prefix('(').and_then(|d| d.strip_suffix(')'))
+            && let Some((a, b)) = inner.split_once('-')
+            && self.symbol(a).is_some()
+            && self.symbol(b).is_some()
+            && let Val::Diff(a, b, 0) = self.value_terms(inner)?
+        {
+            return Ok(Val::HalfDiff(a, b));
+        }
+        self.value(s)
+    }
+
     fn value_terms(&self, s: &str) -> Result<Val, String> {
         let s = s.trim();
         let s = s.strip_prefix('#').unwrap_or(s).trim();
@@ -494,7 +520,7 @@ impl Parser {
     fn imm(&self, s: &str) -> Result<u32, String> {
         match self.value(s)? {
             Val::Imm(v) => Ok(v),
-            Val::Sym(..) | Val::Diff(..) => Err(format!("`{s}` is not a constant")),
+            _ => Err(format!("`{s}` is not a constant")),
         }
     }
 }
@@ -657,6 +683,59 @@ impl Parser {
         }
     }
 
+    fn dual(&self, a: &[&str], load: bool) -> Result<Item, String> {
+        let rt = reg(a.first().ok_or("register expected")?).ok_or("register expected")?;
+        // GNU as supplies the consecutive register when Rt2 is omitted.
+        let (rt2, address) = match a.get(1).and_then(|s| reg(s)) {
+            Some(rt2) => (rt2, &a[2..]),
+            None => (rt + 1, &a[1..]),
+        };
+        if matches!(rt, 13 | 15) || matches!(rt2, 13 | 15) || (load && rt == rt2) {
+            return bad("invalid dual transfer registers");
+        }
+        let (addr, sym) = self.address(address)?;
+        match addr {
+            Addr::Lit(_) if load => {}
+            Addr::Base {
+                rn,
+                offset: Offset::Imm(n),
+                wback,
+                ..
+            } if n % 4 == 0
+                && (-1020..=1020).contains(&n)
+                && (rn != 15 || (load && !wback))
+                && !(wback && (rn == rt || rn == rt2)) => {}
+            _ => return bad("invalid dual transfer address"),
+        }
+        let op = if load {
+            Op::LoadDual { rt, rt2, addr }
+        } else {
+            Op::StoreDual { rt, rt2, addr }
+        };
+        Ok(Item::Insn(op, sym))
+    }
+
+    fn table_branch(&self, rest: &str, half: bool) -> Result<Item, String> {
+        let inner = rest
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or("table address expected")?;
+        let args = operands(inner);
+        let (base, index) = match args.as_slice() {
+            [base, index] => (base, index),
+            [base, index, shift] if half && shift.strip_prefix("lsl").is_some_and(|n| self.imm(n) == Ok(1)) => {
+                (base, index)
+            }
+            _ => return bad("invalid table branch address"),
+        };
+        let rn = reg(base).filter(|r| *r != 13).ok_or("table base register expected")?;
+        let rm = reg(index)
+            .filter(|r| !matches!(r, 13 | 15))
+            .ok_or("table index register expected")?;
+        Ok(Item::Insn(Op::TableBranch { rn, rm, half }, None))
+    }
+
     fn insn(&self, m: &str, rest: &str) -> Result<Item, String> {
         // IT blocks: `it`, `ite`, `itt`, `itete`, ...
         if m.starts_with("it") && m.len() <= 5 && m[2..].chars().all(|c| c == 't' || c == 'e') {
@@ -763,12 +842,31 @@ impl Parser {
             ))
         };
         let multi = |load: bool, before: bool| -> Result<Item, String> {
-            let (base, wback) = match a.first().and_then(|x| x.strip_suffix('!')) {
-                Some(b) => (b, true),
-                None => (*a.first().ok_or("operands")?, false),
+            let [base, list] = a.as_slice() else {
+                return bad("operands");
             };
-            let rn = reg(base).ok_or("register expected")?;
-            let regs = self.reglist(a.get(1).ok_or("register list expected")?)?;
+            let wback = base.ends_with('!');
+            let rn = reg(base.strip_suffix('!').unwrap_or(base)).ok_or("register expected")?;
+            let regs = self.reglist(list)?;
+            if load && before {
+                if rn == 15 || regs & 0x2000 != 0 || regs & 0xc000 == 0xc000 || (wback && regs & (1 << rn) != 0) {
+                    return bad("invalid ldmdb registers");
+                }
+                // A single-register LDMDB is assembled as a pre-indexed LDR.
+                if regs.count_ones() == 1 {
+                    return plain(Op::Load {
+                        rt: regs.trailing_zeros() as Reg,
+                        size: 4,
+                        signed: false,
+                        addr: Addr::Base {
+                            rn,
+                            offset: Offset::Imm(-4),
+                            index: true,
+                            wback,
+                        },
+                    });
+                }
+            }
             plain(if load {
                 Op::LoadMulti {
                     rn,
@@ -977,6 +1075,8 @@ impl Parser {
             "str" => mem(4, false, false),
             "strb" => mem(1, false, false),
             "strh" => mem(2, false, false),
+            "ldrd" | "strd" => self.dual(&a, base == "ldrd"),
+            "tbb" | "tbh" => self.table_branch(rest, base == "tbh"),
             "push" => plain(Op::StoreMulti {
                 rn: 13,
                 regs: self.reglist(rest)?,
@@ -990,6 +1090,7 @@ impl Parser {
                 before: false,
             }),
             "ldm" | "ldmia" | "ldmfd" => multi(true, false),
+            "ldmdb" | "ldmea" => multi(true, true),
             "stm" | "stmia" => multi(false, false),
             "stmdb" | "stmfd" => multi(false, true),
             "b" => Ok(Item::Insn(
@@ -1874,7 +1975,7 @@ pub fn parse(text: &str) -> Result<Source, String> {
                         for x in operands(rest) {
                             // (`.` is the place of each datum: `.word ., .` are two addresses.)
                             let here = p.fresh_here();
-                            let v = p.value(x).map_err(&fail)?;
+                            let v = p.data_value(x).map_err(&fail)?;
                             if p.here_used.get() {
                                 push(Item::Label(here));
                             }
@@ -2180,6 +2281,18 @@ fn untarget(op: Op) -> (Op, Option<u32>) {
         Op::Bl { target } => (Op::Bl { target: 0 }, Some(target)),
         Op::Cbz { nonzero, rn, target } => (Op::Cbz { nonzero, rn, target: 0 }, Some(target)),
         Op::Adr { rd, target } => (Op::Adr { rd, target: 0 }, Some(target)),
+        Op::LoadDual {
+            rt,
+            rt2,
+            addr: Addr::Lit(a),
+        } => (
+            Op::LoadDual {
+                rt,
+                rt2,
+                addr: Addr::Lit(0),
+            },
+            Some(a),
+        ),
         Op::Load {
             rt,
             size,
@@ -2287,6 +2400,20 @@ pub(crate) fn compare_in_section(
             .read(a, n)
             .ok_or_else(|| Fail::Differs(format!("the binary ends at {a:#x}, the source goes on")))
     };
+    let instruction = |pc: u32, in_it: bool| -> Result<Insn, Fail> {
+        let b = read(pc, 4).or_else(|_| read(pc, 2))?;
+        let insn = decode(b, pc, in_it).ok_or_else(|| Fail::Differs(format!("truncated instruction at {pc:#x}")))?;
+        let first = u16::from_le_bytes([b[0], b[1]]);
+        let second = (insn.len == 4).then(|| u16::from_le_bytes([b[2], b[3]]) as u32);
+        let need = super::arch::need(first as u32, second);
+        if image.profile.allows(need) == Some(false) {
+            return Err(Fail::Unsupported(format!(
+                "instruction at {pc:#x} {}",
+                image.profile.refusal(need)
+            )));
+        }
+        Ok(insn)
+    };
     // Padding up to a multiple of `n`: zeros or no-operations.
     let pad = |pc: &mut u32, n: u32, m: &mut Matched| -> Result<(), Fail> {
         let from = *pc;
@@ -2361,15 +2488,14 @@ pub(crate) fn compare_in_section(
                         }
                     }
                     Val::Sym(..) if *size == 4 => literals.push((val, pc, l, usize::MAX)),
-                    Val::Diff(..) => diffs.push((val, pc, *size, l)),
+                    Val::Diff(..) | Val::HalfDiff(..) => diffs.push((val, pc, *size, l)),
                     Val::Sym(..) => return Err(Fail::Unsupported(format!("{}: a symbol in less than a word", at(l)))),
                 }
                 m.ranges.push((pc, pc + *size as u32));
                 pc += *size as u32;
             }
             Item::LoadLit(rt, val) => {
-                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
-                let insn = decode(b, pc, it_left > 0).unwrap();
+                let insn = instruction(pc, it_left > 0)?;
                 it_left = it_left.saturating_sub(1);
                 match (canon(insn.op), val) {
                     (
@@ -2412,8 +2538,7 @@ pub(crate) fn compare_in_section(
                 pc += insn.len as u32;
             }
             Item::Half { op, val, upper } => {
-                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
-                let insn = decode(b, pc, it_left > 0).unwrap();
+                let insn = instruction(pc, it_left > 0)?;
                 it_left = it_left.saturating_sub(1);
                 // The binary's instruction must be the source's but for the immediate, which
                 // is compared with the half of the value below.  (`movw` is a `mov` of a
@@ -2452,32 +2577,20 @@ pub(crate) fn compare_in_section(
                 pc += insn.len as u32;
             }
             Item::Insn(op, sym) => {
-                let b = read(pc, 4).or_else(|_| read(pc, 2))?;
-                let insn = decode(b, pc, it_left > 0).unwrap();
+                let insn = instruction(pc, it_left > 0)?;
                 let (mut have, mut target) = untarget(canon(insn.op));
                 let mut want = canon(*op);
-                // A load written `[pc, #n]` is the literal load of the word at
-                // Align(pc + 4, 4) + n: the address the binary's instruction has.
-                if let Op::Load {
-                    rt,
-                    size,
-                    signed,
-                    addr:
-                        Addr::Base {
-                            rn: 15,
-                            offset: Offset::Imm(n),
-                            index: true,
-                            wback: false,
-                        },
-                } = want
-                    && sym.is_none()
-                    && target.is_some()
-                    && matches!(have, Op::Load { .. })
+                // A PC-relative offset spells the address directly. Compare
+                // that address here. A label instead waits for final placement.
+                if let Op::Load { addr, .. } | Op::LoadDual { addr, .. } = &mut want
+                    && let Addr::Base {
+                        rn: 15,
+                        offset: Offset::Imm(n),
+                        index: true,
+                        wback: false,
+                    } = *addr
                 {
-                    let addr = Addr::Lit(((pc + 4) & !3).wrapping_add(n as u32));
-                    want = Op::Load { rt, size, signed, addr };
-                    // (compared with its address; the word loaded is data of the routine,
-                    // compared where the source writes it)
+                    *addr = Addr::Lit((pc.wrapping_add(4) & !3).wrapping_add(n as u32));
                     have = canon(insn.op);
                     target = None;
                 }
@@ -2514,7 +2627,7 @@ pub(crate) fn compare_in_section(
                     )));
                 }
                 if let (Some(t), Some(v)) = (target, sym) {
-                    if matches!(have, Op::Load { .. }) {
+                    if matches!(have, Op::Load { .. } | Op::LoadDual { .. }) {
                         // a load from a label: the label must be at that address
                         targets.push((v, t, l, false));
                     } else {
@@ -2543,11 +2656,15 @@ pub(crate) fn compare_in_section(
     let resolve = |v: &Val, l: &Line| -> Result<Vec<u32>, Fail> {
         match v {
             Val::Imm(k) => Ok(vec![*k]),
-            Val::Diff(a, b, add) => {
+            Val::Diff(a, b, _) | Val::HalfDiff(a, b) => {
                 // Two places of this routine: their distance, exactly (GNU as subtracts
                 // addresses; neither has a Thumb bit).  Anything else is not compared.
                 match (labels.get(a.as_str()), labels.get(b.as_str())) {
-                    (Some(&x), Some(&y)) => Ok(vec![x.wrapping_sub(y).wrapping_add(*add as u32)]),
+                    (Some(&x), Some(&y)) => Ok(vec![if let Val::Diff(_, _, add) = v {
+                        x.wrapping_sub(y).wrapping_add(*add as u32)
+                    } else {
+                        ((i64::from(x) - i64::from(y)) / 2) as u32
+                    }]),
                     _ => Err(Fail::Unsupported(format!(
                         "{}: a difference of symbols that are not both labels of the routine",
                         at(l)

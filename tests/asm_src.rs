@@ -1013,3 +1013,144 @@ table: .word 1, 2, 3
         describe(&r)
     );
 }
+
+#[test]
+fn dual_transfers_and_jump_tables_compare_each_operand_and_entry() {
+    if !have_gcc() {
+        return;
+    }
+    let src = r#"
+        .syntax unified
+        .thumb
+        .text
+        .global pairs
+        .type pairs, %function
+    pairs:
+        add r1, r0, #8
+        ldrd r0, [r1]
+        strd r2, [r4, #-8]!
+        ldrd r5, r3, [r4], #8
+        strd r5, r3, [sp, #12]
+        ldmdb r3!, {r0-r2}
+        ldmdb r3, {r1}
+        ldrd r2, r4, .Lpair
+        bx lr
+        .balign 4
+    .Lpair:
+        .word 17, 89
+        .size pairs, .-pairs
+        .global choose
+        .type choose, %function
+    choose:
+        cmp r0, #1
+        bhi .Ldefault
+        tbb [pc, r0]
+    .Lbase:
+        .byte (.Lfirst-.Lbase)/2
+        .byte (.Lother-.Lbase)/2
+        .p2align 1
+    .Lfirst:
+        movs r0, #13
+        bx lr
+    .Lother:
+        movs r0, #24
+        bx lr
+    .Ldefault:
+        movs r0, #0
+        bx lr
+        .size choose, .-choose
+        .global half
+        .type half, %function
+    half:
+        tbh [r4, r3, lsl #1]
+    2:
+        .hword (3f - 2b) / 2, (4f - 2b)/2
+    3:
+        movs r0, #1
+    4:
+        bx lr
+        .size half, .-half
+    "#;
+    let image = build(src, "s", &["-mcpu=cortex-m3"]);
+    let compare = |text: &str| check(&image, &no_c(), &[("tables.s", text)]);
+    for text in [
+        src.to_owned(),
+        src.replace("ldrd r0,", "ldrd r0, r1,")
+            .replace("strd r2,", "strd r2, r3,")
+            .replace("ldmdb", "ldmea")
+            .replace(", lsl #1", ""),
+    ] {
+        let r = compare(&text);
+        for name in ["pairs", "choose", "half"] {
+            assert_eq!(status(&r, name), &Status::Proved, "{}", describe(&r));
+        }
+    }
+    for (name, from, to) in [
+        ("pairs", "ldrd r0, [r1]", "ldrd r0, [r1, #4]"),
+        ("pairs", "ldrd r0, [r1]", "ldrd r0, r2, [r1]"),
+        ("pairs", "#-8]!", "#-8]"),
+        ("pairs", "[r4], #8", "[r4, #8]!"),
+        ("pairs", "strd r5, r3", "strd r3, r5"),
+        ("pairs", "ldmdb r3!", "ldmia r3!"),
+        ("pairs", "r0-r2", "r0-r1"),
+        ("pairs", "r4, .Lpair", "r4, .Lpair+4"),
+        ("pairs", "17, 89", "17, 90"),
+        ("choose", "tbb [pc, r0]", "tbb [pc, r1]"),
+        ("choose", "tbb [pc, r0]", "tbb [r1, r0]"),
+        ("choose", "(.Lother-", "(.Lfirst-"),
+        ("half", "tbh [r4, r3, lsl #1]", "tbb [r4, r3]"),
+        ("half", "(4f -", "(3f -"),
+    ] {
+        let r = compare(&src.replace(from, to));
+        assert!(
+            matches!(status(&r, name), Status::Mismatch(_)),
+            "{from} -> {to}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+#[test]
+fn dual_and_table_operand_errors_fail_closed() {
+    use cverif::thumb::asm::{Fail, compare, parse};
+    for invalid in [
+        "ldrd r0, r0, [r3]",
+        "ldrd r12, [r2]",
+        "strd r3, pc, [r0]",
+        "strd r0, [pc]",
+        "ldrd r0, [r1], #4",
+        "ldrd r0, [r3, r2]",
+        "ldrd r0, [r3, #2]",
+        "strd r1, [r3, #1024]",
+        "ldmdb r1!, {r0-r2}",
+        "tbb [r1, r2, lsl #1]",
+        "tbh [r1, r2, lsl #2]",
+        "tbh [r1, pc]",
+        "tbb [r1, #7]",
+        "tbb [r1, r2]!",
+        "tbb [r1, r2], #4",
+        ".byte (a-b)/4",
+        ".byte a-b/2",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let src = parse("ldrd r0, [pc, #4]").unwrap();
+    let load = [0xdf, 0xe9, 0x01, 0x01];
+    let raw = |code: &[u8]| Image::from_raw(code, 0x1002, "00001002 T f\n").unwrap();
+    let mut image = raw(&load);
+    compare(&image, &src.lines, 0x1002, false).unwrap();
+    let altered = parse("ldrd r0, [pc, #8]").unwrap();
+    assert!(matches!(
+        compare(&image, &altered.lines, 0x1002, false),
+        Err(Fail::Differs(_))
+    ));
+    assert!(matches!(
+        compare(&raw(&load[..2]), &src.lines, 0x1002, false),
+        Err(Fail::Differs(_))
+    ));
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m0").unwrap();
+    assert!(matches!(
+        compare(&image, &src.lines, 0x1002, false),
+        Err(Fail::Unsupported(_))
+    ));
+}
