@@ -359,7 +359,7 @@ pub struct Report {
     /// Number of source-defined objects whose initial contents were compared.
     pub data_checked: usize,
     /// Incomplete data comparisons, including unsupported Rust static initializers
-    /// and GNU label addresses (`&&label`) whose exact values are unknown.
+    /// and function or GNU label addresses whose exact values are unknown.
     /// These do not count as differences.
     pub data_unverified: Vec<String>,
     /// Source lines never reached by a proved path: (file, line).
@@ -13777,7 +13777,8 @@ fn asm_suggestion(insns: &[String]) -> Option<String> {
 }
 
 /// Compare the initial contents of every source-defined object with the binary.
-fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
+fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32, Vec<u32>>, report: &mut Report) {
+    let mut observed = HashMap::new();
     report.data_issues.extend(env.data_notes.iter().cloned());
     report
         .data_unverified
@@ -13787,7 +13788,14 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         }
         let Some(addr) = env.global_addr[i] else { continue };
-        let Some((expect, labels)) = env.init_bytes_but_labels(i as u32) else {
+        let mut pointers = Vec::new();
+        let Some((expect, labels)) = env.init_bytes_except(i as u32, |off, fid, add| {
+            let Some(addresses) = uncertain.get(&fid) else {
+                return false;
+            };
+            pointers.push((off, fid, add, addresses));
+            true
+        }) else {
             continue;
         };
         let Some(got) = image.read(addr, expect.len() as u32) else {
@@ -13811,7 +13819,9 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
                 let end = s.addr as u64 + s.data.len() as u64;
                 !s.writable || (image.unknown.iter()).any(|&(lo, hi)| lo <= s.addr && end <= hi as u64)
             };
-            if (labels.is_empty() && expect.iter().all(|&b| b == 0)) || image.segments.iter().all(only_file) {
+            if (labels.is_empty() && pointers.is_empty() && expect.iter().all(|&b| b == 0))
+                || image.segments.iter().all(only_file)
+            {
                 continue;
             }
             report
@@ -13820,6 +13830,42 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
             continue;
         };
         report.data_checked += 1;
+        // The order in which equally good bodies were bound is not
+        // evidence for an address. Compare the whole relocation, including
+        // its Thumb bit and addend. Every use of one function must agree.
+        let mut skip = vec![false; expect.len()];
+        let mut unverified = Vec::new();
+        for (off, fid, add, addresses) in pointers {
+            let o = off as usize;
+            let Some(word) = got.get(o..o + 4) else { continue };
+            skip[o..o + 4].fill(true);
+            let ptr = u32::from_le_bytes(word.try_into().unwrap()).wrapping_sub(add as u32);
+            let name = &prog.funcs[fid as usize].name;
+            if !addresses.iter().any(|a| a | 1 == ptr) {
+                report.data_issues.push(format!(
+                    "{}: function pointer at offset {off} gives {ptr:#x} for `{name}`, outside its candidate addresses",
+                    g.name
+                ));
+            } else if let Some(&other) = observed.get(&fid)
+                && other != ptr
+            {
+                report.data_issues.push(format!(
+                    "{}: function pointer at offset {off} gives {ptr:#x} for `{name}`, another pointer gives {other:#x}",
+                    g.name
+                ));
+            } else {
+                observed.insert(fid, ptr);
+                unverified.push((off, format!("`{name}`")));
+            }
+        }
+        if !unverified.is_empty() {
+            unverified.sort();
+            report.data_unverified.push(format!(
+                "{}: cannot determine the function address for {}",
+                g.name,
+                summarize_words(&unverified)
+            ));
+        }
         // The words that hold the address of a label (GNU labels as values: `static const
         // void *const table[] = { &&op_add, ... }`, the dispatch table of a threaded
         // interpreter).  The address is the place in the binary's code where the compiler put
@@ -13830,7 +13876,6 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
         // holds; a part split off as `f.cold` or `f.part.N` counts as its code), as an address
         // with or without the Thumb bit, which rules out a word that cannot be the label's at
         // all.  What remains is listed as not verified, never taken as equal.
-        let mut skip = vec![false; expect.len()];
         let mut unverified: Vec<(u32, String)> = Vec::new();
         // (offset, word, (function, label)) of the label words so far.
         let mut seen: Vec<(u32, u32, (u32, &str))> = Vec::new();
@@ -13879,7 +13924,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
                 g.name,
                 unverified.len(),
                 prog.funcs[labels[0].1 as usize].name,
-                summarize_labels(&unverified)
+                summarize_words(&unverified)
             ));
         }
         if let Some(off) = (expect.iter().zip(got).enumerate()).position(|(k, (a, b))| !skip[k] && a != b) {
@@ -13891,9 +13936,9 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, report: &mut Report) {
     }
 }
 
-/// The label words of an object, `&&a` at offsets, as a short list: runs of one label at
+/// The unresolved words of an object as a short list. Runs of one symbol at
 /// consecutive words are given as a range of offsets, and the list stops after a few.
-fn summarize_labels(words: &[(u32, String)]) -> String {
+fn summarize_words(words: &[(u32, String)]) -> String {
     let mut runs: Vec<(u32, u32, &str)> = Vec::new();
     for (off, what) in words {
         match runs.last_mut() {
@@ -15154,10 +15199,13 @@ fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts
 /// it is always followed.  The value of a pointer to the function is the first address on the
 /// source's side; a binary that holds another copy's address there is not proved equal
 /// (`prove_eq` reports it as unsupported).
-fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) {
+///
+/// Return the remaining possible addresses for initialised pointers. The
+/// pairing used to verify bodies need not establish pointer identity.
+fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> HashMap<u32, Vec<u32>> {
     let pending = std::mem::take(&mut env.ambiguous);
     if pending.is_empty() {
-        return;
+        return HashMap::new();
     }
     // (The library contracts are not settled yet: what a trial rests on of them is the
     // result's to state, not the trial's to judge.)
@@ -15241,6 +15289,29 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
             }
         }
     }
+    // The same address can fit several definitions even when no definition
+    // has a second copy. Keep undecided candidates, too. The absence of a
+    // counterexample in a short trial does not establish ownership (#168).
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for (_, ok, open) in &fits {
+        for &addr in ok.iter().chain(open) {
+            if !seen.insert(addr) {
+                shared.insert(addr);
+            }
+        }
+    }
+    let mut unresolved = HashMap::new();
+    for (fid, mut ok, open) in fits {
+        if open.is_empty() && matches!(ok.as_slice(), [a] if !shared.contains(a)) {
+            continue;
+        }
+        ok.extend(open);
+        if !ok.is_empty() {
+            unresolved.insert(fid, ok);
+        }
+    }
+    unresolved
 }
 
 /// Do the `size` bytes at `a` and at `b` hold the same instructions: equal bytes, except that
@@ -15312,7 +15383,7 @@ fn same_code(image: &Image, a: u32, b: u32, size: u32) -> bool {
 /// compared by that name.  With several addresses under the name, that takes them for one
 /// function.  Where they hold the same instructions they are; otherwise the names are the
 /// only evidence, and every result that compares a call under the name says so.
-fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv) {
+fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv, uncertain: &mut HashMap<u32, Vec<u32>>) {
     let mut by_name: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         let at = by_name.entry(s.name.as_str()).or_default();
@@ -15323,6 +15394,13 @@ fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv) {
     for (name, at) in by_name {
         if at.len() < 2 || prog.funcs.iter().any(|f| f.body.is_some() && *f.name == *name) {
             continue;
+        }
+        // Even identical instructions have distinct pointer values.
+        // Without a definition there is no body to try at each address.
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if *f.name == *name {
+                uncertain.insert(i as u32, at.iter().map(|x| x.0).collect());
+            }
         }
         env.several.extend(at.iter().map(|x| (x.0, name.to_string())));
         let (a, size) = at[0];
@@ -15968,9 +16046,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     env.veneers
         .retain(|at, _| !env.addr_to_func.contains_key(at) && !env.copies.contains_key(at));
     crate::timing::mark("source environment");
-    resolve_ambiguous(prog, image, &mut env, opts);
+    let mut uncertain = resolve_ambiguous(prog, image, &mut env, opts);
     aliases(prog, image, &mut env);
-    several_addresses(prog, image, &mut env);
+    several_addresses(prog, image, &mut env, &mut uncertain);
+    for &(fid, addr) in &preset.funcs {
+        if image.func_at(addr).is_some() {
+            uncertain.remove(&fid);
+        }
+    }
     crate::timing::mark("resolve ambiguous");
     let mut events = callable(prog, image, &env);
     // A function declared to run in its caller's frame (`Options::caller_frames`) is not
@@ -16550,7 +16633,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         report.cert = Some(total);
     }
-    check_data(prog, image, &env, &mut report);
+    check_data(prog, image, &env, &uncertain, &mut report);
     report.asm_lints = asm_lints(prog, &env, &todo);
     crate::timing::mark("check data");
 

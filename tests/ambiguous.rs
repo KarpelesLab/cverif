@@ -613,3 +613,103 @@ fn a_copy_per_translation_unit() {
         eprintln!("skipping: no ARM toolchain");
     }
 }
+
+/// #168. Two definitions, two distinct addresses, and no file names in
+/// nm. A pairing chosen to prove the bodies cannot identify the pointer.
+#[test]
+fn data_pointers_do_not_depend_on_the_order_of_identical_local_functions() {
+    use cverif::image::Image;
+    let code = [1, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47];
+    let symbols = "00001000 00000004 t add_one\n00001004 00000004 t add_one\n00001008 00000004 R current\n";
+    for files in [["ptr_a.c", "ptr_b.c"], ["ptr_b.c", "ptr_a.c"]] {
+        let p = cverif::c::parse_files(&files.map(corpus), &Default::default()).unwrap();
+        for jobs in [1, 4] {
+            let mut opts = Options::default();
+            opts.jobs = jobs;
+            for ptr in [0x1001u32, 0x1005, 0x1004, 0x1009, 0x2001] {
+                let raw = [&code[..], &ptr.to_le_bytes()].concat();
+                let image = Image::from_raw(&raw, 0x1000, symbols).unwrap();
+                let r = verify(&p, &image, &opts);
+                assert_eq!(r.funcs.len(), 2);
+                assert!(r.funcs.iter().all(|f| f.status == Status::Proved));
+                assert_eq!(r.data_checked, 1);
+                if matches!(ptr, 0x1001 | 0x1005) {
+                    assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+                    assert_eq!(r.data_unverified.len(), 1);
+                    assert!(r.data_unverified[0].contains("current"));
+                    assert!(r.data_unverified[0].contains("add_one"));
+                } else {
+                    assert_eq!(r.data_issues.len(), 1);
+                    assert!(r.data_unverified.is_empty());
+                }
+            }
+            let raw = [&code[..], &0x1001u32.to_le_bytes()].concat();
+            // A single remaining address can still have two possible owners.
+            let single = symbols.replace("00001004 00000004 t add_one\n", "");
+            for listing in [single.as_str(), symbols] {
+                let image = Image::from_raw(&raw, 0x1000, listing).unwrap();
+                for limit in [opts.work_limit, 1] {
+                    let mut opts = opts.clone();
+                    opts.work_limit = limit;
+                    let r = verify(&p, &image, &opts);
+                    assert!(r.data_issues.is_empty());
+                    assert_eq!(r.data_checked, 1);
+                    assert_eq!(r.data_unverified.len(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ambiguous_data_words_preserve_addends_identity_and_neighboring_fields() {
+    use cverif::image::Image;
+    use cverif::verify::{Preset, verify_with};
+    let symbols = "00001000 00000004 t f\n00001004 00000004 t f\n00001008 0000000c R words\n";
+    for decl in ["unsigned f(unsigned x);", "static unsigned f(unsigned x){return x+1;}"] {
+        let src =
+            format!("{decl} const struct {{ char *a, *b; unsigned tag; }} words = {{(char *)f+4, (char *)f-4, 7}};");
+        let p = cverif::c::parse_text("words.c", &src, &Default::default()).unwrap();
+        let fid = p.funcs.iter().position(|f| &*f.name == "f").unwrap() as u32;
+        for (word, tag, differs) in [(0x1001u32, 7u32, false), (0x0ffd, 7, true), (0x1001, 8, true)] {
+            let mut raw = vec![1, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47];
+            for n in [0x1009, word, tag] {
+                raw.extend(n.to_le_bytes());
+            }
+            let image = Image::from_raw(&raw, 0x1000, symbols).unwrap();
+            let r = verify(&p, &image, &Options::default());
+            assert_eq!(r.data_checked, 1);
+            assert_eq!(r.data_unverified.len(), 1);
+            assert_eq!(!r.data_issues.is_empty(), differs, "{:?}", r.data_issues);
+            if !differs {
+                for address in [0x1000, 0x1004] {
+                    let mut preset = Preset::default();
+                    preset.funcs.push((fid, address));
+                    let r = verify_with(&p, &image, &Options::default(), &preset);
+                    assert!(r.data_unverified.is_empty());
+                    assert_eq!(r.data_issues.is_empty(), address == 0x1004);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refuted_function_candidate_cannot_explain_an_initial_pointer() {
+    let p = cverif::c::parse_text(
+        "one.c",
+        "static unsigned f(unsigned x){return x+1;} unsigned (*const ptr)(unsigned) = f;",
+        &Default::default(),
+    )
+    .unwrap();
+    let symbols = "00001000 00000004 t f\n00001004 00000004 t f\n00001008 00000004 R ptr\n";
+    for ptr in [0x1001u32, 0x1005] {
+        let mut raw = vec![1, 0x30, 0x70, 0x47, 2, 0x30, 0x70, 0x47];
+        raw.extend(ptr.to_le_bytes());
+        let image = cverif::image::Image::from_raw(&raw, 0x1000, symbols).unwrap();
+        let r = verify(&p, &image, &Options::default());
+        assert_eq!(r.data_checked, 1);
+        assert!(r.data_unverified.is_empty());
+        assert_eq!(r.data_issues.is_empty(), ptr == 0x1001);
+    }
+}

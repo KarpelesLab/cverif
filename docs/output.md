@@ -64,7 +64,8 @@ Overall:
   label, since the computed goto that jumps there is not modelled: it must be in the
   code of the label's function, two words for one label must be equal, and the object
   is listed on a `DATA-UNVERIF` line (JSON: `"data": {"unverified": [...]}`) instead
-  of being taken as equal. The same list includes Rust static initializers
+  of being taken as equal. The same list includes function pointers whose
+  [symbol ownership is ambiguous](usage.md) and Rust static initializers
   the verifier could not evaluate. The summary counts these objects separately.
 - **Score** — the mean of the two coverages, or 0 as soon as anything provably
   differs or a function marked constant time is not.

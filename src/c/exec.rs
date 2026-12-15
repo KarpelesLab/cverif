@@ -3075,6 +3075,18 @@ impl<'a> CEnv<'a> {
     /// (left 0): those are listed as (offset, function, label).
     #[allow(clippy::type_complexity)]
     pub fn init_bytes_but_labels(&self, g: u32) -> Option<(Vec<u8>, Vec<(u32, u32, std::sync::Arc<str>)>)> {
+        self.init_bytes_except(g, |_, _, _| false)
+    }
+
+    /// The data comparison can check a function relocation separately
+    /// when the symbol table doesn't establish its address. Never use
+    /// these partial contents as the source's initial memory.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn init_bytes_except(
+        &self,
+        g: u32,
+        mut skip_func: impl FnMut(u32, u32, i64) -> bool,
+    ) -> Option<(Vec<u8>, Vec<(u32, u32, std::sync::Arc<str>)>)> {
         let gl = &self.prog.globals[g as usize];
         let size = self.prog.size_of(gl.ty)? as usize;
         let Some(init) = &gl.init else {
@@ -3093,6 +3105,10 @@ impl<'a> CEnv<'a> {
                     continue;
                 }
                 SymRef::Global(i) => self.global_addr[*i as usize]?,
+                SymRef::Func(i) if skip_func(*off, *i, *add) => {
+                    bytes.get(*off as usize..*off as usize + 4)?;
+                    continue;
+                }
                 SymRef::Func(i) => self.func_addr[*i as usize].or_else(|| self.ghost_funcs.get(i).copied())? | 1,
                 SymRef::Str(i) => self.str_addr[*i as usize]?,
             };

@@ -70,7 +70,13 @@ name: a global that `--gc-sections` discarded, next to a `static` copy a
 header gives another file, is reported as having no code while the copy is
 compared with the binary's function. With a bare `nm` listing, objects are told
 apart by their initial contents and functions by proving which candidate is
-which; what stays ambiguous is reported as `UNSUPPORTED`, never guessed.
+which. An unresolved association can leave a function `UNSUPPORTED`.
+If several local functions match the same code, the pairing used to
+check their bodies does not establish the initial value of a function
+pointer. A pointer that could name the right function is reported as
+`DATA-UNVERIF`. A pointer outside the possible addresses, or conflicting
+pointers to one function, is a difference. Other fields are still checked.
+
 A function defined `__attribute__((weak))` in one source (a library's default
 callback, or a definition after a weak declaration) and without it in another
 is the strong definition, as the linker makes it, whatever the order of the
