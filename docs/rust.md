@@ -1479,6 +1479,13 @@ requirements.
   supports `xor`. Each evaluates its second operand after the receiver,
   even when the first variant determines the result. Use a typed second
   operand when the call changes the success or error type.
+- A local `Option<Option<T>>` can distinguish `None`, `Some(None)`
+  and `Some(Some(value))` or combine the first two with `flatten()`.
+  The inner value can be a scalar or unit. Local options also support
+  tuples of scalars. `a.zip(b)` evaluates both options and produces
+  a pair only when both are present. `unzip()` splits an optional pair
+  into two options. These local representations do not establish a
+  calling convention for nested options or optional tuples.
 - Patterns inside `Some`, `Ok`, `Err` and `Poll::Ready` can test scalar
   literals, named constants, fieldless enum variants and integer or
   character ranges. For example, `Some(Ordering::Less | Ordering::Equal)`

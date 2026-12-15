@@ -116,30 +116,27 @@ fn eager_and_lazy_errors_preserve_order_and_panic_paths() {
 fn rustc_eager_combinators_and_borrowed_callbacks() {
     rust_source::check_fixture_with("rust_eager", 15, |image| {
         let source = include_str!("corpus/rust_eager.rs");
-        for (name, from, to) in [
-            ("either", "a.or(b)", "a.xor(b)"),
-            ("both", "a.and(b)", "a.and(b.map(|v| v ^ 1))"),
-            ("exclusive", "a.xor(b)", "a.or(b)"),
-            ("xor_niche", "a.xor(b)", "a.and(b)"),
-            ("and_unit", "a.and(b)", "b"),
-            ("or_default", "Some(7)", "Some(6)"),
-            ("any_result", "x.or(y)", "y"),
-            ("second", "x.and(y)", "y"),
-            ("constant", "7i32", "8i32"),
-            ("other", "8u32", "9u32"),
-            ("ordered", "*p += 5", "*p += 4"),
-            ("inspect", "|n| *p = *n", "|n| *p = *n ^ 1"),
-            ("select", "n > limit", "n >= limit"),
-            ("check", "*p = *err", "*p = *err ^ 1"),
-            ("pass", "|&n| *p = n", "|&n| *p = n ^ 1"),
-        ] {
-            let changed = source.replace(from, to);
-            let p = cverif::rust::parse_text("eager.rs", &changed).unwrap();
-            let mut opts = cverif::verify::Options::default();
-            opts.only.push(name.into());
-            let status = verify(&p, image, &opts).funcs.remove(0).status;
-            assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
-        }
+        check_mutations(
+            image,
+            source,
+            &[
+                ("either", "a.or(b)", "a.xor(b)"),
+                ("both", "a.and(b)", "a.and(b.map(|v| v ^ 1))"),
+                ("exclusive", "a.xor(b)", "a.or(b)"),
+                ("xor_niche", "a.xor(b)", "a.and(b)"),
+                ("and_unit", "a.and(b)", "b"),
+                ("or_default", "Some(7)", "Some(6)"),
+                ("any_result", "x.or(y)", "y"),
+                ("second", "x.and(y)", "y"),
+                ("constant", "7i32", "8i32"),
+                ("other", "8u32", "9u32"),
+                ("ordered", "*p += 5", "*p += 4"),
+                ("inspect", "|n| *p = *n", "|n| *p = *n ^ 1"),
+                ("select", "n > limit", "n >= limit"),
+                ("check", "*p = *err", "*p = *err ^ 1"),
+                ("pass", "|&n| *p = n", "|&n| *p = n ^ 1"),
+            ],
+        );
     });
 }
 
@@ -187,6 +184,66 @@ fn inactive_variants_do_not_lend_their_payload() {
         "Some(x).inspect(|n| *n).unwrap()",
         "let a:Result<u32,i32> = Ok(x); let b:Result<u32,u32> = Ok(x); a.and(b).unwrap()",
         "let a:Result<i32,u32> = Err(x); let b:Result<u32,u32> = Ok(x); a.or(b).unwrap()",
+    ] {
+        assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+}
+
+fn check_mutations(image: &Image, source: &str, changes: &[(&str, &str, &str)]) {
+    for &(name, from, to) in changes {
+        let changed = source.replace(from, to);
+        let p = cverif::rust::parse_text("combinators.rs", &changed).unwrap();
+        let mut opts = cverif::verify::Options::default();
+        opts.only.push(name.into());
+        let status = verify(&p, image, &opts).funcs.remove(0).status;
+        assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
+    }
+}
+
+#[test]
+fn rustc_nested_and_zipped_options() {
+    rust_source::check_fixture_with("rust_local_options", 9, |image| {
+        let source = include_str!("corpus/rust_local_options.rs");
+        check_mutations(
+            image,
+            source,
+            &[
+                ("flat", "enabled.then_some", "(!enabled).then_some"),
+                ("checked", "checked_add", "checked_sub"),
+                ("distinguish", "Some(None) => 7", "Some(None) => 19"),
+                ("distinguish", "Some(Some(n)) => n", "Some(Some(n)) => n ^ 1"),
+                ("fallback", "x.unwrap_or_default()", "x.unwrap_or(Some(false))"),
+                ("niche", "b.then_some", "(!b).then_some"),
+                ("pair", "(a as u32) ^ b", "(a as u32) | b"),
+                ("split", "a.unwrap_or(9)", "a.unwrap_or(10)"),
+                ("split", "b.unwrap_or(2)", "b.unwrap_or(3)"),
+                ("tup", "Some((x, y))", "Some((x, y ^ 1))"),
+                ("zipped", "*p = 9", "*p = 8"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn local_option_methods_check_active_payloads_and_argument_types() {
+    assert_eq!(
+        check("let a:Option<u32>=None; let _=a.zip({x^=3; Some(x)}); x^3"),
+        Status::Proved
+    );
+    assert_eq!(
+        check("let a:Option<(u32,u32)>=Some((x,0)); a.unwrap().0"),
+        Status::Proved
+    );
+    assert_eq!(
+        check("let a:Option<Option<u32>>=Some(None); a.flatten().unwrap_or(x)"),
+        Status::Proved
+    );
+    for body in [
+        "let a:Option<u32>=None; let _=a.zip(Some(1/x)); x",
+        "let _=Some(x).flatten(); x",
+        "let _=Some(x).zip(x); x",
+        "let _=Some((x,x,x)).unzip(); x",
+        "let a:Option<Option<u32>>=Some(None); match a {None=>x,Some(Some(v))=>v}",
     ] {
         assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
     }

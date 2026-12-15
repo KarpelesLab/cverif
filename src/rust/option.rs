@@ -13,7 +13,22 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
     prog.rust_options.get(&ty).copied()
 }
 
+// These local payloads have private layouts. Only scalar leaves are
+// allowed, so a tuple or a nested option cannot hide a guard.
+fn local_payload(prog: &Program, ty: TypeId) -> bool {
+    if let Some(inner) = payload(prog, ty) {
+        return payload(prog, inner).is_none() && (prog.is_scalar(inner) || tagged::unit(prog, inner));
+    }
+    let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
+        return false;
+    };
+    types::is_tuple(prog, ty) && prog.records[*id as usize].fields.iter().all(|f| prog.is_scalar(f.ty))
+}
+
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
+    if prog.types.get(inner as usize).is_none() {
+        return Err("expected a typed Rust Option payload".into());
+    }
     if !integer(inner)
         && nonzero::base(inner).is_none()
         && !prog.rust_non_null.contains_key(&inner)
@@ -25,6 +40,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && memory::slice_elem(prog, inner).is_none()
         && !wide::is_wide(prog, inner)
         && !prog.rust_results.contains_key(&inner)
+        && !local_payload(prog, inner)
         // A local Option can use a logical payload and flag. The ABI
         // check independently rejects an unknown niche representation.
         && !prog.rust_enums.contains_key(&inner)
@@ -67,6 +83,10 @@ fn then(first: Expr, second: Expr) -> Expr {
 
 impl<'a> Parser<'_, 'a> {
     pub(super) fn option_annotation(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
+        self.option_annotation_at(c, false)
+    }
+
+    fn option_annotation_at(&mut self, c: &mut Cursor<'_>, nested: bool) -> Result<TypeId> {
         if !self.unshadowed_prelude("Option") {
             return Err("ambiguous Rust Option type".into());
         }
@@ -74,14 +94,17 @@ impl<'a> Parser<'_, 'a> {
             return Ok(ty);
         }
         c.expect("Option")?;
+        if !nested && c.t.get(1).is_some_and(|t| t.text == "Option") {
+            let inner = future::parse_type_argument(c, |arg| self.option_annotation_at(arg, true))?;
+            return option_type(self.prog, inner);
+        }
         if c.t.get(1).is_some_and(|t| t.text == "Result") {
             let inner = self.output_argument(c)?;
             return option_type(self.prog, inner);
         }
         c.expect("<")?;
         let inner = if c.peek() == "(" {
-            c.group("(")?.done()?;
-            VOID
+            self.local_type(c)?
         } else {
             c.ty(self.prog, &self.names, self.module)?
         };
@@ -100,7 +123,9 @@ impl<'a> Parser<'_, 'a> {
             // its validity, even before the inactive arm is discarded.
             return expr(loc, inner, EK::Const(tags[0]));
         }
-        if self.prog.rust_results.contains_key(&inner) && !self.prog.is_scalar(inner) {
+        if (self.prog.rust_results.contains_key(&inner) || local_payload(self.prog, inner))
+            && !self.prog.is_scalar(inner)
+        {
             return self.inactive_record(loc, inner);
         }
         if let Some(elem) = memory::slice_elem(self.prog, inner) {
@@ -166,7 +191,13 @@ impl<'a> Parser<'_, 'a> {
         args.done()?;
         if matches!(
             value.ty,
-            INFER | INFER_FLOAT | expr::INFER_RESULT | expr::INFER_DEFAULT | expr::INFER_NON_NULL
+            INFER
+                | INFER_FLOAT
+                | INFER_OPTION
+                | expr::INFER_TUPLE
+                | expr::INFER_RESULT
+                | expr::INFER_DEFAULT
+                | expr::INFER_NON_NULL
         ) {
             // Keep the payload until an annotation or the other arm
             // provides its numeric type or the missing Result variant.
@@ -442,6 +473,38 @@ impl<'a> Parser<'_, 'a> {
         let (save, value, flag) = self.unpack(x)?;
         let (ty, loc) = (value.ty, value.loc);
         let result = match (name, arg) {
+            ("flatten", None) => {
+                let elem = payload(self.prog, ty).ok_or("expected a nested Rust Option")?;
+                let none = self.make_option(loc, elem, None)?;
+                self.branch(loc, flag, value, none)?
+            }
+            ("zip", Some(other)) => {
+                if payload(self.prog, other.ty).is_none() {
+                    return Err("expected another Rust Option".into());
+                }
+                let (init, y, present) = self.unpack(other)?;
+                let both = self.binary("&&", flag, present)?;
+                let tuple = self.tuple(loc, vec![value, y])?;
+                let none = self.make_option(loc, tuple.ty, None)?;
+                let some = self.make_option(loc, tuple.ty, Some(tuple))?;
+                then(init, self.branch(loc, both, some, none)?)
+            }
+            ("unzip", None) if types::is_tuple(self.prog, ty) => {
+                let Type::Record(id) = *self.prog.ty(ty) else {
+                    unreachable!()
+                };
+                if self.prog.records[id as usize].fields.len() != 2 {
+                    return Err("expected an optional Rust pair".into());
+                }
+                let mut parts = Vec::new();
+                for field in ["0", "1"] {
+                    let item = self.field(value.clone(), field)?;
+                    let none = self.make_option(loc, item.ty, None)?;
+                    let some = self.make_option(loc, item.ty, Some(item))?;
+                    parts.push(self.branch(loc, flag.clone(), some, none)?);
+                }
+                self.tuple(loc, parts)?
+            }
             ("copied" | "cloned", None) => {
                 let copied = self.copied_payload(value, flag.clone())?;
                 if name == "cloned" {
@@ -457,7 +520,7 @@ impl<'a> Parser<'_, 'a> {
             ("unwrap_or_default", None) if tagged::unit(self.prog, ty) => {
                 return Err("custom Rust Default implementation".into());
             }
-            ("unwrap_or_default", None) if self.prog.rust_enums.contains_key(&ty) => {
+            ("unwrap_or_default", None) if self.prog.rust_enums.contains_key(&ty) || local_payload(self.prog, ty) => {
                 // A user enum's default can have a nonzero discriminant.
                 // Run any user-supplied initializer only for None.
                 let fallback = self.default_value(loc, ty)?;
