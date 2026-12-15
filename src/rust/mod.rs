@@ -880,6 +880,7 @@ struct Decl<'a> {
 }
 
 struct Crate<'a> {
+    async_fns: HashMap<String, future::Function<'a>>,
     templates: generic::Templates<'a>,
     decls: Vec<Decl<'a>>,
     name: String,
@@ -1010,6 +1011,7 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         krate.names.associated.context = interface.clone().map(|path| (path, trait_default));
         let module = module.as_str();
         head.eat("const");
+        let asynchronous = head.eat("async");
         head.eat("unsafe");
         let c_abi = head.eat("extern");
         if c_abi {
@@ -1037,7 +1039,8 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             _ => return Err("unsupported Rust track_caller calling convention".into()),
         };
         generic::erase_lifetimes(&mut head);
-        if head.peek() == "<"
+        if !asynchronous
+            && head.peek() == "<"
             && owner.is_none()
             && !export.naked
             && export.symbol.is_none()
@@ -1062,6 +1065,36 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             .into(),
         };
         let mut f = declaration(sym, loc);
+        if asynchronous {
+            // The declared output is the result of awaiting the function.
+            // The exported constructor itself returns a compiler-private future.
+            if owner.is_none()
+                && abi == Abi::Native
+                && !export.naked
+                && export.unsupported.is_none()
+                && let Ok(function) = future::function(prog, &krate.names, module, head, body, loc)
+                && krate.async_fns.insert(modules::join(module, name), function).is_some()
+            {
+                return Err(format!("ambiguous Rust async function '{name}'"));
+            }
+            f.unsupported = Some("Rust: private async constructor ABI".into());
+            f.body = Some(Body::default());
+            let id = if export.symbol.is_some() {
+                externs.function(prog, f)?
+            } else {
+                let id = prog.funcs.len() as u32;
+                prog.funcs.push(f);
+                id
+            };
+            register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), vec![]);
+            prog.unread_names.extend(
+                body.t
+                    .iter()
+                    .filter(|t| t.text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                    .map(|t| Arc::from(t.text)),
+            );
+            continue;
+        }
         if export.naked {
             // The caller sees an opaque call. The function's own check
             // compares the assembled text in verify_naked.
@@ -1229,6 +1262,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
 struct Parser<'p, 'a> {
     control: block_expr::Control,
     futures: future::State,
+    async_fns: Option<&'a HashMap<String, future::Function<'a>>>,
     closures: HashMap<u32, closure::Closure<'a>>,
     inferred_arrays: HashMap<u32, infer::Array>,
     generics: Option<generic::Calls<'p, 'a>>,
@@ -1257,6 +1291,7 @@ pub(crate) fn parse_unit(
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
+        async_fns: HashMap::new(),
         templates: generic::Templates::default(),
         name,
         names: Names::default(),
@@ -1324,6 +1359,7 @@ pub(crate) fn parse_unit(
             .names
             .item_path(i.owner, i.interface.as_deref(), &i.module, i.name);
         if krate.templates.contains(&path)
+            || krate.async_fns.contains_key(&path)
             || krate.names.is_imported(&path)
             || krate.names.statics.contains_key(&path)
             || functions.insert(path, (i.id, i.ty.clone())).is_some()
@@ -1369,6 +1405,7 @@ pub(crate) fn parse_unit(
             let mut parser = Parser {
                 control: Default::default(),
                 futures: Default::default(),
+                async_fns: Some(&krate.async_fns),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
                 module: &module,

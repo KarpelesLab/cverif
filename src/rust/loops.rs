@@ -29,7 +29,12 @@ impl<'a> Parser<'_, 'a> {
         let body = self.block(body, false, depth + 1)?;
         let target = std::mem::replace(&mut self.control.target, outer);
         self.control.value_depth -= 1;
-        let result = target.unwrap().read(self, loc);
+        // A loop with no break can only diverge or transfer control to an
+        // outer scope. It can occur in any result position.
+        let result = match target.unwrap() {
+            Target::Pending => Some(expr(loc, expr::NEVER, EK::Const(0))),
+            target => target.read(self, loc),
+        };
         let cond = expr(loc, BOOL, EK::Const(1));
         let stmt = Stmt {
             loc,

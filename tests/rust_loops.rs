@@ -47,6 +47,7 @@ fn embedded_control_flow_stays_in_its_operand() {
 #[test]
 fn diverging_arms_do_not_supply_a_fallback_value() {
     for body in [
+        "loop { if x == 1 { return 1; } return x; }",
         "let v = match x { 1 => return 1, _ => x }; v",
         "let v = if x == 1 { return 1; } else { x }; v",
         "let v = loop { let a = match x { 1 => break 1, _ => x }; break a }; v",

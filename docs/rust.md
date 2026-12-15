@@ -925,6 +925,19 @@ requirements.
   output supports `Ready`, `Pending`, guarded matches, `if let`, `let … else`,
   `is_ready` and `is_pending`. The tag and value have private storage.
   Passing a `Poll` across an ABI boundary or taking its address is unsupported.
+- A synchronous wrapper can pin a local `async` or `async move` block, a
+  call to a non-generic async function in the same crate, `ready(x)` or
+  `pending::<T>()` with `core::pin::pin!`. Use a local
+  `Context::from_waker(Waker::noop())` with `f.poll(&mut cx)` or
+  `f.as_mut().poll(&mut cx)`. Construction evaluates the arguments and
+  move captures. Polling runs the body and returns a local `Poll`.
+  Awaiting another such function, block, `ready`, `pending`, or
+  `poll_fn(|_| …)` can suspend the outer computation. The next poll
+  resumes at that await point and preserves the callback's state.
+  The verifier follows emitted v0 closure code in the caller and checks
+  that completed futures are never polled again. Separately exported
+  async constructors, escaping futures, cancellation with destructors,
+  custom wakers and user-defined `Future` implementations are unsupported.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`
@@ -1039,8 +1052,8 @@ requirements.
   order on scope exit, including early returns and loop exits. It saves
   the return value before running these destructors. Moves, overwrites,
   nested owners and unwinding remain unsupported.
-- General generic instantiation, arbitrary enum layouts, procedural macros,
-  and async functions remain outside this subset.
+- General generic instantiation, arbitrary enum layouts and procedural
+  macros remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes
   native functions marked `#[target_feature]` when
   their mangled names match. When an item may change the interpretation of

@@ -1,0 +1,153 @@
+#![no_std]
+use core::{
+    future::{Future, pending, poll_fn, ready},
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+mod task {
+    use core::future::ready;
+    const MASK: u32 = 5;
+    pub async fn fun(x: u32) -> u32 {
+        let a = ready(x).await;
+        if a == 3 {
+            return 21;
+        }
+        a ^ MASK
+    }
+}
+
+async fn flip(x: u32) -> u32 {
+    task::fun(!x).await.reverse_bits()
+}
+
+#[unsafe(no_mangle)]
+pub fn run(x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let future = pin!(flip(x));
+    match future.poll(&mut cx) {
+        Poll::Ready(y) => y,
+        Poll::Pending => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn capture(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let future = pin!(async move {
+        let v = ready(x).await;
+        v.swap_bytes()
+    });
+    x = 66;
+    if let Poll::Ready(y) = future.poll(&mut cx) {
+        y
+    } else {
+        x
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn pending_or_ready(x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let future = pin!(async {
+        if x == 7 {
+            pending::<()>().await;
+        }
+        x ^ 3
+    });
+    match future.poll(&mut cx) {
+        Poll::Pending => 11,
+        Poll::Ready(y) => y,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn twice(x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut future = pin!(async {
+        let mut once = true;
+        let before = x.wrapping_add(17);
+        let y = poll_fn(move |_| {
+            if once {
+                once = false;
+                Poll::Pending
+            } else {
+                Poll::Ready(before)
+            }
+        })
+        .await;
+        y ^ 13
+    });
+    if future.as_mut().poll(&mut cx).is_ready() {
+        return 0;
+    }
+    match future.poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => 1,
+    }
+}
+
+async fn pause(word: u32) -> u32 {
+    let mut first = true;
+    poll_fn(move |_| {
+        if first {
+            first = false;
+            Poll::Pending
+        } else {
+            Poll::Ready(word)
+        }
+    })
+    .await
+}
+
+#[unsafe(no_mangle)]
+pub fn two_pauses(x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut f = pin!(async {
+        let a = pause(x.swap_bytes()).await;
+        let b = pause(a.wrapping_add(1)).await;
+        a ^ b
+    });
+    if f.as_mut().poll(&mut cx).is_ready() {
+        return 3;
+    }
+    if f.as_mut().poll(&mut cx).is_ready() {
+        return 2;
+    }
+    match f.poll(&mut cx) {
+        Poll::Ready(v) => v,
+        _ => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn executor_loop(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut f = pin!(async {
+        x ^= 0x123;
+        pause(x).await.reverse_bits()
+    });
+    loop {
+        if let Poll::Ready(y) = f.as_mut().poll(&mut cx) {
+            return y;
+        }
+    }
+}
+
+async fn combine(a: u32, b: u32) -> u32 {
+    a ^ b
+}
+
+#[unsafe(no_mangle)]
+pub fn argument_order(mut x: u32) -> u32 {
+    let mut cx = Context::from_waker(Waker::noop());
+    let f = pin!(combine(x, {
+        x = x.swap_bytes();
+        x
+    }));
+    x = x.wrapping_add(1);
+    match f.poll(&mut cx) {
+        Poll::Ready(v) => v ^ x,
+        _ => x,
+    }
+}

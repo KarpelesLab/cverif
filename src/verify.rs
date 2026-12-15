@@ -6969,6 +6969,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 if has_body
                     || s.name.starts_with("OUTLINED_FUNCTION_")
+                    || (p.rust.contains_key(&job.fid)
+                        && s.addr & !1 == addr
+                        && code_at(job.image, addr)
+                        && crate::rust::symbols::closure(&s.name))
                     || crate::discover::is_anonymous(&s.name)
                     || (s.addr & !1 == addr && is_nested_out_of_line(p, &s.name))
                 {

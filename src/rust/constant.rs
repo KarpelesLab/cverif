@@ -120,6 +120,7 @@ pub(super) fn evaluate<'a>(
     let mut parser = Parser {
         control: Default::default(),
         futures: Default::default(),
+        async_fns: None,
         closures: HashMap::new(),
         inferred_arrays: HashMap::new(),
         generics: None,

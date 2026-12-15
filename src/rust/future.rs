@@ -8,6 +8,9 @@ use super::*;
 #[derive(Default)]
 pub(super) struct State {
     pub polls: HashMap<TypeId, TypeId>,
+    contexts: std::collections::HashSet<u32>,
+    machines: std::collections::BTreeMap<u32, Machine>,
+    active: Option<Resume>,
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -68,5 +71,434 @@ impl<'a> Parser<'_, 'a> {
         };
         *tokens = scan;
         Some(ready)
+    }
+}
+
+// Only the source parameter and output types are used. A constructor
+// retained by the compiler has an independent, unsupported ABI.
+pub(super) struct Function<'a> {
+    module: String,
+    params: Vec<Local>,
+    output: TypeId,
+    body: Cursor<'a>,
+}
+
+pub(super) fn function<'a>(
+    prog: &mut Program,
+    names: &Names,
+    module: &str,
+    mut head: Cursor<'a>,
+    body: Cursor<'a>,
+    loc: Loc,
+) -> Result<Function<'a>> {
+    let mut f = declaration("<async>".into(), loc);
+    signature(prog, &mut f, &mut head, false, names, module)?;
+    head.done()?;
+    Ok(Function {
+        module: module.into(),
+        params: f.locals,
+        output: f.ty.ret,
+        body,
+    })
+}
+
+// An await point returns Pending to the *current* caller. A later poll
+// enters the same code after construction of the awaited value, keeping
+// both its captures and the enclosing async function's frame alive.
+struct Resume {
+    state: u32,
+    labels: Vec<Arc<str>>,
+    pending: Arc<str>,
+}
+
+struct Machine {
+    entry: Arc<str>,
+    site: u32,
+    returns: Vec<Arc<str>>,
+    output: u32,
+    code: Vec<Stmt>,
+}
+
+impl State {
+    pub(super) fn marker(&self, id: u32) -> bool {
+        self.contexts.contains(&id) || self.machines.contains_key(&id)
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
+fn init(var: u32, value: Expr) -> Stmt {
+    Stmt {
+        loc: value.loc,
+        kind: SK::Init {
+            var,
+            zero: false,
+            items: vec![(0, value)],
+        },
+    }
+}
+
+fn word(loc: Loc, n: usize) -> Expr {
+    expr(loc, UINT, EK::Const(n as u64))
+}
+
+fn read(loc: Loc, id: u32, ty: TypeId) -> Expr {
+    expr(loc, ty, EK::Load(Box::new(expr(loc, ty, EK::Local(id)))))
+}
+
+fn dispatch(loc: Loc, slot: u32, index: usize, target: Arc<str>) -> Stmt {
+    let test = Parser::boolean(
+        loc,
+        EK::Bin(BinOp::Eq, Box::new(read(loc, slot, UINT)), Box::new(word(loc, index))),
+    );
+    Stmt {
+        loc,
+        kind: SK::If(
+            test,
+            Box::new(Stmt {
+                loc,
+                kind: SK::Goto(target),
+            }),
+            None,
+        ),
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    fn slot(&mut self, name: &str, ty: TypeId) -> u32 {
+        let id = self.locals.len() as u32;
+        self.locals.push(Local { name: name.into(), ty });
+        id
+    }
+
+    fn fresh_label(&mut self) -> Arc<str> {
+        self.control.labels += 1;
+        format!("<future {}>", self.control.labels).into()
+    }
+
+    fn future_path(&self, c: &mut Cursor<'a>) -> Option<String> {
+        let local = c.local_name();
+        let mut path = c.ident().ok()?.to_owned();
+        if !matches!(c.peek(), "::" | "!")
+            && (self.names.block_constants.contains_key(&path)
+                || self.scope.iter().any(|&id| &*self.locals[id as usize].name == local))
+        {
+            return None;
+        }
+        while c.peek() == "::" && c.t.get(1)?.text != "<" {
+            c.next().ok()?;
+            path = modules::join(&path, c.ident().ok()?);
+        }
+        self.names.resolve(self.module, &path).ok()
+    }
+
+    pub(super) fn bind_future(&mut self, name: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Option<SK>> {
+        let loc = c.loc();
+        let mut scan = *c;
+        let Some(path) = self.future_path(&mut scan) else {
+            return Ok(None);
+        };
+        match self.names.standard_item(&path) {
+            Some("task::Context::from_waker") if scan.peek() == "(" => {
+                let mut args = scan.group("(")?;
+                let waker = self.future_path(&mut args).ok_or("unknown Rust waker")?;
+                if self.names.standard_item(&waker) != Some("task::Waker::noop") {
+                    return Err("unsupported Rust waker".into());
+                }
+                args.group("(")?.done()?;
+                args.eat(",");
+                args.done()?;
+                scan.expect(";")?;
+                *c = scan;
+                // Opaque, usable only as an otherwise unobserved poll argument.
+                let id = self.slot(name, UCHAR);
+                self.futures.contexts.insert(id);
+                self.scope.push(id);
+                self.core_paths = true;
+                Ok(Some(SK::Empty))
+            }
+            Some("pin::pin") if scan.eat("!") => {
+                if self.futures.active() || self.futures.machines.len() >= 64 {
+                    return Err("nested Rust executor or too many futures".into());
+                }
+                let mut operand = scan.group("(")?;
+                scan.expect(";")?;
+                *c = scan;
+                self.core_paths = true;
+                let state = self.slot("<future state>", UINT);
+                let pending = self.fresh_label();
+                self.futures.active = Some(Resume {
+                    state,
+                    labels: vec![],
+                    pending: pending.clone(),
+                });
+                let mut setup = vec![init(state, word(loc, 0))];
+                let value = self
+                    .future_operand(&mut operand, &mut setup, depth + 1, true)?
+                    .ok_or("unsupported pinned Rust future")?;
+                operand.eat(",");
+                operand.done()?;
+                let resume = self.futures.active.take().unwrap();
+                let entry = self.fresh_label();
+                let finish = self.fresh_label();
+                let stmt = |kind| Stmt { loc, kind };
+                let mut code = vec![stmt(SK::Label(entry.clone()))];
+                for (n, label) in resume.labels.into_iter().enumerate() {
+                    code.push(dispatch(loc, state, n + 1, label));
+                }
+                // Repolling a completed async block or Ready future panics.
+                let initial = self.binary("==", read(loc, state, UINT), word(loc, 0))?;
+                let ready = self.poll_value(loc, value.ty, Some(value))?;
+                let ty = ready.ty;
+                let output = self.slot("<poll output>", ty);
+                let ready = self.require_variant(ready, initial, None)?;
+                code.push(init(output, ready));
+                code.push(init(state, word(loc, u32::MAX as usize)));
+                code.push(stmt(SK::Goto(finish.clone())));
+                code.push(stmt(SK::Label(pending)));
+                code.push(init(output, self.poll_value(loc, self.futures.polls[&ty], None)?));
+                code.push(stmt(SK::Label(finish)));
+                let site = self.slot("<poll site>", UINT);
+                let id = self.slot(name, UCHAR);
+                self.scope.push(id);
+                self.futures.machines.insert(
+                    id,
+                    Machine {
+                        entry,
+                        site,
+                        output,
+                        returns: vec![],
+                        code,
+                    },
+                );
+                Ok(Some(SK::Block(setup)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn poll_local(&mut self, id: u32, loc: Loc, c: &mut Cursor<'a>) -> Result<Expr> {
+        self.check_memory_method("poll")?;
+        c.expect(".")?;
+        if c.eat("as_mut") {
+            self.check_builtin_method("as_mut")?;
+            c.group("(")?.done()?;
+            c.expect(".")?;
+        }
+        c.expect("poll")?;
+        let mut args = c.group("(")?;
+        args.expect("&")?;
+        args.expect("mut")?;
+        let name = args.binding_name()?;
+        args.eat(",");
+        args.done()?;
+        if !self
+            .scope
+            .iter()
+            .rev()
+            .find(|&&i| &*self.locals[i as usize].name == name)
+            .is_some_and(|i| self.futures.contexts.contains(i))
+        {
+            return Err("expected a local Rust polling context".into());
+        }
+        let ret = self.fresh_label();
+        let machine = self
+            .futures
+            .machines
+            .get_mut(&id)
+            .ok_or("expected a local pinned Rust future")?;
+        let call = vec![
+            init(machine.site, word(loc, machine.returns.len())),
+            Stmt {
+                loc,
+                kind: SK::Goto(machine.entry.clone()),
+            },
+            Stmt {
+                loc,
+                kind: SK::Label(ret.clone()),
+            },
+        ];
+        machine.returns.push(ret);
+        let value = read(loc, machine.output, self.locals[machine.output as usize].ty);
+        Ok(self.control_value(call, value))
+    }
+
+    // Emit a single copy of each poll body and dispatch back to the
+    // calling expression. Unpolled bodies cannot have runtime effects.
+    pub(super) fn finish_futures(&mut self, tree: &mut Stmt) -> Result<()> {
+        if self.futures.machines.is_empty() {
+            return Ok(());
+        }
+        if self
+            .locals
+            .iter()
+            .any(|local| self.names.destructors.contains_key(&local.ty))
+        {
+            return Err("Rust async destructor or cancellation".into());
+        }
+        let loc = tree.loc;
+        let start = self.fresh_label();
+        let mut stmts = vec![Stmt {
+            loc,
+            kind: SK::Goto(start.clone()),
+        }];
+        for (_, mut machine) in std::mem::take(&mut self.futures.machines) {
+            let Some(last) = machine.returns.pop() else { continue };
+            stmts.extend(machine.code);
+            for (n, ret) in machine.returns.into_iter().enumerate() {
+                stmts.push(dispatch(loc, machine.site, n, ret));
+            }
+            stmts.push(Stmt {
+                loc,
+                kind: SK::Goto(last),
+            });
+        }
+        stmts.push(Stmt {
+            loc,
+            kind: SK::Label(start),
+        });
+        stmts.push(std::mem::replace(tree, Stmt { loc, kind: SK::Empty }));
+        tree.kind = SK::Block(stmts);
+        Ok(())
+    }
+
+    pub(super) fn await_operand(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
+        let mut setup = vec![];
+        let Some(value) = self.future_operand(c, &mut setup, depth, false)? else {
+            return Ok(None);
+        };
+        c.expect(".")?;
+        c.expect("await")?;
+        Ok(Some(Self::capture_prefix(setup, value)?))
+    }
+
+    fn future_operand(
+        &mut self,
+        c: &mut Cursor<'a>,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+        pinned: bool,
+    ) -> Result<Option<Expr>> {
+        let loc = c.loc();
+        if c.eat("async") {
+            let moved = c.eat("move");
+            let body = c.group("{")?;
+            return self
+                .async_block(self.scope.clone(), None, body, moved, setup, depth)
+                .map(Some);
+        }
+        let mut scan = *c;
+        let Some(path) = self.future_path(&mut scan) else {
+            return Ok(None);
+        };
+        if let Some(f) = self.async_fns.and_then(|functions| functions.get(&path)) {
+            let mut args = scan.group("(")?;
+            *c = scan;
+            let mut scope = vec![];
+            for (i, param) in f.params.iter().enumerate() {
+                if i != 0 {
+                    args.expect(",")?;
+                }
+                let arg = self.value_at(&mut args, Some(param.ty), depth + 1)?;
+                let slot = self.slot(&param.name, param.ty);
+                scope.push(slot);
+                setup.push(if tagged::unit(self.prog, param.ty) {
+                    Stmt {
+                        loc,
+                        kind: SK::Expr(arg),
+                    }
+                } else {
+                    init(slot, arg)
+                });
+            }
+            args.eat(",");
+            args.done()?;
+            // The caller's locals, block constants and generic bindings
+            // are not visible in a separately declared async function.
+            let names = self.generics.as_ref().ok_or("async call in constant")?.names;
+            let previous = std::mem::replace(&mut self.names, std::borrow::Cow::Borrowed(names));
+            let module = std::mem::replace(&mut self.module, &f.module);
+            let caller_traits = self.array_traits;
+            self.array_traits |= self.names.may_import_trait(self.module) || f.body.t.iter().any(|t| t.text == "use");
+            let result = self.async_block(scope, Some(f.output), f.body, false, setup, depth);
+            self.module = module;
+            self.names = previous;
+            self.array_traits = caller_traits;
+            return result.map(Some);
+        }
+        let Some(item @ ("future::ready" | "future::pending" | "future::poll_fn")) = self.names.standard_item(&path)
+        else {
+            return Ok(None);
+        };
+        self.core_paths = true;
+        let ty = if scan.eat("::") {
+            scan.type_argument(self.prog, &self.names, self.module, false)?
+        } else {
+            None
+        };
+        let mut args = scan.group("(")?;
+        *c = scan;
+        match item {
+            "future::ready" => {
+                let x = self.value_at(&mut args, ty, depth + 1)?;
+                args.eat(",");
+                args.done()?;
+                if !pinned {
+                    return Ok(Some(x));
+                }
+                if tagged::unit(self.prog, x.ty) {
+                    setup.push(Stmt { loc, kind: SK::Expr(x) });
+                    return Ok(Some(expr(loc, VOID, EK::Const(0))));
+                }
+                let id = self.slot("<ready>", x.ty);
+                let value = read(loc, id, x.ty);
+                setup.push(init(id, x));
+                Ok(Some(value))
+            }
+            "future::pending" => {
+                args.done()?;
+                let ty = ty.ok_or("expected a type for core::future::pending")?;
+                self.poll_type(ty)?;
+                let value = self.absent_payload(loc, ty);
+                Ok(Some(self.suspend(loc, expr(loc, BOOL, EK::Const(0)), value)))
+            }
+            _ => {
+                if pinned || ty.is_some() {
+                    return Err("unsupported Rust poll_fn constructor".into());
+                }
+                // The callback must ignore the context. Captures are
+                // evaluated once, outside the resume label.
+                let mut pattern = args;
+                pattern.eat("move");
+                pattern.expect("|")?;
+                pattern.expect("_")?;
+                pattern.expect("|")?;
+                let call = self.callback(args, setup)?;
+                let poll = self.invoke(call, vec![expr(loc, VOID, EK::Const(0))], depth + 1)?;
+                if !self.futures.polls.contains_key(&poll.ty) {
+                    return Err("expected a Rust Poll result from poll_fn".into());
+                }
+                let (save, value, ready) = self.unpack(poll)?;
+                Ok(Some(self.suspend(loc, sequence(save, ready), value)))
+            }
+        }
+    }
+
+    fn suspend(&mut self, loc: Loc, ready: Expr, value: Expr) -> Expr {
+        let label = self.fresh_label();
+        let resume = self.futures.active.as_mut().unwrap();
+        resume.labels.push(label.clone());
+        let stmt = |kind| Stmt { loc, kind };
+        let pending = stmt(SK::Block(vec![
+            init(resume.state, word(loc, resume.labels.len())),
+            stmt(SK::Goto(resume.pending.clone())),
+        ]));
+        let wait = Self::boolean(loc, EK::LogNot(Box::new(ready)));
+        self.control_value(
+            vec![stmt(SK::Label(label)), stmt(SK::If(wait, Box::new(pending), None))],
+            value,
+        )
     }
 }

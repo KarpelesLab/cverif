@@ -66,6 +66,7 @@ impl<'a> Parser<'_, 'a> {
             loc,
         };
         if depth == 0 {
+            self.finish_futures(&mut tree)?;
             self.finish_numbers(&mut tree)?;
             self.finish_control()?;
             if self
@@ -315,6 +316,11 @@ impl<'a> Parser<'_, 'a> {
                 return Ok(SK::Empty);
             }
             c.expect("=")?;
+            if ty.is_none()
+                && let Some(init) = self.bind_future(name, c, depth)?
+            {
+                return Ok(init);
+            }
             if ty.is_none() && closure::starts(*c) {
                 return self.bind_closure(name, c);
             }
@@ -387,7 +393,7 @@ impl<'a> Parser<'_, 'a> {
             // A loop value used by another operator is an ordinary operand.
             if !after.t.is_empty() && expr::precedence(after.peek()) == 0 {
                 let (stmt, value) = self.loop_body(body, depth)?;
-                if value.is_some() && after.peek() != ";" {
+                if value.is_some_and(|v| v.ty != expr::NEVER) && after.peek() != ";" {
                     return Err("unused Rust loop result".into());
                 }
                 *c = after;

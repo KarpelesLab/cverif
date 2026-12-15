@@ -261,6 +261,37 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
+/// A closure or async block can be emitted as a separate piece of
+/// machine code. This classification only permits executing its bytes.
+/// It never binds the symbol to a source function or assumes its ABI.
+pub(crate) fn closure(symbol: &str) -> bool {
+    fn path(symbol: &str) -> Option<()> {
+        let mut v = V0::new(symbol.strip_prefix("_R")?);
+        let mut depth = 0;
+        while v.eat("NC") {
+            depth += 1;
+        }
+        if depth == 0 || !v.eat("Nv") {
+            return None;
+        }
+        v.namespace()?;
+        v.ident()?;
+        for _ in 0..depth {
+            if v.eat("s") {
+                v.number()?;
+            }
+            if !v.eat("0") {
+                return None;
+            }
+        }
+        if !v.rest.is_empty() && v.namespace()? != v.root.as_deref()? {
+            return None;
+        }
+        v.rest.is_empty().then_some(())
+    }
+    path(symbol).is_some()
+}
+
 /// The panic handler symbol used by rustc, including the older unmangled spelling.
 pub(crate) fn panic_handler(symbol: &str) -> bool {
     symbol == "rust_begin_unwind"
@@ -367,6 +398,23 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognize_only_complete_closure_symbols() {
+        for name in [
+            "_RNCNvCs5PBkOBGtXDR_10rust_async10two_pauses0B3_",
+            "_RNCNvC4demo4polls_0",
+            "_RNCNCNvC4demo4poll00",
+        ] {
+            assert!(closure(name));
+            assert!(decode(name).is_none());
+            assert!(!closure(&format!("{name}x")));
+            assert!(!closure(&name[1..]));
+        }
+        assert!(!closure("_RNCNvC4demo4poll0B1_"));
+        assert!(!closure("_RNCNvC4demo4poll"));
+        assert!(!closure("_RNvC4demo4poll"));
+    }
 
     #[test]
     fn only_complete_core_panic_imports() {

@@ -64,6 +64,7 @@ pub(super) struct Closure<'a> {
     scope: Vec<u32>,
     constants: constant::Scope,
     moved: bool,
+    block: bool,
     params: Vec<Param<'a>>,
     ret: Option<TypeId>,
     body: Cursor<'a>,
@@ -163,10 +164,35 @@ impl<'a> Parser<'_, 'a> {
             scope: self.scope.clone(),
             constants: self.names.block_constants.clone(),
             moved: false,
+            block: false,
             params,
             ret,
             body: c,
         })
+    }
+
+    // Async blocks and functions have the same local return scope as
+    // closures. Their arguments have already been bound at construction.
+    pub(super) fn async_block(
+        &mut self,
+        scope: Vec<u32>,
+        ret: Option<TypeId>,
+        body: Cursor<'a>,
+        moved: bool,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let mut call = Closure {
+            scope,
+            constants: self.names.block_constants.clone(),
+            moved: false,
+            block: true,
+            params: vec![],
+            ret,
+            body,
+        };
+        setup.extend(self.capture(&mut call, moved, body.loc())?);
+        self.invoke(Callback::Local(call), vec![], depth)
     }
 
     pub(super) fn bind_closure(&mut self, name: &str, c: &mut Cursor<'a>) -> Result<SK> {
@@ -212,7 +238,10 @@ impl<'a> Parser<'_, 'a> {
                 {
                     continue;
                 }
-                if self.closures.contains_key(slot) || self.prog.types.get(local.ty as usize).is_none() {
+                if self.closures.contains_key(slot)
+                    || self.futures.marker(*slot)
+                    || self.prog.types.get(local.ty as usize).is_none()
+                {
                     return Err("unsupported Rust move capture".into());
                 }
                 let place = expr(loc, local.ty, EK::Local(*slot));
@@ -335,14 +364,20 @@ impl<'a> Parser<'_, 'a> {
         });
         let caller_constants = self.names.block_constants.clone();
         self.restore_constants(call.constants);
-        let parsed = self.parse_expr(&mut body, 1, depth + 1);
+        let parsed = if call.block {
+            self.value_block(body, depth + 1)
+        } else {
+            self.parse_expr(&mut body, 1, depth + 1)
+        };
         self.restore_constants(caller_constants);
         let mut exit = std::mem::replace(&mut self.control.closure, outer_exit).unwrap();
         self.control.target = outer;
         self.control.named = outer_labels;
         self.scope = previous;
         let mut result = parsed?;
-        body.done()?;
+        if !call.block {
+            body.done()?;
+        }
         let loc = result.loc;
         let diverges = result.ty == expr::NEVER;
         if diverges {

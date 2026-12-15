@@ -1012,6 +1012,11 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         c.skip_lints()?;
         let loc = c.loc();
+        if self.futures.active()
+            && let Some(awaited) = self.await_operand(c, depth)?
+        {
+            return Ok(awaited);
+        }
         if let Some(item) = self.nonzero_member(c) {
             return self.nonzero_item(loc, item, c, depth);
         }
@@ -1182,6 +1187,9 @@ impl<'a> Parser<'_, 'a> {
                         .rev()
                         .find(|&&i| &*self.locals[i as usize].name == local)
                 {
+                    if self.futures.marker(id) {
+                        return self.poll_local(id, loc, c);
+                    }
                     if self.closures.contains_key(&id) {
                         return self.call_closure(id, c.group("(")?, depth);
                     }

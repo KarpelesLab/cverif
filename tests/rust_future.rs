@@ -38,3 +38,69 @@ fn unknown_poll_path_is_never_standard() {
     }";
     assert!(matches!(check(src), Status::Unsupported(_)));
 }
+
+#[test]
+fn rustc_async() {
+    let source = include_str!("corpus/rust_async.rs");
+    let changed = source.replace("a ^ b", "a ^ b ^ 1");
+    let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_async", 7, |image| {
+        let report = verify(&mutant, image, &Default::default());
+        let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
+        assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
+    });
+}
+
+fn executor(body: &str) -> Status {
+    check(&format!(
+        "use core::{{future::{{ready,pending,poll_fn,Future}},pin::pin,task::{{Context,Poll,Waker}}}};
+        #[no_mangle] pub fn f(mut x:u32)->u32 {{
+          let mut cx=Context::from_waker(Waker::noop());
+          {body}
+        }}"
+    ))
+}
+
+#[test]
+fn async_poll_defers_evaluation() {
+    assert_eq!(executor("let _f=pin!(async { x ^= 1; }); x"), Status::Proved);
+    assert!(matches!(
+        executor("let f=pin!(async { x ^= 1; }); let _=f.poll(&mut cx); x"),
+        Status::Mismatch(_)
+    ));
+    assert_eq!(
+        executor("let f=pin!(async move { x }); x = 0; match f.poll(&mut cx) {Poll::Ready(v)=>v, _=>0}"),
+        Status::Proved
+    );
+}
+
+#[test]
+fn repeated_poll_keeps_state() {
+    let body = "let mut f=pin!(async {
+        let mut first=true;
+        x ^= 3;
+        let y = poll_fn(move |_| { if first { first=false; Poll::Pending } else { Poll::Ready(3u32) }}).await;
+        x ^ y
+    });
+    if f.as_mut().poll(&mut cx).is_ready() { return 0; }
+    match f.poll(&mut cx) {Poll::Ready(v)=>v, _=>0}";
+    assert_eq!(executor(body), Status::Proved);
+    assert!(matches!(executor(&body.replace("x ^ y", "x ^ 1")), Status::Mismatch(_)));
+}
+
+#[test]
+fn unsupported_future_uses() {
+    for body in [
+        "let f=pin!(async {x}); f",
+        "let f=pin!(custom(x)); let _=f.poll(&mut cx); x",
+        "let f=pin!(async {x}); let cx=x; let _=f.poll(&mut cx); x",
+        "let mut f=pin!(async {x}); let _=f.as_mut().poll(&mut cx); let _=f.poll(&mut cx); x",
+    ] {
+        let status = executor(body);
+        assert!(matches!(status, Status::Unsupported(_)), "{body} {status:?}");
+    }
+    assert!(matches!(
+        check("#[no_mangle] pub async fn f(x:u32)->u32 { x }"),
+        Status::Unsupported(_)
+    ));
+}

@@ -3,6 +3,10 @@ use cverif::verify::{Status, verify};
 use std::{path::Path, process::Command};
 
 pub fn check_fixture(fixture: &str, expected: usize) {
+    check_fixture_with(fixture, expected, |_| {});
+}
+
+pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)) {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -41,5 +45,6 @@ pub fn check_fixture(fixture: &str, expected: usize) {
             .map(|f| (&f.name, &f.status))
             .collect();
         assert!(bad.is_empty(), "{level}: {bad:?}");
+        extra(&i);
     }
 }
