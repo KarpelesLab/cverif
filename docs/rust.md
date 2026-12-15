@@ -1841,6 +1841,14 @@ requirements.
   reaches the read. A loop can replace a live outer guard and move
   guards declared within the iteration. Moving an outer guard across
   a loop boundary and unwinding remain unsupported.
+- A block can supply a guard to a binding, an assignment, a constructor,
+  `drop` or `core::mem::forget`. For example, in
+  `let out = { let g = first; let other = second; g };`, the result
+  moves out before `other` is destroyed. The result now belongs to
+  `out`. Conditional expressions can move a different guard out of
+  each arm. In `let _ = { g };`, the block moves `g` and the statement
+  drops the result. Loops and jumps inside these expressions remain
+  unsupported.
 - A direct `drop(g);` or `core::mem::drop(g);` statement consumes the
   guard and runs its cleanup immediately. `core::mem::forget(g);`
   consumes it without running cleanup. Both evaluate the argument once,
@@ -1902,7 +1910,8 @@ requirements.
   the selected arm and drops it at the end of the match. Arms can
   also supply the function's return value in a final `match`.
   Use exhaustive arms without `if` guards. Nested match expressions
-  that bind owners and guard-valued block results remain unsupported.
+  that bind owners and discarded guard-valued tails of statement
+  blocks or match arms remain unsupported.
 - In `while let Some(guard) = slot.take() { ... }`, each test takes
   the current option and leaves the slot empty. A successful iteration
   owns its guard until the end of the body, including `break` and

@@ -15,6 +15,9 @@ pub(super) struct Control {
     pub atomic: bool,
     pub const_calls: HashMap<u32, String>,
     pub pending: Vec<(u32, StmtExpr)>,
+    // Preserve lexical scopes until drop elaboration knows which
+    // outer bindings are live on the path to the block.
+    pub guard_blocks: std::collections::BTreeMap<u32, Vec<Stmt>>,
 }
 
 fn unit(loc: Loc) -> Expr {
@@ -148,6 +151,13 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         self.control.pending = pending;
+        let mut blocks = std::mem::take(&mut self.control.guard_blocks);
+        for body in blocks.values_mut().rev() {
+            for stmt in body.iter_mut().rev() {
+                self.finish_numbers(stmt)?;
+            }
+        }
+        self.control.guard_blocks = blocks;
         Ok(())
     }
 
@@ -190,6 +200,8 @@ impl<'a> Parser<'_, 'a> {
         self.scope.truncate(start);
         if prefix.iter().any(needs_control) {
             Ok(self.control_value(prefix, tail))
+        } else if drops::needs_drop(self.prog, &self.names, tail.ty) {
+            Ok(self.guard_block(prefix, tail))
         } else {
             prepend(SK::Block(prefix), tail, loc, &mut 96)
         }

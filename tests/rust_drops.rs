@@ -968,3 +968,79 @@ fn match_patterns_move_only_what_they_bind() {
         assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }
+
+#[test]
+fn rustc_guard_block_results() {
+    rust_source::check_fixture_with("rust_drop_blocks", 10, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_blocks.rs"),
+            &[
+                ("nested", "value: 2 }", "value: 42 }"),
+                ("nested", "value: *x ^ 3", "value: *x ^ 33"),
+                ("nested", "value: 4 }", "value: 44 }"),
+                ("selected", "value: 5 }", "value: 35 }"),
+                ("selected", "value: 6 }", "value: 36 }"),
+                ("selected", "drop(next)", "forget(next)"),
+                ("replace", "old.value ^ *x", "old.value"),
+                ("replace", "value: 11 }", "value: 31 }"),
+                ("optional", "value: 14 }", "value: 24 }"),
+                ("optional", "forget(next)", "drop(next)"),
+                ("suppress", "if yes { a } else { b }", "if yes { b } else { a }"),
+                ("suppress", "forget({", "drop({"),
+                ("temporary", "let _ = { g };", "forget(g);"),
+                ("temporary", "if yes { b } else { a }", "if yes { a } else { b }"),
+                ("iteration", "value: 22 }", "value: 42 }"),
+                ("iteration", "b.value ^= *x", "b.value ^= 2"),
+                ("fields", "value: 23 }", "value: 43 }"),
+                ("fields", "value: 24 }", "value: 44 }"),
+                ("outer", "drop(old)", "forget(old)"),
+                ("outer", "value: 26 }", "value: 46 }"),
+                ("array", "value: 27 }", "value: 47 }"),
+                ("array", "drop(a);", "forget(a);"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn block_results_move_before_the_remaining_locals_drop() {
+    for body in [
+        "let out={let g=Guard{p,value:7}; let a=Guard{p,value:8}; g};",
+        "let out={let a=Guard{p,value:8}; let g=Guard{p,value:7}; g};",
+        "let out={let a=Guard{p,value:8}; let n=7; Guard{p,value:n}};",
+        "let g=Guard{p,value:7}; let _={g};",
+        "let _=if *x==0 {let a=Guard{p,value:8}; Guard{p,value:7}} else {Guard{p,value:7}};",
+        "let g=Guard{p,value:7}; drop({let a=Guard{p,value:8}; g});",
+        "let g=Guard{p,value:8}; core::mem::forget({let a=Guard{p,value:7}; g});",
+        "let mut g=Guard{p,value:7}; g={let a=Guard{p,value:8}; g};",
+        "let a=Guard{p,value:7}; let g={let a=Guard{p,value:8}; a};",
+        "let a=Guard{p,value:7}; let g=Some({let b=Guard{p,value:8}; a});",
+        "let g=Some(Guard{p,value:7}); match {let a=Guard{p,value:8}; g} {Some(a)=>drop(a), _=>()}",
+    ] {
+        assert_eq!(status(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "let out={let a=Guard{p,value:7}; Guard{p,value:8}};",
+        "let g=Guard{p,value:7}; core::mem::forget({let a=Guard{p,value:8}; g});",
+        "let g=Guard{p,value:7}; let _={g}; *x=8;",
+        "let g=Guard{p,value:7}; let out={let b=Guard{p,value:8}; drop(g); b};",
+    ] {
+        let result = status(body);
+        assert!(matches!(result, Status::Mismatch(_)), "{body}: {result:?}");
+    }
+    for body in [
+        "let out={let a=Guard{p,value:7}; drop(a); a};",
+        "let out={let a=Guard{p,value:7}; a}; drop(a);",
+        "let g=Guard{p,value:7}; let out={let a=g; a}; drop(g);",
+        "let g=Guard{p,value:7}; let _={g}; drop(g);",
+        "let g=Guard{p,value:7}; let out=if *x==0 {g} else {Guard{p,value:8}}; drop(g);",
+        "let g=Guard{p,value:7}; for i in 0..2u32 {let out={let b=Guard{p,value:8}; g};}",
+        "let out={let a=Guard{p,value:7}; if *x==0 {return;} a};",
+        "let out={let a=Guard{p,value:7}; while *x==0 {*x=1;} a};",
+        "let out={let a=Guard{p,value:7}; a}.value;",
+    ] {
+        let result = status(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}

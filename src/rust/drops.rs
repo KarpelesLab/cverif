@@ -203,6 +203,7 @@ fn alternatives<T>(
     Ok(())
 }
 
+const BLOCK_RESULT: &str = "<guard block result>";
 const DROP_ARG: &str = "<drop argument>";
 const FORGET_ARG: &str = "<forget argument>";
 const EXCHANGE_ARG: &str = "<option replacement>";
@@ -291,6 +292,16 @@ impl Parser<'_, '_> {
         let payload = expr(loc, inner, EK::Load(Box::new(field)));
         let value = self.require_variant(payload, present, None)?;
         Ok(block_expr::sequence(save, value))
+    }
+
+    /// A block result is a value even when the tail is just a local.
+    /// Give it private storage so the remaining locals can be destroyed
+    /// after the move but before the surrounding expression continues.
+    pub(super) fn guard_block(&mut self, prefix: Vec<Stmt>, tail: Expr) -> Expr {
+        let id = self.locals.len() as u32;
+        let (save, read) = self.save(BLOCK_RESULT, tail);
+        self.control.guard_blocks.insert(id, prefix);
+        block_expr::sequence(save, read)
     }
 
     fn guard_argument(&self, prefix: &Expr) -> Option<&str> {
@@ -422,6 +433,28 @@ impl Parser<'_, '_> {
                 }
                 _ => return Err("expected a whole local Rust guard".into()),
             },
+            EK::Comma(save, read) if self.guard_argument(save) == Some(BLOCK_RESULT) => {
+                let EK::Assign(dst, tail) = &mut save.kind else {
+                    unreachable!()
+                };
+                let EK::Local(id) = dst.kind else { unreachable!() };
+                let mut body = self
+                    .control
+                    .guard_blocks
+                    .remove(&id)
+                    .ok_or("repeated Rust guard block")?;
+                let start = owners.len();
+                for stmt in &mut body {
+                    self.drop_scope(stmt, owners, loop_start)?;
+                }
+                self.transfer_guard(tail, owners, loop_start)?;
+                body.push(Stmt {
+                    loc: save.loc,
+                    kind: SK::Expr(*save.clone()),
+                });
+                body.extend(owners.drain(start..).rev().filter_map(|o| o.cleanup()));
+                *value = Self::capture_prefix(body, *read.clone())?;
+            }
             EK::Comma(prefix, _) if self.guard_argument(prefix) == Some(UNWRAP_ARG) => {
                 // The generated tail contains just the checked payload read.
                 // Visit the original scrutinee once to move its ownership.
@@ -544,10 +577,11 @@ impl Parser<'_, '_> {
         let loc = value.loc;
         let statement = |v| Stmt { loc, kind: SK::Expr(v) };
         if matches!(&value.kind, EK::Load(place) if matches!(place.kind, EK::Compound { .. }))
-            || matches!(&value.kind, EK::Comma(prefix, _) if matches!(self.guard_argument(prefix), Some(EXCHANGE_ARG | UNWRAP_ARG)))
+            || matches!(value.kind, EK::Cond(..))
+            || matches!(&value.kind, EK::Comma(prefix, _) if matches!(self.guard_argument(prefix), Some(BLOCK_RESULT | EXCHANGE_ARG | UNWRAP_ARG)))
         {
-            // A discarded constructor or method result owns a temporary
-            // until the end of this statement.
+            // A discarded value owns a temporary until the end of this
+            // statement. A bare place in `let _ = g` would not move g.
             self.transfer_guard(value, owners, loop_start)?;
             let (save, read) = self.save("<temporary guard>", value.clone());
             let EK::Load(place) = read.kind else { unreachable!() };
@@ -601,7 +635,11 @@ impl Parser<'_, '_> {
         if !self.control.pending.is_empty() && self.locals.iter().any(|v| needs_drop(self.prog, &self.names, v.ty)) {
             return Err("Rust destructors with embedded control flow".into());
         }
-        self.drop_scope(tree, &mut vec![], 0)
+        self.drop_scope(tree, &mut vec![], 0)?;
+        if !self.control.guard_blocks.is_empty() {
+            return Err("unconsumed Rust guard block".into());
+        }
+        Ok(())
     }
 
     fn drop_scope(&mut self, stmt: &mut Stmt, owners: &mut Vec<Owner>, loop_start: usize) -> Result<()> {
