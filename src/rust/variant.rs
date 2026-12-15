@@ -105,7 +105,11 @@ fn scalar_payload(p: &Program, fields: &[Field]) -> Option<Field> {
 /// nonempty variant has just one scalar of the same width, position
 /// and register class. Unit variants leave that scalar unspecified.
 /// This is a Rust ABI assumption, independent of the specified layout.
-fn scalar_pair<'a>(p: &Program, mut tag: Field, variants: impl Iterator<Item = &'a [Field]>) -> Option<[Field; 2]> {
+pub(super) fn scalar_pair<'a>(
+    p: &Program,
+    mut tag: Field,
+    variants: impl Iterator<Item = &'a [Field]>,
+) -> Option<[Field; 2]> {
     let mut nonempty = variants.filter(|fs| !fs.is_empty());
     let mut first = scalar_payload(p, nonempty.next()?)?;
     for fields in nonempty {

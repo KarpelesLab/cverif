@@ -12194,7 +12194,7 @@ fn verify_attempt(
     }
     if ctx.rust.native_tagged_abi {
         out.report.assumes.push(
-            "Rust mixed-width Result and 64-bit Option, Result and Poll use a leading unsigned tag as wide as the smallest non-unit payload. Each payload follows at its own natural alignment".into(),
+            "For native Rust Option, Result and Poll with an explicit tag, the leading unsigned tag is as wide as the smallest non-unit payload. Each payload follows at its own natural alignment".into(),
         );
     }
     if ctx.rust.native_enum_abi {

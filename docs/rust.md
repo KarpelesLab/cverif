@@ -804,11 +804,18 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   variant and the boolean value.
 - Native `Result` also supports integer payloads of different widths.
   On Thumb the verifier assumes an unsigned tag at offset zero as wide
-  as the smaller integer. Each variant aligns its field independently.
+  as the smaller payload. Each variant aligns its field independently.
   For example, `Result<u16, u8>` occupies one word. Its `Ok` value starts
   at byte two and its `Err` value at byte one. Larger mixed results
   use private aligned copies for arguments and a result buffer in `r0`.
   Only the tag and bytes of the selected payload are checked.
+  When both variants carry data, either can also hold a `bool` or
+  `char`. Equal-width payloads use separate tag and value arguments.
+  Validity checks apply only to the active field. For example, in
+  `Result<char, u32>` the value `0xd800` is legal in `Err` even though
+  it cannot be a Rust `char`. Native `Option<char>`, `Poll<char>` and
+  `Result<char, ()>` remain unsupported because the encoding of the
+  empty variant varies between rustc versions.
   For `Option`, `Poll` and `Result` where every non-unit payload is a
   64-bit integer, the tag and value are separate 64-bit arguments.
   Results use a 16-byte buffer aligned to eight bytes. These native

@@ -602,7 +602,9 @@ impl<'a> Parser<'_, 'a> {
         let predicate = pat.test(flag.clone());
         if let Some(literal) = pat.boolean_literal() {
             let (save, _) = self.bind_option(ty, pat, save, value.clone(), flag)?;
-            let value = self.resolve(value, BOOL)?;
+            // bind_option validated the selected field. A mixed Result
+            // stores it in the common integer slot until this projection.
+            let value = expr::cast(value, BOOL);
             let matches = if literal {
                 value
             } else {

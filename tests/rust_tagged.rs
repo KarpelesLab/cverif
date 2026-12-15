@@ -213,7 +213,7 @@ fn narrow_tag_and_payload_bits() {
         status(&present.replace("u8", "u16"), identity),
         Status::Mismatch(_)
     ));
-    for ty in ["Result<u16,bool>", "Result<char,u32>", "Option<char>"] {
+    for ty in ["Result<u16,f32>", "Result<char,()>", "Option<char>"] {
         let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
         assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
     }
@@ -501,4 +501,35 @@ fn bool_payloads_distinguish_empty_false_and_true() {
         let s = format!("#[no_mangle] fn f(x:Option<bool>)->Option<bool>{{{body}}}");
         assert!(matches!(status(&s, ret), Status::Unsupported(_)), "{body}");
     }
+}
+
+#[test]
+fn only_the_active_result_field_has_validity_restrictions() {
+    let mut changed = include_str!("corpus/rust_result_validity.rs").to_owned();
+    let edits = [
+        // These first two changes would disappear if a payload on the
+        // opposite arm had constrained the same bytes.
+        ("u32::from(e)", "u32::from(e & 1)"),
+        ("Err(i) => i,", "Err(i) => if i == 0xd800 { 0 } else { i },"),
+        ("u8::from(v) + 3", "u8::from(v) + 4"),
+        ("x ^ 4", "x ^ 5"),
+        ("Err(true) => 77", "Err(true) => 76"),
+        ("Ok(!x?)", "Ok(x?)"),
+        ("u64::from(v) ^ 9", "u64::from(v) ^ 8"),
+        ("if v < 0", "if v <= 0"),
+        ("u32::from(c) ^ 81", "u32::from(c) ^ 80"),
+        ("Err(v) => Ok(!v)", "Err(v) => Ok(v)"),
+    ];
+    for (old, new) in edits {
+        assert_eq!(changed.matches(old).count(), 1, "{old}");
+        changed = changed.replace(old, new);
+    }
+    let p = cverif::rust::parse_text("validity.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_result_validity", edits.len(), |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), edits.len());
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
 }

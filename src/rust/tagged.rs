@@ -107,11 +107,11 @@ pub(crate) fn tag_only(p: &Program, ty: TypeId) -> bool {
             .is_some_and(|&(ok, err)| unit(p, ok) && unit(p, err))
 }
 
-/// Represent mixed-width integer alternatives at their native offsets.
+/// Represent scalar alternatives at their native offsets.
 /// The tag has the width of the narrower payload. Each variant aligns
 /// its own field after the tag, so the two offsets can differ. A 64-bit
 /// scalar pair also needs this layout for the caller's return buffer.
-fn integer_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<TypeId> {
+fn explicit_tag_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<TypeId> {
     let width = arms
         .iter()
         .filter(|&&t| !unit(prog, t))
@@ -125,10 +125,11 @@ fn integer_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<T
         64 => ULLONG,
         _ => return Err("unsupported Rust variant tag".into()),
     };
+    let tag_ty = prog.distinct_copy(tag_ty);
+    prog.rust_enums.insert(tag_ty, vec![0, 1]);
     let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
     let start = record.size;
     let mut variants = Vec::new();
-    let mut pair = None;
     for (k, ty) in arms.into_iter().enumerate() {
         let fields = if unit(prog, ty) {
             vec![]
@@ -136,13 +137,15 @@ fn integer_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<T
             let alt = types::fields_layout(prog, vec![("value".into(), ty)], start, None)?;
             record.size = record.size.max(alt.size);
             record.align = record.align.max(alt.align);
-            if width == 64 {
-                pair = Some([record.fields[0].clone(), alt.fields[0].clone()]);
-            }
             alt.fields
         };
         variants.push((k as u64, fields));
     }
+    let pair = variant::scalar_pair(
+        prog,
+        record.fields[0].clone(),
+        variants.iter().map(|(_, fs)| fs.as_slice()),
+    );
     let ty = types::install_record(prog, name.into(), record);
     prog.rust_data_enums.insert(
         ty,
@@ -170,8 +173,15 @@ pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
         || prog.rust_results.get(&ty).is_some_and(|&(a, b)| bool_arms(prog, a, b))
 }
 
-fn integer_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
-    [a, b].iter().all(|&t| unit(prog, t) || expr::integer(t))
+fn explicit_tag_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
+    let data = |t| expr::integer(t) || matches!(t, BOOL | RUST_CHAR);
+    // An empty arm can occupy an invalid bit pattern of a bool or
+    // char. Only the explicit-tag layouts belong on this path.
+    if unit(prog, a) || unit(prog, b) {
+        [a, b].iter().all(|&t| unit(prog, t) || expr::integer(t))
+    } else {
+        data(a) && data(b)
+    }
 }
 
 pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
@@ -186,8 +196,8 @@ pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &st
     if bool_arms(prog, a, b) {
         return Ok(prog.distinct_copy(UCHAR));
     }
-    if integer_arms(prog, a, b) && !compatible(prog, a, b) {
-        return integer_layout(prog, name, arms);
+    if explicit_tag_arms(prog, a, b) && !compatible(prog, a, b) {
+        return explicit_tag_layout(prog, name, arms);
     }
     let slot = storage(prog, a, b);
     let mut fields = vec![];
@@ -217,10 +227,19 @@ pub(crate) fn pair(p: &Program, ty: TypeId) -> bool {
 
 /// The logical slot preserves the bits of either alternative.
 pub(super) fn storage(p: &Program, ok: TypeId, err: TypeId) -> TypeId {
-    if unit(p, ok) || expr::integer(err) && expr::integer(ok) && p.bits(err) > p.bits(ok) {
-        err
-    } else {
-        ok
+    if unit(p, ok) {
+        return err;
+    }
+    if unit(p, err) || ok == err || !explicit_tag_arms(p, ok, err) {
+        return ok;
+    }
+    // A bool or char is only valid on its own arm. Keep the common
+    // slot unconstrained even for equal-width alternatives.
+    match p.bits(ok).max(p.bits(err)) {
+        8 => UCHAR,
+        16 => USHORT,
+        32 => UINT,
+        _ => ULLONG,
     }
 }
 
@@ -341,7 +360,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
-            && !integer_arms(prog, ok, err)
+            && !explicit_tag_arms(prog, ok, err)
             && !bool_arms(prog, ok, err)
             && slice_result(prog, ok, err).is_none()
     {
@@ -414,7 +433,7 @@ pub(super) fn signature_type(
             let err = payload_type(c, prog, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if !integer_arms(prog, inner, err)
+            if !explicit_tag_arms(prog, inner, err)
                 && !bool_arms(prog, inner, err)
                 && slice_result(prog, inner, err).is_none()
             {
