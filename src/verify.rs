@@ -6157,8 +6157,12 @@ fn linked_rust_panic(ctx: &mut Ctx, job: &Job, m: &mut Machine, mut at: u32) -> 
         }
         first = false;
         let end = at.checked_add(s.size).ok_or_else(unknown)?;
+        // LLVM can share straight-line instruction sequences between
+        // assert_failed shims. Execute these as part of the current
+        // routine, but require the exit itself to be in the panic code.
+        let outlined = |s: &crate::image::Symbol| s.kind == SymKind::Func && s.name.starts_with("OUTLINED_FUNCTION_");
         let classify = |target| {
-            if (at..end).contains(&target) {
+            if (at..end).contains(&target) || image.func_at(target).is_some_and(outlined) {
                 Callee::Internal
             } else {
                 Callee::External(String::new())
@@ -6168,9 +6172,13 @@ fn linked_rust_panic(ctx: &mut Ctx, job: &Job, m: &mut Machine, mut at: u32) -> 
         m.follow_call(at);
         let exit = m.run(ctx, image, job.lr0, &classify)?;
         if m.mem.stores != stores
-            || m.covered[start..]
-                .iter()
-                .any(|&(pc, len)| pc < at || pc.checked_add(len.into()).is_none_or(|next| next > end))
+            || !(at..end).contains(&m.at)
+            || m.covered[start..].iter().any(|&(pc, len)| {
+                let inside = |s: &crate::image::Symbol| {
+                    pc >= s.addr && u64::from(pc) + u64::from(len) <= u64::from(s.addr) + u64::from(s.size)
+                };
+                !inside(s) && !image.symbols.iter().any(|f| outlined(f) && inside(f))
+            })
         {
             return Err(unknown());
         }

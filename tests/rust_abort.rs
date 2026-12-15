@@ -282,3 +282,42 @@ fn linked_panic_must_reach_a_terminal_spin() {
     foreign.symbols[handler].name = "user_rust_begin_unwind".into();
     assert!(matches!(status(&foreign, SRC, &opts), Status::Unsupported(_)));
 }
+
+#[test]
+fn linked_panic_executes_outlined_code_before_the_spin() {
+    // A stable stand-in for the instruction sequences LLVM factors out
+    // of core::panicking::assert_failed on some compiler versions.
+    let src = format!(
+        r#"#![no_main]
+        {SRC}
+        #[inline(never)]
+        #[unsafe(no_mangle)]
+        pub fn OUTLINED_FUNCTION_0() {{ unsafe {{ core::arch::asm!("nop") }} }}
+        #[panic_handler]
+        fn fatal(_: &core::panic::PanicInfo) -> ! {{
+            OUTLINED_FUNCTION_0();
+            loop {{ core::hint::spin_loop() }}
+        }}
+    "#
+    );
+    let Some((mut image, _)) = compile_as("outlined", &src, true) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = vec!["before".into()];
+    opts.rust_panic_abort = true;
+    let r = check(&image, SRC, &opts);
+    assert_eq!(r.funcs[0].status, Status::Proved, "{r:?}");
+
+    // A loop in the helper itself cannot stand in for the terminal loop.
+    let entry = image.func("OUTLINED_FUNCTION_0").unwrap().addr;
+    let seg = image
+        .segments
+        .iter_mut()
+        .find(|s| entry >= s.addr && (entry - s.addr) < s.data.len() as u32)
+        .unwrap();
+    let i = (entry - seg.addr) as usize;
+    seg.data[i..i + 2].copy_from_slice(&0xe7feu16.to_le_bytes());
+    let r = check(&image, SRC, &opts);
+    assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{r:?}");
+}
