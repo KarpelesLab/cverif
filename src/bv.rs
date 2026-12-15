@@ -863,6 +863,28 @@ impl Prover {
         acc
     }
 
+    /// Leading zero count on a power-of-two block, using just enough
+    /// bits for the inclusive range 0..=len. The top bit says all zero.
+    /// A tree shares the two word counts with 64-bit normalization and
+    /// avoids a carry chain for every bit of the input.
+    fn clz_block(&mut self, x: &[Lit]) -> Vec<Lit> {
+        debug_assert!(x.len().is_power_of_two());
+        if x.len() == 1 {
+            return vec![!x[0]];
+        }
+        let (lo, hi) = x.split_at(x.len() / 2);
+        let mut upper = self.clz_block(hi);
+        let mut lower = self.clz_block(lo);
+        let hi_zero = upper.pop().unwrap();
+        let lo_zero = lower.pop().unwrap();
+        // If the upper half is zero, the count is half the width plus
+        // the lower count. This carries exactly when both halves are zero.
+        let mut count = self.mux_vec(hi_zero, &lower, &upper);
+        count.push(self.and(hi_zero, !lo_zero));
+        count.push(self.and(hi_zero, lo_zero));
+        count
+    }
+
     /// Shift by a variable amount.  `kind`: 0 = shl, 1 = lshr, 2 = ashr.
     fn shift(&mut self, x: &[Lit], amt: &[Lit], kind: u8) -> Vec<Lit> {
         let w = x.len();
@@ -1787,22 +1809,12 @@ impl Prover {
                 self.fp_app(FpOp::Fma, a, b, c, w)
             }
             Node::Clz(a) => {
-                let a = get(self, a);
-                // count = number of leading zero bits; scan from the top.
-                let mut count = vec![ff; w];
-                let mut seen = ff;
-                for i in (0..a.len()).rev() {
-                    // Still in the leading-zero run after this bit iff no one seen and this bit is 0.
-                    seen = self.or(seen, a[i]);
-                    let inc = !seen;
-                    // count += inc
-                    let mut carry = inc;
-                    for c in count.iter_mut() {
-                        let s = self.xor(*c, carry);
-                        carry = self.and(*c, carry);
-                        *c = s;
-                    }
-                }
+                // Pad at the low end with ones so even an all-zero input
+                // has exactly the original width in leading zeros.
+                let mut padded = vec![self.tt; w.next_power_of_two() - w];
+                padded.extend(get(self, a));
+                let mut count = self.clz_block(&padded);
+                count.resize(w, ff);
                 count
             }
         }
@@ -3314,6 +3326,26 @@ fn sorted_subset(a: &[T], b: &[T]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_zero_tree_matches_highest_set_bit_for_every_width() {
+        for width in 1..=64 {
+            let mut tm = Terms::new();
+            let x = tm.sym("x", width);
+            let mut expected = tm.konst(width, u64::from(width));
+            for i in 0..width {
+                let bit = tm.extract(x, i, 1);
+                let count = tm.konst(width, u64::from(width - i - 1));
+                expected = tm.ite(bit, count, expected);
+            }
+            let actual = tm.clz(x);
+            let goal = tm.eq(actual, expected);
+            assert!(
+                matches!(Prover::new().prove(&mut tm, &[], goal), Verdict::Proved),
+                "width {width}"
+            );
+        }
+    }
 
     /// The index of read-only memory reads every byte as walking the list does (the first
     /// entry that holds it), with entries apart, adjacent, empty, overlapping, at the top of
