@@ -7,6 +7,197 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/KarpelesLab/cverif/compare/v0.2.0...v0.2.1) - 2026-12-15
+
+### Added
+
+- *(rust)* match macro pattern and lifetime captures
+- *(rust)* resolve qualified calls through generic trait objects
+- *(rust)* move guard-valued block results before local cleanup
+- *(rust)* resolve local const functions and nested constant declarations
+- *(rust)* specialize const-generic unit struct owners for associated calls
+- *(rust)* track optional guard ownership in statement matches
+- *(rust)* verify optional iterator pairs from enumerate and zip
+- *(rust)* specialize dynamic trait methods for generic word arguments
+- *(rust)* evaluate f32 and f64 constants and static initializers at target precision
+- *(rust)* evaluate inherent const functions with concrete owner bindings
+- *(rust)* evaluate Cargo dependency const calls in the defining crate
+- *(rust)* evaluate inline const blocks and array length expressions
+- *(rust)* specialize struct operators for type and const parameters
+- *(rust)* resolve associated word types in dynamic trait methods
+- *(rust)* scope optional guard extraction to each while-let iteration
+- *(rust)* move optional guards through Some patterns and checked unwrap
+- *(rust)* evaluate scalar const functions, loops and checked integer operations
+- *(rust)* track local Option take and replace across ordinary values
+- *(rust)* verify overloaded compound assignments on concrete structs
+- *(rust)* transfer local optional guards with take and replace
+- *(rust)* infer primitive generic arguments from associated type equalities
+- *(rust)* dispatch unary negation and not through concrete struct operators
+- *(rust)* check slice splits, fixed chunks and optional tuple bindings
+- *(rust)* resolve by-value arithmetic and bit operators on concrete structs
+- *(rust)* track nested optional scalars, flatten and zip local options
+- *(rust)* clean up the active payload of local optional guards
+- *(rust)* preserve borrowed Future state across awaits
+- *(rust)* verify eager Option and Result operands and borrowed callbacks
+- *(rust)* lower assignments as unit tails and allow methods on block values
+- *(rust)* resolve type-qualified scalar comparisons through parameter bounds
+- *(rust)* resolve scalar comparisons through declared generic bounds
+- *(rust)* verify fieldless enum components of native structs and tuples
+- *(rust)* verify native Option<NonNull<[T]>> pairs
+- *(rust)* compare borrowed scalar values and resolve qualified comparison methods
+- *(rust)* verify NonNull slice pointers and their raw metadata
+- *(rust)* check scalar patterns and exhaustive nested tagged matches
+- *(rust)* resolve Clone, PartialEq and default variants on fieldless enums
+- *(rust)* verify NonNull address constructors and inferred casts
+- *(rust)* drop fixed arrays of guards in increasing index order
+- *(rust)* accept declared scalar layouts for variants of fieldless enums
+- *(rust)* resolve derived enum comparison methods and qualified Ord calls
+- *(rust)* compare fieldless enum discriminants under validated derives
+- *(rust)* verify thin NonNull values and nullable pointer options
+- *(rust)* verify scalar comparisons, partial ordering and chained tie breakers
+- *(rust)* verify explicit drop and forget calls for owned guards
+- *(cli)* expose the per-path verification step limit
+- *(cli)* allow raw Mainline images to declare CCR.UNALIGN_TRP clear
+- *(rust)* drop nested owners in field order and replace owned fields
+- *(rust)* dispatch generic impl fields and local borrows through declared trait bounds
+- *(rust)* track local guard moves, replacement and conditional cleanup
+- *(rust)* verify inline supervisor calls with explicit Thumb registers
+- *(rust)* verify paired Thumb memory transfers and naked jump tables
+- *(rust)* follow reference conversions through a temporary NonNull
+- *(rust)* verify pointer address mapping, alignment offsets and raw address macros
+- *(rust)* apply generic alias defaults in declaration order and scope
+- *(rust)* verify tuple patterns in if let, while let and let-else
+- *(rust)* verify char variants with an explicit empty word from the build
+- *(rust)* verify explicit tags and timing marks for raw pointer variants
+- *(rust)* resolve module and block generic type aliases in their defining scopes
+- *(rust)* check borrowed Option, Result and Poll pointers and their timing marks
+- *(rust)* verify tuple matches with guards and borrowed fields
+- *(rust)* verify NonZero payloads and unit variants in Result and Poll
+- *(fp)* prove linked i64 and u64 conversions to f32 and f64
+- *(rust)* match scalar ranges and constants in data enum fields
+- *(rust)* preserve float bits in native Option, Poll and Result
+- *(rust)* check bool and char validity on the selected Result arm
+- *(rust)* resolve block-local type aliases with structs and constants
+- *(rust)* verify single-byte bool variants and match literal payloads
+- *(fp)* verify linked binary32 widening and enforce signalling NaN preconditions
+- *(rust)* match nested data enum patterns directly
+- *(rust)* verify local From implementations and named error conversions
+- *(fp)* prove linked 32-bit integer conversion helpers against exact IEEE bits
+- *(rust)* verify nested data enums and configured ARM EABI repr(C) tags
+- *(rust)* verify derived and contextual Default values
+- *(rust)* check mixed-width Results and 64-bit Option, Result and Poll layouts
+- *(rust)* verify array and struct payloads in data enums
+- *(rust)* resolve local trait aliases during dynamic dispatch
+- *(rust)* account for Sized-only and by-value methods in trait object layouts
+- *(rust)* verify dynamic calls through local supertrait vtables
+- *(rust)* verify primitive From and Into calls and convert Result residuals
+- *(rust)* verify derived equality and cloning on local records
+- *(rust)* follow retained generic async constructors and verify per-instance layouts
+- *(rust)* check associated type equalities after generic trait arguments
+- *(rust)* verify by-value data enum arguments and results on Thumb
+- *(rust)* call inherited methods from generic record and primitive parameters
+- *(rust)* substitute child trait arguments across local supertrait chains
+- *(rust)* infer type and const arguments for local async functions
+- *(rust)* specialize Future implementations for type and const arguments
+- *(rust)* match concrete poll signatures to Future implementations
+- *(rust)* follow Pin::new borrows through polling and reborrowing
+- *(rust)* check local integer returns with an explicit elided tag
+- *(rust)* verify separately emitted Future::poll methods
+- *(rust)* verify native Poll arguments and returns with scalar payloads
+- *(rust)* follow local Future implementations across polls and awaits
+- *(rust)* discover external modules declared by imported macros
+- *(rust)* select a supertrait impl by its primitive arguments
+- *(rust)* resolve block imports in their lexical scope
+- *(rust)* verify whole enum assignment through mutable references
+- *(rust)* resolve inherited local trait methods, constants and projections
+- *(rust)* check optional poll results, map_ok and map_err
+- *(rust)* check ready! and Poll result error propagation
+- *(rust)* verify async constructors with explicit frame layouts
+- *(rust)* resolve declarative macro globs in their own namespace
+- *(rust)* check qualified Future::poll calls and scoped noop wakers
+- *(rust)* preserve local tuple fields in borrowing patterns
+- *(rust)* preserve deferred local futures across suspension
+- *(rust)* match nested Poll results and parse compound future output types
+- *(rust)* verify aggregate async outputs, error propagation and Poll::map
+- *(rust)* check delayed pinning, direct PollFn calls and opaque polling contexts
+- *(rust)* bind private macro re-exports at their use declarations
+- *(rust)* resolve macro paths, named imports and nested Cargo exports
+- *(rust)* specialize compound type arguments and match complete v0 types
+- *(rust)* infer generic arguments from records, tuples, variants and pointers
+- *(rust)* bind explicit reference patterns to active enum fields
+- *(rust)* verify borrowed data enums with explicit integer tags
+- *(rust)* verify polling and resumption of local async blocks and functions
+- *(rust)* verify local Poll variants and readiness checks
+
+### Changed
+
+- *(rust)* identify boolean ABI scalars by their exact discriminants
+
+### Documentation
+
+- *(rust)* show how to verify suspension and detect a changed callback
+
+### Fixed
+
+- *(data)* preserve ambiguous function pointer identities in initializers
+- *(cache)* refresh proofs for Rust block items, drops, trait calls and macros
+- *(cache)* invalidate proofs for Rust const, iterator, dynamic and drop semantics
+- *(cache)* refresh proofs for cross-crate constants and alias defaults
+- *(rust)* require braces around compound alias arguments and preserve shifts
+- *(cache)* invalidate proofs after Rust constant, ownership and trait changes
+- *(cache)* invalidate results after Rust split, dispatch and ownership changes
+- *(c)* resolve freestanding memory built-ins without string.h
+- *(cache)* invalidate prior Rust standard path resolution results
+- *(rust)* preserve core and std paths in qualified associated types
+- *(cache)* distinguish Rust closure, cleanup, operator and future semantics
+- *(rust)* reject eager arguments with unmodeled guard destruction
+- *(cache)* separate Rust comparison and native aggregate proofs
+- *(cache)* distinguish proofs for native Rust enum and pointer layouts
+- *(rust)* check full words for standalone boolean enum parameters and returns
+- *(cache)* invalidate earlier proofs for Rust comparisons, NonNull and explicit cleanup
+- *(rust)* follow linked Ordering comparison helpers
+- *(cache)* separate implicit register inputs and expanded Rust dispatch proofs
+- *(c)* read GNU file-scope register variables from the function entry
+- *(verify)* honor RUST_MIN_STACK on named verification threads
+- *(asm)* verify every distinct address of a repeated function
+- *(cache)* invalidate proofs for updated Rust ownership and Thumb assembly checks
+- *(verify)* match SVC input pointers to escaped stack objects
+- *(asm)* compare Thumb dual transfers, table branches and decrement-before loads
+- *(verify)* prove signed division remainder bounds by reversing unsigned negation
+- *(rust)* follow the linked modular inverse in pointer alignment checks
+- *(cache)* distinguish expanded Rust variant and pattern checks
+- *(rust)* follow linked Option and Result methods and try conversions
+- *(cache)* distinguish generic Rust type alias expansion
+- *(rust)* check linked NonZero constructors and accessors in callers
+- *(cache)* account for exact 64-bit float conversion proofs
+- *(cache)* invalidate verdicts after range patterns and CLZ changes
+- *(rust)* execute linked Arm helpers for unaligned reads and writes
+- *(library)* require a helper’s own contract before using alias proofs
+- *(rust)* recognize bounded memcpy between distinct private ABI buffers
+- *(cache)* account for inherited vtables and aggregate enum payloads
+- *(rust)* separate generic closers from adjacent let initializers
+- *(cache)* invalidate older trait and data enum verification results
+- *(rust)* infer Poll arguments without assuming a Result layout
+- *(rust)* follow emitted Ready::poll code in size-optimized executors
+- *(rust)* distinguish macro prelude conflicts from repeated imports
+- *(rust)* guard Poll payload loads so invalid placeholders cannot exclude Pending paths
+- *(rust)* resolve nested record arguments without exposing private layouts
+
+### Performance
+
+- *(verify)* parallelize independent ambiguous symbol trials
+- *(solver)* count leading zeros with a balanced tree
+
+### Testing
+
+- *(rust)* normalize embedded guard and NonNull fixtures before multiline edits
+- *(rust)* normalize CRLF before mutating generic impl bodies on Windows
+- *(rust)* verify scalar enum patterns with native empty encodings
+- *(rust)* share the rustc fixture helper across module tests
+- *(rust)* normalize CRLF before matching multiline fixture edits
+- *(rust)* isolate concurrent fixture builds by process
+- *(rust)* require a mismatch for each mutated async executor
+
 ## [0.2.0](https://github.com/KarpelesLab/cverif/compare/v0.1.20...v0.2.0) - 2026-12-15
 
 ### Added
