@@ -969,3 +969,139 @@ fn failed_tuple_test_does_not_skip_or_repeat_the_initializer() {
         ));
     }
 }
+
+#[test]
+fn rustc_derived_enum_comparisons() {
+    let source = include_str!("corpus/rust_enum_comparisons.rs");
+    rust_source::check_fixture_with("rust_enum_comparisons", 12, |image| {
+        for (function, old, new) in [
+            ("signed_lt", "a < b", "a >= b"),
+            ("signed_ge", "a >= Alias::Warm", "a > Alias::Warm"),
+            ("signed_ge", "Cold = -18", "Cold = -16"),
+            ("signed_ne", "a != First", "a == First"),
+            ("signed_ne", "Phase::Cold as First", "Phase::Warm as First"),
+            ("equal_refs", "a == b", "a != b"),
+            ("ordered_refs", "a > b", "a < b"),
+            ("unsigned_le", "a <= b", "a > b"),
+            ("unsigned_gt", "a > Code::Stop", "a >= Code::Stop"),
+            ("equal_flag", "a == Flag::Set", "a == Flag::Clear"),
+            ("wide_gt", "a > b", "a <= b"),
+            ("big_le", "a <= b", "a > b"),
+            ("nested_eq", "a == b", "a != b"),
+            ("evaluate_once", "advance(x) > advance(x)", "advance(x) < advance(x)"),
+            ("evaluate_once", "*x ^ 1", "*x ^ 2"),
+        ] {
+            assert!(source.contains(old));
+            let p = cverif::rust::parse_text("comparisons.rs", &source.replace(old, new)).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(function.into());
+            let result = verify(&p, image, &opts).funcs.remove(0);
+            assert!(
+                matches!(result.status, Status::Mismatch(_)),
+                "{function} {new} {result:?}"
+            );
+        }
+    });
+}
+
+fn enum_comparison_status(prefix: &str, signature: &str) -> Status {
+    let src = format!("{prefix} #[no_mangle] fn f{signature}");
+    let p = cverif::rust::parse_text("comparison.rs", &src).unwrap();
+    let i = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &i, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn enum_operators_require_the_corresponding_builtin_derive() {
+    let prefix = r#"
+        mod other {
+            #[repr(u8)] #[derive(PartialEq, PartialOrd)]
+            pub enum Mode { Low = 1, High = 7 }
+        }
+        #[repr(u8)] enum Mode { Low = 1, High = 7 }
+        type Alias = Mode;
+    "#;
+    let handwritten_eq = "impl PartialEq for Alias { fn eq(&self, _: &Self)->bool { false } }";
+    let handwritten_ord = r#"
+        impl PartialOrd for Alias {
+            fn partial_cmp(&self,_:&Self)->Option<core::cmp::Ordering> { None }
+            fn le(&self,_:&Self)->bool { false }
+        }
+    "#;
+    let check = |traits: &str, custom: &str, f: &str| {
+        let decl = prefix.replace("#[repr(u8)] enum", &format!("#[derive({traits})] #[repr(u8)] enum"));
+        enum_comparison_status(&format!("{decl} {custom}"), f)
+    };
+    let same = "(a:Alias)->bool { a == a }";
+    let order = "(a:Alias)->bool { a <= a }";
+    assert_eq!(check("PartialEq", handwritten_ord, same), Status::Proved);
+    assert_eq!(check("PartialOrd", handwritten_eq, order), Status::Proved);
+    for f in [
+        order,
+        "(a:&Mode)->bool { a >= a }",
+        "(a:Mode)->bool { a < a }",
+        "(a:Mode)->bool { a > a }",
+    ] {
+        // Ord by itself must not override a manual PartialOrd.
+        for traits in ["PartialEq", "PartialEq, Eq, Ord"] {
+            let r = check(traits, handwritten_ord, f);
+            assert!(matches!(r, Status::Unsupported(_)), "{traits} {f}: {r:?}");
+        }
+    }
+    for f in [same, "(a:&Mode)->bool { a == a }", "(a:Mode)->bool { a != a }"] {
+        let r = check("PartialOrd", handwritten_eq, f);
+        assert!(matches!(r, Status::Unsupported(_)), "{f}: {r:?}");
+    }
+    // Inherent methods on an alias never change the operators. If an
+    // unsupported owner spelling hides a method, do not assume that a
+    // call using dot syntax instead invokes the derived trait.
+    let traits = "PartialEq, Eq, PartialOrd, Ord";
+    let hidden = r#"
+        impl (Alias) {
+            fn eq(&self, _: &Self)->bool { false }
+            fn le(&self, _: &Self)->bool { false }
+            fn cmp(&self, _: &Self)->core::cmp::Ordering { core::cmp::Ordering::Greater }
+            fn partial_cmp(&self, _: &Self)->Option<core::cmp::Ordering> { None }
+        }
+    "#;
+    assert_eq!(check(traits, hidden, same), Status::Proved);
+    assert_eq!(check(traits, hidden, order), Status::Proved);
+    for f in [
+        "(a:Mode)->bool { a.cmp(&a).is_eq() }",
+        "(a:Mode)->bool { a.partial_cmp(&a).is_some() }",
+    ] {
+        let r = check(traits, hidden, f);
+        assert!(matches!(r, Status::Unsupported(_)), "{f}: {r:?}");
+    }
+    let nested = format!("{handwritten_eq} #[repr(C)] #[derive(PartialEq)] struct Outer(Alias);");
+    let r = check("PartialOrd", &nested, "(a:&Outer)->bool { a == a }");
+    assert!(matches!(r, Status::Unsupported(_)), "{r:?}");
+    let r = check("PartialEq", "", "(a:Mode,b:other::Mode)->bool { a == b }");
+    assert!(matches!(r, Status::Unsupported(_)), "{r:?}");
+}
+
+#[test]
+fn enum_derive_paths_and_tags_must_be_unambiguous() {
+    let decl = "#[repr(i8)] #[derive(PartialEq, PartialOrd)] enum E { A = 127, B = -1, C }";
+    let f = "()->bool { E::B < E::C && E::A > E::C }";
+    assert_eq!(enum_comparison_status(decl, f), Status::Proved);
+    let imported = format!("use core::cmp::{{PartialEq, PartialOrd}}; {decl}");
+    assert_eq!(enum_comparison_status(&imported, f), Status::Proved);
+    for shadow in [
+        "use custom::PartialOrd;",
+        "use custom::MyEq as PartialEq;",
+        "use core::cmp::PartialEq as PartialOrd;",
+        "use custom::Ord;",
+    ] {
+        let src = format!("{shadow} {}", decl.replace("PartialOrd)", "PartialOrd, Ord)"));
+        assert!(cverif::rust::parse_text("comparison.rs", &src).is_err(), "{src}");
+    }
+    for bad in [
+        decl.replace("B = -1", "B = 127"),
+        decl.replace("B = -1", "B"),
+        decl.replace("i8", "u8").replace("127, B = -1", "255, B"),
+    ] {
+        let r = enum_comparison_status(&bad, f);
+        assert!(matches!(r, Status::Unsupported(_)), "{bad}: {r:?}");
+    }
+}

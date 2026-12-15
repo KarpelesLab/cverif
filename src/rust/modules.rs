@@ -59,6 +59,7 @@ pub(super) struct Names {
     pub shared_methods: HashSet<String>,
     pub from_impls: HashMap<(super::TypeId, super::TypeId), Option<super::conversion::Implementation>>,
     pub derived_defaults: HashMap<String, super::TypeId>,
+    pub enum_derives: HashMap<super::TypeId, super::derive::EnumDerives>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
     pub prelude_shadows: HashSet<String>,

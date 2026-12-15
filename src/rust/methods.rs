@@ -542,20 +542,25 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             // can hide a trait method on the original record. We cannot
             // narrow the owner, so reserve those names for implicit calls.
             let names = &mut krate.names;
-            if !names.types.aliases.is_empty()
-                && d.head.peek() == "impl"
+            if d.head.peek() == "impl"
                 && !d.head.t.iter().any(|t| t.text == "for")
                 && let Some(body) = d.body
-                && d.head.t.iter().enumerate().any(|(i, t)| {
-                    let mut probe = Cursor::new(&d.head.t[i..], d.head.file);
-                    t.text != "::"
-                        && (i == 0 || d.head.t[i - 1].text != "::")
-                        && qualified(&mut probe, names, &d.module)
-                            .is_ok_and(|path| names.types.aliases.contains_key(&path))
-                })
             {
+                let alias = !names.types.aliases.is_empty()
+                    && d.head.t.iter().enumerate().any(|(i, t)| {
+                        let mut probe = Cursor::new(&d.head.t[i..], d.head.file);
+                        t.text != "::"
+                            && (i == 0 || d.head.t[i - 1].text != "::")
+                            && qualified(&mut probe, names, &d.module)
+                                .is_ok_and(|path| names.types.aliases.contains_key(&path))
+                    });
                 for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {
-                    names.associated.unresolved_alias_methods.insert(pair[1].text.into());
+                    let name = pair[1].text.strip_prefix("r#").unwrap_or(pair[1].text);
+                    // A comparison method on an unresolved owner could
+                    // override implicit dispatch to a derived enum method.
+                    if alias || matches!(name, "cmp" | "partial_cmp") {
+                        names.associated.unresolved_alias_methods.insert(name.into());
+                    }
                 }
             }
             continue;

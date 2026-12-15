@@ -505,7 +505,17 @@ impl<'a> Parser<'_, 'a> {
                 return self.binary(s, cast(a, SCHAR), cast(b, SCHAR));
             }
             if self.prog.rust_enums.contains_key(&a.ty) {
-                return Err("enum comparison requires resolving the comparison trait".into());
+                if !self.names.enum_comparison(a.ty, s) {
+                    return Err("enum comparison requires resolving the comparison trait".into());
+                }
+                // The nominal enum type retains the signedness and width
+                // of its discriminants, even when tags are out of order.
+                self.core_paths = true;
+            } else if memory::is_ref(self.prog, a.ty)
+                && let Some(ty) = self.prog.pointee(a.ty)
+                && self.names.enum_comparison(ty, s)
+            {
+                return self.compare_enum_refs(s, ty, a, b);
             }
             // Raw thin pointers compare addresses. References normally
             // compare their contents, potentially through a user trait.

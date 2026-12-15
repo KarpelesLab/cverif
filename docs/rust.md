@@ -1334,7 +1334,14 @@ requirements.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this
-  assumption. A `match` expression can use literals, byte ranges, constants,
+  assumption. On these fieldless enums, derived `PartialEq` enables
+  `==` and `!=`, and derived `PartialOrd` enables `<`, `<=`, `>` and `>=`.
+  Comparisons use the numeric discriminants with their declared width
+  and signedness, even when the declaration lists them out of order.
+  This covers type aliases, references to the enum and derived equality
+  on records containing such fields. Handwritten comparison traits
+  remain unsupported for these operators.
+  A `match` expression can use literals, byte ranges, constants,
   alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
   enum cases can list all values explicitly.
 - Data enums can have unit, tuple and named variants. Fields may be

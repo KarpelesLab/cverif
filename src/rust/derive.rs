@@ -1,6 +1,7 @@
-//! Built-in derives on local records. Expand only the standard definitions,
-//! with known semantics for every field. A manual implementation on a
-//! nested type can run arbitrary code, even when the field is Copy.
+//! Built-in derives on local records and fieldless enums. Expand only
+//! the standard definitions with known semantics for every field. A
+//! manual implementation on a nested type can run arbitrary code, even
+//! when the field is Copy.
 
 use super::{block_expr::sequence, expr::expr, *};
 
@@ -25,7 +26,27 @@ fn canonical(item: &str) -> Option<&'static str> {
     })
 }
 
+// Keep fieldless enum operators separate from generated record methods.
+// A type alias preserves the nominal TypeId. Unrelated enums with the
+// same representation and handwritten implementations do not qualify.
+#[derive(Clone, Copy)]
+pub(super) struct EnumDerives {
+    partial_eq: bool,
+    partial_ord: bool,
+    ord: bool,
+}
+
 impl Names {
+    pub(super) fn enum_comparison(&self, ty: TypeId, op: &str) -> bool {
+        self.enum_derives.get(&ty).is_some_and(|traits| match op {
+            "==" | "!=" => traits.partial_eq,
+            "<" | "<=" | ">" | ">=" | "partial_cmp" => traits.partial_ord,
+            // The scalar cmp expansion uses both ordering operators.
+            "cmp" => traits.ord && traits.partial_ord,
+            _ => false,
+        })
+    }
+
     pub(super) fn derive_trait(&self, module: &str, first: &str, path: &str) -> Option<&'static str> {
         if self.core_shadowed {
             return None;
@@ -113,6 +134,9 @@ fn supported(
     if expr::integer(ty) || matches!(ty, BOOL | RUST_CHAR | FLOAT | DOUBLE) || nonzero::base(ty).is_some() {
         return true;
     }
+    if prog.rust_enums.contains_key(&ty) {
+        return name == "PartialEq" && candidates.get(&ty).is_some_and(|traits| traits.contains(&name));
+    }
     if prog.is_ptr(ty) {
         return !memory::is_ref(prog, ty) || name == "Clone";
     }
@@ -165,7 +189,27 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
         }
         let traits = traits(names, d)?;
         let mut head = d.head;
-        if !head.eat("struct") || d.export.unsupported.is_some() || names.core_shadowed {
+        if d.export.unsupported.is_some() || names.core_shadowed {
+            continue;
+        }
+        if head.eat("enum") {
+            let path = modules::join(&d.module, head.ident()?);
+            if let Some(&ty) = names.types.named.get(&path)
+                && prog.rust_enums.contains_key(&ty)
+            {
+                names.enum_derives.insert(
+                    ty,
+                    EnumDerives {
+                        partial_eq: traits.contains(&"PartialEq"),
+                        partial_ord: traits.contains(&"PartialOrd"),
+                        ord: traits.contains(&"Ord"),
+                    },
+                );
+                candidates.insert(ty, traits);
+            }
+            continue;
+        }
+        if !head.eat("struct") {
             continue;
         }
         let path = modules::join(&d.module, head.ident()?);
@@ -280,6 +324,14 @@ fn member(base: &Expr, ty: TypeId, offset: u32) -> Result<Expr> {
 }
 
 impl Parser<'_, '_> {
+    pub(super) fn compare_enum_refs(&mut self, op: &str, ty: TypeId, a: Expr, b: Expr) -> Result<Expr> {
+        let (left, a) = self.save("<enum lhs>", a);
+        let (right, b) = self.save("<enum rhs>", b);
+        let a = self.load_pointee(a.loc, ty, a);
+        let b = self.load_pointee(b.loc, ty, b);
+        Ok(sequence(left, sequence(right, self.binary(op, a, b)?)))
+    }
+
     pub(super) fn derived_equality(&self, ty: TypeId) -> bool {
         let owner = if memory::is_ref(self.prog, ty) {
             self.prog.pointee(ty).unwrap()

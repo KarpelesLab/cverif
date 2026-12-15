@@ -290,25 +290,30 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         .ok_or("expected integer repr on Rust enum")?;
     let mut variants = d.body.ok_or("expected Rust enum body")?;
     let mut values = Vec::new();
-    let mut next = constant::Value {
+    let mut tags = HashSet::new();
+    let max = pattern::Interval::domain(prog, repr).high as u64;
+    let mut next = Some(constant::Value {
         ty: repr,
         bits: 0,
         core_paths: false,
-    };
+    });
     while !variants.t.is_empty() {
         let variant = modules::join(path, variants.variant_name()?);
         let value = if variants.eat("=") {
             constant::evaluate(prog, names, &d.module, repr, &mut variants)?
         } else {
-            next
+            next.ok_or("Rust enum discriminant overflow")?
         };
+        if !tags.insert(value.bits) {
+            return Err("duplicate Rust enum discriminant".into());
+        }
         if !variants.eat(",") {
             variants.done()?;
         }
-        next = constant::Value {
+        next = (value.bits != max).then_some(constant::Value {
             bits: value.bits.wrapping_add(1),
             ..value
-        };
+        });
         values.push((variant, value));
     }
     if values.is_empty() {
