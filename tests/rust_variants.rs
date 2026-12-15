@@ -626,7 +626,7 @@ fn thumb_target() -> cverif::c::Options {
 #[test]
 fn rustc_nested_enums() {
     let options = thumb_target();
-    rust_source::check_fixture_configured("rust_enum_nested", 9, &options, |image| {
+    rust_source::check_fixture_configured("rust_enum_nested", 14, &options, |image| {
         check_mutations_with(
             image,
             include_str!("corpus/rust_enum_nested.rs"),
@@ -653,6 +653,13 @@ fn rustc_nested_enums() {
                 ("three_levels", "*note as u32", "1u32"),
                 ("two_arguments", "Raw(a)", "Raw(a ^ 1)"),
                 ("two_arguments", "[b, 29]", "[b, 28]"),
+                ("select_direct", "if b => 11", "if b => 10"),
+                ("select_direct", "=> n ^ 31", "=> n ^ 30"),
+                ("direct_update", "*n ^= x", "*n ^= 2"),
+                ("explicit_update", "*word ^= 17", "*word ^= 16"),
+                ("named_direct", "*n ^ *note as u32", "*n ^ 7"),
+                ("siblings", "*x ^ *y", "*x ^ 3"),
+                ("siblings", "=> *n ^ 3", "=> *n ^ 5"),
             ],
         );
     });
@@ -735,4 +742,43 @@ fn unknown_inner_layout_cannot_cross_an_explicit_outer_boundary() {
         report(src, &[0, 0x20, 0x70, 0x47]).status,
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn direct_nested_matches_do_not_constrain_other_payloads() {
+    let src = "#[repr(u8)] enum I { A, B(bool) }
+        #[repr(u8)] enum O { Inner(I), Raw([u8;2]) }
+        #[no_mangle] pub fn f(v:O)->u8 {
+          match v { O::Inner(I::A) => 0, O::Inner(I::B(_)) => 1, O::Raw(data) => data[0] }
+        }";
+    // lsrs r0,r0,#8; bx lr
+    let code = &[0, 0x0a, 0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    let wrong = src.replace("data[0]", "data[0] & 1");
+    assert!(matches!(report(&wrong, code).status, Status::Mismatch(_)));
+    for wrong in [
+        src.replace("O::Inner(I::A) => 0,", ""),
+        src.replace("I::B(_)) => 1", "I::B(b)) if b => 1"),
+        src.replace("O::Inner(I::A)", "O::Inner(O::Inner(_))"),
+    ] {
+        assert!(matches!(report(&wrong, code).status, Status::Unsupported(_)), "{wrong}");
+    }
+}
+
+#[test]
+fn sibling_patterns_must_cover_every_combination() {
+    let src = "#[repr(u8)] enum I { Empty, Data(u8) }
+        #[repr(u8)] enum O { Both(I,I), None }
+        #[no_mangle] pub fn f(v:&O)->u8 {
+            match v {
+                O::Both(I::Data(_), _) => 0,
+                O::Both(_, I::Data(_)) => 0,
+                O::None => 0,
+                O::Both(I::Empty, I::Empty) => 0,
+            }
+        }";
+    let code = &[0, 0x20, 0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    let missing = src.replace("O::Both(I::Empty, I::Empty) => 0,", "");
+    assert!(matches!(report(&missing, code).status, Status::Unsupported(_)));
 }

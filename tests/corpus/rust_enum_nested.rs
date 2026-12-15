@@ -136,3 +136,65 @@ pub enum Two {
 pub fn two_arguments(a: u8, b: u8) -> Two {
     Two::Values(Tiny::Selected(Choice::Raw(a)), Tiny::Bytes([b, 29]))
 }
+
+#[unsafe(no_mangle)]
+pub fn select_direct(v: Tiny) -> u8 {
+    match v {
+        Tiny::Selected(Choice::Flag(b)) if b => 11,
+        Tiny::Gone => 12,
+        Tiny::Selected(Choice::Raw(n)) => n ^ 31,
+        Tiny::Selected(Choice::Empty) => 13,
+        Tiny::Bytes(bytes) => bytes[0],
+        Tiny::Selected(Choice::Flag(_)) => 14,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn direct_update(v: &mut Outer, x: u8) -> u8 {
+    if let Outer::Value(Wide::Small(n)) = v {
+        *n ^= x;
+        *n
+    } else {
+        42
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn explicit_update(v: &mut Outer) {
+    match *v {
+        Outer::Value(Wide::Data(ref mut word)) => { *word ^= 17; }
+        _ => {}
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn named_direct(v: &Third) -> u32 {
+    match v {
+        Third::Item { note, value: Outer::Value(Wide::Data(n)) } => *n ^ *note as u32,
+        Third::Item { value: Outer::Other(code), .. } => *code as u32,
+        _ => 33,
+    }
+}
+
+#[repr(u8)]
+pub enum Bit {
+    Off,
+    Number(u8),
+}
+
+#[repr(u8)]
+pub enum Duo {
+    Values { a: Bit, b: Bit },
+    Empty,
+}
+
+#[unsafe(no_mangle)]
+pub fn siblings(v: &Duo) -> u8 {
+    match v {
+        Duo::Values { b: Bit::Number(y), a: Bit::Number(x) } => *x ^ *y,
+        Duo::Values { a: Bit::Number(n), .. } => *n ^ 12,
+        Duo::Values { b: Bit::Number(n), .. } => *n ^ 3,
+        Duo::Values { a: Bit::Off, b: Bit::Off } => 2,
+        Duo::Empty => 1,
+    }
+}

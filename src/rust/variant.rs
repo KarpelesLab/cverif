@@ -3,7 +3,7 @@
 
 use super::{block_expr::sequence, expr::expr, *};
 use crate::term::{T, Terms};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// The tag is the only common field of the logical record. Keep all
 /// alternatives in declaration order. Each contains scalar fields and
@@ -435,6 +435,55 @@ struct Binding<'a> {
     explicit: bool,
 }
 
+#[derive(Clone, Copy)]
+struct NestedTag {
+    offset: u32,
+    ty: TypeId,
+    tag: u64,
+}
+
+#[derive(Default)]
+struct Pattern<'a> {
+    tags: Vec<NestedTag>,
+    bindings: Vec<Binding<'a>>,
+}
+
+/// All rows have matched the same outer variant. Partition the remaining
+/// unguarded patterns by their first nested discriminant. A binding or
+/// wildcard for that field covers every value at that position. Testing
+/// one field at a time handles sibling enums without generating all
+/// combinations of values that the source never distinguishes.
+fn covers_nested(p: &Program, rows: &[&[NestedTag]], budget: &mut usize) -> bool {
+    if rows.is_empty() || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if rows.iter().any(|row| row.is_empty()) {
+        return true;
+    }
+    // A parent tag is always at a lower offset than its children.
+    let key = |t: &NestedTag| (t.offset, t.ty);
+    let first = rows.iter().map(|row| key(&row[0])).min().unwrap();
+    let mut groups = BTreeMap::new();
+    let mut any = Vec::new();
+    for &row in rows {
+        if key(&row[0]) == first {
+            groups.entry(row[0].tag).or_insert_with(Vec::new).push(&row[1..]);
+        } else {
+            any.push(row);
+        }
+    }
+    if groups.len() < p.rust_enums[&first.1].len() {
+        // A missing alternative must be covered entirely by wildcards.
+        // Those same rows will also cover every explicit alternative.
+        return covers_nested(p, &any, budget);
+    }
+    groups.values_mut().all(|branch| {
+        branch.extend_from_slice(&any);
+        covers_nested(p, branch, budget)
+    })
+}
+
 struct Arm {
     test: Expr,
     init: Option<Expr>,
@@ -612,10 +661,25 @@ impl<'a> Parser<'_, 'a> {
         Some((self.names.types.variants.get(&path)?.clone(), deref))
     }
 
-    fn variant_bindings(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Vec<Binding<'a>>> {
-        let mut bindings = Vec::new();
+    fn variant_pattern(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+        let mut pattern = Pattern::default();
+        self.pattern_fields(variant, src, 0, &mut pattern, 0)?;
+        Ok(pattern)
+    }
+
+    fn pattern_fields(
+        &self,
+        variant: &Variant,
+        src: &mut Cursor<'a>,
+        base: u32,
+        pattern: &mut Pattern<'a>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 64 {
+            return Err("Rust enum pattern nesting limit".into());
+        }
         if variant.style.is_empty() {
-            return Ok(bindings);
+            return Ok(());
         }
         let mut fields = src.group(variant.style)?;
         let mut seen = HashSet::new();
@@ -623,7 +687,7 @@ impl<'a> Parser<'_, 'a> {
             if fields.eat("..") {
                 fields.eat(",");
                 fields.done()?;
-                return Ok(bindings);
+                return Ok(());
             }
             let field = if variant.style == "(" {
                 variant.fields.get(seen.len())
@@ -641,21 +705,42 @@ impl<'a> Parser<'_, 'a> {
             if !seen.insert(field.offset) {
                 return Err("duplicate Rust variant pattern field".into());
             }
-            let explicit = fields.eat("ref");
-            let mutable = fields.eat("mut");
-            let name = fields.binding_name()?;
-            if name != "_" {
-                if self.names.may_be_pattern(self.module, name)
-                    || matches!(macros::spelling(name), "true" | "false" | "None")
-                {
-                    return Err("expected a simple Rust variant binding".into());
+            let mut field = field.clone();
+            field.offset += base;
+            let mut nested = fields;
+            if self.prog.rust_data_enums.contains_key(&field.ty)
+                && let Some((inner, deref)) = self.variant_path(&mut nested)
+            {
+                if deref || inner.ty != field.ty {
+                    return Err("Rust nested variant pattern type mismatch".into());
                 }
-                bindings.push(Binding {
-                    name,
-                    field: field.clone(),
-                    mutable,
-                    explicit,
+                pattern.tags.push(NestedTag {
+                    offset: field.offset,
+                    ty: inner.tag_ty,
+                    tag: inner.tag,
                 });
+                self.pattern_fields(&inner, &mut nested, field.offset, pattern, depth + 1)?;
+                fields = nested;
+            } else {
+                let explicit = fields.eat("ref");
+                let mutable = fields.eat("mut");
+                let name = fields.binding_name()?;
+                if name != "_" {
+                    if self.names.may_be_pattern(self.module, name)
+                        || matches!(macros::spelling(name), "true" | "false" | "None")
+                    {
+                        return Err("expected a simple Rust variant binding".into());
+                    }
+                    pattern.bindings.push(Binding {
+                        name,
+                        field,
+                        mutable,
+                        explicit,
+                    });
+                }
+            }
+            if pattern.tags.len() + pattern.bindings.len() > 96 {
+                return Err("Rust variant binding limit".into());
             }
             if !fields.eat(",") {
                 fields.done()?;
@@ -664,7 +749,7 @@ impl<'a> Parser<'_, 'a> {
         if seen.len() != variant.fields.len() {
             return Err("incomplete Rust variant pattern".into());
         }
-        Ok(bindings)
+        Ok(())
     }
 
     // Save the address of a place exactly once. An explicit ref mut
@@ -683,7 +768,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.save("<match>", value))
     }
 
-    fn variant_test(&mut self, read: &Expr, variant: &Variant, deref: bool, bindings: Vec<Binding<'_>>) -> Result<Arm> {
+    fn variant_test(&mut self, read: &Expr, variant: &Variant, deref: bool, pattern: Pattern<'_>) -> Result<Arm> {
         let loc = read.loc;
         let borrowed = memory::is_ref(self.prog, read.ty);
         let place = if borrowed && self.prog.pointee(read.ty) == Some(variant.ty) {
@@ -700,7 +785,7 @@ impl<'a> Parser<'_, 'a> {
         self.core_paths |= variant.core_paths;
         let mut scope = vec![];
         let mut saves = vec![];
-        for binding in bindings {
+        for binding in pattern.bindings {
             let f = binding.field;
             let mut value = member(&place, f.ty, f.offset);
             let implicit = borrowed && !deref;
@@ -715,7 +800,15 @@ impl<'a> Parser<'_, 'a> {
             let (assign, _) = self.save(binding.name, value);
             saves.push(assign);
         }
-        let test = variant.test(member(&place, variant.tag_ty, 0));
+        let mut test = variant.test(member(&place, variant.tag_ty, 0));
+        // A nested tag is a typed load. Visit it only if its parent
+        // matched, then initialize bindings after every tag succeeds.
+        for nested in pattern.tags {
+            let tag = member(&place, nested.ty, nested.offset);
+            let expected = expr(loc, nested.ty, EK::Const(nested.tag));
+            let check = Self::boolean(loc, EK::Bin(BinOp::Eq, Box::new(tag), Box::new(expected)));
+            test = self.binary("&&", test, check)?;
+        }
         Ok(Arm {
             test,
             init: saves.into_iter().reduce(sequence),
@@ -730,11 +823,11 @@ impl<'a> Parser<'_, 'a> {
         deref: bool,
         depth: usize,
     ) -> Result<(Expr, Vec<u32>)> {
-        let bindings = self.variant_bindings(variant, src)?;
+        let pattern = self.variant_pattern(variant, src)?;
         src.expect("=")?;
         let value = self.parse_expr(src, 1, depth + 1)?;
         let (save, read) = self.variant_scrutinee(value)?;
-        let Arm { mut test, init, scope } = self.variant_test(&read, variant, deref, bindings)?;
+        let Arm { mut test, init, scope } = self.variant_test(&read, variant, deref, pattern)?;
         if let Some(init) = init {
             let yes = expr(read.loc, BOOL, EK::Const(1));
             test = self.binary("&&", test, sequence(init, yes))?;
@@ -752,7 +845,7 @@ impl<'a> Parser<'_, 'a> {
         let loc = value.loc;
         let (save, read) = self.variant_scrutinee(value)?;
         let mut binding_count = 0;
-        let mut covered = HashSet::new();
+        let mut covered = BTreeMap::<u64, Vec<Vec<NestedTag>>>::new();
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
@@ -761,18 +854,20 @@ impl<'a> Parser<'_, 'a> {
             arms.skip_lints()?;
             let start = self.scope.len();
             let mut tag = None;
+            let mut nested = Vec::new();
             let mut init = None;
             let mut test = if arms.eat("_") {
                 expr(loc, BOOL, EK::Const(1))
             } else {
                 let (variant, deref) = self.variant_path(&mut arms).ok_or("unknown Rust variant")?;
                 tag = Some(variant.tag);
-                let bindings = self.variant_bindings(&variant, &mut arms)?;
-                binding_count += bindings.len();
+                let pattern = self.variant_pattern(&variant, &mut arms)?;
+                binding_count += pattern.bindings.len() + pattern.tags.len();
+                nested = pattern.tags.clone();
                 if binding_count > 96 {
                     return Err("Rust variant binding limit".into());
                 }
-                let arm = self.variant_test(&read, &variant, deref, bindings)?;
+                let arm = self.variant_test(&read, &variant, deref, pattern)?;
                 self.scope.extend(arm.scope);
                 init = arm.init;
                 arm.test
@@ -787,8 +882,9 @@ impl<'a> Parser<'_, 'a> {
                     guard = sequence(init, guard);
                 }
                 test = self.binary("&&", test, guard)?;
-            } else {
-                covered.extend(tag);
+            } else if let Some(tag) = tag {
+                nested.sort_unstable_by_key(|t| (t.offset, t.ty));
+                covered.entry(tag).or_default().push(nested);
             }
             arms.expect("=>")?;
             let block = arms.peek() == "{";
@@ -800,7 +896,16 @@ impl<'a> Parser<'_, 'a> {
             if !arms.eat(",") && !block {
                 arms.done()?;
             }
-            if !guarded && (tag.is_none() || covered.len() == count) {
+            let mut budget = 4096;
+            if !guarded
+                && (tag.is_none()
+                    || arms.t.is_empty()
+                        && covered.len() == count
+                        && covered.values().all(|rows| {
+                            let rows: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+                            covers_nested(self.prog, &rows, &mut budget)
+                        }))
+            {
                 arms.done()?;
                 break body;
             }

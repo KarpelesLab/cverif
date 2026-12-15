@@ -1178,11 +1178,15 @@ requirements.
   scalars, nonempty fixed arrays of scalars, or nested `repr(C)` and
   `repr(transparent)` structs made of these types. Packed fields and
   struct alignments up to eight bytes are supported. A variant field
-  can itself be a data enum with a known representation. For example,
-  when matching `Outer::Item(inner)`, a second match on `inner` can
-  inspect its tag and fields. The verifier checks each inner value
-  only when all enclosing variants are active. Pointer fields, nested
-  destructors and structs with unspecified layouts remain unsupported.
+  can itself be a data enum with a known representation. A `match` or
+  `if let` can bind the inner enum or inspect it directly with a pattern
+  such as `Outer::Item(Inner::Value(n))`. This works for tuple and named
+  fields, including borrowed values. A `match` must cover every combination
+  of variants in sibling fields, either explicitly or with wildcards.
+  Arms with guards do not count toward coverage. The verifier checks
+  each inner value only when all enclosing variants are active.
+  Pointer fields, nested destructors and structs with unspecified
+  layouts remain unsupported.
   Expansion is limited to 16,384 fields, array elements and nested
   alternatives, with up to 96 alternatives along a nesting path.
 - With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
