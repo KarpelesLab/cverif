@@ -3054,3 +3054,80 @@ fn rust_local_memcpy_wrapper_requires_its_body() {
         assert_ne!(f.status, Status::Proved, "{f:?}");
     }
 }
+
+/// Let rustc link its own compiler_builtins. The unaligned case of the
+/// thumbv7em runtime shifts neighboring words and copies four words per
+/// loop. A wrong shift in the body must invalidate the caller even
+/// with the original ABI wrapper still in place.
+#[test]
+fn thumb_linked_compiler_builtins_copy() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping runtime copy test, install the {target} target");
+        return;
+    }
+    let file = "rust_runtime_copy.rs";
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
+    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_runtime_copy.elf");
+    let output = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=bin",
+            "--target",
+            target,
+            "-O",
+            "-Cpanic=abort",
+            "-Clink-arg=--entry=copy",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let src = std::fs::read_to_string(source).unwrap();
+    let prog = cverif::rust::parse_text(file, &src).unwrap();
+    let mut image = Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
+    let mut opts = Options::default();
+    opts.only.push("copy".into());
+    opts.rust_panic_abort = true;
+    opts.work_limit = 30_000;
+    opts.time_limit = std::time::Duration::from_secs(3600);
+    let report = verify(&prog, &image, &opts);
+    let helper = "__aeabi_memcpy";
+    for name in ["copy", helper] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        if name == "copy" {
+            assert!(f.modulo.iter().any(|(n, s)| n == helper && s == "PROVED"));
+        }
+    }
+    let body = image
+        .symbols
+        .iter()
+        .find(|s| s.name.contains("compiler_builtins") && s.name.ends_with("3mem6memcpy"))
+        .or_else(|| image.func(helper))
+        .unwrap();
+    let (entry, size) = (body.addr, body.size as usize);
+    let seg = image
+        .segments
+        .iter_mut()
+        .find(|s| entry >= s.addr && ((entry - s.addr) as usize) < s.data.len())
+        .unwrap();
+    let at = (entry - seg.addr) as usize;
+    // In rustc 1.100 change and.w r8, r0, #24 to #16. For other
+    // implementations without that instruction, return before copying.
+    let code = &mut seg.data[at..at + size];
+    if let Some(i) = code.windows(4).step_by(2).position(|w| w == [0x00, 0xf0, 0x18, 0x08]) {
+        code[2 * i + 2] = 16;
+    } else {
+        code[..2].copy_from_slice(&[0x70, 0x47]); // bx lr
+    }
+    let broken = verify(&prog, &image, &opts);
+    let caller = broken.funcs.iter().find(|f| f.name == "copy").unwrap();
+    assert_ne!(caller.status, Status::Proved, "{caller:?}");
+}

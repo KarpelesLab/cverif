@@ -161,8 +161,9 @@
 //!   the floating-point registers;
 //! * world memory is `M0` with one range overlaid by what the contract puts there (the copy
 //!   of the source, the fill byte): `[d, hi(k))` growing upwards, or `[lo(k), d + n)` growing
-//!   downwards, the moving end a register's value plus a constant (where the iteration's
-//!   stores end, relative to it); a loop that stores nothing leaves memory as at the base;
+//!   downwards. The moving end is a register's value plus a fixed offset, which can include
+//!   an alignment displacement shared by the iteration's stores. A loop that stores nothing
+//!   leaves memory as at the base.
 //!   for `strncpy`, `[d, hi(k))` with the source's bytes, or (a second invariant tried) the
 //!   source's bytes on `[d, d + Z)` and zeros on `[d + Z, hi(k))`, the padding;
 //! * facts guessed from the registers (a counter does not pass zero, a pointer does not pass
@@ -1019,6 +1020,15 @@ struct Overlay {
     /// For `strncpy`: the range is past the end of what is copied (the padding, `[d, d + Z)`
     /// copied and `[d + Z, hi)` zero), else within it (`[d, hi)` copied).  See `overlay_mem`.
     pad: bool,
+}
+
+/// Variants to try at one loop head. Each must discharge the same
+/// obligations for every arrival, iteration, and exit.
+#[derive(Clone, Copy)]
+enum Invariant {
+    General,
+    UnrolledCopy,
+    Padding,
 }
 
 /// A fact of an invariant, guessed and kept while inductive.
@@ -2289,7 +2299,7 @@ impl<'a> Q<'a> {
         let mut group = Vec::new();
         let mut i = 0;
         while i < bases.len() {
-            if bases[i].head == first {
+            if bases[i].head == first && group.first().is_none_or(|b: &Base| Self::compatible(b, &bases[i])) {
                 group.push(bases.remove(i));
             } else {
                 i += 1;
@@ -2298,24 +2308,38 @@ impl<'a> Q<'a> {
         if group.len() == 1 {
             return group.pop().expect("a base");
         }
-        match self.merge(&group) {
-            Some((mut g, maps)) => {
-                g.arrivals = group.into_iter().zip(maps).collect();
-                g
-            }
-            None => {
-                if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
-                    eprintln!("qualify: {} arrivals at {first:#x} not merged", group.len());
-                }
-                let mut group = group;
-                for b in group.iter_mut() {
-                    b.alone = true;
-                }
-                let b = group.remove(0);
-                bases.extend(group);
-                b
-            }
-        }
+        let (mut g, maps) = self.merge(&group);
+        g.arrivals = group.into_iter().zip(maps).collect();
+        g
+    }
+
+    /// Each merged base needs one frame and one set of facts about the
+    /// entry memory. Group compatible arrivals even when others at the
+    /// same head have different spills. An unaligned copy builds a partial
+    /// word on its stack in three ways, each with several arrival paths.
+    fn compatible(b1: &Base, b: &Base) -> bool {
+        let same_mem = |a: &Mem, b: &Mem| {
+            let same_writes = |x: &[Write], y: &[Write]| {
+                x.len() == y.len()
+                    && x.iter().zip(y).all(|(p, q)| {
+                        (p.addr, p.size, p.val, p.guard, p.havoc, p.float)
+                            == (q.addr, q.size, q.val, q.guard, q.havoc, q.float)
+                    })
+            };
+            a.epoch == b.epoch
+                && a.exposed.is_empty()
+                && b.exposed.is_empty()
+                && a.fill.is_none()
+                && b.fill.is_none()
+                && a.private_stores == b.private_stores
+                && a.private.len() == b.private.len()
+                && (a.private.iter()).all(|(k, v)| b.private.get(k).is_some_and(|w| same_writes(v, w)))
+        };
+        b.regs[13] == b1.regs[13]
+            && b.fregs == b1.fregs
+            && same_mem(&b.mem, &b1.mem)
+            && b.foralls.len() == b1.foralls.len()
+            && (b.foralls.iter().zip(&b1.foralls)).all(|(x, y)| (x.var, x.body) == (y.var, y.body))
     }
 
     /// One base that every arrival of `group` (at the same cut point) is an instance of:
@@ -2334,35 +2358,8 @@ impl<'a> Q<'a> {
     /// ones and its own disjunct); and the step is proved for every value of the parameters
     /// (they are unknowns) the base's path condition allows.  So every arrival is in the
     /// invariant's state, as for a base of its own (see `induct`).
-    fn merge(&mut self, group: &[Base]) -> Option<(Base, Vec<HashMap<T, T>>)> {
+    fn merge(&mut self, group: &[Base]) -> (Base, Vec<HashMap<T, T>>) {
         let b1 = &group[0];
-        let same_mem = |a: &Mem, b: &Mem| {
-            let same_writes = |x: &[Write], y: &[Write]| {
-                x.len() == y.len()
-                    && x.iter().zip(y).all(|(p, q)| {
-                        (p.addr, p.size, p.val, p.guard, p.havoc, p.float)
-                            == (q.addr, q.size, q.val, q.guard, q.havoc, q.float)
-                    })
-            };
-            a.epoch == b.epoch
-                && a.exposed.is_empty()
-                && b.exposed.is_empty()
-                && a.fill.is_none()
-                && b.fill.is_none()
-                && a.private_stores == b.private_stores
-                && a.private.len() == b.private.len()
-                && (a.private.iter()).all(|(k, v)| b.private.get(k).is_some_and(|w| same_writes(v, w)))
-        };
-        for b in &group[1..] {
-            if b.regs[13] != b1.regs[13]
-                || b.fregs != b1.fregs
-                || !same_mem(&b.mem, &b1.mem)
-                || b.foralls.len() != b1.foralls.len()
-                || (b.foralls.iter().zip(&b1.foralls)).any(|(x, y)| (x.var, x.body) != (y.var, y.body))
-            {
-                return None;
-            }
-        }
         let mut regs = b1.regs;
         // (Per group of registers: the parameter and its value for each arrival.)
         let mut params: Vec<(T, Vec<T>)> = Vec::new();
@@ -2456,7 +2453,7 @@ impl<'a> Q<'a> {
             peeled: group.iter().any(|b| b.peeled),
             concrete: 0,
         };
-        Some((g, maps))
+        (g, maps)
     }
 
     /// The obligations of a path's end that is not an arrival at its own instance's cut
@@ -3201,19 +3198,24 @@ impl<'a> Q<'a> {
             return Ok(());
         }
         let mut last = String::from("no invariant found");
-        // (For `strncpy`, each range as a part of what is copied, and as one that reaches
-        // into the padding: two invariants, each proved or not as any.)
-        let pads: &[bool] = match self.contract {
-            Contract::Strncpy => &[false, true],
-            _ => &[false],
-        };
         for ov in self.overlays(&b, &second) {
-            for &pad in pads {
-                if pad && ov.is_none() {
-                    continue;
+            // For an unrolled copy with several alignments try a small
+            // set of facts first. Keep the general invariant available:
+            // e.g. newlib uses an end pointer to stop after full blocks.
+            let variants: &[Invariant] = match self.contract {
+                Contract::Strncpy if ov.is_some() => &[Invariant::General, Invariant::Padding],
+                Contract::Copy { overlap: false, .. }
+                    if !b.arrivals.is_empty()
+                        && ov.is_some_and(|(reg, _, up)| up && deltas[reg].is_some_and(|n| n >= 16))
+                        && second.mem.world[b.mem.world.len()..].iter().all(|w| w.size == 4) =>
+                {
+                    &[Invariant::UnrolledCopy, Invariant::General]
                 }
+                _ => &[Invariant::General],
+            };
+            for &variant in variants {
                 let before = bases.len();
-                match self.induct(&b, &second, ov, pad, bases) {
+                match self.induct(&b, &second, ov, variant, bases) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         bases.truncate(before);
@@ -3391,7 +3393,23 @@ impl<'a> Q<'a> {
                     self.ctx.tm.konst(32, c as u64)
                 }
                 None if ends.len() == 1 => ends[0],
-                None => continue,
+                None => {
+                    // A single alignment displacement can be shared by
+                    // each store of an unrolled loop. Only their relative
+                    // positions need to be constant to find the endpoint.
+                    let origin = ends[0];
+                    let offsets: Option<Vec<_>> = ends
+                        .iter()
+                        .map(|&t| self.ctx.tm.const_diff(t, origin).map(|n| n as u32 as i32))
+                        .collect();
+                    let Some(offsets) = offsets else { continue };
+                    let n = if up { offsets.iter().max() } else { offsets.iter().min() };
+                    let off = self.ctx.tm.add_const(origin, *n.expect("a store") as u64);
+                    if self.ctx.tm.ubound(off, 0) >= bytes {
+                        continue;
+                    }
+                    off
+                }
             };
             // (For `strncpy`, the range from `d` up only: see `overlay_mem`.)
             if up || self.contract != Contract::Strncpy {
@@ -3497,9 +3515,11 @@ impl<'a> Q<'a> {
         b: &Base,
         second: &End,
         ov: Option<(usize, T, bool)>,
-        pad: bool,
+        variant: Invariant,
         bases: &mut Vec<Base>,
     ) -> Result<(), String> {
+        let pad = matches!(variant, Invariant::Padding);
+        let unrolled_copy = matches!(variant, Invariant::UnrolledCopy);
         let r0 = self.regs0;
         let deltas = self.deltas(b, second);
         if deltas[13] != Some(0) {
@@ -3600,6 +3620,13 @@ impl<'a> Q<'a> {
                 let most = self.k32(0xffff_ffff / m);
                 facts.push(Fact::Plain(self.ctx.tm.ule(k, most)));
             }
+            // For an unrolled word copy the overlaid range directly
+            // measures progress. Use its remaining length below instead
+            // of comparing every pointer with all the saved shift counts
+            // and partially assembled words.
+            if unrolled_copy {
+                continue;
+            }
             // (Not the registers the routine has not touched, whose values have nothing to do
             // with its arguments: each candidate costs questions.)
             let mut ends: Vec<T> = (0..15)
@@ -3658,6 +3685,16 @@ impl<'a> Q<'a> {
             if let Contract::Copy { n, .. } | Contract::Fill { n, .. } = self.contract {
                 let size = self.ctx.tm.sub(o.hi, o.lo);
                 facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[n])));
+                if unrolled_copy {
+                    // The next word is copied normally. A shifted copy
+                    // also needs a second word for its look-ahead load.
+                    let left = self.ctx.tm.sub(r0[n], size);
+                    for bytes in [4, 8] {
+                        let need = self.k32(bytes);
+                        facts.push(Fact::Plain(self.ctx.tm.ule(need, left)));
+                    }
+                    facts.push(Fact::Plain(self.aligned(o.hi, 4)));
+                }
             }
             if let Some((z, _)) = self.upto {
                 // (And within what is copied, or past it: see `Overlay::pad`.)
@@ -3841,7 +3878,14 @@ impl<'a> Q<'a> {
                         }
                         None => continue,
                     };
-                    let w = self.read_at(&b.pc, &memk, at, size);
+                    // For non-overlapping blocks try the original source
+                    // bytes directly. This is still a candidate equality
+                    // checked at every arrival and after each iteration.
+                    let w = if unrolled_copy {
+                        self.ctx.tm.load(E0, at, size)
+                    } else {
+                        self.read_at(&b.pc, &memk, at, size)
+                    };
                     let w = self.ctx.tm.zext(w, 32);
                     facts.push(Fact::Plain(self.ctx.tm.eq(regs[i], w)));
                     for &(sh, right) in &shifts {

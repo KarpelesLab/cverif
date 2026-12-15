@@ -1977,6 +1977,12 @@ shifted right by 8, 16 or 24 bits ORed with the next one shifted left by the res
 is proved with the fact that the register holding the last word, shifted by the amount the
 loop keeps, is the source word where the moving pointer points shifted the same way (the
 bytes the next store uses are the source's, whatever the buffer left in the others).
+For the unrolled Thumb implementation that copies four words in an iteration,
+the verifier groups arrivals with identical stack contents. It tracks the common
+alignment offset of the four stores and proves how many bytes must remain at the
+loop head. A shifted copy needs enough input for the next word as well. The
+register and memory checks still cover each way out of the loop, including a
+partial last iteration.
 
 `strncpy` is proved against its contract where the comparison with the library's text does
 not settle it (newlib-nano's byte loop, the Trezor bootloader's): every byte of `[d, d + n)`
@@ -2084,8 +2090,10 @@ that jump to compiler_builtins' `_RNv...3mem6memcpy` and `...6memset`, and newli
 source names, as well as a call to where it goes; with no call of either name in the source
 at that point, a library function's name is taken (the `memset` a compiler calls for
 `T x[1] = {0}`). The library function is then verified under its name, its code followed
-through the wrapper. A linker's own stubs are local symbols and keep their target's name. A
-call to another function than the source's, through a wrapper or not, is still a
+through the wrapper. When rust-lld makes a copy wrapper local, a Rust caller
+can still use its contract if the called symbol has one address and the verifier
+proves the wrapper and the code it jumps to. A linker's own stubs keep their
+target's name. A call to another function than the source's, through a wrapper or not, is still a
 difference, and a wrapper that goes to a routine doing something else makes the library
 function under its name a `MISMATCH`.
 

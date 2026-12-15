@@ -902,6 +902,9 @@ requirements.
   For `fill`, each byte of the element must be identical, including all
   16 bytes of a `u128`. Other fills still need a short bounded length.
   The helper's code must pass its contract for the caller to be proved.
+  This includes the unrolled Thumb `compiler_builtins` copy through a linked
+  `__aeabi_memcpy` wrapper, even when rust-lld makes that wrapper local.
+  Use the final ELF for a weak helper that the linker can still replace.
   An unresolved helper stays unsupported.
   Array and iterator methods tolerate unrelated local traits with known
   method names, including simple local supertraits. An attribute like
