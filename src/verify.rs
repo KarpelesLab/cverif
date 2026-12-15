@@ -15246,10 +15246,27 @@ fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv) {
     }
 }
 
-/// Stack size of a verification thread.  Terms are built and walked recursively and a long
-/// path nests them deeply.  The whole test suite passes with 2 MB; this leaves a wide margin
-/// while keeping a full pool of workers small enough to run under an address-space limit.
+/// Terms are built and walked recursively. Reserve more stack for the CLI
+/// driver, which also parses the input, than for each worker in a full pool.
+const MAIN_STACK: usize = 64 << 20;
 const WORKER_STACK: usize = 32 << 20;
+
+fn verification_stack(minimum: usize, configured: Option<&str>) -> usize {
+    configured.and_then(|s| s.parse().ok()).unwrap_or(0).max(minimum)
+}
+
+fn verification_thread(name: String, minimum: usize) -> std::thread::Builder {
+    // An explicit stack size overrides the standard library's RUST_MIN_STACK.
+    let configured = std::env::var("RUST_MIN_STACK").ok();
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(verification_stack(minimum, configured.as_deref()))
+}
+
+/// Create the main verification thread builder used by the CLI.
+pub fn main_thread() -> std::thread::Builder {
+    verification_thread("cverif-main".into(), MAIN_STACK)
+}
 
 /// Process-wide limit on functions being verified at once, so that several `verify` calls
 /// running concurrently (as in the test suite) share the CPUs instead of each starting one
@@ -15299,9 +15316,8 @@ fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl 
     let results: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..jobs)
-            .map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(WORKER_STACK)
+            .map(|i| {
+                verification_thread(format!("cverif-worker-{}", i + 1), WORKER_STACK)
                     .spawn_scoped(s, || {
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
@@ -17216,6 +17232,20 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verification_thread_stacks_and_names() {
+        use super::{MAIN_STACK, WORKER_STACK, main_thread, run_jobs, verification_stack};
+        for minimum in [MAIN_STACK, WORKER_STACK] {
+            for value in [None, Some(""), Some("-1"), Some("8M"), Some("0"), Some("2097152")] {
+                assert_eq!(verification_stack(minimum, value), minimum);
+            }
+            assert_eq!(verification_stack(minimum, Some("134217728")), 128 << 20);
+        }
+        let current = || std::thread::current().name().unwrap().to_owned();
+        assert_eq!(main_thread().spawn(current).unwrap().join().unwrap(), "cverif-main");
+        assert_eq!(run_jobs(&[0], 1, |_| current()), ["cverif-worker-1"]);
+    }
+
     /// The program can supply a routine under a standard name. A
     /// fallback proof of its code must use the same deadline as the
     /// comparison against the reference implementation (#149).

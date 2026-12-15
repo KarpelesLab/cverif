@@ -1714,11 +1714,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Term construction and evaluation recurse deeply on long paths.
-    let worker = std::thread::Builder::new()
-        .stack_size(64 << 20)
+    let worker = cverif::verify::main_thread()
         .spawn(move || run(args))
-        .expect("spawn worker thread");
+        .expect("spawn main verification thread");
     match worker.join() {
         Ok(Ok(code)) => code,
         Ok(Err(e)) => {

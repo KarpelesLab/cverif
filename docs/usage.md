@@ -461,6 +461,14 @@ check gets one share, with one share reserved per batch of functions that can
 run in parallel. A clone whose preliminary check runs out of time gets another
 attempt in the main queue.
 
+A stack overflow on a deeply nested path may abort the process before
+it writes a report. The CLI reserves at least 64 MiB for `cverif-main`
+and 32 MiB for each `cverif-worker-N`. To increase either minimum, set
+`RUST_MIN_STACK` to a byte count. For example,
+`RUST_MIN_STACK=134217728 cverif -j 2 app.elf app.c` requests at least
+128 MiB per thread and limits the number of verification workers to two.
+Smaller values leave each larger default in place.
+
 Under `--timeout`, workers start linked runtime routines first, in order of
 increasing code size. These include helpers checked against a contract, such
 as 64-bit division. With `--only`, the early queue covers named routines
