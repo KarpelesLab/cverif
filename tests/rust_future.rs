@@ -104,3 +104,22 @@ fn unsupported_future_uses() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn pending_does_not_load_an_inactive_enum_field() {
+    let body = "use core::task::Poll;
+        #[repr(u8)] enum E { V = 3, W = 7 }
+        #[no_mangle] pub fn f(x:u32)->u32 {
+            let p = if x == 0 {Poll::Pending} else {Poll::Ready(E::V)};
+            if let Poll::Ready(e) = p { x } else { 4 }
+        }";
+    let matched = body.replace(
+        "if let Poll::Ready(e) = p { x } else { 4 }",
+        "match p { Poll::Ready(e) => x, Poll::Pending => 4 }",
+    );
+    for source in [body, &matched] {
+        let status = check(source);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+        assert_eq!(check(&source.replace(" 4 }", " 0 }")), Status::Proved);
+    }
+}

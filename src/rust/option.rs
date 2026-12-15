@@ -432,7 +432,22 @@ impl<'a> Parser<'_, 'a> {
                 });
                 return Ok((save, Some(id)));
             }
-            let (assign, _) = self.save(name, value);
+            let (mut assign, _) = self.save(name, value);
+            if matches!(pat, Pattern::Ready(..)) {
+                // Only Ready carries a valid value. Reading an inactive
+                // enum field can otherwise exclude the Pending path when
+                // the placeholder is not a valid discriminant.
+                let skip = expr(assign.loc, VOID, EK::Const(0));
+                assign = expr(
+                    assign.loc,
+                    VOID,
+                    EK::Cond(
+                        Box::new(flag.clone()),
+                        Box::new(expr::cast(assign, VOID)),
+                        Box::new(skip),
+                    ),
+                );
+            }
             return Ok((then(save, assign), Some(id)));
         }
         Ok((save, None))

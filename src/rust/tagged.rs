@@ -249,7 +249,7 @@ impl Parser<'_, '_> {
     /// Evaluate the operand once, and leave the surrounding function on
     /// its failure path. Closures have a different return destination.
     pub(super) fn propagate(&mut self, value: Expr) -> Result<Expr> {
-        if self.generics.is_none() {
+        if self.generics.is_none() || self.futures.polls.contains_key(&value.ty) {
             return Err("unsupported Rust ? return destination".into());
         }
         let ret = self.return_type();
