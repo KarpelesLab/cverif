@@ -1055,7 +1055,18 @@ requirements.
   of at least 32 bits. Integer to float conversions accept up to 16-bit
   integers for `f32` and 32-bit integers for `f64`. Widening `f32` to
   `f64` is also supported. A linked software conversion routine needs
-  its own proof. Pointer conversions remain unsupported.
+  its own proof.
+- A temporary `core::ptr::NonNull` can be created from a shared or
+  mutable reference with `NonNull::from`, `NonNull::from_ref`,
+  `NonNull::from_mut` or an explicit `Into::<NonNull<T>>::into`.
+  For numbers and fixed numeric arrays, the verifier handles direct
+  chains such as `NonNull::from(x).as_ptr()` and
+  `NonNull::from(x).cast::<u8>().addr().get()`. The conversion
+  preserves the address. It cannot extend the lifetime of the storage
+  or grant write access through a shared reference.
+  Storing a `NonNull` or passing it across a function boundary remains
+  unsupported. For a raw pointer directly from a reference use
+  `core::ptr::from_ref` or `core::ptr::from_mut`.
 - A concrete `impl From<Input> for LocalType` can supply the conversion
   for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
   is checked with its declared argument and return types. A conversion

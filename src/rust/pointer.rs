@@ -356,6 +356,73 @@ impl<'a> Parser<'_, 'a> {
         Ok(sequence([value], self.layout_value(loc, ty, align)?))
     }
 
+    /// Recognize the target of Into::<NonNull<T>>::into without
+    /// introducing a storable NonNull type or guessing its ABI.
+    pub(super) fn non_null_into(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
+        let mut scan = *c;
+        let Ok(path) = methods::qualified(&mut scan, &self.names, self.module) else {
+            return Ok(None);
+        };
+        if self.names.memory_item(&path) != Some("ptr::NonNull") {
+            return Ok(None);
+        }
+        self.core_paths = true;
+        scan.expect("<")?;
+        let elem = scan.ty(self.prog, &self.names, self.module)?;
+        scan.eat(",");
+        if !scan.eat(">>") {
+            scan.expect(">")?;
+            scan.eat(",");
+            scan.expect(">")?;
+        }
+        scan.expect("::")?;
+        scan.expect("into")?;
+        *c = scan;
+        self.non_null_reference(c, Some(elem), depth).map(Some)
+    }
+
+    /// Consume a temporary NonNull directly. Both shared and mutable
+    /// references supply the same address. Retain the original expression
+    /// and its effects, without creating a new borrow or extending one.
+    fn non_null_reference(&mut self, c: &mut Cursor<'a>, expected: Option<TypeId>, depth: usize) -> Result<Expr> {
+        let mut args = c.group("(")?;
+        let value = self.parse_expr(&mut args, 1, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        // A reference to a local type could have a user-defined From
+        // implementation. Only accept the primitive cases supplied by core.
+        if !memory::is_ref(self.prog, value.ty) {
+            return Err("expected a thin reference for NonNull".into());
+        }
+        let elem = self.prog.pointee(value.ty).unwrap();
+        if expected.is_some_and(|ty| ty != elem)
+            || !(integer(elem)
+                || matches!(elem, FLOAT | DOUBLE)
+                || wide::is_wide(self.prog, elem)
+                || memory::numeric_array(self.prog, elem))
+        {
+            return Err("unsupported NonNull reference conversion".into());
+        }
+        let mut ptr = cast(value, self.prog.ptr_to(elem));
+        c.expect(".")?;
+        if c.eat("cast") {
+            c.expect("::")?;
+            let ty = c
+                .type_argument(self.prog, &self.names, self.module, false)?
+                .ok_or("expected a NonNull cast target")?;
+            c.group("(")?.done()?;
+            ptr = self.cast_pointee(ptr, ty)?;
+            c.expect(".")?;
+        }
+        let method = c.next()?;
+        c.group("(")?.done()?;
+        match method {
+            "as_ptr" => Ok(ptr),
+            "addr" => Ok(cast(ptr, nonzero::path("num::NonZeroUsize").unwrap())),
+            _ => Err("expected as_ptr or addr on a temporary NonNull".into()),
+        }
+    }
+
     /// The ordinary resolver has already followed imports and checked for
     /// source definitions. Keep the standard-library assumption explicit.
     pub(super) fn core_memory_call(&mut self, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -366,6 +433,20 @@ impl<'a> Parser<'_, 'a> {
         let layout = matches!(path, "mem::size_of" | "mem::align_of");
         let of_value = matches!(path, "mem::size_of_val" | "mem::align_of_val");
         let expected = c.type_argument(self.prog, &self.names, self.module, of_value)?;
+        let non_null = if path == "ptr::NonNull" {
+            c.expect("::")?;
+            Some(c.next()?)
+        } else {
+            path.strip_prefix("ptr::NonNull::")
+        };
+        if let Some(method) = non_null {
+            match method {
+                "from" => self.check_memory_method("from")?,
+                "from_ref" | "from_mut" => {}
+                _ => return Err("unsupported NonNull constructor".into()),
+            }
+            return self.non_null_reference(c, expected, depth);
+        }
         let mut args = c.group("(")?;
         if layout {
             args.done()?;

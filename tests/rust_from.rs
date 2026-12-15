@@ -171,3 +171,65 @@ fn conflicting_conversions_are_not_selected_by_representation() {
         assert!(matches!(output, Status::Mismatch(_)), "{body} {output:?}");
     }
 }
+
+#[test]
+fn rustc_non_null_reference_conversions() {
+    let changed = include_str!("corpus/rust_non_null.rs")
+        .replacen(
+            "NonNull::from(x).as_ptr()",
+            "NonNull::from(x).as_ptr().wrapping_add(1)",
+            1,
+        )
+        .replace("v ^ 42", "v ^ 43")
+        .replace("addr().get()", "addr().get() ^ 8")
+        .replace("wrapping_add(2)", "wrapping_add(3)")
+        .replace("into(x).as_ptr()", "into(x).as_ptr().wrapping_sub(1)")
+        .replace("into(&x[3])", "into(&x[0])")
+        .replace("(*x).wrapping_add(1)", "(*x).wrapping_add(2)")
+        .replace("rotate_right(7)", "rotate_right(8)");
+    let p = parse_text("rust_non_null.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_non_null", 8, |image| {
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 8);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn non_null_requires_core_reference_and_immediate_use() {
+    let src = "use std::ptr::NonNull as P; #[no_mangle] fn f(x:&u32)->*mut u32 { BODY }";
+    let ret = &[0x70, 0x47];
+    for valid in [
+        "P::from(x).as_ptr()",
+        "P::<u32>::from(x).as_ptr()",
+        "Into::<P<u32>>::into(x).as_ptr()",
+        "Into::<P<u32>,>::into(x).as_ptr()",
+    ] {
+        assert_eq!(status(&src.replace("BODY", valid), ret), Status::Proved, "{valid}");
+    }
+    for invalid in [
+        "let saved=P::from(x); saved.as_ptr()",
+        "P::from(x as *const u32).as_ptr()",
+        "P::from(x).as_ref() as *const u32 as *mut u32",
+        "P::<u16>::from(x).cast::<u32>().as_ptr()",
+        "Into::<P<i32>>::into(x).cast::<u32>().as_ptr()",
+        "P::new(x as *const u32 as *mut u32).unwrap().as_ptr()",
+        "P::from(x).as_ptr(x)",
+        "P::from(&12u32).as_ptr()",
+        "Into::<*mut u32>::into(x)",
+    ] {
+        let result = status(&src.replace("BODY", invalid), ret);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid}: {result:?}");
+    }
+    for prefix in [
+        "mod std {}",
+        "trait Other { fn from(x:&u32)->Self; }",
+        "use other::Trait;",
+    ] {
+        let source = format!("{prefix} {}", src.replace("BODY", "P::from(x).as_ptr()"));
+        let result = status(&source, ret);
+        assert!(matches!(result, Status::Unsupported(_)), "{prefix}: {result:?}");
+    }
+}

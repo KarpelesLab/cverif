@@ -1309,6 +1309,11 @@ impl<'a> Parser<'_, 'a> {
                         let path = self.names.resolve(self.module, &name)?;
                         if let Some(method) = self.names.conversion_trait(self.module, &name, &path) {
                             c.expect("<")?;
+                            if method == "into"
+                                && let Some(value) = self.non_null_into(c, depth)?
+                            {
+                                return Ok(value);
+                            }
                             let param = if c.eat("_") {
                                 None
                             } else {

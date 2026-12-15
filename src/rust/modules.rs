@@ -546,6 +546,7 @@ impl Names {
                     | "ptr::swap"
                     | "ptr::swap_nonoverlapping"
                     | "ptr::replace"
+                    | "ptr::NonNull"
                     | "ptr::from_ref"
                     | "ptr::from_mut"
                     | "ptr::null"
