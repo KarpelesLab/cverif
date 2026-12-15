@@ -96,7 +96,7 @@ impl<'a> Parser<'_, 'a> {
         let fallback = if lazy {
             let default = self.callback(first_callback(&mut args)?, &mut setup)?;
             let errors = result
-                .map(|(_, err)| tagged::project(self.prog, value.clone(), err))
+                .map(|(_, err)| self.project_result(value.clone(), err))
                 .into_iter()
                 .collect();
             self.invoke(default, errors, depth)?
@@ -112,7 +112,7 @@ impl<'a> Parser<'_, 'a> {
         };
         let map = self.callback(args, &mut setup)?;
         let value = if let Some((ok, _)) = result {
-            tagged::project(self.prog, value, ok)
+            self.project_result(value, ok)
         } else {
             value
         };
@@ -151,8 +151,8 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         let (ok, err) = self.prog.rust_results[&x.ty];
         let (save, value, failed) = self.unpack(x)?;
-        let error = tagged::project(self.prog, value.clone(), err);
-        let value = tagged::project(self.prog, value, ok);
+        let error = self.project_result(value.clone(), err);
+        let value = self.project_result(value, ok);
         let on_error = matches!(name, "unwrap_or_else" | "is_err_and" | "map_err" | "or_else");
         let input = if on_error { error.clone() } else { value.clone() };
         let out = self.invoke(call, vec![input], depth)?;

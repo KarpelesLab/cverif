@@ -234,17 +234,20 @@ impl<'a> Parser<'_, 'a> {
         };
         if let Some(layout) = self.prog.rust_data_enums.get(&local.ty) {
             let flag = expr::cast(read(layout.tag_ty, 0), BOOL);
-            // Read only the active field. Cast to the common slot before
-            // the conditional and back to the selected payload at use.
-            let arm = |k: usize| match layout.variants[k].1.first() {
-                Some(field) => expr::cast(read(field.ty, field.offset), inner),
-                None => expr(loc, inner, EK::Const(0)),
-            };
-            let value = expr(
-                loc,
-                inner,
-                EK::Cond(Box::new(flag.clone()), Box::new(arm(1)), Box::new(arm(0))),
-            );
+            // Keep each load in its own branch. For mixed types the
+            // common slot holds the raw bits of the active field.
+            let field = |k: usize| layout.variants[k].1.first().map(|f| read(f.ty, f.offset));
+            let arms = [field(0), field(1)];
+            let [a, b] = arms.map(|v| {
+                let Some(mut v) = v else {
+                    return expr(loc, inner, EK::Const(0));
+                };
+                if self.prog.is_float(v.ty) && v.ty != inner {
+                    v = self.builtin("__builtin_rust.to_bits".into(), expr::float_bits(v.ty), vec![v]);
+                }
+                expr::cast(v, inner)
+            });
+            let value = expr(loc, inner, EK::Cond(Box::new(flag.clone()), Box::new(b), Box::new(a)));
             let flag = if poll {
                 Self::boolean(loc, EK::LogNot(Box::new(flag)))
             } else {
@@ -529,8 +532,8 @@ impl<'a> Parser<'_, 'a> {
             (Pattern::Ready(n, copy), None) => (*n, *copy, value),
             (Pattern::Pending, None) => return Ok((save, None)),
             (Pattern::Some(n, copy), None) => (*n, *copy, value),
-            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, tagged::project(self.prog, value, ok)),
-            (Pattern::Err(n), Some(&(_, err))) => (*n, false, tagged::project(self.prog, value, err)),
+            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, self.project_result(value, ok)),
+            (Pattern::Err(n), Some(&(_, err))) => (*n, false, self.project_result(value, err)),
             (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
             _ => return Err("pattern and scrutinee types differ".into()),
         };

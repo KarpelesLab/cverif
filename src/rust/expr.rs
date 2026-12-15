@@ -39,7 +39,7 @@ fn float(ty: TypeId) -> bool {
     matches!(ty, FLOAT | DOUBLE | INFER_FLOAT)
 }
 
-fn float_bits(ty: TypeId) -> TypeId {
+pub(super) fn float_bits(ty: TypeId) -> TypeId {
     if ty == FLOAT { UINT } else { ULLONG }
 }
 

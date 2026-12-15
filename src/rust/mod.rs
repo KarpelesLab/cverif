@@ -1268,11 +1268,13 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
     let mut nonzero_option = false;
     let mut enum_abi = false;
     let mut enum_core_paths = false;
+    let mut enum_float_abi = false;
     let mut char_values = false;
     for &t in ty.params.iter().chain([&ty.ret]) {
         if let Some(layout) = prog.rust_data_enums.get(&t) {
             enum_abi = true;
             enum_core_paths |= layout.core_paths;
+            enum_float_abi |= !c_abi && layout.pair.as_ref().is_some_and(|pair| prog.is_float(pair[1].ty));
             let mut pending = vec![layout];
             while let Some(layout) = pending.pop() {
                 for f in layout.variants.iter().flat_map(|(_, fields)| fields) {
@@ -1351,6 +1353,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             float_minmax: false,
             float_signum: false,
             float_abi: float_pair_abi
+                || enum_float_abi
                 || !c_abi && ty.params.iter().chain([&ty.ret]).map(scalar).any(|t| prog.is_float(t)),
             enum_values: enum_abi,
             native_enum_abi: enum_abi && !c_abi,

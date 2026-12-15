@@ -79,7 +79,7 @@ impl<'a> Parser<'_, 'a> {
             stmt(SK::If(failed, Box::new(stmt(SK::Break)), None)),
         ];
         if acc.ty != VOID {
-            body.push(stmt(SK::Expr(assign(&acc, tagged::project(self.prog, slot, acc.ty)))));
+            body.push(stmt(SK::Expr(assign(&acc, self.project_result(slot, acc.ty)))));
         }
         Ok((SK::Block(body), outcome))
     }

@@ -174,11 +174,11 @@ pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
 }
 
 fn explicit_tag_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
-    let data = |t| expr::integer(t) || matches!(t, BOOL | RUST_CHAR);
+    let data = |t| numeric_scalar(t) || matches!(t, BOOL | RUST_CHAR);
     // An empty arm can occupy an invalid bit pattern of a bool or
     // char. Only the explicit-tag layouts belong on this path.
     if unit(prog, a) || unit(prog, b) {
-        [a, b].iter().all(|&t| unit(prog, t) || expr::integer(t))
+        [a, b].iter().all(|&t| unit(prog, t) || numeric_scalar(t))
     } else {
         data(a) && data(b)
     }
@@ -240,16 +240,6 @@ pub(super) fn storage(p: &Program, ok: TypeId, err: TypeId) -> TypeId {
         16 => USHORT,
         32 => UINT,
         _ => ULLONG,
-    }
-}
-
-/// Read a variant from a previously saved Result. Never interpret the
-/// unspecified second word on the path carrying unit.
-pub(super) fn project(p: &Program, slot: Expr, ty: TypeId) -> Expr {
-    if unit(p, ty) {
-        expr(slot.loc, ty, EK::Const(0))
-    } else {
-        cast(slot, ty)
     }
 }
 
@@ -390,7 +380,7 @@ pub(super) fn signature_type(
         let inner = payload_type(&mut path, prog, names, module)?;
         path.eat(",");
         path.expect(">")?;
-        if !expr::integer(inner) && !unit(prog, inner) && inner != BOOL {
+        if !numeric_scalar(inner) && !unit(prog, inner) && inner != BOOL {
             return Err("unsupported Rust Poll calling convention".into());
         }
         *c = path;
@@ -459,6 +449,19 @@ pub(super) fn signature_type(
 }
 
 impl Parser<'_, '_> {
+    /// A mixed Result holds integer bits in its logical slot. Recover
+    /// the selected value without rounding a float or quieting a NaN.
+    pub(super) fn project_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
+        if unit(self.prog, ty) {
+            expr(slot.loc, ty, EK::Const(0))
+        } else if self.prog.is_float(ty) && slot.ty != ty {
+            let bits = cast(slot, expr::float_bits(ty));
+            self.builtin("__builtin_rust.from_bits".into(), ty, vec![bits])
+        } else {
+            cast(slot, ty)
+        }
+    }
+
     /// Evaluate the operand once, and leave the surrounding function on
     /// its failure path. Closures have a different return destination.
     pub(super) fn propagate(&mut self, value: Expr) -> Result<Expr> {
@@ -479,8 +482,8 @@ impl Parser<'_, '_> {
         let (failure, missing) = if let Some(&(ok, err)) = self.prog.rust_results.get(&ty) {
             // The residual converts the error through From only on the
             // returning path. An explicit Err constructor never converts.
-            let error = conversion::defer(project(self.prog, payload.clone(), err));
-            payload = project(self.prog, payload, ok);
+            let error = conversion::defer(self.project_result(payload.clone(), err));
+            payload = self.project_result(payload, ok);
             let failure = match ret {
                 Some(ret) if self.prog.rust_polls.contains_key(&ret) => {
                     let inner = self.prog.rust_polls[&ret];
@@ -566,8 +569,8 @@ impl Parser<'_, '_> {
         let (ok, err) = self.prog.rust_results[&x.ty];
         let loc = x.loc;
         let (save, slot, failed) = self.unpack(x)?;
-        let payload = project(self.prog, slot.clone(), ok);
-        let error = project(self.prog, slot, err);
+        let payload = self.project_result(slot.clone(), ok);
+        let error = self.project_result(slot, err);
         let passed = Self::boolean(loc, EK::LogNot(Box::new(failed.clone())));
         let result = match (name, arg) {
             ("is_ok", None) => passed,

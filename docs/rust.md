@@ -810,7 +810,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   use private aligned copies for arguments and a result buffer in `r0`.
   Only the tag and bytes of the selected payload are checked.
   When both variants carry data, either can also hold a `bool` or
-  `char`. Equal-width payloads use separate tag and value arguments.
+  `char`. Equal-width integer, boolean and character payloads use
+  separate tag and value arguments.
   Validity checks apply only to the active field. For example, in
   `Result<char, u32>` the value `0xd800` is legal in `Err` even though
   it cannot be a Rust `char`. Native `Option<char>`, `Poll<char>` and
@@ -820,6 +821,15 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   64-bit integer, the tag and value are separate 64-bit arguments.
   Results use a 16-byte buffer aligned to eight bytes. These native
   layouts are build assumptions and can vary between compilers.
+- Native `Option`, `Poll` and `Result` can hold `f32` or `f64`. When all
+  non-unit payloads have the same floating-point type, the tag and
+  payload are separate arguments. An `Option<f32>` result uses `r0` for
+  the tag and either `r1` (base AAPCS) or `s0` (AAPCS-VFP) for the value.
+  An `Option<f64>` result uses a 16-byte buffer aligned to eight
+  bytes. Mixed types such as `Result<f32, u32>` and
+  `Result<f32, f64>` use private buffers even when the alternatives are
+  the same size. Moving the selected payload preserves every bit,
+  including the sign of zero and the payload of a NaN.
 - For a private function that always returns the same variant, rustc can
   omit the tag and return the integer payload alone in `r0`. Confirm the
   convention independently from the exact build, for example by inspecting

@@ -213,7 +213,7 @@ fn narrow_tag_and_payload_bits() {
         status(&present.replace("u8", "u16"), identity),
         Status::Mismatch(_)
     ));
-    for ty in ["Result<u16,f32>", "Result<char,()>", "Option<char>"] {
+    for ty in ["Result<u16,u128>", "Result<char,()>", "Option<char>"] {
         let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
         assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
     }
@@ -435,9 +435,24 @@ fn private_result_copy_requires_a_proved_helper_and_valid_extent() {
     }
 }
 
+fn check_mutations(fixture: &str, source: &str, edits: &[(&str, &str)]) {
+    let mut changed = source.to_owned();
+    for &(old, new) in edits {
+        assert_eq!(changed.matches(old).count(), 1, "{old}");
+        changed = changed.replace(old, new);
+    }
+    let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+    rust_source::check_fixture_with(fixture, edits.len(), |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), edits.len());
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
+}
+
 #[test]
 fn rustc_boolean_variants() {
-    let mut changed = include_str!("corpus/rust_bool_variants.rs").to_owned();
     let edits = [
         ("live.then_some(b)", "live.then_some(!b)"),
         ("x.unwrap_or(true)", "x.unwrap_or(false)"),
@@ -451,18 +466,11 @@ fn rustc_boolean_variants() {
         ("Poll::Ready(!x)", "Poll::Ready(x)"),
         ("Poll::Pending => 4", "Poll::Pending => 3"),
     ];
-    for (old, new) in edits {
-        assert_eq!(changed.matches(old).count(), 1, "{old}");
-        changed = changed.replace(old, new);
-    }
-    let p = cverif::rust::parse_text("bool.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_bool_variants", edits.len(), |image| {
-        let r = verify(&p, image, &Default::default());
-        assert_eq!(r.funcs.len(), edits.len());
-        for f in r.funcs {
-            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
-        }
-    });
+    check_mutations(
+        "rust_bool_variants",
+        include_str!("corpus/rust_bool_variants.rs"),
+        &edits,
+    );
 }
 
 #[test]
@@ -505,7 +513,6 @@ fn bool_payloads_distinguish_empty_false_and_true() {
 
 #[test]
 fn only_the_active_result_field_has_validity_restrictions() {
-    let mut changed = include_str!("corpus/rust_result_validity.rs").to_owned();
     let edits = [
         // These first two changes would disappear if a payload on the
         // opposite arm had constrained the same bytes.
@@ -520,16 +527,60 @@ fn only_the_active_result_field_has_validity_restrictions() {
         ("u32::from(c) ^ 81", "u32::from(c) ^ 80"),
         ("Err(v) => Ok(!v)", "Err(v) => Ok(v)"),
     ];
-    for (old, new) in edits {
-        assert_eq!(changed.matches(old).count(), 1, "{old}");
-        changed = changed.replace(old, new);
+    check_mutations(
+        "rust_result_validity",
+        include_str!("corpus/rust_result_validity.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn float_payloads_preserve_all_bits_on_the_selected_arm() {
+    let edits = [
+        ("if ok { Some(x)", "if !ok { Some(x)"),
+        ("x.map_or(51", "x.map_or(50"),
+        (
+            "x.unwrap_or_default().to_bits()",
+            "x.unwrap_or_default().to_bits() & 0x7fff_ffff_ffff_ffff",
+        ),
+        ("v.to_bits() ^ 9", "v.to_bits() ^ 8"),
+        ("Poll::Pending => 25", "Poll::Pending => 24"),
+        ("u32::from(e) ^ 55", "u32::from(e) ^ 54"),
+        (
+            "|v| v ^ 71, |v| v.to_bits()",
+            "|v| v ^ 71, |v| if v.to_bits() == 0x7f80_0001 { 0 } else { v.to_bits() }",
+        ),
+        ("Ok(f32::from_bits(x))", "Ok(f32::from_bits(x ^ 1))"),
+        ("x?.to_bits() ^ 82", "x?.to_bits() ^ 83"),
+        (
+            "x.unwrap_or_else(|v| v.to_bits())",
+            "x.unwrap_or_else(|v| v.to_bits() ^ 1)",
+        ),
+        ("Ok(v) => Err(v)", "Ok(v) => Ok(v)"),
+        ("Ok(false) => 1", "Ok(false) => 3"),
+        ("x.ok()", "Some(x.unwrap_or_default())"),
+        ("u32::from(c) ^ 41", "u32::from(c) ^ 40"),
+    ];
+    check_mutations(
+        "rust_float_variants",
+        include_str!("corpus/rust_float_variants.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn native_optional_float_registers_follow_the_build() {
+    // adds r1,#1 corrupts the soft-float payload. With AAPCS-VFP
+    // the tag is still in r0 but the payload is in s0.
+    for ty in ["Option<f32>", "Poll<f32>", "Result<f32,f32>"] {
+        let src = format!("use core::task::Poll; #[no_mangle] fn f(x:{ty})->{ty}{{x}}");
+        let p = cverif::rust::parse_text("float.rs", &src).unwrap();
+        let mut image = Image::from_raw(&[1, 0x31, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let soft = verify(&p, &image, &Default::default()).funcs.remove(0);
+        assert!(matches!(soft.status, Status::Mismatch(_)), "{ty} {soft:?}");
+        image.hard_float = true;
+        let hard = verify(&p, &image, &Default::default()).funcs.remove(0);
+        assert_eq!(hard.status, Status::Proved, "{ty} {hard:?}");
+        assert!(hard.assumes.iter().any(|s| s.contains("AAPCS-VFP")));
     }
-    let p = cverif::rust::parse_text("validity.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_result_validity", edits.len(), |image| {
-        let r = verify(&p, image, &Default::default());
-        assert_eq!(r.funcs.len(), edits.len());
-        for f in r.funcs {
-            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
-        }
-    });
 }
