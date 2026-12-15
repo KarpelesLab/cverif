@@ -9054,6 +9054,7 @@ impl<'a> CExec<'a> {
                 || a.bool_pair_abi
                 || a.transparent_abi
                 || a.pair_abi
+                || a.thin_variant_abi
                 || a.slice_return_abi
                 || a.slice_abi
                 || a.unit_tag_abi
@@ -9244,6 +9245,7 @@ impl<'a> CExec<'a> {
                 || a.integer_pair_abi
                 || a.float_pair_abi
                 || a.bool_pair_abi
+                || a.thin_variant_abi
                 || a.slice_return_abi
         }) {
             // Opaque C calls would introduce a hidden structure return
@@ -12260,6 +12262,7 @@ impl<'a> CExec<'a> {
             ctx.rust.slice_abi |= a.slice_abi;
             ctx.rust.slice_return_abi |= a.slice_return_abi;
             ctx.rust.slice_variant_abi |= a.slice_variant_abi;
+            ctx.rust.thin_variant_abi |= a.thin_variant_abi;
             ctx.rust.array_abi |= a.array_abi;
             ctx.rust.native_array_abi |= a.native_array_abi;
             ctx.rust.native_record_abi |= a.native_record_abi;
@@ -12354,9 +12357,15 @@ impl<'a> CExec<'a> {
                 )));
             }
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
+            let thin_return = crate::rust::tagged::thin_variant(p, f.ty.ret).is_some();
             if self.frames.is_empty()
-                && crate::rust::tagged::slice_variant(p, f.ty.ret).is_some()
-                && let Some(size) = crate::rust::fixed_borrow_size(p, ty)
+                && let Some(size) = if thin_return {
+                    crate::rust::borrow_size(p, ty)
+                } else if crate::rust::tagged::slice_variant(p, f.ty.ret).is_some() {
+                    crate::rust::fixed_borrow_size(p, ty)
+                } else {
+                    None
+                }
             {
                 // An optional view into this array must not acquire
                 // the null encoding even at its one-past address.
@@ -12365,7 +12374,7 @@ impl<'a> CExec<'a> {
                 let end = ctx.tm.add_const(v, size.into());
                 let nowrap = ctx.tm.ule(v, end);
                 ctx.assume(nowrap)?;
-                ctx.rust.fixed_borrow_extent = true;
+                ctx.rust.fixed_borrow_extent |= !thin_return;
             }
             ctx.mem_write(&mut self.mem, locals[i], p.size_of(ty).unwrap_or(4) as u8, v);
         }
@@ -13357,7 +13366,10 @@ impl<'a> CExec<'a> {
                     let v = self.eval(ctx, e)?;
                     self.resumed()?;
                     let view = crate::rust::tagged::slice_variant(p, ret_ty).map_or(ret_ty, |(t, _)| t);
-                    if let Some(max) = crate::rust::slice_max_len(p, view) {
+                    if let Some((_, set)) = crate::rust::tagged::thin_variant(p, ret_ty) {
+                        let (ptr, live) = self.borrow_result_word(ctx, v, 4, set);
+                        self.check_borrow_return(ctx, e, ptr, Some(live))?;
+                    } else if let Some(max) = crate::rust::slice_max_len(p, view) {
                         self.check_slice_return(ctx, e, v, ret_ty, max)?;
                     }
                     let t = self.temp(ctx, "ret");

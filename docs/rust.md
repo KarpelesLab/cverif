@@ -884,8 +884,17 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   slice pointer and length as secret. Use `--constant-time 'f:*buf'` to
   mark the elements as secret. The check considers both result registers
   when deciding whether the returned value is public.
+- Native Rust passes and returns `Option<&T>`, `Poll<&T>` and
+  `Result<&T, ()>` or `Result<(), &T>` in one pointer word when `T`
+  has a supported fixed size. This includes mutable borrows. A null
+  pointer denotes the empty arm. A present result must identify the
+  expected storage and cannot refer to an expired local. The verifier
+  assumes that incoming references are non-null when present and their
+  one-past addresses do not wrap. For constant-time checks on a parameter
+  `x`, mark `x` for the pointer or `*x` for the referenced bytes. Raw
+  pointers inside `Option` can themselves be null and remain unsupported.
 - Native Rust can pass or return a borrowed slice or string in an
-  `Option` or in a `Result` whose other variant is unit. For example,
+  `Option`, a `Poll` or a `Result` whose other variant is unit. For example,
   `Option<&mut [u32]>`, `Result<&str, ()>` and `Result<(), &[u8]>` use
   two words. A null pointer denotes the absent view. Its length word
   is unspecified and may contain any value. A present view must have a

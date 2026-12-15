@@ -96,6 +96,7 @@ pub(crate) struct Assumptions {
     pub slice_abi: bool,
     pub slice_return_abi: bool,
     pub slice_variant_abi: bool,
+    pub thin_variant_abi: bool,
     pub fixed_borrow_extent: bool,
     pub slice_disjoint: bool,
     pub array_abi: bool,
@@ -120,14 +121,19 @@ pub(crate) fn slice_stride(prog: &Program, ty: TypeId) -> Option<u32> {
     prog.size_of(memory::slice_elem(prog, ty)?).filter(|&stride| stride > 0)
 }
 
-/// Only actual Rust references carry this validity requirement.
-pub(crate) fn fixed_borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
+/// The size covered by a thin reference input, including a reference
+/// to an entire array. Raw pointers carry no such guarantee.
+pub(crate) fn borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
     if !memory::is_ref(prog, ty) {
         return None;
     }
-    let array = prog.pointee(ty)?;
-    memory::fixed(prog, array)?;
-    prog.size_of(array)
+    prog.size_of(prog.pointee(ty)?)
+}
+
+/// Only actual Rust references carry this validity requirement.
+pub(crate) fn fixed_borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
+    memory::fixed(prog, prog.pointee(ty)?)?;
+    borrow_size(prog, ty)
 }
 
 /// Native slice and str results pass both words in core registers.
@@ -1389,6 +1395,12 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                     .iter()
                     .chain([&ty.ret])
                     .any(|&t| tagged::slice_variant(prog, t).is_some()),
+            thin_variant_abi: !c_abi
+                && ty
+                    .params
+                    .iter()
+                    .chain([&ty.ret])
+                    .any(|&t| tagged::thin_variant(prog, t).is_some()),
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,
             native_record_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| tagged::copy_record(prog, t)),

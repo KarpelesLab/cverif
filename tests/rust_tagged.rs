@@ -635,3 +635,66 @@ fn out_of_line_nonzero_methods_require_their_actual_code() {
         assert!(matches!(check(0x2000), Status::Mismatch(_)));
     }
 }
+
+#[test]
+fn borrowed_variants_preserve_pointer_identity_and_effects() {
+    let edits = [
+        ("if ok", "if !ok"),
+        ("unwrap_or(82)", "unwrap_or(83)"),
+        ("x.unwrap_or(y)", "y"),
+        ("*ptr ^= n", "*ptr ^= n ^ 1"),
+        ("x.first()", "x.get(1)"),
+        ("x.get(i)", "x.get(i ^ 1)"),
+        ("*x? ^ 16", "*x? ^ 17"),
+        ("Err(()) => 19", "Err(()) => 18"),
+        ("Err(n) => Ok(n)", "Err(n) => Err(())"),
+        ("Poll::Pending => 13", "Poll::Pending => 12"),
+        ("if ready", "if !ready"),
+        ("Poll::Ready(v) => Some(v)", "Poll::Ready(v) => None"),
+        ("unwrap_or(7)", "unwrap_or(8)"),
+    ];
+    check_mutations(
+        "rust_borrowed_variants",
+        include_str!("corpus/rust_borrowed_variants.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn borrowed_variants_reject_invalid_references_and_unknown_layouts() {
+    for src in [
+        "#[no_mangle] fn f()->Option<&'static u32>{let n=8u32; Some(&n)}",
+        "#[no_mangle] fn f(x:*const u32)->Option<&'static u32>{Some(unsafe{&*x})}",
+        "#[no_mangle] fn f(x:Result<&u32,u32>)->Result<&u32,u32>{x}",
+        "#[no_mangle] fn f(x:Option<*const u32>)->Option<*const u32>{x}",
+        "#[no_mangle] extern \"C\" fn f(x:Option<&u32>)->Option<&u32>{x}",
+    ] {
+        let s = status(src, &[0x70, 0x47]);
+        assert!(matches!(s, Status::Unsupported(_)), "{src} {s:?}");
+    }
+}
+
+#[test]
+fn optional_pointer_and_referenced_bytes_are_separate_secrets() {
+    let check = |src: &str, code: &[u8], mark: &str| {
+        let p = cverif::rust::parse_text("borrow.rs", src).unwrap();
+        let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+        let mut options = cverif::verify::Options::default();
+        options.ct.funcs.push(("f".into(), vec![mark.into()]));
+        cverif::ct::validate(&p, &options.ct).unwrap();
+        verify(&p, &image, &options).funcs.remove(0)
+    };
+    let src = "#[no_mangle] fn f(x:Option<&u32>)->Option<&u32>{x}";
+    for (mark, public) in [("x", false), ("*x", true)] {
+        let f = check(src, &[0x70, 0x47], mark);
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert_eq!(f.constant_time.as_ref().unwrap().public_return, public, "{f:?}");
+    }
+    // Return zero for None, otherwise branch on the loaded word.
+    let test = "#[no_mangle] fn f(x:Option<&u32>)->u32{
+        match x { Some(p) => if *p==0 {0} else {1}, None => 0 }
+    }";
+    let code = [0, 0x28, 3, 0xd0, 0, 0x68, 0, 0x28, 0, 0xd0, 1, 0x20, 0x70, 0x47];
+    let f = check(test, &code, "*x");
+    assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+}

@@ -116,41 +116,53 @@ impl CExec<'_> {
         Ok(())
     }
 
-    /// Convert the private logical tag to the ABI's non-null data word.
-    /// A missing view has no observable length.
-    pub(crate) fn slice_result_words(&mut self, ctx: &mut Ctx, view: T, ty: TypeId) -> (T, T, Option<T>) {
+    /// Convert the private logical tag to the ABI's nullable pointer.
+    pub(crate) fn borrow_result_word(&mut self, ctx: &mut Ctx, view: T, offset: u64, set: bool) -> (T, T) {
         let data = self.read(ctx, view, 4);
-        let address = ctx.tm.add_const(view, 4);
-        let len = self.read(ctx, address, 4);
-        let Some((_, set)) = crate::rust::tagged::slice_variant(self.prog(), ty) else {
-            return (data, len, None);
-        };
-        let addr = ctx.tm.add_const(view, 8);
+        let addr = ctx.tm.add_const(view, offset);
         let tag = self.read(ctx, addr, 1);
         let flag = ctx.tm.nonzero(tag);
         let active = if set { flag } else { ctx.tm.not(flag) };
         let null = ctx.tm.konst(32, 0);
-        (ctx.tm.ite(active, data, null), len, Some(active))
+        (ctx.tm.ite(active, data, null), active)
     }
 
-    /// A returned view may refer into a caller's array. The callee's
+    /// A missing slice has no observable length.
+    pub(crate) fn slice_result_words(&mut self, ctx: &mut Ctx, view: T, ty: TypeId) -> (T, T, Option<T>) {
+        let address = ctx.tm.add_const(view, 4);
+        let len = self.read(ctx, address, 4);
+        let Some((_, set)) = crate::rust::tagged::slice_variant(self.prog(), ty) else {
+            return (self.read(ctx, view, 4), len, None);
+        };
+        let (data, active) = self.borrow_result_word(ctx, view, 8, set);
+        (data, len, Some(active))
+    }
+
+    /// A returned reference may point into a caller's array. The callee's
     /// own local array dies on return, even if it was passed by value.
-    pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, ty: TypeId, max: u32) -> R<()> {
-        let (data, len, active) = self.slice_result_words(ctx, view, ty);
+    pub(super) fn check_borrow_return(&mut self, ctx: &mut Ctx, e: &Expr, data: T, active: Option<T>) -> R<()> {
         let frame = self.frames.last().expect("an activation");
         if ctx.address_bases(data).into_iter().any(|base| {
             frame.locals.contains(&base) || self.local_shapes.contains_key(&base) && !self.objs.contains_key(&base)
         }) {
-            return self.unsupported("returned Rust slice refers to expired local storage", e);
+            return self.unsupported("returned Rust borrow refers to expired local storage", e);
         }
-        let limit = ctx.tm.konst(32, u64::from(max));
-        let mut fits = ctx.tm.ule(len, limit);
         if let Some(live) = active {
             let nonnull = ctx.tm.nonzero(data);
             let represented = ctx.tm.eq(nonnull, live);
             if !ctx.implied(represented) {
-                return self.unsupported("active Rust slice variant may have a null pointer", e);
+                return self.unsupported("active Rust borrow variant may have a null pointer", e);
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, ty: TypeId, max: u32) -> R<()> {
+        let (data, len, active) = self.slice_result_words(ctx, view, ty);
+        self.check_borrow_return(ctx, e, data, active)?;
+        let limit = ctx.tm.konst(32, u64::from(max));
+        let mut fits = ctx.tm.ule(len, limit);
+        if let Some(live) = active {
             let absent = ctx.tm.not(live);
             fits = ctx.tm.or(absent, fits);
         }

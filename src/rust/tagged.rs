@@ -263,25 +263,40 @@ pub(super) fn storage(p: &Program, ok: TypeId, err: TypeId) -> TypeId {
     }
 }
 
-fn slice_result(p: &Program, ok: TypeId, err: TypeId) -> Option<(TypeId, bool)> {
-    if unit(p, err) && memory::slice_elem(p, ok).is_some() {
+fn borrowed(p: &Program, ty: TypeId) -> bool {
+    memory::is_ref(p, ty) || memory::slice_elem(p, ty).is_some()
+}
+
+fn borrowed_result(p: &Program, ok: TypeId, err: TypeId) -> Option<(TypeId, bool)> {
+    if unit(p, err) && borrowed(p, ok) {
         Some((ok, false))
-    } else if unit(p, ok) && memory::slice_elem(p, err).is_some() {
+    } else if unit(p, ok) && borrowed(p, err) {
         Some((err, true))
     } else {
         None
     }
 }
 
-/// The logical record holds a view and its tag. In the native ABI only
-/// the two words of the view travel across the call. The boolean says
-/// which logical tag carries a view (Some or Err is set, Ok is clear).
-pub(crate) fn slice_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
+/// A borrowed variant carries a pointer, plus the length for a slice.
+/// Only the logical record includes a separate tag. The second component
+/// says whether the reference is carried by tag one (Some or Err).
+pub(crate) fn borrow_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
     if let Some(inner) = option::payload(p, ty) {
-        return memory::slice_elem(p, inner).map(|_| (inner, true));
+        return borrowed(p, inner).then_some((inner, true));
+    }
+    if let Some(&inner) = p.rust_polls.get(&ty) {
+        return borrowed(p, inner).then_some((inner, false));
     }
     let &(ok, err) = p.rust_results.get(&ty)?;
-    slice_result(p, ok, err)
+    borrowed_result(p, ok, err)
+}
+
+pub(crate) fn slice_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
+    borrow_variant(p, ty).filter(|&(inner, _)| memory::slice_elem(p, inner).is_some())
+}
+
+pub(crate) fn thin_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
+    borrow_variant(p, ty).filter(|&(inner, _)| memory::is_ref(p, inner))
 }
 
 fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
@@ -290,7 +305,9 @@ fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &
         Ok(VOID)
     } else if c.peek() == "&" {
         let ty = c.ty(prog, names, module)?;
-        memory::slice_elem(prog, ty).ok_or("unsupported Rust borrowed variant payload")?;
+        if !borrowed(prog, ty) {
+            return Err("unsupported Rust borrowed variant payload".into());
+        }
         Ok(ty)
     } else {
         c.scalar_type(names, module)
@@ -384,7 +401,7 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
         || ok != err
             && !explicit_tag_arms(prog, ok, err)
             && niche_arms(prog, ok, err).is_none()
-            && slice_result(prog, ok, err).is_none()
+            && borrowed_result(prog, ok, err).is_none()
     {
         return Err("unsupported Rust Result payload types".into());
     }
@@ -410,7 +427,12 @@ pub(super) fn signature_type(
     {
         path.expect("<")?;
         let inner = last_payload(&mut path, prog, names, module)?;
-        if !numeric_scalar(inner) && !unit(prog, inner) && inner != BOOL && nonzero::base(inner).is_none() {
+        if !numeric_scalar(inner)
+            && !unit(prog, inner)
+            && inner != BOOL
+            && nonzero::base(inner).is_none()
+            && !borrowed(prog, inner)
+        {
             return Err("unsupported Rust Poll calling convention".into());
         }
         *c = path;
@@ -453,7 +475,7 @@ pub(super) fn signature_type(
             let err = last_payload(c, prog, names, module)?;
             if !explicit_tag_arms(prog, inner, err)
                 && niche_arms(prog, inner, err).is_none()
-                && slice_result(prog, inner, err).is_none()
+                && borrowed_result(prog, inner, err).is_none()
             {
                 return Err("unsupported Rust Result representation".into());
             }
@@ -467,7 +489,7 @@ pub(super) fn signature_type(
             && !native_tagged(prog, ty)
             && !tag_only(prog, ty)
             && !nonzero::niche(prog, ty)
-            && slice_variant(prog, ty).is_none()
+            && borrow_variant(prog, ty).is_none()
         {
             return Err("unsupported Rust Option calling convention".into());
         }

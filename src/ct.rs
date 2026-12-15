@@ -594,7 +594,7 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             if deref
                 && !prog.is_ptr(ty)
                 && crate::rust::slice_max_len(prog, ty).is_none()
-                && crate::rust::tagged::slice_variant(prog, ty).is_none()
+                && crate::rust::tagged::borrow_variant(prog, ty).is_none()
             {
                 return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
             }
@@ -1567,6 +1567,7 @@ impl Spec {
             let ty = f.ty.params.get(i).copied().unwrap_or(0);
             let slice = crate::rust::slice_max_len(prog, ty).is_some()
                 || crate::rust::tagged::slice_variant(prog, ty).is_some();
+            let thin = crate::rust::tagged::thin_variant(prog, ty);
             let mut leaves: Vec<T> = Vec::new();
             let w = words.get(i).map_or(&[][..], |w| &w[..]);
             if prog.is_integer(ty) && w == [a] && ctx.tm.width(a) == 32 && matches!(ctx.tm.node(a), Node::Sym(_)) {
@@ -1591,6 +1592,7 @@ impl Spec {
             // caller. The value consists only of the words above, including
             // when a large argument arrives indirectly through that address.
             if !slice
+                && thin.is_none()
                 && !crate::rust::native_copy(prog, fid, ty)
                 && !prog.rust_transparent.contains_key(&ty)
                 && crate::rust::tagged::native_scalar_pair(prog, fid, ty).is_none()
@@ -1624,15 +1626,20 @@ impl Spec {
                 }
             }
             // What is declared public behind a pointer parameter (see `Checker::public_at`).
-            if prog.is_ptr(ty) {
-                if w == [a] && ctx.tm.width(a) == 32 && matches!(ctx.tm.node(a), Node::Sym(_)) {
-                    c.pointer_inputs.insert(i, a);
+            let pointer_ty = thin.map_or(ty, |(inner, _)| inner);
+            if prog.is_ptr(pointer_ty) {
+                if let &[word] = w
+                    && (thin.is_some() || word == a)
+                    && ctx.tm.width(word) == 32
+                    && matches!(ctx.tm.node(word), Node::Sym(_))
+                {
+                    c.pointer_inputs.insert(i, word);
                 }
                 for &l in &leaves {
                     c.ptr_params.insert(l, i);
                 }
             }
-            let rec = match prog.pointee(ty).map(|t| prog.ty(t)) {
+            let rec = match prog.pointee(pointer_ty).map(|t| prog.ty(t)) {
                 Some(&crate::c::ast::Type::Record(r)) => Some(r),
                 _ => None,
             };

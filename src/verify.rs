@@ -8607,6 +8607,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ret = ret.map(|addr| cx.read_bytes(ctx, addr, p.bits(ret_ty) / 8));
                 }
                 if let Some(v) = ret
+                    && let Some((_, set)) = crate::rust::tagged::thin_variant(p, ret_ty)
+                {
+                    let (ptr, _) = cx.borrow_result_word(ctx, v, 4, set);
+                    prove_eq(ctx, ptr, m.regs[0], "Rust borrowed variant return address")?;
+                } else if let Some(v) = ret
                     && crate::rust::native_slice_result(p, job.fid)
                 {
                     // Check both words, including the observable pointer
@@ -10915,7 +10920,7 @@ fn verify_attempt(
             .flat_map(|(_, &t)| match crate::rust::tagged::native_scalar_pair(prog, fid, t) {
                 Some([a, b]) => [Some(a.ty), Some(b.ty)],
                 None => {
-                    let physical = crate::rust::tagged::slice_variant(prog, t)
+                    let physical = crate::rust::tagged::borrow_variant(prog, t)
                         .map_or_else(|| crate::rust::unwrap_transparent(prog, t), |(view, _)| view);
                     [Some(physical), None]
                 }
@@ -11042,6 +11047,7 @@ fn verify_attempt(
     let ret_slot = if record(f.ty.ret)
         && !prog.rust_transparent.contains_key(&f.ty.ret)
         && !crate::rust::native_slice_result(prog, fid)
+        && crate::rust::tagged::thin_variant(prog, f.ty.ret).is_none()
         && !crate::rust::tagged::pair(prog, f.ty.ret)
         && crate::rust::tagged::native_word_pair(prog, fid, f.ty.ret).is_none()
         && prog.size_of(f.ty.ret).unwrap_or(0) > 4
@@ -11196,9 +11202,13 @@ fn verify_attempt(
                 words[0] = ctx.tm.concat(hi, lo);
                 words.pop();
             }
-            if let Some((_, set)) = crate::rust::tagged::slice_variant(prog, ty) {
-                // The third word is private to the source model. The
-                // actual caller only supplies the data pointer and length.
+            if let Some((inner, set)) = crate::rust::tagged::borrow_variant(prog, ty) {
+                // Only the pointer and (for a slice) length travel across
+                // the ABI. Rebuild the logical tag from the pointer.
+                if let Some(size) = crate::rust::borrow_size(prog, inner) {
+                    let end = ctx.tm.add_const(words[0], size.into());
+                    pre.push(ctx.tm.ule(words[0], end));
+                }
                 let live = ctx.tm.nonzero(words[0]);
                 let flag = if set { live } else { ctx.tm.not(live) };
                 words.push(ctx.tm.zext(flag, 32));
@@ -12255,8 +12265,11 @@ fn verify_attempt(
             .assumes
             .push("Rust fixed array references are non-null and their one-past addresses do not wrap".into());
     }
+    if ctx.rust.thin_variant_abi {
+        out.report.assumes.push("Rust borrowed variants with a sized pointee use one pointer word. Null denotes the empty arm. Present references are non-null and their one-past addresses do not wrap".into());
+    }
     if ctx.rust.slice_variant_abi {
-        out.report.assumes.push("Rust native Option and unit Result slice or str variants use a null pointer for the absent view, with an unspecified length".into());
+        out.report.assumes.push("Rust native Option, Poll and unit Result slice or str variants use a null pointer for the absent view, with an unspecified length".into());
     }
     if ctx.rust.slice_return_abi {
         out.report.assumes.push(
