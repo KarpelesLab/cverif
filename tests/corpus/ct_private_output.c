@@ -126,3 +126,14 @@ void reused_output(const Record *key)
     Record tmp;
     reuse(key, &tmp);
 }
+
+NI void alias_both(const Record *key, Record *out)
+{
+    stage(key, out, out);
+}
+
+void relay_alias(const Record *key)
+{
+    Record tmp;
+    alias_both(key, &tmp);
+}

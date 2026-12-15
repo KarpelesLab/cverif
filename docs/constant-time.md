@@ -362,6 +362,9 @@ writes and checks how the caller uses the result.
 This requires a direct pointer to the whole temporary, no other route
 to it, and a body that cannot save or return its address. Passing an
 external output or an alias to the same helper drops that assumption.
+A wrapper can forward the unchanged pointer to its first call when
+neither another argument nor an earlier store can expose the temporary.
+The check uses the smallest buffer size guaranteed by all non-null calls.
 
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;

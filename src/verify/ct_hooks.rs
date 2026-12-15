@@ -311,9 +311,11 @@ fn borrowed_secrets(
 /// object that accompanies it. The borrow analysis rules out publishing
 /// the pointer during the call. Intersect this fact across callers, so
 /// an external buffer anywhere still requires the ordinary alias checks.
+#[allow(clippy::too_many_arguments)]
 fn private_outputs(
     ctx: &mut Ctx,
     job: &Job,
+    ct: &Checker,
     m: &Machine,
     ev: &Event,
     fid: u32,
@@ -343,6 +345,26 @@ fn private_outputs(
         // On a defined execution an absent output cannot be written.
         if ctx.tm.as_const(v) == Some(0) && v == ev.args[i].0 {
             facts.private_outputs.insert(i, u32::MAX);
+            continue;
+        }
+        // A wrapper can pass the same private output on to its
+        // first callee. Keep this a fact that every caller must show.
+        // A normal pointee mark would spread to other calls by union.
+        if v == ev.args[i].0
+            && let Some(size) = ct.private_output_size(v)
+            && ev.epoch == 0
+            && m.mem.epoch == 0
+            && ev.exposed.is_empty()
+            && ev.escaped.is_empty()
+            && ev.writes.is_empty()
+            && m.mem.world.is_empty()
+            && !vals
+                .iter()
+                .zip(&ev.args)
+                .enumerate()
+                .any(|(j, (&b, &(a, _)))| i != j && (ctx.mentions(a, v) || ctx.mentions(b, v)))
+        {
+            facts.private_outputs.insert(i, size);
             continue;
         }
         // Earlier zero stores cannot have published a local address.
@@ -562,7 +584,7 @@ pub(super) fn ct_event(
         if let Some(fid) = callee
             && spec.public_params(name).is_empty()
         {
-            private_outputs(ctx, job, m, ev, fid, &vals, &mut facts);
+            private_outputs(ctx, job, ct, m, ev, fid, &vals, &mut facts);
         }
         // A branch that depends on secrets remains a violation. For two
         // runs taking the same path it changes no memory, and the pointer

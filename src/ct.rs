@@ -3924,6 +3924,16 @@ impl Checker {
             || contents.iter().any(|&v| self.mentions(ctx, v))
     }
 
+    /// Size guaranteed by all callers when forwarding an unchanged
+    /// output pointer. A pointer derived from it may have less room.
+    pub(crate) fn private_output_size(&self, base: T) -> Option<u32> {
+        let i = self.ptr_params.get(&base)?;
+        if self.pointer_inputs.get(i) != Some(&base) {
+            return None;
+        }
+        self.private_outputs.get(i).copied()
+    }
+
     /// The only secrets left by previous calls are in private outputs
     /// that this call cannot reach (#74). The caller of this method
     /// rules out intervening stores and escaped locals. Every byte must
@@ -3946,14 +3956,8 @@ impl Checker {
             }
             let (terms, offset) = ctx.tm.linear(addr);
             let [(base, 1)] = terms[..] else { return false };
-            let Some(i) = self.ptr_params.get(&base) else {
-                return false;
-            };
-            self.pointer_inputs.get(i) == Some(&base)
-                && self
-                    .private_outputs
-                    .get(i)
-                    .is_some_and(|&n| offset + size as u64 <= n as u64)
+            self.private_output_size(base)
+                .is_some_and(|n| offset + size as u64 <= n as u64)
                 && !args.iter().any(|&a| ctx.mentions(a, base))
                 && !source.iter().any(|&(a, _)| ctx.mentions(a, base))
         })
@@ -5406,6 +5410,29 @@ mod tests {
         assert_eq!(word_mask(512, 512), Some(0));
         assert_eq!(word_mask(511, 513), None);
         assert!(u64::try_from(both).is_err());
+    }
+
+    #[test]
+    fn private_output_sizes_require_all_callers() {
+        let mut a = Need {
+            memory: true,
+            facts: Some(super::Facts {
+                private_outputs: [(1, 32), (2, 84)].into(),
+                ..super::Facts::default()
+            }),
+            ..Need::default()
+        };
+        let mut b = a.clone();
+        b.facts.as_mut().unwrap().private_outputs = [(1, u32::MAX), (2, 60)].into();
+        assert!(!a.covers(&b));
+        assert!(!b.covers(&a));
+        a.union(&b);
+        assert_eq!(a.facts.as_ref().unwrap().private_outputs, [(1, 32), (2, 60)].into());
+        assert!(a.covers(&b));
+        b.facts.as_mut().unwrap().private_outputs.remove(&2);
+        assert!(!a.covers(&b));
+        a.union(&b);
+        assert_eq!(a.facts.unwrap().private_outputs, [(1, 32)].into());
     }
 
     #[test]

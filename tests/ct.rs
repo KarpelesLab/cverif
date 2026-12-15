@@ -3316,7 +3316,9 @@ fn private_output_in_nested_calls() {
             &["mixed_address"],
             &["retained_output"],
             &["reused_output"],
+            &["through_relay", "private_call"],
             &["through_relay", "external_output"],
+            &["relay_alias"],
             &["flag_call"],
             &["alias_call"],
             &["external_output"],
@@ -3332,6 +3334,7 @@ fn private_output_in_nested_calls() {
                 || roots.contains(&"alias_call")
                 || roots.contains(&"retained_output")
                 || roots.contains(&"reused_output")
+                || roots.contains(&"relay_alias")
                 || roots.contains(&"mixed_address");
             let helper = if roots.contains(&"flag_call") {
                 "with_flags"
