@@ -228,3 +228,12 @@ stricter length check to the big-endian `read_u32` in each byteorder
 crate. A four-byte buffer then panics even though the original function
 returns normally. In arrayvec it changes the `#[track_caller]` helper
 `extend_panic` to return normally. Both changes must produce a mismatch.
+
+Use `--linked --panic-abort` to check the final ELF for each original
+crate and each mutation. This mode needs `arm-none-eabi-nm` and
+`arm-none-eabi-ld`. The script retains every exported symbol in the
+crate object and links the required parts of `core` and
+`compiler_builtins` with a panic handler that loops on
+`core::hint::spin_loop()`. This exercises both the linked memory
+helpers and the terminal panic path. The ELF coverage includes the
+linked runtime code.

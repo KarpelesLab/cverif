@@ -41,7 +41,41 @@ CASES = {
 }
 
 
-def check_crate(binary, root, work, cfg, panic_abort):
+def build_runtime(work):
+    handler = work / "panic.rs"
+    handler.write_text("""#![no_std]
+#[panic_handler]
+fn fatal(_: &core::panic::PanicInfo) -> ! {
+    loop { core::hint::spin_loop() }
+}
+""")
+    archive = work / "libruntime.a"
+    subprocess.run([
+        "rustc", "--edition=2024", "--crate-type=staticlib", "--target", TARGET,
+        "-O", "-C", "panic=abort", handler, "-o", archive,
+    ], check=True)
+    return archive
+
+
+def link_runtime(obj, runtime):
+    # Retain the crate's exports, but only the runtime code they call.
+    symbols = subprocess.check_output([
+        "arm-none-eabi-nm", "--defined-only", "--extern-only", obj,
+    ], text=True)
+    names = [line.split()[-1] for line in symbols.splitlines() if line.strip()]
+    if not names:
+        raise SystemExit(f"no exported symbols in {obj}")
+    roots = obj.with_suffix(".keep")
+    roots.write_text("".join(f"-u{name}\n" for name in names))
+    elf = obj.with_suffix(".elf")
+    subprocess.run([
+        "arm-none-eabi-ld", "-Ttext=0x8000000", "--gc-sections", f"@{roots}",
+        "-e", names[0], obj, runtime, "-o", elf,
+    ], check=True)
+    return elf
+
+
+def check_crate(binary, root, work, cfg, panic_abort, runtime):
     package = tomllib.loads((root / "Cargo.toml").read_text())["package"]
     key = f"{package['name']}-{package['version']}"
     if key not in CASES:
@@ -65,7 +99,7 @@ def check_crate(binary, root, work, cfg, panic_abort):
         ))
 
     def run(label, original, edits):
-        check_sources(binary, work / label, package, original, edits, cfg, panic_abort)
+        check_sources(binary, work / label, package, original, edits, cfg, panic_abort, runtime)
 
     run(key, root / "src", mutations)
     if name == "arrayvec":
@@ -87,7 +121,7 @@ def check_crate(binary, root, work, cfg, panic_abort):
         )])
 
 
-def check_sources(binary, work, package, original, mutations, cfg, panic_abort):
+def check_sources(binary, work, package, original, mutations, cfg, panic_abort, runtime):
     key = work.name
     name = package["name"].replace("-", "_")
     changed = work / "src"
@@ -112,9 +146,10 @@ def check_sources(binary, work, package, original, mutations, cfg, panic_abort):
             ],
             check=True,
         )
-        output = obj.with_suffix(".json")
+        image = link_runtime(obj, runtime) if runtime else obj
+        output = image.with_suffix(".json")
         args = [
-            binary, obj, original / "lib.rs", "--crate-name", name,
+            binary, image, original / "lib.rs", "--crate-name", name,
             "--rust-cfg", cfg, "--json", output,
         ]
         if panic_abort:
@@ -124,7 +159,7 @@ def check_sources(binary, work, package, original, mutations, cfg, panic_abort):
                 args.extend(["--only", function])
         run = subprocess.run(args, stdout=subprocess.PIPE, text=True)
         if run.returncode != int(expected == "mismatch") or not output.exists():
-            raise SystemExit(f"unexpected cverif result for {obj.name}\n{run.stdout}")
+            raise SystemExit(f"unexpected cverif result for {image.name}\n{run.stdout}")
         report = json.loads(output.read_text())
         functions = report["functions"]
         for function in selected:
@@ -146,6 +181,9 @@ def main():
     parser.add_argument("--cverif", default="cverif", help="path to cverif")
     parser.add_argument("--panic-abort", action="store_true",
                         help="compare terminal panic paths and test stricter buffer checks")
+    parser.add_argument("--linked", action="store_true",
+                        help="link core and compiler_builtins with a spinning panic handler "
+                             "(requires arm-none-eabi-nm and arm-none-eabi-ld)")
     parser.add_argument("crates", type=Path, nargs="+", help=f"source roots for {', '.join(CASES)}")
     args = parser.parse_args()
     print(subprocess.check_output(["rustc", "--version"], text=True).strip())
@@ -155,8 +193,9 @@ def main():
         cfg.write_bytes(subprocess.check_output(
             ["rustc", "--target", TARGET, "-O", "-C", "panic=abort", "--print", "cfg"]
         ))
+        runtime = build_runtime(work) if args.linked else None
         for root in args.crates:
-            check_crate(args.cverif, root, work, cfg, args.panic_abort)
+            check_crate(args.cverif, root, work, cfg, args.panic_abort, runtime)
 
 
 if __name__ == "__main__":
