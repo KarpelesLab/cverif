@@ -331,6 +331,14 @@ fn borrowed_result(p: &Program, ok: TypeId, err: TypeId) -> Option<(TypeId, bool
     }
 }
 
+/// Unlike an optional reference, a present NonNull slice can carry
+/// any element count, including when its address is dangling.
+pub(crate) fn non_null_slice_option(p: &Program, ty: TypeId) -> bool {
+    option::payload(p, ty)
+        .and_then(|t| non_null::slice_pointer(p, t))
+        .is_some()
+}
+
 /// A borrowed variant carries a pointer, plus the length for a slice.
 /// Only the logical record includes a separate tag. The second component
 /// says whether the reference is carried by tag one (Some or Err).
@@ -423,7 +431,7 @@ fn pair_field(ty: TypeId) -> bool {
 pub(super) fn scalar_pair(p: &Program, ty: TypeId) -> Option<&[Field; 2]> {
     let Type::Record(id) = *p.ty(ty) else { return None };
     let rec = &p.records[id as usize];
-    if non_null::slice_pointer(p, ty).is_some() {
+    if non_null::slice_pointer(p, ty).is_some() || non_null_slice_option(p, ty) {
         return rec.fields.as_slice().try_into().ok();
     }
     if !types::is_tuple(p, ty) && !rec.name.as_deref()?.starts_with("Rust::") {

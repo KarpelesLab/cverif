@@ -8690,7 +8690,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             let yes = ctx.tm.konst(1, 1);
                             prove_eq(ctx, yes, valid, "Rust NonNull slice result validity")?;
                         }
-                        prove_eq(ctx, value, got, &format!("Rust return field {}", field.name))?;
+                        let expected = if field.offset == 4 && crate::rust::tagged::non_null_slice_option(p, ret_ty) {
+                            // r0 was checked first. A zero address selects
+                            // None and leaves the entire r1 unspecified.
+                            let present = ctx.tm.nonzero(m.regs[0]);
+                            ctx.tm.ite(present, value, got)
+                        } else {
+                            value
+                        };
+                        prove_eq(ctx, expected, got, &format!("Rust return field {}", field.name))?;
                     }
                 } else if let Some(v) = ret
                     && crate::rust::tagged::tag_only(p, ret_ty)

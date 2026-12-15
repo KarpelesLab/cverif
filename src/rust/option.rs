@@ -17,6 +17,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if !integer(inner)
         && nonzero::base(inner).is_none()
         && !prog.rust_non_null.contains_key(&inner)
+        && non_null::slice_pointer(prog, inner).is_none()
         && !tagged::unit(prog, inner)
         && !matches!(inner, BOOL | RUST_CHAR | FLOAT | DOUBLE)
         && !memory::is_ref(prog, inner)
@@ -38,6 +39,19 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         prog.rust_layouts.insert(
             ty,
             "Rust Option<NonNull> uses one data pointer with null for None".into(),
+        );
+        ty
+    } else if non_null::slice_pointer(prog, inner).is_some() {
+        // Both words are unrestricted at entry. Only a nonzero
+        // address makes the length part of an observable result.
+        let ty = types::layout(
+            prog,
+            OPTION.into(),
+            vec![("address".into(), UINT), ("len".into(), UINT)],
+        )?;
+        prog.rust_layouts.insert(
+            ty,
+            "Rust Option<NonNull<[T]>> uses a null address and unspecified length for None".into(),
         );
         ty
     } else {
@@ -104,6 +118,13 @@ impl<'a> Parser<'_, 'a> {
                 Some(value) => expr::cast(value, ty),
                 None => expr(loc, ty, EK::Const(0)),
             });
+        }
+        if value.is_none() && non_null::slice_pointer(self.prog, inner).is_some() {
+            // Initialize both private words without manufacturing a
+            // NonNull value for the absent payload.
+            let ty = option_type(self.prog, inner)?;
+            let zero = expr(loc, UINT, EK::Const(0));
+            return Ok(self.aggregate(loc, ty, vec![(0, zero.clone()), (4, zero)]));
         }
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_some())));
         let value = match value {
@@ -249,6 +270,13 @@ impl<'a> Parser<'_, 'a> {
             let member = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(member)))
         };
+        if let Some(thin) = non_null::slice_pointer(self.prog, inner) {
+            let address = read(UINT, 0);
+            let len = read(UINT, 4);
+            let present = self.binary("!=", address.clone(), expr(loc, UINT, EK::Const(0)))?;
+            let view = self.aggregate(loc, inner, vec![(0, expr::cast(address, thin)), (4, len)]);
+            return Ok((save, view, present));
+        }
         if let Some(layout) = self.prog.rust_data_enums.get(&local.ty) {
             let flag = expr::cast(read(layout.tag_ty, 0), BOOL);
             // Keep each load in its own branch. For mixed types the
@@ -290,6 +318,12 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let ty = option_type(self.prog, value.ty)?;
+        if non_null::slice_pointer(self.prog, value.ty).is_some() {
+            let loc = value.loc;
+            let (init, data, len) = self.non_null_slice_parts(value)?;
+            let address = self.branch(loc, present, expr::cast(data, UINT), expr(loc, UINT, EK::Const(0)))?;
+            return Ok(then(init, self.aggregate(loc, ty, vec![(0, address), (4, len)])));
+        }
         if let Some((_, empty)) = tagged::niche(self.prog, ty) {
             // The value may initialize the receiver referenced by present.
             let loc = value.loc;
@@ -383,7 +417,9 @@ impl<'a> Parser<'_, 'a> {
                 let fallback = self.default_value(loc, ty)?;
                 self.branch(loc, flag, value, fallback)?
             }
-            ("unwrap_or_default", None) if self.prog.rust_non_null.contains_key(&ty) => {
+            ("unwrap_or_default", None)
+                if self.prog.rust_non_null.contains_key(&ty) || non_null::slice_pointer(self.prog, ty).is_some() =>
+            {
                 return Err("no default value for Rust NonNull".into());
             }
             ("unwrap_or_default", None) if nonzero::base(ty).is_some() => {

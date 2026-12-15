@@ -1138,8 +1138,11 @@ requirements.
   `map_addr` preserve the length. A local `as_ptr()` result supports
   length and address queries and casts to thin raw pointers.
   `as_ref` and `as_mut` require the usual validity of a slice borrow.
-  The C ABI, `Option<NonNull<[T]>>` and other dynamically sized
-  `NonNull` targets remain unsupported.
+  In the native Rust ABI, `Option<NonNull<[T]>>` uses the same
+  two words. A null address selects `None` and leaves the length
+  unspecified. With `Some`, the verifier checks both words, including
+  the address of an empty slice. The C ABI for these slice pointers
+  and other dynamically sized `NonNull` targets remain unsupported.
 - A concrete `impl From<Input> for LocalType` can supply the conversion
   for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
   is checked with its declared argument and return types. A conversion

@@ -1343,7 +1343,9 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         }
         let stored = nonzero::stored(prog, t);
         nonzero_values |= nonzero::base(stored).is_some();
-        non_null_values |= prog.rust_non_null.contains_key(&stored) || non_null::slice_pointer(prog, stored).is_some();
+        non_null_values |= prog.rust_non_null.contains_key(&stored)
+            || non_null::slice_pointer(prog, stored).is_some()
+            || tagged::non_null_slice_option(prog, stored);
         non_null_option |= non_null::niche(prog, stored);
         nonzero_option |= tagged::nonzero_niche(prog, stored);
         enum_core_paths |= tagged::enum_niche(prog, stored).is_some();

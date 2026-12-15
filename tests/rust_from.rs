@@ -432,6 +432,69 @@ fn non_null_slices_are_distinct_from_references_and_thin_pointers() {
     }
 }
 
+#[test]
+fn rustc_non_null_optional_slices() {
+    let edits = [
+        ("if yes", "if !yes"),
+        (
+            "    None\n}",
+            "    Some(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))\n}",
+        ),
+        ("    view\n}", "    None\n}"),
+        ("view.is_some()", "view.is_none()"),
+        ("None => 19", "None => 20"),
+        ("view.unwrap_or(fallback)", "fallback"),
+        ("data, 1)).len()", "data, 1)).len() ^ 1"),
+        ("view.is_some_and(|p| p.len() == usize::MAX)", "false"),
+        // Change only the length of Some, keeping the pointer unchanged.
+        ("p.cast::<u8>(), p.len()", "p.cast::<u8>(), p.len() ^ 1"),
+        ("Some(view?.cast::<u32>())", "None"),
+        // Keep the tag and length and change only the data address.
+        ("view.map(|p| p.with_addr(ptr.addr()))", "view"),
+        ("if keep", "if !keep"),
+        ("p.addr().get() ^ p.len()", "p.addr().get()"),
+        ("view.map_or(a as usize", "view.map_or(42usize"),
+        ("if n == 0", "if n == 1"),
+        ("map_or(123", "map_or(124"),
+    ];
+    check_non_null_mutations(
+        "rust_non_null_optional",
+        include_str!("corpus/rust_non_null_optional.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn only_an_absent_non_null_slice_has_an_unobservable_length() {
+    let source =
+        "use core::ptr::NonNull as P; type View = Option<P<[u32]>>; #[no_mangle] fn f(view:View)->View { view }";
+    // cmp r0,#0 / bne ret / movs r1,#17 / bx lr
+    let absent = [0, 0x28, 0, 0xd1, 17, 0x21, 0x70, 0x47];
+    assert_eq!(status(source, &absent), Status::Proved);
+    let some = [0, 0x28, 0, 0xd0, 17, 0x21, 0x70, 0x47];
+    let change_null = [0, 0x28, 0, 0xd1, 4, 0x20, 0x70, 0x47];
+    let change_empty = [0, 0x29, 0, 0xd1, 0, 0x20, 0x70, 0x47];
+    for wrong in [some, change_null, change_empty] {
+        assert!(matches!(status(source, &wrong), Status::Mismatch(_)));
+    }
+    let none = source.replace("{ view }", "{ None }");
+    assert_eq!(status(&none, &[0, 0x20, 0x70, 0x47]), Status::Proved);
+    // A missing input must ignore r1 as well. Returning r1 for a missing
+    // value can disagree with the fallback even though Some is correct.
+    let read = source.replace("->View { view }", "->usize { view.map_or(0, |s| s.len()) }");
+    assert!(matches!(status(&read, &[0x08, 0x46, 0x70, 0x47]), Status::Mismatch(_)));
+    for rejected in [
+        source.replace("fn f", "extern \"C\" fn f"),
+        source.replace("->View { view }", "->P<[u32]> { view.unwrap_or_default() }"),
+        source.replace("->View { view }", "->Option<P<[u8]>> { view }"),
+    ] {
+        assert!(
+            matches!(status(&rejected, &[0x70, 0x47]), Status::Unsupported(_)),
+            "{rejected}"
+        );
+    }
+}
+
 fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
     let mut changed = source.to_owned();
     for &(from, to) in edits {

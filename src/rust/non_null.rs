@@ -117,7 +117,9 @@ pub(super) fn word(
     if names.memory_item(&path) != Some("ptr::NonNull") {
         // Option<Handle> where Handle aliases a concrete NonNull.
         let ty = names.scalar_type(&path).ok()??;
-        prog.rust_non_null.get(&ty)?;
+        if !prog.rust_non_null.contains_key(&ty) && slice_pointer(prog, ty).is_none() {
+            return None;
+        }
         nonzero::finish(&mut scan, outer).ok()?;
         *c = scan;
         return Some(ty);
@@ -167,7 +169,7 @@ impl<'a> Parser<'_, 'a> {
 
     // Save the receiver before taking either field, even if only one of
     // them is read. Both arguments of slice_from_raw_parts may have effects.
-    fn non_null_slice_parts(&mut self, value: Expr) -> Result<(Expr, Expr, Expr)> {
+    pub(super) fn non_null_slice_parts(&mut self, value: Expr) -> Result<(Expr, Expr, Expr)> {
         let thin = slice_pointer(self.prog, value.ty)
             .or_else(|| raw_slice_pointer(self.prog, value.ty))
             .ok_or("expected a slice pointer")?;

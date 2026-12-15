@@ -113,8 +113,8 @@ pub(super) fn word(c: &mut Tokens<'_, '_>, names: &Names, module: &str, outer: u
     Some(ty)
 }
 
-/// Only expose Option<T> in aliases, layout queries and referenced
-/// storage when its physical representation is a word with a zero niche.
+/// Parse Option types whose first word uses zero for None. NonNull
+/// slices have a second word, and their layout stays private to Rust.
 pub(super) fn optional(
     c: &mut Tokens<'_, '_>,
     prog: &mut Program,
