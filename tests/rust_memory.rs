@@ -1087,7 +1087,7 @@ fn static_names_need_the_full_module_path() {
 
 #[test]
 fn unreadable_static_is_never_assumed_to_be_zero() {
-    let source = "const fn g()->u32 { 8 } static STATE: u32 = g(); #[no_mangle] fn f()->u32 { STATE }";
+    let source = "const fn g()->u32 { other::value() } static STATE: u32 = g(); #[no_mangle] fn f()->u32 { STATE }";
     let p = cverif::rust::parse_text("input.rs", source).unwrap();
     let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     let report = verify(&p, &image, &Options::default());

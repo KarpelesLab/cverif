@@ -13,6 +13,7 @@ pub(super) struct Control {
     pub labels: usize,
     pub named: Vec<labels::Label>,
     pub atomic: bool,
+    pub const_calls: HashMap<u32, String>,
     pub pending: Vec<(u32, StmtExpr)>,
 }
 

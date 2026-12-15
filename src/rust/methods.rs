@@ -788,6 +788,9 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
+        if self.generics.is_none() && receiver.is_none() && self.names.const_functions.contains_key(path) {
+            return self.const_call(loc, path, args, depth);
+        }
         if receiver.is_none() && !self.names.core_shadowed {
             if path == "core::default::Default::default" {
                 args.done()?;

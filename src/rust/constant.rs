@@ -1,101 +1,149 @@
-//! Evaluate scalar items from the original, typed expression. A valid Rust
-//! constant cannot reach a panicking operation. Truncate or sign-extend at
-//! each operand's own width, including when widening a signed value.
+//! Evaluate scalar items directly from the typed Rust source.
 use super::*;
+mod eval;
 
-fn narrow(p: &Program, ty: TypeId, n: u64) -> u64 {
-    let shift = 64 - p.bits(ty);
-    if p.is_signed(ty) {
-        ((n << shift) as i64 >> shift) as u64
-    } else {
-        (n << shift) >> shift
+pub(super) use eval::fold;
+
+#[derive(Clone)]
+pub(super) struct Function {
+    ty: Arc<FuncType>,
+    body: Option<Arc<Body>>,
+}
+
+struct Body {
+    tree: Stmt,
+    locals: usize,
+    control: block_expr::Control,
+    core_paths: bool,
+}
+
+/// Register signatures before parsing bodies. A call can name a later
+/// function or recurse. Both passes may have to wait for an alias or item.
+pub(super) struct Functions<'d, 'a> {
+    signatures: Vec<(&'d Decl<'a>, String, Cursor<'a>)>,
+    bodies: Vec<(&'d Decl<'a>, String, Func)>,
+}
+
+impl<'d, 'a> Functions<'d, 'a> {
+    pub(super) fn collect(decls: &'d [Decl<'a>]) -> Result<Self> {
+        let mut signatures = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for d in decls {
+            let mut head = d.head;
+            if !head.eat("const") || !head.eat("fn") {
+                continue;
+            }
+            let path = modules::join(&d.module, head.ident()?);
+            if !seen.insert(path.clone()) {
+                return Err(format!("ambiguous Rust const fn '{path}'"));
+            }
+            if head.peek() == "(" && d.body.is_some() && d.export.unsupported.is_none() && !d.export.skip_native {
+                signatures.push((d, path, head));
+            }
+        }
+        Ok(Self {
+            signatures,
+            bodies: Vec::new(),
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        2 * self.signatures.len() + self.bodies.len()
+    }
+
+    pub(super) fn resolve(&mut self, prog: &mut Program, names: &mut Names) {
+        self.signatures.retain(|(d, path, head)| {
+            let mut head = *head;
+            let mut f = declaration(path.as_str().into(), d.loc);
+            if signature(prog, &mut f, &mut head, false, names, &d.module).is_err()
+                || !head.t.is_empty()
+                || f.ty.params.iter().any(|&t| !prog.is_integer(t))
+                || f.ty.ret != VOID && !prog.is_integer(f.ty.ret)
+            {
+                return true;
+            }
+            names.const_functions.insert(
+                path.clone(),
+                Function {
+                    ty: f.ty.clone(),
+                    body: None,
+                },
+            );
+            self.bodies.push((d, path.clone(), f));
+            false
+        });
+        self.bodies.retain(|(d, path, f)| {
+            let mut parser = parser(prog, names, &d.module, f.ty.ret, f.locals.clone());
+            let Ok(tree) = parser.block(d.body.unwrap(), true, 0) else {
+                return true;
+            };
+            let body = Body {
+                tree,
+                locals: parser.locals.len(),
+                control: parser.control,
+                core_paths: parser.core_paths,
+            };
+            names.const_functions.get_mut(path).unwrap().body = Some(Arc::new(body));
+            false
+        });
     }
 }
 
-pub(super) fn fold(p: &Program, e: &Expr) -> Option<u64> {
-    // A local whose type is still being inferred is not a constant.
-    p.types.get(e.ty as usize)?;
-    if !p.is_integer(e.ty) && e.ty != BOOL {
-        return None;
-    }
-    let val = |x: &Expr| fold(p, x);
-    let n = match &e.kind {
-        EK::Const(n) => *n,
-        EK::Cast(x) => val(x)?,
-        EK::Neg(x) => val(x)?.wrapping_neg(),
-        EK::LogNot(x) => (val(x)? == 0) as u64,
-        EK::BitNot(x) => !val(x)?,
-        EK::LogAnd(a, b) => (val(a)? != 0 && val(b)? != 0) as u64,
-        EK::LogOr(a, b) => (val(a)? != 0 || val(b)? != 0) as u64,
-        EK::Cond(c, a, b) => val(if val(c)? != 0 { a } else { b })?,
-        EK::Bin(op, a, b) => {
-            use BinOp::*;
-            let (x, y) = (val(a)?, val(b)?);
-            let (sx, sy) = (x as i64, y as i64);
-            let signed = p.is_signed(a.ty);
-            match op {
-                Add => x.wrapping_add(y),
-                Sub => x.wrapping_sub(y),
-                Mul => x.wrapping_mul(y),
-                Div if signed => sx.checked_div(sy)? as u64,
-                Rem if signed => sx.checked_rem(sy)? as u64,
-                Div => x.checked_div(y)?,
-                Rem => x.checked_rem(y)?,
-                And => x & y,
-                Or => x | y,
-                Xor => x ^ y,
-                Shl => x.checked_shl(y.try_into().ok()?)?,
-                Shr if signed => sx.checked_shr(y.try_into().ok()?)? as u64,
-                Shr => x.checked_shr(y.try_into().ok()?)?,
-                Eq => (x == y) as u64,
-                Ne => (x != y) as u64,
-                Lt if signed => (sx < sy) as u64,
-                Le if signed => (sx <= sy) as u64,
-                Lt => (x < y) as u64,
-                Le => (x <= y) as u64,
-                CheckedIndex { .. } => return None,
+impl<'a> Parser<'_, 'a> {
+    /// A private designator in an isolated parser. Never allocate a
+    /// linker symbol or reuse a runtime function index for a const call.
+    pub(super) fn const_call(&mut self, loc: Loc, path: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let ft = self.names.const_functions[path].ty.clone();
+        let mut values = Vec::new();
+        for (i, &ty) in ft.params.iter().enumerate() {
+            if i != 0 {
+                args.expect(",")?;
             }
+            values.push(self.value_at(&mut args, Some(ty), depth + 1)?);
         }
-        _ => return None,
-    };
-    Some(narrow(p, e.ty, n))
+        args.eat(",");
+        args.done()?;
+        let ret = ft.ret;
+        let ty = self.prog.intern(Type::Func(ft));
+        let id = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<const fn>".into(),
+            ty,
+        });
+        self.control.const_calls.insert(id, path.into());
+        let callee = expr::expr(loc, ty, EK::Local(id));
+        Ok(expr::expr(loc, ret, EK::Call(Box::new(callee), values)))
+    }
 }
 
-// Assert macros go through normal macro and path resolution. Only accept
-// calls to the internal assertion primitive, and require the actual
-// condition to hold at compile time. Never drop an unevaluated initializer.
-fn check_unit(prog: &Program, value: &Expr) -> Result<()> {
-    if value.ty == VOID {
-        match &value.kind {
-            EK::Const(0) => return Ok(()),
-            EK::Comma(a, b) => {
-                check_unit(prog, a)?;
-                return check_unit(prog, b);
-            }
-            EK::Cond(c, a, b) => {
-                let test = fold(prog, c).ok_or("unresolved Rust constant condition")?;
-                return check_unit(prog, if test != 0 { a } else { b });
-            }
-            EK::Call(callee, args) => {
-                if let EK::Addr(target) = &callee.kind
-                    && let EK::Func(id) = target.kind
-                    && matches!(
-                        &*prog.funcs[id as usize].name,
-                        "__builtin_rust.assert" | "__builtin_rust.assert_fmt"
-                    )
-                    && let [test] = args.as_slice()
-                {
-                    return match fold(prog, test) {
-                        Some(1) => Ok(()),
-                        Some(_) => Err("Rust constant assertion failed".into()),
-                        None => Err("unresolved Rust constant assertion".into()),
-                    };
-                }
-            }
-            _ => {}
-        }
+fn parser<'p, 'a>(
+    prog: &'p mut Program,
+    names: &'p Names,
+    module: &'a str,
+    ret: TypeId,
+    locals: Vec<Local>,
+) -> Parser<'p, 'a> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, (u32, Arc<FuncType>)>> = std::sync::LazyLock::new(HashMap::new);
+    Parser {
+        control: Default::default(),
+        futures: Default::default(),
+        async_fns: None,
+        poll_methods: None,
+        closures: HashMap::new(),
+        inferred_arrays: HashMap::new(),
+        generics: None,
+        module,
+        names: std::borrow::Cow::Borrowed(names),
+        functions: &EMPTY,
+        scope: (0..locals.len() as u32).collect(),
+        locals,
+        ret,
+        unchecked: false,
+        core_paths: false,
+        overflow_checks: true,
+        array_traits: true,
+        prog,
     }
-    Err("unsupported Rust unit constant".into())
 }
 
 /// Preserve the assumptions behind a folded value when it passes through
@@ -117,38 +165,16 @@ pub(super) fn evaluate<'a>(
     if !prog.is_integer(ty) && !matches!(ty, BOOL | VOID) {
         return Err("expected integer constant".into());
     }
-    let mut parser = Parser {
-        control: Default::default(),
-        futures: Default::default(),
-        async_fns: None,
-        poll_methods: None,
-        closures: HashMap::new(),
-        inferred_arrays: HashMap::new(),
-        generics: None,
-        module,
-        names: std::borrow::Cow::Borrowed(names),
-        functions: &HashMap::new(),
-        locals: vec![],
-        scope: vec![],
-        ret: ty,
-        unchecked: false,
-        core_paths: false,
-        overflow_checks: false,
-        array_traits: true,
-        prog,
+    let mut parser = parser(prog, names, module, ty, vec![]);
+    let value = parser.value(src, Some(ty))?;
+    let mut stmt = Stmt {
+        loc: value.loc,
+        kind: SK::Expr(value),
     };
-    let expr = parser.value(src, Some(ty))?;
-    let n = if ty == VOID {
-        check_unit(parser.prog, &expr)?;
-        0
-    } else {
-        fold(parser.prog, &expr).ok_or("unsupported Rust constant expression")?
-    };
-    Ok(Value {
-        ty,
-        bits: n,
-        core_paths: parser.core_paths,
-    })
+    parser.finish_numbers(&mut stmt)?;
+    parser.finish_control()?;
+    let SK::Expr(value) = stmt.kind else { unreachable!() };
+    eval::evaluate(&parser, &value)
 }
 
 fn read_definition<'a>(

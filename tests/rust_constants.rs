@@ -1,0 +1,133 @@
+//! Rust constant evaluation reads source independently of the Thumb object.
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+
+fn result(src: &str, value: u8) -> Status {
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(&[value, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &image, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn scalar_constants_compute_at_the_declared_width() {
+    for (init, n) in [
+        ("(255u8.wrapping_add(4)) as u32", 3),
+        ("(254u8.saturating_add(2)) as u32", 255),
+        ("(1u8.rotate_right(9)) as u32", 128),
+        ("(0x8200u16.swap_bytes()) as u32", 130),
+        ("(0x8000000000000001u64).count_ones()", 2),
+        ("7u32.next_power_of_two()", 8),
+        ("0u8.trailing_zeros()", 8),
+        ("(1u8.wrapping_shl(9)) as u32", 2),
+        ("(-128i8).unsigned_abs() as u32", 128),
+        ("((-2i8 as i32) + 10) as u32", 8),
+        ("(-128i8).wrapping_div(-1) as u8 as u32", 128),
+        ("{let mut x = 3u32; x *= 5; x - 1}", 14),
+        ("{let mut x = 0u32; loop { x += 1; if x == 11 {break x;} }}", 11),
+        ("{let mut x = 0u32; while x < 7 {x += 1;} x}", 7),
+        ("if false && 2u32 / 0 == 0 { 0 } else { 7 }", 7),
+    ] {
+        let src = format!("const VALUE:u32 = {init}; #[no_mangle] fn f()->u32 {{ VALUE }}");
+        assert_eq!(result(&src, n), Status::Proved, "{init}");
+        assert!(matches!(result(&src, n ^ 1), Status::Mismatch(_)), "{init}");
+    }
+}
+
+#[test]
+fn unresolved_panicking_and_unbounded_constants_fail_closed() {
+    for init in [
+        "255u8 + 1",
+        "0u8 - 1",
+        "128u8 * 2",
+        "1u8 << 8",
+        "1u8 >> 256u64",
+        "1u8 / 0",
+        "1u8.wrapping_rem(0)",
+        "(-128i8 / -1i8) as u8",
+        "(-128i8 % -1i8) as u8",
+        "0u8.ilog2() as u8",
+        "129u8.next_power_of_two()",
+        "outer(0)",
+        "other(0)",
+        "ordinary(0)",
+        "bad(0)",
+        "unavailable(0)",
+        "{ let mut n=0u8; while true { n=n.wrapping_add(1); } n }",
+        "{assert!(false);0}",
+    ] {
+        let src = format!(
+            r#"
+            const fn outer(x:u8)->u8 {{outer(x)}}
+            const fn other(x:u8)->u8 {{x + VALUE}}
+            fn ordinary(x:u8)->u8 {{x}}
+            const fn bad(x:u8)->u8 {{assert!(x>0); x}}
+            #[cfg(uncertain)] const fn unavailable(x:u8)->u8 {{x}}
+            const VALUE:u8 = {init};
+            #[no_mangle] fn f()->u32 {{ VALUE as u32 }}
+        "#
+        );
+        assert!(matches!(result(&src, 0), Status::Unsupported(_)), "{init}");
+    }
+}
+
+#[test]
+fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
+    let src = r#"
+        use crate::inner::compute as run;
+        const N:usize=run(2);
+        const BASE:usize=1;
+        mod inner {
+            pub const fn compute(x: Word)->Word { add(x,BASE) }
+            const fn add(x:Word,y:Word)->Word { x + y }
+            type Word=usize;
+            const BASE:usize=core::mem::size_of::<u32>();
+        }
+        #[no_mangle] fn f()->usize { const BASE:usize=7; const RESULT:usize=run(BASE); RESULT + N }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(&[17, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let r = verify(&p, &image, &Default::default());
+    assert_eq!(r.funcs[0].status, Status::Proved);
+    assert!(r.funcs[0].assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(matches!(
+        result(&src.replace("add(x,BASE)", "add(x,crate::BASE)"), 17),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn rustc_computes_the_same_constants() {
+    rust_source::check_fixture_with("rust_const_fn", 4, |image| {
+        let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
+        let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
+        let r = verify(&p, image, &Default::default());
+        assert!(
+            r.funcs
+                .iter()
+                .any(|f| f.name == "recursive" && matches!(f.status, Status::Mismatch(_)))
+        );
+    });
+}
+
+#[test]
+fn static_data_is_checked_against_the_evaluated_initializer() {
+    let source = r#"
+        const fn g(x:u32)->u32 { x + 1 }
+        #[no_mangle] static STATE: u32 = { let n = 7; g(n) };
+    "#;
+    let p = cverif::rust::parse_text("app.rs", source).unwrap();
+    for byte in [8, 0] {
+        let image = Image::from_raw(&[byte, 0, 0, 0], 0x1000, "00001000 D STATE\n").unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+        if byte == 8 {
+            assert_eq!(r.data_checked, 1);
+            assert!(r.data_issues.is_empty());
+        } else {
+            assert!(r.data_issues.iter().any(|d| d.starts_with("STATE")));
+        }
+    }
+}

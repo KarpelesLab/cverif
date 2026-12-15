@@ -359,6 +359,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     // from i8 so that only its three discriminants are valid inputs.
     names.types.ordering = prog.distinct_copy(SCHAR);
     prog.rust_enums.insert(names.types.ordering, vec![u64::MAX, 0, 1]);
+    let mut functions = constant::Functions::collect(&krate.decls)?;
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();
     for d in &krate.decls {
@@ -418,7 +419,8 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     // Each successful pass resolves at least one more name. Unresolved
     // dependencies remain unknown types and only fail bodies using them.
     for _ in 0..64 {
-        let before = unresolved.len() + pending.len() + associated.len();
+        let before = unresolved.len() + pending.len() + associated.len() + functions.len();
+        functions.resolve(prog, names);
         pending.retain(|request| {
             let Some((path, args, scoped)) = request.resolve(names) else {
                 return true;
@@ -509,7 +511,7 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             false
         });
         associated::resolve(prog, names, &mut associated);
-        let remaining = unresolved.len() + pending.len() + associated.len();
+        let remaining = unresolved.len() + pending.len() + associated.len() + functions.len();
         if before == remaining || remaining == 0 {
             // A projection can unlock a type alias used as an impl
             // owner. Discover those items before allowing implicit

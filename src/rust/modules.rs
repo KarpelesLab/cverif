@@ -53,6 +53,7 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Value>,
+    pub const_functions: HashMap<String, super::constant::Function>,
     pub const_names: HashSet<String>,
     pub block: super::constant::Scope,
     pub statics: HashMap<String, Result<u32>>,
@@ -169,6 +170,7 @@ impl super::Parser<'_, '_> {
             if !self.names.known_import(&path)
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)
+                && !self.names.const_functions.contains_key(&path)
                 && !self.async_fns.is_some_and(|items| items.contains_key(&path))
             {
                 return Err(format!("unresolved Rust block import '{}'", alias.path));

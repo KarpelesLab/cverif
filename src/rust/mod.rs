@@ -492,6 +492,10 @@ impl<'a> Cursor<'a> {
 impl Tokens<'_, '_> {
     fn item(&mut self) -> Result<(Self, Option<Self>)> {
         let before = *self;
+        // A block in a const or static initializer is part of the
+        // expression. Only the terminating semicolon ends the item.
+        let initializer =
+            self.peek() == "static" || self.peek() == "const" && self.t.get(2).is_some_and(|t| t.text == ":");
         // Skip an entire balanced item, including unsupported impls, macro
         // definitions and modules. Never look for exports inside their tokens.
         let body = loop {
@@ -499,6 +503,9 @@ impl Tokens<'_, '_> {
                 ";" => {
                     self.next()?;
                     break None;
+                }
+                "{" if initializer => {
+                    self.group("{")?;
                 }
                 "{" => break Some(self.group("{")?),
                 g @ ("(" | "[") => {

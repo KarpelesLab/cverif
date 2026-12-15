@@ -238,6 +238,33 @@ Without `link_name`, the declaration uses the Rust identifier as the
 symbol. Use simple function declarations with named parameters. Reading
 an import block stops at the first unsupported declaration.
 
+## Compile-time evaluation
+
+Integer and boolean constants can call non-generic free `const fn` items
+in the same crate. The verifier evaluates the typed source, including
+forward calls, local variables, assignment, `if`, `while`, `loop`, early
+returns and recursion. For example, a constant can use a loop to compute
+a divisor before any code runs on the target.
+
+```rust
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+const DIVISOR: u32 = gcd(84, 36);
+```
+
+Ordinary constant arithmetic checks overflow even in a release build.
+Explicit wrapping and saturating operations keep their own semantics.
+Evaluation stops on a reached panic, unsupported operation, uninitialized
+read, or exhaustion of the step or nesting limit. A function depending on
+an unresolved value stays unsupported. Calls outside a constant expression
+still use the normal function body and the build's overflow setting.
+
 ## Static storage
 
 The verifier compares supported `static` and `static mut` initializers
