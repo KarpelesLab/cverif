@@ -915,6 +915,17 @@ requirements.
   Passing a 128-bit integer by value
   under the C ABI, unaligned or volatile pointer methods, and conversion
   to or from floating point remain unsupported.
+- Standard `From` and `Into` conversions accept a typed input and a known
+  destination. Examples include `i64::from(x)`, `let n: u32 = x.into();`,
+  `<i32 as From<i8>>::from(x)` and `Into::<u32>::into(x)`. A function item
+  such as `u32::from` can be a callback to `map` or `map_err`.
+  The verifier handles identity, lossless integer widening, `bool` to
+  integers or floats, `u8` to `char`, and `char` to unsigned integers
+  of at least 32 bits. Integer to float conversions accept up to 16-bit
+  integers for `f32` and 32-bit integers for `f64`. Widening `f32` to
+  `f64` is also supported. A linked software conversion routine needs
+  its own proof. Pointer conversions and user-defined implementations
+  remain unsupported.
 - A `char` input is assumed to be a Unicode scalar value. Character ranges
   skip the surrogate interval. The verifier handles character and byte
   literals, ASCII tests and case conversion, digit conversions, UTF-8 and
@@ -1133,8 +1144,10 @@ requirements.
   representation these enums stay local to a function.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`
-  to return early for `None` or a matching error type, including in a
-  short-circuited operand. General error conversions are unsupported.
+  to return early for `None` or `Err`, including in a short-circuited
+  operand. On the error path, `?` applies the supported `From` conversion
+  to the enclosing function or closure's error type. An explicit `Err`
+  still requires a value of the destination error type.
   For `unwrap`, `expect` and their `_err` variants, cverif must prove
   the receiver has the required variant. It evaluates an `expect`
   message after the receiver, including on successful paths.
@@ -1153,7 +1166,7 @@ requirements.
   `core::task::ready!(p)` returns early on `Pending`. Applying `?` to a
   `Poll<Result<T, E>>` continues with a `Poll<T>`, including on `Pending`.
   Only `Ready(Err(e))` returns early. Annotate a polling closure with
-  `-> Poll<Result<T, E>>` when propagating a matching error type.
+  `-> Poll<Result<T, E>>` to specify the destination error type.
   A `Poll<Option<Result<T, E>>>` can also use `?`. Both `Pending` and
   `Ready(None)` continue, and `Ready(Some(Err(e)))` returns early.
   Both forms support `map_ok` and `map_err`. The callback runs only

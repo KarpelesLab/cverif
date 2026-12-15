@@ -15,6 +15,7 @@ pub(super) const NEVER: TypeId = TypeId::MAX - 5;
 pub(super) const INFER_ARRAY: TypeId = TypeId::MAX - 6;
 pub(super) const INFER_TRANSMUTE: TypeId = TypeId::MAX - 7;
 pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
+pub(super) const INFER_INTO: TypeId = TypeId::MAX - 9;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
@@ -28,6 +29,7 @@ fn inferred(ty: TypeId) -> bool {
             | NEVER
             | INFER_ARRAY
             | INFER_TRANSMUTE
+            | INFER_INTO
     )
 }
 
@@ -164,8 +166,12 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(x);
         }
-        if x.ty == INFER_TRANSMUTE {
+        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO) {
+            if inferred(ty) {
+                return Err("unknown Rust conversion target".into());
+            }
             return match x.kind {
+                EK::Cast(value) if x.ty == INFER_INTO => self.convert_value(*value, ty),
                 EK::Cast(value) => self.transmute_value(*value, ty),
                 EK::Comma(prefix, value) => Ok(block_expr::sequence(*prefix, self.resolve(*value, ty)?)),
                 EK::Cond(test, a, b) => {
@@ -173,7 +179,7 @@ impl<'a> Parser<'_, 'a> {
                     let b = self.resolve(*b, ty)?;
                     Ok(expr(x.loc, ty, EK::Cond(test, Box::new(a), Box::new(b))))
                 }
-                _ => Err("unsupported inferred Rust transmute".into()),
+                _ => Err("unsupported inferred Rust conversion".into()),
             };
         }
         if x.ty == INFER_TUPLE && types::is_tuple(self.prog, ty) {
@@ -626,6 +632,11 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
+        if name == "into" {
+            self.check_memory_method(name)?;
+            args.done()?;
+            return Ok(conversion::defer(a));
+        }
         if self.prog.rust_polls.contains_key(&ty) {
             if matches!(name, "map" | "map_ok" | "map_err") {
                 return self.poll_map(a, name, args, depth);
@@ -996,6 +1007,16 @@ impl<'a> Parser<'_, 'a> {
     /// primitive items. A type-qualified call supplies the receiver
     /// explicitly, unlike dot syntax with automatic dereferencing.
     fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if matches!(c.peek(), "from" | "into") {
+            let method = c.next()?;
+            self.check_memory_method(method)?;
+            let (input, output) = if method == "from" {
+                (None, Some(ty))
+            } else {
+                (Some(ty), None)
+            };
+            return self.convert_call(c, input, output, depth);
+        }
         if self.byte_number(ty)
             && let Some(value) = self.byte_item(ty, c, depth)?
         {
@@ -1047,6 +1068,9 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => {
+                if let Some((input, output)) = self.qualified_conversion(c)? {
+                    return self.convert_call(c, Some(input), Some(output), depth);
+                }
                 let mut scan = *c;
                 scan.next()?;
                 if scan.t.get(1).is_some_and(|t| t.text == ">")
@@ -1249,6 +1273,20 @@ impl<'a> Parser<'_, 'a> {
                 while c.eat("::") {
                     if c.peek() == "<" {
                         let path = self.names.resolve(self.module, &name)?;
+                        if let Some(method) = self.names.conversion_trait(self.module, &name, &path) {
+                            c.expect("<")?;
+                            let param = if c.eat("_") {
+                                None
+                            } else {
+                                Some(c.scalar_type(&self.names, self.module)?)
+                            };
+                            c.eat(",");
+                            c.expect(">")?;
+                            c.expect("::")?;
+                            c.expect(method)?;
+                            let (input, output) = if method == "from" { (param, None) } else { (None, param) };
+                            return self.convert_call(c, input, output, depth);
+                        }
                         if self.names.standard_item(&path) == Some("task::Poll") {
                             let ty = self.poll_annotation(c)?;
                             c.expect("::")?;
@@ -1314,6 +1352,20 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "("
+                    && let Some((interface, method @ ("from" | "into"))) = path.rsplit_once("::")
+                    && let Some((spelling, _)) = name.rsplit_once("::")
+                    && self.names.conversion_trait(self.module, spelling, interface) == Some(method)
+                {
+                    return self.convert_call(c, None, None, depth);
+                }
+                if c.peek() == "("
+                    && let Some(spelling) = name.strip_suffix("::from")
+                    && let Some(target) = self.conversion_owner(spelling)
+                {
+                    self.check_memory_method("from")?;
+                    return self.convert_call(c, None, Some(target), depth);
+                }
                 if let Some(item @ ("task::Poll::Ready" | "task::Poll::Pending")) = self.names.standard_item(&path) {
                     return self.poll_constructor(loc, item == "task::Poll::Ready", c, depth);
                 }

@@ -1,4 +1,4 @@
-//! Standard slice conversions whose fixed-size target is known at the call.
+//! Standard conversions, including slice conversions to fixed-size arrays.
 
 use super::block_expr::sequence;
 use super::expr::{cast, expr};
@@ -165,5 +165,131 @@ impl<'a> Parser<'_, 'a> {
         };
         args.done()?;
         Ok(self.control_value(setup, result))
+    }
+}
+
+// The surrounding call, assignment, return type or tagged constructor
+// supplies the target. The marker must disappear before lowering.
+pub(super) fn defer(value: Expr) -> Expr {
+    expr(value.loc, expr::INFER_INTO, EK::Cast(Box::new(value)))
+}
+
+impl Names {
+    pub(super) fn conversion_trait(&self, module: &str, spelling: &str, path: &str) -> Option<&'static str> {
+        let prelude = path == modules::join(module, spelling)
+            && !self.prelude_shadows.contains(path)
+            && !self.is_imported(path)
+            && !self.types.named.contains_key(path);
+        match self.standard_item(path) {
+            Some("convert::From") => Some("from"),
+            Some("convert::Into") => Some("into"),
+            _ if prelude && spelling == "From" => Some("from"),
+            _ if prelude && spelling == "Into" => Some("into"),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn conversion_owner(&self, spelling: &str) -> Option<TypeId> {
+        if self.names.is_module(self.module, spelling)
+            || self
+                .names
+                .primitive_params
+                .contains(&modules::join(self.module, spelling))
+        {
+            return None;
+        }
+        self.names
+            .primitive_name(self.module, spelling)
+            .and_then(primitive)
+            .or_else(|| self.names.types.wide_type(spelling))
+    }
+
+    // Leave qualified calls to unrelated local traits to ordinary dispatch.
+    pub(super) fn qualified_conversion(&self, c: &mut Cursor<'a>) -> Result<Option<(TypeId, TypeId)>> {
+        let mut scan = *c;
+        scan.expect("<")?;
+        let Ok(owner) = scan.scalar_type(&self.names, self.module) else {
+            return Ok(None);
+        };
+        if !scan.eat("as") {
+            return Ok(None);
+        }
+        let first = scan.peek();
+        let path = methods::qualified(&mut scan, &self.names, self.module)?;
+        let Some(method) = self.names.conversion_trait(self.module, first, &path) else {
+            return Ok(None);
+        };
+        scan.expect("<")?;
+        let param = scan.scalar_type(&self.names, self.module)?;
+        scan.eat(",");
+        if !scan.eat(">>") {
+            scan.expect(">")?;
+            scan.expect(">")?;
+        }
+        scan.expect("::")?;
+        scan.expect(method)?;
+        *c = scan;
+        Ok(Some(if method == "from" {
+            (param, owner)
+        } else {
+            (owner, param)
+        }))
+    }
+
+    pub(super) fn convert_call(
+        &mut self,
+        c: &mut Cursor<'a>,
+        input: Option<TypeId>,
+        output: Option<TypeId>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let mut args = c.group("(")?;
+        let source = self.value_at(&mut args, input, depth + 1)?;
+        args.eat(",");
+        args.done()?;
+        match output {
+            Some(ty) => self.convert_value(source, ty),
+            None => Ok(defer(source)),
+        }
+    }
+
+    pub(super) fn convert_value(&mut self, value: Expr, target: TypeId) -> Result<Expr> {
+        let source = value.ty;
+        self.core_paths = true;
+        if source == target {
+            // Shared and mutable references can share a representation.
+            // A local referent can give them a nontrivial conversion.
+            if self.prog.pointee(source).is_some() {
+                return Err("unsupported Rust pointer conversion".into());
+            }
+            return Ok(value);
+        }
+        // Only the lossless conversions supplied by core use the numeric
+        // cast IR. In particular, signed to unsigned is never implicit.
+        let wide = self.names.types.is_wide(target);
+        let signed = target == self.names.types.wide[1] || !wide && self.prog.is_signed(target);
+        let bits = if wide { 128 } else { self.prog.bits(target) };
+        let valid = if expr::integer(target) || wide {
+            source == BOOL
+                || source == RUST_CHAR && !signed && bits >= 32
+                || expr::integer(source) && self.prog.bits(source) < bits && (signed || !self.prog.is_signed(source))
+        } else {
+            matches!(
+                (source, target),
+                (UCHAR, RUST_CHAR)
+                    | (BOOL | SCHAR | UCHAR | SHORT | USHORT, FLOAT | DOUBLE)
+                    | (INT | UINT | FLOAT, DOUBLE)
+            )
+        };
+        if !valid {
+            return Err("unsupported Rust From conversion".into());
+        }
+        if wide {
+            self.wide_cast(value, target)
+        } else {
+            Ok(cast(value, target))
+        }
     }
 }

@@ -182,6 +182,8 @@ impl Names {
                 if matches!(
                     name,
                     "Some"
+                        | "From"
+                        | "Into"
                         | "PartialEq"
                         | "Eq"
                         | "Clone"
@@ -418,6 +420,8 @@ impl Names {
             Some(
                 "fmt::Debug"
                     | "hash::Hash"
+                    | "convert::From"
+                    | "convert::Into"
                     | "convert::TryInto"
                     | "convert::TryFrom"
                     | "cmp::PartialEq"

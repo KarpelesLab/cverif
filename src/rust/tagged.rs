@@ -359,7 +359,9 @@ impl Parser<'_, '_> {
         // until then, just like a literal constructor. In particular
         // the successful payload type can change across a question mark.
         let (failure, missing) = if let Some(&(ok, err)) = self.prog.rust_results.get(&ty) {
-            let error = project(self.prog, payload.clone(), err);
+            // The residual converts the error through From only on the
+            // returning path. An explicit Err constructor never converts.
+            let error = conversion::defer(project(self.prog, payload.clone(), err));
             payload = project(self.prog, payload, ok);
             let failure = match ret {
                 Some(ret) if self.prog.rust_polls.contains_key(&ret) => {

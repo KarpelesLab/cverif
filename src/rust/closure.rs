@@ -74,6 +74,7 @@ pub(super) enum Callback<'a> {
     Local(Closure<'a>),
     // Function items passed directly as callbacks have no captures.
     NonZero(nonzero::Item<'a>),
+    From(TypeId),
 }
 
 impl Callback<'_> {
@@ -287,6 +288,10 @@ impl<'a> Parser<'_, 'a> {
                 let [arg] = args.try_into().map_err(|_| "expected one NonZero callback argument")?;
                 return self.convert_nonzero(item, arg);
             }
+            Callback::From(target) => {
+                let [value] = args.try_into().map_err(|_| "expected one Rust conversion argument")?;
+                return self.convert_value(value, target);
+            }
             Callback::Local(call) => call,
         };
         if args.len() != call.params.len() || self.locals.len() > 16384 {
@@ -439,6 +444,13 @@ impl<'a> Parser<'_, 'a> {
         } else if let Some(item) = self.nonzero_member(&mut args) {
             args.done()?;
             return Ok(Callback::NonZero(item));
+        } else if let [ty, separator, method] = args.t
+            && separator.text == "::"
+            && method.text == "from"
+            && let Some(target) = self.conversion_owner(ty.text)
+        {
+            self.check_memory_method("from")?;
+            return Ok(Callback::From(target));
         } else {
             let name = args.binding_name()?;
             args.done()?;
