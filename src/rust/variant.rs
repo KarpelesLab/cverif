@@ -121,8 +121,7 @@ pub(super) fn scalar_pair<'a>(
     // Only an unsigned byte tag with range 0..=1 becomes an i1.
     // In contrast, a bool payload remains an i8 even if every variant
     // contains one. Higher argument bits remain unconstrained.
-    let tags = &p.rust_enums[&tag.ty];
-    if p.bits(tag.ty) == 8 && !p.is_signed(tag.ty) && tags.len() == 2 && tags.iter().all(|&k| k <= 1) {
+    if tagged::boolean_scalar(p, tag.ty) {
         tag.ty = BOOL;
     }
     if first.ty == BOOL {

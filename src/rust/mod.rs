@@ -89,6 +89,7 @@ pub(crate) struct Assumptions {
     pub float_minmax: bool,
     pub float_signum: bool,
     pub narrow_abi: bool,
+    pub boolean_enum_abi: bool,
     pub char_values: bool,
     pub non_null_values: bool,
     pub non_null_dangling: bool,
@@ -1437,7 +1438,12 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                     .iter()
                     .chain([&ty.ret])
                     .map(scalar)
-                    .any(|t| t != BOOL && prog.bits(t) < 32),
+                    .any(|t| prog.bits(t) < 32 && !tagged::boolean_scalar(prog, t)),
+            boolean_enum_abi: ty
+                .params
+                .iter()
+                .chain([&ty.ret])
+                .any(|&t| t != BOOL && tagged::boolean_scalar(prog, t)),
             slice_abi: ty
                 .params
                 .iter()

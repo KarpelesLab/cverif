@@ -9068,6 +9068,7 @@ impl<'a> CExec<'a> {
         }
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
+                || a.boolean_enum_abi
                 || a.track_caller
                 || a.int128_abi
                 || a.non_null_values
@@ -9234,6 +9235,9 @@ impl<'a> CExec<'a> {
         if p.rust.get(&fid).is_some_and(|a| a.narrow_abi) {
             // The opaque event ABI would constrain unspecified upper bits.
             return self.unsupported("out-of-line native Rust narrow integer call", e);
+        }
+        if p.rust.get(&fid).is_some_and(|a| a.boolean_enum_abi) {
+            return self.unsupported("out-of-line Rust boolean enum call", e);
         }
         if p.rust
             .get(&fid)
@@ -12336,6 +12340,7 @@ impl<'a> CExec<'a> {
             ctx.rust.int128_abi |= a.int128_abi;
             ctx.rust.float_abi |= a.float_abi;
             ctx.rust.narrow_abi |= a.narrow_abi;
+            ctx.rust.boolean_enum_abi |= a.boolean_enum_abi;
         }
         self.activations += 1;
         // An activation whose call stack is that of a cut point (or leads to one) names its

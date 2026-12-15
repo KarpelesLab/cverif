@@ -746,8 +746,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   following the tracked body remain unsupported.
 - For native 8-bit and 16-bit integers, the verifier leaves upper bits
   of incoming register and stack words unconstrained and checks only the
-  low bits of the result. Standalone native `bool` arguments and results use
-  a full word containing zero or one. For the C ABI, integer arguments
+  low bits of the result. Standalone `bool` arguments and results use
+  a full word containing zero or one. This also applies to fieldless
+  `repr(u8)` enums with exactly the discriminants 0 and 1. Signed
+  `repr(i8)` enums still use a byte under the native ABI.
+  For the C ABI, integer arguments
   and results smaller than a word are sign- or zero-extended as AAPCS
   requires.
 - Native `i64` and `u64` use AAPCS doubleword alignment, with the low

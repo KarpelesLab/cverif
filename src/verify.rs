@@ -8812,7 +8812,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         let yes = ctx.tm.konst(1, 1);
                         prove_eq(ctx, yes, valid, "Rust NonZero result validity")?;
                     }
-                    if w < 32 && ret_ty != crate::c::ast::BOOL && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi) {
+                    if w < 32
+                        && !crate::rust::tagged::boolean_scalar(p, ret_ty)
+                        && p.rust.get(&job.fid).is_some_and(|a| a.narrow_abi)
+                    {
                         let got = ctx.tm.trunc(m.regs[0], w);
                         prove_eq(ctx, v, got, "Rust narrow return value")?;
                     } else if w == 64 {
@@ -11156,7 +11159,11 @@ fn verify_attempt(
     for (i, &ty) in f.ty.params.iter().enumerate() {
         if Some(i) == dropped {
             let w = prog.bits(ty);
-            let vw = if ty == crate::c::ast::BOOL { 1 } else { w };
+            let vw = if crate::rust::tagged::boolean_scalar(prog, ty) {
+                1
+            } else {
+                w
+            };
             let narrow = ctx.named_sym(&format!("unpassed{i}:{vw}"), vw);
             args.push(ctx.tm.resize(narrow, w, false));
             continue;
@@ -11206,12 +11213,12 @@ fn verify_attempt(
         // field's extension, unlike a record with a single field.
         let carrier = crate::rust::unwrap_transparent(prog, ty);
         let w = prog.bits(carrier);
-        let unextended = carrier != crate::c::ast::BOOL && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi);
+        let is_bool = crate::rust::tagged::boolean_scalar(prog, carrier);
+        let unextended = !is_bool && prog.rust.get(&fid).is_some_and(|a| a.narrow_abi);
         if w < 32 && !unextended && locs.len() == 1 && !matches!(locs[0], Word::S(_)) {
             // The caller passes narrow arguments already extended to a full register: the
             // word *is* the extension of a narrow value (a fact the terms can then use, which
             // a side condition on a 32-bit symbol would hide from the normaliser).
-            let is_bool = carrier == crate::c::ast::BOOL;
             let (name, vw) = match locs[0] {
                 Word::Reg(n) | Word::S(n) => (format!("r{n}"), if is_bool { 1 } else { w }),
                 Word::Stack(off) => (format!("stk{off}"), if is_bool { 1 } else { w }),
@@ -12243,6 +12250,11 @@ fn verify_attempt(
         out.report
             .assumes
             .push("Rust native 8-bit and 16-bit integer arguments and results use only the low bits".into());
+    }
+    if ctx.rust.boolean_enum_abi {
+        out.report
+            .assumes
+            .push("Standalone Rust repr(u8) enums with discriminants 0 and 1 use a full zero-extended word".into());
     }
     if ctx.rust.int128_abi {
         out.report.assumes.push("Rust native 128-bit integers pass as two aligned 64-bit halves, low half first, and return through an 8-byte aligned buffer in r0".into());

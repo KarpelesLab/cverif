@@ -51,3 +51,47 @@ fn bool_return_requires_zero_or_one() {
     let good = "#[no_mangle] pub fn f(x:bool)->bool{x}";
     assert_eq!(check(good, &[0x70, 0x47]).funcs[0].status, Status::Proved);
 }
+
+#[test]
+fn unsigned_byte_enums_with_boolean_discriminants() {
+    let src = include_str!("corpus/rust_boolean_enum.rs");
+    let changed = src
+        .replace("Flag::Off => Flag::On", "Flag::Off => Flag::Off")
+        .replace("== Flag::Off", "!= Flag::Off")
+        .replace("x < y", "x <= y")
+        .replace("x.cmp(&y)", "y.cmp(&x)")
+        .replace("x as u32", "(x as u32) ^ 1");
+    let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_boolean_enum", 7, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 7);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn only_the_exact_boolean_enum_domain_has_extended_native_words() {
+    let rank = "#[repr(u8)] enum E{A,B} #[no_mangle] fn f(x:E)->u32 {x as u32}";
+    let ret = "#[repr(u8)] enum E{A,B} #[no_mangle] fn f(x:u8)->E {E::A}";
+    let identity = &[0x70, 0x47];
+    // movs r0, #1; lsls r0, r0, #16; bx lr. Low 16 bits are zero.
+    let high = &[1, 0x20, 0, 4, 0x70, 0x47];
+    let f = check(rank, identity).funcs.remove(0);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(f.assumes.iter().any(|s| s.contains("zero-extended word")), "{f:?}");
+    assert!(!f.assumes.iter().any(|s| s.contains("only the low bits")), "{f:?}");
+    assert!(matches!(check(ret, high).funcs[0].status, Status::Mismatch(_)));
+    for (old, new) in [
+        ("repr(u8)", "repr(i8)"),
+        ("repr(u8)", "repr(u16)"),
+        ("A,B", "A,B=2"),
+        ("A,B", "A,B,C"),
+    ] {
+        let f = check(&rank.replace(old, new), identity).funcs.remove(0);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{new} {f:?}");
+        let f = check(&ret.replace(old, new), high).funcs.remove(0);
+        assert_eq!(f.status, Status::Proved, "{new} {f:?}");
+    }
+}
