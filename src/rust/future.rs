@@ -85,7 +85,7 @@ impl<'a> Parser<'_, 'a> {
         })
     }
 
-    pub(super) fn poll_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+    pub(super) fn poll_annotation(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
         let inner = self.output_argument(c)?;
         self.poll_type(inner)
     }

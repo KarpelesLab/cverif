@@ -318,3 +318,20 @@ fn payload_facts_require_exact_names_and_native_integer_variants() {
         assert!(cverif::c::parse_text("app.rs", src, &opts).is_err(), "{src}");
     }
 }
+
+#[test]
+fn joint_type_delimiters_leave_operators_intact() {
+    let source = "use core::task::Poll;
+        #[no_mangle] fn f(mut x:u32)->u32{
+            x >>= 1;
+            let y:Option<u32>=Some(x);
+            let p:Poll<Result<u32,u32>>=Poll::Ready(Ok(y.unwrap()));
+            match p { Poll::Ready(Ok(n)) if n>=1 => n, _=>0 }
+        }";
+    // lsrs r0,r0,#1 ; bx lr
+    let code = &[0x40, 0x08, 0x70, 0x47];
+    assert_eq!(status(source, code), Status::Proved);
+    for s in [source.replace(">>= 1", ">>= 2"), source.replace(">=1", ">=2")] {
+        assert!(matches!(status(&s, code), Status::Mismatch(_)));
+    }
+}

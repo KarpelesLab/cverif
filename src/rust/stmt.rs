@@ -220,7 +220,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(SK::Block(setup))
     }
 
-    pub(super) fn local_type(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+    pub(super) fn local_type(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
         let mut path = *c;
         if let Ok(name) = methods::qualified(&mut path, &self.names, self.module)
             && self.names.standard_item(&name) == Some("task::Poll")
@@ -257,6 +257,33 @@ impl<'a> Parser<'_, 'a> {
         } else {
             c.ty(self.prog, &self.names, self.module)
         }
+    }
+
+    // Rust lexes a closing angle adjacent to the initializer as >=
+    // or >>=, e.g. let x:Option<u8>=None. Separate the equals only in a
+    // type annotation, preserving comparisons and shifts inside groups.
+    fn binding_type(&mut self, c: &mut Cursor<'_>) -> Result<(TypeId, bool)> {
+        let mut scan = *c;
+        while !matches!(scan.peek(), "=" | ";" | "") {
+            match scan.peek() {
+                ">=" | ">>=" => {
+                    let mut tokens = c.t[..c.t.len() - scan.t.len() + 1].to_vec();
+                    tokens.last_mut().unwrap().text = scan.next()?.strip_suffix('=').unwrap();
+                    let mut annotation = Cursor::new(&tokens, c.file);
+                    let ty = self.local_type(&mut annotation)?;
+                    annotation.done()?;
+                    *c = scan;
+                    return Ok((ty, true));
+                }
+                "(" | "[" | "{" => {
+                    scan.group(scan.peek())?;
+                }
+                _ => {
+                    scan.next()?;
+                }
+            }
+        }
+        Ok((self.local_type(c)?, false))
     }
 
     pub(super) fn return_statement(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<SK> {
@@ -315,8 +342,14 @@ impl<'a> Parser<'_, 'a> {
             }
             c.eat("mut");
             let name = c.binding_name()?;
-            let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
+            let (ty, joint) = if c.eat(":") {
+                let (ty, joint) = self.binding_type(c)?;
+                (Some(ty), joint)
+            } else {
+                (None, false)
+            };
             if let Some(ty @ (UINT | INT)) = ty
+                && !joint
                 && c.eat(";")
             {
                 // Rust checks definite initialization. An asm output can
@@ -326,7 +359,9 @@ impl<'a> Parser<'_, 'a> {
                 self.scope.push(id);
                 return Ok(SK::Empty);
             }
-            c.expect("=")?;
+            if !joint {
+                c.expect("=")?;
+            }
             if ty.is_none()
                 && let Some(init) = self.bind_future(name, c, depth)?
             {
