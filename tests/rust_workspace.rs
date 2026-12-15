@@ -466,6 +466,78 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
 }
 
 #[test]
+fn generated_modules_use_the_callers_files_and_reject_ambiguous_or_recursive_paths() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+    let dir = fixture(&format!("cargo-modules-{}", std::process::id()));
+    let dep = dir.join("dep");
+    let app = dir.join("app");
+    fs::create_dir_all(&dep).unwrap();
+    fs::create_dir_all(app.join("data")).unwrap();
+    let main = app.join("main.rs");
+    let helper = dep.join("lib.rs");
+    let data = app.join("data.rs");
+    let stream = [
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n");
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    let roots = [main.clone(), helper.clone()];
+    fs::write(
+        &helper,
+        r#"
+        #[macro_export] macro_rules! declare {
+            ($name:ident) => { mod $name; };
+            ($name:ident,$path:literal) => { #[path=$path] mod $name; };
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(dep.join("data.rs"), "pub fn inc(x:u32)->u32 { x }").unwrap();
+    let source = r#"
+        use math::declare as include_board;
+        include_board!(data);
+        #[no_mangle] pub fn f(x:u32)->u32 { data::inc(x) }
+    "#;
+    fs::write(&main, source).unwrap();
+    let error = || c::parse_files(&roots, &opts).err().unwrap();
+    assert!(error().contains("missing Rust module 'data'"));
+    fs::write(&data, "pub fn inc(x:u32)->u32 { x.wrapping_add(3) }").unwrap();
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for paths in [roots.to_vec(), vec![data.clone(), main.clone(), helper.clone()]] {
+        let p = c::parse_files(&paths, &opts).unwrap();
+        assert_eq!(p.units.len(), 2);
+        assert_eq!(p.files.len(), 3);
+        let report = verify(&p, &image, &Default::default());
+        assert_eq!(
+            report.funcs.iter().find(|f| f.name == "f").unwrap().status,
+            Status::Proved
+        );
+        assert!(report.src_points.iter().any(|point| Path::new(&point.file) == data));
+    }
+    fs::write(&main, format!("{source} unknown!();")).unwrap();
+    assert!(error().contains("unsupported Rust item macro 'unknown!'"));
+    fs::write(&main, source).unwrap();
+    fs::write(app.join("data/mod.rs"), "pub fn inc(x:u32)->u32 { x }").unwrap();
+    assert!(error().contains("ambiguous Rust module 'data'"));
+    let (program, skipped) = c::parse_files_lenient(&roots, &opts).unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, main);
+    assert!(!program.funcs.iter().any(|func| &*func.name == "f"));
+    fs::write(&main, r#"math::declare!(looped,"main.rs");"#).unwrap();
+    assert!(error().contains("cyclic Rust module"));
+    fs::write(&main, r#"math::declare!(a,"data.rs"); math::declare!(a,"data.rs");"#).unwrap();
+    assert!(error().contains("ambiguous Rust module 'a'"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     use std::{fs, process::Command};
     let target = "thumbv7em-none-eabi";
@@ -521,6 +593,11 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
         r#"#![no_std]
         #[macro_use(tweak, make_function)] extern crate my_math;
         make_function!(item_macro);
+        use my_math::mount as attach;
+        attach!(wire);
+        emit_from_wire!(from_late);
+        my_math::bring!(definitions);
+        from_file!(from_brought);
         use my_math::{add as inc, Word as Number};
         #[unsafe(no_mangle)]
         pub extern "C" fn via_macro(x:Number)->Number { tweak!(x) }
@@ -542,6 +619,7 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
             pub extern "C" fn prelude_glob(x:u32)->u32 { tweak!(x).wrapping_add(45) }
         }
         mod nested {
+            my_math::mount!(alternate,"custom.rs");
             use my_math::prelude::*;
             #[unsafe(no_mangle)]
             pub extern "C" fn macro_from_glob(x:Word)->Word { changed!(x).wrapping_add(31) }
@@ -551,7 +629,55 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     "#,
     )
     .unwrap();
+    let wire = app.join("src/wire");
+    fs::create_dir_all(&wire).unwrap();
+    fs::write(
+        app.join("src/wire.rs"),
+        r#"
+        my_math::mount!(payload);
+        #[macro_export]
+        macro_rules! emit_from_wire {
+            ($name:ident) => {
+                #[unsafe(no_mangle)]
+                pub fn $name(x:u32)->u32 { my_math::add(x).wrapping_add(69) }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let payload = wire.join("payload.rs");
+    let generated = r#"#[unsafe(no_mangle)] pub fn from_generated(x:u32)->u32 { my_math::add(x).wrapping_add(61) }"#;
+    fs::write(&payload, generated).unwrap();
+    fs::create_dir_all(app.join("src/nested")).unwrap();
+    fs::write(
+        app.join("src/nested/custom.rs"),
+        generated
+            .replace("from_generated", "from_custom")
+            .replace("(61)", "(63)"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/definitions.rs"),
+        r#"
+        macro_rules! from_file {
+            ($name:ident) => {
+                #[unsafe(no_mangle)]
+                pub fn $name(x:u32)->u32 { my_math::add(x).wrapping_add(65) }
+            }
+        }
+    "#,
+    )
+    .unwrap();
     let body = r#"#![no_std]
+        #[macro_export]
+        macro_rules! mount {
+            ($name:ident) => { pub mod $name; #[cfg(target_pointer_width="64")] mod disabled; };
+            ($name:ident, $path:literal) => { #[path=$path] mod $name; };
+        }
+        #[macro_export]
+        macro_rules! bring {
+            ($name:ident) => { #[macro_use] mod $name; };
+        }
         pub type Word = u32;
         pub const BASE: Word = 2;
         #[cfg(all(feature="fast", feature="more"))]
@@ -656,6 +782,10 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
                 "item_by_path",
                 "item_from_glob",
                 "prelude_glob",
+                "from_generated",
+                "from_custom",
+                "from_brought",
+                "from_late",
                 "macro_from_glob"
             ]
             .iter()
@@ -670,6 +800,28 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     for metadata in [false, true] {
         check(metadata, "PROVED");
     }
+    fs::write(&payload, generated.replace("(61)", "(62)")).unwrap();
+    let changed = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&obj)
+        .arg("--cargo-messages")
+        .arg(&messages)
+        .arg("--cargo-metadata")
+        .arg(&graph)
+        .args(["--cargo-crate", "consumer"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&changed.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("MISMATCH") && line.contains("from_generated")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("PROVED") && line.contains("from_custom")),
+        "{text}"
+    );
+    fs::write(&payload, generated).unwrap();
     fs::write(&child, body.replace("wrapping_add(1)", "wrapping_add(4)")).unwrap();
     for metadata in [false, true] {
         check(metadata, "MISMATCH");

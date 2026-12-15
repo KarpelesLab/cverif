@@ -285,8 +285,14 @@ visible path-based macros, including public re-exports. A macro and a
 function with the same name can coexist. An explicit macro import takes
 precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
-globs, cyclic glob dependencies, and external macros needed to discover
-source modules remain unsupported.
+globs and cyclic glob dependencies remain unsupported.
+
+An item macro from a dependency can emit `mod packet;`, a module with
+a literal `#[path]`, or a `#[macro_use]` module. cverif follows those
+declarations relative to the file and module that invoked the macro.
+Nested files can use imported macros themselves. Missing, ambiguous
+or recursive module files prevent reading the crate. Reading a source
+string with `rust::parse_text` still requires all modules to be inline.
 
 Expansion handles item and expression invocations, common captures and
 nested repetitions. An expression capture can include explicit type

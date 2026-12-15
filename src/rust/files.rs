@@ -4,12 +4,15 @@
 use super::{Cursor, Options, Result, Token, cfg, lex, macros, modules};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+#[derive(Clone)]
 pub(crate) struct Source {
     pub path: PathBuf,
     pub module: String,
-    pub text: String,
+    text: Arc<str>,
+    dir: PathBuf,
+    depth: usize,
 }
 
 impl Source {
@@ -18,7 +21,21 @@ impl Source {
             path: path.into(),
             module: String::new(),
             text: text.into(),
+            dir: path.parent().unwrap_or(Path::new("")).into(),
+            depth: 0,
         }
+    }
+
+    fn read(path: &Path, module: &str, dir: &Path, depth: usize) -> Result<Self> {
+        Ok(Self {
+            path: path.into(),
+            module: module.to_owned(),
+            text: std::fs::read_to_string(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .into(),
+            dir: dir.into(),
+            depth,
+        })
     }
 
     fn expand<'s>(
@@ -34,7 +51,7 @@ impl Source {
 
 fn texts<'s>(sources: &'s [Source], libraries: Option<&'s super::Libraries>) -> macros::Sources<'s> {
     macros::Sources::new(
-        sources.iter().map(|s| (s.module.as_str(), s.text.as_str())).collect(),
+        sources.iter().map(|s| (s.module.as_str(), s.text.as_ref())).collect(),
         libraries,
     )
 }
@@ -46,7 +63,17 @@ pub(super) fn tokens<'s>(
     opts: &Options,
     libraries: &'s super::Libraries,
 ) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports, macros::Calls)> {
+    expand(sources, opts, libraries, false)
+}
+
+fn expand<'s>(
+    sources: &'s [Source],
+    opts: &Options,
+    libraries: &'s super::Libraries,
+    discovering: bool,
+) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports, macros::Calls)> {
     let mut files = texts(sources, Some(libraries));
+    files.discovering = discovering;
     let raw = sources
         .iter()
         .map(|source| cfg::select(lex::lex(&source.text)?, opts))
@@ -60,7 +87,7 @@ pub(super) fn tokens<'s>(
         let inherited = scopes.remove(&source.module).unwrap_or_default();
         let expansion = macros::expand(selected, opts, &source.module, inherited, &files)?;
         calls.extend(expansion.calls);
-        if let Some(module) = expansion.missing {
+        if !discovering && let Some(module) = expansion.missing {
             return Err(format!("external macro module '{module}' needs a source file"));
         }
         for (name, body) in expansion.exports {
@@ -74,28 +101,133 @@ pub(super) fn tokens<'s>(
     Ok((tokens, exports, calls))
 }
 
-pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<Vec<Source>>>>;
+/// Cargo's actual macro definitions become available during assembly, in
+/// dependency order. Freeze any files they introduce before allocating
+/// source IDs. Alternative C readings must reuse this exact file set.
+pub(crate) struct CrateFiles {
+    initial: Vec<Source>,
+    expanded: Option<OnceLock<Result<Vec<Source>>>>,
+}
+
+impl CrateFiles {
+    pub(crate) fn new(initial: Vec<Source>, deferred: bool) -> Self {
+        Self {
+            initial,
+            expanded: deferred.then(OnceLock::new),
+        }
+    }
+
+    pub(crate) fn complete(&self, opts: &Options, libraries: &super::Libraries) -> Result<&[Source]> {
+        let Some(expanded) = &self.expanded else {
+            return Ok(&self.initial);
+        };
+        expanded
+            .get_or_init(|| discover(self.initial.clone(), opts, libraries))
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
+    }
+}
+
+/// Expand from frozen text until every active external module has its
+/// own source. A new file can in turn import a macro or use one inherited
+/// from its parent. Never silently substitute a file for an earlier one.
+fn discover(mut sources: Vec<Source>, opts: &Options, libraries: &super::Libraries) -> Result<Vec<Source>> {
+    for _ in 0..=48 {
+        let (expanded, _, _) = expand(&sources, opts, libraries, true)?;
+        let known = sources
+            .iter()
+            .map(|file| (file.module.as_str(), file))
+            .collect::<HashMap<_, _>>();
+        let mut seen = HashSet::new();
+        let mut next = Vec::new();
+        for (source, tokens) in sources.iter().zip(&expanded) {
+            let attrs = source.path.parent().unwrap_or(Path::new(""));
+            let mut children = Vec::new();
+            scan(
+                Cursor::new(tokens, 0),
+                &source.module,
+                &source.dir,
+                attrs,
+                source.depth,
+                &mut children,
+            )
+            .map_err(|e| format!("{}: {e}", source.path.display()))?;
+            for child in children {
+                if !seen.insert(child.module.clone()) {
+                    return Err(format!("ambiguous Rust module '{}'", child.module));
+                }
+                if let Some(previous) = known.get(child.module.as_str()) {
+                    if previous.path != child.path || previous.dir != child.dir {
+                        return Err(format!(
+                            "macro expansion changed the file for Rust module '{}'",
+                            child.module
+                        ));
+                    }
+                    continue;
+                }
+                if sources.len() + next.len() >= u16::MAX as usize {
+                    return Err("too many Rust module files".into());
+                }
+                let canonical = child
+                    .path
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", child.path.display()))?;
+                let mut ancestor = child.module.as_str();
+                while !ancestor.is_empty() {
+                    ancestor = ancestor.rsplit_once("::").map_or("", |(parent, _)| parent);
+                    if let Some(file) = known.get(ancestor)
+                        && file.path.canonicalize().is_ok_and(|path| path == canonical)
+                    {
+                        return Err(format!("cyclic Rust module at {}", child.path.display()));
+                    }
+                }
+                next.push(Source::read(&child.path, &child.module, &child.dir, child.depth)?);
+            }
+        }
+        if next.is_empty() {
+            if seen.len() + 1 != sources.len() {
+                return Err("macro expansion changed the Rust module tree".into());
+            }
+            return Ok(sources);
+        }
+        sources.extend(next);
+    }
+    Err("Rust module discovery limit".into())
+}
+
+pub(crate) type Inputs = HashMap<PathBuf, Result<Arc<CrateFiles>>>;
 
 /// A directory supplies both crate roots and modules. Descendants of
 /// another supplied crate are read through that crate only. In particular
 /// `math.rs` is not also read as an unrelated crate named `math`.
-pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathBuf>, Inputs) {
+pub(crate) fn prepare(
+    paths: &[PathBuf],
+    opts: &crate::c::Options,
+    read_cargo: impl FnOnce(&[PathBuf], &Inputs),
+) -> (Vec<PathBuf>, Inputs) {
     let mut inputs = Inputs::new();
     let mut nested = HashSet::new();
     for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
         let mut loader = Loader {
             opts: opts.rust_options(path),
             loaded: 0,
+            deferred: false,
             active: HashSet::new(),
         };
         let root = path.parent().unwrap_or(Path::new(""));
-        let result = loader.read(path, "", root, 0, Vec::new()).map(|sources| {
+        let result = loader.read(path, "", root, 0, Vec::new()).and_then(|mut sources| {
+            // Without Cargo edges we already know every possible import.
+            if loader.deferred && loader.opts.dependencies.is_empty() {
+                sources = discover(sources, loader.opts, &super::Libraries::default())?;
+                loader.deferred = false;
+            }
             for source in sources.iter().skip(1) {
                 if let Ok(file) = source.path.canonicalize() {
                     nested.insert(file);
                 }
             }
-            Arc::new(sources)
+            Ok(Arc::new(CrateFiles::new(sources, loader.deferred)))
         });
         inputs.insert(path.clone(), result);
     }
@@ -106,6 +238,31 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
         .enumerate()
         .map(|(i, t)| (&t.path, i))
         .collect();
+    // A directory supplied alongside Cargo may also list a file that
+    // only a dependency macro can reveal as a child. Discover it before
+    // trying to preprocess that file as a separate translation unit.
+    if inputs.values().flatten().any(|files| files.expanded.is_some())
+        && inputs
+            .keys()
+            .any(|path| !ranks.contains_key(path) && !path.canonicalize().is_ok_and(|file| nested.contains(&file)))
+    {
+        let roots = opts
+            .rust_targets
+            .iter()
+            .filter(|target| inputs.contains_key(&target.path))
+            .map(|target| target.path.clone())
+            .collect::<Vec<_>>();
+        read_cargo(&roots, &inputs);
+        for files in inputs.values().flatten() {
+            if let Some(Ok(sources)) = files.expanded.as_ref().and_then(OnceLock::get) {
+                nested.extend(
+                    sources[files.initial.len()..]
+                        .iter()
+                        .filter_map(|f| f.path.canonicalize().ok()),
+                );
+            }
+        }
+    }
     if !nested.is_empty() {
         paths.retain(|path| {
             ranks.contains_key(path)
@@ -132,6 +289,7 @@ pub(crate) fn prepare(paths: &[PathBuf], opts: &crate::c::Options) -> (Vec<PathB
 struct Loader<'a> {
     opts: &'a Options,
     loaded: usize,
+    deferred: bool,
     active: HashSet<PathBuf>,
 }
 
@@ -152,11 +310,7 @@ impl Loader<'_> {
         if self.loaded > u16::MAX as usize {
             return Err("too many Rust module files".into());
         }
-        let source = Source {
-            path: path.into(),
-            module: module.to_owned(),
-            text: std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
-        };
+        let source = Source::read(path, module, dir, depth)?;
         let attrs = path.parent().unwrap_or(Path::new(""));
         // A #[macro_use] file can define the next item, including another
         // external module. Freeze the prefix through that file, then expand
@@ -167,6 +321,7 @@ impl Loader<'_> {
             let mut expansion = source
                 .expand(self.opts, scope.clone(), &texts(&prefix, None))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            self.deferred |= expansion.deferred;
             let mut children = Vec::new();
             scan(
                 Cursor::new(&expansion.tokens, 0),
@@ -278,4 +433,29 @@ fn scan(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_assembly_reuses_generated_module_sources() {
+        let dir = std::env::temp_dir().join(format!("cverif-frozen-modules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = r#"
+            mod exports { #[macro_export] macro_rules! mount { () => { mod child; } } }
+            crate::mount!();
+        "#;
+        let files = CrateFiles::new(vec![Source::root(&dir.join("lib.rs"), source)], true);
+        let child = dir.join("child.rs");
+        let original = "pub fn f() -> u32 { 1 }";
+        std::fs::write(&child, original).unwrap();
+        let opts = Options::default();
+        let libs = super::super::Libraries::new();
+        let read = || files.complete(&opts, &libs).unwrap()[1].text.as_ref();
+        assert_eq!(read(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(read(), original);
+    }
 }

@@ -45,8 +45,9 @@ pub(super) type Exports = HashMap<String, Arc<[String]>>;
 pub(super) struct Sources<'s> {
     paths: paths::Paths<'s>,
     pub files: HashMap<&'s str, &'s str>,
-    // The module loader only discovers files. The second pass can use
-    // exactly those Cargo dependencies already parsed from frozen inputs.
+    // Discovery can repeat with more files and dependencies. Only the
+    // final expansion can report a missing item macro as an error.
+    pub discovering: bool,
     pub libraries: Option<&'s super::Libraries>,
 }
 
@@ -60,12 +61,15 @@ pub(super) struct Expansion<'s> {
     /// Expansion pauses at an external #[macro_use] whose text is still
     /// needed. No subsequent items can be expanded in the old scope.
     pub missing: Option<String>,
+    /// An item may introduce a module once path imports are available.
+    pub deferred: bool,
 }
 
 struct Expander<'o, 's> {
     opts: &'o Options,
     sources: &'o Sources<'s>,
     missing: Option<String>,
+    deferred: bool,
     calls: Calls,
     defs: Scope<'s>,
     exports: Exports,
@@ -83,6 +87,7 @@ impl<'s> Sources<'s> {
     pub(super) fn new(files: HashMap<&'s str, &'s str>, libraries: Option<&'s super::Libraries>) -> Self {
         Self {
             files,
+            discovering: libraries.is_none(),
             libraries,
             paths: paths::Paths::default(),
         }
@@ -131,7 +136,10 @@ pub(super) fn expand<'s>(
         && sources.paths.empty()
         && !tokens.windows(2).any(|t| {
             t[0].text == "macro_use"
-                || (matches!(t[0].text, "macro_rules" | "cfg") || builtin::standard(t[0].text)) && t[1].text == "!"
+                || t[1].text == "!"
+                    && (sources.libraries.is_none()
+                        || matches!(t[0].text, "macro_rules" | "cfg")
+                        || builtin::standard(t[0].text))
         })
     {
         return Ok(Expansion {
@@ -140,12 +148,14 @@ pub(super) fn expand<'s>(
             exports: Exports::new(),
             children: HashMap::new(),
             missing: None,
+            deferred: false,
         });
     }
     let mut expander = Expander {
         opts,
         sources,
         missing: None,
+        deferred: false,
         calls: Calls::default(),
         defs,
         exports: Exports::new(),
@@ -162,6 +172,7 @@ pub(super) fn expand<'s>(
         tokens: out,
         children: expander.children,
         missing: expander.missing,
+        deferred: expander.deferred,
     })
 }
 
@@ -283,11 +294,10 @@ impl<'s> Expander<'_, 's> {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
                 let Some(generated) = self.invoke(&name, args, line)? else {
-                    // Dependency definitions are available on the second
-                    // pass. Only it can accept an imported item expansion.
-                    // An external module generated here still requires a
-                    // matching frozen source file.
-                    if self.sources.libraries.is_none() {
+                    // An imported macro may itself declare the file
+                    // exporting this definition.
+                    if self.sources.discovering {
+                        self.deferred = true;
                         continue;
                     }
                     return Err(format!("unsupported Rust item macro '{name}!'"));

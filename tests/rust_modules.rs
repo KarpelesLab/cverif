@@ -106,6 +106,23 @@ fn write(dir: &Path, name: &str, src: &str) -> PathBuf {
 }
 
 #[test]
+fn path_invoked_local_macros_discover_their_files_during_directory_loading() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-macro-module");
+    let source = r#"
+        mod exports { #[macro_export] macro_rules! mount { ($name:ident) => { mod $name; } } }
+        crate::mount!(math);
+    "#;
+    let root = write(&dir, "lib.rs", source);
+    let child = write(&dir, "math.rs", "#[no_mangle] pub fn f(x:u32)->u32 { x }");
+    let p = cverif::c::parse_files(&[child, root.clone()], &Default::default()).unwrap();
+    assert_eq!(p.units.len(), 1);
+    assert_eq!(p.files.len(), 2);
+    assert_eq!(p.funcs.len(), 1);
+    // Parsing an in-memory string still never reads neighboring files.
+    assert!(cverif::rust::parse_text(root.to_str().unwrap(), source).is_err());
+}
+
+#[test]
 fn module_paths_and_file_numbers_are_shared_in_either_input_order() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-files");
     let root = write(

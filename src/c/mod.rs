@@ -300,9 +300,18 @@ impl Options {
     }
 }
 
+fn prepare_files(paths: &[PathBuf], opts: &Options) -> (Vec<PathBuf>, crate::rust::files::Inputs) {
+    crate::rust::files::prepare(paths, opts, |roots, inputs| {
+        // Only needed for directories overlapping a Cargo build. Populate
+        // its frozen module files. The normal reading reports any errors
+        // with their original unit indices and respects lenient mode.
+        let _ = parse_units_collect(roots, opts, false, inputs);
+    })
+}
+
 /// Parse C translation units and Rust source files (.rs) into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
-    let (paths, rust) = crate::rust::files::prepare(paths, opts);
+    let (paths, rust) = prepare_files(paths, opts);
     parse_units_collect(&paths, opts, false, &rust).map_err(|mut v| v.swap_remove(0).1)
 }
 
@@ -314,7 +323,7 @@ pub fn parse_files_lenient(
     paths: &[PathBuf],
     opts: &Options,
 ) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
-    let (mut paths, rust) = crate::rust::files::prepare(paths, opts);
+    let (mut paths, rust) = prepare_files(paths, opts);
     let mut skipped = Vec::new();
     loop {
         match parse_units_collect(&paths, opts, true, &rust) {
@@ -1302,7 +1311,7 @@ struct Fail {
 struct Pre {
     // Rust units have no C tokens or alternative preprocessor readings.
     // Keep the source for reassembly when a C unit has another reading.
-    rust: Option<std::sync::Arc<Vec<crate::rust::files::Source>>>,
+    rust: Option<std::sync::Arc<crate::rust::files::CrateFiles>>,
     toks: Vec<lex::Token>,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
@@ -1329,9 +1338,10 @@ struct Pre {
 }
 
 impl Pre {
-    fn rust(src: std::sync::Arc<Vec<crate::rust::files::Source>>) -> Self {
+    fn rust(src: std::sync::Arc<crate::rust::files::CrateFiles>) -> Self {
         Self {
-            files: src.iter().map(|f| f.path.clone()).collect(),
+            // Rust paths belong to the complete module set at assembly.
+            files: Vec::new(),
             rust: Some(src),
             toks: Vec::new(),
             auto_fill: None,
@@ -1360,7 +1370,8 @@ impl Pre {
 pub(crate) fn rust_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     let path = Path::new(name);
     let source = crate::rust::files::Source::root(path, src);
-    assemble(&[path.into()], opts, &[&Pre::rust(std::sync::Arc::new(vec![source]))])
+    let sources = crate::rust::files::CrateFiles::new(vec![source], false);
+    assemble(&[path.into()], opts, &[&Pre::rust(std::sync::Arc::new(sources))])
         .map(|(prog, _)| prog)
         .map_err(|mut errors| errors.swap_remove(0).1)
 }
@@ -1390,11 +1401,18 @@ fn assemble(
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
         let pre = pres[index];
+        let sources = pre
+            .rust
+            .as_ref()
+            .map(|src| src.complete(opts.rust_options(path), &libraries))
+            .transpose()
+            .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
         let (files, auto_fill, contract, sem) = (&pre.files, pre.auto_fill, pre.contract, &pre.sem);
+        let rust_files = sources.unwrap_or_default().iter().map(|source| &source.path);
         // File ids are per translation unit; map them onto the program-wide table, in which a
         // file has one id however many units include it.
-        let mut ids: Vec<u16> = Vec::with_capacity(files.len());
-        for f in files {
+        let mut ids: Vec<u16> = Vec::with_capacity(files.len() + rust_files.len());
+        for f in files.iter().chain(rust_files) {
             let name = f.display().to_string();
             let id = match file_ids.get(&name) {
                 Some(id) => *id,
@@ -1410,7 +1428,7 @@ fn assemble(
             };
             ids.push(id);
         }
-        let d = if let Some(src) = &pre.rust {
+        let d = if let Some(src) = sources {
             // Cargo normally copies the build's rust-src selection into each
             // target. Library callers can also configure it after loading Cargo.
             let rust = opts.rust_options(path);
