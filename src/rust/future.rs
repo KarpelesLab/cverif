@@ -40,6 +40,35 @@ pub(super) fn poll_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     Ok(ty)
 }
 
+// Separate the outer bracket from a nested result, including the
+// joint closing token in Poll<Result<T, E>>.
+fn parse_output<T>(c: &mut Cursor<'_>, parse: impl FnOnce(&mut Cursor<'_>) -> Result<T>) -> Result<T> {
+    c.expect("<")?;
+    let (tokens, joint) = bounds::type_tokens(c, true)?;
+    let mut split;
+    let mut inner = if joint {
+        split = tokens.t.to_vec();
+        split.last_mut().unwrap().text = ">";
+        Cursor::new(&split, tokens.file)
+    } else {
+        c.eat(",");
+        c.expect(">")?;
+        tokens
+    };
+    let result = parse(&mut inner)?;
+    inner.done()?;
+    Ok(result)
+}
+
+fn output_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
+    if c.peek() == "(" && c.t.get(1).is_some_and(|t| t.text == ")") {
+        c.group("(")?.done()?;
+        Ok(VOID)
+    } else {
+        tagged::signature_type(c, prog, names, module, false)
+    }
+}
+
 impl<'a> Parser<'_, 'a> {
     fn poll_type(&mut self, inner: TypeId) -> Result<TypeId> {
         self.core_paths = true;
@@ -47,28 +76,13 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn output_argument(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
-        c.expect("<")?;
-        let (tokens, joint) = bounds::type_tokens(c, true)?;
-        let mut split;
-        let mut inner = if joint {
-            split = tokens.t.to_vec();
-            split.last_mut().unwrap().text = ">";
-            Cursor::new(&split, tokens.file)
-        } else {
-            c.eat(",");
-            c.expect(">")?;
-            tokens
-        };
-        let ty = if inner.peek() == "(" && inner.t.get(1).is_some_and(|t| t.text == ")") {
-            inner.group("(")?.done()?;
-            VOID
-        } else if inner.peek() == "Option" {
-            self.option_annotation(&mut inner)?
-        } else {
-            tagged::signature_type(&mut inner, self.prog, &self.names, self.module, false)?
-        };
-        inner.done()?;
-        Ok(ty)
+        parse_output(c, |inner| {
+            if inner.peek() == "Option" {
+                self.option_annotation(inner)
+            } else {
+                output_type(inner, self.prog, &self.names, self.module)
+            }
+        })
     }
 
     pub(super) fn poll_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {

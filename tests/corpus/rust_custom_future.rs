@@ -21,7 +21,7 @@ mod steps {
     impl Task for Once {
         type Output = u32;
         #[inline(never)]
-        fn poll(mut self: Pinned<&mut Self>, _: &mut Cx<'_>) -> State<Self::Output> {
+        fn poll(mut self: Pinned<&mut Once>, _: &mut Cx<'_>) -> State<u32> {
             if self.first {
                 self.first = false;
                 self.word = self.word.wrapping_add(STEP);

@@ -521,3 +521,43 @@ fn borrowed_poll_writes_are_observable_even_with_a_constant_return() {
         assert!(matches!(check(&changed), Status::Unsupported(_)), "{changed}");
     }
 }
+
+#[test]
+fn concrete_future_signatures_must_agree_with_the_impl() {
+    let source = r#"
+        use core::{future::Future, pin::{Pin,pin}, task::{Context,Poll,Waker}};
+        struct Step(u32);
+        struct Other(u32);
+        impl Future for Step {
+            fn poll(self: Pin<&mut Step>, _: &mut Context<'_>) -> Poll<Result<u32,u32>> {
+                if self.0 == 5 { return Poll::Ready(Err(5)); }
+                Poll::Ready(Ok(self.0))
+            }
+            type Output = Result<u32,u32>;
+        }
+        #[no_mangle] pub fn f(x:u32) -> u32 {
+            let mut cx=Context::from_waker(Waker::noop());
+            let next=pin!(Step(x));
+            match next.poll(&mut cx) {
+                Poll::Ready(Ok(v)) => v,
+                Poll::Ready(Err(e)) => e,
+                Poll::Pending => 0,
+            }
+        }
+    "#;
+    assert_eq!(check(source), Status::Proved);
+    for changed in [
+        source.replace("Err(5)", "Err(6)"),
+        source.replace("Ok(self.0)", "Ok(self.0^1)"),
+    ] {
+        assert!(matches!(check(&changed), Status::Mismatch(_)));
+    }
+    for changed in [
+        source.replace("&mut Step", "&mut Other"),
+        source.replace("Poll<Result<u32,u32>>", "Poll<Result<i32,u32>>"),
+        source.replace("type Output = Result<u32,u32>", "type Output = u32"),
+        source.replace("Poll<Result<u32,u32>>", "Poll<Self::Other>"),
+    ] {
+        assert!(matches!(check(&changed), Status::Unsupported(_)), "{changed}");
+    }
+}

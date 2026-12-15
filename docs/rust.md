@@ -1131,8 +1131,10 @@ requirements.
   build facts. Escaping local futures, cancellation with destructors
   and custom wakers are unsupported.
 - A local struct can implement `core::future::Future` with a concrete
-  `type Output` and a method returning `Poll<Self::Output>`. Pin a direct
-  constructor or an existing local, or consume one with `.await`.
+  `type Output`. The method can use `Pin<&mut Self>` and `Poll<Self::Output>`
+  or spell out the matching types, for example `Pin<&mut Once>` and
+  `Poll<u32>`. Pin a direct constructor or an existing local, or consume
+  one with `.await`.
   With a known layout, `Pin::new(&mut work)` borrows a local and
   `Pin::new(work)` takes an existing mutable reference. The caller sees
   writes through either pin, including on a poll returning `Pending`.

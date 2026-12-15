@@ -40,6 +40,7 @@ fn implementation<'a>(
     }
     let mut items = d.body.ok_or("missing Rust Future implementation")?;
     let mut output = None;
+    let mut declared = None;
     let mut poll = None;
     while !items.t.is_empty() {
         let attr = items.attributes(module, &mut String::new())?;
@@ -51,13 +52,7 @@ fn implementation<'a>(
         if item.eat("type") && output.is_none() && body.is_none() {
             item.expect("Output")?;
             item.expect("=")?;
-            let ty = if item.peek() == "(" && item.t.get(1).is_some_and(|t| t.text == ")") {
-                item.group("(")?.done()?;
-                VOID
-            } else {
-                tagged::signature_type(&mut item, prog, names, module, false)?
-            };
-            output = Some(ty);
+            output = Some(output_type(&mut item, prog, names, module)?);
         } else if item.eat("fn") && poll.is_none() {
             item.expect("poll")?;
             let mut args = item.group("(")?;
@@ -68,7 +63,9 @@ fn implementation<'a>(
             args.expect("<")?;
             args.expect("&")?;
             args.expect("mut")?;
-            args.expect("Self")?;
+            if !args.eat("Self") && args.scalar_type(names, module)? != owner {
+                return Err("different Rust Future receiver type".into());
+            }
             args.expect(">")?;
             args.expect(",")?;
             let context = args.binding_name()?;
@@ -80,11 +77,15 @@ fn implementation<'a>(
             args.done()?;
             item.expect("->")?;
             standard(&mut item, names, module, "task::Poll")?;
-            item.expect("<")?;
-            item.expect("Self")?;
-            item.expect("::")?;
-            item.expect("Output")?;
-            item.expect(">")?;
+            declared = parse_output(&mut item, |inner| {
+                if inner.eat("Self") {
+                    inner.expect("::")?;
+                    inner.expect("Output")?;
+                    Ok(None)
+                } else {
+                    output_type(inner, prog, names, module).map(Some)
+                }
+            })?;
             poll = Some((loc, context, body.ok_or("missing Rust poll body")?));
         } else {
             return Err("unexpected item in a Rust Future implementation".into());
@@ -92,11 +93,16 @@ fn implementation<'a>(
         item.done()?;
     }
     let (loc, context, body) = poll.ok_or("missing Rust poll method")?;
+    // The associated type may come after the method.
+    let output = output.ok_or("missing Rust Future output type")?;
+    if declared.is_some_and(|ty| ty != output) {
+        return Err("different Rust Future output type".into());
+    }
     Ok((
         owner,
         Implementation {
             loc,
-            output: output.ok_or("missing Rust Future output type")?,
+            output,
             context,
             module: module.clone(),
             body,
