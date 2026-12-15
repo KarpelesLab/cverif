@@ -1515,6 +1515,11 @@ requirements.
   a pair only when both are present. `unzip()` splits an optional pair
   into two options. These local representations do not establish a
   calling convention for nested options or optional tuples.
+- On a local option, `slot.take()` returns the previous value and leaves
+  `None` behind. `slot.replace(x)` evaluates `x` once, installs `Some(x)`
+  and returns the previous option. The replacement can read the old slot.
+  These methods require a local binding. Guard payloads have additional
+  ownership restrictions described below.
 - Patterns inside `Some`, `Ok`, `Err` and `Poll::Ready` can test scalar
   literals, named constants, fieldless enum variants and integer or
   character ranges. For example, `Some(Ordering::Less | Ordering::Equal)`

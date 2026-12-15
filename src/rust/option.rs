@@ -449,18 +449,29 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
-        if drops::needs_drop(self.prog, &self.names, x.ty)
-            && let Some(inner) = payload(self.prog, x.ty)
-        {
+        let exchange = matches!((name, &arg), ("take", None) | ("replace", Some(_)));
+        let owns_guard = drops::needs_drop(self.prog, &self.names, x.ty);
+        if exchange || owns_guard {
+            let inner = payload(self.prog, x.ty).ok_or("expected a Rust Option")?;
             let EK::Load(place) = &x.kind else {
-                return Err("expected an optional guard local".into());
+                return Err("expected a Rust option local".into());
             };
             if !matches!(place.kind, EK::Local(_)) {
-                return Err("expected an optional guard local".into());
+                return Err("expected a Rust option local".into());
             }
-            if matches!((name, &arg), ("take", None) | ("replace", Some(_))) {
+            if exchange {
                 self.check_memory_method(name)?;
-                return self.guard_option_exchange(x, inner, arg);
+                if owns_guard {
+                    return self.guard_option_exchange(x, inner, arg);
+                }
+                // The argument can read the current slot. Evaluate it
+                // once before saving the old value and writing the new one.
+                let arg = arg.map(|arg| self.resolve(arg, inner)).transpose()?;
+                let replacement = self.make_option(x.loc, inner, arg)?;
+                let (init, next) = self.save("<replacement>", replacement);
+                let install = expr(x.loc, x.ty, EK::Assign(place.clone(), Box::new(next)));
+                let (save, old) = self.save("<previous option>", x);
+                return Ok(then(init, then(save, then(install, old))));
             }
             // A tag query borrows a live local without moving its payload.
             if arg.is_some() || !matches!(name, "is_some" | "is_none") {

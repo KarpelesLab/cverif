@@ -632,12 +632,15 @@ impl<'a> Parser<'_, 'a> {
             return Ok(block_expr::sequence(self.resolve(a, ty)?, result));
         }
         if ty == INFER_OPTION && name == "replace" {
-            // A guard supplied to replace can fix the type of an
-            // initially empty local before its ownership is elaborated.
+            // The first replacement can determine the type of an empty slot.
             let arg = self.parse_expr(&mut args, 1, depth + 1)?;
             args.eat(",");
             args.done()?;
-            let ty = self.guard_option_type(arg.ty)?;
+            let ty = if self.names.destructors.contains_key(&arg.ty) {
+                self.guard_option_type(arg.ty)?
+            } else {
+                option::option_type(self.prog, arg.ty)?
+            };
             let receiver = self.resolve(a, ty)?;
             return self.option_method(receiver, name, Some(arg));
         }
@@ -1718,6 +1721,7 @@ impl<'a> Parser<'_, 'a> {
                 x = self.iterator_terminal(x, c, nesting)?;
                 continue;
             }
+            let operand_len = operand.t.len() - c.t.len();
             let op = c.next()?;
             x = match op {
                 "?" => self.propagate(x)?,
@@ -1751,6 +1755,17 @@ impl<'a> Parser<'_, 'a> {
                 }
                 "." => {
                     let name = c.next()?;
+                    if matches!(name, "take" | "replace")
+                        && (x.ty == INFER_OPTION || option::payload(self.prog, x.ty).is_some())
+                    {
+                        // A block such as { slot } can lower to a load of slot
+                        // but the method acts on a separate temporary.
+                        let mut receiver = operand;
+                        receiver.t = &receiver.t[..operand_len];
+                        if !memory::place_operand(receiver)? {
+                            return Err("expected a Rust option place".into());
+                        }
+                    }
                     if name == "try_into"
                         && self.is_array(x.ty)
                         && let Some(target) = want

@@ -248,3 +248,42 @@ fn local_option_methods_check_active_payloads_and_argument_types() {
         assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
     }
 }
+
+#[test]
+fn rustc_option_exchanges() {
+    let changed = include_str!("corpus/rust_option_exchange.rs")
+        .replace("unwrap_or(17)", "unwrap_or(16)")
+        .replace("unwrap_or(31)", "unwrap_or(30)")
+        .replace("slot.replace(5)", "slot.replace(6)")
+        .replace("*head = 41", "*head = 40")
+        .replace("split_at_checked(4)", "split_at_checked(3)");
+    let p = cverif::rust::parse_text("rust_option_exchange.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_option_exchange", 5, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 5);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn option_exchanges_keep_local_place_identity() {
+    for body in [
+        "let mut a=Some(x); (a).take().unwrap() ^ (a.is_some() as u32)",
+        "let mut a=None; a.replace({ x ^= 7; x }); a.take().unwrap() ^ 7",
+        "let mut a:Option<u32>=None; a.take().unwrap_or(x)",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "let a=Some(x); { a }.take(); a.unwrap()",
+        "let a=Some(x); ({ a }).replace(x); a.unwrap()",
+        "let mut a=Some(x); a.take(); a.unwrap()",
+        "let mut a=Some(x); a.replace(3u8); x",
+        "let mut a=Some(x); a.take(x); x",
+        "let mut a=Some(x); a.replace(); x",
+    ] {
+        assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+}
