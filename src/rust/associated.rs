@@ -112,9 +112,15 @@ impl Names {
         let Some(candidates) = self.associated.candidates.get(&(kind, path.clone())) else {
             return Ok(path);
         };
-        if kind == Kind::Value && !candidates.contains(&None) && self.associated.unresolved_alias_methods.contains(name)
-        {
-            return Err(format!("unresolved Rust alias impl for '{name}'"));
+        if kind == Kind::Value && !candidates.contains(&None) {
+            if self.associated.unresolved_alias_methods.contains(name) {
+                return Err(format!("unresolved Rust alias impl for '{name}'"));
+            }
+            if let Some(&owner) = self.types.named.get(base)
+                && self.unresolved_operator(owner, name)
+            {
+                return Err(format!("unresolved Rust operator method '{name}'"));
+            }
         }
         // A generic impl's bounds can make the inherent candidate
         // inapplicable to this instantiation. We don't solve bounds, so
@@ -161,7 +167,8 @@ impl Tokens<'_, '_> {
         }
         let interface = if self.eat("as") {
             let path = methods::trait_name(self, names, module)?;
-            Some(methods::application(self, names, module, path, true)?)
+            let interface = methods::application(self, names, module, path, true)?;
+            Some(operators::normalize(interface, owner, names))
         } else {
             self.expect(">")?;
             None
@@ -282,6 +289,9 @@ pub(super) fn collect<'a>(
                     names.associated.incomplete_impls.insert((owner, path.clone()));
                 }
                 known.push(path.clone());
+                if !unresolved && operators::standard(methods::base(path)).is_some() {
+                    names.associated.supertraits.entry(path.clone()).or_default();
+                }
                 if !unresolved
                     && !names.associated.supertraits.contains_key(path)
                     && let Some(edges) = parents.get(methods::base(path))

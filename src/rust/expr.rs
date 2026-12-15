@@ -1589,6 +1589,19 @@ impl<'a> Parser<'_, 'a> {
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }
+                if c.peek() == "("
+                    && let Some((interface, method)) = path.rsplit_once("::")
+                    && let Some(op) = operators::import(&self.names, interface)
+                    && method == op.method
+                {
+                    let mut args = c.group("(")?;
+                    let left = self.parse_expr(&mut args, 1, depth + 1)?;
+                    args.expect(",")?;
+                    let right = self.parse_expr(&mut args, 1, depth + 1)?;
+                    args.eat(",");
+                    args.done()?;
+                    return self.operator_call(op, left, right);
+                }
                 let path = self.names.derive_path(self.module, &name, path);
                 let path = self
                     .names
@@ -1743,7 +1756,15 @@ impl<'a> Parser<'_, 'a> {
                 }
                 _ => {
                     let y = self.parse_expr(c, precedence(op) + 1, nesting)?;
-                    self.binary(op, x, y)?
+                    // Compound assignments have their own traits. Only
+                    // ordinary infix syntax dispatches to Add, Sub, etc.
+                    if self.names.types.is_struct(x.ty)
+                        && let Some(operator) = operators::binary(op)
+                    {
+                        self.operator_call(operator, x, y)?
+                    } else {
+                        self.binary(op, x, y)?
+                    }
                 }
             };
         }

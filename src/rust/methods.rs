@@ -7,6 +7,12 @@ use std::collections::HashSet;
 pub(super) fn trait_name(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
     let first = c.peek();
     let path = qualified(c, names, module)?;
+    if let Some(op) = operators::import(names, &path) {
+        return Ok(op.interface.into());
+    }
+    if operators::standard(&path).is_some() {
+        return Err("expected the public Rust operator path".into());
+    }
     Ok(names.derive_trait(module, first, &path).map_or(path, str::to_string))
 }
 
@@ -240,6 +246,12 @@ pub(super) fn implementations<'d, 'a>(
                     })
                     .collect(),
             );
+        }
+        if let Some(op) = operators::import(names, &path) {
+            if params.is_some() {
+                return None;
+            }
+            return Some(vec![op.implementation(d, names, head)?]);
         }
         let item = traits.get(&path)?;
         let raw = if head.peek() == "<" {
@@ -542,6 +554,9 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             // can hide a trait method on the original record. We cannot
             // narrow the owner, so reserve those names for implicit calls.
             let names = &mut krate.names;
+            if let Some(op) = operators::unresolved(d, names) {
+                names.unresolved_operators.insert(op);
+            }
             if d.head.peek() == "impl"
                 && !d.head.t.iter().any(|t| t.text == "for")
                 && let Some(body) = d.body
@@ -712,6 +727,28 @@ impl<'a> Parser<'_, 'a> {
         if self.names.associated.unresolved_alias_methods.contains(name) {
             return Err(format!("unresolved Rust alias impl for '{name}'"));
         }
+        if self.names.unresolved_operator(owner, name) {
+            return Err(format!("unresolved Rust operator method '{name}'"));
+        }
+        // A concrete, by-value inherent method sees the receiver before
+        // auto-borrowing, and wins at that step even over a visible Add.
+        if receiver.ty == owner
+            && self.names.associated.bounds.is_empty()
+            && !self.names.types.paths[&owner].contains('<')
+            && self.names.interfaces.get(&owner).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| operators::standard(base(item)).is_some_and(|op| op.method == name))
+            })
+            && let Some((id, ft)) = self.functions.get(&inherent)
+            && ft.params.first() == Some(&owner)
+            && self.prog.funcs[*id as usize]
+                .locals
+                .first()
+                .is_some_and(|l| macros::spelling(&l.name) == "self")
+        {
+            return Ok(inherent);
+        }
         // Avoid picking a different method at an earlier auto-borrow
         // step. Only use a uniquely resolved concrete implementation.
         let mut candidates = self
@@ -770,6 +807,7 @@ impl<'a> Parser<'_, 'a> {
             && !path.starts_with(['@', '<'])
             && !self.functions.contains_key(path)
             && let Some((interface, name)) = path.rsplit_once("::")
+            && operators::standard(interface).is_none()
             && (self.names.trait_methods.contains(name) || derive::standard(interface))
             && self
                 .names

@@ -594,6 +594,19 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
+- A local, non-generic struct can implement the binary arithmetic,
+  bitwise and shift traits in `core::ops` or `std::ops`. For example,
+  `impl Add for Word` and `impl Add<u32> for Word` can coexist. The
+  verifier evaluates both operands from left to right and checks the
+  selected method with its declared `Output` type. The right operand can
+  be the same struct, another concrete struct or a supported primitive.
+  An inherent `add(self, ...)` wins for `word.add(x)`, while `word + x`
+  and `Add::add(word, x)` use the trait implementation. A qualified path
+  such as `<Word as Add<u32>>::Output` can name the result type.
+  The usual by-value layout and ABI limits apply. Borrowed operands,
+  generic implementations, overloaded compound assignments and ambiguous
+  operand types such as competing `Add<usize>` and `Add<u32>` remain
+  unsupported for infix calls.
 - Built-in `#[derive(PartialEq, Eq, Clone, Copy)]` on a local struct
   or a fieldless enum with an explicit integer representation can
   supply `==`, `!=`, `eq`, `ne`, `clone` and `clone_from`. This includes

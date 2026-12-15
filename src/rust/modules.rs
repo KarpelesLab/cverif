@@ -57,6 +57,7 @@ pub(super) struct Names {
     pub builtin_shadows: HashSet<String>,
     pub method_candidates: HashSet<String>,
     pub shared_methods: HashSet<String>,
+    pub unresolved_operators: HashSet<(Option<super::TypeId>, &'static str)>,
     pub from_impls: HashMap<(super::TypeId, super::TypeId), Option<super::conversion::Implementation>>,
     pub derived_defaults: HashMap<String, super::TypeId>,
     pub enum_derives: HashMap<super::TypeId, super::derive::EnumDerives>,
@@ -507,6 +508,7 @@ impl Names {
             })
             || self.types.aliases.contains_key(path)
             || self.standard_trait(path)
+            || super::operators::import(self, path).is_some()
             || self.standard_item(path).and_then(super::nonzero::path).is_some()
             || matches!(
                 self.standard_item(path),
@@ -644,9 +646,17 @@ impl Names {
         super::derive::standard(definition) && !self.core_shadowed
             || parent(definition) == module
             || self
-                .aliases
-                .keys()
-                .any(|alias| parent(alias) == module && self.resolve("", alias).as_deref() == Ok(definition))
+                .block
+                .imports
+                .values()
+                .any(|path| super::operators::import(self, path).is_some_and(|op| op.interface == definition))
+            || self.aliases.keys().any(|alias| {
+                parent(alias) == module
+                    && self.resolve("", alias).is_ok_and(|path| {
+                        path == definition
+                            || super::operators::import(self, &path).is_some_and(|op| op.interface == definition)
+                    })
+            })
     }
 
     pub(super) fn is_imported(&self, path: &str) -> bool {

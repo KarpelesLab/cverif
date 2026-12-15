@@ -41,6 +41,7 @@ mod modules;
 mod non_null;
 pub(crate) mod nonzero;
 pub(crate) mod number;
+mod operators;
 mod option;
 mod order;
 mod pattern;
@@ -1231,8 +1232,15 @@ fn functions<'a>(
                 }
             }
         };
-        let signature =
-            signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|borrows| head.done().map(|()| borrows));
+        let signature = signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|borrows| {
+            head.done()?;
+            if let (Some(owner), Some(path)) = (owner, interface.as_deref())
+                && let Some(op) = operators::standard(methods::base(path))
+            {
+                op.signature(names, owner, path, &f.ty)?;
+            }
+            Ok(borrows)
+        });
         let borrows = match signature {
             Ok(borrows) => {
                 f.unsupported = export.unsupported;
@@ -1257,7 +1265,10 @@ fn functions<'a>(
         };
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
         if interface.as_deref().is_some_and(|path| {
-            path == drops::TRAIT || derive::standard(path) || methods::base(path) == conversion::FROM
+            path == drops::TRAIT
+                || derive::standard(path)
+                || methods::base(path) == conversion::FROM
+                || operators::standard(methods::base(path)).is_some()
         }) {
             prog.rust.get_mut(&id).unwrap().core_paths = true;
         }

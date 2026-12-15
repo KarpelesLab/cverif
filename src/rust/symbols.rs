@@ -250,15 +250,17 @@ impl<'s> V0<'s> {
     }
 
     fn interface(&mut self, implementation: Option<bool>) -> Option<String> {
-        if implementation == Some(true) && self.rest.starts_with("INtNtC") {
+        if implementation == Some(true) && (self.rest.starts_with("INtNtC") || self.rest.starts_with("INtNtNtC")) {
             let mut external = Self::new(self.rest.strip_prefix('I')?);
             let path = external.namespace()?;
-            if path != super::conversion::FROM {
-                return None;
-            }
+            let expected = if path == super::conversion::FROM {
+                "from"
+            } else {
+                super::operators::standard(&path)?.method
+            };
             self.rest = external.rest;
             let input = self.named_type()?;
-            if !self.eat("E") || ident(self.rest, true)?.0 != "from" {
+            if !self.eat("E") || ident(self.rest, true)?.0 != expected {
                 return None;
             }
             return Some(format!("{path}<{input}>"));
@@ -280,6 +282,7 @@ impl<'s> V0<'s> {
                 super::derive::DEFAULT if concrete => "default",
                 super::derive::CLONE if concrete => "clone",
                 super::derive::CLONE => "clone_from",
+                _ if concrete => super::operators::standard(&path)?.method,
                 _ => return None,
             };
             if ident(external.rest, true)?.0 != expected {
@@ -298,8 +301,9 @@ impl<'s> V0<'s> {
         // A local module named core cannot name an external standard trait.
         (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT)
             && !super::derive::standard(local)
-            && super::methods::base(local) != super::conversion::FROM)
-            .then(|| local.to_owned())
+            && super::methods::base(local) != super::conversion::FROM
+            && super::operators::standard(super::methods::base(local)).is_none())
+        .then(|| local.to_owned())
     }
 
     // A size-optimized build may share one copy of Ready<T>::poll
@@ -822,6 +826,28 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_symbols_check_the_exact_trait_rhs_and_method() {
+        let add = "_RNvXCsiDl417vhukP_3opsNtB2_6AmountNtNtNtCs77lLW6x7EPN_4core3ops5arith3Add3add";
+        let mixed = "_RNvXs_CsiDl417vhukP_3opsNtB4_6AmountINtNtNtCs77lLW6x7EPN_4core3ops5arith3AddmE3add";
+        for (symbol, path) in [
+            (add, "ops::<Amount as core::ops::arith::Add>::add"),
+            (mixed, "ops::<Amount as core::ops::arith::Add<u32>>::add"),
+        ] {
+            assert_eq!(decode(symbol), Some((path.to_owned(), Some(true))));
+            for wrong in [
+                symbol.replace("4core", "4user"),
+                symbol.replace("arith", "other"),
+                symbol.replace("3add", "3sub"),
+                symbol.replace("3Add", "3Sub"),
+                symbol.replace("5arith", "3bit"),
+            ] {
+                assert!(decode(&wrong).is_none(), "{wrong}");
+            }
+        }
+        assert!(decode(&mixed.replace("AddmE", "AddmmE")).is_none());
+    }
 
     #[test]
     fn conversion_impl_paths_include_the_input_type() {

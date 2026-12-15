@@ -12,6 +12,16 @@ pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)
 }
 
 pub fn check_fixture_configured(fixture: &str, expected: usize, options: &cverif::c::Options, extra: impl Fn(&Image)) {
+    check_fixture_with_flags(fixture, expected, options, &[], extra);
+}
+
+pub fn check_fixture_with_flags(
+    fixture: &str,
+    expected: usize,
+    options: &cverif::c::Options,
+    flags: &[&str],
+    extra: impl Fn(&Image),
+) {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -38,6 +48,7 @@ pub fn check_fixture_configured(fixture: &str, expected: usize, options: &cverif
                 "-C",
                 level,
             ])
+            .args(flags)
             .arg(&src)
             .arg("-o")
             .arg(&obj)

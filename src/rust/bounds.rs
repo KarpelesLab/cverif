@@ -125,7 +125,7 @@ pub(super) fn interfaces(
                 if arguments {
                     let raw = impls::positional(c)?;
                     if !raw.is_empty() {
-                        path = methods::trait_path(names, module, &path, &raw)?;
+                        path = operators::normalize(methods::trait_path(names, module, &path, &raw)?, owner, names);
                     }
                 }
                 // Resolve Child<U> before checking any inherited Word = V.
