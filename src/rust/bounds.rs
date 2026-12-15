@@ -75,12 +75,11 @@ pub(super) fn interfaces(
             } else {
                 let path = methods::qualified(c, names, module)?;
                 let path = methods::application(c, names, module, path, false)?;
-                if !names.interfaces.get(&owner).is_some_and(|v| v.contains(&path)) {
-                    return Err(format!("unresolved Rust bound '{parameter}: {path}'"));
-                }
+                let inherited = names.bound_interfaces(owner, &path)?;
                 if c.eat("<") {
                     while !c.eat(">") {
-                        let item = names.item_path(Some(owner), Some(&path), module, c.ident()?);
+                        let base = names.item_path(Some(owner), None, module, c.ident()?);
+                        let item = names.associated.bound_item(&base, associated::Kind::Type, &inherited)?;
                         c.expect("=")?;
                         let start = *c;
                         let ty = c.scalar_type(names, module)?;
@@ -97,8 +96,10 @@ pub(super) fn interfaces(
                         }
                     }
                 }
-                if !traits.contains(&path) {
-                    traits.push(path);
+                for path in inherited {
+                    if !traits.contains(&path) {
+                        traits.push(path);
+                    }
                 }
             }
             if !c.eat("+") {

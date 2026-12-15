@@ -282,7 +282,7 @@ fn specialize<'a>(item: &mut Decl<'a>, bindings: &impls::Bindings<'a>) -> Result
 // An item macro may introduce arbitrary methods, while a macro in a
 // default method's body cannot change the trait's declarations. Accept
 // inert attributes and keep unresolved cfgs or item macros conservative.
-fn declared_members(d: &Decl<'_>) -> Result<()> {
+pub(super) fn declared_members(d: &Decl<'_>) -> Result<()> {
     let mut body = d.body.ok_or("missing trait body")?;
     while !body.t.is_empty() {
         let attr = body.attributes(&d.module, &mut String::new())?;
@@ -297,8 +297,8 @@ fn declared_members(d: &Decl<'_>) -> Result<()> {
 // Local declarations contribute all their method names to builtin_shadows.
 // Follow their supertraits too, since an unresolved ancestor could add a
 // competing method. Recognize prelude names only if they remain unaliased.
-fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashSet<String> {
-    let mut known = HashSet::new();
+pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap<String, Vec<String>> {
+    let mut known = HashMap::new();
     let mut waiting = Vec::new();
     'item: for (path, item) in traits {
         let Some(parents) = &item.supertraits else { continue };
@@ -334,7 +334,7 @@ fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashSet<String> {
             }
         }
         if local.is_empty() {
-            known.insert(path.clone());
+            known.insert(path.clone(), local);
         } else {
             waiting.push((path, local));
         }
@@ -343,9 +343,9 @@ fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashSet<String> {
     // excessive nesting stay incomplete.
     for _ in 0..64 {
         let mut ready = Vec::new();
-        waiting.retain(|(path, parents)| {
-            if parents.iter().all(|t| known.contains(t)) {
-                ready.push((*path).clone());
+        waiting.retain_mut(|(path, parents)| {
+            if parents.iter().all(|t| known.contains_key(t)) {
+                ready.push(((*path).clone(), std::mem::take(parents)));
                 false
             } else {
                 true
@@ -366,7 +366,6 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
     let mut incomplete = HashSet::new();
     let mut methods = Vec::new();
     let traits = traits(&krate.decls)?;
-    let complete = complete_traits(&krate.names, &traits);
     let mut shadowed_drop = false;
     for d in &krate.decls {
         let mut head = d.head;
@@ -376,7 +375,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if is_trait {
             declared += 1;
             let path = modules::join(&d.module, head.peek());
-            if !complete.contains(&path) {
+            if !krate.names.associated.supertraits.contains_key(&path) {
                 incomplete.insert(d.module.clone());
             }
         }
@@ -439,9 +438,6 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             // A method with an unresolved cfg, attribute or signature
             // can still win method lookup. Never fall back to a different
             // trait just because that implementation is readable.
-            if let Some(path) = &interface {
-                krate.names.interfaces.entry(owner).or_default().push(path.clone());
-            }
             for decl in std::iter::once(d).chain(interface_decl) {
                 if let Some(body) = decl.body {
                     for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {
@@ -508,13 +504,18 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn method_path(&self, owner: TypeId, name: &str, receiver: &Expr) -> Result<String> {
         let inherent = self.names.item_path(Some(owner), None, self.module, name);
-        if let Some((path, true)) = &self.names.associated.context
+        if matches!(self.names.associated.context, Some((_, true)))
             && self.names.current_impl == Some(owner)
             && let EK::Load(lv) = &receiver.kind
             && matches!(lv.kind, EK::Local(0))
             && self.locals.first().is_some_and(|l| macros::spelling(&l.name) == "self")
         {
-            return Ok(self.names.item_path(Some(owner), Some(path), self.module, name));
+            return self.names.associated_path(
+                self.module,
+                &modules::join("Self", name),
+                inherent,
+                associated::Kind::Value,
+            );
         }
         if !self.names.associated.bounds.is_empty() {
             let param = self

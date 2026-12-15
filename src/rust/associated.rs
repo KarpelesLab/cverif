@@ -15,6 +15,10 @@ pub(super) enum Kind {
 pub(super) struct Scope {
     candidates: HashMap<(Kind, String), HashSet<Option<String>>>,
     pub defer_trait_lookup: bool,
+    // Complete local declarations, with each edge resolved in its
+    // declaring module. A missing entry is different from a leaf.
+    pub supertraits: HashMap<String, Vec<String>>,
+    incomplete_impls: HashSet<(TypeId, String)>,
     // Generic methods and projections use only the traits declared on
     // the parameter. The concrete type may have unrelated inherent items.
     pub bounds: HashMap<String, Vec<String>>,
@@ -24,6 +28,23 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// Select the declaring trait, even when a concrete owner has a
+    /// same-named inherent item. Distinct declaring traits are ambiguous.
+    pub(super) fn bound_item(&self, path: &str, kind: Kind, bounds: &[String]) -> Result<String> {
+        let (base, name) = path.rsplit_once("::").ok_or("expected Rust associated item")?;
+        let candidates = self
+            .candidates
+            .get(&(kind, path.to_owned()))
+            .ok_or_else(|| format!("missing Rust trait item '{path}'"))?;
+        let mut choices = candidates.iter().flatten().filter(|path| bounds.contains(path));
+        if let Some(interface) = choices.next()
+            && choices.next().is_none()
+        {
+            return Ok(format!("<{base} as {interface}>::{name}"));
+        }
+        Err(format!("unresolved Rust trait bound for '{path}'"))
+    }
+
     pub(super) fn method(&mut self, base: String, interface: Option<String>) {
         self.candidates
             .entry((Kind::Value, base))
@@ -33,25 +54,43 @@ impl Scope {
 }
 
 impl Names {
-    pub(super) fn associated_path(&self, module: &str, spelling: &str, path: String, kind: Kind) -> Result<String> {
-        if self.associated.candidates.is_empty() || !path.contains("::") {
-            return Ok(path);
+    /// A diamond contributes its common ancestor once. Include only
+    /// concrete local implementations, never a trait merely in scope.
+    pub(super) fn bound_interfaces(&self, owner: TypeId, interface: &str) -> Result<Vec<String>> {
+        let mut pending = vec![interface];
+        let mut seen = HashSet::new();
+        let mut bounds = Vec::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            let parents = self
+                .associated
+                .supertraits
+                .get(methods::base(path))
+                .ok_or_else(|| format!("incomplete Rust trait '{path}'"))?;
+            if !self
+                .interfaces
+                .get(&owner)
+                .is_some_and(|items| items.iter().any(|s| s == path))
+                || self.associated.incomplete_impls.contains(&(owner, path.to_owned()))
+            {
+                return Err(format!("unresolved Rust implementation of '{path}'"));
+            }
+            pending.extend(parents.iter().map(String::as_str));
+            bounds.push(path.to_owned());
         }
-        let Some(candidates) = self.associated.candidates.get(&(kind, path.clone())) else {
+        Ok(bounds)
+    }
+
+    pub(super) fn associated_path(&self, module: &str, spelling: &str, path: String, kind: Kind) -> Result<String> {
+        let Some((base, name)) = path.rsplit_once("::") else {
             return Ok(path);
         };
-        let (base, name) = path.rsplit_once("::").unwrap();
-        let selected = |interface: &str| format!("<{base} as {interface}>::{name}");
         if let Some((param, _)) = spelling.split_once("::")
             && let Some(bounds) = self.associated.bounds.get(param)
         {
-            let mut choices = candidates.iter().flatten().filter(|path| bounds.contains(path));
-            if let Some(interface) = choices.next()
-                && choices.next().is_none()
-            {
-                return Ok(selected(interface));
-            }
-            return Err(format!("unresolved Rust trait bound for '{spelling}'"));
+            return self.associated.bound_item(&path, kind, bounds);
         }
         let context = self
             .associated
@@ -60,9 +99,14 @@ impl Names {
             .filter(|_| self.current_impl.is_some() && spelling.starts_with("Self::"));
         if let Some((interface, default)) = context
             && (*default || kind == Kind::Type)
+            && let Some(owner) = self.current_impl
         {
-            return Ok(selected(interface));
+            let bounds = self.bound_interfaces(owner, interface)?;
+            return self.associated.bound_item(&path, kind, &bounds);
         }
+        let Some(candidates) = self.associated.candidates.get(&(kind, path.clone())) else {
+            return Ok(path);
+        };
         // A generic impl's bounds can make the inherent candidate
         // inapplicable to this instantiation. We don't solve bounds, so
         // don't guess between it and a trait with the same item.
@@ -86,7 +130,7 @@ impl Names {
         if choices.next().is_some() {
             return Err(format!("ambiguous Rust associated item '{path}'"));
         }
-        Ok(selected(interface))
+        Ok(format!("<{base} as {interface}>::{name}"))
     }
 }
 
@@ -185,11 +229,18 @@ pub(super) fn collect<'a>(
     seen: &mut HashSet<(usize, TypeId)>,
 ) -> Result<Vec<Pending<'a>>> {
     let traits = methods::traits(decls)?;
+    names.associated.supertraits = methods::complete_traits(names, &traits);
+    // A projection can resolve an alias used in a trait argument on a
+    // later pass. Rebuild the impl index before reusing its declarations.
+    names.interfaces.clear();
+    names.associated.incomplete_impls.clear();
     let mut pending = Vec::new();
     for (index, d) in decls.iter().enumerate() {
         let Some(items) = methods::implementations(d, names, &traits) else {
             continue;
         };
+        let incomplete = items.first().is_some_and(|item| item.interface.is_some())
+            && (d.export.unsupported.is_some() || methods::declared_members(d).is_err());
         for methods::Implementation {
             owner,
             bindings,
@@ -199,6 +250,15 @@ pub(super) fn collect<'a>(
             unresolved,
         } in items
         {
+            if let Some(path) = &interface {
+                // Reserve all candidate names, including unreadable impls,
+                // before evaluating defaults such as Self::PARENT_CONST.
+                let known = names.interfaces.entry(owner).or_default();
+                if unresolved || incomplete || known.contains(path) {
+                    names.associated.incomplete_impls.insert((owner, path.clone()));
+                }
+                known.push(path.clone());
+            }
             if !seen.insert((index, owner)) {
                 continue;
             }

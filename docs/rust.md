@@ -538,9 +538,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Local generic traits can take primitive type arguments. For example,
   `<H as Get<u32>>::get(h)` and `Get::<usize>::get(h)` may select different
   methods even though both results have the same width on Thumb.
-  A non-generic trait can have simple supertraits, as in
-  `trait Codec: Copy + hidden::Sealed`. Only the trait's own declarations
-  are collected. Inherited lookup through a bound remains unsupported.
+  Generic bounds and default methods can use items inherited through
+  simple local supertraits. For example, if `trait Codec: Input {}` and
+  `Input` declares `read` and `Word`, a function with `T: Codec` can use
+  `x.read()`, `T::read(x)` and `T::Word`. A default body can use
+  `self.read()` and `Self::Word`. The concrete implementation of `Input`
+  supplies any overrides. If two paths lead to the same ancestor, it
+  contributes its items once. If different traits declare the same name,
+  use a qualified call like `<T as Input>::read(x)`. Missing local impls,
+  cycles and supertrait arguments that require substitution can prevent
+  resolution.
   An empty enum such as `enum BigEndian {}` can own static methods and
   associated items. This allows `BigEndian::read(x)` and
   `<BigEndian as Codec>::read(x)` without assuming any values or layout

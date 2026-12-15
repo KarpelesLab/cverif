@@ -129,6 +129,21 @@ fn projections_can_unlock_a_concrete_impl_owner() {
 }
 
 #[test]
+fn a_projection_can_resolve_a_trait_argument_after_impl_discovery() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait Project { type Word; }
+        impl Project for Value { type Word=usize; }
+        type Alias=<Value as Project>::Word;
+        trait Get<T> { fn get(&self)->T; }
+        impl Get<Alias> for Value { fn get(&self)->Alias { self.0 as usize } }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->usize { x.get() }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+}
+
+#[test]
 fn unknown_generic_bounds_cannot_choose_an_inherent_item_over_a_trait() {
     let src = r#"
         trait Activate {}
@@ -142,6 +157,66 @@ fn unknown_generic_bounds_cannot_choose_an_inherent_item_over_a_trait() {
     assert!(matches!(check(src, &[2, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
     let explicit = src.replace("X::<u32>::N", "<X<u32> as Get>::N");
     assert_eq!(check(&explicit, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn inherited_dispatch_requires_one_declaring_trait_and_known_impls() {
+    let src = r#"
+        #[repr(C)] struct Value(u32);
+        trait Parent { fn read(&self)->u32 { 10 } }
+        trait Child: Parent {}
+        trait Other { fn read(&self)->u32 { 30 } }
+        impl Value { fn read(&self)->u32 { 40 } }
+        impl Parent for Value { fn read(&self)->u32 { 20 } }
+        impl Child for Value {}
+        impl Other for Value {}
+        fn get<T:Child>(x:&T)->u32 { x.read() }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->u32 { get(x) }
+    "#;
+    let code = &[20, 0x20, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    assert_eq!(check(&src.replace("{ 10 }", "{ 11 }"), code), Status::Proved);
+    let fallback = src.replace("fn read(&self)->u32 { 20 }", "");
+    assert!(matches!(check(&fallback, code), Status::Mismatch(_)));
+    assert_eq!(check(&fallback, &[10, 0x20, 0x70, 0x47]), Status::Proved);
+    let ambiguous = src.replace("Child: Parent", "Child: Parent + Other");
+    assert_eq!(
+        check(&ambiguous.replace("x.read()", "<T as Parent>::read(x)"), code),
+        Status::Proved
+    );
+    for bad in [
+        ambiguous,
+        src.replace("Child: Parent {}", "Child: Parent { fn read(&self)->u32 { 20 } }"),
+        src.replace("Child: Parent", "Child: Unknown"),
+        src.replace("Child: Parent", "Child: Parent + Child"),
+        src.replace("impl Parent", "#[cfg(maybe)] impl Parent"),
+        src.replace("fn read(&self)->u32 { 20 }", "#[cfg(maybe)] fn read(&self)->u32 { 20 }"),
+        src.replace("impl Parent for Value { fn read(&self)->u32 { 20 } }", ""),
+        src.replace("impl Child for Value {}", ""),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
+fn inherited_associated_types_match_source_spelling() {
+    let src = r#"
+        #[repr(C)] struct Value(usize);
+        trait Input { type Word; fn read(&self) -> Self::Word; }
+        trait Source: Input {}
+        impl Input for Value { type Word = usize; fn read(&self)->Self::Word { self.0 } }
+        impl Source for Value {}
+        fn read<T:Source<Word=usize>>(x:&T)->T::Word { T::read(x) }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->usize { read(x) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    let mismatch = src.replace("Word=usize", "Word=u32");
+    assert!(matches!(check(&mismatch, code), Status::Unsupported(_)));
+    let duplicate = src
+        .replace("Source: Input {}", "Source: Input { type Word; }")
+        .replace("impl Source for Value {}", "impl Source for Value { type Word=usize; }");
+    assert!(matches!(check(&duplicate, code), Status::Unsupported(_)));
 }
 
 #[test]
@@ -201,6 +276,50 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         #[unsafe(no_mangle)] pub extern "C" fn impl_value(x:u32)-><Value as Step>::Word { x ^ Value::impl_value() }
         #[unsafe(no_mangle)] pub extern "C" fn inherent()->u32 { Value::N }
         #[unsafe(no_mangle)] pub extern "C" fn qualified()->u32 { <Value as Step>::N }
+        mod base {
+            pub trait Source {
+                type Word;
+                const OFFSET:u32=3;
+                fn read(&self)->Self::Word;
+                #[inline(never)] fn score(&self)->u32 { Self::OFFSET }
+            }
+        }
+        mod layers {
+            use crate::base::Source as Input;
+            pub trait Left: Input {}
+            pub trait Right: Input {}
+            pub trait Read: Left + Right {
+                const STEP:u32 = Self::OFFSET + 1;
+                #[inline(never)] fn get(&self)->Self::Word { self.read() }
+                #[inline(never)] fn adjust(&self,x:u32)->u32 { self.score()+Self::STEP+x }
+            }
+        }
+        #[repr(C)] pub struct Data(pub u32);
+        impl Data {
+            pub const OFFSET:u32 = 900;
+            pub fn read(&self)->u32 { self.0 + 100 }
+            pub fn score(&self)->u32 { self.0 + 200 }
+        }
+        impl base::Source for Data {
+            type Word=u32;
+            const OFFSET:u32=7;
+            #[inline(never)] fn read(&self)->u32 { self.0 ^ 0x55 }
+            #[inline(never)] fn score(&self)->u32 { self.0 + 3 }
+        }
+        impl layers::Left for Data {}
+        impl layers::Right for Data {}
+        impl layers::Read for Data {}
+        mod ops {
+            use crate::layers::Read;
+            #[inline(never)] pub fn direct<T:Read>(x:&T)->T::Word { x.read() }
+            #[inline(never)] pub fn associated<T:Read<Word=u32>>(x:&T)->u32 { T::read(x).wrapping_add(T::OFFSET) }
+            #[inline(never)] pub fn via<T>(x:&T)->T::Word where T:Read { x.get() }
+            #[inline(never)] pub fn anon(x:&impl Read,y:u32)->u32 { x.adjust(y) }
+        }
+        #[unsafe(no_mangle)] pub fn inherited(x:&Data)->u32 { ops::direct(x) }
+        #[unsafe(no_mangle)] pub fn projected(x:&Data)->u32 { ops::associated(x) }
+        #[unsafe(no_mangle)] pub fn via_default(x:&Data)->u32 { ops::via(x) }
+        #[unsafe(no_mangle)] pub fn via_impl(x:&Data,y:u32)->u32 { ops::anon(x,y) }
     "#;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-associated");
     fs::create_dir_all(&dir).unwrap();
@@ -229,7 +348,10 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         .replace("x ^ 85", "x ^ 84")
         .replace("N:u32=3", "N:u32=5")
         .replace("wrapping_add(2)", "wrapping_add(4)")
-        .replace("self.1", "self.0");
+        .replace("self.1", "self.0")
+        .replace("self.0 ^ 0x55", "self.0 ^ 0x54")
+        .replace("self.0 + 3", "self.0 + 5")
+        .replace("OFFSET:u32=7", "OFFSET:u32=17");
     for (source, expected) in [(src.to_owned(), 0), (changed, 1)] {
         fs::write(&path, source).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
@@ -259,6 +381,18 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
                 "basic::named::<Sample>",
+                "inherited",
+                "projected",
+                "via_default",
+                "via_impl",
+                "basic::<Data as base::Source>::read",
+                "basic::<Data as base::Source>::score",
+                "basic::<Data as layers::Read>::get",
+                "basic::<Data as layers::Read>::adjust",
+                "basic::ops::direct::<Data>",
+                "basic::ops::associated::<Data>",
+                "basic::ops::via::<Data>",
+                "basic::ops::anon::<Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(
@@ -273,6 +407,10 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
                 "basic::<Big as Codec>::read",
                 "basic::<Sample as Get<usize>>::get",
                 "basic::<Pair<u32> as Get<u32>>::get",
+                "basic::<Data as base::Source>::read",
+                "basic::<Data as base::Source>::score",
+                "basic::<Data as layers::Read>::adjust",
+                "basic::ops::associated::<Data>",
             ] {
                 let symbol = format!("{name} ");
                 assert!(
