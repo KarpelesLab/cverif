@@ -167,6 +167,10 @@ pub(super) fn evaluate<'a>(
     }
     let mut parser = parser(prog, names, module, ty, vec![]);
     let value = parser.value(src, Some(ty))?;
+    finish(parser, value)
+}
+
+fn finish(mut parser: Parser<'_, '_>, value: Expr) -> Result<Value> {
     let mut stmt = Stmt {
         loc: value.loc,
         kind: SK::Expr(value),
@@ -175,6 +179,57 @@ pub(super) fn evaluate<'a>(
     parser.finish_control()?;
     let SK::Expr(value) = stmt.kind else { unreachable!() };
     eval::evaluate(&parser, &value)
+}
+
+// A nested parser can enter another array type through size_of or
+// another inline constant. Limit nesting across parser boundaries.
+fn nested(names: &Names) -> Result<Names> {
+    if names.const_depth >= 8 {
+        return Err("Rust constant nesting limit".into());
+    }
+    let mut names = names.clone();
+    names.const_depth += 1;
+    Ok(names)
+}
+
+/// Array types, repeat counts and braced const arguments have an
+/// independent usize expression. They cannot capture runtime locals.
+pub(super) fn length(prog: &mut Program, names: &Names, module: &str, src: Tokens<'_, '_>) -> Result<(u32, bool)> {
+    let mut simple = src;
+    let length = memory::simple_length(&mut simple, names, module);
+    if simple.t.is_empty() {
+        return length;
+    }
+    let mut cursor = Cursor::new(src.t, src.file);
+    let value = evaluate(prog, &nested(names)?, module, UINT, &mut cursor)?;
+    cursor.done()?;
+    let n = u32::try_from(value.bits).map_err(|_| "array length exceeds usize")?;
+    Ok((n, value.core_paths))
+}
+
+impl<'a> Parser<'_, 'a> {
+    pub(super) fn inline_constant(&mut self, body: Cursor<'a>, want: Option<TypeId>) -> Result<Expr> {
+        let loc = body.loc();
+        let names = nested(&self.names)?;
+        let mut inner = parser(self.prog, &names, self.module, want.unwrap_or(VOID), vec![]);
+        let value = inner.value_block(body, 0)?;
+        // A suffix or a called function can determine the operand's type
+        // independently of the enclosing expression's result type.
+        let value = if value.ty == expr::INFER {
+            inner.resolve(value, want.ok_or("inline Rust constant needs a type")?)?
+        } else {
+            value
+        };
+        let value = finish(inner, value)?;
+        self.core_paths |= value.core_paths;
+        Ok(expr::expr(loc, value.ty, EK::Const(value.bits)))
+    }
+
+    pub(super) fn array_length(&mut self, src: Cursor<'a>) -> Result<u32> {
+        let (n, core) = length(self.prog, &self.names, self.module, src)?;
+        self.core_paths |= core;
+        Ok(n)
+    }
 }
 
 fn read_definition<'a>(

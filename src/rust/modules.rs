@@ -53,6 +53,7 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Value>,
+    pub const_depth: usize,
     pub const_functions: HashMap<String, super::constant::Function>,
     pub const_names: HashSet<String>,
     pub block: super::constant::Scope,

@@ -97,7 +97,7 @@ fn before_tail(mut scan: Cursor<'_>) -> Result<bool> {
     }
     match scan.peek() {
         "while" | "for" | "return" | "break" | "continue" => return Ok(true),
-        "if" | "loop" | "unsafe" | "{" => {}
+        "if" | "loop" | "unsafe" | "const" | "{" => {}
         _ => return Ok(false),
     }
     loop {

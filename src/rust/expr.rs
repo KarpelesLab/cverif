@@ -1684,7 +1684,12 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         check_depth(depth)?;
         let mut operand = *c;
-        let mut x = self.atom(c, depth)?;
+        let mut x = if c.eat("const") {
+            let body = c.group("{")?;
+            self.inline_constant(body, want.filter(|_| precedence(c.peek()) < min))?
+        } else {
+            self.atom(c, depth)?
+        };
         let mut nesting = depth;
         while precedence(c.peek()) >= min {
             nesting += 1;
@@ -1787,7 +1792,16 @@ impl<'a> Parser<'_, 'a> {
                     {
                         self.check_memory_method(name)?;
                         c.expect("<")?;
-                        let n = memory::length(c, &self.names, self.module)?;
+                        let n = if c.peek() == "{" {
+                            let mut group = *c;
+                            let body = c.group("{")?;
+                            group.t = &group.t[..body.t.len() + 2];
+                            self.array_length(group)?
+                        } else {
+                            let (n, core) = memory::simple_length(c, &self.names, self.module)?;
+                            self.core_paths |= core;
+                            n
+                        };
                         c.eat(",");
                         c.expect(">")?;
                         c.group("(")?.done()?;

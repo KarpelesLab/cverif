@@ -385,13 +385,14 @@ pub(super) fn instantiate(
             {
                 return Err("expected a usize alias argument".into());
             }
-            let n = memory::length(&mut arg, source, origin)?;
+            let (n, _) = constant::length(prog, source, origin, arg)?;
             Arc::make_mut(&mut scoped.block)
                 .constants
                 .insert(param.name.clone(), Some((UINT, n.into())));
         } else {
             let spelling = arg;
             let ty = tagged::signature_type(&mut arg, prog, source, origin, false)?;
+            arg.done()?;
             // A type parameter can shadow an item. The qualified spelling
             // self::T must continue to name that item, even in this alias.
             let key = format!("<alias{}>::{}", caller.types.alias_depth, param.name);
@@ -403,7 +404,6 @@ pub(super) fn instantiate(
                 .insert(modules::join(&definition.module, &param.name), key.clone());
             scoped.types.named.insert(key, ty);
         }
-        arg.done()?;
     }
     if !closed {
         return Err("too many generic Rust alias arguments".into());

@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 4, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 6, |image| {
         let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
@@ -130,4 +130,68 @@ fn static_data_is_checked_against_the_evaluated_initializer() {
             assert!(r.data_issues.iter().any(|d| d.starts_with("STATE")));
         }
     }
+}
+
+#[test]
+fn lengths_require_an_entire_constant_expression() {
+    for len in [
+        "other()",
+        "3 + 1 / 0",
+        "4 unknown",
+        "width(5) - 10",
+        "4 + n",
+        "4294967300usize",
+        "4u8",
+        "4usize << 32",
+    ] {
+        let src = format!(
+            r#"
+            const fn width(x:usize)->usize {{ x+1 }}
+            #[no_mangle] fn f()->usize {{
+                let n=0usize;
+                let a:[u8;4] = [1; {len}];
+                a.len()
+            }}"#
+        );
+        assert!(matches!(result(&src, 4), Status::Unsupported(_)), "{len}");
+    }
+}
+
+#[test]
+fn inline_constants_cannot_read_runtime_bindings_or_evaluate_panics() {
+    for body in ["n", "assert!(false); 4", "4u32 / 0", "u32::MAX + 5"] {
+        let src = format!("#[no_mangle] fn f()->u32 {{ let n=4u32; const {{ {body} }} }}");
+        assert!(matches!(result(&src, 4), Status::Unsupported(_)), "{body}");
+    }
+    let deep = format!(
+        "#[no_mangle] fn f()->u32 {{ {} 4u32 {} }}",
+        "const {".repeat(32),
+        "}".repeat(32)
+    );
+    assert!(matches!(result(&deep, 4), Status::Unsupported(_)));
+}
+
+#[test]
+fn braced_lengths_and_inline_values_are_checked_against_the_image() {
+    let src = r#"
+        const fn twice(n: usize) -> usize { n*2 }
+        #[no_mangle] fn f()->usize {
+            let a:[u8; twice(2)] = [5; twice(1)+2];
+            let first = a.first_chunk::<{twice(1)}>().unwrap();
+            first.len() + const { twice(3) }
+        }
+    "#;
+    assert_eq!(result(src, 8), Status::Proved);
+    for change in [
+        src.replace("twice(3)", "twice(5)"),
+        src.replace("{twice(1)}", "{twice(2)}"),
+    ] {
+        assert!(matches!(result(&change, 8), Status::Mismatch(_)));
+    }
+    let deep = format!(
+        "#[no_mangle] fn f()->usize {{ let a=[0u8; {} 4 {}]; a.len() }}",
+        "core::mem::size_of::<[u8;".repeat(24),
+        "]>()".repeat(24)
+    );
+    assert!(matches!(result(&deep, 4), Status::Unsupported(_)));
 }

@@ -351,8 +351,7 @@ impl<'s> Tokens<'_, 's> {
                 return Ok(memory::slice_type(prog, elem));
             }
             array.expect(";")?;
-            let len = memory::length(&mut array, names, module)?;
-            array.done()?;
+            let (len, _) = constant::length(prog, names, module, array)?;
             memory::array_type(prog, elem, len)?
         } else if let Some(ty) =
             nonzero::optional(self, prog, names, module, 0).or_else(|| non_null::word(self, prog, names, module, 0))

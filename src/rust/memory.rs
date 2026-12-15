@@ -125,6 +125,10 @@ pub(super) fn slice_borrow(
 }
 
 pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<u32> {
+    simple_length(c, names, module).map(|(n, _)| n)
+}
+
+pub(super) fn simple_length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<(u32, bool)> {
     if !c.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
         let path = if c.peek() == "<" {
             c.qualified_item(names, module, associated::Kind::Value)?
@@ -136,7 +140,7 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
                 let Some((UINT, n)) = *value else {
                     return Err("expected usize block constant".into());
                 };
-                return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
+                return Ok((u32::try_from(n).map_err(|_| "array length exceeds usize")?, false));
             }
             let path = loop {
                 if !c.eat("::") {
@@ -151,16 +155,26 @@ pub(super) fn length(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Res
             };
             names.associated_path(module, &name, path, associated::Kind::Value)?
         };
-        let Some(constant::Value { ty: UINT, bits: n, .. }) = names.constant(&path)? else {
+        let Some(constant::Value {
+            ty: UINT,
+            bits: n,
+            core_paths,
+        }) = names.constant(&path)?
+        else {
             return Err("expected usize constant".into());
         };
-        return u32::try_from(n).map_err(|_| "array length exceeds usize".into());
+        return Ok((u32::try_from(n).map_err(|_| "array length exceeds usize")?, core_paths));
     }
-    let n = super::expr::literal(c.loc(), c.next()?, &names.types)?;
+    let loc = c.loc();
+    let literal = c.next()?;
+    let n = super::expr::literal(loc, literal, &names.types)?;
+    if n.ty != expr::INFER && !literal.ends_with("usize") {
+        return Err("expected a usize length".into());
+    }
     let EK::Const(v) = n.kind else {
         return Err("expected array length".into());
     };
-    u32::try_from(v).map_err(|_| "array length exceeds usize".into())
+    Ok((u32::try_from(v).map_err(|_| "array length exceeds usize")?, false))
 }
 
 /// Rust arrays are ordinary values. A one-member record gives them
@@ -317,8 +331,7 @@ impl<'a> Parser<'_, 'a> {
         while !list.t.is_empty() {
             values.push(self.parse_expr(&mut list, 1, depth + 1)?);
             if values.len() == 1 && list.eat(";") {
-                repeat = Some(length(&mut list, &self.names, self.module)?);
-                list.done()?;
+                repeat = Some(self.array_length(list)?);
                 break;
             }
             if !list.eat(",") {

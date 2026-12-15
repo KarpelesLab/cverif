@@ -258,6 +258,13 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
 const DIVISOR: u32 = gcd(84, 36);
 ```
 
+These expressions can supply array lengths and repeat counts such as
+`[0u8; width(3) + 1]`, including in static initializers. Braced arguments
+to a const parameter on a type alias or a slice chunk method can also
+use them. An inline `const { ... }` block can evaluate a scalar result
+or check an assertion. It has no access to surrounding runtime locals.
+Use a suffix or a type annotation when the result type is ambiguous.
+
 Ordinary constant arithmetic checks overflow even in a release build.
 Explicit wrapping and saturating operations keep their own semantics.
 Evaluation stops on a reached panic, unsupported operation, uninitialized

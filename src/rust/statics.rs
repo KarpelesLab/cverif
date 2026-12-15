@@ -97,10 +97,9 @@ fn initializer<'a>(
         while !values.t.is_empty() {
             let value = scalar(prog, names, module, elem, &mut values)?.to_le_bytes();
             if init.bytes.is_empty() && values.eat(";") {
-                if memory::length(&mut values, names, module)? != n {
+                if constant::length(prog, names, module, values)?.0 != n {
                     return Err("incorrect static array length".into());
                 }
-                values.done()?;
                 init.bytes = value[..stride].repeat(n as usize);
                 break;
             }
