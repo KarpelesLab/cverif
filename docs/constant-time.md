@@ -351,6 +351,18 @@ the getter must read a non-escaping internal pointer. The JSON field
 `public_return_word` maps each getter used this way to the address of
 its pointer word. The bytes the pointer designates are checked separately.
 
+A helper can borrow a temporary that only its caller can reach. For
+example, the helper might fill a fresh output with secret bytes and
+then check a public control word through a different pointer. If every
+checked caller supplies a private output or a null pointer, cverif
+can show that a subsequent call cannot read those secret bytes. All
+secret writes from earlier calls must fit within private outputs whose
+addresses do not reach the next call. The checker still tracks these
+writes and checks how the caller uses the result.
+This requires a direct pointer to the whole temporary, no other route
+to it, and a body that cannot save or return its address. Passing an
+external output or an alias to the same helper drops that assumption.
+
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;
 its results are secret.  So does a callee that stores such values only into a secret object or
@@ -429,7 +441,7 @@ For an unmarked helper called only directly in the source cverif read, each
 checked call that gives it secrets contributes what it can show about its pointer arguments.
 The helper assumes only what all such calls show. If the helper is named in a body cverif
 skipped or in assembly text, cverif discards these facts. An unrelated skipped body leaves
-them intact. Each fact says that none of a run of addresses from a pointer argument is 0.
+them intact. One such fact says that none of a run of addresses from a pointer argument is 0.
 A call passing the address of a
 local object (plus a constant) shows it for the object's bytes, one passing a nonzero constant
 for every address that does not wrap round to 0, one passing a value the path shows is not 0

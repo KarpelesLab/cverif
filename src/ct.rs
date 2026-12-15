@@ -268,6 +268,10 @@ pub struct Facts {
     /// Addresses of pointer words the caller shows hold public values
     /// at the call. This says nothing about what they point to (#74).
     pub(crate) public_slots: BTreeSet<u32>,
+    /// Each caller passes either a fresh private output that the function
+    /// only borrows, or a null pointer. No other argument reaches it.
+    /// The size is the minimum over all non-null calls.
+    pub(crate) private_outputs: BTreeMap<usize, u32>,
 }
 
 impl Facts {
@@ -283,12 +287,24 @@ impl Facts {
             }
         }
         let public_slots = self.public_slots.intersection(&o.public_slots).copied().collect();
-        Facts { spans, public_slots }
+        let private_outputs = self
+            .private_outputs
+            .iter()
+            .filter_map(|(&i, &n)| o.private_outputs.get(&i).map(|&m| (i, n.min(m))))
+            .collect();
+        Facts {
+            spans,
+            public_slots,
+            private_outputs,
+        }
     }
 
-    /// Does `o` show every public slot and argument range that `self` does?
+    /// Does `o` show all the facts that `self` does?
     pub fn within(&self, o: &Facts) -> bool {
-        self.public_slots.is_subset(&o.public_slots)
+        self.private_outputs
+            .iter()
+            .all(|(i, n)| o.private_outputs.get(i).is_some_and(|m| m >= n))
+            && self.public_slots.is_subset(&o.public_slots)
             && self.spans.iter().all(|(i, &(lo, n))| {
                 o.spans
                     .get(i)
@@ -298,7 +314,7 @@ impl Facts {
 
     /// No fact at all.
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty() && self.public_slots.is_empty()
+        self.spans.is_empty() && self.public_slots.is_empty() && self.private_outputs.is_empty()
     }
 }
 
@@ -1484,6 +1500,11 @@ impl Spec {
             dirty_params: BTreeSet::new(),
             nonnull_stores: BTreeSet::new(),
             pointer_inputs: BTreeMap::new(),
+            private_outputs: self
+                .facts
+                .get(&*f.name)
+                .map(|f| f.private_outputs.clone())
+                .unwrap_or_default(),
             dirty_extents: BTreeMap::new(),
             store_masks: BTreeMap::new(),
             written: Vec::new(),
@@ -2053,6 +2074,8 @@ pub struct Checker {
     pub(crate) nonnull_stores: BTreeSet<usize>,
     /// Unmodified pointer parameters carried in a single ABI word.
     pointer_inputs: BTreeMap<usize, T>,
+    /// Sizes of borrowed temporaries. See [`Facts::private_outputs`].
+    private_outputs: BTreeMap<usize, u32>,
     /// For each parameter of `dirty_params`, where behind it the function stores values that
     /// depend on the secrets: a mask of the 4-byte words from the address the parameter
     /// holds on (bit `j`: bytes `4j` to `4j + 3`, offsets below [`EXTENT_BYTES`]), or `None`
@@ -3899,6 +3922,41 @@ impl Checker {
             .iter()
             .any(|&(a, v)| self.mentions(ctx, v) && !self.points_secret(ctx, a))
             || contents.iter().any(|&v| self.mentions(ctx, v))
+    }
+
+    /// The only secrets left by previous calls are in private outputs
+    /// that this call cannot reach (#74). The caller of this method
+    /// rules out intervening stores and escaped locals. Every byte must
+    /// fall inside a temporary, and no argument of the nested call may
+    /// depend on its address. Do not discard the footprint or change
+    /// the pointee marks. A later call can still receive that pointer,
+    /// and our own caller must still account for our stores.
+    pub(crate) fn only_private_stores(&self, ctx: &Ctx, args: &[T], source: &[(T, bool)]) -> bool {
+        if self.private_outputs.is_empty()
+            || self.footprint.is_empty()
+            || self.world_secret()
+            || !self.epochs.is_empty()
+            || !self.entry_places.is_empty()
+        {
+            return false;
+        }
+        self.footprint.iter().all(|&(_, addr, size)| {
+            if ctx.tm.width(addr) != 32 {
+                return false;
+            }
+            let (terms, offset) = ctx.tm.linear(addr);
+            let [(base, 1)] = terms[..] else { return false };
+            let Some(i) = self.ptr_params.get(&base) else {
+                return false;
+            };
+            self.pointer_inputs.get(i) == Some(&base)
+                && self
+                    .private_outputs
+                    .get(i)
+                    .is_some_and(|&n| offset + size as u64 <= n as u64)
+                && !args.iter().any(|&a| ctx.mentions(a, base))
+                && !source.iter().any(|&(a, _)| ctx.mentions(a, base))
+        })
     }
 
     /// The registers among `regs` (value and bit, see [`reg_bit`]: those that carry none of a

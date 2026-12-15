@@ -3301,3 +3301,58 @@ fn borrowed_stack_secrets() {
         }
     }
 }
+
+#[test]
+fn private_output_in_nested_calls() {
+    let src = root().join("tests/corpus/ct_private_output.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
+        for roots in [
+            &["private_call"][..],
+            &["private_call", "after_clear", "no_output"],
+            &["mixed_address"],
+            &["retained_output"],
+            &["reused_output"],
+            &["through_relay", "external_output"],
+            &["flag_call"],
+            &["alias_call"],
+            &["external_output"],
+            &["private_call", "external_output"],
+            &["later_read"],
+        ] {
+            let mut opts = options();
+            for &root in roots {
+                opts.ct.funcs.push((root.into(), vec!["*0".into()]));
+            }
+            let r = check_source(&obj, &src, "cortex-m4", &[], &[], opts);
+            let alias = roots.contains(&"external_output")
+                || roots.contains(&"alias_call")
+                || roots.contains(&"retained_output")
+                || roots.contains(&"reused_output")
+                || roots.contains(&"mixed_address");
+            let helper = if roots.contains(&"flag_call") {
+                "with_flags"
+            } else {
+                "check_word"
+            };
+            for name in roots.iter().copied().chain([helper]) {
+                let f = func(&r, name);
+                assert!(f.paths > 0, "{} {roots:?} {name} {:?}", cc.name, f.status);
+                if alias || name == "later_read" {
+                    assert!(
+                        matches!(f.status, Status::CtViolation(_)),
+                        "{} {roots:?} {name} {:?}",
+                        cc.name,
+                        f.status
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{} {roots:?} {name}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {roots:?} {name}", cc.name);
+                }
+            }
+        }
+    }
+}

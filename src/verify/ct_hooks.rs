@@ -250,7 +250,12 @@ fn borrowed_secrets(
         || f.nparams != ev.args.len()
         || f.nparams != vals.len()
         || f.ty.params.len() != vals.len()
-        || f.ty.params.iter().any(|&ty| !job.prog.is_ptr(ty))
+        // A literal flag cannot carry a second address of the local.
+        // Keep the fallback for an address passed through an integer.
+        || f.ty.params.iter().enumerate().any(|(i, &ty)| {
+            !job.prog.is_ptr(ty)
+                && !(job.prog.is_integer(ty) && vals[i] == ev.args[i].0 && ctx.tm.as_const(vals[i]).is_some())
+        })
         || ev.name != *f.name
         || !ev.arg_masks.is_empty()
         || job.call_map.borrow().is_some()
@@ -297,6 +302,77 @@ fn borrowed_secrets(
         }
     }
     marks.contains(&true).then_some(marks)
+}
+
+/// A caller can also lend an uninitialized output. A helper may fill
+/// it with secrets before calling a second helper that cannot see it.
+/// Require one direct pointer to the whole temporary, with no other
+/// route to it through a previous escape, another argument, or an
+/// object that accompanies it. The borrow analysis rules out publishing
+/// the pointer during the call. Intersect this fact across callers, so
+/// an external buffer anywhere still requires the ordinary alias checks.
+fn private_outputs(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &Machine,
+    ev: &Event,
+    fid: u32,
+    vals: &[T],
+    facts: &mut crate::ct::Facts,
+) {
+    let f = &job.prog.funcs[fid as usize];
+    let Some(borrowed) = job.env.borrowed.get(fid as usize) else {
+        return;
+    };
+    if ev.name != *f.name
+        || !f.ty.proto
+        || f.ty.variadic
+        || f.nparams != ev.args.len()
+        || f.nparams != vals.len()
+        || f.ty.params.len() != vals.len()
+        || f.ty.params.iter().any(|&t| !job.prog.is_ptr(t))
+        || !ev.arg_masks.is_empty()
+        || job.call_map.borrow().is_some()
+    {
+        return;
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        if !borrowed.get(i).copied().unwrap_or(false) || unused_param(job.env, fid, i) || ctx.tm.width(v) != 32 {
+            continue;
+        }
+        // On a defined execution an absent output cannot be written.
+        if ctx.tm.as_const(v) == Some(0) && v == ev.args[i].0 {
+            facts.private_outputs.insert(i, u32::MAX);
+            continue;
+        }
+        // Earlier zero stores cannot have published a local address.
+        if ev.exposed.is_empty()
+            && ev
+                .writes
+                .iter()
+                .chain(&m.mem.world)
+                .all(|w| w.havoc.is_none() && ctx.tm.as_const(w.val) == Some(0))
+            && let Some(obj) = ev.escaped.iter().find(|o| o.base == ev.args[i].0)
+            && obj.dynamic.is_none()
+            && obj.size > 0
+            && obj.pre.iter().all(|p| p.2.is_none())
+            && ctx.tm.const_diff(v, job.regs[13]).is_some()
+            && !ev
+                .args
+                .iter()
+                .enumerate()
+                .any(|(j, a)| j != i && ctx.address_bases(a.0).contains(&obj.base))
+            && !ev.escaped.iter().any(|o| {
+                o.dynamic.is_some()
+                    || o.pre
+                        .iter()
+                        .filter_map(|p| p.2)
+                        .any(|v| ctx.address_bases(v).contains(&obj.base))
+            })
+        {
+            facts.private_outputs.insert(i, obj.size);
+        }
+    }
 }
 
 /// The binary makes the source's call `ev` (number `k`) to `name`: the arguments must be public
@@ -381,7 +457,15 @@ pub(super) fn ct_event(
         }
         _ => false,
     };
-    let memory = crate::ct::mem_policy(name).is_none() && secret_in_memory(ctx, ct, m, ev);
+    let memory = crate::ct::mem_policy(name).is_none()
+        && secret_in_memory(ctx, ct, m, ev)
+        && !(ev.escaped.is_empty()
+            && ev.writes.is_empty()
+            && m.mem.world.is_empty()
+            && ev.arg_masks.is_empty()
+            && job.call_map.borrow().is_none()
+            && spec.body(name).is_some()
+            && ct.only_private_stores(ctx, &vals, &ev.args));
     // What a local object holds where its type declares it public must be public.
     for obj in &ev.escaped {
         ct.object_declared_public(ctx, obj.ty, &obj.pre, m.at);
@@ -475,6 +559,11 @@ pub(super) fn ct_event(
             None => Vec::new(),
         };
         let mut facts = call_facts(ctx, ct, ev, &vals, &pointers);
+        if let Some(fid) = callee
+            && spec.public_params(name).is_empty()
+        {
+            private_outputs(ctx, job, m, ev, fid, &vals, &mut facts);
+        }
         // A branch that depends on secrets remains a violation. For two
         // runs taking the same path it changes no memory, and the pointer
         // word must still be public at every call on every path. Keep
