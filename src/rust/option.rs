@@ -452,18 +452,22 @@ impl<'a> Parser<'_, 'a> {
         if drops::needs_drop(self.prog, &self.names, x.ty)
             && let Some(inner) = payload(self.prog, x.ty)
         {
-            // A tag query borrows a live local without moving its payload.
-            if arg.is_some() || !matches!(name, "is_some" | "is_none") {
-                return Err("unsupported optional Rust guard operation".into());
-            }
-            let EK::Load(place) = x.kind else {
+            let EK::Load(place) = &x.kind else {
                 return Err("expected an optional guard local".into());
             };
             if !matches!(place.kind, EK::Local(_)) {
                 return Err("expected an optional guard local".into());
             }
+            if matches!((name, &arg), ("take", None) | ("replace", Some(_))) {
+                self.check_memory_method(name)?;
+                return self.guard_option_exchange(x, inner, arg);
+            }
+            // A tag query borrows a live local without moving its payload.
+            if arg.is_some() || !matches!(name, "is_some" | "is_none") {
+                return Err("unsupported optional Rust guard operation".into());
+            }
             let offset = self.prog.size_of(inner).ok_or("unsized Rust guard")?;
-            let slot = expr(x.loc, BOOL, EK::Member(place, offset));
+            let slot = expr(x.loc, BOOL, EK::Member(place.clone(), offset));
             let flag = expr(x.loc, BOOL, EK::Load(Box::new(slot)));
             return Ok(if name == "is_some" {
                 flag

@@ -1770,13 +1770,22 @@ requirements.
 - A local `Option<Guard>` can hold a known-layout guard or a struct
   that owns guards. Use `Some(g)`, `None` or an explicit constructor such
   as `Some::<Guard>(g)` or `Option::<Guard>::None`. The whole option
-  can move to another local. At scope exit, on `drop` and on replacement,
+  can move to another local. At scope exit, on `drop` and on assignment,
   only a live `Some` runs the payload's cleanup. For example, `slot = None;`
   drops the old guard if present. The replacement is evaluated before
   cleanup. Passing the option to `core::mem::forget` suppresses cleanup.
   A live binding supports `is_some()` and `is_none()`. Its tag is private
   to the verifier. Borrowing the option, inspecting its layout and
   extracting or matching its payload remain unsupported.
+- On a live local `Option<Guard>`, `slot.take()` moves out the old
+  option and leaves `None`. The call `slot.replace(next)` moves `next`
+  into the slot as `Some(next)` and returns the previous option.
+  The argument can supply the guard type for `let mut slot = None;`.
+  Both methods leave the slot live and transfer responsibility for
+  the old guard to the result. Save that result in a local, assign it
+  to another slot, pass it to `drop` or `core::mem::forget`, or discard
+  it to run cleanup at the end of the statement. Bind the result to
+  a local before testing its tag with `is_some()` or `is_none()`.
 - Misaligned owner fields, guard payloads of user-defined enums,
   closure captures of guards, partial moves and passing owners by
   value across a function boundary remain unsupported.

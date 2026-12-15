@@ -205,6 +205,7 @@ fn alternatives<T>(
 
 const DROP_ARG: &str = "<drop argument>";
 const FORGET_ARG: &str = "<forget argument>";
+const EXCHANGE_ARG: &str = "<option replacement>";
 
 impl Parser<'_, '_> {
     // Private payload plus a boolean. No Rust layout is inferred for
@@ -261,6 +262,19 @@ impl Parser<'_, '_> {
         }
         fields.push((offset, flag));
         Ok(self.aggregate(loc, ty, fields))
+    }
+
+    /// Keep the new option and the whole receiver together until drop
+    /// elaboration can check the moves and the receiver's liveness.
+    pub(super) fn guard_option_exchange(&mut self, receiver: Expr, inner: TypeId, arg: Option<Expr>) -> Result<Expr> {
+        let replacement = self.guard_option_value(receiver.loc, inner, arg)?;
+        let (init, _) = self.save(EXCHANGE_ARG, replacement);
+        Ok(block_expr::sequence(init, receiver))
+    }
+
+    fn is_exchange_argument(&self, prefix: &Expr) -> bool {
+        matches!(&prefix.kind, EK::Assign(dst, _)
+            if matches!(dst.kind, EK::Local(id) if &*self.locals[id as usize].name == EXCHANGE_ARG))
     }
 
     /// Both functions take ownership by value and return unit. Preserve
@@ -326,7 +340,7 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
-    fn transfer_guard(&self, value: &mut Expr, owners: &mut Vec<Owner>, loop_start: usize) -> Result<()> {
+    fn transfer_guard(&mut self, value: &mut Expr, owners: &mut Vec<Owner>, loop_start: usize) -> Result<()> {
         match &mut value.kind {
             EK::Load(place) => match &mut place.kind {
                 EK::Compound { items, .. } => {
@@ -386,6 +400,24 @@ impl Parser<'_, '_> {
                 }
                 _ => return Err("expected a whole local Rust guard".into()),
             },
+            EK::Comma(prefix, receiver) if self.is_exchange_argument(prefix) => {
+                let EK::Assign(next, replacement) = &mut prefix.kind else {
+                    unreachable!()
+                };
+                let EK::Load(place) = &receiver.kind else {
+                    return Err("expected a local Rust guard receiver".into());
+                };
+                self.transfer_guard(replacement, owners, loop_start)?;
+                self.check_drop_use(place, true, owners)?;
+                // Evaluate the replacement before taking the old option.
+                // The receiver remains live. Its old payload belongs to
+                // the result and must not be dropped by this assignment.
+                let (loc, ty) = (value.loc, value.ty);
+                let (save, previous) = self.save("<previous option>", *receiver.clone());
+                let read = expr(loc, ty, EK::Load(next.clone()));
+                let install = expr(loc, ty, EK::Assign(place.clone(), Box::new(read)));
+                **receiver = block_expr::sequence(save, block_expr::sequence(install, previous));
+            }
             EK::Comma(prefix, tail) => {
                 self.check_drop_use(prefix, false, owners)?;
                 self.transfer_guard(tail, owners, loop_start)?;
@@ -483,9 +515,11 @@ impl Parser<'_, '_> {
     fn guard_statement(&mut self, value: &mut Expr, owners: &mut Vec<Owner>, loop_start: usize) -> Result<SK> {
         let loc = value.loc;
         let statement = |v| Stmt { loc, kind: SK::Expr(v) };
-        if matches!(&value.kind, EK::Load(place) if matches!(place.kind, EK::Compound { .. })) {
-            // A discarded constructor, including let _ = Guard {...},
-            // owns a temporary until the end of this statement.
+        if matches!(&value.kind, EK::Load(place) if matches!(place.kind, EK::Compound { .. }))
+            || matches!(&value.kind, EK::Comma(prefix, _) if self.is_exchange_argument(prefix))
+        {
+            // A discarded constructor or exchange result owns a
+            // temporary until the end of this statement.
             self.transfer_guard(value, owners, loop_start)?;
             let (save, read) = self.save("<temporary guard>", value.clone());
             let EK::Load(place) = read.kind else { unreachable!() };

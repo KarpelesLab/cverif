@@ -124,3 +124,93 @@ pub fn nested(x: &mut u32, yes: bool) {
         None
     };
 }
+
+#[unsafe(no_mangle)]
+pub fn take_twice(x: &mut u32, yes: bool) -> bool {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 19 }) } else { None };
+    let first = slot.take();
+    let second = slot.take();
+    first.is_some() && second.is_none() && slot.is_none()
+}
+
+#[unsafe(no_mangle)]
+pub fn take_forget(x: &mut u32, skip: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 20 });
+    if skip { forget(slot.take()); }
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 21 }) } else { None };
+    let old = slot.replace(Guard { p, value: if slot.is_some() { *x ^ 22 } else { 23 } });
+    drop(old);
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange_move(x: &mut u32, left: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 24 });
+    let a = Guard { p, value: 25 };
+    let b = Guard { p, value: 26 };
+    let before = slot.replace(if left { a } else { b });
+    drop(slot);
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange_discard(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 27 });
+    slot.replace(Guard { p, value: { *x ^= 28; *x } });
+    let _ = slot.take();
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn restore(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 29 });
+    slot = slot.replace(Guard { p, value: *x ^ 30 });
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange_branch(x: &mut u32, clear: bool) -> bool {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 31 });
+    let old = if clear { slot.take() } else { slot.replace(Guard { p, value: 32 }) };
+    forget(old);
+    slot.is_some()
+}
+
+#[unsafe(no_mangle)]
+pub fn exchange_loop(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = None;
+    for i in 0..3u32 {
+        drop(slot.replace(Guard { p, value: *x ^ i }));
+    }
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn take_nested(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Pair { a: Guard { p, value: 33 }, b: Guard { p, value: 34 } });
+    if yes { drop(slot.take()); }
+    let _last = Guard { p, value: 35 };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn fill_empty(x: &mut u32) -> bool {
+    let p = x as *mut u32;
+    let mut slot = None;
+    let old = slot.replace(Guard { p, value: 36 });
+    old.is_none() && slot.is_some()
+}

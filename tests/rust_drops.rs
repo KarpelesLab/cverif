@@ -546,7 +546,7 @@ fn guard_array_expansion_charges_every_nested_owner() {
 
 #[test]
 fn rustc_optional_guard_cleanup() {
-    rust_source::check_fixture_with("rust_drop_option", 11, |image| {
+    rust_source::check_fixture_with("rust_drop_option", 21, |image| {
         check_mutations(
             image,
             include_str!("corpus/rust_drop_option.rs"),
@@ -568,6 +568,25 @@ fn rustc_optional_guard_cleanup() {
                 ("replace_from", "value: 15 }", "value: 16 }"),
                 ("nested", "value: 17 }", "value: 117 }"),
                 ("nested", "value: 18 }", "value: 118 }"),
+                ("take_twice", "value: 19 }", "value: 119 }"),
+                ("take_twice", "second.is_none()", "second.is_some()"),
+                ("take_forget", "forget(slot.take())", "drop(slot.take())"),
+                ("exchange", "if slot.is_some()", "if slot.is_none()"),
+                ("exchange", "drop(old)", "forget(old)"),
+                ("exchange_move", "if left", "if !left"),
+                ("exchange_move", "drop(slot)", "forget(slot)"),
+                ("exchange_discard", "*x ^= 28", "*x ^= 18"),
+                ("exchange_discard", "let _ = slot.take()", "forget(slot.take())"),
+                ("restore", "value: 29 }", "value: 129 }"),
+                ("restore", "*x ^ 30", "*x ^ 31"),
+                ("exchange_branch", "if clear", "if !clear"),
+                ("exchange_branch", "forget(old)", "drop(old)"),
+                ("exchange_loop", "0..3u32", "0..2u32"),
+                ("exchange_loop", "*x ^ i", "*x ^ 1"),
+                ("take_nested", "value: 33 }", "value: 133 }"),
+                ("take_nested", "drop(slot.take())", "forget(slot.take())"),
+                ("fill_empty", "value: 36 }", "value: 136 }"),
+                ("fill_empty", "old.is_none()", "old.is_some()"),
             ],
         );
     });
@@ -605,7 +624,7 @@ fn optional_guards_require_whole_live_owners_and_private_storage() {
         "if let Some(a)=g { drop(a); }",
         "match g { Some(a)=>drop(a), None=>() }",
         "let a=g.unwrap();",
-        "let a=g.take();",
+        "let a=g.take_if(|_|true);",
         "let a=g.map(|v|v.value);",
         "let a=g.is_some_and(|v|v.value==7);",
         "let a=g.filter(|v|v.value==7);",
@@ -656,8 +675,64 @@ fn optional_guards_check_layout_and_prelude_resolution() {
         ("use other::Option;", "let a=Option::<G>::Some(G(1));"),
         ("use other::Some;", "let a=Some::<G>(G(1));"),
         ("use other::None;", "let a=None::<G>;"),
+        ("use other::Take;", "let mut a=Some(G(1)); drop(a.take());"),
+        ("use other::Replace;", "let mut a=None; drop(a.replace(G(1)));"),
     ] {
         let result = check("#[repr(C)]", shadow, body);
         assert!(matches!(result, Status::Unsupported(_)), "{shadow} {body}: {result:?}");
+    }
+}
+
+#[test]
+fn taking_and_replacing_require_live_whole_owners() {
+    let check = |body: &str| status(&format!("let mut g=Some(Guard{{p,value:7}}); {body}"));
+    for body in [
+        "drop(g.take()); drop(g.take());",
+        "let old=g.take(); drop(g); let again=old; drop(again);",
+        "let old=g.replace(Guard{p,value:8}); drop(g); drop(old);",
+        "let old=g.replace(Guard{p,value:8}); core::mem::forget(g);",
+        "let a=Guard{p,value:8}; let old=g.replace(a); core::mem::forget(g);",
+        "let mut dst=Some(Guard{p,value:8}); dst=g.take();",
+        "g=g.take();",
+        "for i in 0..2u32 { drop(g.take()); }",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "core::mem::forget(g.take());",
+        "drop(g.replace(Guard{p,value:8}));",
+        "core::mem::forget(g.replace(Guard{p,value:8}));",
+        "let _=g.replace(Guard{p,value:8});",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Mismatch(_)), "{body}: {result:?}");
+    }
+    for body in [
+        "let a=g; drop(g.take());",
+        "if *x==0 { drop(g); } let a=g.take();",
+        "core::mem::forget(g); g.replace(Guard{p,value:7});",
+        "let old=g.take(); drop(old); drop(old);",
+        "let old=g.take(); let a=old; let b=old.take();",
+        "let a=Guard{p,value:8}; g.replace(a); drop(a);",
+        "let a=Guard{p,value:8}; g.replace(a); let b=a.value;",
+        "let a=Guard{p,value:8}; if *x==0 {drop(a);} g.replace(a);",
+        "let a=Guard{p,value:8}; for i in 0..2u32 {g.replace(a);}",
+        "drop(g.take().unwrap());",
+        "let v=g.take().is_some();",
+        "let v=g.replace(Guard{p,value:7}).take();",
+        "drop(Some(Guard{p,value:7}).take());",
+        "g.take(Guard{p,value:8});",
+        "g.replace();",
+        "g.replace(g);",
+        "g.replace(1u32);",
+        "g.replace(None);",
+        "let mut a=None; let r=&a; a.replace(Guard{p,value:8});",
+        "let mut a=None; a.replace(Guard{p,value:8}); a.replace(1u32);",
+        "let mut a=None; a.replace(Guard{p,value:8}); let b:Option<u32>=a;",
+        "let mut a=None; a.take();",
+        "let a=None;",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }

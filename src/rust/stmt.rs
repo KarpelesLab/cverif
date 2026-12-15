@@ -394,7 +394,9 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
                 let ty = value.ty;
+                // A later replace call can constrain an empty option.
                 if infer::untyped(ty)
+                    || ty == expr::INFER_OPTION && matches!(value.kind, EK::Const(0))
                     || matches!(
                         ty,
                         VOID | expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL

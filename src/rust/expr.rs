@@ -631,6 +631,16 @@ impl<'a> Parser<'_, 'a> {
             let ty = memory::array_type(self.prog, array.default, array.len)?;
             return Ok(block_expr::sequence(self.resolve(a, ty)?, result));
         }
+        if ty == INFER_OPTION && name == "replace" {
+            // A guard supplied to replace can fix the type of an
+            // initially empty local before its ownership is elaborated.
+            let arg = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            let ty = self.guard_option_type(arg.ty)?;
+            let receiver = self.resolve(a, ty)?;
+            return self.option_method(receiver, name, Some(arg));
+        }
         if inferred(ty) {
             return Err("method on a number of unknown type".into());
         }
