@@ -135,13 +135,24 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn result_closure(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let mut setup = vec![];
+        let call = self.callback(args, &mut setup)?;
+        self.result_callback(x, name, call, setup, depth)
+    }
+
+    pub(super) fn result_callback(
+        &mut self,
+        x: Expr,
+        name: &str,
+        call: closure::Callback<'a>,
+        setup: Vec<Stmt>,
+        depth: usize,
+    ) -> Result<Expr> {
         let loc = x.loc;
         let (ok, err) = self.prog.rust_results[&x.ty];
         let (save, value, failed) = self.unpack(x)?;
         let error = tagged::project(self.prog, value.clone(), err);
         let value = tagged::project(self.prog, value, ok);
-        let mut setup = vec![];
-        let call = self.callback(args, &mut setup)?;
         let on_error = matches!(name, "unwrap_or_else" | "is_err_and" | "map_err" | "or_else");
         let input = if on_error { error.clone() } else { value.clone() };
         let out = self.invoke(call, vec![input], depth)?;

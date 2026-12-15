@@ -1056,6 +1056,11 @@ requirements.
   `Poll<Result<T, E>>` continues with a `Poll<T>`, including on `Pending`.
   Only `Ready(Err(e))` returns early. Annotate a polling closure with
   `-> Poll<Result<T, E>>` when propagating a matching error type.
+  A `Poll<Option<Result<T, E>>>` can also use `?`. Both `Pending` and
+  `Ready(None)` continue, and `Ready(Some(Err(e)))` returns early.
+  Both forms support `map_ok` and `map_err`. The callback runs only
+  on the matching result. A match can distinguish all four outcomes,
+  including with guarded arms such as `Ready(Some(Ok(n))) if n == 0`.
   The tag and value have private storage.
   Passing a `Poll` across an ABI boundary or taking its address is unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a

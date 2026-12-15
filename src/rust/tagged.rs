@@ -269,7 +269,12 @@ impl Parser<'_, '_> {
             let failure = match ret {
                 Some(ret) if self.futures.polls.contains_key(&ret) => {
                     let inner = self.futures.polls[&ret];
-                    let result = self.make_result(inner, error, true)?;
+                    let result = if let Some(item) = option::payload(self.prog, inner) {
+                        let err = self.make_result(item, error, true)?;
+                        self.make_option(loc, item, Some(err))?
+                    } else {
+                        self.make_result(inner, error, true)?
+                    };
                     self.poll_value(loc, inner, Some(result))?
                 }
                 Some(ret) => self.make_result(ret, error, true)?,

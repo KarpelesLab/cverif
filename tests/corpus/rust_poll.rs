@@ -87,3 +87,51 @@ pub fn ready_try(x: u32) -> u32 {
         Pending => 25,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn stream_poll(x: u32) -> u32 {
+    let step = || -> Poll<Option<Result<u32, u32>>> {
+        let p: Poll<Option<Result<u32, u32>>> = if x == 1 {
+            Pending
+        } else if x == 2 {
+            Ready(None)
+        } else {
+            Ready(Some(x.checked_add(4).ok_or(15u32)))
+        };
+        let q = p.map_ok(|y| y.swap_bytes()).map_err(|e| e ^ 127)?;
+        match q {
+            Ready(Some(v)) => Ready(Some(Ok(v ^ 41))),
+            Ready(None) => Ready(None),
+            Pending => Pending,
+        }
+    };
+    match step() {
+        Ready(Some(Ok(n))) => n,
+        Ready(Some(Err(e))) => e,
+        Ready(None) => 3,
+        Pending => 22,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn map_result(x: u32) -> u32 {
+    let mut count = 0u32;
+    let p = if x == 8 {
+        Pending
+    } else {
+        Ready(x.checked_add(6).ok_or(21u32))
+    };
+    let q = p.map_ok(|v| {
+        count ^= 13;
+        v.reverse_bits()
+    }).map_err(|e| {
+        count ^= 3;
+        e ^ 4
+    });
+    let value = match q {
+        Ready(Ok(n)) => n,
+        Ready(Err(e)) => e,
+        Pending => 2,
+    };
+    value ^ count
+}

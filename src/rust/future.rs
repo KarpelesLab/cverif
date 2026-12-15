@@ -40,7 +40,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(ty)
     }
 
-    fn output_argument(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+    pub(super) fn output_argument(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
         c.expect("<")?;
         let (tokens, joint) = bounds::type_tokens(c, true)?;
         let mut split;
@@ -56,6 +56,8 @@ impl<'a> Parser<'_, 'a> {
         let ty = if inner.peek() == "(" && inner.t.get(1).is_some_and(|t| t.text == ")") {
             inner.group("(")?.done()?;
             VOID
+        } else if inner.peek() == "Option" {
+            self.option_annotation(&mut inner)?
         } else {
             tagged::signature_type(&mut inner, self.prog, &self.names, self.module, false)?
         };
@@ -72,19 +74,23 @@ impl<'a> Parser<'_, 'a> {
     // Poll. No Pending arm can inspect them as a value of the inner type.
     fn poll_placeholder(&mut self, loc: Loc, inner: TypeId) -> Expr {
         if matches!(self.prog.ty(inner), Type::Record(_)) {
-            let var = self.slot("<inactive payload>", inner);
-            let place = expr(
-                loc,
-                inner,
-                EK::Compound {
-                    var,
-                    zero: true,
-                    items: vec![],
-                },
-            );
-            return expr(loc, inner, EK::Load(Box::new(place)));
+            return self.inactive_record(loc, inner);
         }
         self.absent_payload(loc, inner)
+    }
+
+    pub(super) fn inactive_record(&mut self, loc: Loc, ty: TypeId) -> Expr {
+        let var = self.slot("<inactive payload>", ty);
+        let place = expr(
+            loc,
+            ty,
+            EK::Compound {
+                var,
+                zero: true,
+                items: vec![],
+            },
+        );
+        expr(loc, ty, EK::Load(Box::new(place)))
     }
 
     // ready! returns from the current callback on Pending. In contrast,
@@ -115,11 +121,26 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn poll_try(&mut self, x: Expr) -> Result<Expr> {
         let (save, value, ready) = self.unpack(x)?;
-        if !self.prog.rust_results.contains_key(&value.ty) {
-            return Err("expected a Rust Poll of Result for ?".into());
-        }
-        let success = self.propagate(value)?;
+        let success = self.poll_result(value, Self::propagate)?;
         Ok(sequence(save, self.when_ready(ready, success)?))
+    }
+
+    // A stream's Ready(None) is distinct from both Pending and a
+    // Ready(Some(Err(e))). Only a present result can run the operation.
+    fn poll_result(&mut self, value: Expr, apply: impl FnOnce(&mut Self, Expr) -> Result<Expr>) -> Result<Expr> {
+        let loc = value.loc;
+        let option = option::payload(self.prog, value.ty);
+        if !self.prog.rust_results.contains_key(&option.unwrap_or(value.ty)) {
+            return Err("expected a Rust Poll of Result or Option<Result>".into());
+        }
+        if option.is_none() {
+            return apply(self, value);
+        }
+        let (save, item, present) = self.unpack(value)?;
+        let out = apply(self, item)?;
+        let empty = self.make_option(loc, out.ty, None)?;
+        let some = self.make_option(loc, out.ty, Some(out))?;
+        Ok(sequence(save, self.branch(loc, present, some, empty)?))
     }
 
     fn when_ready(&mut self, flag: Expr, mapped: Expr) -> Result<Expr> {
@@ -130,11 +151,16 @@ impl<'a> Parser<'_, 'a> {
         self.branch(loc, flag, some, none)
     }
 
-    pub(super) fn poll_map(&mut self, x: Expr, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn poll_map(&mut self, x: Expr, name: &str, args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let (save, value, flag) = self.unpack(x)?;
         let mut setup = vec![];
         let call = self.callback(args, &mut setup)?;
-        let mapped = self.invoke(call, vec![value], depth + 1)?;
+        let mapped = if name == "map" {
+            self.invoke(call, vec![value], depth + 1)?
+        } else {
+            let method = if name == "map_ok" { "map" } else { "map_err" };
+            self.poll_result(value, |p, x| p.result_callback(x, method, call, vec![], depth + 1))?
+        };
         let result = self.when_ready(flag, mapped)?;
         Ok(sequence(save, Self::capture_prefix(setup, result)?))
     }

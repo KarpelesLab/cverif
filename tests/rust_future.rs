@@ -17,6 +17,8 @@ fn rustc_poll() {
             ("Pending => 13", "Pending => 14"),
             ("Pending => 5", "Pending => 6"),
             ("ok_or(12u32)", "ok_or(10u32)"),
+            ("e ^ 127", "e ^ 126"),
+            ("count ^= 13;", "count ^= 9;"),
         ],
     );
 }
@@ -308,4 +310,47 @@ fn pending_is_a_value_for_try_and_an_exit_for_ready() {
     ] {
         assert!(matches!(check(&src.replace(a, b)), Status::Unsupported(_)), "{a}");
     }
+}
+
+#[test]
+fn stream_results_keep_all_four_outcomes_distinct() {
+    let src = "use core::task::Poll::{self, Pending, Ready};
+        #[no_mangle] pub fn f(x:u32)->u32 {
+            let mut count=0u32;
+            let p: Poll<Option<Result<u32,u32>>> = if x==2 {Pending}
+                else if x==3 {Ready(None)}
+                else if x==4 {Ready(Some(Err(x)))}
+                else {Ready(Some(Ok(x)))};
+            let q = p.map_ok(|y| {count ^= 1; y}).map_err(|e| {count ^= 2; e});
+            let n = match q {
+                Ready(Some(Ok(v))) if v==5 => 4,
+                Ready(Some(Ok(v))) => v^1,
+                Ready(Some(Err(e))) => e^2,
+                Ready(None) => 3,
+                Pending => 2,
+            };
+            n ^ count
+        }";
+    assert_eq!(check(src), Status::Proved);
+    for (a, b) in [
+        ("=> 4,", "=> 8,"),
+        ("v^1", "v^3"),
+        ("e^2", "e^1"),
+        ("=> 3,", "=> 1,"),
+        ("=> 2,", "=> 7,"),
+    ] {
+        assert!(matches!(check(&src.replace(a, b)), Status::Mismatch(_)), "{a}");
+    }
+    for arm in [
+        "Ready(Some(Ok(v))) => v^1,",
+        "Ready(Some(Err(e))) => e^2,",
+        "Ready(None) => 3,",
+        "Pending => 2,",
+    ] {
+        assert!(matches!(check(&src.replace(arm, "")), Status::Unsupported(_)), "{arm}");
+    }
+    assert!(matches!(
+        check(&src.replace("Ready(Some(Err(e)))", "Ready(Err(e))")),
+        Status::Unsupported(_)
+    ));
 }

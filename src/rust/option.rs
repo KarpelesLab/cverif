@@ -20,6 +20,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && !memory::is_ref(prog, inner)
         && memory::slice_elem(prog, inner).is_none()
         && !wide::is_wide(prog, inner)
+        && !prog.rust_results.contains_key(&inner)
     {
         return Err("unsupported Rust Option payload".into());
     }
@@ -40,7 +41,7 @@ fn then(first: Expr, second: Expr) -> Expr {
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn option_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+    pub(super) fn option_annotation(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
         if !self.unshadowed_prelude("Option") {
             return Err("ambiguous Rust Option type".into());
         }
@@ -48,6 +49,10 @@ impl<'a> Parser<'_, 'a> {
             return Ok(ty);
         }
         c.expect("Option")?;
+        if c.t.get(1).is_some_and(|t| t.text == "Result") {
+            let inner = self.output_argument(c)?;
+            return option_type(self.prog, inner);
+        }
         c.expect("<")?;
         let inner = if c.peek() == "(" {
             c.group("(")?.done()?;
@@ -62,6 +67,9 @@ impl<'a> Parser<'_, 'a> {
     /// A placeholder is never a Rust reference. Initialize both words
     /// even though the inactive view is inaccessible to the source.
     pub(super) fn absent_payload(&mut self, loc: Loc, inner: TypeId) -> Expr {
+        if self.prog.rust_results.contains_key(&inner) {
+            return self.inactive_record(loc, inner);
+        }
         if let Some(elem) = memory::slice_elem(self.prog, inner) {
             let data = expr(loc, self.prog.ptr_to(elem), EK::Const(0));
             let len = expr(loc, UINT, EK::Const(0));
@@ -103,9 +111,9 @@ impl<'a> Parser<'_, 'a> {
         let value = self.parse_expr(&mut args, 1, depth + 1)?;
         args.eat(",");
         args.done()?;
-        if matches!(value.ty, INFER | INFER_FLOAT) {
+        if matches!(value.ty, INFER | INFER_FLOAT | expr::INFER_RESULT) {
             // Keep the payload until an annotation or the other arm
-            // provides its numeric type.
+            // provides its numeric type or the missing Result variant.
             return Ok(expr(loc, INFER_OPTION, EK::Cast(Box::new(value))));
         }
         self.make_option(loc, value.ty, Some(value))
@@ -299,6 +307,9 @@ impl<'a> Parser<'_, 'a> {
             ("unwrap_or_default", None) if memory::is_ref(self.prog, ty) => {
                 return Err("unsupported default reference".into());
             }
+            ("unwrap_or_default", None) if self.prog.rust_results.contains_key(&ty) => {
+                return Err("no default value for Rust Result".into());
+            }
             ("unwrap_or_default", arg @ None) | ("unwrap_or", arg @ Some(_)) => {
                 // Rust evaluates the default even for Some.
                 let fallback = match arg {
@@ -310,7 +321,7 @@ impl<'a> Parser<'_, 'a> {
                     None if self.names.types.is_wide(ty) => self.wide_constant(loc, ty, 0),
                     None => expr(loc, ty, EK::Const(0)),
                 };
-                if memory::slice_elem(self.prog, ty).is_some() || self.names.types.is_wide(ty) {
+                if matches!(self.prog.ty(ty), Type::Record(_)) {
                     let (init, fallback) = self.save("<fallback>", fallback);
                     let choice = expr(loc, ty, EK::Cond(Box::new(flag), Box::new(value), Box::new(fallback)));
                     then(init, choice)
@@ -327,7 +338,7 @@ impl<'a> Parser<'_, 'a> {
 enum Pattern<'a> {
     Some(&'a str, bool),
     Ready(&'a str, bool),
-    Nested(Box<Pattern<'a>>),
+    Nested { poll: bool, inner: Box<Pattern<'a>> },
     Pending,
     Ok(&'a str),
     Err(&'a str),
@@ -338,15 +349,34 @@ enum Pattern<'a> {
 impl Pattern<'_> {
     fn test(&self, flag: Expr) -> Expr {
         match self {
-            Self::Some(..) | Self::Ready(..) | Self::Nested(_) | Self::Err(..) => flag,
+            Self::Some(..) | Self::Ready(..) | Self::Nested { .. } | Self::Err(..) => flag,
             Self::None | Self::Pending | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
             Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
+        }
+    }
+
+    // Each level distinguishes one absent variant from all the cases
+    // inside the present variant. The deepest supported pattern is
+    // Ready(Some(Ok(v))) or Ready(Some(Err(e))).
+    fn cover(&self, cases: &mut [bool]) {
+        match self {
+            Self::Wildcard => cases.fill(true),
+            Self::None | Self::Pending | Self::Ok(..) => cases[0] = true,
+            Self::Some(..) | Self::Ready(..) | Self::Err(..) => cases[1..].fill(true),
+            Self::Nested { inner, .. } => inner.cover(&mut cases[1..]),
         }
     }
 }
 
 impl<'a> Parser<'_, 'a> {
     fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+        self.tagged_pattern(c, 0)
+    }
+
+    fn tagged_pattern(&self, c: &mut Cursor<'a>, depth: usize) -> Result<Pattern<'a>> {
+        if depth > 2 {
+            return Err("Rust pattern nesting limit".into());
+        }
         let poll = self.poll_pattern(c);
         let name = match poll {
             Some(true) => "Ready",
@@ -359,14 +389,17 @@ impl<'a> Parser<'_, 'a> {
         match name {
             "Some" | "Ok" | "Err" | "Ready" => {
                 let mut inner = c.group("(")?;
-                if poll.is_some()
-                    && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
+                if (poll.is_some() && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
+                    || name == "Some" && matches!(inner.peek(), "Ok" | "Err"))
                     && self.unshadowed_prelude(inner.peek())
                 {
-                    let nested = self.option_pattern(&mut inner)?;
+                    let nested = self.tagged_pattern(&mut inner, depth + 1)?;
                     inner.eat(",");
                     inner.done()?;
-                    return Ok(Pattern::Nested(Box::new(nested)));
+                    return Ok(Pattern::Nested {
+                        poll: poll.is_some(),
+                        inner: Box::new(nested),
+                    });
                 }
                 let copy = inner.eat("&");
                 inner.eat("mut");
@@ -473,16 +506,16 @@ impl<'a> Parser<'_, 'a> {
         value: Expr,
         flag: &Expr,
     ) -> Result<(Expr, Option<u32>, Expr)> {
-        if let Pattern::Nested(inner) = pat {
-            if !self.futures.polls.contains_key(&ty) {
-                return Err("expected Rust Poll for a nested Ready pattern".into());
+        if let Pattern::Nested { poll, inner } = pat {
+            if *poll && !self.futures.polls.contains_key(&ty) || !*poll && payload(self.prog, ty).is_none() {
+                return Err("wrong outer variant in nested Rust pattern".into());
             }
             let ty = value.ty;
             let (init, payload, present) = self.unpack(value)?;
-            let (init, binding) = self.bind_option(ty, inner, init, payload, &present)?;
+            let (init, binding, matches) = self.bind_tagged(ty, inner, init, payload, &present)?;
             let skip = expr(flag.loc, VOID, EK::Const(0));
             let guarded = self.branch(flag.loc, flag.clone(), expr::cast(init, VOID), skip)?;
-            let cond = self.binary("&&", flag.clone(), inner.test(present))?;
+            let cond = self.binary("&&", flag.clone(), matches)?;
             return Ok((then(save, guarded), binding, cond));
         }
         let (save, binding) = self.bind_option(ty, pat, save, value, flag)?;
@@ -514,8 +547,7 @@ impl<'a> Parser<'_, 'a> {
         let loc = test.loc;
         let ty = test.ty;
         let (mut save, value, flag) = self.unpack(test)?;
-        let (mut some, mut none) = (false, false);
-        let (mut inner_some, mut inner_none) = (false, false);
+        let mut covered = [false; 4];
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
@@ -531,19 +563,8 @@ impl<'a> Parser<'_, 'a> {
             if arms.eat("if") {
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
                 cond = self.binary("&&", cond, guard)?;
-            } else if let Pattern::Nested(inner) = pat {
-                inner_some |= matches!(*inner, Pattern::Some(..) | Pattern::Err(..));
-                inner_none |= matches!(*inner, Pattern::None | Pattern::Ok(..));
-                some |= inner_some && inner_none;
             } else {
-                some |= matches!(
-                    pat,
-                    Pattern::Some(..) | Pattern::Ready(..) | Pattern::Err(..) | Pattern::Wildcard
-                );
-                none |= matches!(
-                    pat,
-                    Pattern::None | Pattern::Pending | Pattern::Ok(..) | Pattern::Wildcard
-                );
+                pat.cover(&mut covered);
             }
             arms.expect("=>")?;
             let block = arms.peek() == "{";
@@ -552,7 +573,7 @@ impl<'a> Parser<'_, 'a> {
             if !arms.eat(",") && !block {
                 arms.done()?;
             }
-            if some && none {
+            if covered.iter().all(|&case| case) {
                 arms.done()?;
                 break body;
             }
