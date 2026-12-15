@@ -257,7 +257,13 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// External panic entry points from core. Accept only complete paths to
+/// The panic handler symbol used by rustc, including the older unmangled spelling.
+pub(crate) fn panic_handler(symbol: &str) -> bool {
+    symbol == "rust_begin_unwind"
+        || matches!(decode(symbol), Some((ref name, Some(false))) if name == "__rustc::rust_begin_unwind")
+}
+
+/// Panic entry points from core. Accept only complete paths to
 /// known free functions, never an arbitrary function with the same basename.
 pub(crate) fn panic_import(symbol: &str) -> bool {
     // A cold function nested inside the implementation is a second

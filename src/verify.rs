@@ -100,7 +100,7 @@ pub struct Options {
     /// memory, results of external calls, volatile reads) are not signalling NaNs; quiet NaNs
     /// remain possible.  Off by default.
     pub no_snan: bool,
-    /// Compare Rust panic paths through an external core panic call.
+    /// Compare Rust panic paths through a core panic import or a linked spin loop.
     /// Assumes panic=abort and unobservable diagnostic arguments.
     pub rust_panic_abort: bool,
     /// Constant-time verification: what the command line marks (see `crate::ct`).
@@ -6102,6 +6102,117 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
     true
 }
 
+fn check_rust_panic(ctx: &mut Ctx, job: &Job, cx: &CExec, m: &Machine, k: usize) -> R<()> {
+    check_caller_slots(ctx, job, m)?;
+    let down = ctx.tm.sub(job.regs[13], m.regs[13]);
+    let span = ctx.tm.konst(32, FRAME_SPAN.into());
+    let in_frame = ctx.tm.ule(down, span);
+    frame_rule(ctx, in_frame, || {
+        "stack pointer outside the function's frame at Rust panic".into()
+    })?;
+    let ev = &cx.events[k];
+    check_volatile(ctx, cx, m, usize::MAX)?;
+    compare_world(
+        ctx,
+        job,
+        &ev.writes,
+        ev.epoch,
+        &ev.exposed,
+        m,
+        "memory at Rust panic",
+        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
+    )
+}
+
+/// Execute the linked panic path. Each transfer outside the current function
+/// must enter another panic routine, so a returning handler cannot borrow a
+/// subsequent loop in the caller. Only private stack writes are expected.
+fn linked_rust_panic(ctx: &mut Ctx, job: &Job, m: &mut Machine, mut at: u32) -> R<()> {
+    use crate::thumb::decode::{Op, decode};
+    let image = job.image;
+    let stores = m.mem.stores;
+    let unknown = || Stop::Unsupported("linked Rust panic does not end in a known spin loop".into());
+    let mut first = true;
+    loop {
+        // A resolved register jump could be a return. Require a direct
+        // transfer to the exact symbol whose code we are about to run.
+        let bytes = image
+            .read(m.at, 4)
+            .or_else(|| image.read(m.at, 2))
+            .ok_or_else(unknown)?;
+        let insn = decode(bytes, m.at, false).ok_or_else(unknown)?;
+        if !matches!(insn.op, Op::Bl { target } | Op::B { target, .. } if target == at) {
+            return Err(unknown());
+        }
+        let mut labels = image.symbols.iter().filter(|s| s.kind == SymKind::Func && s.addr == at);
+        let s = labels.next().ok_or_else(unknown)?;
+        if labels.next().is_some()
+            || !code_at(image, at)
+            || !m.plain_call()
+            || m.indirect.is_some()
+            || !(crate::rust::symbols::panic_import(&s.name)
+                || (!first && crate::rust::symbols::panic_handler(&s.name)))
+        {
+            return Err(unknown());
+        }
+        first = false;
+        let end = at.checked_add(s.size).ok_or_else(unknown)?;
+        let classify = |target| {
+            if (at..end).contains(&target) {
+                Callee::Internal
+            } else {
+                Callee::External(String::new())
+            }
+        };
+        let start = m.covered.len();
+        m.follow_call(at);
+        let exit = m.run(ctx, image, job.lr0, &classify)?;
+        if m.mem.stores != stores
+            || m.covered[start..]
+                .iter()
+                .any(|&(pc, len)| pc < at || pc.checked_add(len.into()).is_none_or(|next| next > end))
+        {
+            return Err(unknown());
+        }
+        match exit {
+            Exit::Call { .. } => at = m.call_addr.take().ok_or_else(unknown)?,
+            Exit::Hang if m.plain_state() => return Ok(()),
+            Exit::Asm { name, .. } if name == "yield" && m.plain_state() => {
+                return rust_panic_spin(image, m, end).ok_or_else(unknown);
+            }
+            _ => return Err(unknown()),
+        }
+    }
+}
+
+/// A spin_loop() hint can be unrolled. After the first YIELD require only
+/// 16-bit YIELD or NOP instructions and an unconditional branch into them.
+fn rust_panic_spin(image: &Image, m: &mut Machine, end: u32) -> Option<()> {
+    use crate::thumb::decode::{Cond, Op, decode};
+    let mut pc = m.resume_pc();
+    let first = m.at;
+    if pc != first.checked_add(2)? || image.read_const(first, 2)? != [0x10, 0xbf] {
+        return None;
+    }
+    let (_, limit) = image.code_span(first)?;
+    for _ in 0..16 {
+        let next = pc.checked_add(2)?;
+        if next > end || u64::from(next) > limit {
+            return None;
+        }
+        let bytes = image.read_const(pc, 2)?;
+        m.covered.push((pc, 2));
+        if !matches!(bytes, [0x10 | 0x00, 0xbf]) {
+            return match decode(bytes, pc, false)?.op {
+                Op::B { cond: Cond::Al, target } if (first..=pc).contains(&target) => Some(()),
+                _ => None,
+            };
+        }
+        pc = next;
+    }
+    None
+}
+
 /// The machine code must have made exactly the volatile accesses the source makes before its
 /// event number `k` (all of them when the path ends).
 ///
@@ -7717,8 +7828,6 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 // The source stopped on a failing Rust check. Compare the
                 // complete observable prefix before the abort, as at a trap.
-                // Require the exact unresolved target of the call. Neither a
-                // local definition nor a guessed symbol is an abort contract.
                 if cx.rust_panicked && k + 1 == cx.events.len() && halted {
                     if job.ct.is_some() || m.indirect.is_some() {
                         return Err(Stop::Unsupported(
@@ -7728,10 +7837,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // rustc sometimes emits a local formatting shim
                     // before the call into core (e.g. assert_eq!).
                     if let Some(at) = called.filter(|&a| code_at(job.image, a)) {
-                        m.follow_call(at);
-                        continue;
-                    }
-                    if called.and_then(|a| job.image.externals.get(&a)) != Some(&name)
+                        if job.image.relocatable || !crate::rust::symbols::panic_import(&name) {
+                            m.follow_call(at);
+                            continue;
+                        }
+                        check_rust_panic(ctx, job, &cx, &m, k)?;
+                        linked_rust_panic(ctx, job, &mut m, at)?;
+                    } else if called.and_then(|a| job.image.externals.get(&a)) != Some(&name)
                         || !job.env.lib_unresolved.contains(&name)
                         || !crate::rust::symbols::panic_import(&name)
                     {
@@ -7739,24 +7851,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             "unrecognized call {name} on Rust panic path"
                         )));
                     }
-                    let down = ctx.tm.sub(job.regs[13], m.regs[13]);
-                    let span = ctx.tm.konst(32, FRAME_SPAN.into());
-                    let in_frame = ctx.tm.ule(down, span);
-                    frame_rule(ctx, in_frame, || {
-                        "stack pointer outside the function's frame at Rust panic".into()
-                    })?;
-                    let ev = &cx.events[k];
-                    check_volatile(ctx, &cx, &m, usize::MAX)?;
-                    compare_world(
-                        ctx,
-                        job,
-                        &ev.writes,
-                        ev.epoch,
-                        &ev.exposed,
-                        &m,
-                        "memory at Rust panic",
-                        &mut |ctx, c, b, what| prove_eq(ctx, c, b, what),
-                    )?;
+                    check_rust_panic(ctx, job, &cx, &m, k)?;
                     ctx.rust.panic_abort = true;
                     k += 1;
                     break;
@@ -10585,7 +10680,7 @@ fn verify_attempt(
     ctx.no_snan = opts.no_snan;
     ctx.stack_guard = stack_guard(image);
     ctx.merge = opts.merge;
-    // Diagnostic arguments and the panic handler are outside the abort
+    // Diagnostic arguments and unresolved panic handlers are outside the abort
     // contract. They may themselves observe a secret.
     ctx.rust_panic_abort = opts.rust_panic_abort && opts.ct_spec.is_none();
     ctx.profile = std::env::var_os("CVERIF_DEBUG").is_some();
@@ -11788,7 +11883,7 @@ fn verify_attempt(
     }
     if ctx.rust.panic_abort {
         out.report.assumes.push(
-            "Rust panic=abort with terminal core panic imports, ignoring diagnostic arguments and handler behavior"
+            "Rust panic=abort, ignoring diagnostic arguments and assuming unresolved core panic imports terminate"
                 .into(),
         );
     }

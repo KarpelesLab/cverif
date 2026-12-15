@@ -214,8 +214,8 @@ OPTIONS:
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --rust-overflow-checks Require overflow checks for standalone Rust files
-    --rust-panic-abort     Check panic paths up to external core abort calls, ignoring
-                           diagnostics (requires a panic=abort build)
+    --rust-panic-abort     Check panic paths to core imports or linked spin loops,
+                           ignoring diagnostics (requires a panic=abort build)
     --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
                            (rustc --print cfg with the build's target and options)
     --compile-commands <FILE>
@@ -976,7 +976,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if rust_units > 0 && a.opts.rust_panic_abort {
         report.source_assumptions.push((
             "Rust".into(),
-            "panic=abort with terminal core panic imports and unobserved diagnostics".into(),
+            "panic=abort with unobserved diagnostics and terminal unresolved core panic imports".into(),
         ));
     }
     if rust_units > 0 && copts.rust.overflow_checks {

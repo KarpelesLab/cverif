@@ -234,20 +234,23 @@ cverif checks.o tests/corpus/rust_panic.rs --rust-panic-abort --rust-overflow-ch
 
 The option supplies `cfg(panic = "abort")`. The verifier compares which
 inputs fail, earlier calls, volatile accesses and the contents of external
-memory at the panic. It follows local helper code and stops at a recognized
-external `core` panic import. A proof involving that boundary records the
-assumption that these imports terminate execution and that diagnostic
-arguments and handler behavior are unobserved. A different message,
-location or panic kind can therefore give the same result. Use the
-default check if the handler logs, recovers, unwinds or has other
-effects that matter.
+memory at the panic. It follows local helpers to a recognized `core`
+panic routine. In an object file the verifier assumes that an unresolved
+panic import terminates execution. In a linked image it runs the panic
+code and checks that it ends in an unconditional branch to itself or
+a short spin loop using `yield` hints. The linked code must have named,
+sized panic routines and leave external memory unchanged.
+
+The proof records the abort assumption and ignores diagnostic arguments.
+A different message, location or panic kind can therefore give the same
+result. Use the default check if the handler logs, recovers, unwinds or
+has other effects that matter.
 
 Supported checks include indexing, arithmetic, assertions, explicit panics
 and selected option, result and slice operations. A message with formatting
 operands still requires a proof that the failing branch is unreachable.
 The abort contract is unavailable for constant-time checks. An unknown
-external call, or a build with a linked panic handler and no recognized
-panic import, can prevent a proof.
+external call or an unrecognized panic handler can prevent a proof.
 
 ## Inline Thumb assembly
 

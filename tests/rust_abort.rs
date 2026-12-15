@@ -8,6 +8,10 @@ const SRC: &str = include_str!("corpus/rust_panic.rs");
 const TARGET: &str = "thumbv7em-none-eabi";
 
 fn compile(tag: &str, src: &str) -> Option<(Image, std::path::PathBuf)> {
+    compile_as(tag, src, false)
+}
+
+fn compile_as(tag: &str, src: &str, linked: bool) -> Option<(Image, std::path::PathBuf)> {
     let lib = Command::new("rustc")
         .args(["--target", TARGET, "--print", "target-libdir"])
         .output()
@@ -20,14 +24,24 @@ fn compile(tag: &str, src: &str) -> Option<(Image, std::path::PathBuf)> {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("probe.rs");
     std::fs::write(&path, src).unwrap();
-    let obj = dir.join("probe.o");
-    let out = Command::new("rustc")
+    let obj = path.with_extension(if linked { "elf" } else { "o" });
+    let mut rustc = Command::new("rustc");
+    if linked {
+        rustc.args([
+            "--crate-type=bin",
+            "-C",
+            "link-arg=--entry=before",
+            "-C",
+            "link-arg=-Ttext=0x08000000",
+        ]);
+    } else {
+        rustc.args(["--crate-type=lib", "--emit=obj"]);
+    }
+    let out = rustc
         .args([
             "--edition=2024",
-            "--crate-type=lib",
             "--target",
             TARGET,
-            "--emit=obj",
             "-O",
             "-C",
             "panic=abort",
@@ -210,4 +224,61 @@ fn track_caller_preserves_abort_conditions_and_prior_writes() {
     for f in r.funcs {
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
+}
+
+#[test]
+fn linked_panic_must_reach_a_terminal_spin() {
+    let src = format!(
+        "#![no_main]\n{SRC}\n#[panic_handler] fn fatal(_: &core::panic::PanicInfo) -> ! {{ loop {{ core::hint::spin_loop() }} }}"
+    );
+    let Some((image, _)) = compile_as("linked", &src, true) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = vec!["before".into()];
+    let status = |image: &Image, source: &str, opts: &Options| {
+        let mut report = check(image, source, opts);
+        assert_eq!(report.funcs.len(), 1, "{report:?}");
+        report.funcs.remove(0).status
+    };
+    assert!(matches!(status(&image, SRC, &opts), Status::Unsupported(_)));
+    opts.rust_panic_abort = true;
+    assert_eq!(status(&image, SRC, &opts), Status::Proved);
+    for changed in [
+        SRC.replace("y != 42", "y != 41"),
+        SRC.replace("*x = 7;", "*x = if y == 42 {8} else {7};"),
+    ] {
+        assert!(matches!(status(&image, &changed, &opts), Status::Mismatch(_)));
+    }
+
+    let handler = image
+        .symbols
+        .iter()
+        .position(|s| s.name.ends_with("rust_begin_unwind"))
+        .unwrap();
+    let entry = image.symbols[handler].addr;
+    let bytes = image.read(entry, image.symbols[handler].size).unwrap();
+    let hint = bytes.windows(2).position(|v| v == [0x10, 0xbf]).unwrap() as u32;
+    let replace = |offset: u32, insn: u16| {
+        let mut changed = image.clone();
+        let seg = changed
+            .segments
+            .iter_mut()
+            .find(|s| entry >= s.addr && (entry - s.addr) < s.data.len() as u32)
+            .unwrap();
+        let i = (entry - seg.addr + offset) as usize;
+        seg.data[i..i + 2].copy_from_slice(&insn.to_le_bytes());
+        status(&changed, SRC, &opts)
+    };
+    assert_eq!(replace(0, 0xe7fe), Status::Proved); // b .
+    for result in [
+        replace(0, 0x4770),        // bx lr
+        replace(hint + 2, 0x6008), // str r0, [r1] after the first hint
+        replace(0, 0x6008),        // write through r1 before the loop
+    ] {
+        assert!(!matches!(result, Status::Proved | Status::Bounded(_)), "{result:?}");
+    }
+    let mut foreign = image.clone();
+    foreign.symbols[handler].name = "user_rust_begin_unwind".into();
+    assert!(matches!(status(&foreign, SRC, &opts), Status::Unsupported(_)));
 }
