@@ -471,9 +471,11 @@ A late output can share an input register, so a later instruction that
 still needs the original input can prevent verification.
 
 Supported templates contain straight-line integer instructions, hints,
-selected system instructions and single-register loads and stores. An
-ordinary memory access can use a base register and an immediate or
-register offset, including a scaled index. These instructions share
+selected system instructions, single-register loads and stores, and
+`ldrd` and `strd` with both transfer registers specified. A single-register
+transfer can use a base register and an immediate or register offset,
+including a scaled index. Paired transfers use a word-aligned address
+and an optional immediate offset in multiples of four. Both words share
 memory with the surrounding Rust code.
 
 ```rust
@@ -517,7 +519,8 @@ linker name consisting of a single identifier. The verifier resolves
 
 The [assembly identity check](assembly.md#functions-written-in-assembly)
 checks the encodings, including local branch targets and the return
-instruction. It reports `PROVED` with the note *by identity with the asm
+instruction. For `tbb` and `tbh`, it also checks table entries written
+as halfword distances between local labels, such as `.byte (3f - 2b)/2`. It reports `PROVED` with the note *by identity with the asm
 text* on a match. Callers treat the function as opaque. Identity alone
 leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 `sym` operands and additional Rust statements remain unsupported.

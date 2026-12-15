@@ -371,16 +371,10 @@ impl Parser {
     }
 
     fn data_value(&self, s: &str) -> Result<Val, String> {
-        // GCC emits one parenthesized label difference per table entry.
-        // Keep the division outside the difference until both labels have
-        // addresses. In particular, a bare `a-b/2` has a different meaning.
-        if let Some((diff, divisor)) = s.rsplit_once('/')
-            && divisor.trim() == "2"
-            && let Some(inner) = diff.trim().strip_prefix('(').and_then(|d| d.strip_suffix(')'))
-            && let Some((a, b)) = inner.split_once('-')
+        if let Some((a, b)) = table_entry_labels(s)
             && self.symbol(a).is_some()
             && self.symbol(b).is_some()
-            && let Val::Diff(a, b, 0) = self.value_terms(inner)?
+            && let (Val::Sym(a, 0), Val::Sym(b, 0)) = (self.value_terms(a)?, self.value_terms(b)?)
         {
             return Ok(Val::HalfDiff(a, b));
         }
@@ -523,6 +517,18 @@ impl Parser {
             _ => Err(format!("`{s}` is not a constant")),
         }
     }
+}
+
+/// GCC writes the halfword distance as a parenthesized label difference.
+/// A bare `a-b/2` has a different meaning. Each reader resolves the two
+/// names in its own label scope and checks the entry after layout.
+pub(super) fn table_entry_labels(s: &str) -> Option<(&str, &str)> {
+    let (diff, divisor) = s.rsplit_once('/')?;
+    if divisor.trim() != "2" {
+        return None;
+    }
+    let (target, base) = diff.trim().strip_prefix('(')?.strip_suffix(')')?.split_once('-')?;
+    Some((target.trim(), base.trim()))
 }
 
 /// Split at top-level commas (not inside brackets or braces).

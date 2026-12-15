@@ -471,8 +471,16 @@ fn validate(text: &str, mut available: u16, outputs: u16, late: u16, opts: &Opti
             | Op::Store {
                 addr: Addr::Base { wback: false, .. },
                 ..
+            }
+            | Op::LoadDual {
+                addr: Addr::Base { wback: false, .. },
+                ..
+            }
+            | Op::StoreDual {
+                addr: Addr::Base { wback: false, .. },
+                ..
             } => {
-                if opts.nomem || (opts.readonly && matches!(op, Op::Store { .. })) {
+                if opts.nomem || (opts.readonly && matches!(op, Op::Store { .. } | Op::StoreDual { .. })) {
                     return Err("Rust asm access conflicts with memory options".into());
                 }
                 memory_access = true;

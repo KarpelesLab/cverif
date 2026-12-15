@@ -1519,6 +1519,9 @@ fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => encode_ldst(c, &mut v)?,
         "ldrd" | "strd" => {
             let (rt, rt2) = (c.reg(0)?, c.reg(1)?);
+            if ops.len() != 3 || matches!(rt, 13 | 15) || matches!(rt2, 13 | 15) || (m == "ldrd" && rt == rt2) {
+                return err(i, "invalid dual transfer operands");
+            }
             let l = (m == "ldrd") as u32;
             match ops.get(2) {
                 Some(Opnd::Mem {
@@ -1527,6 +1530,10 @@ fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
                     pre,
                     wback,
                 }) => {
+                    if (*rn == 15 && (l == 0 || *wback)) || (*wback && (u32::from(*rn) == rt || u32::from(*rn) == rt2))
+                    {
+                        return err(i, "invalid dual transfer address");
+                    }
                     let k = *k;
                     if k % 4 != 0 || !(-1020..=1020).contains(&k) {
                         return err(i, "offset out of range");
@@ -2391,6 +2398,7 @@ pub fn match_identity(
     let mut pc = start;
     let mut hyp: HashMap<String, u32> = HashMap::new();
     let mut actual: HashMap<String, u32> = HashMap::new();
+    let mut table_entries = Vec::new();
     let mut covered = Vec::new();
     let mut it_left = 0u32;
     let mut t = t;
@@ -2401,7 +2409,9 @@ pub fn match_identity(
     for st in stmts {
         match st {
             Stmt::Label(l) => {
-                actual.insert(l.clone(), pc);
+                if actual.insert(l.clone(), pc).is_some() {
+                    return Err(format!("duplicate assembly label `{l}`"));
+                }
             }
             Stmt::Syntax(sy) => t.syntax = *sy,
             Stmt::Ltorg => {
@@ -2420,7 +2430,14 @@ pub fn match_identity(
                 }
             }
             Stmt::Align(a) => pc = skip_padding(pc, pc.next_multiple_of(*a), read, "alignment padding expected")?,
-            Stmt::DataExpr(..) => return Err(format!("{pc:#x}: data given by an expression is not compared")),
+            Stmt::DataExpr(sz, vals) => {
+                // A forward target's address depends on the encodings chosen
+                // by the assembler. Use the positions seen in this comparison.
+                for v in vals {
+                    table_entries.push((pc, *sz, v));
+                    pc += u32::from(*sz);
+                }
+            }
             Stmt::Data(sz, vals) => {
                 for v in vals {
                     let b = read(pc, *sz as u32).ok_or("text runs past the image")?;
@@ -2547,6 +2564,22 @@ pub fn match_identity(
                 }
             }
         }
+    }
+    for (addr, size, v) in table_entries {
+        let value = if let Some((target, base)) = super::asm::table_entry_labels(v)
+            && let (Some(&x), Some(&y)) = (actual.get(target), actual.get(base))
+        {
+            (i64::from(x) - i64::from(y)) / 2
+        } else {
+            // DataExpr holds the entire directive, including any constants
+            // in a list that contains at least one label difference.
+            eval_const(v).ok_or_else(|| format!("{addr:#x}: unresolved assembly data expression `{v}`"))?
+        };
+        let bytes = read(addr, u32::from(size)).ok_or("table runs past the image")?;
+        if bytes != value.to_le_bytes()[..size as usize] {
+            return Err(format!("{addr:#x}: table entry differs from the asm text"));
+        }
+        covered.push((addr, u32::from(size)));
     }
     // (In the order of the labels: the one named must not depend on a hasher's seed.)
     let mut hyp: Vec<(&String, &u32)> = hyp.iter().collect();
