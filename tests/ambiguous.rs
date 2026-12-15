@@ -176,6 +176,77 @@ fn each(mutant: u32, mut f: impl FnMut(&str, &Built)) {
     }
 }
 
+/// #165. Test the scheduler independently of the installed toolchains.
+/// Four functions have two good copies each and a third candidate for
+/// add1 is wrong. A short trial may leave candidates undecided.
+#[test]
+fn parallel_trials_preserve_bindings_verdicts_and_coverage() {
+    use cverif::verify::{Preset, verify_with};
+
+    let mut code = Vec::new();
+    let mut symbols = String::new();
+    let mut c = String::new();
+    let mut rust = String::new();
+    for n in 1..=4 {
+        c.push_str(&format!("unsigned add{n}(unsigned x) {{ return x + {n}; }}\n"));
+        rust.push_str(&format!(
+            "#[unsafe(no_mangle)] pub fn add{n}(x:u32)->u32 {{ x.wrapping_add({n}) }}\n"
+        ));
+    }
+    for n in (1..=4).chain(1..=4).chain([1]) {
+        let addr = BASE + code.len() as u32;
+        symbols.push_str(&format!("{addr:08x} 00000004 T add{n}\n"));
+        let imm = if code.len() == 32 { 9 } else { n };
+        code.extend([imm, 0x30, 0x70, 0x47]); // adds r0, #imm; bx lr
+    }
+    let image = cverif::image::Image::from_raw(&code, BASE, &symbols).unwrap();
+    for prog in [
+        cverif::c::parse_text("copies.c", &c, &Default::default()).unwrap(),
+        cverif::rust::parse_text("copies.rs", &rust).unwrap(),
+    ] {
+        let compare = |mut opts: Options, preset: &Preset| {
+            opts.jobs = 1;
+            let serial = verify_with(&prog, &image, &opts, preset);
+            opts.jobs = 4;
+            let parallel = verify_with(&prog, &image, &opts, preset);
+            assert_eq!(parallel.funcs.len(), serial.funcs.len());
+            for (p, s) in parallel.funcs.iter().zip(&serial.funcs) {
+                assert_eq!((&p.name, p.addr, &p.status), (&s.name, s.addr, &s.status));
+                assert_eq!((p.paths, p.work), (s.paths, s.work));
+            }
+            assert_eq!(parallel.src_points, serial.src_points);
+            assert_eq!(parallel.bin_ranges, serial.bin_ranges);
+            assert_eq!(parallel.unmatched, serial.unmatched);
+            serial
+        };
+        let mut preset = Preset::default();
+        let full = compare(Options::default(), &preset);
+        assert_eq!(full.funcs.len(), 8);
+        assert!(
+            full.funcs
+                .iter()
+                .all(|f| f.status == Status::Proved && f.addr < BASE + 32)
+        );
+        assert_eq!(full.bin, (32, 36));
+
+        let mut limited = Options::default();
+        limited.work_limit = 1;
+        let short = compare(limited, &preset);
+        assert!(short.funcs.iter().any(|f| matches!(f.status, Status::Bounded(_))));
+
+        let mut expired = Options::default();
+        expired.deadline = Some(std::time::Instant::now());
+        let late = compare(expired, &preset);
+        assert!(late.funcs.iter().any(|f| f.status.detail().contains("time limit")));
+
+        let fid = prog.funcs.iter().position(|f| &*f.name == "add1").unwrap();
+        preset.funcs.push((fid as u32, BASE + 16));
+        let placed = compare(Options::default(), &preset);
+        assert_eq!(func(&placed, "add1").addr, BASE + 16);
+        assert!(!placed.funcs.iter().any(|f| f.addr == BASE));
+    }
+}
+
 /// `foo(); bar(); foo();` against `bl A; bl bar; bl B`: each call is the source's call, both
 /// addresses are verified, and each caller rests on the copies it reaches.
 #[test]

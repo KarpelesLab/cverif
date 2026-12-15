@@ -461,6 +461,13 @@ check gets one share, with one share reserved per batch of functions that can
 run in parallel. A clone whose preliminary check runs out of time gets another
 attempt in the main queue.
 
+When several symbol addresses could match a function, `-j` also sets
+the worker count for preliminary checks. Each worker tries the addresses
+of one function in order. The verifier collects the results in source
+order before assigning addresses, starting with the functions that have
+the fewest matches. With a shared `--timeout`, these preliminary checks
+run serially.
+
 A stack overflow on a deeply nested path may abort the process before
 it writes a report. The CLI reserves at least 64 MiB for `cverif-main`
 and 32 MiB for each `cverif-worker-N`. To increase either minimum, set

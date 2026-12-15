@@ -15089,8 +15089,7 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     };
     // Per function: the candidates the short trial finds to be the function, and those it
     // leaves undecided (a function too large for the trial, or one the model cannot execute).
-    let mut fits: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
-    for (fid, cands) in &pending {
+    let check = |env: &mut CEnv, (fid, cands): &(u32, Vec<u32>)| {
         let (mut ok, mut open) = (Vec::new(), Vec::new());
         for &a in cands {
             env.func_addr[*fid as usize] = Some(a);
@@ -15103,8 +15102,18 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
             }
         }
         env.func_addr[*fid as usize] = None;
-        fits.push((*fid, ok, open));
-    }
+        (*fid, ok, open)
+    };
+    // set_func removed preset bindings from pending. The trials change only
+    // their own slot and restore it before the next group. Give each worker
+    // a private environment and collect groups in input order so ties in
+    // the stable sort keep the same priority. Under a shared deadline, keep
+    // the serial order that decides which trials have time to run.
+    let mut fits = if pending.len() == 1 || opts.jobs == 1 || opts.deadline.is_some() {
+        pending.iter().map(|group| check(env, group)).collect()
+    } else {
+        run_jobs_with_state(&pending, opts.jobs, true, || env.clone(), check)
+    };
     // Most constrained first; identical bodies may fit several symbols, any pairing will do.
     fits.sort_by_key(|f| (f.1.len(), f.2.len()));
     let mut taken: HashSet<u32> = HashSet::new();
@@ -15303,6 +15312,18 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
 
 /// [`run_jobs`], with each call holding a `Permit` while it runs if `permits` is set.
 fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+    run_jobs_with_state(items, jobs, permits, || (), |_, &item| work(item))
+}
+
+/// A worker that needs private scratch space can reuse it for all its jobs.
+/// Initialize it only once the worker has an item and permission to start.
+fn run_jobs_with_state<I: Sync, S, R: Send>(
+    items: &[I],
+    jobs: usize,
+    permits: bool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &I) -> R + Sync,
+) -> Vec<R> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -15319,11 +15340,12 @@ fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl 
             .map(|i| {
                 verification_thread(format!("cverif-worker-{}", i + 1), WORKER_STACK)
                     .spawn_scoped(s, || {
+                        let mut state = None;
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&item) = items.get(i) else { break };
+                            let Some(item) = items.get(i) else { break };
                             let permit = permits.then(|| Permit::acquire(cap));
-                            let r = work(item);
+                            let r = work(state.get_or_insert_with(&init), item);
                             drop(permit);
                             results.lock().unwrap()[i] = Some(r);
                         }
