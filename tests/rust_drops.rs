@@ -608,6 +608,8 @@ fn optional_guards_require_whole_live_owners_and_private_storage() {
         "let a=g.is_some_and(|v|v.value==7);",
         "let a=g.filter(|v|v.value==7);",
         "let a=g.and(Some(1u32));",
+        "let x:Option<u32>=None; let a=x.and(g);",
+        "let a=Some(1u32).and(g);",
         "let a=g.or(None);",
         "let a=g.xor(None);",
         "let a=g.ok_or(1u32);",

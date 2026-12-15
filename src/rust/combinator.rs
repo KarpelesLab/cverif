@@ -26,6 +26,10 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         let y = if name == "and" { y } else { self.resolve(y, x.ty)? };
         let inner = option::payload(self.prog, y.ty).ok_or("expected a typed Option operand")?;
+        if drops::needs_drop(self.prog, &self.names, y.ty) {
+            // None.and(Some(guard)) must destroy the argument immediately.
+            return Err("eager argument owns a Rust guard".into());
+        }
         let (left, value, present) = self.unpack(x)?;
         let (right, y) = self.save("<second option>", y);
         let choice = if name == "and" {
