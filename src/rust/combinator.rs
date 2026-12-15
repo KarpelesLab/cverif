@@ -33,7 +33,7 @@ impl<'a> Parser<'_, 'a> {
 
     /// The receiver has already been saved. Setup runs unconditionally,
     /// while the closure body (or the saved argument) belongs in one arm.
-    fn value_or_call(&mut self, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<(Expr, Expr)> {
+    pub(super) fn value_or_call(&mut self, lazy: bool, mut args: Cursor<'a>, depth: usize) -> Result<(Expr, Expr)> {
         if lazy {
             let mut captures = vec![];
             let loc = args.loc();

@@ -536,8 +536,9 @@ linker name consisting of a single identifier. The verifier resolves
 The [assembly identity check](assembly.md#functions-written-in-assembly)
 checks the encodings, including local branch targets and the return
 instruction. For `tbb` and `tbh`, it also checks table entries written
-as halfword distances between local labels, such as `.byte (3f - 2b)/2`. It reports `PROVED` with the note *by identity with the asm
-text* on a match. Callers treat the function as opaque. Identity alone
+as halfword distances between local labels, such as `.byte (3f - 2b)/2`.
+It reports `PROVED` with the note *by identity with the asm text* on a
+match. Callers treat the function as opaque. Identity alone
 leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 `sym` operands and additional Rust statements remain unsupported.
 
@@ -1193,11 +1194,20 @@ requirements.
   saturate and map NaN to zero. Floating-point calculations share the
   [target model and its limits](limits.md), including NaN handling.
   Soft-float helpers must be available to the verifier.
+- Use `cmp` or `partial_cmp` to compare integers, booleans, characters
+  and supported nonzero values. The verifier recognizes
+  `core::cmp::Ordering` in signatures, comparisons, integer casts and
+  patterns. It checks `Less`, `Equal` and `Greater` as the signed byte
+  values −1, 0 and 1. Predicates such as `is_lt()`, `reverse()` and
+  chained comparisons are supported. In `a.cmp(&b).then_with(|| c.cmp(&d))`
+  the second comparison runs only on a tie. With `then`, the argument
+  runs even when the first comparison decides the result.
 - Floating-point methods include `next_up`, `next_down`, `to_degrees`,
-  `to_radians` and `total_cmp`. The latter compares signed zeros and NaN
-  payloads distinctly. Its local `Ordering` result supports predicates
-  such as `is_lt()` and integer casts. A `clamp` call requires proof that
-  its bounds are ordered and neither is a NaN.
+  `to_radians`, `partial_cmp` and `total_cmp`. A partial comparison
+  returns `None` for a NaN operand and treats both signed zeros as equal.
+  Its `Option<Ordering>` result can be used locally. A total comparison
+  distinguishes signed zeros and NaN payloads. A `clamp` call requires
+  proof that its bounds are ordered and neither is a NaN.
 - The report records the assumed behavior for ambiguous bit patterns.
   Floating-point `min` and `max` choose the second operand for a pair of
   zeros or a pair of NaNs. A single NaN loses to the numeric operand.

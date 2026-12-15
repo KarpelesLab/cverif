@@ -340,10 +340,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     // A polling context can only be passed through as an opaque pointer.
     let pointer = prog.ptr_to(VOID);
     names.types.context_ref = prog.distinct_copy(pointer);
-    // A private Ordering value preserves Less = -1, Equal = 0,
-    // Greater = 1 without allowing integer operations on the enum.
+    // core::cmp::Ordering is repr(i8). Keep its identity distinct
+    // from i8 so that only its three discriminants are valid inputs.
     names.types.ordering = prog.distinct_copy(SCHAR);
-    names.types.local_only.insert(names.types.ordering);
     prog.rust_enums.insert(names.types.ordering, vec![u64::MAX, 0, 1]);
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();

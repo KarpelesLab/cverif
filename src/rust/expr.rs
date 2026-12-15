@@ -35,7 +35,7 @@ fn inferred(ty: TypeId) -> bool {
     )
 }
 
-fn float(ty: TypeId) -> bool {
+pub(super) fn float(ty: TypeId) -> bool {
     matches!(ty, FLOAT | DOUBLE | INFER_FLOAT)
 }
 
@@ -500,6 +500,10 @@ impl<'a> Parser<'_, 'a> {
             {
                 return self.signed_niche_compare(s, a, b, raw);
             }
+            if a.ty == self.names.types.ordering {
+                self.core_paths = true;
+                return self.binary(s, cast(a, SCHAR), cast(b, SCHAR));
+            }
             if self.prog.rust_enums.contains_key(&a.ty) {
                 return Err("enum comparison requires resolving the comparison trait".into());
             }
@@ -684,6 +688,19 @@ impl<'a> Parser<'_, 'a> {
         if self.is_array(ty) {
             return self.array_method(a, name, args, depth);
         }
+        if matches!(name, "cmp" | "partial_cmp") && (self.ordered_scalar(owner) || float(owner)) {
+            self.check_memory_method(name)?;
+            return self.scalar_cmp(name, a, args, depth);
+        }
+        if owner == self.names.types.ordering && !matches!(name, "min" | "max" | "clamp") {
+            let value = if ty == owner {
+                a
+            } else {
+                self.check_memory_method(name)?;
+                self.load_pointee(loc, owner, a)
+            };
+            return self.ordering_method(value, name, args, depth);
+        }
         if self.ordered_scalar(ty) && matches!(name, "min" | "max" | "clamp") {
             self.check_memory_method(name)?;
             return self.ord_call(name, a, args, depth);
@@ -792,18 +809,6 @@ impl<'a> Parser<'_, 'a> {
         }
         if float(ty) {
             return self.float_method(a, name, b);
-        }
-        if ty == self.names.types.ordering && b.is_none() {
-            let op = match name {
-                "is_lt" => "<",
-                "is_le" => "<=",
-                "is_eq" => "==",
-                "is_ne" => "!=",
-                "is_gt" => ">",
-                "is_ge" => ">=",
-                _ => return Err("unsupported Rust Ordering method".into()),
-            };
-            return self.binary(op, cast(a, SCHAR), expr(loc, SCHAR, EK::Const(0)));
         }
         if self.prog.rust_results.contains_key(&ty) {
             return self.result_method(a, name, b);
@@ -1032,6 +1037,11 @@ impl<'a> Parser<'_, 'a> {
     /// primitive items. A type-qualified call supplies the receiver
     /// explicitly, unlike dot syntax with automatic dereferencing.
     fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if matches!(c.peek(), "cmp" | "partial_cmp") {
+            let method = c.next()?;
+            self.check_memory_method(method)?;
+            return self.cmp_refs(method, Some(ty), c.group("(")?, depth);
+        }
         if c.eat("default") {
             c.group("(")?.done()?;
             self.check_memory_method("default")?;
@@ -1409,6 +1419,14 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "("
+                    && let Some((interface, method)) = name.split_once("::")
+                    && matches!((interface, method), ("Ord", "cmp") | ("PartialOrd", "partial_cmp"))
+                    && self.unshadowed_prelude(interface)
+                    && !self.functions.contains_key(&path)
+                {
+                    return self.cmp_refs(method, None, c.group("(")?, depth);
+                }
                 if c.peek() == "("
                     && let Some((interface, method @ ("from" | "into"))) = path.rsplit_once("::")
                     && let Some((spelling, _)) = name.rsplit_once("::")

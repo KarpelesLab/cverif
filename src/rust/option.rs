@@ -22,6 +22,9 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && memory::slice_elem(prog, inner).is_none()
         && !wide::is_wide(prog, inner)
         && !prog.rust_results.contains_key(&inner)
+        // A local Option can use a logical payload and flag. The ABI
+        // check independently rejects an unknown niche representation.
+        && !prog.rust_enums.contains_key(&inner)
     {
         return Err("unsupported Rust Option payload".into());
     }
@@ -354,6 +357,12 @@ impl<'a> Parser<'_, 'a> {
             ("unwrap_or", Some(fallback)) if tagged::unit(self.prog, ty) => self.resolve(fallback, ty)?,
             ("unwrap_or_default", None) if tagged::unit(self.prog, ty) => {
                 return Err("custom Rust Default implementation".into());
+            }
+            ("unwrap_or_default", None) if self.prog.rust_enums.contains_key(&ty) => {
+                // A user enum's default can have a nonzero discriminant.
+                // Run any user-supplied initializer only for None.
+                let fallback = self.default_value(loc, ty)?;
+                self.branch(loc, flag, value, fallback)?
             }
             ("unwrap_or_default", None) if nonzero::base(ty).is_some() => {
                 return Err("no default value for Rust NonZero".into());

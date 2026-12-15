@@ -190,6 +190,8 @@ impl Names {
                         | "From"
                         | "Into"
                         | "Sized"
+                        | "Ord"
+                        | "PartialOrd"
                         | "PartialEq"
                         | "Default"
                         | "Eq"
@@ -375,6 +377,19 @@ impl Names {
     }
 
     pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Value>> {
+        if let Some(item) = self.standard_item(path).and_then(|s| s.strip_prefix("cmp::Ordering::")) {
+            let bits = match item {
+                "Less" => u64::MAX,
+                "Equal" => 0,
+                "Greater" => 1,
+                _ => return Ok(None),
+            };
+            return Ok(Some(super::constant::Value {
+                ty: self.types.ordering,
+                bits,
+                core_paths: true,
+            }));
+        }
         if let Some((lib, item)) = self.dependency_item(path)? {
             return Ok(lib.names.constants.get(&item).copied());
         }
@@ -382,6 +397,9 @@ impl Names {
     }
 
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
+        if self.standard_item(path) == Some("cmp::Ordering") {
+            return Ok(Some(self.types.ordering));
+        }
         if let Some(ty) = self.standard_item(path).and_then(super::nonzero::path) {
             return Ok(Some(ty));
         }
@@ -452,7 +470,13 @@ impl Names {
         let item = self.standard_item(path)?;
         matches!(
             item,
-            "cmp::min" | "cmp::max" | "cmp::Ord::min" | "cmp::Ord::max" | "cmp::Ord::clamp"
+            "cmp::min"
+                | "cmp::max"
+                | "cmp::Ord::min"
+                | "cmp::Ord::max"
+                | "cmp::Ord::clamp"
+                | "cmp::Ord::cmp"
+                | "cmp::PartialOrd::partial_cmp"
         )
         .then_some(item)
     }
@@ -481,7 +505,8 @@ impl Names {
     }
 
     fn known_import(&self, path: &str) -> bool {
-        if self.types.aliases.contains_key(path)
+        if self.types.named.contains_key(path)
+            || self.types.aliases.contains_key(path)
             || self.standard_trait(path)
             || self.standard_item(path).and_then(super::nonzero::path).is_some()
             || matches!(
@@ -491,7 +516,11 @@ impl Names {
                         | "cmp::min"
                         | "cmp::max"
                         | "cmp::Ord"
+                        | "cmp::PartialOrd"
                         | "cmp::Ordering"
+                        | "cmp::Ordering::Less"
+                        | "cmp::Ordering::Equal"
+                        | "cmp::Ordering::Greater"
                         | "num"
                         | "num::NonZero"
                         | "option::Option"

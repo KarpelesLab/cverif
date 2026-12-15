@@ -3505,6 +3505,92 @@ fn rustc_scalar_ord_methods() {
 }
 
 #[test]
+fn rustc_ordering_and_comparison_chains() {
+    let src = include_str!("corpus/rust_ordering.rs");
+    for target in ["thumbv7em-none-eabi", "thumbv6m-none-eabi"] {
+        let Some(image) = compile("ordering", src, target, false) else {
+            continue;
+        };
+        let report = check(&image, src);
+        let f = report.funcs.iter().find(|f| f.name == "compare_order").unwrap();
+        assert!(f.assumes.iter().any(|a| a.contains("valid discriminants")), "{f:?}");
+        proved(report, src);
+        for (name, old, replacement) in [
+            ("signed_order", "x.cmp(&y)", "y.cmp(&x)"),
+            ("unsigned_order", "x.cmp(&y).reverse()", "x.cmp(&y)"),
+            ("classify", "x.cmp(&9)", "x.cmp(&10)"),
+            ("borrowed", "a.cmp(b).is_le()", "a.cmp(b).is_lt()"),
+            ("qualified", "== Ordering::Greater", "== Ordering::Equal"),
+            ("compare_order", "a < b", "a <= b"),
+            ("to_byte", "Ordering::Less => 1", "Ordering::Less => 3"),
+            ("tie_break", "c.cmp(&d)", "d.cmp(&c)"),
+            ("eager", "a.then({", "a.then_with(|| {"),
+            ("lazy", "a.then_with(|| {", "a.then({"),
+            ("partial", "unwrap_or(Equal).is_ne()", "unwrap_or(Equal).is_eq()"),
+            ("borrowed_order", "x.reverse().is_ge()", "x.is_ge()"),
+            ("primitive_cmp", "u16::cmp(&a, &b)", "u16::cmp(&b, &a)"),
+            ("prelude_cmp", "Ord::cmp(&a, &b).is_gt()", "Ord::cmp(&a, &b).is_lt()"),
+            ("signed_niche", "a.cmp(&b) as i8", "b.cmp(&a) as i8"),
+        ] {
+            let changed = src.replacen(old, replacement, 1);
+            let p = cverif::rust::parse_text("ordering.rs", &changed).unwrap();
+            let mut opts = Options::default();
+            opts.only.push(name.into());
+            let r = verify(&p, &image, &opts);
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{target} {f:?}");
+        }
+    }
+}
+
+#[test]
+fn rustc_partial_and_total_float_ordering() {
+    let src = r#"#![no_std]
+        use core::cmp::Ordering;
+        #[unsafe(no_mangle)] pub fn nan(a:f32,b:f32)->bool{a.partial_cmp(&b).is_none()}
+        #[unsafe(no_mangle)] pub fn nan64(a:f64,b:f64)->i8{a.partial_cmp(&b).unwrap_or(Ordering::Greater) as i8}
+        #[unsafe(no_mangle)] pub fn zeros(a:f32,b:f32)->bool{core::cmp::PartialOrd::partial_cmp(&a,&b).unwrap_or(Ordering::Less).is_eq()}
+        #[unsafe(no_mangle)] pub fn flipped(a:f32,b:f32)->Ordering{a.total_cmp(&b).reverse()}
+    "#;
+    let Some(image) = compile("float-ordering", src, "thumbv7em-none-eabihf", true) else {
+        return;
+    };
+    proved(checked(&image, src), src);
+    changed_function_mismatches(&image, src, "nan", "is_none", "is_some");
+    changed_function_mismatches(&image, src, "nan64", "Greater", "Less");
+    changed_function_mismatches(
+        &image,
+        src,
+        "zeros",
+        "core::cmp::PartialOrd::partial_cmp(&a,&b).unwrap_or(Ordering::Less)",
+        "a.total_cmp(&b)",
+    );
+    changed_function_mismatches(&image, src, "flipped", ".reverse()", "");
+}
+
+#[test]
+fn comparisons_require_known_types_traits_and_layouts() {
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for src in [
+        "trait Ext { fn cmp(self, y:&u32)->bool; } #[no_mangle] fn f(x:u32)->bool{x.cmp(&0)}",
+        "use unknown::Ext; #[no_mangle] fn f(x:u32)->bool{x.cmp(&0).is_eq()}",
+        "struct Ord; #[no_mangle] fn f(x:u32)->bool{Ord::cmp(&x,&x).is_lt()}",
+        "mod core {} #[no_mangle] fn f()->i8{core::cmp::Ordering::Less as i8}",
+        "#[repr(i8)] enum Ordering{Less=-1,Equal,Greater} #[no_mangle] fn f(x:Ordering)->bool{x.is_le()}",
+        "#[no_mangle] fn f(x:Option<core::cmp::Ordering>)->bool{x.is_none()}",
+        "#[no_mangle] fn f(x:i32,y:i32)->bool{u32::cmp(&x,&y).is_eq()}",
+        "#[no_mangle] fn f(x:f32)->bool{x.cmp(&x).is_eq()}",
+    ] {
+        let r = check(&image, src);
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{src} {:?}",
+            r.funcs
+        );
+    }
+}
+
+#[test]
 fn scalar_ord_rejects_unknown_traits_and_reversed_bounds() {
     let i = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     for src in [

@@ -1629,7 +1629,12 @@ pub(crate) fn parse_unit(
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
                 unchecked: false,
-                core_paths: f.ty.params.contains(&names.types.context_ref),
+                core_paths: f.ty.params.contains(&names.types.context_ref)
+                    || f.ty
+                        .params
+                        .iter()
+                        .chain([&f.ty.ret])
+                        .any(|&ty| ty == names.types.ordering || prog.pointee(ty) == Some(names.types.ordering)),
                 overflow_checks: opts.overflow_checks,
                 array_traits: declared != trait_count || incomplete.contains(&module),
                 prog,
