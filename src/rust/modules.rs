@@ -184,6 +184,7 @@ impl Names {
                     "Some"
                         | "From"
                         | "Into"
+                        | "Sized"
                         | "PartialEq"
                         | "Eq"
                         | "Clone"

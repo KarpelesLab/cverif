@@ -615,8 +615,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   inherited methods adds a pointer for upcasting. For example, if
   `Left: Base`, `Right: Base` and `Child: Left + Right`, each with one
   method, the order is `Base`, `Left`, `Right`, a pointer to the `Right`
-  vtable, then `Child`. Generic traits, associated types, unresolved
-  ancestors, generic methods and ambiguous lookups can prevent this check.
+  vtable, then `Child`. Methods with `where Self: Sized` take no slot,
+  including generic helpers. A method taking `self` by value occupies a
+  slot but cannot be called through the borrowed object. Generic traits,
+  associated types, unresolved ancestors, other generic methods and
+  ambiguous lookups can prevent this check.
 - Function pointers such as `fn(u32) -> u32` and `unsafe extern "C" fn(i32)`
   use 32-bit integer arguments with a 32-bit integer or unit result.
   The verifier compares both the call target and its arguments. The same

@@ -47,6 +47,12 @@ fn rustc_dynamic_supertraits() {
             ("second_branch", "op.right(x)", "op.right(x ^ 1)"),
             ("after_parents", " + branches::Inherited", ""),
             ("nested", "Extra + Joint", "Joint + Extra"),
+            ("nested", "consume(self)", "consume(self) where Self: Sized"),
+            (
+                "after_parents",
+                "hidden(&self) where Self: core::marker::Sized",
+                "hidden(&self)",
+            ),
             ("nested_parent", "op.last(x)", "op.base(x)"),
         ] {
             let p = cverif::rust::parse_text("parents.rs", &src.replace(old, new)).unwrap();
@@ -84,6 +90,33 @@ fn dynamic_lookup_requires_complete_unambiguous_parents() {
         assert!(
             matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
             "{other}"
+        );
+    }
+}
+
+#[test]
+fn sized_only_methods_do_not_shift_other_slots() {
+    let src = "trait Parent {
+            fn hidden(&self,x:u32)->u32 where Self:Sized;
+            fn a(&self,x:u32)->u32;
+        }
+        trait Child: Parent {}
+        #[no_mangle] pub fn f(t:&dyn Child,x:u32)->u32 { t.a(x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    for visible in ["fn hidden(&self,x:u32)->u32", "fn hidden(self,x:u32)->u32"] {
+        let changed = src.replace("fn hidden(&self,x:u32)->u32 where Self:Sized", visible);
+        assert!(matches!(check(&changed).funcs[0].status, Status::Mismatch(_)));
+    }
+    for hidden in [
+        src.replace("t.a(x)", "t.hidden(x)"),
+        src.replace("t.a(x)", "t.hidden(x)")
+            .replace("&self,x:u32)->u32 where Self:Sized", "self,x:u32)->u32"),
+        format!("trait Sized {{}} {src}"),
+        src.replace("where Self:Sized", "where Self:Unknown"),
+    ] {
+        assert!(
+            matches!(check(&hidden).funcs[0].status, Status::Unsupported(_)),
+            "{hidden}"
         );
     }
 }

@@ -1,6 +1,7 @@
 #![no_std]
 
 pub trait Root {
+    fn new() -> Self where Self: Sized;
     fn base(&self, x: u32) -> u32;
     fn other(&self, x: u32) -> u32;
 }
@@ -9,13 +10,16 @@ pub mod branches {
     use crate::Root as Source;
 
     pub trait Left: Source {
+        fn generic<T>(&self, arg: T) where Self: Sized;
         fn left(&self, x: u32) -> u32;
     }
     pub trait Right: super::Root {
         fn right(&mut self, x: u32) -> u32;
     }
     pub trait Inherited: Source {}
-    pub trait Empty {}
+    pub trait Empty {
+        fn hidden(&self) where Self: core::marker::Sized;
+    }
 }
 
 pub trait Joint: branches::Left + branches::Right + branches::Inherited + branches::Empty {
@@ -29,6 +33,7 @@ pub trait Combined: Extra + Joint {
 }
 
 pub trait Extra {
+    fn consume(self);
     fn extra(&self, x: u32) -> u32;
 }
 

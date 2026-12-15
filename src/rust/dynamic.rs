@@ -28,12 +28,44 @@ fn word(c: &mut Cursor<'_>, names: &Names, module: &str) -> Result<TypeId> {
     }
 }
 
-fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> Result<(String, Arc<FuncType>)> {
+enum Entry {
+    Borrowed(String, Arc<FuncType>),
+    ByValue,
+}
+
+// A method with a Self: Sized requirement contributes no vtable entry,
+// even when the receiver is &self or the method has generic arguments.
+fn sized_only(mut c: Cursor<'_>, names: &Names, module: &str) -> Result<bool> {
+    let Some(i) = c.t.iter().position(|t| t.text == "where") else {
+        return Ok(false);
+    };
+    c.t = &c.t[i + 1..];
+    c.expect("Self")?;
+    c.expect(":")?;
+    let bare = c.peek() == "Sized";
+    let path = methods::qualified(&mut c, names, module)?;
+    c.eat(",");
+    c.done()?;
+    if names.standard_item(&path) == Some("marker::Sized")
+        || (bare
+            && path == modules::join(module, "Sized")
+            && !names.prelude_shadows.contains(&path)
+            && !names.is_imported(&path))
+    {
+        return Ok(true);
+    }
+    Err("unknown Rust trait object method bound".into())
+}
+
+fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> Result<Option<Entry>> {
     c.eat("unsafe");
     c.expect("fn")?;
     let method = c.ident()?.to_owned();
+    if sized_only(*c, names, module)? {
+        return Ok(None);
+    }
     let mut args = c.group("(")?;
-    args.expect("&")?;
+    let borrowed = args.eat("&");
     args.eat("mut");
     args.expect("self")?;
     let mut params = vec![receiver];
@@ -45,6 +77,10 @@ fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> 
     args.done()?;
     let ret = if c.eat("->") { word(c, names, module)? } else { VOID };
     c.done()?;
+    // By-value self occupies a slot but cannot be moved out of &dyn Trait.
+    if !borrowed {
+        return Ok(Some(Entry::ByValue));
+    }
     let sig = FuncType {
         ret,
         params,
@@ -52,12 +88,12 @@ fn method(c: &mut Cursor<'_>, names: &Names, module: &str, receiver: TypeId) -> 
         variadic: false,
         nonsecure: false,
     };
-    Ok((method, Arc::new(sig)))
+    Ok(Some(Entry::Borrowed(method, Arc::new(sig))))
 }
 
 struct Interface {
     parents: Vec<String>,
-    methods: Vec<(String, Arc<FuncType>)>,
+    methods: Vec<Entry>,
 }
 
 fn interface(
@@ -81,7 +117,9 @@ fn interface(
     while !body.t.is_empty() {
         body.skip_lints()?;
         let (mut header, _) = body.item()?;
-        methods.push(method(&mut header, names, module, receiver)?);
+        if let Some(entry) = method(&mut header, names, module, receiver)? {
+            methods.push(entry);
+        }
     }
     Ok(Interface { parents, methods })
 }
@@ -109,9 +147,11 @@ impl<'a> Layout<'a> {
             // contributed its slot. A truly empty trait needs no pointer.
             nonempty |= self.append(traits, parent)?;
         }
-        for (name, signature) in &item.methods {
-            self.slots
-                .insert(name.clone(), (HEADER_WORDS + self.words, signature.clone()));
+        for entry in &item.methods {
+            if let Entry::Borrowed(name, signature) = entry {
+                self.slots
+                    .insert(name.clone(), (HEADER_WORDS + self.words, signature.clone()));
+            }
             self.words += 1;
         }
         if secondary && nonempty {
