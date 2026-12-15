@@ -432,6 +432,34 @@ pub(super) fn collect(
     Ok(ty)
 }
 
+/// Tuples have one constructor with no tag in memory. Their fields
+/// use the same tests, bindings and exhaustiveness checks as variants.
+#[derive(Clone, Copy)]
+enum Constructor<'v> {
+    Variant(&'v Variant),
+    Tuple(TypeId),
+}
+
+fn check_tuple(p: &Program, names: &Names, ty: TypeId, remaining: &mut usize, depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Err("Rust tuple pattern nesting limit".into());
+    }
+    let Type::Record(id) = *p.ty(ty) else { unreachable!() };
+    let fields = &p.records[id as usize].fields;
+    *remaining = remaining
+        .checked_sub(fields.len())
+        .ok_or("Rust tuple pattern size limit")?;
+    for field in fields {
+        let ty = field.ty;
+        if types::is_tuple(p, ty) {
+            check_tuple(p, names, ty, remaining, depth + 1)?;
+        } else if names.destructors.contains_key(&ty) || !p.is_arith(ty) && !p.rust_data_enums.contains_key(&ty) {
+            return Err("unsupported Rust tuple match field".into());
+        }
+    }
+    Ok(())
+}
+
 struct Binding<'a> {
     name: &'a str,
     field: Field,
@@ -696,55 +724,85 @@ impl<'a> Parser<'_, 'a> {
         Some((self.names.types.variants.get(&path)?.clone(), deref))
     }
 
-    fn variant_pattern(&mut self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+    fn aggregate_pattern(&mut self, shape: Constructor<'_>, src: &mut Cursor<'a>) -> Result<Pattern<'a>> {
         let mut pattern = Pattern::default();
-        self.pattern_fields(variant, src, 0, &mut pattern, 0)?;
+        self.pattern_fields(shape, src, 0, &mut pattern, 0)?;
         Ok(pattern)
     }
 
     fn pattern_fields(
         &mut self,
-        variant: &Variant,
+        shape: Constructor<'_>,
         src: &mut Cursor<'a>,
         base: u32,
         pattern: &mut Pattern<'a>,
         depth: usize,
     ) -> Result<()> {
         if depth > 64 {
-            return Err("Rust enum pattern nesting limit".into());
+            return Err("Rust pattern nesting limit".into());
         }
-        if variant.style.is_empty() {
+        let tuple;
+        let (style, fields) = match shape {
+            Constructor::Variant(v) => (v.style, &v.fields),
+            Constructor::Tuple(ty) => {
+                let Type::Record(id) = *self.prog.ty(ty) else {
+                    unreachable!()
+                };
+                tuple = self.prog.records[id as usize].fields.clone();
+                ("(", &tuple)
+            }
+        };
+        if style.is_empty() {
             return Ok(());
         }
-        let mut fields = src.group(variant.style)?;
+        let parts = destructure::fields(src.group(style)?)?;
+        let rest = parts.iter().filter(|part| destructure::rest(part)).count();
+        let used = parts.len() - rest;
+        if rest > 1 || used > fields.len() || rest == 0 && used != fields.len() {
+            return Err("incomplete Rust aggregate pattern".into());
+        }
         let mut seen = HashSet::new();
-        while !fields.t.is_empty() {
-            if fields.peek() == ".." && fields.t.get(1).is_none_or(|t| t.text == ",") {
-                fields.next()?;
-                fields.eat(",");
-                fields.done()?;
-                return Ok(());
+        let mut position = 0;
+        for (i, mut part) in parts.into_iter().enumerate() {
+            if destructure::rest(&part) {
+                if style == "{" && i != used {
+                    return Err("expected a trailing Rust record rest".into());
+                }
+                position += fields.len() - used;
+                continue;
             }
-            let field = if variant.style == "(" {
-                variant.fields.get(seen.len())
+            let field = if style == "(" {
+                let field = &fields[position];
+                position += 1;
+                field
             } else {
-                let mut scan = fields;
+                let mut scan = part;
                 scan.eat("ref");
                 scan.eat("mut");
-                let field = scan.ident()?;
+                let name = scan.ident()?;
                 if scan.eat(":") {
-                    fields = scan;
+                    part = scan;
                 }
-                variant.fields.iter().find(|f| &*f.name == field)
-            }
-            .ok_or("unknown Rust variant pattern field")?;
+                fields
+                    .iter()
+                    .find(|f| &*f.name == name)
+                    .ok_or("unknown Rust variant pattern field")?
+            };
             if !seen.insert(field.offset) {
-                return Err("duplicate Rust variant pattern field".into());
+                return Err("duplicate Rust pattern field".into());
             }
             let mut field = field.clone();
             field.offset += base;
-            let mut nested = fields;
-            if self.prog.rust_data_enums.contains_key(&field.ty)
+            let mut nested = part;
+            if types::is_tuple(self.prog, field.ty) && part.peek() == "(" {
+                self.pattern_fields(
+                    Constructor::Tuple(field.ty),
+                    &mut part,
+                    field.offset,
+                    pattern,
+                    depth + 1,
+                )?;
+            } else if self.prog.rust_data_enums.contains_key(&field.ty)
                 && let Some((inner, deref)) = self.variant_path(&mut nested)
             {
                 if deref || inner.ty != field.ty {
@@ -755,20 +813,21 @@ impl<'a> Parser<'_, 'a> {
                     ty: inner.tag_ty,
                     alternatives: vec![Interval::point(self.prog, inner.tag_ty, inner.tag)],
                 });
-                self.pattern_fields(&inner, &mut nested, field.offset, pattern, depth + 1)?;
-                fields = nested;
+                part = nested;
+                self.pattern_fields(
+                    Constructor::Variant(&inner),
+                    &mut part,
+                    field.offset,
+                    pattern,
+                    depth + 1,
+                )?;
             } else {
-                self.pattern_field(&mut fields, field, pattern, depth)?;
+                self.pattern_field(&mut part, field, pattern, depth)?;
             }
+            part.done()?;
             if pattern.size() > 96 {
-                return Err("Rust variant binding limit".into());
+                return Err("Rust pattern binding limit".into());
             }
-            if !fields.eat(",") {
-                fields.done()?;
-            }
-        }
-        if seen.len() != variant.fields.len() {
-            return Err("incomplete Rust variant pattern".into());
         }
         Ok(())
     }
@@ -787,7 +846,7 @@ impl<'a> Parser<'_, 'a> {
         let explicit = scan.eat("ref");
         let mutable = scan.eat("mut");
         let binding = scan.binding_name().ok().filter(|name| {
-            matches!(scan.peek(), "" | "," | "@")
+            matches!(scan.peek(), "" | "@")
                 && !matches!(macros::spelling(name), "true" | "false" | "None" | "_")
                 && !self.names.may_be_pattern(self.module, name)
         });
@@ -823,14 +882,24 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
-    // Save the address of a place exactly once. An explicit ref mut
-    // binding must update the original even when matching a local enum.
-    fn variant_scrutinee(&mut self, value: Expr) -> Result<(Expr, Expr)> {
+    // A failed guard can change a place before the next arm reads it.
+    // Preserve that identity and evaluate any computed address just once.
+    // A block such as { p } yields a separate temporary,
+    // even when lowering it leaves a load of the local p.
+    fn aggregate_scrutinee(&mut self, value: Expr, source: Cursor<'a>) -> Result<(Expr, Expr)> {
         let (loc, ty) = (value.loc, value.ty);
-        if self.names.types.variant_count.contains_key(&ty)
-            && self.names.types.require_layout(ty).is_ok()
-            && matches!(value.kind, EK::Load(_))
+        if (types::is_tuple(self.prog, ty) || self.names.types.variant_count.contains_key(&ty))
+            && let EK::Load(place) = &value.kind
+            && !matches!(place.kind, EK::Compound { .. })
+            && memory::place_operand(source)?
         {
+            let mut base = &**place;
+            while let EK::Member(parent, _) = &base.kind {
+                base = parent;
+            }
+            if matches!(base.kind, EK::Local(_)) {
+                return Ok((expr(loc, VOID, EK::Const(0)), value));
+            }
             let pointer = self.borrow(value)?;
             let (save, read) = self.save("<match>", pointer);
             let place = expr(loc, ty, EK::Deref(Box::new(read)));
@@ -839,21 +908,24 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.save("<match>", value))
     }
 
-    fn variant_test(&mut self, read: &Expr, variant: &Variant, deref: bool, pattern: Pattern<'_>) -> Result<Arm> {
+    fn test_fields(&mut self, read: &Expr, shape: Constructor<'_>, deref: bool, pattern: Pattern<'_>) -> Result<Arm> {
         let loc = read.loc;
+        let ty = match shape {
+            Constructor::Variant(v) => v.ty,
+            Constructor::Tuple(ty) => ty,
+        };
         let borrowed = memory::is_ref(self.prog, read.ty);
-        let place = if borrowed && self.prog.pointee(read.ty) == Some(variant.ty) {
+        let place = if borrowed && self.prog.pointee(read.ty) == Some(ty) {
             self.prog.strict_aliasing_off = true;
-            Box::new(expr(loc, variant.ty, EK::Deref(Box::new(read.clone()))))
+            Box::new(expr(loc, ty, EK::Deref(Box::new(read.clone()))))
         } else if !deref
-            && read.ty == variant.ty
+            && read.ty == ty
             && let EK::Load(place) = &read.kind
         {
             place.clone()
         } else {
             return Err("Rust variant pattern type mismatch".into());
         };
-        self.core_paths |= variant.core_paths;
         let mut scope = vec![];
         let mut saves = vec![];
         for binding in pattern.bindings {
@@ -864,14 +936,20 @@ impl<'a> Parser<'_, 'a> {
                 return Err("edition-dependent Rust variant binding".into());
             }
             if implicit || binding.explicit {
-                self.names.types.require_borrow(self.prog, variant.ty)?;
+                self.local_borrow_layout(ty)?;
                 value = self.borrow(value)?;
             }
             scope.push(self.locals.len() as u32);
             let (assign, _) = self.save(binding.name, value);
             saves.push(assign);
         }
-        let mut test = variant.test(member(&place, variant.tag_ty, 0));
+        let mut test = match shape {
+            Constructor::Variant(v) => {
+                self.core_paths |= v.core_paths;
+                v.test(member(&place, v.tag_ty, 0))
+            }
+            Constructor::Tuple(_) => expr(loc, BOOL, EK::Const(1)),
+        };
         // Read a typed field only if its parent matched. Bindings
         // are initialized after every field test succeeds.
         for field in pattern.tests {
@@ -897,11 +975,14 @@ impl<'a> Parser<'_, 'a> {
         deref: bool,
         depth: usize,
     ) -> Result<(Expr, Vec<u32>)> {
-        let pattern = self.variant_pattern(variant, src)?;
+        let shape = Constructor::Variant(variant);
+        let pattern = self.aggregate_pattern(shape, src)?;
         src.expect("=")?;
+        let mut source = *src;
         let value = self.parse_expr(src, 1, depth + 1)?;
-        let (save, read) = self.variant_scrutinee(value)?;
-        let Arm { mut test, init, scope } = self.variant_test(&read, variant, deref, pattern)?;
+        source.t = &source.t[..source.t.len() - src.t.len()];
+        let (save, read) = self.aggregate_scrutinee(value, source)?;
+        let Arm { mut test, init, scope } = self.test_fields(&read, shape, deref, pattern)?;
         if let Some(init) = init {
             let yes = expr(read.loc, BOOL, EK::Const(1));
             test = self.binary("&&", test, sequence(init, yes))?;
@@ -909,21 +990,32 @@ impl<'a> Parser<'_, 'a> {
         Ok((sequence(save, test), scope))
     }
 
-    pub(super) fn variant_match(
+    pub(super) fn aggregate_match(
         &mut self,
         value: Expr,
+        matched: TypeId,
+        source: Cursor<'a>,
         mut arms: Cursor<'a>,
         depth: usize,
-        count: usize,
     ) -> Result<Expr> {
         let loc = value.loc;
-        let (save, read) = self.variant_scrutinee(value)?;
+        let tuple = types::is_tuple(self.prog, matched);
+        let count = if tuple {
+            check_tuple(self.prog, &self.names, matched, &mut 96, 0)?;
+            1
+        } else {
+            self.names.types.variant_count[&matched]
+        };
+        if tuple && arms.t.iter().any(|t| t.text == "ref") {
+            self.check_tuple_temporary(&value)?;
+        }
+        let (save, read) = self.aggregate_scrutinee(value, source)?;
         let mut binding_count = 0;
         let mut covered = BTreeMap::<u64, Vec<Vec<FieldTest>>>::new();
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
-                return Err("expected an exhaustive Rust enum match within nesting limit".into());
+                return Err("expected an exhaustive Rust aggregate match within nesting limit".into());
             }
             arms.skip_lints()?;
             let start = self.scope.len();
@@ -933,15 +1025,27 @@ impl<'a> Parser<'_, 'a> {
             let mut test = if arms.eat("_") {
                 expr(loc, BOOL, EK::Const(1))
             } else {
-                let (variant, deref) = self.variant_path(&mut arms).ok_or("unknown Rust variant")?;
-                tag = Some(variant.tag);
-                let pattern = self.variant_pattern(&variant, &mut arms)?;
+                let variant;
+                let (shape, deref) = if tuple {
+                    tag = Some(0);
+                    let deref = arms.eat("&");
+                    if deref {
+                        arms.eat("mut");
+                    }
+                    (Constructor::Tuple(matched), deref)
+                } else {
+                    let (v, deref) = self.variant_path(&mut arms).ok_or("unknown Rust variant")?;
+                    variant = v;
+                    tag = Some(variant.tag);
+                    (Constructor::Variant(&variant), deref)
+                };
+                let pattern = self.aggregate_pattern(shape, &mut arms)?;
                 binding_count += pattern.size();
                 nested = pattern.tests.clone();
                 if binding_count > 96 {
                     return Err("Rust variant binding limit".into());
                 }
-                let arm = self.variant_test(&read, &variant, deref, pattern)?;
+                let arm = self.test_fields(&read, shape, deref, pattern)?;
                 self.scope.extend(arm.scope);
                 init = arm.init;
                 arm.test
@@ -961,8 +1065,7 @@ impl<'a> Parser<'_, 'a> {
                 covered.entry(tag).or_default().push(nested);
             }
             arms.expect("=>")?;
-            let block = arms.peek() == "{";
-            let mut body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            let (mut body, block) = self.match_arm_body(&mut arms, depth)?;
             if let Some(init) = init {
                 body = sequence(init, body);
             }

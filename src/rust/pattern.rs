@@ -113,7 +113,9 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn match_expr(&mut self, src: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = src.loc();
         src.expect("match")?;
+        let mut source = *src;
         let test = self.parse_expr(src, 1, depth + 1)?;
+        source.t = &source.t[..source.t.len() - src.t.len()];
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
         let mut arms = src.group("{")?;
@@ -122,8 +124,8 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
-        if let Some(&count) = self.names.types.variant_count.get(&matched) {
-            return self.variant_match(test, arms, depth, count);
+        if types::is_tuple(self.prog, matched) || self.names.types.variant_count.contains_key(&matched) {
+            return self.aggregate_match(test, matched, source, arms, depth);
         }
         if option::payload(self.prog, ty).is_some()
             || self.prog.rust_results.contains_key(&ty)
@@ -189,8 +191,7 @@ impl<'a> Parser<'_, 'a> {
                 covered.extend(exact);
             }
             arms.expect("=>")?;
-            let block = arms.peek() == "{";
-            let body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            let (body, block) = self.match_arm_body(&mut arms, depth)?;
             self.scope.truncate(start);
             self.locals[slot as usize].name = "<match>".into();
             if !arms.eat(",") && !block {
@@ -207,6 +208,20 @@ impl<'a> Parser<'_, 'a> {
             branches.push((cond, body));
         };
         self.finish_match(loc, save, branches, result)
+    }
+
+    /// A block arm can omit its comma. In particular the next tuple
+    /// pattern must not be parsed as a call on the preceding block.
+    pub(super) fn match_arm_body(&mut self, arms: &mut Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
+        if arms.peek() == "{" {
+            let mut scan = *arms;
+            let block = scan.group("{")?;
+            if !matches!(scan.peek(), "." | "?") {
+                *arms = scan;
+                return Ok((self.value_block(block, depth + 2)?, true));
+            }
+        }
+        Ok((self.parse_expr(arms, 1, depth + 1)?, false))
     }
 
     pub(super) fn finish_match(

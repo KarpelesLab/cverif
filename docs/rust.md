@@ -1206,6 +1206,15 @@ requirements.
   value or by reference. With a known layout, `ref` and `ref mut`
   bind the original place, including an indexed place. The initializer
   runs once before any binding shadows a name.
+- A `match` or `matches!` expression can inspect tuples of scalars,
+  nested tuples and data enums with known representations. For example,
+  `match (flag, n) { (true, 0..=7) => n, _ => 8 }` checks both fields.
+  The same scalar patterns work in tuple variants. A single `..` can
+  skip fields at any position in a tuple or tuple variant. Tuple
+  expressions evaluate their elements once in order. When matching
+  an existing local tuple, changes made by a guard that returns false
+  are visible to later arms. Tuple patterns support up to 96 fields
+  across 32 levels of nested tuples.
 - Local tuple patterns can borrow fields explicitly, as in
   `let (ref a, ref mut b) = pair;`, or implicitly with
   `let (a, b) = &mut pair;`. Updating `*b` changes `pair.1`. A tuple

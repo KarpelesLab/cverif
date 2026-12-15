@@ -584,7 +584,8 @@ impl<'a> Parser<'_, 'a> {
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));
         }
-        if !c.t.is_empty() && !(labels::starts(saved) && left.ty == VOID && c.peek() != ";") {
+        let block_statement = labels::starts(saved) || saved.peek() == "match";
+        if !c.t.is_empty() && !(block_statement && left.ty == VOID && c.peek() != ";") {
             c.expect(";")?;
         }
         if matches!(left.ty, VOID | expr::NEVER) {

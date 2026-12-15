@@ -39,7 +39,7 @@ fn take_pattern<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<Cursor<'a>> {
     Ok(pattern)
 }
 
-fn fields(mut c: Cursor<'_>) -> Result<Vec<Cursor<'_>>> {
+pub(super) fn fields(mut c: Cursor<'_>) -> Result<Vec<Cursor<'_>>> {
     let mut fields = Vec::new();
     while !c.t.is_empty() {
         fields.push(take_pattern(&mut c, false)?);
@@ -50,7 +50,7 @@ fn fields(mut c: Cursor<'_>) -> Result<Vec<Cursor<'_>>> {
     Ok(fields)
 }
 
-fn rest(pat: &Cursor<'_>) -> bool {
+pub(super) fn rest(pat: &Cursor<'_>) -> bool {
     pat.peek() == ".." && pat.t.len() == 1
 }
 

@@ -850,3 +850,49 @@ fn bool_patterns_leave_an_inactive_byte_unrestricted() {
         Status::Mismatch(_)
     ));
 }
+
+#[test]
+fn rustc_tuple_matches() {
+    rust_source::check_fixture_with("rust_tuple_matches", 9, |image| {
+        check_enum_mutations(
+            image,
+            include_str!("corpus/rust_tuple_matches.rs"),
+            &[
+                ("pair_ranges", "x != 4", "x != 5"),
+                ("pair_ranges", "0 | 12", "0 | 11"),
+                ("tuple_update", "*b ^= 9", "*b ^= 8"),
+                ("tuple_update", "*a ^= *b", "*a ^= 0"),
+                ("tuple_explicit", "n @ 4..", "n @ 5.."),
+                ("tuple_temporary", "z ^ p.0", "z ^ p.1"),
+                ("tuple_nested", "b'0'..=b'9'", "b'0'..b'9'"),
+                ("tuple_nested", "n ^ 42", "n ^ 41"),
+                ("tuple_enum", "n ^ 22", "n ^ 20"),
+                ("tuple_enum", "Empty, _) => 15", "Empty, _) => 14"),
+                ("tuple_order", "x ^= 7", "x ^= 6"),
+                ("tuple_order", "n ^ 3", "n ^ 4"),
+                ("tuple_matches", "2 | 7", "2 | 6"),
+                ("tuple_guard", "p.1 ^= 19", "p.1 ^= 18"),
+                ("tuple_guard", "match p {", "match { p } {"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn tuple_patterns_need_complete_compatible_fields() {
+    let src = "#[no_mangle] pub fn f(x:u8,y:bool)->u8 {
+        match (x, y) { (0, true) => 0, (1.., true) => 0, (.., false) => 0 }
+    }";
+    let code = &[0, 0x20, 0x70, 0x47];
+    assert_eq!(report(src, code).status, Status::Proved);
+    for bad in [
+        src.replace("1..", "2.."),
+        src.replace("(0, true)", "(true, 0)"),
+        src.replace("(.., false)", "(.., ..)"),
+        src.replace("(.., false)", "(n, n)"),
+        src.replace("(.., false)", "(_, false, _)"),
+        src.replace("(.., false)", "(false,)"),
+    ] {
+        assert!(matches!(report(&bad, code).status, Status::Unsupported(_)), "{bad}");
+    }
+}
