@@ -4,6 +4,12 @@ use super::*;
 
 use std::collections::HashSet;
 
+pub(super) fn trait_name(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
+    let first = c.peek();
+    let path = qualified(c, names, module)?;
+    Ok(names.derive_trait(module, first, &path).map_or(path, str::to_string))
+}
+
 pub(super) fn qualified(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
     let mut path = c.ident()?.to_owned();
     while c.eat("::") {
@@ -539,7 +545,19 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                     }
                 }
             }
-            for (_, mut item) in concrete {
+            for (name, mut item) in concrete {
+                if interface.is_none()
+                    && bindings.is_empty()
+                    && matches!(name, "eq" | "ne" | "clone")
+                    && item
+                        .head
+                        .t
+                        .windows(5)
+                        .any(|head| head.iter().map(|t| t.text).eq(["fn", name, "(", "&", "self"]))
+                {
+                    let path = krate.names.item_path(Some(owner), None, &item.module, name);
+                    krate.names.shared_methods.insert(path);
+                }
                 specialize(&mut item, &bindings)?;
                 methods.push(item);
             }
@@ -598,7 +616,13 @@ impl<'a> Parser<'_, 'a> {
                 associated::Kind::Value,
             );
         }
-        if !self.names.trait_methods.contains(name) {
+        if self.names.derived_method(owner, name) {
+            // At the same &self auto-borrow step an inherent method
+            // wins. Never use this rule for a by-value or &mut receiver.
+            if self.names.shared_methods.contains(&inherent) {
+                return Ok(inherent);
+            }
+        } else if !self.names.trait_methods.contains(name) {
             return Ok(inherent);
         }
         // Avoid picking a different method at an earlier auto-borrow
@@ -636,7 +660,7 @@ impl<'a> Parser<'_, 'a> {
             && !path.starts_with(['@', '<'])
             && !self.functions.contains_key(path)
             && let Some((interface, name)) = path.rsplit_once("::")
-            && self.names.trait_methods.contains(name)
+            && (self.names.trait_methods.contains(name) || derive::standard(interface))
             && self
                 .names
                 .interfaces

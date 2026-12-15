@@ -1,0 +1,312 @@
+//! Derives introduce methods, including separately emitted generic defaults.
+//! An operator does not perform lookup of a same-named inherent method.
+use cverif::{
+    image::Image,
+    rust::parse_text,
+    verify::{Status, verify},
+};
+use std::{fs, path::Path, process::Command};
+
+fn status(source: &str, code: &[u8]) -> Status {
+    let p = parse_text("model.rs", source).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    verify(&p, &image, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn derived_equality_evaluates_operands_once_in_order_and_skips_padding() {
+    let prefix = r#"
+        #[derive(PartialEq,Eq)]
+        #[repr(C)] struct Item { key:u8, data:u32 }
+        fn next(x:&mut u32)->Item {
+            *x=x.wrapping_add(1);
+            Item { key:3, data:*x }
+        }
+    "#;
+    for (body, n) in [
+        ("let same=next(&mut x)==next(&mut x); x + same as u32", 9),
+        ("let same=next(&mut x)!=next(&mut x); x + same as u32", 10),
+        ("let same=next(&mut x)==Item{key:3,data:x}; x + same as u32", 9),
+    ] {
+        let src = format!("{prefix} #[no_mangle] fn f()->u32 {{let mut x=7u32; {body}}}");
+        assert_eq!(status(&src, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{body}");
+        assert!(matches!(status(&src, &[n + 1, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn user_methods_and_custom_derives_are_never_assumed_trivial() {
+    let src = r#"
+        #[derive(PartialEq, Eq, Clone, Copy)]
+        #[repr(C)] struct Rec(u32);
+        impl Rec where Rec: Copy {
+            fn eq(&self, _: &Self)->bool { false }
+            fn clone(&self) -> Rec { Rec(42) }
+        }
+        #[no_mangle] fn f(x:u32)->u32 {
+            let a=Rec(x);
+            (a == a) as u32
+        }
+    "#;
+    let one = [1, 0x20, 0x70, 0x47];
+    let zero = [0, 0x20, 0x70, 0x47];
+    let check = |body: &str, code: &[u8]| status(&src.replace("(a == a) as u32", body), code);
+    assert_eq!(check("(a == a) as u32", &one), Status::Proved);
+    assert_eq!(check("PartialEq::eq(&a,&a) as u32", &one), Status::Proved);
+    assert_eq!(check("Rec::eq(&a,&a) as u32", &zero), Status::Proved);
+    assert_eq!(check("Rec::clone(&a).0", &[42, 0x20, 0x70, 0x47]), Status::Proved);
+    assert_eq!(check("Clone::clone(&a).0", &[0x70, 0x47]), Status::Proved);
+    assert_eq!(check("a.eq(&a) as u32", &zero), Status::Proved);
+    assert_eq!(check("a.clone().0", &[42, 0x20, 0x70, 0x47]), Status::Proved);
+    for modified in [
+        src.replace("fn eq(&self", "#[cfg(maybe)] fn eq(&self"),
+        src.replace("fn eq(&self", "fn eq(&mut self"),
+    ] {
+        assert!(matches!(
+            status(&modified.replace("(a == a) as u32", "a.eq(&a) as u32"), &one),
+            Status::Unsupported(_)
+        ));
+    }
+    for imp in [
+        "use plugin::PartialEq;",
+        "use plugin::Custom as Clone;",
+        "use plugin::Copy;",
+        "use plugin::Eq;",
+    ] {
+        assert!(parse_text("model.rs", &format!("{imp} {src}")).is_err(), "{imp}");
+    }
+    assert!(parse_text("model.rs", &src.replace("derive(PartialEq", "derive(plugin::PartialEq")).is_err());
+    let custom = r#"
+        #[repr(C)] struct Member(u32);
+        impl Clone for Member { fn clone(&self)->Self { Member(42) } }
+        impl PartialEq for Member { fn eq(&self,_:&Self)->bool { false } }
+        #[repr(C)] #[derive(Clone,PartialEq)] struct Outer(Member);
+        #[no_mangle] fn f(a:&Outer)->u32 { a.clone().0.0 }
+    "#;
+    for body in ["a.clone().0.0", "(a==a) as u32", "a.eq(a) as u32"] {
+        assert!(
+            matches!(
+                status(&custom.replace("a.clone().0.0", body), &one),
+                Status::Unsupported(_)
+            ),
+            "{body}"
+        );
+    }
+}
+
+fn rustc(name: &str, source: &str, level: &str) -> Option<Image> {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        return None;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.rs"));
+    fs::write(&path, source).unwrap();
+    let obj = dir.join("output.o");
+    let out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            target,
+            "-C",
+            "symbol-mangling-version=v0",
+            "-C",
+            level,
+        ])
+        .arg(path)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&fs::read(obj).unwrap()).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    Some(image)
+}
+
+#[test]
+fn rustc_derived_methods_and_defaults() {
+    let source = r#"
+        #![no_std]
+        #[repr(C)] #[derive(Clone, Copy, PartialEq, Eq)] pub struct Rec { pub x:u32, pub y:u32 }
+        #[unsafe(no_mangle)] pub fn is_same(a:&Rec,b:&Rec) -> bool { a == b }
+        #[unsafe(no_mangle)] pub fn is_diff(a:Rec,b:Rec) -> bool { a != b }
+        #[unsafe(no_mangle)] pub fn eq(a:&Rec,b:&Rec) -> bool { a.eq(b) }
+        #[unsafe(no_mangle)] pub fn ne(a:&Rec,b:&Rec) -> bool { a.ne(b) }
+        #[unsafe(no_mangle)] pub fn clone(a:&Rec) -> Rec { a.clone() }
+        #[unsafe(no_mangle)] pub fn clone_from(a:&mut Rec, b:&Rec) { a.clone_from(b); }
+        #[unsafe(no_mangle)] pub fn as_eq(a:&Rec,b:&Rec)->bool { <Rec as PartialEq>::eq(a,b) }
+        #[unsafe(no_mangle)] pub fn as_ne(a:&Rec,b:&Rec)->bool { <Rec as PartialEq>::ne(a,b) }
+        #[unsafe(no_mangle)] pub fn bool_test(x:u32,y:u32) -> bool { Rec{x,y} == Rec{x:1,y:2} }
+    "#;
+    for level in ["opt-level=0", "opt-level=2"] {
+        let Some(image) = rustc("derives", source, level) else {
+            return;
+        };
+        let run = |src: &str| {
+            let p = parse_text("derives.rs", src).unwrap();
+            verify(&p, &image, &Default::default()).funcs
+        };
+        let reports = run(source);
+        for name in [
+            "is_same",
+            "is_diff",
+            "eq",
+            "ne",
+            "clone",
+            "clone_from",
+            "as_eq",
+            "as_ne",
+            "bool_test",
+        ] {
+            assert_eq!(
+                reports.iter().find(|f| f.name == name).unwrap().status,
+                Status::Proved,
+                "{name} {level}"
+            );
+        }
+        if level == "opt-level=0" {
+            for suffix in [
+                "cmp::PartialEq>::eq",
+                "cmp::PartialEq>::ne",
+                "clone::Clone>::clone",
+                "clone::Clone>::clone_from",
+            ] {
+                let name = format!("derives::<Rec as core::{suffix}");
+                assert_eq!(
+                    reports.iter().find(|f| f.name == name).unwrap().status,
+                    Status::Proved,
+                    "{name}"
+                );
+            }
+        }
+        let changed = run(&source.replace("a == b", "a != b").replace("y:2", "y:3"));
+        for name in ["is_same", "bool_test"] {
+            assert!(
+                matches!(
+                    changed.iter().find(|f| f.name == name).unwrap().status,
+                    Status::Mismatch(_)
+                ),
+                "{level} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rustc_nested_records_arrays_and_marker_bounds() {
+    let source = r#"
+        #![no_std]
+        #[repr(C)] #[derive(Clone, Copy, PartialEq, Eq)] pub struct Rec { pub x:u32, pub y:u32 }
+        #[repr(C)] #[derive(Clone, Copy, PartialEq, Eq)] pub struct Tag(pub u8, pub u32);
+        #[repr(C)] #[derive(Clone, Copy, PartialEq, Eq)] pub struct Outer(pub Tag, pub [u16;2]);
+        #[derive(PartialEq,Eq,Clone)] struct Local(u32,u32);
+        #[unsafe(no_mangle)] pub fn nested(a:&Outer,b:&Outer)->bool { a == b }
+        #[unsafe(no_mangle)] pub fn tag(a:&Tag,b:&Tag)->bool { a.eq(b) }
+        #[unsafe(no_mangle)] pub fn padded(a:&mut Tag,b:&Tag) { a.clone_from(b); }
+        #[unsafe(no_mangle)] pub fn assoc(a:&Rec,b:&Rec)->bool { Rec::eq(a,b) }
+        #[unsafe(no_mangle)] pub fn core_cmp(a:&Rec,b:&Rec)->bool { core::cmp::PartialEq::eq(a,b) }
+        #[unsafe(no_mangle)] pub fn prelude(a:&Rec,b:&Rec)->bool { PartialEq::eq(a,b) }
+        #[unsafe(no_mangle)] pub fn local(a:u32,b:u32)->bool { Local(a,b) == Local(a,4) }
+        #[unsafe(no_mangle)] pub fn local_cloned(a:u32,b:u32)->u32 { let v=Local(a,b); v.clone().0 }
+        fn same<T:Eq>(a:&T,b:&T)->bool { a.eq(b) }
+        fn copied<T:Copy>(a:&T)->T { a.clone() }
+        #[unsafe(no_mangle)] pub fn bound(a:&Rec,b:&Rec)->bool { same::<Rec>(a,b) }
+        #[unsafe(no_mangle)] pub fn bounded(a:&Rec)->u32 { copied::<Rec>(a).x }
+        #[unsafe(no_mangle)] pub fn as_copy(a:&Rec)->u32 { Clone::clone(a).x }
+        #[unsafe(no_mangle)] pub fn as_core(a:&Rec)->u32 { core::clone::Clone::clone(a).y }
+        #[derive(PartialEq, Eq)] #[repr(C)] pub struct Gen<T> { x:T, y:T }
+        #[unsafe(no_mangle)] pub fn generic(a:&Gen<u32>,b:&Gen<u32>)->bool { a == b }
+    "#;
+    for level in ["opt-level=2", "opt-level=s"] {
+        let Some(image) = rustc("nested_derives", source, level) else {
+            return;
+        };
+        let run = |src: &str| {
+            let p = parse_text("nested_derives.rs", src).unwrap();
+            verify(&p, &image, &Default::default()).funcs
+        };
+        let reports = run(source);
+        for name in [
+            "nested",
+            "tag",
+            "padded",
+            "assoc",
+            "core_cmp",
+            "prelude",
+            "local",
+            "local_cloned",
+            "bound",
+            "bounded",
+            "as_copy",
+            "as_core",
+            "generic",
+        ] {
+            assert!(reports.iter().any(|f| f.name == name), "{name}");
+        }
+        for report in reports {
+            assert_eq!(report.status, Status::Proved, "{} {level}", report.name);
+        }
+        let changed = run(&source
+            .replace("pub [u16;2]", "pub [u16;1]")
+            .replace("a.clone_from(b);", "a.1=b.1;")
+            .replace("Clone::clone(a).x", "Clone::clone(a).y"));
+        for name in ["nested", "as_copy", "padded"] {
+            assert!(
+                matches!(
+                    changed.iter().find(|f| f.name == name).unwrap().status,
+                    Status::Mismatch(_)
+                ),
+                "{level} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rustc_qualified_derives_and_local_trait_with_the_same_name() {
+    let source = r#"
+        #![no_std]
+        #[derive(core::cmp::PartialEq,core::cmp::Eq,core::clone::Clone,core::marker::Copy)] #[repr(C)] struct S(u32);
+        trait PartialEq { fn eq(&self,other:&Self)->bool; }
+        impl PartialEq for S { fn eq(&self,_:&Self)->bool { false } }
+        #[unsafe(no_mangle)] fn custom(a:&S,b:&S)->bool { PartialEq::eq(a,b) }
+        #[unsafe(no_mangle)] fn standard(a:&S,b:&S)->bool { core::cmp::PartialEq::eq(a,b) }
+        #[unsafe(no_mangle)] fn by_op(a:&S,b:&S)->bool { a==b }
+    "#;
+    let Some(image) = rustc("qualified_derives", source, "opt-level=2") else {
+        return;
+    };
+    let run = |src: &str| {
+        let p = parse_text("qualified_derives.rs", src).unwrap();
+        verify(&p, &image, &Default::default()).funcs
+    };
+    for src in [
+        source.to_owned(),
+        source.replace(
+            "core::cmp::PartialEq,core::cmp::Eq,core::clone::Clone,core::marker::Copy",
+            "PartialEq,Eq,Clone,Copy",
+        ),
+    ] {
+        let reports = run(&src);
+        for name in ["custom", "standard", "by_op"] {
+            assert_eq!(
+                reports.iter().find(|f| f.name == name).unwrap().status,
+                Status::Proved,
+                "{name}"
+            );
+        }
+    }
+    let changed = run(&source.replace("core::cmp::PartialEq::eq(a,b)", "PartialEq::eq(a,b)"));
+    assert!(matches!(
+        changed.iter().find(|f| f.name == "standard").unwrap().status,
+        Status::Mismatch(_)
+    ));
+}

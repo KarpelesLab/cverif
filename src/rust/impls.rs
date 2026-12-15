@@ -211,7 +211,11 @@ pub(super) fn owners<'a>(
 ) -> Result<Vec<(TypeId, Bindings<'a>)>> {
     let Some(params) = params.filter(|params| !params.is_empty()) else {
         let owner = head.owner_type(names, module)?;
-        head.done()?;
+        // A concrete impl can have a where clause too. Its methods can
+        // shadow a derived method even though no generic binding is needed.
+        if head.peek() != "where" {
+            head.done()?;
+        }
         return Ok(if names.types.paths.contains_key(&owner) {
             vec![(owner, vec![])]
         } else {

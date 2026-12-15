@@ -549,6 +549,19 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
+- Built-in `#[derive(PartialEq, Eq, Clone, Copy)]` on a local struct can
+  supply `==`, `!=`, `eq`, `ne`, `clone` and `clone_from`. This includes
+  tuple structs, concrete generic instances and calls through `T: Eq` or
+  `T: Copy`. Use a qualified call such as `<H as PartialEq>::eq(a, b)`
+  when an inherent method or another trait has the same name. The
+  verifier checks separately emitted methods by their Rust v0 symbols.
+  Equality short-circuits in declaration order. Cloning copies fields
+  into fresh storage and leaves padding unspecified. Supported fields
+  include primitive numbers, booleans, small arrays and nested records
+  with the corresponding derive. The verifier limits recursive expansion
+  to 128 components including the enclosing record. A field with a
+  user-defined implementation can prevent expansion. A derive imported
+  from an unknown module prevents reading the crate.
 - A local trait with a concrete implementation can use static dispatch,
   including default methods and qualified calls like `<H as Read>::delta(h)`.
   With `Read::delta(h)` the first argument determines the receiver type.

@@ -467,6 +467,9 @@ impl<'a> Parser<'_, 'a> {
                 && !self.effects(&a)
                 && !self.effects(&b);
             let (a, b) = self.unify(a, b, if deferred { INFER } else { INT })?;
+            if matches!(s, "==" | "!=") && self.derived_equality(a.ty) {
+                return self.compare_record(s, a, b);
+            }
             if self.names.types.is_wide(a.ty) {
                 return self.wide_compare(s, a, b);
             }
@@ -602,6 +605,24 @@ impl<'a> Parser<'_, 'a> {
         }
         if self.names.types.paths.contains_key(&owner) {
             let path = self.method_path(owner, name, &a)?;
+            if self.names.derived_method(owner, name) && self.names.associated.bounds.is_empty() {
+                // An unreadable trait could have an earlier receiver in
+                // the auto-borrow sequence. Qualified calls bypass it.
+                self.check_memory_method(name)?;
+                if name == "clone"
+                    && owner == ty
+                    && path
+                        == self
+                            .names
+                            .item_path(Some(owner), Some(derive::CLONE), self.module, name)
+                {
+                    // Cloning a local value needs no externally visible
+                    // layout. Give the result independent temporary storage.
+                    args.done()?;
+                    self.core_paths = true;
+                    return self.clone_record(a);
+                }
+            }
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
@@ -1345,6 +1366,7 @@ impl<'a> Parser<'_, 'a> {
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }
+                let path = self.names.derive_path(self.module, &name, path);
                 let path = self
                     .names
                     .associated_path(self.module, &name, path, associated::Kind::Value)?;

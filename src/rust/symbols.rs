@@ -254,7 +254,7 @@ impl<'s> V0<'s> {
         // isolation so a backreference to the owner cannot supply it,
         // and leave the original root for the instantiating crate.
         if let Some(concrete) = implementation
-            && self.rest.starts_with("NtNtNtC")
+            && (self.rest.starts_with("NtNtNtC") || self.rest.starts_with("NtNtC"))
         {
             let mut external = Self::new(self.rest);
             let path = external.namespace()?;
@@ -262,6 +262,10 @@ impl<'s> V0<'s> {
                 super::drops::TRAIT if concrete => "drop",
                 super::drops::TRAIT => "pin_drop",
                 super::future::custom::TRAIT if concrete => "poll",
+                super::derive::PARTIAL_EQ if concrete => "eq",
+                super::derive::PARTIAL_EQ => "ne",
+                super::derive::CLONE if concrete => "clone",
+                super::derive::CLONE => "clone_from",
                 _ => return None,
             };
             if ident(external.rest, true)?.0 != expected {
@@ -278,7 +282,8 @@ impl<'s> V0<'s> {
         let root = self.root.as_deref()?;
         let local = interface.strip_prefix(root)?.strip_prefix("::")?;
         // A local module named core cannot name an external standard trait.
-        (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT)).then(|| local.to_owned())
+        (!matches!(local, super::drops::TRAIT | super::future::custom::TRAIT) && !super::derive::standard(local))
+            .then(|| local.to_owned())
     }
 
     // A size-optimized build may share one copy of Ready<T>::poll
@@ -310,6 +315,39 @@ impl<'s> V0<'s> {
             self.ident()?;
         }
         self.rest.is_empty().then_some(())
+    }
+
+    // rustc can emit a separate blanket PartialEq implementation for
+    // references. The impl and trait belong to core, while the pointee
+    // and optional instantiating crate share a second namespace.
+    fn reference_eq(mut self) -> Option<()> {
+        if !self.eat("NvX") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if self.namespace()? != "core::cmp::impls" || !self.eat("R") {
+            return None;
+        }
+        let mut owner = Self::new(self.rest);
+        owner.size = self.size;
+        let generic = owner.eat("I");
+        if !owner.namespace()?.contains("::") {
+            return None;
+        }
+        if generic {
+            owner.arguments(false)?;
+        }
+        self.rest = owner.rest;
+        if self.namespace()? != super::derive::PARTIAL_EQ || !matches!(self.ident()?, "eq" | "ne") {
+            return None;
+        }
+        owner.rest = self.rest;
+        if !owner.rest.is_empty() && owner.namespace()? != owner.root.as_deref()? {
+            return None;
+        }
+        owner.rest.is_empty().then_some(())
     }
 
     fn function(mut self) -> Option<(String, Option<bool>)> {
@@ -379,14 +417,14 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// A closure, async block or future helper can be emitted as a separate piece of
+/// A closure, async block or core helper can be emitted as a separate piece of
 /// machine code. This classification only permits executing its bytes.
 /// It never binds the symbol to a source function or assumes its ABI.
 pub(crate) fn follow_code(symbol: &str) -> bool {
     closure(symbol)
         || symbol
             .strip_prefix("_R")
-            .is_some_and(|s| V0::new(s).ready_poll().is_some())
+            .is_some_and(|s| V0::new(s).ready_poll().is_some() || V0::new(s).reference_eq().is_some())
 }
 
 fn closure(symbol: &str) -> bool {
@@ -527,6 +565,33 @@ fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_methods_and_reference_equality_have_distinct_paths() {
+        let base = "_RNvXs7_NtNtCs77lLW6x7EPN_4core3cmp5implsRNtCsbm60mcEbll3_7derives3RecNtB7_9PartialEq2eqBF_";
+        assert!(follow_code(base));
+        assert!(decode(base).is_none());
+        for bad in [
+            base.replace("4core", "4user"),
+            base.replace("RNt", "PNt"),
+            base.replace("9PartialEq", "9PartialOr"),
+            base.replace("BF_", "B7_"),
+            format!("{base}.llvm"),
+        ] {
+            assert!(!follow_code(&bad), "{bad}");
+        }
+        let method = "_RNvXs2_Csbm60mcEbll3_7derivesNtB5_3RecNtNtCs77lLW6x7EPN_4core3cmp9PartialEq2eqB5_";
+        assert_eq!(decode(method).unwrap().0, "derives::<Rec as core::cmp::PartialEq>::eq");
+        assert!(!follow_code(method));
+        for bad in [
+            method.replace("4core", "4user"),
+            method.replace("3cmp", "3foo"),
+            method.replace("2eq", "2ne"),
+            format!("{method}.llvm"),
+        ] {
+            assert!(decode(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn follow_only_complete_ready_poll_paths() {

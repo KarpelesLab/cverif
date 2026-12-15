@@ -56,6 +56,7 @@ pub(super) struct Names {
     // Implementing a standard trait on an unrelated type cannot.
     pub builtin_shadows: HashSet<String>,
     pub method_candidates: HashSet<String>,
+    pub shared_methods: HashSet<String>,
     // Also record declarations whose types or bodies we cannot parse.
     // A name there can still shadow a standard prelude item.
     pub prelude_shadows: HashSet<String>,
@@ -181,6 +182,10 @@ impl Names {
                 if matches!(
                     name,
                     "Some"
+                        | "PartialEq"
+                        | "Eq"
+                        | "Clone"
+                        | "Copy"
                         | "None"
                         | "Option"
                         | "Ok"
@@ -410,7 +415,16 @@ impl Names {
         let item = self.standard_item(path);
         matches!(
             item,
-            Some("fmt::Debug" | "hash::Hash" | "convert::TryInto" | "convert::TryFrom")
+            Some(
+                "fmt::Debug"
+                    | "hash::Hash"
+                    | "convert::TryInto"
+                    | "convert::TryFrom"
+                    | "cmp::PartialEq"
+                    | "cmp::Eq"
+                    | "clone::Clone"
+                    | "marker::Copy"
+            )
         )
     }
 
@@ -576,7 +590,8 @@ impl Names {
             s.rsplit_once("::").map_or("", |(m, _)| m)
         }
         let definition = super::methods::base(definition);
-        parent(definition) == module
+        super::derive::standard(definition) && !self.core_shadowed
+            || parent(definition) == module
             || self
                 .aliases
                 .keys()

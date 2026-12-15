@@ -73,7 +73,7 @@ pub(super) fn interfaces(
             if c.peek().starts_with('\'') {
                 c.next()?;
             } else {
-                let mut path = methods::qualified(c, names, module)?;
+                let mut path = methods::trait_name(c, names, module)?;
                 let arguments = c.peek() == "<";
                 if arguments {
                     let raw = impls::positional(c)?;

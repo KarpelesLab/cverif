@@ -18,7 +18,7 @@ pub(super) struct Scope {
     // Declarations identify possible method names. Dispatch uses the
     // concrete arguments on both ends of each supertrait edge.
     pub complete_traits: HashSet<String>,
-    supertraits: HashMap<String, Vec<String>>,
+    pub supertraits: HashMap<String, Vec<String>>,
     incomplete_impls: HashSet<(TypeId, String)>,
     // Generic methods and projections use only the traits declared on
     // the parameter. The concrete type may have unrelated inherent items.
@@ -147,7 +147,7 @@ impl Tokens<'_, '_> {
             return Err("unsupported trait receiver".into());
         }
         let interface = if self.eat("as") {
-            let path = methods::qualified(self, names, module)?;
+            let path = methods::trait_name(self, names, module)?;
             Some(methods::application(self, names, module, path, true)?)
         } else {
             self.expect(">")?;

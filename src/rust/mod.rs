@@ -16,6 +16,7 @@ mod cmp;
 mod combinator;
 mod constant;
 mod conversion;
+mod derive;
 mod destructure;
 mod drops;
 mod dynamic;
@@ -656,6 +657,8 @@ fn signature(
 /// item (including cfg and procedural macros) preclude a verdict on that body.
 #[derive(Default)]
 struct Export<'a> {
+    derives: Vec<String>,
+    derived_clone: Option<derive::CloneBody>,
     naked: bool,
     track_caller: bool,
     repr: Option<&'a str>,
@@ -794,12 +797,19 @@ impl<'a> Export<'a> {
                 let mut args = attr.group("(")?;
                 attr.done()?;
                 while !args.t.is_empty() {
+                    let mut name = args.ident()?;
+                    let mut path = name.to_owned();
+                    while args.eat("::") {
+                        name = args.ident()?;
+                        path = modules::join(&path, name);
+                    }
                     if !matches!(
-                        args.ident()?,
+                        name,
                         "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
                     ) {
                         return Err("unexpanded Rust derive".into());
                     }
+                    self.derives.push(path);
                     if !args.eat(",") {
                         args.done()?;
                     }
@@ -906,6 +916,7 @@ struct Decl<'a> {
 }
 
 struct Crate<'a> {
+    derived_clones: HashMap<u32, derive::CloneBody>,
     async_fns: HashMap<String, future::Definition<'a>>,
     poll_methods: HashMap<TypeId, future::custom::Implementation<'a>>,
     templates: generic::Templates<'a>,
@@ -1191,8 +1202,14 @@ fn functions<'a>(
             id
         };
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
-        if interface.as_deref() == Some(drops::TRAIT) {
+        if interface
+            .as_deref()
+            .is_some_and(|path| path == drops::TRAIT || derive::standard(path))
+        {
             prog.rust.get_mut(&id).unwrap().core_paths = true;
+        }
+        if let Some(body) = export.derived_clone {
+            krate.derived_clones.insert(id, body);
         }
         krate.templates.record_parameters(id, original);
         krate.items.push(Item {
@@ -1399,6 +1416,7 @@ pub(crate) fn parse_unit(
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
+        derived_clones: HashMap::new(),
         async_fns: HashMap::new(),
         poll_methods: HashMap::new(),
         templates: generic::Templates::default(),
@@ -1461,6 +1479,8 @@ pub(crate) fn parse_unit(
             incomplete.insert(decl.module.clone());
         }
     }
+    let derived = derive::definitions(prog, &mut krate)?;
+    derive::install(&mut krate, &derived)?;
     future::custom::collect(prog, &mut krate, &incomplete)?;
     let mut layouts = opts
         .layouts
@@ -1553,7 +1573,9 @@ pub(crate) fn parse_unit(
             if parser.prog.rust[&id].pin_poll {
                 parser.futures.receivers.insert(0);
             }
-            let tree = if naked {
+            let tree = if let Some(&kind) = krate.derived_clones.get(&id) {
+                parser.derived_clone_body(kind, body.loc())
+            } else if naked {
                 parser.naked_asm(body)
             } else {
                 parser.block(body, true, 0)
