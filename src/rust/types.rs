@@ -18,6 +18,7 @@ pub(super) struct Types {
     pub paths: HashMap<TypeId, String>,
     pub variants: HashMap<String, variant::Variant>,
     pub variant_count: HashMap<TypeId, usize>,
+    pub enum_defaults: HashMap<TypeId, u64>,
     pub named: HashMap<String, TypeId>,
     // Empty enums serve as namespaces. They are deliberately absent
     // from ordinary type lookup: there is no value of such a type.
@@ -290,6 +291,7 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         .ok_or("expected integer repr on Rust enum")?;
     let mut variants = d.body.ok_or("expected Rust enum body")?;
     let mut values = Vec::new();
+    let mut default = None;
     let mut tags = HashSet::new();
     let max = pattern::Interval::domain(prog, repr).high as u64;
     let mut next = Some(constant::Value {
@@ -298,7 +300,8 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         core_paths: false,
     });
     while !variants.t.is_empty() {
-        let variant = modules::join(path, variants.variant_name()?);
+        let (name, marked) = variants.variant_header()?;
+        let variant = modules::join(path, name);
         let value = if variants.eat("=") {
             constant::evaluate(prog, names, &d.module, repr, &mut variants)?
         } else {
@@ -306,6 +309,9 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         };
         if !tags.insert(value.bits) {
             return Err("duplicate Rust enum discriminant".into());
+        }
+        if marked && default.replace(value.bits).is_some() {
+            return Err("multiple Rust default variants".into());
         }
         if !variants.eat(",") {
             variants.done()?;
@@ -320,6 +326,9 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
         return Err("uninhabited Rust enum".into());
     }
     let ty = prog.distinct_copy(repr);
+    if let Some(bits) = default {
+        names.types.enum_defaults.insert(ty, bits);
+    }
     prog.rust_enums.insert(ty, values.iter().map(|(_, v)| v.bits).collect());
     for (variant, value) in values {
         names.constants.insert(variant, constant::Value { ty, ..value });

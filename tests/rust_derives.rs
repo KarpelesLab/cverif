@@ -524,3 +524,96 @@ fn default_resolution_distinguishes_lexical_names_and_trait_paths() {
     "#;
     assert_eq!(status(src, &[42, 0x20, 0x70, 0x47]), Status::Proved);
 }
+
+#[test]
+fn rustc_enum_methods_and_nonzero_defaults() {
+    let source = r#"
+        #![no_std]
+        #[repr(i8)]
+        #[derive(Clone,Copy,PartialEq,Eq,core::default::Default)]
+        pub enum Mode {
+            Other=5,
+            #[default] Idle=-7,
+            Running,
+        }
+        type Alias = Mode;
+        #[repr(C)] #[derive(Clone,Default)] pub struct Cell { mode: Mode, n:u32 }
+        #[unsafe(no_mangle)] pub fn initial()->Mode{Alias::default()}
+        #[unsafe(no_mangle)] pub fn inferred()->Mode{Default::default()}
+        #[unsafe(no_mangle)] pub fn named()->Mode{<Mode as Default>::default()}
+        #[unsafe(no_mangle)] pub fn nested()->Mode{Cell::default().mode}
+        #[unsafe(no_mangle)] pub fn select(b:bool)->Mode{
+            let x = if b { Some(Mode::Running) } else { None };
+            x.unwrap_or_default()
+        }
+        #[unsafe(no_mangle)] pub fn copied(x:Mode)->Mode{x.clone()}
+        #[unsafe(no_mangle)] pub fn clone_ref(x:&Mode)->Mode{Clone::clone(x)}
+        #[unsafe(no_mangle)] pub fn optional(x:Option<&Mode>)->Mode{x.cloned().unwrap_or_default()}
+        #[unsafe(no_mangle)] pub fn clone_to(out:&mut Mode, x:&Mode){out.clone_from(x);}
+        #[unsafe(no_mangle)] pub fn field(x:&Cell)->Mode{x.clone().mode}
+        #[unsafe(no_mangle)] pub fn eq_ref(x:&Mode, y:&Mode)->bool{x.eq(y)}
+        #[unsafe(no_mangle)] pub fn ne_ref(x:&Mode, y:&Mode)->bool{PartialEq::ne(x,y)}
+    "#;
+    let changed = source
+        .replace("Other=5", "#[default] Other=5")
+        .replace("#[default] Idle=-7", "Idle=-7")
+        .replace("x.clone().mode", "Mode::Idle")
+        .replace("x.clone()", "Mode::Other")
+        .replace("Clone::clone(x)", "Mode::Running")
+        .replace("out.clone_from(x)", "*out=Mode::Other")
+        .replace("x.eq(y)", "x.ne(y)")
+        .replace("PartialEq::ne(x,y)", "PartialEq::eq(x,y)");
+    for level in ["opt-level=2", "opt-level=s"] {
+        let Some(image) = rustc("enum_methods", source, level) else {
+            return;
+        };
+        for (src, mismatch) in [(source, false), (&changed, true)] {
+            let p = parse_text("enum_methods.rs", src).unwrap();
+            let r = verify(&p, &image, &Default::default());
+            assert_eq!(r.funcs.len(), 12, "{:?}", r.absent);
+            for f in r.funcs {
+                if mismatch {
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{level} {f:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn enum_derive_resolution_respects_user_methods_and_cfg() {
+    let src = r#"
+        #[repr(u8)] #[derive(Default, Clone)]
+        enum E { A=5, #[cfg_attr(all(), default)] B=70 }
+        impl E {
+            fn default()->Self { Self::A }
+            fn clone(&self)->Self { Self::A }
+        }
+        #[no_mangle] fn f()->E { BODY }
+    "#;
+    for (body, expected) in [
+        ("E::default()", 5),
+        ("let x=E::B; x.clone()", 5),
+        ("Default::default()", 70),
+        ("let x=E::B; Clone::clone(&x)", 70),
+    ] {
+        let result = status(&src.replace("BODY", body), &[expected, 0x20, 0x70, 0x47]);
+        assert_eq!(result, Status::Proved, "{body}: {result:?}");
+    }
+    for invalid in [
+        src.replace("cfg_attr(all(), default)", "cfg_attr(any(), default)"),
+        src.replace("A=5", "#[default] A=5"),
+        src.replace("cfg_attr(all(), default)", "default(7)"),
+        src.replace("cfg_attr(all(), default)", "cfg_attr(unknown, default)"),
+    ] {
+        let input = invalid.replace("BODY", "Default::default()");
+        if parse_text("model.rs", &input).is_ok() {
+            assert!(matches!(
+                status(&input, &[70, 0x20, 0x70, 0x47]),
+                Status::Unsupported(_)
+            ));
+        }
+    }
+}

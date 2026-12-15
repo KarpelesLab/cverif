@@ -676,14 +676,17 @@ impl<'a> Parser<'_, 'a> {
                 // the auto-borrow sequence. Qualified calls bypass it.
                 self.check_memory_method(name)?;
                 if name == "clone"
-                    && owner == ty
+                    && (owner == ty
+                        || self.names.types.is_struct(owner)
+                            && tagged::scalar_pair(self.prog, owner).is_none()
+                            && !tagged::copy_record(self.prog, owner))
                     && path
                         == self
                             .names
                             .item_path(Some(owner), Some(derive::CLONE), self.module, name)
                 {
-                    // Cloning a local value needs no externally visible
-                    // layout. Give the result independent temporary storage.
+                    // A local clone needs no externally visible result
+                    // layout, even if the receiver is a borrowed record.
                     args.done()?;
                     self.core_paths = true;
                     return self.clone_record(a);

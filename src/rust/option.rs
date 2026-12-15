@@ -349,7 +349,7 @@ impl<'a> Parser<'_, 'a> {
         self.prog.strict_aliasing_off = true;
         let place = expr(loc, ty, EK::Deref(Box::new(value)));
         let item = expr(loc, ty, EK::Load(Box::new(place)));
-        let absent = expr(loc, ty, EK::Const(0));
+        let absent = self.absent_payload(loc, ty);
         Ok(expr(
             loc,
             ty,

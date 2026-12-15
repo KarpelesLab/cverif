@@ -594,7 +594,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
-- Built-in `#[derive(PartialEq, Eq, Clone, Copy)]` on a local struct can
+- Built-in `#[derive(PartialEq, Eq, Clone, Copy)]` on a local struct
+  or a fieldless enum with an explicit integer representation can
   supply `==`, `!=`, `eq`, `ne`, `clone` and `clone_from`. This includes
   tuple structs, concrete generic instances and calls through `T: Eq` or
   `T: Copy`. Use a qualified call such as `<H as PartialEq>::eq(a, b)`
@@ -615,7 +616,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   the type of `Default::default()`. Struct updates such as
   `Header { tag, ..Default::default() }` evaluate the base once after
   the explicit fields. Blocks can define concrete structs and derive
-  `Default` on them. The usual layout and calling convention limits apply.
+  `Default` on them. On a fieldless integer-representation enum, the
+  derive selects the variant marked `#[default]`, including when its
+  discriminant is negative. The usual layout and calling convention limits apply.
   Standalone default values also include numbers, booleans, characters,
   raw data pointers, supported options, tuples of up to 12 elements and
   arrays of 1 to 32 elements. Expansion stops at 128 components.

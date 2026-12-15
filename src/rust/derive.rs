@@ -31,12 +31,17 @@ fn canonical(item: &str) -> Option<&'static str> {
 // same representation and handwritten implementations do not qualify.
 #[derive(Clone, Copy)]
 pub(super) struct EnumDerives {
+    clone: bool,
     partial_eq: bool,
     partial_ord: bool,
     ord: bool,
 }
 
 impl Names {
+    pub(super) fn enum_clone(&self, ty: TypeId) -> bool {
+        ty == self.types.ordering || self.enum_derives.get(&ty).is_some_and(|traits| traits.clone)
+    }
+
     pub(super) fn enum_comparison(&self, ty: TypeId, op: &str) -> bool {
         self.enum_derives.get(&ty).is_some_and(|traits| match op {
             "==" | "!=" => traits.partial_eq,
@@ -135,7 +140,7 @@ fn supported(
         return true;
     }
     if prog.rust_enums.contains_key(&ty) {
-        return name == "PartialEq" && candidates.get(&ty).is_some_and(|traits| traits.contains(&name));
+        return candidates.get(&ty).is_some_and(|traits| traits.contains(&name));
     }
     if prog.is_ptr(ty) {
         return !memory::is_ref(prog, ty) || name == "Clone";
@@ -181,7 +186,7 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
         // A handwritten impl can satisfy the same bound as a derive.
         names.associated.supertraits.entry(DEFAULT.into()).or_default();
     }
-    let mut records = Vec::new();
+    let mut owners = Vec::new();
     let mut candidates = HashMap::new();
     for d in &krate.decls {
         if d.export.derives.is_empty() {
@@ -197,14 +202,21 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
             if let Some(&ty) = names.types.named.get(&path)
                 && prog.rust_enums.contains_key(&ty)
             {
+                if traits.contains(&"Default") != names.types.enum_defaults.contains_key(&ty) {
+                    return Err(format!(
+                        "expected one #[default] variant on an enum deriving Default: '{path}'"
+                    ));
+                }
                 names.enum_derives.insert(
                     ty,
                     EnumDerives {
+                        clone: traits.contains(&"Clone"),
                         partial_eq: traits.contains(&"PartialEq"),
                         partial_ord: traits.contains(&"PartialOrd"),
                         ord: traits.contains(&"Ord"),
                     },
                 );
+                owners.push((ty, &d.module, d.loc));
                 candidates.insert(ty, traits);
             }
             continue;
@@ -213,7 +225,7 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
             continue;
         }
         let path = modules::join(&d.module, head.ident()?);
-        let owners = names.types.named.get(&path).copied().into_iter().chain(
+        let records = names.types.named.get(&path).copied().into_iter().chain(
             names
                 .types
                 .instances
@@ -222,13 +234,13 @@ pub(super) fn definitions(prog: &Program, krate: &mut Crate<'_>) -> Result<Vec<D
                 .flatten()
                 .map(|(_, ty)| *ty),
         );
-        for owner in owners.filter(|&ty| names.types.is_struct(ty)) {
-            records.push((owner, &d.module, d.loc));
+        for owner in records.filter(|&ty| names.types.is_struct(ty)) {
+            owners.push((owner, &d.module, d.loc));
             candidates.insert(owner, traits.clone());
         }
     }
     let mut definitions = Vec::new();
-    for (owner, module, loc) in records {
+    for (owner, module, loc) in owners {
         let derives = &candidates[&owner];
         for (name, interface, source, marker) in [
             ("PartialEq", PARTIAL_EQ, EQUALITY, Some(("Eq", EQ))),
@@ -338,7 +350,7 @@ impl Parser<'_, '_> {
         } else {
             ty
         };
-        self.names.derives(owner, PARTIAL_EQ)
+        !self.prog.rust_enums.contains_key(&owner) && self.names.derives(owner, PARTIAL_EQ)
     }
 
     // The operands can include calls or compound initializers. Evaluate
@@ -393,7 +405,10 @@ impl Parser<'_, '_> {
     }
 
     pub(super) fn clone_record(&mut self, value: Expr) -> Result<Expr> {
-        let (save, read) = self.save("<clone source>", value);
+        let (save, mut read) = self.save("<clone source>", value);
+        if memory::is_ref(self.prog, read.ty) {
+            read = self.load_pointee(read.loc, self.prog.pointee(read.ty).unwrap(), read);
+        }
         Ok(sequence(save, self.clone_fields(read)?))
     }
 
@@ -439,6 +454,11 @@ impl Parser<'_, '_> {
             }
         } else if self.names.derives(ty, DEFAULT) {
             let path = self.names.item_path(Some(ty), Some(DEFAULT), self.module, "default");
+            if let Some(&bits) = self.names.types.enum_defaults.get(&ty)
+                && self.names.derived_defaults.contains_key(&path)
+            {
+                return Ok(expr(loc, ty, EK::Const(bits)));
+            }
             if !self.names.derived_defaults.contains_key(&path) {
                 // A handwritten impl has a real function body. Its return
                 // type and calling convention must both be readable.

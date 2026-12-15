@@ -201,13 +201,26 @@ fn valid_input(p: &Program, layout: &Layout, tm: &mut Terms, words: &[T], base: 
 
 impl<'s> Tokens<'_, 's> {
     pub(super) fn variant_name(&mut self) -> Result<&'s str> {
+        Ok(self.variant_header()?.0)
+    }
+
+    pub(super) fn variant_header(&mut self) -> Result<(&'s str, bool)> {
+        let mut default = false;
         while self.eat("#") {
             let mut attr = self.group("[")?;
+            if attr.eat("default") {
+                attr.done()?;
+                if default {
+                    return Err("duplicate Rust default variant attribute".into());
+                }
+                default = true;
+                continue;
+            }
             if !matches!(attr.next()?, "allow" | "deny" | "warn" | "forbid" | "doc") || attr.peek() == "::" {
                 return Err("unsupported Rust variant attribute".into());
             }
         }
-        self.ident()
+        Ok((self.ident()?, default))
     }
 
     // The same boundary is used for cfg selection and collecting glob names.
