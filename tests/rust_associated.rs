@@ -220,6 +220,37 @@ fn inherited_associated_types_match_source_spelling() {
 }
 
 #[test]
+fn mixed_bounds_check_inherited_equalities_after_substitution() {
+    let src = r#"
+        #[repr(C)] struct Value(usize);
+        trait Input<X,Y> { type Unit; type Word; fn get(&self)->Self::Word; }
+        trait Child<U>: Input<u16,U> {}
+        impl Input<u16,usize> for Value {
+            type Unit = u32;
+            type Word = usize;
+            fn get(&self)->usize { self.0 }
+        }
+        impl Child<usize> for Value {}
+        fn via<U,T:Child<U,Word=U,Unit=u32>>(x:&T)->U { x.get() }
+        #[no_mangle] pub extern "C" fn f(x:&Value)->usize { via::<usize,Value>(x) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for args in [
+        "u32,Word=U,Unit=u32",
+        "U,Word=u32,Unit=u32",
+        "U,Word=U,Unit=usize",
+        "U,Word=U,Word=usize",
+        "U Word=U",
+        "Word=U,U",
+        "U,Unknown=U",
+    ] {
+        let bad = src.replace("U,Word=U,Unit=u32", args);
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
 fn supertrait_arguments_select_the_exact_impl() {
     let src = r#"
         #[repr(C)] struct Value(u32);
@@ -472,7 +503,7 @@ fn rustc_trait_defaults_and_impl_bodies_resolve_self_differently() {
         impl chain::Middle<u16,usize> for Data {}
         impl chain::Child<u32> for Data {}
         impl chain::Child<usize> for Data {}
-        #[inline(never)] fn by_type<T:chain::Child<usize>>(x:&T)->T::Word { x.load() }
+        #[inline(never)] fn by_type<T:chain::Child<usize,Word=usize>>(x:&T)->T::Word { x.load() }
         #[inline(never)] fn by_value<T:chain::Child<u32>>(x:&T)->u32 { x.count().wrapping_add(T::DELTA) }
         #[inline(never)] fn by_parent<T:chain::Child<usize>>(x:&T)->usize { (x.base() as usize) ^ 31 }
         #[unsafe(no_mangle)] pub fn typed_word(x:&Data)->usize { by_type(x) }

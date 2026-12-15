@@ -608,6 +608,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Direct parameter calls, associated items and qualified calls use the
   bound even if the concrete record has an inherent item of the same name.
   Bounds can use a `where` clause and equalities like `Input<Word = u32>`.
+  In `Child<usize, Word = u32>`, the argument selects `Child<usize>`
+  before the verifier checks the inherited `Word` type.
   A free function can also use borrowed `&impl Input` or `&mut impl Input`
   arguments. Each such argument has its own inferred record type.
   Unsupported cases include return-position `impl Trait`, calls through

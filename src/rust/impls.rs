@@ -21,16 +21,12 @@ pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
     Ok(params)
 }
 
-pub(super) fn arguments(src: &mut Tokens<'_, '_>, outer: bool) -> Result<Vec<String>> {
+/// Leave the closing angle for the caller. In a trait bound, the
+/// positional arguments can be followed by associated type equalities.
+pub(super) fn positional(src: &mut Tokens<'_, '_>) -> Result<Vec<String>> {
     let mut args = Vec::new();
     src.expect("<")?;
-    loop {
-        if outer && src.eat(">>") {
-            return Ok(args);
-        }
-        if src.eat(">") {
-            break;
-        }
+    while !matches!(src.peek(), ">" | ">>") && !src.t.get(1).is_some_and(|t| t.text == "=") {
         let arg = if src.peek().starts_with(|ch: char| ch.is_ascii_digit()) {
             src.next()?.to_owned()
         } else {
@@ -41,14 +37,19 @@ pub(super) fn arguments(src: &mut Tokens<'_, '_>, outer: bool) -> Result<Vec<Str
             arg
         };
         args.push(arg);
-        if !src.eat(",") {
-            if outer && src.eat(">>") {
-                return Ok(args);
-            }
-            src.expect(">")?;
-            break;
+        if !src.eat(",") && !matches!(src.peek(), ">" | ">>") {
+            return Err("expected a comma or closing angle after Rust argument".into());
         }
     }
+    Ok(args)
+}
+
+pub(super) fn arguments(src: &mut Tokens<'_, '_>, outer: bool) -> Result<Vec<String>> {
+    let args = positional(src)?;
+    if outer && src.eat(">>") {
+        return Ok(args);
+    }
+    src.expect(">")?;
     if outer {
         src.expect(">")?;
     }

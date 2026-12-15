@@ -73,12 +73,24 @@ pub(super) fn interfaces(
             if c.peek().starts_with('\'') {
                 c.next()?;
             } else {
-                let path = methods::qualified(c, names, module)?;
-                let path = methods::application(c, names, module, path, false)?;
+                let mut path = methods::qualified(c, names, module)?;
+                let arguments = c.peek() == "<";
+                if arguments {
+                    let raw = impls::positional(c)?;
+                    if !raw.is_empty() {
+                        path = methods::trait_path(names, module, &path, &raw)?;
+                    }
+                }
+                // Resolve Child<U> before checking any inherited Word = V.
                 let inherited = names.bound_interfaces(owner, &path)?;
-                if c.eat("<") {
+                if arguments {
+                    let mut seen = std::collections::HashSet::new();
                     while !c.eat(">") {
-                        let base = names.item_path(Some(owner), None, module, c.ident()?);
+                        let name = c.ident()?;
+                        if !seen.insert(name) {
+                            return Err(format!("duplicate Rust associated type constraint '{name}'"));
+                        }
+                        let base = names.item_path(Some(owner), None, module, name);
                         let item = names.associated.bound_item(&base, associated::Kind::Type, &inherited)?;
                         c.expect("=")?;
                         let start = *c;

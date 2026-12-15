@@ -169,6 +169,11 @@ fn trait_args(
         .collect()
 }
 
+pub(super) fn trait_path(names: &Names, module: &str, path: &str, raw: &[String]) -> Result<String> {
+    let args = trait_args(names, module, raw, &[]).ok_or("unsupported Rust trait argument")?;
+    Ok(impls::path(path, &args))
+}
+
 pub(super) fn application(
     c: &mut Tokens<'_, '_>,
     names: &Names,
@@ -176,11 +181,8 @@ pub(super) fn application(
     path: String,
     outer: bool,
 ) -> Result<String> {
-    // Leave Trait<Word = u32> to the associated equality checker.
-    if c.peek() == "<" && !c.t.get(2).is_some_and(|t| t.text == "=") {
-        let raw = impls::arguments(c, outer)?;
-        let args = trait_args(names, module, &raw, &[]).ok_or("unsupported Rust trait argument")?;
-        Ok(impls::path(&path, &args))
+    if c.peek() == "<" {
+        trait_path(names, module, &path, &impls::arguments(c, outer)?)
     } else {
         if outer {
             c.expect(">")?;
