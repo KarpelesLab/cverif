@@ -3088,3 +3088,33 @@ fn sized_wipe_in_marked_wrapper() {
         }
     }
 }
+
+#[test]
+fn getter_result_is_checked_at_each_call() {
+    let src = root().join("tests/corpus/ct_mixed_getter.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for defs in [&[][..], &["OTHER_RETURN"][..]] {
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let mut opts = options();
+            for name in ["first", "second"] {
+                opts.ct.funcs.push((name.into(), vec!["0".into()]));
+            }
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            let get = func(&r, "get").constant_time.as_ref().unwrap();
+            for name in ["first", "second"] {
+                assert!(get.checked_for.iter().any(|n| n == name), "{get:?}");
+                let f = func(&r, name);
+                if defs.is_empty() && name == "first" {
+                    assert_eq!(f.status, Status::Proved, "{} {f:?}", cc.name);
+                    assert_eq!(claim(func(&r, "read_first")), "proved");
+                    assert_eq!(claim(func(&r, "read_second")), "violation");
+                } else {
+                    assert!(matches!(f.status, Status::CtViolation(_)), "{} {defs:?} {f:?}", cc.name);
+                }
+            }
+        }
+    }
+}

@@ -9021,6 +9021,8 @@ fn ct_same_summary(a: &crate::ct::Outcome, b: &crate::ct::Outcome) -> bool {
         && a.fatal == b.fatal
         && a.assumed_clean == b.assumed_clean
         && a.public_return == b.public_return
+        && a.return_word == b.return_word
+        && a.used_words == b.used_words
         && a.assumed_public_return == b.assumed_public_return
         && a.assumed_public == b.assumed_public
 }

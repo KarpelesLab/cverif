@@ -505,6 +505,8 @@ pub struct Spec {
     /// given (see [`Checker::returned`]); the others are taken to return a public value until
     /// their check says otherwise (see [`Spec::returns_public`]).
     secret_ret: HashSet<String>,
+    /// Getters that returned the same entry word on every returning path.
+    pub(crate) slot_returns: HashMap<String, u32>,
     /// Functions with code in the image that a call giving them secrets has checked as constant
     /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
     /// `--no-ct-callees`.
@@ -1156,6 +1158,7 @@ impl Spec {
             written: HashMap::new(),
             facts: HashMap::new(),
             secret_ret: HashSet::new(),
+            slot_returns: HashMap::new(),
             bodies: None,
             objects,
             public,
@@ -1501,6 +1504,8 @@ impl Spec {
             param_pub: Vec::new(),
             assumed_public: BTreeSet::new(),
             ret_secret: false,
+            return_word: None,
+            used_words: BTreeMap::new(),
             assumed_public_return: BTreeSet::new(),
             entry_public: HashMap::new(),
             entry_slots: self
@@ -2098,6 +2103,9 @@ pub struct Checker {
     /// On some path the function returns a value that may depend on the secrets (see
     /// [`Checker::returned`]).
     pub ret_secret: bool,
+    // No return seen, the same word on every return, or no common word.
+    pub(crate) return_word: Option<Option<u32>>,
+    pub(crate) used_words: BTreeMap<String, u32>,
     /// Callees given secrets whose return value was taken as public: the result rests on
     /// their checks saying so (see [`Spec::returns_public`]).
     pub assumed_public_return: BTreeSet<String>,
@@ -3161,6 +3169,16 @@ impl Checker {
     /// the callee's (it is among the callees given secrets), so a callee whose claim is
     /// bounded, or a violation, weakens the caller's in turn, as for any call given secrets.
     pub fn returned(&mut self, ctx: &mut Ctx, v: Option<T>) {
+        // Even when the word is secret for one caller, another caller
+        // may know its value is public (#74). Require an exact load by
+        // the machine from the same entry address at every return.
+        if !self.failing {
+            let word = v.and_then(|v| match *ctx.tm.node(v) {
+                Node::Load(0, a) if ctx.tm.width(v) == 32 => ctx.tm.as_const(a).map(|x| x as u32),
+                _ => None,
+            });
+            self.return_word = Some(self.return_word.map_or(word, |old| old.filter(|&a| Some(a) == word)));
+        }
         if self.ret_secret || self.failing || self.violation.is_some() {
             return;
         }
@@ -5197,6 +5215,8 @@ pub struct Outcome {
     /// The value the function returns is independent of the secrets it is given, on every
     /// path checked (see [`Checker::returned`]).
     pub public_return: bool,
+    pub(crate) return_word: Option<u32>,
+    pub(crate) used_words: BTreeMap<String, u32>,
     /// Callees whose return value was taken as public (see
     /// [`Checker::assumed_public_return`]).
     pub assumed_public_return: Vec<String>,

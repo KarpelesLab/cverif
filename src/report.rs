@@ -440,6 +440,14 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 let list: Vec<String> = ct.assumed_public_return.iter().map(|c| json_str(c)).collect();
                 let _ = write!(o, ",\"public_return_of\":[{}]", list.join(","));
             }
+            if !ct.used_words.is_empty() {
+                let list: Vec<String> = ct
+                    .used_words
+                    .iter()
+                    .map(|(n, a)| format!("{}:{a}", json_str(n)))
+                    .collect();
+                let _ = write!(o, ",\"public_return_word\":{{{}}}", list.join(","));
+            }
             if let Some(v) = &ct.violation {
                 let _ = write!(
                     o,

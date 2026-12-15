@@ -333,6 +333,14 @@ in memory and depend only on checked library routines. The caller's timing note
 records the separate check. The helper keeps its combined verdict, as do callers
 that may pass a secret argument value.
 
+A shared getter may return a public pointer for one caller even when
+another has stored a secret pointer. For this distinction the machine
+code must return the same 32-bit word from entry memory on every
+returning path. Each caller must show the word public at the call, and
+the getter must read a non-escaping internal pointer. The JSON field
+`public_return_word` maps each getter used this way to the address of
+its pointer word. The bytes the pointer designates are checked separately.
+
 What memory holds after such a call: a callee that stores no value that depends on its secrets
 outside its own frame, and calls nothing given secrets that may, leaves memory as it found it;
 its results are secret.  So does a callee that stores such values only into a secret object or

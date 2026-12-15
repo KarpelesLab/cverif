@@ -317,6 +317,7 @@ pub(super) fn ct_event(
     // Where a memory routine or linked leaf may leave new secrets,
     // and an upper bound on the bytes from there when known.
     let mut secret_copy = None;
+    let mut public_result_word = None;
     if let Some(nparams) = body {
         // A function whose code is here: checked as constant time for what it is given.
         // (With secrets in memory, all of memory is secret for it but the words behind its
@@ -414,6 +415,11 @@ pub(super) fn ct_event(
                 }
             }
         }
+        public_result_word = spec
+            .slot_returns
+            .get(name)
+            .copied()
+            .filter(|a| facts.public_slots.contains(a));
         if !ct.call_body_masks(
             ctx,
             m.at,
@@ -558,6 +564,8 @@ pub(super) fn ct_event(
     {
         if body.is_some() && spec.returns_public(name) {
             ct.public_return(name);
+        } else if let Some(addr) = public_result_word {
+            ct.used_words.insert(name.to_string(), addr);
         } else {
             results.push(r);
         }
@@ -1107,6 +1115,8 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         fatal: c.fatal.iter().cloned().collect(),
         assumed_clean: c.assumed_clean.iter().cloned().collect(),
         public_return: !c.ret_secret,
+        return_word: c.return_word.flatten(),
+        used_words: c.used_words.clone(),
         assumed_public_return: c.assumed_public_return.iter().cloned().collect(),
         assumed_public: c.assumed_public.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
@@ -1861,6 +1871,27 @@ pub(super) fn ct_auto(
             }
         }
         more_ret.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        // A getter can have a secret return value for one caller and a
+        // public one for another. Keep only the exact entry word common
+        // to every returning machine path, for a single verified body.
+        // A caller still has to show that word public at the call.
+        let mut slot_returns = HashMap::new();
+        for (o, &fid) in outs.iter().zip(fids.iter()) {
+            let f = &o.report;
+            let name = &f.name;
+            if more_ret.contains(name)
+                && f.status == Status::Proved
+                && f.paths > 0
+                && let Some(c) = &f.constant_time
+                && c.claim == "proved"
+                && let Some(a) = c.return_word
+                && !env.clones.contains_key(&fid)
+                && !env.copies.values().any(|&x| x == fid)
+                && facts_apply(prog, env, &spec, name)
+            {
+                slot_returns.insert(name.clone(), a);
+            }
+        }
         // Where the others store secrets behind their pointer parameters: a caller that took
         // one of them not to leave secrets in memory with fewer such parameters is checked
         // again too (the sets only grow).
@@ -1969,6 +2000,7 @@ pub(super) fn ct_auto(
                 (outs[i].report.constant_time.iter()).any(|c| {
                     (c.assumed_clean.iter()).any(|n| more.contains(n) || changed.contains(n))
                         || c.assumed_public_return.iter().any(|n| more_ret.contains(n))
+                        || c.used_words.iter().any(|(n, a)| slot_returns.get(n) != Some(a))
                         || c.assumed_written.iter().any(|n| changed_wr.contains(n))
                 })
             })
@@ -2019,6 +2051,7 @@ pub(super) fn ct_auto(
             more_params = HashMap::new();
             more_ext = HashMap::new();
             more_ret = HashSet::new();
+            slot_returns.clear();
             // (Every function checked in the first run, the marked ones, checked again with
             // the words known: what their checks give their callees is where the rest starts.)
             restart_jobs = (0..outs.len())
@@ -2053,6 +2086,7 @@ pub(super) fn ct_auto(
                     let took = |x: &String| stale.contains(x.as_str());
                     if c.assumed_clean.iter().any(took)
                         || c.assumed_public_return.iter().any(took)
+                        || c.used_words.keys().any(took)
                         || c.assumed_written.iter().any(took)
                         || c.needs.iter().any(|(x, _)| took(x))
                         || c.rests_on.iter().any(|(x, _)| took(x))
@@ -2111,6 +2145,7 @@ pub(super) fn ct_auto(
             .with_dirty_params(&dparams)
             .with_store_masks(&dext)
             .with_secret_ret(&secret_ret);
+        next.slot_returns = slot_returns;
         next.written.clone_from(&wr);
         next.fixed_stores.clone_from(&fixed);
         cur = std::sync::Arc::new(next);
