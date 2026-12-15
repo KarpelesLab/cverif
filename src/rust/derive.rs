@@ -419,7 +419,7 @@ impl Parser<'_, '_> {
         if let Some(inner) = option::payload(self.prog, ty) {
             return self.make_option(loc, inner, None);
         }
-        if self.prog.types.get(ty as usize).is_none() || self.names.destructors.contains_key(&ty) {
+        if self.prog.types.get(ty as usize).is_none() || drops::needs_drop(self.prog, &self.names, ty) {
             return Err("unsupported Rust Default type".into());
         }
         if let Some(pointee) = self.prog.pointee(ty)

@@ -143,7 +143,7 @@ fn record(
         {
             formal_fields.push((fields.len(), i));
         }
-        if names.destructors.contains_key(&ty) {
+        if drops::needs_drop(prog, names, ty) {
             return Err("nested Rust destructor".into());
         }
         if !prog.is_scalar(ty)

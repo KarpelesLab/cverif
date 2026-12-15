@@ -354,6 +354,8 @@ fn ownership_cannot_hide_in_unsupported_positions() {
     for hidden in [
         "#[repr(u8)] enum V { Empty, Data(W) }",
         "#[repr(C, packed)] struct Bad { byte:u8, pair:Pair }",
+        "#[repr(C, packed)] struct Bad { byte:u8, guards:[G;2] }",
+        "struct Unknown { guards:[Pair;2] }",
         "struct Unknown { pair:Pair }",
     ] {
         assert!(
@@ -364,6 +366,8 @@ fn ownership_cannot_hide_in_unsupported_positions() {
     let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     for function in [
         "fn f(v:W){}",
+        "fn f(v:[W;2]){}",
+        "fn f()->[G;2] { [G(1), G(2)] }",
         "fn f()->W { W(Pair{a:G(1),b:G(2)}) }",
         "fn f() { let g=G(3); let p=Pair{a:g,b:g}; }",
         "fn f() { let g=G(3); let p=Pair{a:g,b:G(g.0)}; }",
@@ -453,4 +457,84 @@ fn shadowed_drop_does_not_fall_back_to_the_prelude() {
         let r = check(shadow);
         assert!(matches!(r, Status::Unsupported(_)), "{shadow}: {r:?}");
     }
+}
+
+#[test]
+fn rustc_fixed_guard_arrays() {
+    rust_source::check_fixture_with("rust_drop_arrays", 9, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_arrays.rs"),
+            &[
+                (
+                    "array_order",
+                    "[Guard { ptr, value: v }, Guard { ptr, value: 2 }]",
+                    "[Guard { ptr, value: 2 }, Guard { ptr, value: v }]",
+                ),
+                ("array_move", "value: 4 }", "value: 5 }"),
+                ("array_move", "b[1].value ^= 5", "b[0].value ^= 5"),
+                ("array_replace", "*x ^ 7", "v ^ 7"),
+                ("array_replace", "a[1] = Guard", "a[0] = Guard"),
+                ("array_replace", "*x ^ 8", "v ^ 8"),
+                ("array_field", "self.items[0]", "self.items[1]"),
+                ("array_field", "value: 9 }", "value: 90 }"),
+                ("array_field", "drop(batch)", "core::mem::forget(batch)"),
+                ("array_consume", "core::mem::forget(pair)", "drop(pair)"),
+                ("array_consume", "drop(pair)", "core::mem::forget(pair)"),
+                ("array_reuse", "core::mem::forget(a)", "drop(a)"),
+                ("array_reuse", "*x ^ 14", "v ^ 14"),
+                ("array_temporary", "value: 15 }", "value: 16 }"),
+                ("array_temporary", "core::mem::drop", "core::mem::forget"),
+                ("array_return", "if done", "if !done"),
+                ("array_return", "a[0].value ^= 18", "a[1].value ^= 18"),
+                ("array_group", "if pick", "if !pick"),
+                ("array_group", "group.0[1]", "group.0[0]"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn guard_arrays_require_complete_construction_and_whole_moves() {
+    let guards = "let mut a=[Guard{p,value:6}, Guard{p,value:7}];";
+    let check = |body: &str| status(&format!("{guards} {body}"));
+    assert_eq!(check(""), Status::Proved);
+    assert_eq!(check("let b=a; drop(b);"), Status::Proved);
+    assert_eq!(check("core::mem::drop::<[Guard;2]>(a);"), Status::Proved);
+    assert_eq!(check("let x=&a[1]; let v=x.value;"), Status::Proved);
+    assert!(matches!(check("core::mem::forget(a);"), Status::Mismatch(_)));
+    for body in [
+        "let b=a; let c=a;",
+        "let b=a; let g=&a[0];",
+        "let b=a; a[0].value=5;",
+        "let b=a; a[1]=Guard{p,value:7};",
+        "if *x==1 { drop(a); } let b=a;",
+        "core::mem::forget(a); drop(a);",
+        "let g=a[0];",
+        "drop(a[0]);",
+        "core::mem::forget(a[1]);",
+        "let [first,second]=a;",
+        "let i=0usize; a[i]=Guard{p,value:1};",
+        "a[2]=Guard{p,value:1};",
+        "let g=Guard{p,value:6}; let b=[g,g];",
+        "let g=Guard{p,value:6}; let b=[g,Guard{p,value:g.value}];",
+        "let b=[Guard{p,value:1}; 2];",
+        "let b=[Guard{p,value:1}; 0];",
+        "let b:[Guard;2]=[Guard{p,value:1}];",
+        "let b=[Guard{p,value:1}, if *x==0 {return;} else {Guard{p,value:2}}];",
+        "let s=&a[..];",
+        "for g in a { drop(g); }",
+        "for i in 0..2u32 { let b=a; }",
+    ] {
+        let result = check(body);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
+fn guard_array_expansion_charges_every_nested_owner() {
+    // The array and its nested fields share a single expansion budget.
+    let body = |n| format!("let _a=[{}];", "[Guard{p,value:7}],".repeat(n));
+    assert_eq!(status(&body(2)), Status::Proved);
+    assert!(matches!(status(&body(64)), Status::Unsupported(_)));
 }

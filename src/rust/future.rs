@@ -862,7 +862,7 @@ impl<'a> Parser<'_, 'a> {
         if self
             .locals
             .iter()
-            .any(|local| self.names.destructors.contains_key(&local.ty))
+            .any(|local| drops::needs_drop(self.prog, &self.names, local.ty))
         {
             return Err("Rust async destructor or cancellation".into());
         }

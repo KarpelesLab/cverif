@@ -145,7 +145,7 @@ impl<'a> Bindings<'a> {
         if depth >= 32 {
             return Err("Rust binding pattern nesting limit".into());
         }
-        if p.names.destructors.contains_key(&value.ty) {
+        if drops::needs_drop(p.prog, &p.names, value.ty) {
             return Err("unsupported Rust Drop pattern".into());
         }
         if pat.eat("&") {

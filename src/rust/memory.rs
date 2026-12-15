@@ -362,14 +362,20 @@ impl<'a> Parser<'_, 'a> {
         repeat: Option<u32>,
     ) -> Result<Expr> {
         let n = repeat.unwrap_or(values.len() as u32);
-        if !self.prog.is_arith(elem) && !wide::is_wide(self.prog, elem) {
+        let owned = drops::needs_drop(self.prog, &self.names, elem);
+        if owned {
+            self.names.types.require_borrow(self.prog, elem)?;
+            if n == 0 || n as usize >= drops::MAX_OWNERS || repeat.is_some_and(|n| n != 1) {
+                return Err("unsupported Rust guard array length or repetition".into());
+            }
+        } else if !self.prog.is_arith(elem) && !wide::is_wide(self.prog, elem) {
             return Err("unsupported Rust array element type".into());
         }
         let stride = self.prog.size_of(elem).unwrap();
         let ty = array_type(self.prog, elem, n)?;
         let mut items = Vec::with_capacity(n as usize);
         let mut before = None;
-        if let Some(n) = repeat {
+        if let Some(n) = repeat.filter(|_| !owned) {
             let value = self.resolve(values.pop().unwrap(), elem)?;
             // The operand is evaluated exactly once, even for [f(); 0].
             // Keep one copy of its expression regardless of the repetition count.
@@ -391,6 +397,11 @@ impl<'a> Parser<'_, 'a> {
             for (i, v) in values.into_iter().enumerate() {
                 items.push((i as u32 * stride, self.resolve(v, elem)?));
             }
+        }
+        if owned {
+            // Keep earlier aggregate values stable while later elements
+            // are evaluated, just as for a struct constructor.
+            return Ok(self.aggregate(loc, ty, items));
         }
         let var = self.locals.len() as u32;
         self.locals.push(Local {
@@ -544,6 +555,9 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected array place".into());
         };
         let (elem, len) = fixed(self.prog, array).ok_or("expected fixed-size array")?;
+        if drops::needs_drop(self.prog, &self.names, elem) {
+            return Err("unsupported Rust guard array view".into());
+        }
         let ptr = self.prog.ptr_to(elem);
         let data = expr(loc, ptr, EK::Cast(Box::new(base)));
         let count = expr(loc, UINT, EK::Const(u64::from(len)));
@@ -621,6 +635,24 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         if !self.is_array(x.ty) {
             return Err("expected an array or slice".into());
+        }
+        if let Some((elem, len)) = fixed(self.prog, x.ty)
+            && drops::needs_drop(self.prog, &self.names, elem)
+        {
+            // Retain the original storage and owner through a constant
+            // subscript, exactly as for a field of a live local.
+            let EK::Load(place) = x.kind else {
+                return Err("expected Rust guard array place".into());
+            };
+            let EK::Const(i) = self.resolve(index, UINT)?.kind else {
+                return Err("expected constant Rust guard array index".into());
+            };
+            if i >= u64::from(len) {
+                return Err("array index out of bounds".into());
+            }
+            let stride = self.prog.size_of(elem).ok_or("unknown Rust guard size")?;
+            let item = expr(loc, elem, EK::Member(place, i as u32 * stride));
+            return Ok(expr(loc, elem, EK::Load(Box::new(item))));
         }
         let (base, len) = self.array_parts(x)?;
         let ty = self.prog.pointee(base.ty).unwrap();

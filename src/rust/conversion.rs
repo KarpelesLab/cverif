@@ -395,8 +395,8 @@ pub(super) fn collect<'a>(prog: &Program, krate: &mut Crate<'a>) -> Result<()> {
         if names.from_impls.insert((source, target), None).is_some()
             || d.export.unsupported.is_some()
             || methods::declared_members(d).is_err()
-            || names.destructors.contains_key(&source)
-            || names.destructors.contains_key(&target)
+            || drops::needs_drop(prog, names, source)
+            || drops::needs_drop(prog, names, target)
         {
             continue;
         }

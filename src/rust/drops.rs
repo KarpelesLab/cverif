@@ -4,6 +4,7 @@
 
 use super::{expr::expr, *};
 
+pub(super) const MAX_OWNERS: usize = 128;
 pub(super) const TRAIT: &str = "core::ops::drop::Drop";
 
 /// Match a Drop impl against every concrete owner the front end can
@@ -71,6 +72,18 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
     Ok(owners)
 }
 
+/// Array types can first appear in local initializers, long after all
+/// Drop impls were registered. Their elements determine ownership.
+pub(super) fn needs_drop(prog: &Program, names: &Names, mut ty: TypeId) -> bool {
+    if names.destructors.is_empty() {
+        return false;
+    }
+    while let Some((elem, _)) = memory::fixed(prog, ty) {
+        ty = elem;
+    }
+    names.destructors.contains_key(&ty)
+}
+
 /// Keep every enclosing struct on the owner path, even when only its
 /// fields have destructors. Records are interned after their field types,
 /// so all children are known before the enclosing record is visited.
@@ -80,15 +93,10 @@ pub(super) fn nested_owners(prog: &Program, names: &mut Names) -> Result<()> {
     }
     for (ty, item) in prog.types.iter().enumerate() {
         let ty = ty as TypeId;
-        if let Type::Array(elem, Some(_)) = *item
-            && names.destructors.contains_key(&elem)
-        {
-            return Err("unsupported array of Rust guards".into());
-        }
         let Type::Record(id) = *item else { continue };
         let record = &prog.records[id as usize];
         for field in &record.fields {
-            if names.destructors.contains_key(&field.ty) {
+            if needs_drop(prog, names, field.ty) {
                 if !names.types.is_struct(ty) || field.ty >= ty {
                     return Err("unsupported nested Rust destructor".into());
                 }
@@ -205,7 +213,7 @@ impl Parser<'_, '_> {
     /// the enclosing statement's ownership state is known.
     pub(super) fn consume_value(&mut self, value: Expr, forget: bool) -> Result<Expr> {
         let ty = value.ty;
-        if self.names.destructors.contains_key(&ty) {
+        if needs_drop(self.prog, &self.names, ty) {
             self.names.types.require_borrow(self.prog, ty)?;
             let (store, _) = self.save(if forget { FORGET_ARG } else { DROP_ARG }, value);
             Ok(expr::cast(store, VOID))
@@ -237,11 +245,7 @@ impl Parser<'_, '_> {
             _ => return Ok(None),
         };
         self.transfer_guard(rhs, owners, loop_start)?;
-        let cleanup = if drop {
-            Some(self.drop_calls(*dst.clone(), &mut 128, 0)?)
-        } else {
-            None
-        };
+        let cleanup = if drop { Some(self.cleanup(*dst.clone())?) } else { None };
         let mut steps = vec![Stmt {
             loc: value.loc,
             kind: SK::Expr(*store.clone()),
@@ -251,7 +255,7 @@ impl Parser<'_, '_> {
     }
 
     fn check_drop_use(&self, value: &Expr, place: bool, owners: &[Owner]) -> Result<()> {
-        if self.names.destructors.contains_key(&value.ty) {
+        if needs_drop(self.prog, &self.names, value.ty) {
             match value.kind {
                 EK::Local(var) if place && owners[owner_index(owners, var)?].state == State::Live => {}
                 EK::Deref(_) | EK::Member(..) if place => {}
@@ -269,11 +273,23 @@ impl Parser<'_, '_> {
         match &mut value.kind {
             EK::Load(place) => match &mut place.kind {
                 EK::Compound { items, .. } => {
+                    if let Some((elem, count)) = memory::fixed(self.prog, value.ty) {
+                        let stride = self.prog.size_of(elem).ok_or("unknown Rust guard size")?;
+                        if count == 0
+                            || items.len() != count as usize
+                            || items
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (offset, item))| item.ty != elem || *offset != i as u32 * stride)
+                        {
+                            return Err("incomplete Rust guard array".into());
+                        }
+                    }
                     // Constructors evaluate fields in source order.
                     // An earlier aggregate may be saved by snapshot_fields
                     // before a later initializer changes its storage.
                     for (_, field) in items {
-                        if self.names.destructors.contains_key(&field.ty) {
+                        if needs_drop(self.prog, &self.names, field.ty) {
                             let field = match &mut field.kind {
                                 EK::Assign(dst, rhs) if matches!(dst.kind, EK::Local(id) if &*self.locals[id as usize].name == "<field>") => {
                                     rhs
@@ -316,6 +332,11 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
+    fn cleanup(&mut self, place: Expr) -> Result<Stmt> {
+        let mut remaining = MAX_OWNERS;
+        self.drop_calls(place, &mut remaining, 0)
+    }
+
     /// Run the owner's destructor on the original storage first. It can
     /// change values seen by field destructors. Drop fields recursively
     /// in declaration order, independent of initializer order.
@@ -326,6 +347,22 @@ impl Parser<'_, '_> {
         *remaining -= 1;
         let (loc, ty) = (place.loc, place.ty);
         let mut calls = Vec::new();
+        if let Some((elem, count)) = memory::fixed(self.prog, ty) {
+            // An array owns each element in increasing index order,
+            // including when an element owns further fields.
+            let stride = self.prog.size_of(elem).ok_or("unknown Rust guard size")?;
+            if count == 0 || count as usize > *remaining {
+                return Err("Rust guard array cleanup expansion limit".into());
+            }
+            for i in 0..count {
+                let element = expr(loc, elem, EK::Member(Box::new(place.clone()), i * stride));
+                calls.push(self.drop_calls(element, remaining, depth + 1)?);
+            }
+            return Ok(Stmt {
+                loc,
+                kind: SK::Block(calls),
+            });
+        }
         if let Some(path) = &self.names.destructors[&ty] {
             let (id, ft) = self.functions.get(path).ok_or("missing Rust destructor")?.clone();
             let receiver = self.borrow(expr(loc, ty, EK::Load(Box::new(place.clone()))))?;
@@ -344,7 +381,7 @@ impl Parser<'_, '_> {
         let fields = self.prog.records[id as usize]
             .fields
             .iter()
-            .filter(|f| self.names.destructors.contains_key(&f.ty))
+            .filter(|f| needs_drop(self.prog, &self.names, f.ty))
             .map(|f| (f.ty, f.offset))
             .collect::<Vec<_>>();
         for (ty, offset) in fields {
@@ -366,7 +403,7 @@ impl Parser<'_, '_> {
             self.transfer_guard(value, owners, loop_start)?;
             let (save, read) = self.save("<temporary guard>", value.clone());
             let EK::Load(place) = read.kind else { unreachable!() };
-            return Ok(SK::Block(vec![statement(save), self.drop_calls(*place, &mut 128, 0)?]));
+            return Ok(SK::Block(vec![statement(save), self.cleanup(*place)?]));
         }
         let EK::Assign(dst, rhs) = &mut value.kind else {
             return Err("expected a Rust guard assignment".into());
@@ -393,7 +430,7 @@ impl Parser<'_, '_> {
             if owner.state != State::Live {
                 return Err("Rust guard field assignment requires a live owner".into());
             }
-            steps.push(self.drop_calls(*dst.clone(), &mut 128, 0)?);
+            steps.push(self.cleanup(*dst.clone())?);
             steps.push(store);
         } else {
             if index < loop_start && owner.state != State::Live {
@@ -413,7 +450,7 @@ impl Parser<'_, '_> {
         }
         // A pending expression can contain a return outside this statement
         // tree. Never let it bypass a guard.
-        if !self.control.pending.is_empty() && self.locals.iter().any(|v| self.names.destructors.contains_key(&v.ty)) {
+        if !self.control.pending.is_empty() && self.locals.iter().any(|v| needs_drop(self.prog, &self.names, v.ty)) {
             return Err("Rust destructors with embedded control flow".into());
         }
         self.drop_scope(tree, &mut vec![], 0)
@@ -431,16 +468,16 @@ impl Parser<'_, '_> {
             }
             SK::Init { var, items, .. } => {
                 let ty = self.locals[*var as usize].ty;
-                if self.names.destructors.contains_key(&ty) {
+                if needs_drop(self.prog, &self.names, ty) {
                     let [(0, value)] = items.as_mut_slice() else {
                         return Err("unsupported Rust guard initialization".into());
                     };
-                    if owners.len() >= 128 {
+                    if owners.len() >= MAX_OWNERS {
                         return Err("Rust destructor expansion limit".into());
                     }
                     self.transfer_guard(value, owners, loop_start)?;
                     let place = expr(loc, ty, EK::Local(*var));
-                    let drop = self.drop_calls(place, &mut 128, 0)?;
+                    let drop = self.cleanup(place)?;
                     let owner = Owner {
                         var: *var,
                         flag: self.locals.len() as u32,
@@ -508,7 +545,7 @@ impl Parser<'_, '_> {
                     stmt.kind = SK::Block(exit);
                 }
             }
-            SK::Expr(value) if self.names.destructors.contains_key(&value.ty) => {
+            SK::Expr(value) if needs_drop(self.prog, &self.names, value.ty) => {
                 stmt.kind = self.guard_statement(value, owners, loop_start)?;
             }
             SK::Expr(value) => {

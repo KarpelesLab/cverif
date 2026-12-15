@@ -1635,10 +1635,20 @@ requirements.
   applies to structs without their own destructor. A whole field of
   a live local can be replaced. A discarded constructor such as
   `let _ = Guard { value, ptr };` is dropped at the end of the statement.
-  Partial moves, misaligned owner fields, arrays and enum payloads of
-  guards, and passing owners by value across a function boundary are
-  unsupported. A cleanup can visit up to 128 owners across 32 levels
-  of nested fields.
+- Nonempty fixed arrays of guards or owning structs are destroyed in
+  increasing index order. Each element finishes its own cleanup before
+  the next one begins. Arrays can be local bindings or fields of
+  another owner. A whole array can move, be replaced, or be consumed by
+  `drop` or `core::mem::forget`. A constant index can select a live
+  element for a borrow, field access or replacement. For example,
+  `guards[1] = next;` drops the old element after evaluating `next`.
+  Initialize each element explicitly. A repetition such as `[guard; 1]`
+  works only for length one. Dynamic indices, slice views, partial
+  construction and partial moves of these arrays remain unsupported.
+- Misaligned owner fields, enum payloads of guards, partial moves and
+  passing owners by value across a function boundary remain unsupported.
+  A cleanup can visit up to 128 owners across 32 levels of nesting.
+  The array itself and each element count toward that limit.
 - General generic instantiation, arbitrary enum layouts and procedural
   macros remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes

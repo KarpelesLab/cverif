@@ -339,7 +339,10 @@ impl<'s> Tokens<'_, 's> {
                 array.scalar_type(names, module)?
             };
             if !prog.is_scalar(elem) && !wide::is_wide(prog, elem) {
-                return Err("expected scalar array elements".into());
+                if !names.types.is_struct(elem) || array.peek() != ";" {
+                    return Err("expected scalar or fixed-layout struct array elements".into());
+                }
+                names.types.require_layout(elem)?;
             }
             if borrow && array.t.is_empty() {
                 return Ok(memory::slice_type(prog, elem));
@@ -631,8 +634,11 @@ fn signature(
         return Err("returning a Rust slice through the C ABI".into());
     }
     for &ty in params.iter().chain([&ret]) {
-        if names.destructors.contains_key(&ty) {
+        if drops::needs_drop(prog, names, ty) {
             return Err("Rust Drop type passed by value".into());
+        }
+        if memory::fixed(prog, ty).is_some_and(|(elem, _)| names.types.is_struct(elem)) {
+            return Err("Rust array of structs passed by value".into());
         }
         if c_abi
             && (types::is_tuple(prog, ty)
