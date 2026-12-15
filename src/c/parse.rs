@@ -13,6 +13,8 @@ enum Sym {
     Typedef(TypeId),
     Local(u32),
     Global(u32),
+    /// File-scope register variable, scoped to this translation unit.
+    Register(Option<u8>, TypeId),
     Func(u32),
     /// An enumeration constant and its type: `int`, or the fixed underlying type of its
     /// enumeration (`enum : T { ... }`, C23 and a GNU extension).
@@ -43,6 +45,7 @@ struct NestedFn {
 struct Spec {
     typedef: bool,
     is_static: bool,
+    is_register: bool,
     is_extern: bool,
     is_inline: bool,
     is_const: bool,
@@ -164,6 +167,8 @@ pub struct Parser<'a> {
     asm_label: Option<String>,
     /// Local register variables of the current function: local -> register.
     local_regs: HashMap<u32, u8>,
+    /// A file-scope register name occurred in this function.
+    uses_entry_reg: bool,
     /// The body being parsed is that of a `naked` function: its assembly is not executed but
     /// compared with the binary as text, so it need not have a meaning of its own.
     in_naked: bool,
@@ -717,6 +722,7 @@ pub(crate) fn parse_unit_decls(
         no_ssp_seen: false,
         asm_label: None,
         local_regs: HashMap::new(),
+        uses_entry_reg: false,
         in_naked: false,
         aligned: 0,
         unmodelled_typedefs: HashMap::new(),
@@ -1314,7 +1320,8 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "_Atomic" => spec.is_atomic = true,
-                "restrict" | "register" | "auto" | "_Thread_local" => {}
+                "register" => spec.is_register = true,
+                "restrict" | "auto" | "_Thread_local" => {}
                 "void" => other = Some("void"),
                 "_Bool" => other = Some("_Bool"),
                 "float" => other = Some("float"),
@@ -2485,6 +2492,26 @@ impl<'a> Parser<'a> {
                         format!("the attribute alias of the object '{name}' is not modelled"),
                     );
                 }
+                if spec.is_register {
+                    // GNU register variables have no address, storage or
+                    // external linkage. Keep ordinary asm labels on globals
+                    // (including a real linker symbol called r8) separate.
+                    let reg = label
+                        .as_deref()
+                        .and_then(|s| crate::thumb::assembler::reg_of(&s.to_ascii_lowercase()))
+                        .filter(|r| {
+                            (4..=11).contains(r)
+                                && matches!(self.prog.ty(d.ty), Type::Int { size: 4, .. })
+                                && !self.prog.object_is_volatile(d.ty)
+                                && !spec.is_atomic
+                                && self.secret_seen == 0
+                        });
+                    self.declare(name, Sym::Register(reg, d.ty));
+                    if self.eat(",") {
+                        continue;
+                    }
+                    return self.expect(";");
+                }
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
                 if self.secret_seen & MARK_SECRET != 0 {
                     self.prog.secret_globals.insert(label.clone().unwrap_or(name.clone()));
@@ -3300,6 +3327,7 @@ impl<'a> Parser<'a> {
         self.vla_live.clear();
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
         self.local_regs.clear();
+        self.uses_entry_reg = false;
         self.nested.clear();
         self.cur_ret = ft.ret;
         self.cur_fn = id;
@@ -3337,6 +3365,23 @@ impl<'a> Parser<'a> {
             body
         };
         let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
+        self.prog.register_inputs.remove(&id);
+        if self.uses_entry_reg {
+            // Inspect the lowered body. A name in sizeof or a discarded
+            // branch need not turn into an implicit register input.
+            fn uses(e: &Expr, test: fn(&EK) -> bool) -> bool {
+                test(&e.kind) || e.children().into_iter().any(|child| uses(child, test))
+            }
+            if cfg.exprs().any(|e| uses(e, |k| matches!(k, EK::EntryReg(_)))) {
+                self.prog.register_inputs.insert(id);
+                if cfg
+                    .exprs()
+                    .any(|e| uses(e, |k| matches!(k, EK::Call(..) | EK::Asm(_) | EK::AsmBlock(_))))
+                {
+                    return err(loc, "file-scope register variable with calls or inline assembly");
+                }
+            }
+        }
         self.prog.funcs[id as usize].body = Some(cfg);
         // (The unit being parsed is the next one `units` will list.)
         let unit = self.prog.units.len() as u16;
@@ -6070,6 +6115,17 @@ impl<'a> Parser<'a> {
                             loc,
                         }
                     }
+                    Sym::Register(reg, ty) => {
+                        let Some(r) = reg else {
+                            return err(loc, "expected a 32-bit integer in a callee-saved file-scope register");
+                        };
+                        self.uses_entry_reg = true;
+                        Expr {
+                            kind: EK::EntryReg(r),
+                            ty,
+                            loc,
+                        }
+                    }
                     Sym::Global(i) => Expr {
                         kind: EK::Global(i),
                         ty: (self.gdecl_ty.get(&i).copied()).unwrap_or(self.prog.globals[i as usize].ty),
@@ -6671,6 +6727,7 @@ fn remap_locals(e: &mut Expr, map: &HashMap<u32, u32>) {
         }
         EK::Const(_)
         | EK::FConst(_)
+        | EK::EntryReg(_)
         | EK::LabelAddr(_)
         | EK::Str(_)
         | EK::Global(_)

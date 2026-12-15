@@ -438,6 +438,7 @@ impl Scan<'_> {
             EK::Func(f) => self.taken[*f as usize] = true,
             EK::Const(_)
             | EK::FConst(_)
+            | EK::EntryReg(_)
             | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)

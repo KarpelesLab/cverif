@@ -158,6 +158,19 @@ missing (see [usage.md](usage.md#not-sure-what-only-the-compiler-knows)). The fe
 `__atomic_signal_fence`) and `__builtin_bswap16/32/64`, `clz`, `ctz`, `popcount`, `parity`,
 `ffs` are modelled.
 
+### GNU file-scope register variables
+
+A function can read a 32-bit integer declared at file scope with
+`register unsigned offset __asm__("r8");`. The source and the machine
+use the same entry value of the named register, which must be one of
+`r4` through `r11`. The verifier still checks preservation at return.
+An ordinary declaration with an assembler label and no `register`
+continues to name a linker symbol.
+
+This check covers leaf functions without inline assembly. Register
+writes, volatile or atomic declarations, taking the variable's address
+and calls to functions with these implicit inputs remain unsupported.
+
 ## Meaning of an `asm` statement
 
 cverif contains a small Thumb assembler. The template, with

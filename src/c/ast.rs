@@ -360,6 +360,8 @@ pub struct Expr {
 #[non_exhaustive]
 pub enum EK {
     Const(u64),
+    /// A file-scope GNU register variable, read at function entry.
+    EntryReg(u8),
     /// `&&label` in the initializer of a static object of the function the label is in.
     LabelAddr(Rc<str>),
     FConst(f64),
@@ -473,6 +475,7 @@ impl Expr {
         match &self.kind {
             EK::Const(_)
             | EK::FConst(_)
+            | EK::EntryReg(_)
             | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)
@@ -809,6 +812,8 @@ pub struct Program {
     pub records: Vec<Record>,
     pub globals: Vec<Global>,
     pub funcs: Vec<Func>,
+    /// Leaf functions with implicit register inputs outside the ordinary ABI.
+    pub(crate) register_inputs: std::collections::HashSet<u32>,
     pub strings: Vec<Rc<[u8]>>,
     pub files: Vec<String>,
     /// Some declaration carries `__attribute__((may_alias))`: accesses are not told apart by

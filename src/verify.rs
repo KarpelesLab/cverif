@@ -2078,7 +2078,8 @@ fn witness(ctx: &Ctx, env: &Env) -> String {
         .map(|(id, v)| (ctx.tm.sym_name(*id).to_string(), *v))
         .filter(|(n, _)| {
             let b = n.as_bytes();
-            (b.len() == 2 && b[0] == b'r' && b[1] <= b'3')
+            // A GNU file-scope register variable can make any of r4-r11 an input too.
+            (b.first() == Some(&b'r') && n[1..].parse::<u8>().is_ok_and(|i| i < 12))
                 || (b.first() == Some(&b's') && n[1..].parse::<u8>().is_ok_and(|i| i < 16))
                 || n.starts_with("stk")
                 || n.starts_with("copy_arg")
@@ -2403,6 +2404,21 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                 return Err(Stop::Unsupported(format!(
                     "{what}: the binary uses the address {bv:#x} of `{g}`, which the image has at several addresses, where the source's `{g}` is {cv:#x}"
                 )));
+            }
+            // A sparse counterexample can leave one side of a register
+            // comparison at its default. Show the actual entry values used
+            // to evaluate both sides, including implicit register inputs.
+            for (&t, &v) in &memo {
+                if let crate::term::Node::Sym(id) = *ctx.tm.node(t)
+                    && ctx
+                        .tm
+                        .sym_name(id)
+                        .strip_prefix('r')
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .is_some_and(|i| i < 12)
+                {
+                    env.syms.entry(id).or_insert(v);
+                }
             }
             Err(Stop::Mismatch(
                 format!(
@@ -6872,6 +6888,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    if p.register_inputs.contains(&job.fid) {
+        cx.register_inputs = Some(std::array::from_fn(|i| job.regs[i + 4]));
+    }
     cx.search_split = job.ct.is_none();
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();

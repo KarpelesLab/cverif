@@ -305,6 +305,7 @@ fn walk_expr(e: &Expr, sig: &mut SrcSig) {
             sig.callees.insert(*f);
         }
         EK::FConst(_)
+        | EK::EntryReg(_)
         | EK::LabelAddr(_)
         | EK::Local(_)
         | EK::Prev

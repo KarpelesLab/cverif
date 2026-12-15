@@ -705,3 +705,59 @@ fn cmsis_core_needs_the_toolchain_headers() {
         assert!(skipped[0].1.contains(hint), "{skipped:?}");
     }
 }
+
+#[test]
+fn file_scope_register_inputs_are_not_linker_symbols() {
+    let check = |src: &str, image: &Image| {
+        let p = cverif::c::parse_text("index.c", src, &cverif::c::Options::for_image(image)).unwrap();
+        let r = verify(&p, image, &Options::default());
+        r.funcs.into_iter().find(|f| f.name == "index_of").unwrap().status
+    };
+    let source = r#"
+        register unsigned offset __asm__("r8");
+        unsigned index_of(unsigned n) { return n + offset; }
+    "#;
+    let raw = Image::from_raw(&[0x40, 0x44, 0x70, 0x47], 0x1000, "1000 4 T index_of\n").unwrap();
+    let check_reg = |image: &Image| {
+        assert_eq!(check(source, image), Status::Proved);
+        for other in ["r4", "r9", "r11"] {
+            let status = check(&source.replace("r8", other), image);
+            assert!(
+                matches!(&status, Status::Mismatch(why) if why.contains("r8=") && why.contains(&format!("{other}="))),
+                "{other}: {status:?}"
+            );
+        }
+    };
+    check_reg(&raw);
+    for unsupported in [
+        source.replace("register ", "extern "),
+        source.replace("r8", "r0"),
+        source.replace("r8", "r12"),
+        source.replace("r8", "sp"),
+        source.replace("unsigned offset", "unsigned short offset"),
+        source.replace("unsigned offset", "volatile unsigned offset"),
+        source.replace("return n", "offset = n; return n"),
+        source.replace("return n", "offset++; return n"),
+        source.replace("return n", "extern void other(void); other(); return n"),
+        source.replace("return n", "__asm__ volatile(\"nop\"); return n"),
+        source
+            .replace(
+                "unsigned index_of",
+                "unsigned helper(void) { return offset; } unsigned index_of",
+            )
+            .replace("n + offset", "n + helper()"),
+    ] {
+        let status = check(&unsupported, &raw);
+        assert!(matches!(status, Status::Unsupported(_)), "{unsupported}: {status:?}");
+    }
+    if have(GCC) {
+        let src = tmp("file_scope_register.c");
+        std::fs::write(&src, source).unwrap();
+        for cpu in ["cortex-m0", "cortex-m3"] {
+            for level in ["-Os", "-O0"] {
+                let obj = compile(GCC, &src, cpu, level, &[]);
+                check_reg(&Image::from_elf(&minilib::read(&obj)).unwrap());
+            }
+        }
+    }
+}

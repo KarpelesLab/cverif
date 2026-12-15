@@ -468,6 +468,7 @@ impl Lower<'_> {
         let kind = match &e.kind {
             EK::Const(_)
             | EK::FConst(_)
+            | EK::EntryReg(_)
             | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)

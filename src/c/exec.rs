@@ -1702,6 +1702,7 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 }
                 EK::Const(_)
                 | EK::FConst(_)
+                | EK::EntryReg(_)
                 | EK::LabelAddr(_)
                 | EK::Str(_)
                 | EK::Func(_)
@@ -1864,6 +1865,7 @@ fn subexprs(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
         EK::Const(_)
         | EK::FConst(_)
+        | EK::EntryReg(_)
         | EK::LabelAddr(_)
         | EK::Str(_)
         | EK::Local(_)
@@ -2147,6 +2149,7 @@ fn globals_used(prog: &Program, writes: bool) -> HashSet<u32> {
             EK::Load(l) => lv(l, out, w),
             EK::Const(_)
             | EK::FConst(_)
+            | EK::EntryReg(_)
             | EK::LabelAddr(_)
             | EK::Str(_)
             | EK::Local(_)
@@ -4413,6 +4416,8 @@ fn division_kind(w: u8, signed: bool) -> u8 {
 #[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
+    /// Values of r4-r11 at the entry of the function under verification.
+    pub(crate) register_inputs: Option<[T; 8]>,
     pub mem: Mem,
     pub events: Vec<Event>,
     /// The final event on this path is a failed Rust runtime check.
@@ -5368,6 +5373,7 @@ impl<'a> CExec<'a> {
     pub fn new(env: &'a CEnv<'a>) -> CExec<'a> {
         CExec {
             env,
+            register_inputs: None,
             mem: Mem::default(),
             events: Vec::new(),
             rust_panicked: false,
@@ -7656,6 +7662,15 @@ impl<'a> CExec<'a> {
         let w = p.bits(e.ty);
         match &e.kind {
             EK::Const(v) => Ok(ctx.tm.konst(w, *v)),
+            EK::EntryReg(r) => {
+                if let Some(inputs) = &self.register_inputs
+                    && self.frames.len() == 1
+                {
+                    Ok(inputs[usize::from(*r - 4)])
+                } else {
+                    self.unsupported("file-scope register outside the entry function", e)
+                }
+            }
             EK::FConst(f) => Ok(ctx.tm.konst(
                 w,
                 if w == 32 {
@@ -9044,6 +9059,9 @@ impl<'a> CExec<'a> {
         let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
+        if p.register_inputs.contains(&fid) {
+            return self.unsupported("call with implicit file-scope register inputs", e);
+        }
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
                 || a.track_caller
