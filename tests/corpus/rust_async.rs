@@ -245,3 +245,23 @@ pub fn poll_pair(x: u32, cx: &mut Context<'_>) -> u32 {
         Poll::Pending => 9,
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn nested_result(x: u32, cx: &mut Context<'_>) -> u32 {
+    match pin!(result(x)).poll(cx) {
+        Poll::Ready(Ok(y)) if y == 0 => 2,
+        Poll::Ready(Err(e)) => e.reverse_bits(),
+        Poll::Ready(Ok(y)) => y,
+        Poll::Pending => 8,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn nested_option(x: u32) -> u32 {
+    let p: Poll<Option<u32>> = if x == 3 {
+        Poll::Pending
+    } else {
+        Poll::Ready(x.checked_add(4))
+    };
+    if let Poll::Ready(Some(v)) = p { v } else { 0 }
+}

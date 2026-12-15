@@ -327,6 +327,7 @@ impl<'a> Parser<'_, 'a> {
 enum Pattern<'a> {
     Some(&'a str, bool),
     Ready(&'a str, bool),
+    Nested(Box<Pattern<'a>>),
     Pending,
     Ok(&'a str),
     Err(&'a str),
@@ -337,7 +338,7 @@ enum Pattern<'a> {
 impl Pattern<'_> {
     fn test(&self, flag: Expr) -> Expr {
         match self {
-            Self::Some(..) | Self::Ready(..) | Self::Err(..) => flag,
+            Self::Some(..) | Self::Ready(..) | Self::Nested(_) | Self::Err(..) => flag,
             Self::None | Self::Pending | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
             Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
         }
@@ -358,6 +359,15 @@ impl<'a> Parser<'_, 'a> {
         match name {
             "Some" | "Ok" | "Err" | "Ready" => {
                 let mut inner = c.group("(")?;
+                if poll.is_some()
+                    && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
+                    && self.unshadowed_prelude(inner.peek())
+                {
+                    let nested = self.option_pattern(&mut inner)?;
+                    inner.eat(",");
+                    inner.done()?;
+                    return Ok(Pattern::Nested(Box::new(nested)));
+                }
                 let copy = inner.eat("&");
                 inner.eat("mut");
                 let binding = if inner.eat("..") {
@@ -453,6 +463,32 @@ impl<'a> Parser<'_, 'a> {
         Ok((save, None))
     }
 
+    // Keep the inner tag and its binding inside the Ready branch.
+    // This also makes a guard run only when both patterns matched.
+    fn bind_tagged(
+        &mut self,
+        ty: TypeId,
+        pat: &Pattern<'a>,
+        save: Expr,
+        value: Expr,
+        flag: &Expr,
+    ) -> Result<(Expr, Option<u32>, Expr)> {
+        if let Pattern::Nested(inner) = pat {
+            if !self.futures.polls.contains_key(&ty) {
+                return Err("expected Rust Poll for a nested Ready pattern".into());
+            }
+            let ty = value.ty;
+            let (init, payload, present) = self.unpack(value)?;
+            let (init, binding) = self.bind_option(ty, inner, init, payload, &present)?;
+            let skip = expr(flag.loc, VOID, EK::Const(0));
+            let guarded = self.branch(flag.loc, flag.clone(), expr::cast(init, VOID), skip)?;
+            let cond = self.binary("&&", flag.clone(), inner.test(present))?;
+            return Ok((then(save, guarded), binding, cond));
+        }
+        let (save, binding) = self.bind_option(ty, pat, save, value, flag)?;
+        Ok((save, binding, pat.test(flag.clone())))
+    }
+
     /// Read the condition after `if` or `while`. A let pattern can
     /// introduce a binding for the successful branch.
     pub(super) fn condition(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<(Expr, Vec<u32>)> {
@@ -470,8 +506,8 @@ impl<'a> Parser<'_, 'a> {
         let x = self.parse_expr(c, 1, depth)?;
         let ty = x.ty;
         let (save, value, flag) = self.unpack(x)?;
-        let (save, binding) = self.bind_option(ty, &pat, save, value, &flag)?;
-        Ok((then(save, pat.test(flag)), binding.into_iter().collect()))
+        let (save, binding, test) = self.bind_tagged(ty, &pat, save, value, &flag)?;
+        Ok((then(save, test), binding.into_iter().collect()))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {
@@ -479,6 +515,7 @@ impl<'a> Parser<'_, 'a> {
         let ty = test.ty;
         let (mut save, value, flag) = self.unpack(test)?;
         let (mut some, mut none) = (false, false);
+        let (mut inner_some, mut inner_none) = (false, false);
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
@@ -487,14 +524,17 @@ impl<'a> Parser<'_, 'a> {
             arms.skip_lints()?;
             arms.eat("|");
             let pat = self.option_pattern(&mut arms)?;
-            let binding;
-            (save, binding) = self.bind_option(ty, &pat, save, value.clone(), &flag)?;
+            let (binding, mut cond);
+            (save, binding, cond) = self.bind_tagged(ty, &pat, save, value.clone(), &flag)?;
             let start = self.scope.len();
             self.scope.extend(binding);
-            let mut cond = pat.test(flag.clone());
             if arms.eat("if") {
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
                 cond = self.binary("&&", cond, guard)?;
+            } else if let Pattern::Nested(inner) = pat {
+                inner_some |= matches!(*inner, Pattern::Some(..) | Pattern::Err(..));
+                inner_none |= matches!(*inner, Pattern::None | Pattern::Ok(..));
+                some |= inner_some && inner_none;
             } else {
                 some |= matches!(
                     pat,

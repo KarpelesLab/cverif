@@ -36,10 +36,31 @@ impl<'a> Parser<'_, 'a> {
         Ok(ty)
     }
 
+    fn output_argument(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
+        c.expect("<")?;
+        let (tokens, joint) = bounds::type_tokens(c, true)?;
+        let mut split;
+        let mut inner = if joint {
+            split = tokens.t.to_vec();
+            split.last_mut().unwrap().text = ">";
+            Cursor::new(&split, tokens.file)
+        } else {
+            c.eat(",");
+            c.expect(">")?;
+            tokens
+        };
+        let ty = if inner.peek() == "(" && inner.t.get(1).is_some_and(|t| t.text == ")") {
+            inner.group("(")?.done()?;
+            VOID
+        } else {
+            tagged::signature_type(&mut inner, self.prog, &self.names, self.module, false)?
+        };
+        inner.done()?;
+        Ok(ty)
+    }
+
     pub(super) fn poll_annotation(&mut self, c: &mut Cursor<'a>) -> Result<TypeId> {
-        let inner = c
-            .type_argument(self.prog, &self.names, self.module, false)?
-            .ok_or("expected Rust Poll payload type")?;
+        let inner = self.output_argument(c)?;
         self.poll_type(inner)
     }
 
@@ -93,7 +114,7 @@ impl<'a> Parser<'_, 'a> {
         let x = self.parse_expr(&mut args, 1, depth + 1)?;
         args.eat(",");
         args.done()?;
-        if infer::untyped(x.ty) {
+        if infer::untyped(x.ty) || infer::tagged(x.ty) {
             return Ok(expr(loc, INFER_POLL, EK::Cast(Box::new(x))));
         }
         self.poll_value(loc, x.ty, Some(x))
@@ -574,7 +595,7 @@ impl<'a> Parser<'_, 'a> {
         };
         self.core_paths = true;
         let ty = if scan.eat("::") {
-            scan.type_argument(self.prog, &self.names, self.module, false)?
+            Some(self.output_argument(&mut scan)?)
         } else {
             None
         };

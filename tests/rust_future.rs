@@ -44,7 +44,7 @@ fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
     let changed = source.replace("a ^ b", "a ^ b ^ 1");
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 14, |image| {
+    rust_source::check_fixture_with("rust_async", 16, |image| {
         let report = verify(&mutant, image, &Default::default());
         let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
         assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
@@ -161,5 +161,23 @@ fn mapping_skips_the_inactive_poll_arm() {
     assert!(matches!(
         check(&source.replace("x = v;", "x = v ^ 7;")),
         Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn nested_result_checks_each_variant() {
+    let source = "use core::task::Poll;
+        #[no_mangle] pub fn f(x:u32)->u32 {
+            let p: Poll<Result<u32,u32>> = if x==2 { Poll::Pending }
+                else if x==4 { Poll::Ready(Err(4)) } else { Poll::Ready(Ok(x)) };
+            match p { Poll::Ready(Ok(v))=>v, Poll::Ready(Err(e))=>e, Poll::Pending=>2 }
+        }";
+    assert_eq!(check(source), Status::Proved);
+    for (from, to) in [("=>v,", "=>v^1,"), ("=>e,", "=>e^1,"), ("=>2 ", "=>3 ")] {
+        assert!(matches!(check(&source.replace(from, to)), Status::Mismatch(_)));
+    }
+    assert!(matches!(
+        check(&source.replace("Poll::Ready(Err(e))=>e,", "")),
+        Status::Unsupported(_)
     ));
 }
