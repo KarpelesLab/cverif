@@ -210,6 +210,25 @@ impl<'a> Templates<'a> {
     }
 }
 
+enum ScalarMethod {
+    Comparison(&'static str),
+    Ordering,
+    OptionOrdering,
+}
+
+fn scalar_method(name: &str) -> Option<ScalarMethod> {
+    Some(match name {
+        "cmp" | "min" | "max" | "clamp" => ScalarMethod::Comparison(derive::ORD),
+        "partial_cmp" | "lt" | "le" | "gt" | "ge" => ScalarMethod::Comparison(derive::PARTIAL_ORD),
+        "eq" | "ne" => ScalarMethod::Comparison(derive::PARTIAL_EQ),
+        "is_lt" | "is_le" | "is_eq" | "is_ne" | "is_gt" | "is_ge" | "reverse" | "then" | "then_with" => {
+            ScalarMethod::Ordering
+        }
+        "is_some" | "is_none" | "unwrap_or" => ScalarMethod::OptionOrdering,
+        _ => return None,
+    })
+}
+
 impl Template<'_> {
     pub fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
         let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
@@ -223,17 +242,20 @@ impl Template<'_> {
         // by a local trait, method_path checks the receiver's bounds
         // and check_builtin_method rejects any primitive fallback.
         let has_record = args.iter().any(|arg| root.types.is_struct(arg.ty));
-        let has_calls = self.body.t.windows(3).any(|t| {
-            t[0].text == "."
+        let mut methods = self.body.t.windows(3).filter_map(|t| {
+            (t[0].text == "."
                 && t[2].text == "("
                 && !matches!(t[1].text, "len" | "is_empty")
-                && !(has_record && root.builtin_shadows.contains(t[1].text))
+                && !(has_record && root.builtin_shadows.contains(t[1].text)))
+            .then_some(t[1].text)
         });
+        let has_calls = methods.clone().next().is_some();
+        let scalar_calls = has_calls && methods.all(|name| scalar_method(name).is_some());
         for (param, arg) in self.params.iter().zip(args) {
             if param.constant.is_some() {
                 continue;
             }
-            if root.types.is_struct(arg.ty) {
+            if root.types.is_struct(arg.ty) || scalar_calls {
                 let traits = bounds::interfaces(self.original, &names, &self.module, param.name, arg.ty)?;
                 names.associated.bounds.insert(param.name.into(), traits);
             } else if has_calls {
@@ -703,6 +725,38 @@ impl<'a> Calls<'_, 'a> {
 }
 
 impl Parser<'_, '_> {
+    // A concrete type may implement more traits than its parameter
+    // declares. Require the bound on the actual receiver, even when
+    // two parameters specialize to the same primitive.
+    pub(super) fn check_generic_comparison(&self, value: &Expr, name: &str) -> Result<()> {
+        if matches!(name, "len" | "is_empty")
+            || !self
+                .names
+                .associated
+                .bounds
+                .keys()
+                .any(|p| self.names.primitive_params.contains(&modules::join(self.module, p)))
+        {
+            return Ok(());
+        }
+        let allowed = match scalar_method(name) {
+            Some(ScalarMethod::Comparison(required)) => self.generic_receiver(value).is_some_and(|param| {
+                self.names.associated.bounds[param]
+                    .iter()
+                    .any(|bound| bound == required)
+            }),
+            Some(ScalarMethod::Ordering) => value.ty == self.names.types.ordering,
+            Some(ScalarMethod::OptionOrdering) => {
+                option::payload(self.prog, value.ty) == Some(self.names.types.ordering)
+            }
+            None => false,
+        };
+        if !allowed {
+            return Err(format!("unresolved Rust scalar method '{name}'"));
+        }
+        Ok(())
+    }
+
     pub(super) fn generic_receiver(&self, value: &Expr) -> Option<&str> {
         let calls = self.generics.as_ref()?;
         let (EK::Load(place) | EK::Addr(place)) = &value.kind else {

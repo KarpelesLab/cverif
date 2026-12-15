@@ -6,10 +6,12 @@
 use super::{block_expr::sequence, expr::expr, *};
 
 pub(super) const PARTIAL_EQ: &str = "core::cmp::PartialEq";
+pub(super) const EQ: &str = "core::cmp::Eq";
+pub(super) const PARTIAL_ORD: &str = "core::cmp::PartialOrd";
+pub(super) const ORD: &str = "core::cmp::Ord";
 pub(super) const CLONE: &str = "core::clone::Clone";
 pub(super) const DEFAULT: &str = "core::default::Default";
-const EQ: &str = "core::cmp::Eq";
-const COPY: &str = "core::marker::Copy";
+pub(super) const COPY: &str = "core::marker::Copy";
 
 pub(super) fn standard(path: &str) -> bool {
     matches!(path, PARTIAL_EQ | EQ | CLONE | COPY | DEFAULT)
@@ -19,6 +21,8 @@ fn canonical(item: &str) -> Option<&'static str> {
     Some(match item {
         "cmp::PartialEq" => PARTIAL_EQ,
         "cmp::Eq" => EQ,
+        "cmp::PartialOrd" => PARTIAL_ORD,
+        "cmp::Ord" => ORD,
         "clone::Clone" => CLONE,
         "marker::Copy" => COPY,
         "default::Default" => DEFAULT,
@@ -65,6 +69,8 @@ impl Names {
         Some(match first {
             "PartialEq" => PARTIAL_EQ,
             "Eq" => EQ,
+            "PartialOrd" => PARTIAL_ORD,
+            "Ord" => ORD,
             "Clone" => CLONE,
             "Copy" => COPY,
             "Default" => DEFAULT,
@@ -170,8 +176,7 @@ pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>>
             let path = names.resolve(&d.module, spelling)?;
             if !names.standard_item(&path).is_some_and(|item| {
                 item.rsplit("::").next() == Some(name)
-                    && (canonical(item).is_some()
-                        || matches!(item, "hash::Hash" | "fmt::Debug" | "cmp::Ord" | "cmp::PartialOrd"))
+                    && (canonical(item).is_some() || matches!(item, "hash::Hash" | "fmt::Debug"))
             }) {
                 return Err(format!("unresolved Rust derive import '{spelling}'"));
             }

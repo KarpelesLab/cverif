@@ -703,6 +703,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   have distinct Rust v0 symbols. Pass an explicit type argument when
   pointer or slice mutability is unavailable from the caller's signature.
   The usual layout and calling convention restrictions still apply.
+- Generic free functions can call `cmp`, `min`, `max` and `clamp` on an
+  integer, `bool` or `char` parameter with a standard `Ord` bound.
+  A `PartialOrd` bound also works for floating-point comparisons such as
+  `fn ordered<T: PartialOrd>(x: T, y: T) -> bool { x.partial_cmp(&y).is_some() }`.
+  Bounds can appear inline or in a `where` clause. A direct parameter,
+  local copy or borrow keeps its own bounds even when two parameters
+  specialize to the same type. Unknown traits and predicates on references
+  or associated types can prevent method lookup.
 - A generic function can borrow a concrete record through a local trait
   bound, such as `fn read<T: Input>(x: &T) -> T::Word { x.read() }`.
   Direct parameter calls, associated items and qualified calls use the

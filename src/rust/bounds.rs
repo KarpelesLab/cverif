@@ -42,6 +42,38 @@ pub(super) fn type_tokens<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<(Cursor
     Ok((Cursor::new(&start[..start.len() - c.t.len()], c.file), joint))
 }
 
+// A scalar specialization can use standard comparison traits. An
+// unknown bound may provide a method at an earlier auto-borrow step,
+// even when the same parameter also has a genuine Ord bound.
+fn scalar_bound(
+    c: &mut Cursor<'_>,
+    names: &Names,
+    module: &str,
+    parameter: &str,
+    owner: TypeId,
+) -> Result<&'static [&'static str]> {
+    use derive::{CLONE, COPY, DEFAULT, EQ, ORD, PARTIAL_EQ, PARTIAL_ORD};
+    let first = c.peek();
+    let path = methods::qualified(c, names, module)?;
+    let interface = names
+        .derive_trait(module, first, &path)
+        .ok_or_else(|| format!("unknown Rust scalar trait '{path}'"))?;
+    if c.peek() == "<" && (!matches!(interface, PARTIAL_ORD | PARTIAL_EQ) || impls::arguments(c, false)? != [parameter])
+    {
+        return Err(format!("unsupported Rust scalar trait arguments for '{path}'"));
+    }
+    match interface {
+        ORD if !expr::float(owner) => Ok(&[ORD, EQ, PARTIAL_ORD, PARTIAL_EQ]),
+        EQ if !expr::float(owner) => Ok(&[EQ, PARTIAL_EQ]),
+        PARTIAL_ORD => Ok(&[PARTIAL_ORD, PARTIAL_EQ]),
+        PARTIAL_EQ => Ok(&[PARTIAL_EQ]),
+        COPY => Ok(&[COPY, CLONE]),
+        CLONE => Ok(&[CLONE]),
+        DEFAULT => Ok(&[DEFAULT]),
+        _ => Err(format!("unsupported Rust scalar trait '{path}'")),
+    }
+}
+
 pub(super) fn interfaces(
     signature: Cursor<'_>,
     names: &Names,
@@ -65,6 +97,15 @@ pub(super) fn interfaces(
     }
     let mut head = Cursor::new(&tokens, signature.file);
     let mut traits = Vec::new();
+    let scalar = !names.types.is_struct(owner);
+    if scalar
+        && !(expr::integer(owner)
+            || expr::float(owner)
+            || matches!(owner, BOOL | RUST_CHAR)
+            || names.types.is_wide(owner))
+    {
+        return Err("unsupported Rust scalar trait owner".into());
+    }
     let mut bound = |c: &mut Cursor<'_>| -> Result<()> {
         if !c.eat(":") {
             return Ok(());
@@ -72,6 +113,12 @@ pub(super) fn interfaces(
         loop {
             if c.peek().starts_with('\'') {
                 c.next()?;
+            } else if scalar {
+                for &interface in scalar_bound(c, names, module, parameter, owner)? {
+                    if !traits.iter().any(|s| s == interface) {
+                        traits.push(interface.to_owned());
+                    }
+                }
             } else {
                 let mut path = methods::trait_name(c, names, module)?;
                 let arguments = c.peek() == "<";
@@ -138,6 +185,15 @@ pub(super) fn interfaces(
     if let Some(i) = head.t.iter().position(|t| t.text == "where") {
         head.t = &head.t[i + 1..];
         while !head.t.is_empty() {
+            // A predicate on &T or a projection could also affect method
+            // lookup. Only skip bounds checked on another parameter.
+            if scalar
+                && !head.peek().starts_with('\'')
+                && !(head.t.get(1).is_some_and(|t| t.text == ":")
+                    && names.primitive_params.contains(&modules::join(module, head.peek())))
+            {
+                return Err("unsupported Rust scalar where predicate".into());
+            }
             if head.eat(parameter) {
                 bound(&mut head)?;
             } else {

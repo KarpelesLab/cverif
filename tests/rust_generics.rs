@@ -847,6 +847,100 @@ fn mutable_impl_trait_parameter_uses_the_declared_receiver() {
 mod rust_source;
 
 #[test]
+fn rustc_generic_order() {
+    rust_source::check_fixture_with("rust_generic_order", 7, |image| {
+        let source = include_str!("corpus/rust_generic_order.rs");
+        let run = |name: &str, from: &str, to: &str| {
+            assert!(source.contains(from));
+            let p = cverif::rust::parse_text("generic_order.rs", &source.replace(from, to)).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push(name.into());
+            verify(&p, image, &opts).funcs.remove(0).status
+        };
+        for (name, from, to) in [
+            ("generic", "x.cmp(&y)", "y.cmp(&x)"),
+            ("has", "is_some()", "is_none()"),
+            ("borrowed", "is_lt()", "is_le()"),
+            ("inherited", "is_gt()", "is_ge()"),
+            ("smaller", "z.min(y)", "z.max(y)"),
+            ("bounded", "-90i16", "-91i16"),
+            ("tiebreak", "c.cmp(&d)", "d.cmp(&c)"),
+        ] {
+            let status = run(name, from, to);
+            assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
+        }
+        for (name, from, to) in [
+            ("generic", "go<T: Ord>", "go<T: PartialOrd>"),
+            ("has", "part<T: PartialOrd>", "part<T: PartialEq>"),
+            ("borrowed", "T: Total + 'a", "T: Copy + 'a"),
+            ("inherited", "later<T: core::cmp::Ord>", "later<T: foreign::Ord>"),
+            ("smaller", "Copy + Ord", "Copy + Ord + Other"),
+            ("bounded", "limit<T: Ord>", "limit<T: PartialOrd>"),
+            ("tiebreak", "U: Ord", "U: PartialOrd"),
+            ("tiebreak", "c.cmp(&d)", "a.cmp(&b)"),
+        ] {
+            let status = run(name, from, to);
+            assert!(matches!(status, Status::Unsupported(_)), "{name} {status:?}");
+        }
+    });
+}
+
+#[test]
+fn scalar_comparisons_require_the_receivers_own_standard_bound() {
+    let src = r#"
+        fn pick<T: PartialOrd, U: Ord>(x: T, y: T, z: U) -> bool {
+            let a = x;
+            a.partial_cmp(&y).is_some()
+        }
+        #[no_mangle] pub fn f(x: u32, y: u32) -> bool { pick(x, y, y) }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for bound in [
+        "Ord",
+        "PartialOrd<T>",
+        "std::cmp::PartialOrd",
+        "Copy + Clone + Eq + Ord",
+    ] {
+        assert_eq!(check(&src.replace("PartialOrd", bound), code), Status::Proved);
+    }
+    for bound in [
+        "Eq",
+        "PartialOrd<U>",
+        "foreign::PartialOrd",
+        "Ord + foreign::Other",
+        "PartialOrd + Other",
+    ] {
+        let bad = src.replace("PartialOrd", bound);
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+    for bad in [
+        src.replace("T: PartialOrd", "T"),
+        src.replacen("bool {", "bool where T: Other {", 1),
+        src.replacen("bool {", "bool where for<'a> &'a T: Other {", 1),
+        src.replace("let a = x;", "let a = if true { x } else { y };"),
+        src.replace("let a = x;", "let a = x.swap_bytes();"),
+        format!("trait PartialOrd {{}} {src}"),
+        format!("use foreign::PartialOrd; {src}"),
+        format!(
+            "mod core {{ mod cmp {{ trait PartialOrd {{}} }} }} {}",
+            src.replace("PartialOrd", "core::cmp::PartialOrd")
+        ),
+        // Rust chooses the by-value method before auto-borrowing for
+        // PartialOrd. The actual function returns false on all inputs.
+        format!(
+            "use core::cmp::Ordering;
+             trait Other {{ fn partial_cmp(self, v: &Self) -> Option<Ordering>; }}
+             impl Other for u32 {{ fn partial_cmp(self, _: &Self) -> Option<Ordering> {{ None }} }}
+             {}",
+            src.replace("T: PartialOrd", "T: PartialOrd + Other")
+        ),
+    ] {
+        assert!(matches!(check(&bad, code), Status::Unsupported(_)), "{bad}");
+    }
+}
+
+#[test]
 fn rustc_impl_method_bounds_keep_field_and_receiver_identity() {
     rust_source::check_fixture_with("rust_impl_bounds", 18, |image| {
         // Match the whole literal at end of line, including on CRLF checkouts.

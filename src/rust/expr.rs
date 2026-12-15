@@ -699,6 +699,7 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
+        self.check_generic_comparison(&a, name)?;
         if self.prog.rust_polls.contains_key(&ty) {
             if matches!(name, "map" | "map_ok" | "map_err") {
                 return self.poll_map(a, name, args, depth);
