@@ -1427,6 +1427,16 @@ requirements.
   `Option::ok_or` evaluates its error argument on both paths.
   `ok_or_else` calls the error closure only for `None`. These conversions
   can feed `?` when the error type is known.
+- Patterns inside `Some`, `Ok`, `Err` and `Poll::Ready` can test scalar
+  literals, named constants, fieldless enum variants and integer or
+  character ranges. For example, `Some(Ordering::Less | Ordering::Equal)`
+  matches two outcomes of `partial_cmp`. A pattern such as
+  `Ok(n @ 1..=8)` binds the matched value. These tests also work in
+  `if let`, `while let` and `let … else`. Each variant of a `match` needs
+  complete coverage from unguarded arms. If several alternatives in an
+  arm match, a failed guard runs again on the next matching alternative.
+  Alternatives with bindings or a control transfer in the guard are
+  unsupported.
 - A local `core::task::Poll<T>` or `std::task::Poll<T>` supports `Ready`,
   `Pending`, guarded matches, `if let`, `let … else`, `is_ready`, `is_pending`
   and `map`. Outputs include scalar values, unit, slices, numeric tuples,

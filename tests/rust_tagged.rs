@@ -777,6 +777,102 @@ fn raw_pointer_null_and_absent_are_distinct() {
 }
 
 #[test]
+fn rustc_scalar_payload_patterns() {
+    check_mutations(
+        "rust_tagged_patterns",
+        include_str!("corpus/rust_tagged_patterns.rs"),
+        &[
+            ("Some(Ordering::Greater) => 2", "Some(Ordering::Greater) => 8"),
+            ("Some(Less | Greater) => 11", "Some(Less | Greater) => 12"),
+            ("v != 32", "v != 33"),
+            ("Err(0 | 9)", "Err(0 | 8)"),
+            ("Err(255) => 23", "Err(255) => 24"),
+            ("-7..=-1", "-6..=-1"),
+            ("Ready(None) => 44", "Ready(None) => 46"),
+            ("Some(Less | Equal)", "Some(Greater | Equal)"),
+            ("v @ 7..=13", "v @ 7..=12"),
+            ("v @ 2..=7", "v @ 3..=7"),
+            ("Some(&0) => 71", "Some(&1) => 71"),
+            ("None => 83", "None => 84"),
+            ("*x ^= 7", "*x ^= 8"),
+            ("count == 6", "count == 5"),
+        ],
+    );
+}
+
+#[test]
+fn tagged_patterns_cover_each_variant_independently() {
+    let one = &[1, 0x20, 0x70, 0x47];
+    let check = |input: &str, arms: &str| {
+        let src = format!("use core::task::Poll; #[no_mangle] fn f(x:{input})->u32 {{ match x {{ {arms} }} }}");
+        status(&src, one)
+    };
+    for (input, arms) in [
+        ("Option<u8>", "Some(..128) | Some(128..) => 1, None => 1"),
+        ("Option<i64>", "Some(..=-1) => 1, Some(0..) => 1, None => 1"),
+        (
+            "Option<u64>",
+            "Some(..=0x7fff_ffff_ffff_ffff) => 1, Some(0x8000_0000_0000_0000..) | None => 1",
+        ),
+        ("Result<i8,u8>", "Ok(-128..0) => 1, Ok(0..=127) => 1, Err(0..=255) => 1"),
+        ("Poll<u8>", "Poll::Ready(..10 | 9..) => 1, Poll::Pending => 1"),
+    ] {
+        assert_eq!(check(input, arms), Status::Proved, "{input} {arms}");
+    }
+    for (input, arms) in [
+        ("Option<u8>", "Some(..128) | Some(129..) => 1, None => 1"),
+        ("Option<u8>", "Some(0 | 1 | 2) => 1, Some(3..) if true => 1, None => 1"),
+        ("Option<u8>", "Some(1..1) => 1, _ => 1"),
+        ("Option<u8>", "Some(3..=2) => 1, _ => 1"),
+        ("Option<u8>", "Some(true) => 1, _ => 1"),
+        ("Option<u8>", "Some(1u16) => 1, _ => 1"),
+        ("Option<u8>", "Some(x @ 1 | 2) => 1, _ => 1"),
+        ("Option<u8>", "Some(x) | None => 1"),
+        ("Option<u8>", "Some(x @) => 1, _ => 1"),
+        ("Option<u8>", "Some(&_) => 1, _ => 1"),
+        ("Option<u8>", "Some(Ok(1)) => 1, _ => 1"),
+        ("Option<i64>", "Some(..=-2) => 1, Some(0..) | None => 1"),
+        ("Result<i8,u8>", "Ok(..=-1) => 1, Err(0..) => 1"),
+        ("Result<i8,u8>", "Ok(_) => 1, Err(..255) => 1"),
+        ("Result<u32,u32>", "Ok(..42) => 1, Err(42..) => 1"),
+        ("Poll<u8>", "Poll::Ready(0..=255) => 1"),
+        ("Poll<u8>", "Some(0..=255) | Poll::Pending => 1"),
+    ] {
+        let r = check(input, arms);
+        assert!(matches!(r, Status::Unsupported(_)), "{input} {arms}: {r:?}");
+    }
+}
+
+#[test]
+fn tagged_patterns_validate_sparse_discriminants_and_unicode_scalars() {
+    let one = &[1, 0x20, 0x70, 0x47];
+    let src = r#"
+        use core::cmp::Ordering::{Less, Equal, Greater};
+        #[no_mangle] fn f(a:i32,b:i32)->u32 {
+            match a.partial_cmp(&b) { Some(Less | Greater) => 1, Some(Equal) | None => 1 }
+        }"#;
+    assert_eq!(status(src, one), Status::Proved);
+    for changed in [
+        src.replace("Less | Greater", "Less | Less"),
+        src.replace(" | None", ""),
+        src.replace("Some(Equal) | None", "Some(Equal) if true => 1, None"),
+        src.replace("Some(Equal)", "Some(0)"),
+        src.replace("Less | Greater", "Less..=Greater"),
+    ] {
+        let r = status(&changed, one);
+        assert!(matches!(r, Status::Unsupported(_)), "{changed}: {r:?}");
+    }
+    let chars = r#"#[no_mangle] fn f(c:char)->u32 {
+        match Some(c) { Some(..='\u{d7ff}') => 1, Some('\u{e000}'..) => 1, None => 1 }
+    }"#;
+    assert_eq!(status(chars, one), Status::Proved);
+    assert!(matches!(
+        status(&chars.replace("e000", "e001"), one),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
 fn char_variants_use_only_the_declared_empty_word() {
     let minus_one = [1, 0x20, 0x40, 0x42, 0x70, 0x47]; // movs r0,#1 ; rsbs r0,r0,#0 ; bx lr
     let limit = [17, 0x20, 0, 4, 0x70, 0x47]; // movs r0,#17 ; lsls r0,r0,#16 ; bx lr

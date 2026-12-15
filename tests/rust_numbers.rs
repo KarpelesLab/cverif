@@ -426,7 +426,7 @@ fn rustc_option_patterns() {
 }
 
 #[test]
-fn integer_option_patterns_reject_ambiguous_bindings() {
+fn integer_option_patterns_check_named_constants() {
     // A constant is a refutable pattern, not a new binding.
     let src = r#"const ZERO: u32 = 0;
         #[no_mangle] pub extern "C" fn f(x:u32) -> u32 {
@@ -434,6 +434,13 @@ fn integer_option_patterns_reject_ambiguous_bindings() {
         }"#;
     let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     let r = check(&identity, src);
+    assert!(matches!(r.funcs[0].status, Status::Mismatch(_)), "{:?}", r.funcs[0]);
+    assert_eq!(
+        check(&identity, &src.replace("{ x } else { 21 }", "{ 0 } else { x }")).funcs[0].status,
+        Status::Proved
+    );
+    let unknown = src.replace("const ZERO: u32 = 0;", "use unknown::ZERO;");
+    let r = check(&identity, &unknown);
     assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{:?}", r.funcs[0]);
 }
 
@@ -3551,6 +3558,7 @@ fn rustc_partial_and_total_float_ordering() {
         #[unsafe(no_mangle)] pub fn nan64(a:f64,b:f64)->i8{a.partial_cmp(&b).unwrap_or(Ordering::Greater) as i8}
         #[unsafe(no_mangle)] pub fn zeros(a:f32,b:f32)->bool{core::cmp::PartialOrd::partial_cmp(&a,&b).unwrap_or(Ordering::Less).is_eq()}
         #[unsafe(no_mangle)] pub fn flipped(a:f32,b:f32)->Ordering{a.total_cmp(&b).reverse()}
+        #[unsafe(no_mangle)] pub fn classify(a:f32,b:f32)->u32{match a.partial_cmp(&b){Some(Ordering::Less)=>1, Some(Ordering::Greater)=>2, Some(Ordering::Equal)=>3, None=>4}}
     "#;
     let Some(image) = compile("float-ordering", src, "thumbv7em-none-eabihf", true) else {
         return;
@@ -3566,6 +3574,7 @@ fn rustc_partial_and_total_float_ordering() {
         "a.total_cmp(&b)",
     );
     changed_function_mismatches(&image, src, "flipped", ".reverse()", "");
+    changed_function_mismatches(&image, src, "classify", "None=>4", "None=>3");
 }
 
 #[test]

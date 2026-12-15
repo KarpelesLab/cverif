@@ -2,6 +2,7 @@
 //! once, then compute both fields of the result from private locals.
 
 use super::expr::{INFER, INFER_FLOAT, INFER_OPTION, expr, integer};
+use super::pattern::Interval;
 use super::*;
 
 const OPTION: &str = "<Rust Option>";
@@ -420,227 +421,313 @@ impl<'a> Parser<'_, 'a> {
 }
 
 enum Pattern<'a> {
-    Some(&'a str, bool),
-    Ready(&'a str, bool),
-    Nested { poll: bool, inner: Box<Pattern<'a>> },
-    Pending,
-    Ok(&'a str),
-    Err(&'a str),
-    None,
     Wildcard,
+    Tag(bool),
+    Nested(Box<Pattern<'a>>),
+    Alternatives(Vec<Pattern<'a>>),
+    Payload {
+        positive: bool,
+        ty: TypeId,
+        copy: bool,
+        name: Option<&'a str>,
+        ranges: Vec<Interval>,
+    },
+}
+
+// Each level has one negative tag (Pending, None or Ok) and a positive
+// tag (Ready, Some or Err). An unguarded binding covers its entire leaf.
+// Scalar patterns contribute only the values they actually test.
+#[derive(Default)]
+struct Coverage {
+    full: bool,
+    ty: Option<TypeId>,
+    ranges: Vec<Interval>,
+}
+
+impl Coverage {
+    fn complete(&mut self, p: &Program) -> bool {
+        if self.full {
+            return true;
+        }
+        let Some(ty) = self.ty else { return false };
+        if let Some(tags) = p.rust_enums.get(&ty) {
+            // Enum patterns are points. Count only declared discriminants,
+            // preserving the signed values of negative tags.
+            return tags.len() <= self.ranges.len()
+                && tags.iter().all(|&tag| {
+                    let n = Interval::point(p, ty, tag).low;
+                    self.ranges.iter().any(|range| range.low == n)
+                });
+        }
+        self.ranges.sort_unstable_by_key(|r| r.low);
+        let domain = Interval::domain(p, ty);
+        let mut next = domain.low;
+        for range in &self.ranges {
+            if range.low > next {
+                return false;
+            }
+            next = next.max(range.high + 1);
+            if ty == RUST_CHAR && (0xd800..=0xdfff).contains(&next) {
+                next = 0xe000;
+            }
+        }
+        next > domain.high
+    }
 }
 
 impl Pattern<'_> {
-    fn test(&self, flag: Expr) -> Expr {
+    // The deepest supported path is Ready(Some(Ok(v))) or
+    // Ready(Some(Err(e))). A shallower positive leaf spans every
+    // remaining slot, independently of how many nested arms preceded it.
+    fn cover(&self, cases: &mut [Coverage]) {
         match self {
-            Self::Some(..) | Self::Ready(..) | Self::Nested { .. } | Self::Err(..) => flag,
-            Self::None | Self::Pending | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
-            Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
-        }
-    }
-
-    fn boolean_literal(&self) -> Option<bool> {
-        match self {
-            Self::Some(name, false) | Self::Ready(name, false) | Self::Ok(name) | Self::Err(name) => match *name {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    // Each level distinguishes one absent variant from all the cases
-    // inside the present variant. The deepest supported pattern is
-    // Ready(Some(Ok(v))) or Ready(Some(Err(e))).
-    // Track false and true separately. An irrefutable binding covers both.
-    fn cover(&self, cases: &mut [u8]) {
-        let mask = self.boolean_literal().map_or(3, |b| 1 << u8::from(b));
-        match self {
-            Self::Wildcard => cases.fill(3),
-            Self::None | Self::Pending | Self::Ok(..) => cases[0] |= mask,
-            Self::Some(..) | Self::Ready(..) | Self::Err(..) => {
-                for case in &mut cases[1..] {
-                    *case |= mask;
+            Self::Wildcard => cases.iter_mut().for_each(|case| case.full = true),
+            Self::Tag(false) => cases[0].full = true,
+            Self::Tag(true) => cases[1..].iter_mut().for_each(|case| case.full = true),
+            Self::Nested(inner) => inner.cover(&mut cases[1..]),
+            Self::Alternatives(arms) => arms.iter().for_each(|arm| arm.cover(cases)),
+            Self::Payload {
+                positive, ty, ranges, ..
+            } => {
+                let slots = if *positive { &mut cases[1..] } else { &mut cases[..1] };
+                for case in slots {
+                    if ranges.is_empty() {
+                        case.full = true;
+                    } else {
+                        case.ty = Some(*ty);
+                        case.ranges.extend_from_slice(ranges);
+                    }
                 }
             }
-            Self::Nested { inner, .. } => inner.cover(&mut cases[1..]),
         }
     }
 }
 
 impl<'a> Parser<'_, 'a> {
-    fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
-        self.tagged_pattern(c, 0)
-    }
-
-    fn tagged_pattern(&self, c: &mut Cursor<'a>, depth: usize) -> Result<Pattern<'a>> {
+    fn tagged_pattern(
+        &mut self,
+        c: &mut Cursor<'a>,
+        ty: TypeId,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Pattern<'a>> {
         if depth > 2 {
             return Err("Rust pattern nesting limit".into());
         }
-        let poll = self.poll_pattern(c);
-        let name = match poll {
-            Some(true) => "Ready",
-            Some(false) => return Ok(Pattern::Pending),
-            None => c.next()?,
-        };
-        if poll.is_none() && name != "_" && !self.unshadowed_prelude(name) {
-            return Err(format!("ambiguous Option variant '{name}'"));
+        c.eat("|");
+        let first = self.tagged_variant(c, ty, depth, budget)?;
+        if c.peek() != "|" {
+            return Ok(first);
         }
-        match name {
-            "Some" | "Ok" | "Err" | "Ready" => {
-                let mut inner = c.group("(")?;
-                if (poll.is_some() && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
-                    || name == "Some" && matches!(inner.peek(), "Ok" | "Err"))
-                    && self.unshadowed_prelude(inner.peek())
-                {
-                    let nested = self.tagged_pattern(&mut inner, depth + 1)?;
-                    inner.eat(",");
-                    inner.done()?;
-                    return Ok(Pattern::Nested {
-                        poll: poll.is_some(),
-                        inner: Box::new(nested),
-                    });
-                }
-                let copy = inner.eat("&");
-                let mutable = inner.eat("mut");
-                let binding = if !copy && !mutable && matches!(inner.peek(), "true" | "false") {
-                    inner.next()?
-                } else if inner.eat("..") {
-                    "_"
-                } else if inner.peek() == "(" {
-                    inner.group("(")?.done()?;
-                    "()"
-                } else {
-                    inner.binding_name()?
-                };
-                inner.eat(",");
-                inner.done()?;
-                if self.names.may_be_pattern(self.module, binding)
-                    || matches!(macros::spelling(binding), "true" | "false")
-                        && (copy || mutable || binding != macros::spelling(binding))
-                {
-                    return Err(format!("unsupported constant pattern '{binding}'"));
-                }
-                match name {
-                    "Some" => Ok(Pattern::Some(binding, copy)),
-                    "Ready" if poll.is_some() => Ok(Pattern::Ready(binding, copy)),
-                    "Ok" if !copy => Ok(Pattern::Ok(binding)),
-                    "Err" if !copy => Ok(Pattern::Err(binding)),
-                    _ => Err("unsupported reference pattern".into()),
-                }
-            }
-            "None" => Ok(Pattern::None),
-            "_" => Ok(Pattern::Wildcard),
-            _ => Err("expected Some or None".into()),
+        let mut arms = vec![first];
+        while c.eat("|") {
+            arms.push(self.tagged_variant(c, ty, depth, budget)?);
         }
+        Ok(Pattern::Alternatives(arms))
     }
 
-    /// Only put the payload's binding in scope in its own arm. Assign
-    /// the private payload when evaluating the condition, so an inferred
-    /// arm can still get its type from the surrounding expression.
-    fn bind_option(
+    fn tagged_variant(
         &mut self,
+        c: &mut Cursor<'a>,
         ty: TypeId,
-        pat: &Pattern<'a>,
-        save: Expr,
-        value: Expr,
-        flag: &Expr,
-    ) -> Result<(Expr, Option<u32>)> {
-        if !matches!(pat, Pattern::Wildcard)
-            && self.prog.rust_polls.contains_key(&ty) != matches!(pat, Pattern::Ready(..) | Pattern::Pending)
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Pattern<'a>> {
+        *budget = budget.checked_sub(1).ok_or("Rust tagged pattern size limit")?;
+        if c.eat("_") {
+            return Ok(Pattern::Wildcard);
+        }
+        let (positive, inner_ty) = if let Some(&inner) = self.prog.rust_polls.get(&ty) {
+            match self.poll_pattern(c) {
+                Some(true) => (true, inner),
+                Some(false) => return Ok(Pattern::Tag(false)),
+                None => return Err("expected a Rust Poll variant".into()),
+            }
+        } else {
+            let name = c.next()?;
+            if !self.unshadowed_prelude(name) {
+                return Err(format!("ambiguous Rust variant '{name}'"));
+            }
+            match (name, payload(self.prog, ty), self.prog.rust_results.get(&ty)) {
+                ("Some", Some(inner), _) => (true, inner),
+                ("None", Some(_), _) => return Ok(Pattern::Tag(false)),
+                ("Ok", _, Some(&(ok, _))) => (false, ok),
+                ("Err", _, Some(&(_, err))) => (true, err),
+                _ => return Err("pattern and scrutinee types differ".into()),
+            }
+        };
+        let mut inner = c.group("(")?;
+        if inner.t.last().is_some_and(|t| t.text == ",") {
+            inner.t = &inner.t[..inner.t.len() - 1];
+        }
+        if positive
+            && !self.prog.rust_results.contains_key(&ty)
+            && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
+            && self.unshadowed_prelude(inner.peek())
         {
-            return Err("pattern and scrutinee types differ".into());
+            let nested = self.tagged_pattern(&mut inner, inner_ty, depth + 1, budget)?;
+            inner.done()?;
+            return Ok(Pattern::Nested(Box::new(nested)));
         }
-        let (name, copy, value) = match (pat, self.prog.rust_results.get(&ty)) {
-            (Pattern::Ready(n, copy), None) => (*n, *copy, value),
-            (Pattern::Pending, None) => return Ok((save, None)),
-            (Pattern::Some(n, copy), None) => (*n, *copy, value),
-            (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, self.project_result(value, ok)),
-            (Pattern::Err(n), Some(&(_, err))) => (*n, false, self.project_result(value, err)),
-            (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
-            _ => return Err("pattern and scrutinee types differ".into()),
+        let copy = inner.eat("&");
+        let selected = if copy {
+            if !memory::is_ref(self.prog, inner_ty) {
+                return Err("expected a reference payload".into());
+            }
+            let target = self.prog.pointee(inner_ty).unwrap();
+            if !self.prog.is_arith(target) {
+                return Err("unsupported Rust reference pattern".into());
+            }
+            target
+        } else {
+            inner_ty
         };
-        if pat.boolean_literal().is_some() {
-            if value.ty != BOOL {
-                return Err("expected a Rust bool payload".into());
-            }
-        } else if name == "()" {
-            if value.ty != VOID || copy {
-                return Err("expected Rust unit payload".into());
-            }
-        } else if name != "_" {
-            let value = if copy {
-                self.copied_payload(value, flag.clone())?
-            } else {
-                value
-            };
-            let id = self.locals.len() as u32;
-            if tagged::unit(self.prog, value.ty) {
-                self.locals.push(Local {
-                    name: name.into(),
-                    ty: value.ty,
-                });
-                return Ok((save, Some(id)));
-            }
-            let (mut assign, _) = self.save(name, value);
-            if matches!(pat, Pattern::Ready(..)) {
-                // Only Ready carries a valid value. Reading an inactive
-                // enum field can otherwise exclude the Pending path when
-                // the placeholder is not a valid discriminant.
-                let skip = expr(assign.loc, VOID, EK::Const(0));
-                assign = expr(
-                    assign.loc,
-                    VOID,
-                    EK::Cond(
-                        Box::new(flag.clone()),
-                        Box::new(expr::cast(assign, VOID)),
-                        Box::new(skip),
-                    ),
-                );
-            }
-            return Ok((then(save, assign), Some(id)));
+        if inner.t.len() == 1 && matches!(inner.peek(), "_" | "..") {
+            return Ok(Pattern::Tag(positive));
         }
-        Ok((save, None))
+        if inner.peek() == "(" && inner.t.get(1).is_some_and(|t| t.text == ")") {
+            inner.group("(")?.done()?;
+            inner.done()?;
+            if selected != VOID {
+                return Err("expected a Rust unit payload".into());
+            }
+            return Ok(Pattern::Tag(positive));
+        }
+        let mut scan = inner;
+        let mutable = scan.eat("mut");
+        let name = scan.binding_name().ok().filter(|name| {
+            matches!(scan.peek(), "" | "@")
+                && !matches!(macros::spelling(name), "true" | "false" | "_" | "None")
+                && !self.names.may_be_pattern(self.module, name)
+        });
+        if name.is_some() {
+            inner = scan;
+        } else if mutable {
+            return Err("expected a Rust pattern binding".into());
+        }
+        let mut ranges = Vec::new();
+        if name.is_none() || inner.eat("@") {
+            if !(integer(selected)
+                || matches!(selected, BOOL | RUST_CHAR)
+                || self.prog.rust_enums.contains_key(&selected))
+            {
+                return Err("expected a scalar Rust pattern payload".into());
+            }
+            loop {
+                *budget = budget.checked_sub(1).ok_or("Rust tagged pattern size limit")?;
+                ranges.push(self.scalar_pattern(&mut inner, selected, depth)?);
+                if !inner.eat("|") {
+                    break;
+                }
+                if name.is_some() || copy || ranges.len() >= 64 {
+                    return Err("complex Rust or-pattern".into());
+                }
+            }
+            inner.done()?;
+        }
+        Ok(Pattern::Payload {
+            positive,
+            ty: selected,
+            copy,
+            name,
+            ranges,
+        })
     }
 
-    // Keep the inner tag and its binding inside the Ready branch.
-    // This also makes a guard run only when both patterns matched.
-    fn bind_tagged(
-        &mut self,
-        ty: TypeId,
-        pat: &Pattern<'a>,
-        save: Expr,
-        value: Expr,
-        flag: &Expr,
-    ) -> Result<(Expr, Option<u32>, Expr)> {
-        if let Pattern::Nested { poll, inner } = pat {
-            if *poll && !self.prog.rust_polls.contains_key(&ty) || !*poll && payload(self.prog, ty).is_none() {
-                return Err("wrong outer variant in nested Rust pattern".into());
-            }
-            let ty = value.ty;
-            let (init, payload, present) = self.unpack(value)?;
-            let (init, binding, matches) = self.bind_tagged(ty, inner, init, payload, &present)?;
-            let skip = expr(flag.loc, VOID, EK::Const(0));
-            let guarded = self.branch(flag.loc, flag.clone(), expr::cast(init, VOID), skip)?;
-            let cond = self.binary("&&", flag.clone(), matches)?;
-            return Ok((then(save, guarded), binding, cond));
-        }
-        let predicate = pat.test(flag.clone());
-        if let Some(literal) = pat.boolean_literal() {
-            let (save, _) = self.bind_option(ty, pat, save, value.clone(), flag)?;
-            // bind_option validated the selected field. A mixed Result
-            // stores it in the common integer slot until this projection.
-            let value = expr::cast(value, BOOL);
-            let matches = if literal {
-                value
+    // Unpack, project, and initialize each binding only on the active
+    // branch. A typed read from an inactive payload can otherwise impose
+    // invalid assumptions on the other variant's storage.
+    fn bind_tagged(&mut self, pat: &Pattern<'a>, value: Expr, flag: Expr) -> Result<(Vec<Expr>, Option<u32>)> {
+        let loc = flag.loc;
+        let success = || expr(loc, BOOL, EK::Const(1));
+        let tag = |positive| {
+            if positive {
+                flag.clone()
             } else {
-                Self::boolean(value.loc, EK::LogNot(Box::new(value)))
-            };
-            return Ok((save, None, self.binary("&&", predicate, matches)?));
+                Self::boolean(loc, EK::LogNot(Box::new(flag.clone())))
+            }
+        };
+        let (positive, ty, copy, name, ranges) = match pat {
+            Pattern::Wildcard => return Ok((vec![success()], None)),
+            Pattern::Tag(positive) => return Ok((vec![tag(*positive)], None)),
+            Pattern::Nested(inner) => {
+                let (init, payload, present) = self.unpack(value)?;
+                let (tests, binding) = self.bind_tagged(inner, payload, present)?;
+                let tests = tests
+                    .into_iter()
+                    .map(|test| self.binary("&&", flag.clone(), then(init.clone(), test)))
+                    .collect::<Result<_>>()?;
+                return Ok((tests, binding));
+            }
+            Pattern::Alternatives(arms) => {
+                let mut tests = Vec::new();
+                for arm in arms {
+                    let (matches, binding) = self.bind_tagged(arm, value.clone(), flag.clone())?;
+                    if binding.is_some() {
+                        return Err("bindings in Rust tagged or-pattern".into());
+                    }
+                    tests.extend(matches);
+                }
+                return Ok((tests, None));
+            }
+            Pattern::Payload {
+                positive,
+                ty,
+                copy,
+                name,
+                ranges,
+            } => (*positive, *ty, *copy, *name, ranges),
+        };
+        let value = if copy {
+            self.load_pointee(loc, ty, value)
+        } else {
+            self.project_result(value, ty)
+        };
+        let mut tests = Vec::new();
+        for range in ranges {
+            tests.push(self.binary("&&", tag(positive), range.test(self.prog, value.clone()))?);
         }
-        let (save, binding) = self.bind_option(ty, pat, save, value, flag)?;
-        Ok((save, binding, predicate))
+        let Some(name) = name else { return Ok((tests, None)) };
+        let test = tests.pop().unwrap_or_else(|| tag(positive));
+        let id = self.locals.len() as u32;
+        let test = if tagged::unit(self.prog, ty) {
+            self.locals.push(Local { name: name.into(), ty });
+            test
+        } else {
+            let (assign, _) = self.save(name, value);
+            self.binary("&&", test, then(assign, success()))?
+        };
+        Ok((vec![test], Some(id)))
+    }
+
+    // A failed guard resumes at the next alternative. Overlapping
+    // ranges can therefore execute one guard more than once.
+    fn tagged_test(&mut self, tests: Vec<Expr>, guard: Option<Expr>) -> Result<Expr> {
+        if tests.len() > 64 {
+            return Err("complex Rust tagged or-pattern".into());
+        }
+        if tests.len() > 1
+            && let Some(guard) = &guard
+        {
+            // Bound the expansion even for nested guarded matches.
+            let mut pending = vec![guard];
+            let mut budget = 4096 / tests.len();
+            while let Some(node) = pending.pop() {
+                budget = budget.checked_sub(1).ok_or("Rust pattern guard expansion limit")?;
+                pending.extend(node.children());
+            }
+        }
+        let mut condition = None;
+        for mut test in tests {
+            if let Some(guard) = &guard {
+                test = self.binary("&&", test, guard.clone())?;
+            }
+            condition = Some(match condition {
+                Some(prev) => self.binary("||", prev, test)?,
+                None => test,
+            });
+        }
+        condition.ok_or_else(|| "missing Rust tagged pattern".into())
     }
 
     /// Read the condition after `if` or `while`. A let pattern can
@@ -667,48 +754,58 @@ impl<'a> Parser<'_, 'a> {
             *c = scan;
             return self.variant_condition(c, &variant, deref, depth);
         }
-        let pat = self.option_pattern(c)?;
+        let mut pattern = destructure::take_pattern(c, true)?;
         c.expect("=")?;
         let x = self.parse_expr(c, 1, depth)?;
-        let ty = x.ty;
+        let pat = self.tagged_pattern(&mut pattern, x.ty, 0, &mut 192)?;
+        pattern.done()?;
         let (save, value, flag) = self.unpack(x)?;
-        let (save, binding, test) = self.bind_tagged(ty, &pat, save, value, &flag)?;
-        Ok((then(save, test), binding.into_iter().collect()))
+        let (tests, binding) = self.bind_tagged(&pat, value, flag)?;
+        Ok((
+            then(save, self.tagged_test(tests, None)?),
+            binding.into_iter().collect(),
+        ))
     }
 
     pub(super) fn option_match(&mut self, test: Expr, mut arms: Cursor<'a>, depth: usize) -> Result<Expr> {
         let loc = test.loc;
         let ty = test.ty;
-        let (mut save, value, flag) = self.unpack(test)?;
-        let mut covered = [0; 4];
+        let (save, value, flag) = self.unpack(test)?;
+        let mut covered: [Coverage; 4] = Default::default();
+        let mut budget = 192;
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
                 return Err("expected an exhaustive Option match within nesting limit".into());
             }
             arms.skip_lints()?;
-            arms.eat("|");
-            let pat = self.option_pattern(&mut arms)?;
-            let (binding, mut cond);
-            (save, binding, cond) = self.bind_tagged(ty, &pat, save, value.clone(), &flag)?;
+            let pat = self.tagged_pattern(&mut arms, ty, 0, &mut budget)?;
+            let (tests, binding) = self.bind_tagged(&pat, value.clone(), flag.clone())?;
             let start = self.scope.len();
             self.scope.extend(binding);
-            if arms.eat("if") {
+            let guarded = arms.eat("if");
+            let guard = if guarded {
+                let pending = self.control.pending.len();
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
-                cond = self.binary("&&", cond, guard)?;
+                if tests.len() > 1 && self.control.pending.len() != pending {
+                    return Err("control transfer in a Rust or-pattern guard".into());
+                }
+                Some(guard)
             } else {
                 pat.cover(&mut covered);
-            }
+                None
+            };
+            let cond = self.tagged_test(tests, guard)?;
             arms.expect("=>")?;
-            let block = arms.peek() == "{";
-            let body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            let (body, block) = self.match_arm_body(&mut arms, depth)?;
             self.scope.truncate(start);
             if !arms.eat(",") && !block {
                 arms.done()?;
             }
-            if covered.iter().all(|&case| case == 3) {
-                arms.done()?;
-                break body;
+            if arms.t.is_empty() && !guarded && covered.iter_mut().all(|case| case.complete(self.prog)) {
+                // The last test is known to succeed, but its binding
+                // still needs to be initialized before evaluating the body.
+                break if binding.is_some() { then(cond, body) } else { body };
             }
             branches.push((cond, body));
         };
