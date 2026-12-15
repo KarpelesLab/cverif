@@ -2002,7 +2002,7 @@ fn invalid_or_ambiguous_let_patterns_are_rejected() {
         "let P { a, a: b, .. } = p;",
         "let P { .., b } = p;",
         "let P { ref a, .. } = p;",
-        "let (ref a, _) = (x, x);",
+        "let (ref a, _, _) = (x, 0u8, x);",
         "let [mut y, _] = &[x, x];",
     ] {
         let src = format!(
@@ -2012,6 +2012,82 @@ fn invalid_or_ambiguous_let_patterns_are_rejected() {
         let status = raw(&src, &[0x70, 0x47]);
         assert!(matches!(status, Status::Unsupported(_)), "{statement}: {status:?}");
     }
+}
+
+#[test]
+fn thumb_tuple_pattern_borrows() {
+    thumb_mutants(
+        "rust_tuple_borrows.rs",
+        &[
+            ("original_pair", "rotate_left(7)", "rotate_left(8)"),
+            ("update_pair", "x ^ (*a as u32)", "x + (*a as u32)"),
+            ("dereferenced_pair", "*lo ^= hi", "*lo += hi"),
+            ("local_reference", "19u32", "18u32"),
+            ("borrowed_triple", "rotate_right(9)", "rotate_right(10)"),
+            ("temporary_pair", "x += 13", "x += 14"),
+            ("conditional_temporary", "x < y", "x > y"),
+            ("from_call", "rotate_left(3)", "rotate_left(4)"),
+            ("value_block", "wrapping_add(23)", "wrapping_add(22)"),
+            ("borrowed_block", "wrapping_add(31)", "wrapping_add(30)"),
+        ],
+    );
+}
+
+#[test]
+fn tuple_pattern_borrows_preserve_places_and_report_offsets() {
+    let simple = "#[no_mangle] fn f(x:u32)->u32 { let (ref a, _) = (x, x); *a }";
+    assert_eq!(raw(simple, &[0x70, 0x47]), Status::Proved);
+    let src = r#"
+        #[no_mangle] fn f(x:u32) -> u32 {
+            let mut pair = (1u8, x);
+            let (ref a, ref mut b) = (pair);
+            *b = (*b).wrapping_add(*a as u32);
+            pair.1
+        }
+    "#;
+    let code = &[0x01, 0x30, 0x70, 0x47]; // adds r0, #1; bx lr
+    let p = cverif::rust::parse_text("local.rs", src).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let f = verify(&p, &image, &Options::default()).funcs.remove(0);
+    assert_eq!(f.status, Status::Proved);
+    assert!(
+        f.assumes
+            .iter()
+            .any(|s| s.contains("byte offsets [0, 4]") && s.contains("size=8 align=4"))
+    );
+    // A block produces a temporary copy. Updating it must leave pair intact.
+    let copied = src.replace("= (pair)", "= { pair }");
+    assert!(matches!(raw(&copied, code), Status::Mismatch(_)));
+    assert_eq!(raw(&copied, &[0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn tuple_pattern_borrows_require_known_storage() {
+    let code = &[0x70, 0x47];
+    for statement in [
+        "let (ref a, ..) = (0u8, x, 1u8);",
+        "let (a, ..) = &(x, 0u16, x);",
+        "let (ref a, _) = (x, (x, x));",
+        "let (ref a, _) = (x, &x);",
+        "let (ref a, _) = (3u32, 7u32);",
+        "let (a, _) = &(3u32, 7u32);",
+        "let (ref a, _) = &(x, x);",
+        "let (a, mut b) = &mut (x, x);",
+        "let t = (x, x); let (ref a, _) = t; let n = core::mem::size_of_val(&t);",
+    ] {
+        let src = format!("#[no_mangle] fn f(x:u32)->u32 {{ {statement} x }}");
+        let status = raw(&src, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{statement}: {status:?}");
+    }
+    // A local layout assumption cannot authorize a reference crossing
+    // the function boundary, even when the field widths coincide.
+    let src = "fn read<T:Copy>(v:&T)->T { *v }
+        #[no_mangle] fn f(x:u32)->u32 {
+            let p = (x,x); let (ref a, _) = p; read(&p).0
+        }";
+    assert!(matches!(raw(src, code), Status::Unsupported(_)));
+    let src = "#[no_mangle] fn f(v:&(u32,u32))->u32 { let (a,b) = v; *a }";
+    assert!(matches!(raw(src, code), Status::Unsupported(_)));
 }
 
 #[test]

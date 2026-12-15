@@ -213,7 +213,7 @@ pub(super) fn numeric_array(prog: &Program, ty: TypeId) -> bool {
 
 // Even an identity conversion such as x.to_le() is a value, while (x)
 // and *p are places. A lowered load alone cannot distinguish these cases.
-fn numeric_place(mut source: Cursor<'_>) -> Result<bool> {
+pub(super) fn place_operand(mut source: Cursor<'_>) -> Result<bool> {
     while source.peek() == "(" {
         let mut scan = source;
         let inner = scan.group("(")?;
@@ -413,8 +413,24 @@ impl<'a> Parser<'_, 'a> {
         })
     }
 
+    pub(super) fn check_tuple_temporary(&self, value: &Expr) -> Result<()> {
+        // Even a ref binding on a tuple literal can refer to a promoted
+        // static. A temporary containing a local stays in the current frame.
+        if types::is_tuple(self.prog, value.ty) && !infer::reads_local(value) {
+            return Err("possibly promoted Rust tuple constant".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn borrow_operand(&mut self, x: Expr, source: Cursor<'_>) -> Result<Expr> {
-        if self.byte_number(x.ty) && (!matches!(x.kind, EK::Load(_)) || !numeric_place(source)?) {
+        if types::is_tuple(self.prog, x.ty) {
+            self.check_tuple_temporary(&x)?;
+            if !matches!(x.kind, EK::Load(_)) || !place_operand(source)? {
+                let (init, read) = self.save("<borrowed tuple>", x);
+                return Ok(block_expr::sequence(init, self.borrow(read)?));
+            }
+        }
+        if self.byte_number(x.ty) && (!matches!(x.kind, EK::Load(_)) || !place_operand(source)?) {
             // A borrow of a computed number refers to its own temporary.
             // Keep the computation in source order and evaluate it once.
             // A constant expression may be promoted to static storage.
@@ -436,13 +452,19 @@ impl<'a> Parser<'_, 'a> {
         }
         if self.prog.is_ptr(x.ty)
             || slice_elem(self.prog, x.ty).is_some()
-            || types::is_tuple(self.prog, x.ty)
             || option::payload(self.prog, x.ty).is_some()
             || self.futures.polls.contains_key(&x.ty)
         {
             return Err("nested Rust references".into());
         }
-        self.names.types.require_borrow(self.prog, x.ty)?;
+        self.local_borrow_layout(x.ty)?;
+        let mut base = &*place;
+        while let EK::Member(parent, _) = &base.kind {
+            if types::is_tuple(self.prog, parent.ty) {
+                self.local_borrow_layout(parent.ty)?;
+            }
+            base = parent;
+        }
         let ty = reference(self.prog, x.ty);
         self.prog.strict_aliasing_off = true;
         Ok(expr(x.loc, ty, EK::Addr(place)))

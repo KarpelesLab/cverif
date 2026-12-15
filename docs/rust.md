@@ -919,8 +919,17 @@ requirements.
   captures the intervening fixed array, including an empty one, by
   value or by reference. With a known layout, `ref` and `ref mut`
   bind the original place, including an indexed place. The initializer
-  runs once before any binding shadows a name. Borrowing tuple fields
-  through a pattern and edition-dependent binding modes are unsupported.
+  runs once before any binding shadows a name.
+- Local tuple patterns can borrow fields explicitly, as in
+  `let (ref a, ref mut b) = pair;`, or implicitly with
+  `let (a, b) = &mut pair;`. Updating `*b` changes `pair.1`. A tuple
+  produced by a block, call or conditional has its own temporary storage.
+  The verifier assumes declaration order with natural alignment for
+  pairs of primitive integers, floats and booleans, and for larger
+  tuples of those types with uniform widths. The verdict lists the
+  assumed field offsets, size and alignment. Tuple references in
+  function signatures, tuple layout queries, potentially promoted tuple
+  constants and edition-dependent binding modes remain unsupported.
 - Scalar `const` items, byte literals, tuple bindings, and fieldless enums
   with an explicit integer representation are supported. Enum input values
   are assumed to have a declared discriminant. The verdict lists this

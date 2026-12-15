@@ -194,10 +194,7 @@ impl<'a> Bindings<'a> {
         }
         let ty = value.ty;
         if borrowed || pat.t.iter().any(|t| t.text == "ref") {
-            p.names.types.require_borrow(p.prog, ty)?;
-            if types::is_tuple(p.prog, ty) {
-                return Err("borrowing a tuple pattern needs a known layout".into());
-            }
+            p.local_borrow_layout(ty)?;
         }
         let array = memory::fixed(p.prog, ty);
         let opener = match pat.peek() {
@@ -259,6 +256,42 @@ impl<'a> Bindings<'a> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    // References to fields of a local tuple may expose byte offsets. The
+    // layout assumption is independent of how a tuple is passed in
+    // registers. Keep the general private-layout guard for signatures.
+    pub(super) fn local_borrow_layout(&mut self, ty: TypeId) -> Result<()> {
+        if !types::is_tuple(self.prog, ty) {
+            return self.names.types.require_borrow(self.prog, ty);
+        }
+        if self.prog.rust_layouts.contains_key(&ty) {
+            return Ok(());
+        }
+        let Type::Record(id) = *self.prog.ty(ty) else {
+            unreachable!()
+        };
+        let record = &self.prog.records[id as usize];
+        let fields = &record.fields;
+        // On Thumb the final tuple field can have a different width in
+        // a pair. For larger tuples, Rust may reorder preceding fields.
+        let scalar = |ty| expr::integer(ty) || matches!(ty, BOOL | FLOAT | DOUBLE);
+        if fields.len() < 2
+            || fields.iter().any(|f| !scalar(f.ty))
+            || fields.len() > 2
+                && fields
+                    .iter()
+                    .any(|f| self.prog.bits(f.ty) != self.prog.bits(fields[0].ty))
+        {
+            return Err("unsupported local Rust tuple layout".into());
+        }
+        let offsets = fields.iter().map(|f| f.offset).collect::<Vec<_>>();
+        let fact = format!(
+            "Rust local tuple layout assumes byte offsets {offsets:?} in field order, size={} align={}",
+            record.size, record.align
+        );
+        self.prog.rust_layouts.insert(ty, fact);
+        Ok(())
+    }
+
     pub(super) fn destructure(&mut self, c: &mut Cursor<'a>) -> Result<SK> {
         let pat = take_pattern(c, true)?;
         let ty = if c.eat(":") { Some(self.local_type(c)?) } else { None };
@@ -267,16 +300,25 @@ impl<'a> Parser<'_, 'a> {
         if unit && ty.is_some_and(|ty| ty != VOID) {
             return Err("expected Rust unit binding".into());
         }
+        let mut source = *c;
         let value = self.value(c, if unit { Some(VOID) } else { ty })?;
+        source.t = &source.t[..source.t.len() - c.t.len()];
         c.expect(";")?;
         if unit {
             return Ok(SK::Expr(value));
         }
         // An explicit ref to an existing place must retain its identity.
         // Saving the address also evaluates an effectful base only once.
-        let place = !memory::is_ref(self.prog, value.ty)
-            && pat.t.iter().any(|t| t.text == "ref")
-            && matches!(value.kind, EK::Load(_));
+        let explicit = pat.t.iter().any(|t| t.text == "ref");
+        if explicit {
+            self.check_tuple_temporary(&value)?;
+        }
+        // A block such as { pair } produces a new value even when its
+        // lowered expression is a load of pair. Give it separate storage.
+        let place = explicit
+            && !memory::is_ref(self.prog, value.ty)
+            && matches!(value.kind, EK::Load(_))
+            && (!types::is_tuple(self.prog, value.ty) || memory::place_operand(source)?);
         let value = if place { self.borrow(value)? } else { value };
         let loc = value.loc;
         let (save, value) = self.save("<pattern>", value);
