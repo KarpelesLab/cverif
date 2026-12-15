@@ -438,11 +438,13 @@ pub(crate) struct Writes {
     /// (Parameter, byte offset that must give a non-null address) to
     /// a mask of words, relative to the parameter itself.
     pub guarded: BTreeMap<(usize, u32), StoreMask>,
+    /// A checked wipe writes through argument i for the byte count in j.
+    pub sized: BTreeSet<(usize, usize)>,
 }
 
 impl Writes {
     pub fn is_empty(&self) -> bool {
-        self.direct.is_empty() && self.guarded.is_empty()
+        self.direct.is_empty() && self.guarded.is_empty() && self.sized.is_empty()
     }
 
     pub fn intersect(&mut self, other: &Self) {
@@ -453,6 +455,7 @@ impl Writes {
             *m != 0
         });
         intersect_guards(&mut self.guarded, &other.guarded);
+        self.sized.retain(|pair| other.sized.contains(pair));
     }
 }
 
@@ -1299,7 +1302,7 @@ impl Spec {
                     n.clone(),
                     Writes {
                         direct: w.iter().map(|(&i, &(m, z))| (i, (m.into(), z))).collect(),
-                        guarded: BTreeMap::new(),
+                        ..Writes::default()
                     },
                 )
             })
@@ -1476,6 +1479,9 @@ impl Spec {
             written_masks: BTreeMap::new(),
             path_guards: BTreeMap::new(),
             guarded_words: None,
+            count_params: HashMap::new(),
+            path_sized: BTreeSet::new(),
+            sized_writes: None,
             assumed_written: BTreeSet::new(),
             wants_written: BTreeSet::new(),
             fresh: Vec::new(),
@@ -1528,6 +1534,9 @@ impl Spec {
                 || crate::rust::tagged::slice_variant(prog, ty).is_some();
             let mut leaves: Vec<T> = Vec::new();
             let w = words.get(i).map_or(&[][..], |w| &w[..]);
+            if prog.is_integer(ty) && w == [a] && ctx.tm.width(a) == 32 && matches!(ctx.tm.node(a), Node::Sym(_)) {
+                c.count_params.insert(a, i);
+            }
             if slice && (mark.pointee || mark.value) && w.len() != 2 {
                 c.unsupported = Some(format!("expected both words of Rust slice parameter {name}"));
             }
@@ -2028,6 +2037,10 @@ pub struct Checker {
     // all returning paths. None until the first return.
     path_guards: BTreeMap<(usize, u32), StoreMask>,
     pub(crate) guarded_words: Option<BTreeMap<(usize, u32), StoreMask>>,
+    // An exact, single-word scalar parameter can carry a wipe length.
+    count_params: HashMap<T, usize>,
+    path_sized: BTreeSet<(usize, usize)>,
+    pub(crate) sized_writes: Option<BTreeSet<(usize, usize)>>,
     /// Callees whose [`Checker::written_words`] the result took (see [`Spec::written_words`]):
     /// it rests on their checks saying so.
     pub assumed_written: BTreeSet<String>,
@@ -3938,6 +3951,38 @@ impl Checker {
         self.written.push((addr, n));
     }
 
+    /// A verified wipe contract writes exactly n bytes. Keep a symbolic
+    /// length only when both machine operands are unmodified parameters.
+    /// A conditional or shortened wipe gives no such guarantee (#74).
+    pub(crate) fn wrote_wipe(&mut self, ctx: &Ctx, dst: T, n: T) {
+        if let Some(bytes) = ctx.tm.as_const(n) {
+            self.wrote(ctx, dst, bytes as u32);
+        } else if ctx.guards.is_empty()
+            && let Some(&i) = self.ptr_params.get(&dst)
+            && let Some(&j) = self.count_params.get(&n)
+        {
+            self.path_sized.insert((i, j));
+        }
+    }
+
+    /// Use only complete words that the actual length at this call
+    /// covers. Secret stores by the wrapper still take precedence.
+    pub(crate) fn call_writes(&mut self, ctx: &mut Ctx, callee: &str, i: usize, args: &[T], record: bool) -> StoreMask {
+        let mut mask = self.writes_at(ctx, callee, i, args[i], record);
+        if let Some(writes) = self.spec.written.get(callee) {
+            for &(_, j) in writes.sized.range((i, 0)..=(i, usize::MAX)) {
+                if let Some(&n) = args.get(j)
+                    && ctx.tm.width(n) == 32
+                    && let Some(bytes) = ctx.tm.as_const(n)
+                {
+                    let full = bytes.min(STORE_BYTES as u64) & !3;
+                    mask |= word_mask(0, full).unwrap_or(0);
+                }
+            }
+        }
+        mask
+    }
+
     /// A call to `callee` (whose code is checked here) with arguments `args` returned: the
     /// words it writes behind its pointer parameters on every path that returns (see
     /// [`Spec::written_words`]) are written, from the addresses the arguments hold.  The
@@ -3946,7 +3991,7 @@ impl Checker {
     /// again whenever what the callee's check finds changes.
     pub fn wrote_callee(&mut self, ctx: &mut Ctx, callee: &str, args: &[T]) {
         for (i, &v) in args.iter().enumerate() {
-            let w = self.writes_at(ctx, callee, i, v, true);
+            let w = self.call_writes(ctx, callee, i, args, true);
             for (off, n) in store_runs(w) {
                 let a = ctx.tm.add_const(v, off as u64);
                 self.wrote(ctx, a, n);
@@ -4053,6 +4098,10 @@ impl Checker {
     /// the claim is not proved, and the words are not given to callers (see
     /// `verify::ct_hooks::ct_auto`).
     pub fn return_written(&mut self, ctx: &mut Ctx) {
+        match &mut self.sized_writes {
+            Some(previous) => previous.retain(|pair| self.path_sized.contains(pair)),
+            None => self.sized_writes = Some(self.path_sized.clone()),
+        }
         match &mut self.guarded_words {
             Some(previous) => intersect_guards(previous, &self.path_guards),
             None => self.guarded_words = Some(self.path_guards.clone()),
@@ -4379,6 +4428,7 @@ impl Checker {
         // join, knows of no byte written before it: see `Checker::wrote`.)
         self.written.clear();
         self.path_guards.clear();
+        self.path_sized.clear();
         self.fresh.clear();
         self.world_events.clear();
     }
@@ -4623,6 +4673,7 @@ impl Checker {
         self.failing = false;
         self.written.clear();
         self.path_guards.clear();
+        self.path_sized.clear();
         self.fresh.clear();
         self.world_events.clear();
         if self.secret != self.entry.0
@@ -4689,6 +4740,7 @@ impl Checker {
         self.steps = true;
         self.written.clear();
         self.path_guards.clear();
+        self.path_sized.clear();
         self.fresh.clear();
         self.world_events.clear();
         let mut secret = self.entry.0.clone();

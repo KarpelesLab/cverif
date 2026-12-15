@@ -3000,3 +3000,37 @@ fn static_pointer_getter() {
         }
     }
 }
+
+#[test]
+fn sized_wipe_in_marked_wrapper() {
+    let src = root().join("tests/corpus/ct_sized_wipe.c");
+    for cc in [GCC, CLANG] {
+        if !cc.available() {
+            continue;
+        }
+        for flag in [None, Some("SKIP"), Some("SHORT"), Some("PARTIAL"), Some("OVERWRITE")] {
+            let defs = flag.as_slice();
+            let obj = cc.try_compile_with(&src, "cortex-m4", "-Os", defs).unwrap();
+            let mut opts = options();
+            opts.ct.funcs.extend([
+                ("wipe".into(), vec!["*0".into()]),
+                ("init".into(), vec!["*0".into()]),
+                ("entry".into(), vec!["0".into()]),
+            ]);
+            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            for name in ["finish", "entry"] {
+                let f = func(&r, name);
+                if flag.is_some() {
+                    assert!(
+                        matches!(&f.status, Status::CtViolation(_)),
+                        "{} {flag:?} {f:?}",
+                        cc.name
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{} {f:?}", cc.name);
+                    assert_eq!(claim(f), "proved", "{} {f:?}", cc.name);
+                }
+            }
+        }
+    }
+}

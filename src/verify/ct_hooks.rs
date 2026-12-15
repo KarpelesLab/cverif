@@ -446,6 +446,19 @@ pub(super) fn ct_event(
             ct.memory_to(m.at, name);
         }
         if let Some((dest, w)) = write {
+            // A linked wipe can be called through a wrapper whose length
+            // becomes constant only at the outer call. Take the actual
+            // ABI operands and require the linked routine's contract.
+            if code
+                && matches!(
+                    routine,
+                    "explicit_bzero" | "bzero" | "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8"
+                )
+                && matches!(w, crate::ct::MemWrite::Fill(None))
+            {
+                note_meaning(job, routine);
+                ct.wrote_wipe(ctx, m.regs[0], m.regs[1]);
+            }
             // (A memory routine whose meaning is taken writes every byte of its length, which
             // the source's range of a constant length says: see `ct::Checker::wrote`.)
             if meant
@@ -598,7 +611,7 @@ pub(super) fn ct_event(
     let written: Vec<crate::ct::StoreMask> = (0..vals.len())
         .map(|i| {
             if body.is_some() {
-                ct.writes_at(ctx, name, i, vals[i], false)
+                ct.call_writes(ctx, name, i, &vals, false)
             } else {
                 0
             }
@@ -1069,6 +1082,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
                 .filter_map(|(&i, &(w, z))| w.filter(|&w| w != 0).map(|w| (i, (w, z))))
                 .collect(),
             guarded: c.guarded_words.clone().unwrap_or_default(),
+            sized: c.sized_writes.clone().unwrap_or_default(),
         },
         assumed_written: c.assumed_written.iter().cloned().collect(),
         wants_written: c.wants_written.iter().cloned().collect(),
