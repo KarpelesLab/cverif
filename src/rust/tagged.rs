@@ -398,6 +398,17 @@ fn last_payload(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &
     Ok(inner)
 }
 
+/// rustc uses an i1 scalar for bool and for an unsigned
+/// one-byte enum with exactly the two discriminants zero and one.
+pub(crate) fn boolean_scalar(p: &Program, ty: TypeId) -> bool {
+    ty == BOOL
+        || p.bits(ty) == 8
+            && !p.is_signed(ty)
+            && p.rust_enums
+                .get(&ty)
+                .is_some_and(|tags| tags.len() == 2 && tags.iter().all(|&tag| tag <= 1))
+}
+
 fn numeric_scalar(ty: TypeId) -> bool {
     expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)
 }
