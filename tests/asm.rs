@@ -405,6 +405,50 @@ fn real_cmsis_header() {
     }
 }
 
+/// #159. The handler can both observe the initializer and change the
+/// array. Check each change of source against the same GCC object.
+#[test]
+fn svc_local_array() {
+    if !have(GCC) {
+        return;
+    }
+    let source = r#"
+        unsigned sample(unsigned x) {
+            unsigned pair[2] = {x, 7};
+            register unsigned *p __asm__("r0") = pair;
+            __asm__ volatile("svc #2" : "+r"(p) : : "memory");
+            return pair[1];
+        }
+    "#;
+    let src = tmp("svc_local.c");
+    std::fs::write(&src, source).unwrap();
+    for cpu in ["cortex-m0", "cortex-m3"] {
+        let obj = compile(GCC, &src, cpu, "-Os", &[]);
+        let report = check(&obj, &src);
+        assert_eq!(report.funcs.len(), 1);
+        assert_eq!(report.funcs[0].status, Status::Proved, "{cpu}");
+        let changed = tmp("svc_changed.c");
+        for altered in [
+            source.replace("{x, 7}", "{x, 8}"),
+            source.replace("return pair[1]", "return 7"),
+            source.replace("= pair;", "= pair + 1;"),
+        ] {
+            std::fs::write(&changed, &altered).unwrap();
+            let r = check(&obj, &changed);
+            let status = &r.funcs[0].status;
+            assert!(matches!(status, Status::Mismatch(_)), "{cpu}: {altered} -> {status:?}");
+        }
+        // Without the memory clobber no escaped object is recorded.
+        std::fs::write(&changed, source.replace(r#" : : "memory""#, "")).unwrap();
+        let r = check(&obj, &changed);
+        assert!(
+            matches!(r.funcs[0].status, Status::Unsupported(_)),
+            "{cpu}: {}",
+            describe(&r)
+        );
+    }
+}
+
 /// ARMv8-M's stack limit registers (CMSIS `__set_MSPLIM`, `__get_PSPLIM`, as a startup
 /// routine sets them) are special registers like the others: an `msr` / `mrs` of them is an
 /// event of the binary's matched with the source's.  A write to the other one is a

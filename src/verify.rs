@@ -7430,23 +7430,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let (_, svc_in, svc_out) = svc_regs(&ev.name);
                 let arg = match arg {
                     None if !svc_in.is_empty() => {
-                        // The registers an `svc` hands to its handler, as one value.
-                        let vals: Vec<T> = svc_in.iter().map(|&r| m.regs[r as usize]).collect();
-                        if ev.args.len() != vals.len() {
+                        if ev.args.len() != svc_in.len() {
                             return Err(Stop::Mismatch(
                                 format!("binary executes `{name}` with different operands than the source"),
                                 None,
                             ));
                         }
-                        for (i, (&(want, _), &got)) in ev.args.iter().zip(&vals).enumerate() {
-                            let what = format!("register r{} handed to `{name}` (event #{})", svc_in[i], k + 1);
-                            // A pointer to a string literal may be to any copy of its bytes
-                            // that is the program's own, as for every other value the source
-                            // hands over (`literal_pointer`, #116).
-                            match literal_pointer(ctx, job, &cx, (want, got), &what) {
-                                Some(r) => r?,
-                                None => prove_eq(ctx, want, got, &what)?,
-                            }
+                        // As for call arguments, bind any local handed to the handler to
+                        // its live stack slot before match_memory checks its contents.
+                        // Only an event with a memory clobber records escaped objects.
+                        esc.sp = Some(m.regs[13]);
+                        for (&(want, _), &r) in ev.args.iter().zip(&svc_in) {
+                            let what = format!("register r{r} handed to `{name}` (event #{})", k + 1);
+                            match_value(ctx, job, &cx, &mut esc, ev, (want, m.regs[r as usize]), &what)?;
                         }
                         None
                     }

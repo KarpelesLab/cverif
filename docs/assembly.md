@@ -194,6 +194,14 @@ the instruction and is unknown after it, so a store moved out of a critical sect
 compiler emits for the fence builtins. In `--compare` mode, where no source says which
 registers a supervisor call uses, an `svc` is compared like a call to an external function.
 
+For a supervisor call with a memory clobber, an input in `r0`–`r3` or
+`r12` can point into a local object. The verifier matches the address
+to a live stack slot and checks the initialized bytes of the whole
+object at the call. The handler can change those bytes, so a later
+read must account for the new contents. For instance, if the input
+points to a two-word array initialized with `{x, 7}`, returning `7`
+after the call can differ from returning the second word.
+
 ## Functions written in assembly
 
 For a naked function (`__attribute__((naked))`) written entirely in `asm`, cverif
