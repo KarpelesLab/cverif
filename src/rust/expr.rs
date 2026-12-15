@@ -1263,6 +1263,11 @@ impl<'a> Parser<'_, 'a> {
                 let op = c.next()?;
                 let start = c.t;
                 let x = self.parse_expr(c, 11, depth + 1)?;
+                if self.names.types.is_struct(x.ty)
+                    && let Some(unary) = operators::unary(op)
+                {
+                    return self.operator_call(unary, x, None);
+                }
                 let literal = start[..start.len() - c.t.len()]
                     .iter()
                     .all(|t| matches!(t.text, "(" | ")") || t.text.starts_with(|c: char| c.is_ascii_digit()));
@@ -1596,8 +1601,12 @@ impl<'a> Parser<'_, 'a> {
                 {
                     let mut args = c.group("(")?;
                     let left = self.parse_expr(&mut args, 1, depth + 1)?;
-                    args.expect(",")?;
-                    let right = self.parse_expr(&mut args, 1, depth + 1)?;
+                    let right = if op.has_rhs() {
+                        args.expect(",")?;
+                        Some(self.parse_expr(&mut args, 1, depth + 1)?)
+                    } else {
+                        None
+                    };
                     args.eat(",");
                     args.done()?;
                     return self.operator_call(op, left, right);
@@ -1782,7 +1791,7 @@ impl<'a> Parser<'_, 'a> {
                     if self.names.types.is_struct(x.ty)
                         && let Some(operator) = operators::binary(op)
                     {
-                        self.operator_call(operator, x, y)?
+                        self.operator_call(operator, x, Some(y))?
                     } else {
                         self.binary(op, x, y)?
                     }

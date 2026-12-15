@@ -256,7 +256,7 @@ impl<'s> V0<'s> {
             let expected = if path == super::conversion::FROM {
                 "from"
             } else {
-                super::operators::standard(&path)?.method
+                super::operators::standard(&path).filter(|op| op.has_rhs())?.method
             };
             self.rest = external.rest;
             let input = self.named_type()?;
@@ -847,6 +847,10 @@ mod tests {
             }
         }
         assert!(decode(&mixed.replace("AddmE", "AddmmE")).is_none());
+        // Neg and Not have no RHS type parameter.
+        let neg = mixed.replace("AddmE3add", "NegmE3neg");
+        assert!(decode(&neg).is_none());
+        assert!(decode(&neg.replace("5arith3NegmE3neg", "3bit3NotmE3not")).is_none());
     }
 
     #[test]

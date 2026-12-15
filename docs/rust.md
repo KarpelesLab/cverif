@@ -594,8 +594,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.
-- A local, non-generic struct can implement the binary arithmetic,
-  bitwise and shift traits in `core::ops` or `std::ops`. For example,
+- A local, non-generic struct can implement `Neg` for unary `-`, `Not`
+  for unary `!`, and the binary arithmetic, bitwise and shift traits
+  in `core::ops` or `std::ops`. A unary operation consumes the struct and
+  can return a different type through `Self::Output`. For example,
   `impl Add for Word` and `impl Add<u32> for Word` can coexist. The
   verifier evaluates both operands from left to right and checks the
   selected method with its declared `Output` type. The right operand can

@@ -7,25 +7,27 @@ use cverif::{
 mod rust_source;
 
 #[test]
-fn rustc_binary_operators_use_the_selected_body_and_preserve_operand_order() {
+fn rustc_operators_use_the_selected_body_and_preserve_operand_order() {
     let changed = include_str!("corpus/rust_operators.rs")
         .replace("^ 17", "^ 16")
         .replace("^ 5", "^ 7")
         .replace("self.0 | rhs.0", "self.0 ^ rhs.0")
         .replace("left.0 = y", "left.0 = y ^ 1")
         .replace("^ 23", "^ 22")
-        .replace("wrapping_add(7)", "wrapping_add(8)");
+        .replace("wrapping_add(7)", "wrapping_add(8)")
+        .replace("wrapping_sub(13)", "wrapping_sub(14)")
+        .replace("^ 67", "^ 66");
     let p = parse_text("rust_operators.rs", &changed).unwrap();
-    // Three implementations are deliberately out of line. Older rustc
+    // Five implementations are deliberately out of line. Older rustc
     // versions default to legacy symbol mangling even in edition 2024.
     rust_source::check_fixture_with_flags(
         "rust_operators",
-        9,
+        12,
         &Default::default(),
         &["-C", "symbol-mangling-version=v0"],
         |image| {
             let r = verify(&p, image, &Default::default());
-            assert_eq!(r.funcs.len(), 9, "{:?}", r.absent);
+            assert_eq!(r.funcs.len(), 12, "{:?}", r.absent);
             for f in r.funcs {
                 assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
             }
@@ -166,4 +168,43 @@ fn overlapping_operand_types_are_not_selected_by_declaration_order() {
         assert!(matches!(status(&source), Status::Unsupported(_)), "{source}");
     }
     assert_eq!(status(&src.replace("usize", "u8")), Status::Proved);
+}
+
+#[test]
+fn unary_dispatch_requires_a_complete_by_value_trait_method() {
+    let src = "#[repr(transparent)] struct W(u32);
+        use core::ops::Neg as Flip;
+        impl Flip for W { type Output = u32; fn neg(self) -> Self::Output { self.0 } }
+        impl W { fn neg(self) -> u32 { self.0 ^ 1 } }
+        #[no_mangle] fn f(x:u32) -> u32 { -W(x) }";
+    for body in ["-W(x)", "Flip::neg(W(x),)", "<W as Flip>::neg(W(x))"] {
+        assert_eq!(status(&src.replace("-W(x)", body)), Status::Proved, "{body}");
+    }
+    assert!(matches!(
+        status(&src.replace("-W(x)", "W(x).neg()")),
+        Status::Mismatch(_)
+    ));
+    let not = src
+        .replace("core::ops::Neg", "std::ops::Not")
+        .replace("neg(", "not(")
+        .replace("-W(x)", "!W(x)");
+    assert_eq!(status(&not), Status::Proved);
+    for s in [
+        src.replace("core::ops::Neg", "local::ops::Neg"),
+        src.replace("impl Flip for", "impl Flip<W> for"),
+        src.replace("impl Flip for W", "impl Flip for &W"),
+        src.replace("fn neg(self) -> Self", "fn neg(&self) -> Self"),
+        src.replace("fn neg(self) -> Self", "fn neg(self, x:u32) -> Self"),
+        src.replace("type Output = u32;", ""),
+        src.replace("type Output = u32;", "type Output = u16;")
+            .replace("Self::Output", "u32"),
+        src.replace("impl Flip", "#[cfg(feature=\"unknown\")] impl Flip"),
+        src.replace("-W(x)", "Flip::neg(W(x), W(x))"),
+        src.replace("-W(x)", "<W as Flip<W>>::neg(W(x))"),
+        not.replace("std::ops::Not", "core::ops::Neg"),
+        not.replace("std::ops::Not", "other::std::ops::Not"),
+    ] {
+        let result = status(&s);
+        assert!(matches!(result, Status::Unsupported(_)), "{s} {result:?}");
+    }
 }

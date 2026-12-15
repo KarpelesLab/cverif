@@ -1,8 +1,15 @@
-//! Rust binary operators take both operands by value. Resolve the language
-//! trait directly, independently of the methods in scope for dot syntax.
+//! Resolve Rust operator traits directly, independently of the methods
+//! in scope for dot syntax. Unary and binary operators consume their inputs.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Unary,
+    Binary,
+}
+
 pub(super) struct Operator {
+    kind: Kind,
     pub token: &'static str,
     pub method: &'static str,
     public: &'static str,
@@ -11,9 +18,10 @@ pub(super) struct Operator {
 
 // Public re-exports and rustc's defining paths are different. Keep both
 // spellings explicit, so a local trait named Add cannot supply '+'.
-macro_rules! binary {
-    ($token:literal, $method:literal, $module:literal, $name:literal) => {
+macro_rules! operator {
+    ($kind:ident, $token:literal, $method:literal, $module:literal, $name:literal) => {
         Operator {
+            kind: Kind::$kind,
             token: $token,
             method: $method,
             public: concat!("ops::", $name),
@@ -22,30 +30,36 @@ macro_rules! binary {
     };
 }
 
-const BINARY: &[Operator] = &[
-    binary!("+", "add", "arith", "Add"),
-    binary!("-", "sub", "arith", "Sub"),
-    binary!("*", "mul", "arith", "Mul"),
-    binary!("/", "div", "arith", "Div"),
-    binary!("%", "rem", "arith", "Rem"),
-    binary!("&", "bitand", "bit", "BitAnd"),
-    binary!("|", "bitor", "bit", "BitOr"),
-    binary!("^", "bitxor", "bit", "BitXor"),
-    binary!("<<", "shl", "bit", "Shl"),
-    binary!(">>", "shr", "bit", "Shr"),
+const OPERATORS: &[Operator] = &[
+    operator!(Unary, "-", "neg", "arith", "Neg"),
+    operator!(Unary, "!", "not", "bit", "Not"),
+    operator!(Binary, "+", "add", "arith", "Add"),
+    operator!(Binary, "-", "sub", "arith", "Sub"),
+    operator!(Binary, "*", "mul", "arith", "Mul"),
+    operator!(Binary, "/", "div", "arith", "Div"),
+    operator!(Binary, "%", "rem", "arith", "Rem"),
+    operator!(Binary, "&", "bitand", "bit", "BitAnd"),
+    operator!(Binary, "|", "bitor", "bit", "BitOr"),
+    operator!(Binary, "^", "bitxor", "bit", "BitXor"),
+    operator!(Binary, "<<", "shl", "bit", "Shl"),
+    operator!(Binary, ">>", "shr", "bit", "Shr"),
 ];
 
 pub(super) fn import(names: &Names, path: &str) -> Option<&'static Operator> {
     let item = names.standard_item(path)?;
-    BINARY.iter().find(|op| op.public == item)
+    OPERATORS.iter().find(|op| op.public == item)
 }
 
 pub(super) fn standard(path: &str) -> Option<&'static Operator> {
-    BINARY.iter().find(|op| op.interface == path)
+    OPERATORS.iter().find(|op| op.interface == path)
+}
+
+pub(super) fn unary(token: &str) -> Option<&'static Operator> {
+    OPERATORS.iter().find(|op| op.kind == Kind::Unary && op.token == token)
 }
 
 pub(super) fn binary(token: &str) -> Option<&'static Operator> {
-    BINARY.iter().find(|op| op.token == token)
+    OPERATORS.iter().find(|op| op.kind == Kind::Binary && op.token == token)
 }
 
 // Called only for impls still unreadable after all aliases and records
@@ -80,7 +94,7 @@ impl Names {
 // normalization to a source projection such as <Word as Add<Word>>.
 pub(super) fn normalize(interface: String, owner: TypeId, names: &Names) -> String {
     if let Some((path, arg)) = interface.split_once('<')
-        && standard(path).is_some()
+        && standard(path).is_some_and(Operator::has_rhs)
         && let Some(name) = names.types.paths.get(&owner)
         && arg.strip_suffix('>') == Some(name)
     {
@@ -90,13 +104,17 @@ pub(super) fn normalize(interface: String, owner: TypeId, names: &Names) -> Stri
 }
 
 impl Operator {
+    pub(super) fn has_rhs(&self) -> bool {
+        self.kind != Kind::Unary
+    }
+
     pub(super) fn implementation<'d, 'a>(
         &self,
         d: &Decl<'a>,
         names: &Names,
         mut head: Cursor<'a>,
     ) -> Option<methods::Implementation<'d, 'a>> {
-        let args = if head.peek() == "<" {
+        let args = if self.has_rhs() && head.peek() == "<" {
             impls::arguments(&mut head, false).ok()?
         } else {
             Vec::new()
@@ -136,6 +154,17 @@ impl Operator {
     // Check the declaration once, before either infix or qualified calls
     // can reach the body. The signature parser has resolved Self::Output.
     pub(super) fn signature(&self, names: &Names, owner: TypeId, path: &str, ft: &FuncType) -> Result<()> {
+        let output = names.item_path(Some(owner), Some(path), "", "Output");
+        if names.types.named.get(&output) != Some(&ft.ret) || ft.params.first() != Some(&owner) {
+            return Err("unsupported Rust operator signature".into());
+        }
+        if !self.has_rhs() {
+            return if ft.params.len() == 1 && path == self.interface {
+                Ok(())
+            } else {
+                Err("unsupported unary Rust operator signature".into())
+            };
+        }
         let rhs = if path == self.interface {
             owner
         } else {
@@ -147,8 +176,7 @@ impl Operator {
                 .or_else(|| names.types.named.get(arg).copied())
                 .ok_or("unknown Rust operator type")?
         };
-        let output = names.item_path(Some(owner), Some(path), "", "Output");
-        if ft.params != [owner, rhs] || names.types.named.get(&output) != Some(&ft.ret) {
+        if ft.params != [owner, rhs] {
             return Err("unsupported Rust operator signature".into());
         }
         Ok(())
@@ -172,7 +200,12 @@ impl Operator {
                 head.expect("(")?;
                 head.eat("mut");
                 head.expect("self")?;
-                head.expect(",")?;
+                if self.has_rhs() {
+                    head.expect(",")?;
+                } else {
+                    head.eat(",");
+                    head.expect(")")?;
+                }
                 method = true;
             } else {
                 return Err("unknown Rust operator member".into());
@@ -186,7 +219,7 @@ impl Operator {
 }
 
 impl Parser<'_, '_> {
-    pub(super) fn operator_call(&mut self, op: &Operator, left: Expr, right: Expr) -> Result<Expr> {
+    pub(super) fn operator_call(&mut self, op: &Operator, left: Expr, right: Option<Expr>) -> Result<Expr> {
         let owner = left.ty;
         if self.names.core_shadowed || self.names.unresolved_operator(owner, op.method) {
             return Err(format!("unresolved Rust operator '{}'", op.token));
@@ -203,12 +236,14 @@ impl Parser<'_, '_> {
             if f.unsupported.is_some() || f.opaque {
                 return Err("unsupported Rust operator implementation".into());
             }
-            let rhs = *ft.params.get(1).ok_or("missing Rust operator operand")?;
-            if right.ty != rhs
-                && !(right.ty == expr::INFER && expr::integer(rhs))
-                && !(right.ty == expr::INFER_FLOAT && expr::float(rhs))
-            {
-                continue;
+            if let Some(right) = &right {
+                let rhs = *ft.params.get(1).ok_or("missing Rust operator operand")?;
+                if right.ty != rhs
+                    && !(right.ty == expr::INFER && expr::integer(rhs))
+                    && !(right.ty == expr::INFER_FLOAT && expr::float(rhs))
+                {
+                    continue;
+                }
             }
             // Several primitive types share a TypeId on Thumb. Neither
             // item order nor the expected output can break such a tie.
@@ -218,7 +253,11 @@ impl Parser<'_, '_> {
         }
         let (id, ft) = chosen.ok_or_else(|| format!("missing Rust operator '{}'", op.token))?;
         self.core_paths = true;
-        let right = self.resolve(right, ft.params[1])?;
-        Ok(self.call(left.loc, id, ft, vec![left, right]))
+        let loc = left.loc;
+        let mut args = vec![left];
+        if let Some(right) = right {
+            args.push(self.resolve(right, ft.params[1])?);
+        }
+        Ok(self.call(loc, id, ft, args))
     }
 }

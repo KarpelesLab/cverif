@@ -150,3 +150,28 @@ fn bump(x: &mut u32) -> Word {
 pub fn calls(x: &mut u32) -> u32 {
     bump(x) - bump(x)
 }
+
+use core::ops::{Neg as Invert, Not};
+
+impl Invert for Word {
+    type Output = Self;
+
+    #[inline(never)]
+    fn neg(self) -> Self::Output {
+        Self(self.0.wrapping_sub(13))
+    }
+}
+
+impl Not for Word {
+    type Output = u32;
+
+    #[inline(never)]
+    fn not(self) -> Self::Output {
+        self.0.rotate_left(3) ^ 67
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn unary(x: u32, y: u32) -> <Word as Not>::Output {
+    !-Word(x) ^ y
+}
