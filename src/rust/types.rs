@@ -84,7 +84,7 @@ impl Types {
     }
 }
 
-fn align(n: u32, a: u32) -> Result<u32> {
+pub(super) fn align(n: u32, a: u32) -> Result<u32> {
     n.checked_next_multiple_of(a)
         .filter(|&v| v <= i32::MAX as u32)
         .ok_or_else(|| "Rust struct too large".to_string())
@@ -174,6 +174,23 @@ fn layout_with_alignment(
     members: Vec<(String, TypeId)>,
     modifier: Option<ReprAlign>,
 ) -> Result<TypeId> {
+    let record = fields_layout(prog, members, 0, modifier)?;
+    Ok(install_record(prog, name, record))
+}
+
+pub(super) fn install_record(prog: &mut Program, name: String, mut record: Record) -> TypeId {
+    let id = prog.records.len() as u32;
+    record.name = Some(name.into());
+    prog.records.push(record);
+    prog.intern(Type::Record(id))
+}
+
+pub(super) fn fields_layout(
+    prog: &Program,
+    members: Vec<(String, TypeId)>,
+    mut size: u32,
+    modifier: Option<ReprAlign>,
+) -> Result<Record> {
     // Packing caps each field's alignment, without changing its size
     // or internal offsets. align(N) raises only the record alignment.
     let (mut alignment, cap) = match modifier {
@@ -181,7 +198,6 @@ fn layout_with_alignment(
         Some(ReprAlign::Aligned(n)) => (n, u32::MAX),
         None => (1, u32::MAX),
     };
-    let mut size = 0;
     let mut fields = Vec::new();
     for (name, ty) in members {
         let a = prog.align_of(ty).min(cap);
@@ -200,9 +216,8 @@ fn layout_with_alignment(
             .ok_or("Rust struct too large")?;
     }
     let size = align(size, alignment)?;
-    let id = prog.records.len() as u32;
-    prog.records.push(Record {
-        name: Some(name.into()),
+    Ok(Record {
+        name: None,
         is_union: false,
         fields,
         size,
@@ -211,8 +226,11 @@ fn layout_with_alignment(
         zero_width: Vec::new(),
         bit_runs: Vec::new(),
         anon: Vec::new(),
-    });
-    Ok(prog.intern(Type::Record(id)))
+    })
+}
+
+pub(super) fn enum_repr(name: &str) -> Option<TypeId> {
+    primitive(name).filter(|&ty| !matches!(ty, BOOL | RUST_CHAR | FLOAT | DOUBLE))
 }
 
 // Handle only fieldless enums with an explicit integer representation.
@@ -221,8 +239,7 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     let repr = d
         .export
         .repr
-        .and_then(primitive)
-        .filter(|&t| prog.is_integer(t) && t != BOOL)
+        .and_then(enum_repr)
         .ok_or("expected integer repr on Rust enum")?;
     let mut variants = d.body.ok_or("expected Rust enum body")?;
     let mut values = Vec::new();
@@ -357,7 +374,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 if let Ok(ty) = enumeration(prog, names, d, path) {
                     ty
                 } else if let Ok(ty) = variant::collect(prog, names, d, path) {
-                    names.types.local_only.insert(ty);
+                    if d.export.repr.and_then(enum_repr).is_none() {
+                        names.types.local_only.insert(ty);
+                    }
                     ty
                 } else {
                     return true;

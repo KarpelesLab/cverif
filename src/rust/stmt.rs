@@ -465,6 +465,9 @@ impl<'a> Parser<'_, 'a> {
                 self.constrain(&mut lv, rhs.ty)?;
             }
             let ty = lv.ty;
+            if self.names.types.variant_count.contains_key(&ty) && !matches!(lv.kind, EK::Local(_)) {
+                return Err("writing an entire borrowed Rust enum".into());
+            }
             if !c.t.is_empty() {
                 c.expect(";")?;
             }

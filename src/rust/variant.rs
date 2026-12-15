@@ -1,6 +1,5 @@
-//! Local enums. A private selector and distinct slots for each variant's
-//! scalar fields express construction and matching without assuming a
-//! rustc layout, a niche choice or a calling convention.
+//! Data enums with scalar fields. An integer representation specifies the tag
+//! and payload layout. Other enums get a private layout for local use only.
 
 use super::{block_expr::sequence, expr::expr, *};
 use std::collections::HashSet;
@@ -47,18 +46,32 @@ impl<'s> Tokens<'_, 's> {
 #[derive(Clone)]
 pub(super) struct Variant {
     ty: TypeId,
-    tag: usize,
+    tag: u64,
+    tag_ty: TypeId,
+    core_paths: bool,
     style: &'static str,
     fields: Vec<Field>,
 }
 
 pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) -> Result<TypeId> {
     let mut src = d.body.ok_or("missing Rust enum definition")?;
-    let mut members = vec![("<variant>".into(), UINT)];
+    let repr = d.export.repr.and_then(types::enum_repr);
+    let tag_ty = repr.unwrap_or(UINT);
+    let tag_size = prog.size_of(tag_ty).unwrap();
+    let max = u64::MAX >> (64 - prog.bits(tag_ty) + u8::from(prog.is_signed(tag_ty)));
     let mut variants = vec![];
+    let mut tags = HashSet::new();
+    let mut next = Some(0);
+    let mut core_paths = false;
+    let mut field_count = 0;
+    // repr(Int) is a union of structs that each begin with the tag.
+    // repr(C, Int) places the tag before one union of payload structs.
+    let start = if d.export.repr_c_tag { 0 } else { tag_size };
+    let mut payload_align = 1;
+    let mut size = 0;
     while !src.t.is_empty() {
         let name = modules::join(path, src.variant_name()?);
-        let start = members.len();
+        let mut members = Vec::new();
         let style = match src.peek() {
             "(" => "(",
             "{" => "{",
@@ -68,14 +81,15 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
             let mut fields = src.group(style)?;
             while !fields.t.is_empty() {
                 let field = if style == "(" {
-                    (members.len() - start).to_string()
+                    members.len().to_string()
                 } else {
                     let field = fields.ident()?;
                     fields.expect(":")?;
                     field.to_owned()
                 };
                 let ty = fields.ty(prog, names, &d.module)?;
-                if !prog.is_arith(ty) || members.len() > 96 {
+                field_count += 1;
+                if !prog.is_arith(ty) || field_count > 96 {
                     return Err("unsupported Rust enum payload".into());
                 }
                 members.push((field, ty));
@@ -84,7 +98,22 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
                 }
             }
         }
-        variants.push((name, style, start..members.len()));
+        let tag = if src.eat("=") {
+            let ty = repr.ok_or("expected integer representation on Rust data enum")?;
+            let value = constant::evaluate(prog, names, &d.module, ty, &mut src)?;
+            core_paths |= value.core_paths;
+            value.bits
+        } else {
+            next.ok_or("Rust enum discriminant overflow")?
+        };
+        if !tags.insert(tag) {
+            return Err("duplicate Rust enum discriminant".into());
+        }
+        next = (tag != max).then_some(tag.wrapping_add(1));
+        let layout = types::fields_layout(prog, members, start, None)?;
+        payload_align = payload_align.max(layout.align);
+        size = size.max(layout.size);
+        variants.push((name, style, tag, layout.fields));
         if !src.eat(",") {
             src.done()?;
         }
@@ -92,17 +121,54 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     if variants.is_empty() || variants.len() > 96 {
         return Err("unsupported number of Rust variants".into());
     }
-    let ty = types::layout(prog, format!("Rust enum::{path}"), members)?;
-    let Type::Record(record) = *prog.ty(ty) else {
-        unreachable!()
+    let tag_ty = if let Some(repr) = repr {
+        let ty = prog.distinct_copy(repr);
+        prog.rust_enums.insert(ty, variants.iter().map(|v| v.2).collect());
+        ty
+    } else {
+        UINT
     };
-    let fields = &prog.records[record as usize].fields;
+    let offset = if d.export.repr_c_tag {
+        types::align(tag_size, payload_align)?
+    } else {
+        0
+    };
+    // Only the tag has a type common to all variants. Keep overlapping
+    // payload fields on the individual variants, including their offsets.
+    let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
+    record.align = record.align.max(payload_align);
+    record.size = types::align(size + offset, record.align)?;
+    let ty = types::install_record(prog, format!("Rust enum::{path}"), record);
     names.types.variant_count.insert(ty, variants.len());
-    for (tag, (path, style, range)) in variants.into_iter().enumerate() {
-        let fields = fields[range].to_vec();
-        names.types.variants.insert(path, Variant { ty, tag, style, fields });
+    for (path, style, tag, mut fields) in variants {
+        for field in &mut fields {
+            field.offset += offset;
+        }
+        names.types.variants.insert(
+            path,
+            Variant {
+                ty,
+                tag,
+                tag_ty,
+                core_paths,
+                style,
+                fields,
+            },
+        );
     }
     Ok(ty)
+}
+
+struct Binding<'a> {
+    name: &'a str,
+    field: Field,
+    mutable: bool,
+}
+
+struct Arm {
+    test: Expr,
+    init: Option<Expr>,
+    scope: Vec<u32>,
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -113,7 +179,8 @@ impl<'a> Parser<'_, 'a> {
         src: &mut Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
-        let mut items = vec![(0, expr(loc, UINT, EK::Const(variant.tag as u64)))];
+        self.core_paths |= variant.core_paths;
+        let mut items = vec![(0, expr(loc, variant.tag_ty, EK::Const(variant.tag)))];
         let mut seen = HashSet::new();
         if !variant.style.is_empty() {
             let mut fields = src.group(variant.style)?;
@@ -142,16 +209,6 @@ impl<'a> Parser<'_, 'a> {
         if seen.len() != variant.fields.len() {
             return Err("missing Rust variant field".into());
         }
-        // The inactive fields have no Rust values. Initialize their private
-        // storage so copying the record and preparing bindings is harmless.
-        let Type::Record(id) = *self.prog.ty(variant.ty) else {
-            unreachable!()
-        };
-        for field in self.prog.records[id as usize].fields.iter().skip(1) {
-            if !seen.contains(&field.offset) {
-                items.push((field.offset, expr(loc, field.ty, EK::Const(0))));
-            }
-        }
         Ok(self.aggregate(loc, variant.ty, items))
     }
 
@@ -166,7 +223,7 @@ impl<'a> Parser<'_, 'a> {
             .get(&self.names.resolve(self.module, &path).ok()?)
     }
 
-    fn variant_bindings(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Vec<(&'a str, Field)>> {
+    fn variant_bindings(&self, variant: &Variant, src: &mut Cursor<'a>) -> Result<Vec<Binding<'a>>> {
         let mut bindings = Vec::new();
         if variant.style.is_empty() {
             return Ok(bindings);
@@ -194,7 +251,7 @@ impl<'a> Parser<'_, 'a> {
             if !seen.insert(field.offset) {
                 return Err("duplicate Rust variant pattern field".into());
             }
-            fields.eat("mut");
+            let mutable = fields.eat("mut");
             let name = fields.binding_name()?;
             if name != "_" {
                 if self.names.may_be_pattern(self.module, name)
@@ -202,7 +259,11 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return Err("expected a simple Rust variant binding".into());
                 }
-                bindings.push((name, field.clone()));
+                bindings.push(Binding {
+                    name,
+                    field: field.clone(),
+                    mutable,
+                });
             }
             if !fields.eat(",") {
                 fields.done()?;
@@ -214,33 +275,64 @@ impl<'a> Parser<'_, 'a> {
         Ok(bindings)
     }
 
-    fn variant_test(
-        &mut self,
-        read: &Expr,
-        saves: &mut Vec<Expr>,
-        variant: &Variant,
-        bindings: Vec<(&str, Field)>,
-    ) -> Result<(Expr, Vec<u32>)> {
-        if read.ty != variant.ty {
-            return Err("Rust variant pattern type mismatch".into());
+    // For `match *p` save p once, leaving the payload in place. A match
+    // on p itself also binds each field by reference (match ergonomics).
+    fn variant_scrutinee(&mut self, value: Expr) -> (Expr, Expr) {
+        let (loc, ty) = (value.loc, value.ty);
+        if let EK::Load(place) = &value.kind
+            && let EK::Deref(pointer) = &place.kind
+            && memory::is_ref(self.prog, pointer.ty)
+        {
+            let (save, read) = self.save("<match>", *pointer.clone());
+            let place = expr(loc, ty, EK::Deref(Box::new(read)));
+            return (save, expr(loc, ty, EK::Load(Box::new(place))));
         }
+        self.save("<match>", value)
+    }
+
+    fn variant_test(&mut self, read: &Expr, variant: &Variant, bindings: Vec<Binding<'_>>) -> Result<Arm> {
         let loc = read.loc;
-        let EK::Load(place) = &read.kind else { unreachable!() };
+        let borrowed = memory::is_ref(self.prog, read.ty);
+        let place = if borrowed && self.prog.pointee(read.ty) == Some(variant.ty) {
+            self.prog.strict_aliasing_off = true;
+            Box::new(expr(loc, variant.ty, EK::Deref(Box::new(read.clone()))))
+        } else if read.ty == variant.ty
+            && let EK::Load(place) = &read.kind
+        {
+            place.clone()
+        } else {
+            return Err("Rust variant pattern type mismatch".into());
+        };
+        self.core_paths |= variant.core_paths;
         let field = |ty, offset| {
             let item = expr(loc, ty, EK::Member(place.clone(), offset));
             expr(loc, ty, EK::Load(Box::new(item)))
         };
         let mut scope = vec![];
-        for (name, f) in bindings {
-            scope.push(self.locals.len() as u32);
-            let (assign, _) = self.save(name, field(f.ty, f.offset));
-            if saves.len() >= 96 {
-                return Err("Rust variant binding limit".into());
+        let mut saves = vec![];
+        for binding in bindings {
+            let f = binding.field;
+            let mut value = field(f.ty, f.offset);
+            if borrowed {
+                if binding.mutable {
+                    return Err("edition-dependent Rust variant binding".into());
+                }
+                value = self.borrow(value)?;
             }
+            scope.push(self.locals.len() as u32);
+            let (assign, _) = self.save(binding.name, value);
             saves.push(assign);
         }
-        let tag = expr(loc, UINT, EK::Const(variant.tag as u64));
-        Ok((self.binary("==", field(UINT, 0), tag)?, scope))
+        let tag = expr(loc, variant.tag_ty, EK::Const(variant.tag));
+        let test = Self::boolean(
+            loc,
+            EK::Bin(BinOp::Eq, Box::new(field(variant.tag_ty, 0)), Box::new(tag)),
+        );
+        Ok(Arm {
+            test,
+            init: saves.into_iter().reduce(sequence),
+            scope,
+        })
     }
 
     pub(super) fn variant_condition(
@@ -252,10 +344,13 @@ impl<'a> Parser<'_, 'a> {
         let bindings = self.variant_bindings(variant, src)?;
         src.expect("=")?;
         let value = self.parse_expr(src, 1, depth + 1)?;
-        let (save, read) = self.save("<pattern>", value);
-        let mut saves = vec![save];
-        let (test, scope) = self.variant_test(&read, &mut saves, variant, bindings)?;
-        Ok((saves.into_iter().rev().fold(test, |rest, s| sequence(s, rest)), scope))
+        let (save, read) = self.variant_scrutinee(value);
+        let Arm { mut test, init, scope } = self.variant_test(&read, variant, bindings)?;
+        if let Some(init) = init {
+            let yes = expr(read.loc, BOOL, EK::Const(1));
+            test = self.binary("&&", test, sequence(init, yes))?;
+        }
+        Ok((sequence(save, test), scope))
     }
 
     pub(super) fn variant_match(
@@ -266,8 +361,8 @@ impl<'a> Parser<'_, 'a> {
         count: usize,
     ) -> Result<Expr> {
         let loc = value.loc;
-        let (save, read) = self.save("<match>", value);
-        let mut saves = vec![save];
+        let (save, read) = self.variant_scrutinee(value);
+        let mut binding_count = 0;
         let mut covered = HashSet::new();
         let mut branches = Vec::new();
         let result = loop {
@@ -277,26 +372,41 @@ impl<'a> Parser<'_, 'a> {
             arms.skip_lints()?;
             let start = self.scope.len();
             let mut tag = None;
+            let mut init = None;
             let mut test = if arms.eat("_") {
                 expr(loc, BOOL, EK::Const(1))
             } else {
                 let variant = self.variant_path(&mut arms).ok_or("unknown Rust variant")?.clone();
                 tag = Some(variant.tag);
                 let bindings = self.variant_bindings(&variant, &mut arms)?;
-                let (test, scope) = self.variant_test(&read, &mut saves, &variant, bindings)?;
-                self.scope.extend(scope);
-                test
+                binding_count += bindings.len();
+                if binding_count > 96 {
+                    return Err("Rust variant binding limit".into());
+                }
+                let arm = self.variant_test(&read, &variant, bindings)?;
+                self.scope.extend(arm.scope);
+                init = arm.init;
+                arm.test
             };
+            // A typed load from an inactive field (e.g. bool) can impose a
+            // false validity constraint on another variant's payload. Bind
+            // only after the tag matches, before either guard or body.
             let guarded = arms.eat("if");
             if guarded {
-                let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
+                let mut guard = self.parse_expr(&mut arms, 1, depth + 1)?;
+                if let Some(init) = init.take() {
+                    guard = sequence(init, guard);
+                }
                 test = self.binary("&&", test, guard)?;
             } else {
                 covered.extend(tag);
             }
             arms.expect("=>")?;
             let block = arms.peek() == "{";
-            let body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            let mut body = self.parse_expr(&mut arms, 1, depth + 1)?;
+            if let Some(init) = init {
+                body = sequence(init, body);
+            }
             self.scope.truncate(start);
             if !arms.eat(",") && !block {
                 arms.done()?;
@@ -307,6 +417,6 @@ impl<'a> Parser<'_, 'a> {
             }
             branches.push((test, body));
         };
-        self.finish_match(loc, saves.into_iter().reduce(sequence).unwrap(), branches, result)
+        self.finish_match(loc, save, branches, result)
     }
 }

@@ -59,7 +59,12 @@ impl<'a> Parser<'_, 'a> {
         let ty = test.ty;
         let test = self.resolve(test, ty)?;
         let mut arms = src.group("{")?;
-        if let Some(&count) = self.names.types.variant_count.get(&ty) {
+        let matched = if memory::is_ref(self.prog, ty) {
+            self.prog.pointee(ty).unwrap()
+        } else {
+            ty
+        };
+        if let Some(&count) = self.names.types.variant_count.get(&matched) {
             return self.variant_match(test, arms, depth, count);
         }
         if option::payload(self.prog, ty).is_some()

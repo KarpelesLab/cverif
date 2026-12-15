@@ -593,6 +593,9 @@ fn signature(
             return Err("128-bit integer passed by value across the Rust C ABI".into());
         }
         names.types.require_layout(ty)?;
+        if names.types.variant_count.contains_key(&ty) {
+            return Err("Rust data enum passed by value".into());
+        }
         if names.types.modified_layout.contains(&ty) {
             return Err("passing a packed or explicitly aligned Rust record by value".into());
         }
@@ -639,6 +642,7 @@ struct Export<'a> {
     naked: bool,
     track_caller: bool,
     repr: Option<&'a str>,
+    repr_c_tag: bool,
     repr_align: Option<types::ReprAlign>,
     symbol: Option<&'a str>,
     unsupported: Option<String>,
@@ -687,8 +691,13 @@ impl<'a> Export<'a> {
                 if self.repr_align.replace(alignment).is_some() {
                     return Err("multiple Rust alignment modifiers".into());
                 }
-            } else if self.repr.replace(hint).is_some() {
-                return Err("multiple Rust representations".into());
+            } else if let Some(previous) = self.repr.replace(hint) {
+                let integer = match (previous, hint) {
+                    ("C", int) | (int, "C") if !self.repr_c_tag && types::enum_repr(int).is_some() => int,
+                    _ => return Err("multiple Rust representations".into()),
+                };
+                self.repr = Some(integer);
+                self.repr_c_tag = true;
             }
             if !args.eat(",") || args.t.is_empty() {
                 return args.done();

@@ -6334,8 +6334,8 @@ impl<'a> CExec<'a> {
             let valid = crate::rust::character::valid(&mut ctx.tm, v);
             ctx.assume(valid)?;
         }
-        // A fieldless Rust enum may only contain one of its declared
-        // discriminants. Use the source declaration even for sparse tags.
+        // A Rust enum tag may only contain one of the discriminants
+        // declared in the source, including for sparse representations.
         if let Some(tags) = self.prog().rust_enums.get(&ty) {
             ctx.rust.enum_values = true;
             let mut valid = ctx.tm.fals();

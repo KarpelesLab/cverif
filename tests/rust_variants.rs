@@ -103,3 +103,102 @@ fn cfg_variants_change_following_discriminants() {
     opts.rust.add_cfg("feature=\"fast\"").unwrap();
     assert_eq!(check(src, &opts), Status::Proved);
 }
+
+#[test]
+fn rustc_explicit_enum_layouts() {
+    rust_source::check_fixture("rust_enum_refs", 8);
+}
+
+fn borrowed(src: &str, code: &[u8]) -> Status {
+    let program = cverif::rust::parse_text("borrowed.rs", src).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let f = verify(&program, &image, &Default::default()).funcs.remove(0);
+    if f.status == Status::Proved {
+        assert!(f.assumes.iter().any(|s| s.contains("valid discriminants")));
+    }
+    f.status
+}
+
+#[test]
+fn inactive_bool_never_restricts_a_byte() {
+    // ldrb r0, [r0, #1]; bx lr
+    let load = &[0x40, 0x78, 0x70, 0x47];
+    for body in [
+        "match *v { V::Flag(b) => b as u8, V::Byte(n) => n }",
+        "match *v { V::Flag(b) if b => 1, V::Byte(n) => n, _ => 0 }",
+        "if let V::Flag(b) = *v { b as u8 } else if let V::Byte(n) = *v { n } else { 0 }",
+    ] {
+        let src = format!(
+            "#[repr(u8)] enum V {{ Flag(bool), Byte(u8) }}
+             #[no_mangle] pub fn f(v:&V)->u8 {{ {body} }}"
+        );
+        assert_eq!(borrowed(&src, load), Status::Proved);
+        let wrong = src.replace("=> n", "=> n & 1").replace("{ n }", "{ n & 1 }");
+        assert!(matches!(borrowed(&wrong, load), Status::Mismatch(_)), "{wrong}");
+    }
+}
+
+#[test]
+fn sparse_tags_and_payload_offsets_matter() {
+    // ldrb r0, [r0]; bx lr
+    let load_tag = &[0x00, 0x78, 0x70, 0x47];
+    let src = "#[repr(u8)] enum V { Byte(u8) = 3, Word(u32) = 17 }
+        #[no_mangle] pub fn f(v:&V)->u8 { match v { V::Byte(_) => 3, V::Word(_) => 17 } }";
+    assert_eq!(borrowed(src, load_tag), Status::Proved);
+    assert!(matches!(
+        borrowed(&src.replace("= 17", "= 18"), load_tag),
+        Status::Mismatch(_)
+    ));
+
+    // In repr(u8) the Byte payload follows the tag. In repr(C, u8)
+    // the shared payload union starts at offset 4 for both variants.
+    let src = "#[repr(u8)] enum V { Byte(u8), Word(u32) }
+        #[no_mangle] pub fn f(v:&V)->u8 { match v { V::Byte(b) => *b, V::Word(_) => 0 } }";
+    // ldrb r1,[r0]; cmp r1,#0; bne 1f; ldrb r0,[r0,#1]; bx lr; 1: movs r0,#0; bx lr
+    let load = &[
+        0x01, 0x78, 0x00, 0x29, 0x01, 0xd1, 0x40, 0x78, 0x70, 0x47, 0x00, 0x20, 0x70, 0x47,
+    ];
+    assert_eq!(borrowed(src, load), Status::Proved);
+    assert!(matches!(
+        borrowed(&src.replace("repr(u8)", "repr(u8, C)"), load),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn enum_layout_does_not_imply_a_calling_convention_or_padding_writes() {
+    for function in [
+        "fn f(v: V) -> u32 { 42 }",
+        "extern \"C\" fn f(v: V) -> u32 { 42 }",
+        "fn f(v: &V) -> V { V::Byte(7) }",
+        "fn f(v: &mut V) { *v = V::Byte(9); }",
+        "fn f(v: &V) -> u8 { match v { V::Byte(mut n) => n, _ => 0 } }",
+    ] {
+        let src = format!("#[repr(C, u8)] enum V {{ Byte(u8), Word(u32) }} #[no_mangle] pub {function}");
+        assert!(matches!(borrowed(&src, &[0x70, 0x47]), Status::Unsupported(_)), "{src}");
+    }
+}
+
+#[test]
+fn borrowed_payload_writes_are_observable() {
+    let src = "#[repr(u8)] enum V { Byte(u8), Empty }
+        #[no_mangle] pub fn f(v:&mut V) { if let V::Byte(n) = v { *n ^= 1; } }";
+    assert!(matches!(borrowed(src, &[0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn invalid_discriminants_and_unrepresented_borrows_are_rejected() {
+    for decl in [
+        "#[repr(u8)] enum V { Byte(u8) = 255, Empty }",
+        "#[repr(i8)] enum V { Byte(u8) = 127, Empty }",
+        "#[repr(u8)] enum V { Byte(u8) = 3, Empty = 3 }",
+        "#[repr(C)] enum V { Byte(u8), Empty }",
+        "#[repr(C, u8, i16)] enum V { Byte(u8), Empty }",
+    ] {
+        let src = format!("{decl} #[no_mangle] pub fn f(v:&V) {{}}");
+        assert!(
+            matches!(borrowed(&src, &[0x70, 0x47]), Status::Unsupported(_)),
+            "{decl}"
+        );
+    }
+}

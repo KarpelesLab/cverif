@@ -904,9 +904,17 @@ requirements.
   are assumed to have a declared discriminant. The verdict lists this
   assumption. A `match` expression can use literals, byte ranges, constants,
   alternatives such as `2 | 3`, bindings, guards and a wildcard. Boolean and
-  enum cases can list all values explicitly. Local enums can have unit,
-  tuple and named variants with scalar fields. Their storage layout stays
-  private, so these values cannot cross a function boundary or be borrowed.
+  enum cases can list all values explicitly.
+- Data enums can have unit, tuple and named variants with scalar fields.
+  With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
+  cverif supports size and alignment queries and passing the enum by
+  reference. An integer representation lays out each variant with its
+  own tag and fields. Adding `C` places a single payload union after
+  the tag. Patterns on `&E` and `&mut E` bind references to the active
+  fields, including for updates through a mutable reference. Matching
+  `*e` copies the bound scalars. Passing a data enum by value and
+  replacing an entire borrowed enum are unsupported. Without a supported
+  integer representation these enums stay local to a function.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`
   to return early for `None` or a matching error type, including in a
