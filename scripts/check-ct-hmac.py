@@ -8,8 +8,18 @@ from pathlib import Path
 
 def required_calls(chains):
     """Include the independently marked initializers and the shared wipe."""
-    calls = {"memzero": set()}
+    calls = {}
     for chain in chains:
+        if chain == "callback":
+            getter = "zkp_context_get_read_only"
+            pubkey = "secp256k1_ec_pubkey_serialize"
+            signature = "secp256k1_ecdsa_recoverable_signature_serialize_compact"
+            calls[pubkey] = {"zkp_ecdsa_get_public_key33", "zkp_ecdsa_get_public_key65"}
+            calls[signature] = {"zkp_ecdsa_sign_digest"}
+            calls[getter] = calls[pubkey] | calls[signature]
+            calls["secp256k1_callback_call"] = {pubkey, signature}
+            continue
+        calls.setdefault("memzero", set())
         if chain in ("keccak", "ed25519"):
             if chain == "ed25519":
                 # This caller reuses its context and can invalidate the
@@ -49,7 +59,7 @@ def check(report, chains):
             if missing:
                 print("  missing callers", ", ".join(sorted(missing)))
                 failed = True
-            if not paths or claim not in ("proved", "bounded"):
+            if not paths or claim not in ("proved", "bounded") or f["status"] in ("mismatch", "ct-violation"):
                 print(" ", f["detail"])
                 failed = True
     return not failed
@@ -58,7 +68,7 @@ def check(report, chains):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="cverif JSON from a marked firmware run")
-    parser.add_argument("chains", nargs="+", choices=["sha256", "sha512", "keccak", "ed25519"])
+    parser.add_argument("chains", nargs="+", choices=["sha256", "sha512", "keccak", "ed25519", "callback"])
     args = parser.parse_args()
     if not check(json.loads(args.report.read_text()), args.chains):
         raise SystemExit(1)

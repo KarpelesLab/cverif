@@ -378,6 +378,15 @@ the paths actually explored contribute to the caller's result. Violations
 and callee obligations still apply. An incomplete exploration bounds
 the caller's timing claim as well.
 
+When an unchecked assembly routine receives secrets, its caller still
+reports the timing violation. For a straight-line integer routine in the
+image, a separate check can bound all its stores outside its own stack
+frame to a range within the first argument's object. It checks the
+machine instructions with arbitrary input registers and verifies that
+the routine restores the stack and preserved registers. All bytes in
+that range can become secret. Earlier secrets elsewhere remain secret.
+The check establishes neither initialization nor constant time.
+
 A helper's check also records the words behind
 each pointer parameter that it writes on every path that returns (by its own stores, a
 memory routine of a constant length, or helpers that write them in turn; where a path
