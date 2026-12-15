@@ -66,7 +66,9 @@ pub(super) struct Names {
     std_shadowed: bool,
     anonymous_imports: HashSet<String>,
     pub objects: super::dynamic::Objects,
-    pub destructors: HashMap<super::TypeId, String>,
+    // A struct can need field cleanup without having a Drop impl
+    // of its own. Only an explicit impl contributes a method path.
+    pub destructors: HashMap<super::TypeId, Option<String>>,
     pub types: super::types::Types,
     modules: HashSet<String>,
     // Resolve aliases after all local declarations are known. An import

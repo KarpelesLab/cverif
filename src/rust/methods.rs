@@ -506,7 +506,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             if pair[0].text == "fn" {
                 let name = pair[1].text;
                 if name == "drop" && !is_trait {
-                    for (owner, bindings) in drops::owners(prog, krate, d)? {
+                    for (owner, bindings) in drops::owners(krate, d)? {
                         let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
                         if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
                             return Err("unsupported Rust Drop body".into());
@@ -514,7 +514,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                         let path = krate
                             .names
                             .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
-                        if krate.names.destructors.insert(owner, path).is_some() {
+                        if krate.names.destructors.insert(owner, Some(path)).is_some() {
                             return Err("duplicate Rust Drop implementation".into());
                         }
                         let mut item = items.pop().unwrap().1;
@@ -532,6 +532,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             }
         }
     }
+    drops::nested_owners(prog, &mut krate.names)?;
     if !krate.names.destructors.is_empty() && shadowed_drop {
         return Err("ambiguous Rust Drop trait".into());
     }

@@ -75,7 +75,10 @@ fn trait_competition_and_drop_are_not_ignored() {
     let p = cverif::rust::parse_text("s.rs", &drop).unwrap();
     assert_eq!(verify(&p, &code, &Default::default()).funcs[0].status, Status::Proved);
     let nested = format!("{drop} #[repr(C)] struct Parent {{ inner: S }}");
-    assert!(cverif::rust::parse_text("s.rs", &nested).is_err());
+    let p = cverif::rust::parse_text("s.rs", &nested).unwrap();
+    assert_eq!(verify(&p, &code, &Default::default()).funcs[0].status, Status::Proved);
+    let packed = nested.replace("#[repr(C)] struct Parent", "#[repr(C,packed)] struct Parent");
+    assert!(cverif::rust::parse_text("s.rs", &packed).is_err());
 }
 
 #[test]

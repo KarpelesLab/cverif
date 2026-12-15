@@ -1582,7 +1582,17 @@ requirements.
   a branch, a guard can be read only if it is live on every path that
   reaches the read. A loop can replace a live outer guard and move
   guards declared within the iteration. Moving an outer guard across
-  a loop boundary, nested owners and unwinding remain unsupported.
+  a loop boundary and unwinding remain unsupported.
+- A struct with a known layout can own other guards, including via
+  `repr(transparent)` wrappers. Its own `Drop` method runs first, then
+  fields are destroyed recursively in declaration order. This also
+  applies to structs without their own destructor. A whole field of
+  a live local can be replaced. A discarded constructor such as
+  `let _ = Guard { value, ptr };` is dropped at the end of the statement.
+  Partial moves, misaligned owner fields, arrays and enum payloads of
+  guards, and passing owners by value across a function boundary are
+  unsupported. A cleanup can visit up to 128 owners across 32 levels
+  of nested fields.
 - General generic instantiation, arbitrary enum layouts and procedural
   macros remain outside this subset.
   Unsupported bodies with known symbols get `UNSUPPORTED`. This includes

@@ -311,3 +311,69 @@ fn a_moved_guard_cannot_be_read_borrowed_or_moved_again() {
     }
     assert_eq!(status("let mut a=Guard{p,value:7}; a=a;"), Status::Proved);
 }
+
+#[test]
+fn rustc_nested_owner_cleanup() {
+    rust_source::check_fixture_with("rust_drop_nested", 8, |image| {
+        check_mutations(
+            image,
+            include_str!("corpus/rust_drop_nested.rs"),
+            &[
+                (
+                    "field_order",
+                    "first: Guard,\n    second: Guard,",
+                    "second: Guard,\n    first: Guard,",
+                ),
+                ("field_order", "value: 2 }", "value: 3 }"),
+                ("nested_moves", "value: 3 }", "value: 30 }"),
+                ("nested_moves", "last.first.value ^= 6", "last.first.value ^= 7"),
+                ("parent_then_children", "self.key;", "self.key ^ 1;"),
+                ("parent_then_children", "*self.head.ptr ^= 41", "*self.head.ptr ^= 40"),
+                ("parent_then_children", "value: 7 }", "value: 6 }"),
+                ("nested_early", "taken.key ^= 13", "taken.key ^= 12"),
+                ("nested_early", "batch.head.value ^= 14", "batch.head.value ^= 15"),
+                ("replace_pair", "*x }", "v }"),
+                ("replace_pair", "p.second.value ^ 17", "p.first.value ^ 17"),
+                ("replace_pair", "p.first.value ^= 18", "p.first.value ^= 19"),
+                ("wrapped_cleanup", "value: 19 }", "value: 20 }"),
+                ("replace_field", "*x ^ 21", "*x ^ 20"),
+                ("replace_field", "*x ^ 22", "v ^ 22"),
+                ("temporary_pair", "value: 23 }", "value: 22 }"),
+                ("temporary_pair", "*x ^ 24", "v ^ 24"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn ownership_cannot_hide_in_unsupported_positions() {
+    let base = "#[repr(C)] struct G(u32);
+        impl Drop for G { fn drop(&mut self) { self.0 = 0; } }
+        #[repr(C)] struct Pair { a:G, b:G }
+        #[repr(transparent)] struct W(Pair);";
+    for hidden in [
+        "#[repr(u8)] enum V { Empty, Data(W) }",
+        "#[repr(C, packed)] struct Bad { byte:u8, pair:Pair }",
+        "struct Unknown { pair:Pair }",
+    ] {
+        assert!(
+            cverif::rust::parse_text("owner.rs", &format!("{base} {hidden}")).is_err(),
+            "{hidden}"
+        );
+    }
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for function in [
+        "fn f(v:W){}",
+        "fn f()->W { W(Pair{a:G(1),b:G(2)}) }",
+        "fn f() { let g=G(3); let p=Pair{a:g,b:g}; }",
+        "fn f() { let g=G(3); let p=Pair{a:g,b:G(g.0)}; }",
+        "fn f() { let p=Pair{a:G(1),b:G(2)}; let g=p.a; }",
+        "fn f() { let mut p=Pair{a:G(1),b:G(2)}; let w=W(p); p.b=G(4); }",
+        "fn f() { let p=Pair{a:G(1),b:G(2)}; let w=W(p); let v=p.a.0; }",
+    ] {
+        let src = format!("{base} #[no_mangle] pub {function}");
+        let p = cverif::rust::parse_text("owner.rs", &src).unwrap();
+        let r = verify(&p, &image, &Default::default()).funcs.remove(0);
+        assert!(matches!(r.status, Status::Unsupported(_)), "{function}: {:?}", r.status);
+    }
+}

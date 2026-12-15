@@ -146,7 +146,12 @@ pub(super) fn install<'a>(
         .filter(|&id| id < u16::MAX)
         .ok_or("too many source files")?;
     let (loc, body) = definition(Cursor::new(tokens, file))?;
-    let mut owners = krate.names.destructors.keys().copied().collect::<Vec<_>>();
+    let mut owners = krate
+        .names
+        .destructors
+        .iter()
+        .filter_map(|(&owner, path)| path.as_ref().map(|_| owner))
+        .collect::<Vec<_>>();
     owners.sort_unstable();
     for owner in owners {
         let name = "pin_drop";
