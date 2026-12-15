@@ -176,6 +176,37 @@ fn repeated_parameters_must_agree_even_for_equal_width_arguments() {
 }
 
 #[test]
+fn compound_arguments_survive_nested_calls_and_reject_unknown_mutability() {
+    let src = r#"
+        fn id<T>(x:T)->T { x }
+        fn forward<U>(x:U)->U { id(x) }
+        type Index = usize;
+        #[no_mangle] pub fn f(x:&[Index;3])->&[Index;3] { forward(x) }
+        #[no_mangle] pub fn g(x:*const u32)->*const u32 { forward::<*const u32>(x) }
+        #[no_mangle] pub fn h(x:(u32,Index))->(u32,Index) { forward::<(u32,Index)>(x) }
+        #[no_mangle] pub fn i(x:&str)->&str { forward(x) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in ["forward", "id"] {
+        for ty in ["&[usize;3]", "*const u32", "(u32,usize)", "&str"] {
+            let path = format!("app::{name}::<{ty}>");
+            assert!(
+                p.funcs.iter().any(|f| *f.name == path && f.unsupported.is_none()),
+                "{path}"
+            );
+        }
+    }
+    for bad in [
+        src.replace("forward(x)", "let y=x; forward(y)"),
+        src.replace("fn forward", "extern \"C\" fn forward"),
+        src.replace("forward::<(u32,Index)>", "forward::<(u32,Index)>>"),
+    ] {
+        let p = cverif::rust::parse_text("app.rs", &bad).unwrap();
+        assert!(p.funcs.iter().any(|f| f.unsupported.is_some()), "{bad}");
+    }
+}
+
+#[test]
 fn lifetimes_alone_do_not_require_instantiation() {
     let src = r#"
         pub fn read<'a, 'b>(x:&'a u32, y:&'b u32)->u32 where 'a: 'b { *x ^ *y }
@@ -349,6 +380,21 @@ fn rustc_v0_instantiations_and_changed_source() {
         #[unsafe(no_mangle)] pub fn pair(x:(u32,usize))->(usize,u32) { flip(x) }
         #[unsafe(no_mangle)] pub fn choose(x:Option<u32>,d:u32)->u32 { fallback(x,d) }
         #[unsafe(no_mangle)] pub unsafe fn load(p:*const usize)->usize { unsafe { raw(p) } }
+        #[inline(never)] fn pass<T>(x:T,y:T,f:bool)->T { if f {x} else {y} }
+        #[unsafe(no_mangle)] pub fn arrays(x:[u8;4],y:[u8;4],z:bool)->[u8;4] { pass::<[u8;4]>(x,y,z) }
+        #[unsafe(no_mangle)] pub fn tuples(x:(u32,usize),y:(u32,usize),z:bool)->(u32,usize) { pass(x,y,z) }
+        #[unsafe(no_mangle)] pub fn refs<'a>(x:&'a u32,y:&'a u32,z:bool)->&'a u32 { pass(x,y,z) }
+        #[unsafe(no_mangle)] pub fn views<'a>(x:&'a mut [u8],y:&'a mut [u8],z:bool)->&'a mut [u8] { pass(x,y,z) }
+        #[unsafe(no_mangle)] pub fn pointers(x:*mut u32,y:*mut u32,z:bool)->*mut u32 { pass(x,y,z) }
+        #[unsafe(no_mangle)] pub fn blocks<'a>(x:&'a Array<u16,4>,y:&'a Array<u16,4>,z:bool)->&'a Array<u16,4> {
+            pass::<&Array<u16,4>>(x,y,z)
+        }
+        #[unsafe(no_mangle)] pub fn options(x:Option<usize>,y:Option<usize>,z:bool)->Option<usize> {
+            pass::<Option<usize>>(x,y,z)
+        }
+        #[unsafe(no_mangle)] pub fn results(x:Result<u32,usize>,y:Result<u32,usize>,z:bool)->Result<u32,usize> {
+            pass(x,y,z)
+        }
         pub const LEN:usize = 4;
         #[unsafe(no_mangle)] pub extern "C" fn last4(x:&Buffer<LEN>)->u32 { x.last() }
         #[unsafe(no_mangle)] pub extern "C" fn last8(x:&Buffer<8>)->u32 { x.last() }
@@ -397,6 +443,16 @@ fn rustc_v0_instantiations_and_changed_source() {
         stdout
     };
     let stdout = run(0);
+    let compound = [
+        "basic::pass::<[u8;4]>",
+        "basic::pass::<(u32,usize)>",
+        "basic::pass::<&u32>",
+        "basic::pass::<&mut [u8]>",
+        "basic::pass::<*mut u32>",
+        "basic::pass::<&Array<u16,4usize>>",
+        "basic::pass::<::core::option::Option<usize>>",
+        "basic::pass::<::core::result::Result<u32,usize>>",
+    ];
     for name in [
         "get",
         "more",
@@ -424,6 +480,14 @@ fn rustc_v0_instantiations_and_changed_source() {
         "pair",
         "choose",
         "load",
+        "arrays",
+        "tuples",
+        "refs",
+        "views",
+        "pointers",
+        "blocks",
+        "options",
+        "results",
         "basic::flip::<u32,usize>",
         "basic::fallback::<u32>",
         "basic::Buffer<4usize>::last",
@@ -448,11 +512,15 @@ fn rustc_v0_instantiations_and_changed_source() {
         "wide_head",
         "head_or",
         "set",
-    ] {
+    ]
+    .into_iter()
+    .chain(compound)
+    {
         assert!(
-            stdout
-                .lines()
-                .any(|l| l.starts_with("PROVED") && l.split_whitespace().nth(1) == Some(name)),
+            stdout.lines().filter_map(|l| l.strip_prefix("PROVED")).any(|l| l
+                .trim_start()
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.starts_with(' '))),
             "{name}: {stdout}"
         );
     }
@@ -467,6 +535,7 @@ fn rustc_v0_instantiations_and_changed_source() {
             .replace("BitXor", "BitAnd")
             .replace("a ^ b", "a & b")
             .replace("old ^ a[0]", "old & a[0]")
+            .replace("if f {x} else {y}", "if f {y} else {x}")
             .replace("b.0[N-1]", "b.0[0]")
             .replace("Some(v)=>v", "Some(v)=>d")
             .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
@@ -490,7 +559,10 @@ fn rustc_v0_instantiations_and_changed_source() {
         "basic::lib::mask::<u128>",
         "basic::lib::head_or::<i128>",
         "basic::lib::untouched::<u32>",
-    ] {
+    ]
+    .into_iter()
+    .chain(compound)
+    {
         assert!(
             stdout.lines().any(|l| l.starts_with("MISMATCH") && l.contains(owner)),
             "{owner}: {stdout}"

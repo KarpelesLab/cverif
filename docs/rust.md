@@ -472,6 +472,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   when inference cannot determine both arguments. Type aliases preserve
   the distinction between `usize` and `u32` for symbol lookup. Lifetime
   parameters do not affect the machine calling convention.
+  A type argument can itself be a fixed array, native scalar tuple,
+  reference, raw pointer or a supported tagged `Option` or `Result`.
+  For example, `pass::<[u8; 4]>(a, b, flag)` and `pass::<&mut [u8]>(a, b, flag)`
+  have distinct Rust v0 symbols. Pass an explicit type argument when
+  pointer or slice mutability is unavailable from the caller's signature.
+  The usual layout and calling convention restrictions still apply.
 - A generic function can borrow a concrete record through a local trait
   bound, such as `fn read<T: Input>(x: &T) -> T::Word { x.read() }`.
   Direct parameter calls, associated items and qualified calls use the
@@ -492,7 +498,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
-  `no_mangle` alone does not specify a C ABI.
+  `no_mangle` alone does not specify a C ABI. If rustc removes unused
+  arguments from a private function, checking its standalone symbol
+  against the full source signature can report a mismatch.
 - For native functions and methods with `#[track_caller]`, cverif assumes
   rustc passes the caller location in an extra word after the declared
   arguments. Its value remains unconstrained. Implementations inherit the

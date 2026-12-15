@@ -23,11 +23,13 @@ fn ident(s: &str, v0: bool) -> Option<(&str, &str)> {
 
 /// Decode Rust v0 paths for free functions and inherent methods. A
 /// backreference is an offset into the encoding without the _R prefix.
-/// Only accept previously completed namespace paths, never a partial name.
+/// Only accept previously completed paths or types, never a partial name.
+/// Keep the two categories separate so a type cannot name a module.
 struct V0<'s> {
     rest: &'s str,
     size: usize,
     paths: HashMap<usize, String>,
+    types: HashMap<usize, String>,
     root: Option<String>,
 }
 
@@ -37,6 +39,7 @@ impl<'s> V0<'s> {
             rest,
             size: rest.len(),
             paths: HashMap::new(),
+            types: HashMap::new(),
             root: None,
         }
     }
@@ -106,8 +109,78 @@ impl<'s> V0<'s> {
         Some(path)
     }
 
-    fn argument(&mut self, records: bool) -> Option<String> {
-        if records && self.rest.starts_with(['N', 'B', 'I']) {
+    fn argument(&mut self, compound: bool) -> Option<String> {
+        let constant = self.eat("K");
+        if constant || !compound {
+            return self.scalar(constant);
+        }
+        let start = self.size - self.rest.len();
+        if self.eat("B") {
+            let offset = self.number()?;
+            return self.types.get(&offset).cloned();
+        }
+        let ty = self.argument_type()?;
+        self.types.insert(start, ty.clone());
+        Some(ty)
+    }
+
+    fn argument_type(&mut self) -> Option<String> {
+        if self.rest.starts_with("INtNtC") {
+            // The external crate has its own root. A backreference into
+            // the function's local namespace cannot stand for core.
+            let mut external = Self::new(self.rest.strip_prefix('I')?);
+            let path = external.namespace()?;
+            self.rest = external.rest;
+            let mut payload = || {
+                if self.eat("u") {
+                    Some("()".to_owned())
+                } else {
+                    self.scalar(false)
+                }
+            };
+            let args = match path.as_str() {
+                "core::option::Option" => payload()?,
+                "core::result::Result" => format!("{},{}", payload()?, payload()?),
+                _ => return None,
+            };
+            return self.eat("E").then(|| format!("::{path}<{args}>"));
+        }
+        if self.eat("T") {
+            let mut fields = vec![self.scalar(false)?, self.scalar(false)?];
+            while !self.eat("E") {
+                fields.push(self.scalar(false)?);
+            }
+            return Some(format!("({})", fields.join(",")));
+        }
+        let prefix = if self.eat("R") {
+            if self.eat("e") {
+                return Some("&str".into());
+            }
+            "&"
+        } else if self.eat("Q") {
+            "&mut "
+        } else if self.eat("P") {
+            "*const "
+        } else if self.eat("O") {
+            "*mut "
+        } else {
+            ""
+        };
+        let ty = if prefix.starts_with('&') && self.eat("S") {
+            format!("[{}]", self.scalar(false)?)
+        } else if self.eat("A") {
+            let elem = self.scalar(false)?;
+            // Array lengths are usize constants without the argument tag K.
+            let len = self.scalar(true)?;
+            format!("[{elem};{}]", len.strip_suffix("usize")?)
+        } else {
+            self.named_type()?
+        };
+        Some(format!("{prefix}{ty}"))
+    }
+
+    fn named_type(&mut self) -> Option<String> {
+        if self.rest.starts_with(['N', 'B', 'I']) {
             // A local record argument is relative to the function's
             // crate. Its own generic arguments must remain primitive.
             let generic = self.eat("I");
@@ -118,7 +191,10 @@ impl<'s> V0<'s> {
             }
             return Some(path);
         }
-        let constant = self.eat("K");
+        self.scalar(false)
+    }
+
+    fn scalar(&mut self, constant: bool) -> Option<String> {
         let (ty, tail) = self.rest.split_at_checked(1)?;
         self.rest = tail;
         let ty = match ty {
@@ -160,12 +236,17 @@ impl<'s> V0<'s> {
         })
     }
 
-    fn arguments(&mut self, records: bool) -> Option<String> {
-        let mut args = vec![self.argument(records)?];
+    fn arguments(&mut self, compound: bool) -> Option<String> {
+        let mut args = self.argument(compound)?;
         while !self.eat("E") {
-            args.push(self.argument(records)?);
+            // Bound expansion when a long type is repeated by backreference.
+            if args.len() > 65536 {
+                return None;
+            }
+            args.push(',');
+            args.push_str(&self.argument(compound)?);
         }
-        Some(format!("<{}>", args.join(",")))
+        Some(format!("<{args}>"))
     }
 
     fn interface(&mut self, drop_method: Option<&str>) -> Option<String> {
@@ -549,6 +630,50 @@ mod tests {
             "_RINvC3app3foomEC4else",
         ] {
             assert_eq!(decode(sym), None);
+        }
+    }
+
+    #[test]
+    fn compound_arguments_preserve_type_boundaries() {
+        for (encoded, ty) in [
+            ("TmjE", "(u32,usize)"),
+            ("Ahj10_", "[u8;16]"),
+            ("RSi", "&[isize]"),
+            ("QSh", "&mut [u8]"),
+            ("Re", "&str"),
+            ("Pj", "*const usize"),
+            ("Om", "*mut u32"),
+            ("RINtB2_6BuffertKj4_E", "&Buffer<u16,4usize>"),
+            ("INtNtC4core6option6OptionjE", "::core::option::Option<usize>"),
+            ("INtNtC4core6result6ResultmuE", "::core::result::Result<u32,()>"),
+        ] {
+            let symbol = format!("_RINvC3app4pass{encoded}EB2_");
+            assert_eq!(path(&symbol), Some(format!("app::pass::<{ty}>")), "{symbol}");
+        }
+        let repeated = "_RINvCsef2MaAJiE1N_7complex9pair_passRAjj4_By_EB2_";
+        assert_eq!(
+            path(repeated).as_deref(),
+            Some("complex::pair_pass::<&[usize;4],&[usize;4]>")
+        );
+        for offset in ["B2_", "Bx_", "Bz_", "BA_", "BC_"] {
+            assert_eq!(path(&repeated.replace("By_", offset)), None);
+        }
+        for encoded in [
+            "TmE",
+            "Tjm",
+            "AhKm4_",
+            "Ahm4_",
+            "Ahj_",
+            "Qe",
+            "Sh",
+            "RKh1_",
+            "OB2_",
+            "INtNtC4else6option6OptionmE",
+            "INtNtC4core6option6OptionmjE",
+            "INtNtC4core6result6ResultmE",
+        ] {
+            let symbol = format!("_RINvC3app4pass{encoded}EB2_");
+            assert_eq!(path(&symbol), None, "{symbol}");
         }
     }
 

@@ -266,7 +266,7 @@ pub(super) fn bind<'a>(
     Ok(names)
 }
 
-fn argument(names: &Names, ty: TypeId, spelling: &str) -> Result<Argument> {
+fn leaf(names: &Names, ty: TypeId, spelling: &str) -> Result<Argument> {
     // These two primitives use distinct record types installed per
     // program, unlike the fixed IDs handled by inferred_type.
     if names.types.is_wide(ty) {
@@ -372,6 +372,94 @@ fn array_parts<'a>(mut c: Cursor<'a>) -> Option<(Cursor<'a>, Cursor<'a>)> {
     ))
 }
 
+fn next_field<'a>(list: &mut Option<Cursor<'a>>) -> Option<Cursor<'a>> {
+    let c = list.as_mut()?;
+    let ty = bounds::take_type(c).ok()?;
+    c.eat(",");
+    Some(ty)
+}
+
+impl Actual<'_> {
+    /// Generic arguments must agree with the linker on every element.
+    /// A pointer's layout alone cannot supply its mutability.
+    fn argument(self, prog: &Program, names: &Names, module: &str) -> Result<Argument> {
+        let Self { ty, spelling } = self;
+        if let Some(c) = spelling
+            && c.t.len() == 1
+        {
+            let path = modules::join(module, c.peek());
+            if names.primitive_params.contains(&path) && names.types.named.get(&path) == Some(&ty) {
+                return Ok(Argument {
+                    text: names.primitive_names[&path].clone(),
+                    ty,
+                    value: None,
+                });
+            }
+        }
+        let scalar = |ty, spelling: Option<Cursor<'_>>| {
+            let name = spelling.and_then(|c| associated::primitive_target(names, module, c));
+            leaf(names, ty, name.as_deref().unwrap_or("")).map(|a| a.text)
+        };
+        let sized = |ty, spelling: Option<Cursor<'_>>| -> Result<String> {
+            if let Some((elem, count)) = memory::fixed(prog, ty) {
+                let element = spelling.and_then(array_parts).map(|(elem, _)| elem);
+                return Ok(format!("[{};{count}]", scalar(elem, element)?));
+            }
+            scalar(ty, spelling)
+        };
+        let text = if tagged::pair(prog, ty) || tagged::tag_only(prog, ty) {
+            let mut payloads =
+                spelling.and_then(|mut c| (matches!(c.next().ok()?, "Option" | "Result") && c.eat("<")).then_some(c));
+            let mut payload = |inner| {
+                let spelling = next_field(&mut payloads);
+                if inner == VOID {
+                    Ok("()".to_owned())
+                } else {
+                    scalar(inner, spelling)
+                }
+            };
+            // A leading :: distinguishes the external crate from a local
+            // module named core, even in the presence of an identical path.
+            if let Some(inner) = option::payload(prog, ty) {
+                format!("::core::option::Option<{}>", payload(inner)?)
+            } else {
+                let (ok, err) = prog.rust_results[&ty];
+                format!("::core::result::Result<{},{}>", payload(ok)?, payload(err)?)
+            }
+        } else if types::is_tuple(prog, ty) {
+            if tagged::scalar_pair(prog, ty).is_none() && !tagged::copy_record(prog, ty) {
+                return Err("unsupported generic Rust tuple".into());
+            }
+            let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
+            let mut elements = spelling.and_then(|mut c| c.group("(").ok());
+            let mut fields = Vec::new();
+            for field in &prog.records[id as usize].fields {
+                fields.push(scalar(field.ty, next_field(&mut elements))?);
+            }
+            format!("({})", fields.join(","))
+        } else if memory::is_str(prog, ty) {
+            "&str".into()
+        } else if let Some(elem) = memory::slice_elem(prog, ty) {
+            let mut c = spelling.ok_or("unknown Rust slice mutability")?;
+            let prefix = if borrow(&mut c)? { "&mut " } else { "&" };
+            format!("{prefix}[{}]", scalar(elem, Some(c.group("[")?))?)
+        } else if let Some(inner) = prog.pointee(ty) {
+            let mut c = spelling.ok_or("unknown Rust pointer mutability")?;
+            let prefix = if memory::is_ref(prog, ty) {
+                if borrow(&mut c)? { "&mut " } else { "&" }
+            } else if pointer(&mut c)? {
+                "*mut "
+            } else {
+                "*const "
+            };
+            format!("{prefix}{}", sized(inner, Some(c))?)
+        } else {
+            sized(ty, spelling)?
+        };
+        Ok(Argument { text, ty, value: None })
+    }
+}
+
 struct Inference<'p, 'a> {
     prog: &'p Program,
     caller: &'p Names,
@@ -397,10 +485,10 @@ impl Inference<'_, '_> {
             }
             // A typed expression may have lost its source spelling. A
             // second argument can still determine the exact word name.
-            if old.text == arg.text || arg.text.contains('|') {
+            if old.text == arg.text || matches!(arg.text.as_str(), "u32|usize" | "i32|isize") {
                 return Ok(());
             }
-            if !old.text.contains('|') {
+            if !matches!(old.text.as_str(), "u32|usize" | "i32|isize") {
                 return Err("conflicting Rust generic types".into());
             }
         }
@@ -488,10 +576,7 @@ impl Inference<'_, '_> {
                 .iter()
                 .any(|p| p.constant.is_none() && p.name == formal.peek())
         {
-            let spelling = actual
-                .spelling
-                .and_then(|c| associated::primitive_target(self.caller, self.module, c));
-            let arg = argument(self.caller, actual.ty, spelling.as_deref().unwrap_or(""))?;
+            let arg = actual.argument(self.prog, self.caller, self.module)?;
             self.bind(formal.peek(), arg)?;
         } else if self.root.types.is_struct(actual.ty) && formal.t.iter().any(|t| t.text == "<") {
             let base = methods::qualified(&mut formal, self.root, &self.def.module)?;
@@ -521,11 +606,7 @@ impl Inference<'_, '_> {
     ) -> Result<()> {
         for ty in fields {
             let field = bounds::take_type(&mut formal)?;
-            let spelling = spelled.as_mut().and_then(|c| {
-                let field = bounds::take_type(c).ok()?;
-                c.eat(",");
-                Some(field)
-            });
+            let spelling = next_field(&mut spelled);
             self.infer(field, Actual { ty, spelling })?;
             formal.eat(",");
         }
@@ -558,6 +639,15 @@ impl<'a> Calls<'_, 'a> {
             return Err("Rust generic instantiation limit".into());
         }
         let def = &self.templates.by_path[path];
+        if def.abi == Abi::C
+            && args.iter().any(|a| {
+                types::is_tuple(prog, a.ty)
+                    || option::payload(prog, a.ty).is_some()
+                    || prog.rust_results.contains_key(&a.ty)
+            })
+        {
+            return Err("passing a Rust tuple or variant through the C ABI".into());
+        }
         let names = def.bind(self.names, &args)?;
         let mut head = def.signature;
         let mut f = declaration(Arc::from(name.as_str()), def.loc);
@@ -586,6 +676,7 @@ impl<'a> Parser<'_, 'a> {
             let mut i = 0;
             while !c.eat(">") {
                 let param = def.params.get(i).ok_or("too many Rust generic arguments")?;
+                let mut joint = false;
                 if !c.eat("_") {
                     args[i] = Some(if let Some(ty) = param.constant {
                         let before = c.t;
@@ -602,12 +693,24 @@ impl<'a> Parser<'_, 'a> {
                         self.core_paths |= n.core_paths;
                         constant_arg(ty, n.bits)?
                     } else {
-                        let before = c.t;
-                        let ty = c.scalar_type(&self.names, self.module)?;
-                        let target = Cursor::new(&before[..before.len() - c.t.len()], c.file);
-                        let spelling = associated::primitive_target(&self.names, self.module, target);
-                        argument(&self.names, ty, spelling.as_deref().unwrap_or(""))?
+                        let (tokens, closed) = bounds::type_tokens(c, true)?;
+                        joint = closed;
+                        let mut split;
+                        let mut target = if joint {
+                            split = tokens.t.to_vec();
+                            split.last_mut().unwrap().text = ">";
+                            Cursor::new(&split, tokens.file)
+                        } else {
+                            tokens
+                        };
+                        let spelling = Some(target);
+                        let ty = tagged::signature_type(&mut target, self.prog, &self.names, self.module, false)?;
+                        target.done()?;
+                        Actual { ty, spelling }.argument(self.prog, &self.names, self.module)?
                     });
+                }
+                if joint {
+                    break;
                 }
                 i += 1;
                 if !c.eat(",") {

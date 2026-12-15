@@ -7,13 +7,26 @@ use super::*;
 // Keep commas in nested types and associated type equalities inside
 // their parameter. Leave the delimiter for the enclosing list.
 pub(super) fn take_type<'a>(c: &mut Cursor<'a>) -> Result<Cursor<'a>> {
+    Ok(type_tokens(c, false)?.0)
+}
+
+/// In a turbofish the last argument can share its closing angle with
+/// the surrounding call. Preserve shift operators inside const groups.
+pub(super) fn type_tokens<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<(Cursor<'a>, bool)> {
     let start = c.t;
     let mut depth = 0usize;
+    let mut joint = false;
     while !c.t.is_empty() {
         match c.peek() {
             "," | ">" if depth == 0 => break,
             "<" => depth += 1,
             ">" => depth -= 1,
+            ">>" if depth == 1 && outer => {
+                c.next()?;
+                depth = 0;
+                joint = true;
+                break;
+            }
             ">>" => depth = depth.checked_sub(2).ok_or("unbalanced Rust trait bound")?,
             "(" | "[" | "{" => {
                 c.group(c.peek())?;
@@ -26,7 +39,7 @@ pub(super) fn take_type<'a>(c: &mut Cursor<'a>) -> Result<Cursor<'a>> {
     if depth != 0 {
         return Err("incomplete Rust trait bound".into());
     }
-    Ok(Cursor::new(&start[..start.len() - c.t.len()], c.file))
+    Ok((Cursor::new(&start[..start.len() - c.t.len()], c.file), joint))
 }
 
 pub(super) fn interfaces(
