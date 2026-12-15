@@ -898,7 +898,7 @@ struct Decl<'a> {
 }
 
 struct Crate<'a> {
-    async_fns: HashMap<String, future::Function<'a>>,
+    async_fns: HashMap<String, future::Definition<'a>>,
     poll_methods: HashMap<TypeId, future::custom::Implementation<'a>>,
     templates: generic::Templates<'a>,
     decls: Vec<Decl<'a>>,
@@ -1063,15 +1063,30 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             _ => return Err("unsupported Rust track_caller calling convention".into()),
         };
         generic::erase_lifetimes(&mut head);
-        if !asynchronous
-            && head.peek() == "<"
+        if head.peek() == "<"
             && owner.is_none()
             && !export.naked
             && export.symbol.is_none()
             && export.unsupported.is_none()
             && let Some(body) = body
         {
-            krate.templates.register(module, name, head, body, loc, abi)?;
+            let Ok(template) = generic::Template::parse(module, head, body, loc, abi) else {
+                continue;
+            };
+            if asynchronous {
+                if abi == Abi::Native {
+                    let path = modules::join(module, name);
+                    if krate
+                        .async_fns
+                        .insert(path, future::Definition::Generic(template))
+                        .is_some()
+                    {
+                        return Err(format!("ambiguous Rust async function '{name}'"));
+                    }
+                }
+            } else {
+                krate.templates.register(name, template)?;
+            }
             continue;
         }
         if export.symbol.is_none() && (head.peek() != "(" || export.skip_native && bindings.is_empty()) {
@@ -1104,7 +1119,11 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                 if let Some(layout) = layouts.remove(&full) {
                     constructor = Some(function.constructor(prog, &mut f, layout, &full)?);
                 }
-                if krate.async_fns.insert(path, function).is_some() {
+                if krate
+                    .async_fns
+                    .insert(path, future::Definition::Plain(function))
+                    .is_some()
+                {
                     return Err(format!("ambiguous Rust async function '{name}'"));
                 }
             }
@@ -1312,7 +1331,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
 struct Parser<'p, 'a> {
     control: block_expr::Control,
     futures: future::State,
-    async_fns: Option<&'a HashMap<String, future::Function<'a>>>,
+    async_fns: Option<&'a HashMap<String, future::Definition<'a>>>,
     poll_methods: Option<&'a HashMap<TypeId, future::custom::Implementation<'a>>>,
     closures: HashMap<u32, closure::Closure<'a>>,
     inferred_arrays: HashMap<u32, infer::Array>,
@@ -1406,6 +1425,9 @@ pub(crate) fn parse_unit(
     }
     future::custom::collect(prog, &mut krate, &incomplete)?;
     functions(prog, externs, &mut krate, opts)?;
+    if krate.async_fns.keys().any(|path| krate.templates.contains(path)) {
+        return Err("ambiguous generic Rust async function".into());
+    }
     future::custom::install(prog, &mut krate);
     if let (Some(source), Some(core)) = (&opts.rust_src, &core) {
         standard::install(prog, &mut krate, &source.drop_path, core)?;

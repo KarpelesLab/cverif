@@ -1106,8 +1106,12 @@ requirements.
   above can cross a native function boundary. Borrowing a `Poll` or
   using it in a C signature stays unsupported.
 - A synchronous wrapper can pin a local `async` or `async move` block, a
-  call to a non-generic async function in the same crate, `ready(x)` or
-  `pending::<T>()` with `core::pin::pin!`. The wrapper can pin at
+  call to a free async function in the same crate, `ready(x)` or
+  `pending::<T>()` with `core::pin::pin!`. Generic async functions use
+  the same type and const arguments as ordinary generic functions.
+  For example, `select::<_, true>(x, y)` infers the type from the
+  arguments and sets a boolean const parameter. Nested awaits keep
+  each function's bindings and its own module scope. The wrapper can pin at
   construction or move an existing local into the pin. Construction
   evaluates the arguments and move captures once. Poll with a local
   `Context::from_waker(Waker::noop())` using `f.poll(&mut cx)` or

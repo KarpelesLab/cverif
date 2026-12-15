@@ -396,11 +396,15 @@ fn closure(symbol: &str) -> bool {
         while v.eat("NC") {
             depth += 1;
         }
+        let generic = v.eat("I");
         if depth == 0 || !v.eat("Nv") {
             return None;
         }
         v.namespace()?;
         v.ident()?;
+        if generic {
+            v.arguments(true)?;
+        }
         for _ in 0..depth {
             if v.eat("s") {
                 v.number()?;
@@ -548,6 +552,8 @@ mod tests {
     fn recognize_only_complete_closure_symbols() {
         for name in [
             "_RNCNvCs5PBkOBGtXDR_10rust_async10two_pauses0B3_",
+            "_RNCINvNtCsiVfo4bpqSfp_18rust_async_generic4work7combinetE0B6_",
+            "_RNCNCINvC4demo4pollmKj2_E00B6_",
             "_RNCNvC4demo4polls_0",
             "_RNCNCNvC4demo4poll00",
         ] {
@@ -559,6 +565,8 @@ mod tests {
         assert!(!closure("_RNCNvC4demo4poll0B1_"));
         assert!(!closure("_RNCNvC4demo4poll"));
         assert!(!closure("_RNvC4demo4poll"));
+        assert!(!closure("_RNCINvC4demo4pollE0"));
+        assert!(!closure("_RNCINvC4demo4pollm0"));
     }
 
     #[test]

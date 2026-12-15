@@ -229,6 +229,11 @@ const FRAME: &str = "<Rust unresumed future>";
 
 // The declared result belongs only to the poll body. Even when the
 // constructor is retained it has a separate, opaque return type.
+pub(super) enum Definition<'a> {
+    Plain(Function<'a>),
+    Generic(generic::Template<'a>),
+}
+
 pub(super) struct Function<'a> {
     module: String,
     params: Vec<Local>,
@@ -467,7 +472,7 @@ impl<'a> Parser<'_, 'a> {
     fn future_path(&self, c: &mut Cursor<'a>) -> Option<String> {
         let local = c.local_name();
         let mut path = c.ident().ok()?.to_owned();
-        if !matches!(c.peek(), "::" | "!")
+        if (c.peek() != "!" && (c.peek() != "::" || c.t.get(1)?.text == "<"))
             && (self.names.block.constants.contains_key(&path)
                 || self.scope.iter().any(|&id| &*self.locals[id as usize].name == local))
         {
@@ -560,10 +565,15 @@ impl<'a> Parser<'_, 'a> {
                 } else {
                     if scan.eat("::") {
                         scan.expect("<")?;
-                        let (_, joint) = bounds::type_tokens(&mut scan, true)?;
-                        if !joint {
-                            scan.eat(",");
-                            scan.expect(">")?;
+                        while !scan.eat(">") {
+                            let (_, joint) = bounds::type_tokens(&mut scan, true)?;
+                            if joint {
+                                break;
+                            }
+                            if !scan.eat(",") {
+                                scan.expect(">")?;
+                                break;
+                            }
                         }
                     }
                     if scan.peek() != "(" {
@@ -928,15 +938,52 @@ impl<'a> Parser<'_, 'a> {
         let Some(path) = self.future_path(&mut scan) else {
             return Ok(None);
         };
-        if let Some(f) = self.async_fns.and_then(|functions| functions.get(&path)) {
-            let mut args = scan.group("(")?;
+        if let Some(def) = self.async_fns.and_then(|functions| functions.get(&path)) {
+            use std::borrow::Cow;
+            let root = self.generics.as_ref().ok_or("async call in constant")?.names;
+            let specialized;
+            let (f, module, names, values) = match def {
+                Definition::Plain(f) => {
+                    let mut args = scan.group("(")?;
+                    let mut values = Vec::with_capacity(f.params.len());
+                    for (i, param) in f.params.iter().enumerate() {
+                        if i != 0 {
+                            args.expect(",")?;
+                        }
+                        values.push(self.value_at(&mut args, Some(param.ty), depth + 1)?);
+                    }
+                    args.eat(",");
+                    args.done()?;
+                    (f, &f.module, Cow::Borrowed(root), values)
+                }
+                Definition::Generic(template) => {
+                    if scan.eat("::") && scan.peek() != "<" {
+                        return Err("expected generic Rust arguments".into());
+                    }
+                    let (args, values) = self.generic_arguments(template, &mut scan, depth)?;
+                    let names = template.bind(root, &args)?;
+                    specialized = function(
+                        self.prog,
+                        &names,
+                        &template.module,
+                        template.signature,
+                        template.body,
+                        template.loc,
+                    )?;
+                    if values.len() != specialized.params.len() {
+                        return Err("generic async argument count mismatch".into());
+                    }
+                    let values = values
+                        .into_iter()
+                        .zip(&specialized.params)
+                        .map(|(value, param)| self.resolve(value, param.ty))
+                        .collect::<Result<_>>()?;
+                    (&specialized, &template.module, Cow::Owned(names), values)
+                }
+            };
             *c = scan;
             let mut scope = vec![];
-            for (i, param) in f.params.iter().enumerate() {
-                if i != 0 {
-                    args.expect(",")?;
-                }
-                let arg = self.value_at(&mut args, Some(param.ty), depth + 1)?;
+            for (param, arg) in f.params.iter().zip(values) {
                 let slot = self.slot(&param.name, param.ty);
                 scope.push(slot);
                 setup.push(if tagged::unit(self.prog, param.ty) {
@@ -948,13 +995,10 @@ impl<'a> Parser<'_, 'a> {
                     init(slot, arg)
                 });
             }
-            args.eat(",");
-            args.done()?;
             // The caller's locals, block constants and generic bindings
             // are not visible in a separately declared async function.
-            let names = self.generics.as_ref().ok_or("async call in constant")?.names;
-            let previous = std::mem::replace(&mut self.names, std::borrow::Cow::Borrowed(names));
-            let module = std::mem::replace(&mut self.module, &f.module);
+            let previous = std::mem::replace(&mut self.names, names);
+            let module = std::mem::replace(&mut self.module, module);
             let caller_traits = self.array_traits;
             self.array_traits |= self.names.may_import_trait(self.module);
             let result = self.async_block(scope, Some(f.output), f.body, false, setup, depth);

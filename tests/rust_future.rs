@@ -688,3 +688,81 @@ fn poll_generic_arguments_preserve_word_names_and_the_native_abi() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn rustc_async_generic() {
+    check_mutations(
+        "rust_async_generic",
+        include_str!("corpus/rust_async_generic.rs"),
+        &[
+            ("x ^ 31", "x ^ 30"),
+            ("first = false;", "first = true;"),
+            ("47u8", "48u8"),
+        ],
+    );
+}
+
+#[test]
+fn async_specializations_bind_at_the_definition_and_save_arguments_once() {
+    let source = "use core::{future::Future, pin::pin, task::{Context,Poll,Waker}};
+        mod work {
+            const MASK: u32 = 3;
+            pub async fn select<T, const FIRST: bool>(a: T, b: T) -> T {
+                if FIRST { a } else { b }
+            }
+            pub async fn masked<const PICK: bool>(x: u32) -> u32 {
+                select::<_, PICK>(x ^ MASK, x).await
+            }
+        }
+        #[no_mangle] fn f(mut x:u32)->u32 {
+            const MASK: u32 = 7;
+            let PICK = false;
+            let mut cx=Context::from_waker(Waker::noop());
+            let task = work::masked::<true>({x ^= 3; x});
+            x ^= 3;
+            match pin!(task).poll(&mut cx) {
+                Poll::Ready(y) if x == y => y, _=> MASK
+            }
+        }";
+    let result = check(source);
+    assert_eq!(result, Status::Proved);
+    for (from, to) in [
+        ("masked::<true>", "masked::<false>"),
+        ("MASK: u32 = 3", "MASK: u32 = 5"),
+        ("x ^= 3; x", "x ^= 2; x"),
+        ("x ^= 3;\n", "x ^= 1;\n"),
+    ] {
+        let result = check(&source.replace(from, to));
+        assert!(matches!(result, Status::Mismatch(_)), "{from} {result:?}");
+    }
+    for (from, to) in [
+        ("masked::<true>", "masked"),
+        ("masked::<true>", "masked::<PICK>"),
+        ("_, PICK", "u16, PICK"),
+        ("_, PICK", "_, PICK, PICK"),
+        ("x ^ MASK, x", "x ^ MASK"),
+        ("if FIRST { a }", "if FIRST { a.reverse_bits() }"),
+    ] {
+        let result = check(&source.replace(from, to));
+        assert!(matches!(result, Status::Unsupported(_)), "{to} {result:?}");
+    }
+}
+
+#[test]
+fn generic_futures_respect_local_shadowing_and_completion() {
+    let source = "use core::{future::Future, pin::pin, task::{Context,Poll,Waker}};
+        async fn identity<T>(a: T) -> T {a}
+        #[no_mangle] fn f(x:u32)->u32 {
+            let mut cx=Context::from_waker(Waker::noop());
+            let mut task = pin!(identity::<u32>(x));
+            match task.poll(&mut cx) {Poll::Ready(y) => y, _ => 0}
+        }";
+    assert_eq!(check(source), Status::Proved);
+    for changed in [
+        source.replace("let mut task", "let identity = x; let mut task"),
+        source.replace("match task", "let _ = task.as_mut().poll(&mut cx); match task"),
+    ] {
+        let result = check(&changed);
+        assert!(matches!(result, Status::Unsupported(_)), "{result:?}");
+    }
+}

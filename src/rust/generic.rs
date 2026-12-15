@@ -13,12 +13,12 @@ pub(super) struct Templates<'a> {
     spellings: HashMap<u32, Vec<Cursor<'a>>>,
 }
 
-struct Template<'a> {
+pub(super) struct Template<'a> {
     original: Cursor<'a>,
-    signature: Cursor<'a>,
-    body: Cursor<'a>,
-    module: String,
-    loc: Loc,
+    pub signature: Cursor<'a>,
+    pub body: Cursor<'a>,
+    pub module: String,
+    pub loc: Loc,
     abi: Abi,
     params: Vec<Param<'a>>,
 }
@@ -134,25 +134,14 @@ pub(super) fn erase_lifetimes(head: &mut Cursor<'_>) {
     *head = scan;
 }
 
-impl<'a> Templates<'a> {
-    pub fn register(
-        &mut self,
-        module: &str,
-        name: &str,
-        mut head: Cursor<'a>,
-        body: Cursor<'a>,
-        loc: Loc,
-        abi: Abi,
-    ) -> Result<()> {
+impl<'a> Template<'a> {
+    pub fn parse(module: &str, mut head: Cursor<'a>, body: Cursor<'a>, loc: Loc, abi: Abi) -> Result<Self> {
         let original = head;
-        let Ok(params) = parameters(&mut head) else {
-            return Ok(());
-        };
+        let params = parameters(&mut head)?;
         if let Some(i) = head.t.iter().position(|t| t.text == "where") {
             head.t = &head.t[..i];
         }
-        let path = modules::join(module, name);
-        let def = Template {
+        Ok(Self {
             original,
             signature: head,
             body,
@@ -160,7 +149,13 @@ impl<'a> Templates<'a> {
             loc,
             abi,
             params,
-        };
+        })
+    }
+}
+
+impl<'a> Templates<'a> {
+    pub fn register(&mut self, name: &str, def: Template<'a>) -> Result<()> {
+        let path = modules::join(&def.module, name);
         if self.by_path.insert(path, def).is_some() {
             return Err(format!("ambiguous generic Rust function '{name}'"));
         }
@@ -205,7 +200,7 @@ impl<'a> Templates<'a> {
 }
 
 impl Template<'_> {
-    fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
+    pub fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
         let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
         let mut names = bind(root, &self.module, bindings)?;
         names.current_impl = None;
@@ -690,9 +685,14 @@ impl<'a> Calls<'_, 'a> {
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn generic_call(&mut self, loc: Loc, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
-        let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
-        let def = &calls.templates.by_path[path];
+    // Ordinary calls and future construction infer the same Rust arguments.
+    // Keep the evaluated operands so a future can save them exactly once.
+    pub(super) fn generic_arguments(
+        &mut self,
+        def: &Template<'a>,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<(Vec<Argument>, Vec<Expr>)> {
         let mut args = vec![None; def.params.len()];
         if c.eat("<") {
             let mut i = 0;
@@ -778,6 +778,13 @@ impl<'a> Parser<'_, 'a> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or("unresolved Rust generic arguments")?;
+        Ok((args, values))
+    }
+
+    pub(super) fn generic_call(&mut self, loc: Loc, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
+        let def = &calls.templates.by_path[path];
+        let (args, values) = self.generic_arguments(def, c, depth)?;
         let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
         let ft = self.prog.funcs[id as usize].ty.clone();
         if ft.params.len() != values.len() {
