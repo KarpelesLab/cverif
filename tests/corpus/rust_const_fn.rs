@@ -154,3 +154,17 @@ pub extern "C" fn constant_double() -> u32 {
     };
     COUNT
 }
+
+struct Offset<const N: usize>;
+
+impl<const N: usize> Offset<N> {
+    const fn add(x: u32) -> u32 {
+        x + N as u32
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unit_owners() -> u32 {
+    const VALUE: u32 = Offset::<3>::add(1) + Offset::<5>::add(7);
+    VALUE
+}

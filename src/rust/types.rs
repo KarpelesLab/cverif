@@ -102,6 +102,32 @@ pub(super) fn align(n: u32, a: u32) -> Result<u32> {
         .ok_or_else(|| "Rust struct too large".to_string())
 }
 
+fn register_struct(
+    prog: &mut Program,
+    names: &mut Names,
+    scope: Option<&Names>,
+    decl: &Decl<'_>,
+    path: &str,
+    head: Cursor<'_>,
+    params: &[generic::Param<'_>],
+) -> Result<TypeId> {
+    if head.t.is_empty() && decl.body.is_none() && decl.export.repr.is_none() {
+        // A unit struct has one value and no storage. Give each concrete
+        // owner its own identity for associated items, without exposing
+        // the placeholder type at an ABI boundary.
+        let ty = prog.distinct_copy(VOID);
+        names.types.local_only.insert(ty);
+        names.const_names.insert(path.into());
+        return Ok(ty);
+    }
+    let (ty, fields) = record(prog, scope.unwrap_or(names), decl, path, head, params)?;
+    if !params.is_empty() {
+        names.types.generic_fields.insert(ty, fields);
+    }
+    names.types.register_record(prog, ty, &decl.export);
+    Ok(ty)
+}
+
 fn record(
     prog: &mut Program,
     names: &Names,
@@ -428,11 +454,17 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             if names.types.named.contains_key(&path) {
                 return false;
             }
-            let Ok((ty, fields)) = record(prog, &scoped, request.decl, &path, request.head, &request.params) else {
+            let Ok(ty) = register_struct(
+                prog,
+                names,
+                Some(&scoped),
+                request.decl,
+                &path,
+                request.head,
+                &request.params,
+            ) else {
                 return true;
             };
-            names.types.generic_fields.insert(ty, fields);
-            names.types.register_record(prog, ty, &request.decl.export);
             names
                 .types
                 .instances
@@ -489,19 +521,10 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
                     names.primitive_names.insert(path.clone(), name);
                 }
                 ty
-            } else if head.t.is_empty() && d.body.is_none() && d.export.repr.is_none() {
-                // A unit struct has one value and no storage. Retain its
-                // nominal type, even when several error types share a layout.
-                // Only tagged payloads may expose it at an ABI boundary.
-                let ty = prog.distinct_copy(VOID);
-                names.types.local_only.insert(ty);
-                names.const_names.insert(path.clone());
-                ty
             } else {
-                let Ok((ty, _)) = record(prog, names, d, path, head, &[]) else {
+                let Ok(ty) = register_struct(prog, names, None, d, path, head, &[]) else {
                     return true;
                 };
-                names.types.register_record(prog, ty, &d.export);
                 ty
             };
             if *kind != "type" {

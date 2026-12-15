@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 10, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 11, |image| {
         let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
@@ -298,5 +298,28 @@ fn float_statics_keep_signed_zero_and_exact_nan_payloads() {
         if changed.is_none() {
             assert_eq!(r.data_checked, 1);
         }
+    }
+}
+
+#[test]
+fn generic_unit_owners_keep_distinct_const_values_in_static_data() {
+    let src = r#"
+        struct Offset<const N: usize>;
+        impl<const N: usize> Offset<N> {
+            const fn add(x:u32)->u32 { x + Self::amount() }
+            const fn amount()->u32 { N as u32 }
+        }
+        type Small = Offset<3>;
+        #[no_mangle] static DATA:[u32;3] = [
+            Small::add(7), Offset::<5>::add(7), Offset::<3>::add(1)
+        ];
+    "#;
+    let image = Image::from_raw(&[10, 0, 0, 0, 12, 0, 0, 0, 4, 0, 0, 0], 0x1000, "00001000 D DATA\n").unwrap();
+    for input in [src.to_owned(), src.replace("::<5>", "::<3>")] {
+        let p = cverif::rust::parse_text("app.rs", &input).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+        assert_eq!(r.data_checked, 1);
+        assert_eq!(r.data_issues.is_empty(), input == src);
     }
 }
