@@ -327,6 +327,33 @@ impl<'s> V0<'s> {
         self.end_of_helper()
     }
 
+    // A build of core can leave these scalar operations out of line.
+    // Require the complete inherent impl, owner, argument and method.
+    fn nonzero_helper(mut self) -> Option<()> {
+        if !self.eat("NvM") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if self.namespace()? != "core::num::nonzero"
+            || !self.eat("I")
+            || self.namespace()? != "core::num::nonzero::NonZero"
+            || !matches!(
+                self.scalar(false)?.as_str(),
+                "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "isize" | "usize"
+            )
+            || !self.eat("E")
+            || !matches!(self.ident()?, "new" | "get")
+        {
+            return None;
+        }
+        if self.rest.starts_with('B') {
+            return (self.namespace()? == "core" && self.rest.is_empty()).then_some(());
+        }
+        self.end_of_helper()
+    }
+
     fn end_of_helper(mut self) -> Option<()> {
         if self.eat("C") {
             if self.eat("s") {
@@ -484,19 +511,20 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     }
 }
 
-/// Thumbv6-M can lower a packed field access to a runtime call at -Oz.
-pub(crate) fn unaligned_helper(symbol: &str) -> bool {
+/// Operations modeled by the source frontend can remain out of line
+/// in the binary. They require the actual code at the target address.
+pub(crate) fn runtime_helper(symbol: &str) -> bool {
     matches!(
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
-    )
+    ) || symbol.starts_with("_RNvM") && V0::new(&symbol[2..]).nonzero_helper().is_some()
 }
 
 /// A closure, async block or runtime helper can be emitted as a separate piece of
 /// machine code. This classification only permits executing its bytes.
 /// It never binds the symbol to a source function or assumes its ABI.
 pub(crate) fn follow_code(symbol: &str) -> bool {
-    unaligned_helper(symbol)
+    runtime_helper(symbol)
         || closure(symbol)
         || symbol.strip_prefix("_R").is_some_and(|s| {
             V0::new(s).ready_poll().is_some()
@@ -709,6 +737,24 @@ mod tests {
         assert!(!follow_code(&array.replace("Amj", "Amm")));
         assert!(!follow_code(&ptr.replace("Ph", "Oh")));
         assert!(!follow_code(&local.replace("B2_", "B4_")));
+    }
+
+    #[test]
+    fn follow_only_core_nonzero_word_operations() {
+        let name = "_RNvMse_NtNtCshGx1OQvg5xJ_4core3num7nonzeroINtB5_7NonZeromE3getB9_";
+        assert!(follow_code(name));
+        assert!(follow_code(&name.replace("mE3get", "tE3new")));
+        for other in [
+            name.replace("4core", "4user"),
+            name.replace("7NonZero", "7Another"),
+            name.replace("3get", "3set"),
+            name.replace("mE3", "fE3"),
+            name.replace("B9_", "B5_"),
+            format!("{name}C3app"),
+            format!("{name}.llvm"),
+        ] {
+            assert!(!follow_code(&other), "{other}");
+        }
     }
 
     #[test]

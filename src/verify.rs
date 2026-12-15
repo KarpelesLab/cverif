@@ -7761,7 +7761,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     ))
                 };
                 if p.rust.contains_key(&job.fid)
-                    && crate::rust::symbols::unaligned_helper(&name)
+                    && crate::rust::symbols::runtime_helper(&name)
                     && cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && called.is_none_or(|a| !code_at(job.image, a))
                 {

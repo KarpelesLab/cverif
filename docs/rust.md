@@ -780,7 +780,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   signed and unsigned widths and to named unit structs. When both
   `Result` variants carry data, an explicit tag selects which value
   must be valid. For example, `Err(0)` is valid in
-  `Result<NonZeroU32, u32>`.
+  `Result<NonZeroU32, u32>`. When rustc calls `NonZero::new` or
+  `NonZero::get` out of line, supply the linked image so that cverif
+  can follow the method's instructions.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
 - Native `Option<T>`, `Result<T, E>` and `Poll<T>` with 8-, 16- or 32-bit integer
   payloads of a single width use a tag word followed by a payload word.

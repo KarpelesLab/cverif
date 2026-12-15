@@ -606,3 +606,32 @@ fn nonzero_payloads_and_empty_variants_use_distinct_encodings() {
         &edits,
     );
 }
+
+#[test]
+fn out_of_line_nonzero_methods_require_their_actual_code() {
+    let name = "_RNvMse_NtNtCshGx1OQvg5xJ_4core3num7nonzeroINtB5_7NonZeromE3getB9_";
+    for (symbol, signature) in [
+        (name.to_owned(), "fn f(x:N)->u32{x.get()}"),
+        (name.replace("3get", "3new"), "fn f(x:u32)->Option<N>{N::new(x)}"),
+    ] {
+        let src = format!("use core::num::NonZeroU32 as N; #[no_mangle] {signature}");
+        let p = cverif::rust::parse_text("nonzero.rs", &src).unwrap();
+        let symbols = format!("00001000 T f\n00001002 T {symbol}\n");
+        let check = |instruction: u16| {
+            // b helper, then the helper's instruction and bx lr
+            let code: Vec<_> = [0xe7ffu16, instruction, 0x4770]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let i = Image::from_raw(&code, 0x1000, &symbols).unwrap();
+            verify(&p, &i, &Default::default())
+                .funcs
+                .into_iter()
+                .find(|f| f.name == "f")
+                .unwrap()
+                .status
+        };
+        assert_eq!(check(0x4600), Status::Proved);
+        assert!(matches!(check(0x2000), Status::Mismatch(_)));
+    }
+}
