@@ -438,6 +438,7 @@ impl<'a> Parser<'_, 'a> {
             || slice_elem(self.prog, x.ty).is_some()
             || types::is_tuple(self.prog, x.ty)
             || option::payload(self.prog, x.ty).is_some()
+            || self.futures.polls.contains_key(&x.ty)
         {
             return Err("nested Rust references".into());
         }

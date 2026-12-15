@@ -62,7 +62,10 @@ impl<'a> Parser<'_, 'a> {
         if let Some(&count) = self.names.types.variant_count.get(&ty) {
             return self.variant_match(test, arms, depth, count);
         }
-        if option::payload(self.prog, ty).is_some() || self.prog.rust_results.contains_key(&ty) {
+        if option::payload(self.prog, ty).is_some()
+            || self.prog.rust_results.contains_key(&ty)
+            || self.futures.polls.contains_key(&ty)
+        {
             return self.option_match(test, arms, depth);
         }
         if !self.prog.is_integer(ty) && !string::byte_view(self.prog, ty) {

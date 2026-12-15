@@ -921,6 +921,10 @@ requirements.
   `Option::ok_or` evaluates its error argument on both paths.
   `ok_or_else` calls the error closure only for `None`. These conversions
   can feed `?` when the error type is known.
+- A local `core::task::Poll<T>` or `std::task::Poll<T>` with scalar or unit
+  output supports `Ready`, `Pending`, guarded matches, `if let`, `let … else`,
+  `is_ready` and `is_pending`. The tag and value have private storage.
+  Passing a `Poll` across an ABI boundary or taking its address is unsupported.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`

@@ -14,11 +14,20 @@ pub(super) const INFER_TUPLE: TypeId = TypeId::MAX - 4;
 pub(super) const NEVER: TypeId = TypeId::MAX - 5;
 pub(super) const INFER_ARRAY: TypeId = TypeId::MAX - 6;
 pub(super) const INFER_TRANSMUTE: TypeId = TypeId::MAX - 7;
+pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
         ty,
-        INFER | INFER_FLOAT | INFER_OPTION | INFER_RESULT | INFER_TUPLE | NEVER | INFER_ARRAY | INFER_TRANSMUTE
+        INFER
+            | INFER_FLOAT
+            | INFER_OPTION
+            | INFER_POLL
+            | INFER_RESULT
+            | INFER_TUPLE
+            | NEVER
+            | INFER_ARRAY
+            | INFER_TRANSMUTE
     )
 }
 
@@ -227,19 +236,26 @@ impl<'a> Parser<'_, 'a> {
                 _ => return Err("unsupported inferred Result".into()),
             };
         }
-        if x.ty == INFER_OPTION
-            && let Some(inner) = option::payload(self.prog, ty)
+        if (x.ty == INFER_OPTION && option::payload(self.prog, ty).is_some())
+            || (x.ty == INFER_POLL && self.futures.polls.contains_key(&ty))
         {
+            let poll = x.ty == INFER_POLL;
+            let inner = if poll {
+                self.futures.polls[&ty]
+            } else {
+                option::payload(self.prog, ty).unwrap()
+            };
+            let make = if poll { Self::poll_value } else { Self::make_option };
             x.ty = ty;
             x.kind = match x.kind {
-                EK::Const(_) => return self.make_option(x.loc, inner, None),
+                EK::Const(_) => return make(self, x.loc, inner, None),
                 EK::Cast(v) => {
                     let v = self.resolve(*v, inner)?;
-                    return self.make_option(x.loc, inner, Some(v));
+                    return make(self, x.loc, inner, Some(v));
                 }
                 EK::Comma(a, b) => EK::Comma(a, Box::new(self.resolve(*b, ty)?)),
                 EK::Cond(c, a, b) => EK::Cond(c, Box::new(self.resolve(*a, ty)?), Box::new(self.resolve(*b, ty)?)),
-                _ => return Err("unsupported inferred Option expression".into()),
+                _ => return Err("unsupported inferred tagged expression".into()),
             }
         }
         let wide = self.names.types.is_wide(ty);
@@ -589,6 +605,16 @@ impl<'a> Parser<'_, 'a> {
             return self.direct_call(loc, &path, Some(a), args, depth);
         }
         self.check_builtin_method(name)?;
+        if self.futures.polls.contains_key(&ty) {
+            args.done()?;
+            let (save, _, ready) = self.unpack(a)?;
+            let result = match name {
+                "is_ready" => ready,
+                "is_pending" => Self::boolean(loc, EK::LogNot(Box::new(ready))),
+                _ => return Err(format!("unsupported Rust Poll method '{name}'")),
+            };
+            return Ok(block_expr::sequence(save, result));
+        }
         if ty == BOOL && matches!(name, "then" | "then_some") {
             return self.bool_option(a, name == "then", args, depth);
         }
@@ -1188,6 +1214,17 @@ impl<'a> Parser<'_, 'a> {
                 while c.eat("::") {
                     if c.peek() == "<" {
                         let path = self.names.resolve(self.module, &name)?;
+                        if self.names.standard_item(&path) == Some("task::Poll") {
+                            let ty = self.poll_annotation(c)?;
+                            c.expect("::")?;
+                            let ready = match c.next()? {
+                                "Ready" => true,
+                                "Pending" => false,
+                                _ => return Err("unsupported Rust Poll variant".into()),
+                            };
+                            let value = self.poll_constructor(loc, ready, c, depth)?;
+                            return self.resolve(value, ty);
+                        }
                         if self
                             .names
                             .interfaces
@@ -1242,6 +1279,9 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if let Some(item @ ("task::Poll::Ready" | "task::Poll::Pending")) = self.names.standard_item(&path) {
+                    return self.poll_constructor(loc, item == "task::Poll::Ready", c, depth);
+                }
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
                     && let Some(owner) = path.strip_suffix("::try_from")

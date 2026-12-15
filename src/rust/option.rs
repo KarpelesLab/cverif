@@ -192,13 +192,14 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn unpack(&mut self, x: Expr) -> Result<(Expr, Expr, Expr)> {
         let loc = x.loc;
         let inner = payload(self.prog, x.ty)
+            .or_else(|| self.futures.polls.get(&x.ty).copied())
             .or_else(|| {
                 self.prog
                     .rust_results
                     .get(&x.ty)
                     .map(|&(ok, err)| tagged::storage(self.prog, ok, err))
             })
-            .ok_or("expected Option or Result")?;
+            .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
         if let Some(raw) = nonzero::base(inner)
             && nonzero::niche(self.prog, local.ty)
@@ -325,6 +326,8 @@ impl<'a> Parser<'_, 'a> {
 
 enum Pattern<'a> {
     Some(&'a str, bool),
+    Ready(&'a str, bool),
+    Pending,
     Ok(&'a str),
     Err(&'a str),
     None,
@@ -334,8 +337,8 @@ enum Pattern<'a> {
 impl Pattern<'_> {
     fn test(&self, flag: Expr) -> Expr {
         match self {
-            Self::Some(..) | Self::Err(..) => flag,
-            Self::None | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
+            Self::Some(..) | Self::Ready(..) | Self::Err(..) => flag,
+            Self::None | Self::Pending | Self::Ok(..) => Parser::boolean(flag.loc, EK::LogNot(Box::new(flag))),
             Self::Wildcard => expr(flag.loc, BOOL, EK::Const(1)),
         }
     }
@@ -343,12 +346,17 @@ impl Pattern<'_> {
 
 impl<'a> Parser<'_, 'a> {
     fn option_pattern(&self, c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
-        let name = c.next()?;
-        if name != "_" && !self.unshadowed_prelude(name) {
+        let poll = self.poll_pattern(c);
+        let name = match poll {
+            Some(true) => "Ready",
+            Some(false) => return Ok(Pattern::Pending),
+            None => c.next()?,
+        };
+        if poll.is_none() && name != "_" && !self.unshadowed_prelude(name) {
             return Err(format!("ambiguous Option variant '{name}'"));
         }
         match name {
-            "Some" | "Ok" | "Err" => {
+            "Some" | "Ok" | "Err" | "Ready" => {
                 let mut inner = c.group("(")?;
                 let copy = inner.eat("&");
                 inner.eat("mut");
@@ -369,6 +377,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 match name {
                     "Some" => Ok(Pattern::Some(binding, copy)),
+                    "Ready" if poll.is_some() => Ok(Pattern::Ready(binding, copy)),
                     "Ok" if !copy => Ok(Pattern::Ok(binding)),
                     "Err" if !copy => Ok(Pattern::Err(binding)),
                     _ => Err("unsupported reference pattern".into()),
@@ -391,7 +400,14 @@ impl<'a> Parser<'_, 'a> {
         value: Expr,
         flag: &Expr,
     ) -> Result<(Expr, Option<u32>)> {
+        if !matches!(pat, Pattern::Wildcard)
+            && self.futures.polls.contains_key(&ty) != matches!(pat, Pattern::Ready(..) | Pattern::Pending)
+        {
+            return Err("pattern and scrutinee types differ".into());
+        }
         let (name, copy, value) = match (pat, self.prog.rust_results.get(&ty)) {
+            (Pattern::Ready(n, copy), None) => (*n, *copy, value),
+            (Pattern::Pending, None) => return Ok((save, None)),
             (Pattern::Some(n, copy), None) => (*n, *copy, value),
             (Pattern::Ok(n), Some(&(ok, _))) => (*n, false, tagged::project(self.prog, value, ok)),
             (Pattern::Err(n), Some(&(_, err))) => (*n, false, tagged::project(self.prog, value, err)),
@@ -465,8 +481,14 @@ impl<'a> Parser<'_, 'a> {
                 let guard = self.parse_expr(&mut arms, 1, depth + 1)?;
                 cond = self.binary("&&", cond, guard)?;
             } else {
-                some |= matches!(pat, Pattern::Some(..) | Pattern::Err(..) | Pattern::Wildcard);
-                none |= matches!(pat, Pattern::None | Pattern::Ok(..) | Pattern::Wildcard);
+                some |= matches!(
+                    pat,
+                    Pattern::Some(..) | Pattern::Ready(..) | Pattern::Err(..) | Pattern::Wildcard
+                );
+                none |= matches!(
+                    pat,
+                    Pattern::None | Pattern::Pending | Pattern::Ok(..) | Pattern::Wildcard
+                );
             }
             arms.expect("=>")?;
             let block = arms.peek() == "{";

@@ -23,6 +23,7 @@ pub use cfg::Options;
 mod expr;
 pub(crate) mod files;
 mod float;
+mod future;
 mod generic;
 mod impls;
 mod infer;
@@ -1227,6 +1228,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
 
 struct Parser<'p, 'a> {
     control: block_expr::Control,
+    futures: future::State,
     closures: HashMap<u32, closure::Closure<'a>>,
     inferred_arrays: HashMap<u32, infer::Array>,
     generics: Option<generic::Calls<'p, 'a>>,
@@ -1366,6 +1368,7 @@ pub(crate) fn parse_unit(
             let naked = f.opaque;
             let mut parser = Parser {
                 control: Default::default(),
+                futures: Default::default(),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
                 module: &module,

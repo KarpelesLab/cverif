@@ -405,6 +405,20 @@ impl Names {
                                 | "num"
                                 | "num::NonZero"
                                 | "option::Option"
+                                | "future"
+                                | "future::Future"
+                                | "future::ready"
+                                | "future::pending"
+                                | "future::poll_fn"
+                                | "pin"
+                                | "pin::Pin"
+                                | "pin::pin"
+                                | "task"
+                                | "task::Context"
+                                | "task::Waker"
+                                | "task::Poll"
+                                | "task::Poll::Ready"
+                                | "task::Poll::Pending"
                         )
                     )
                 {

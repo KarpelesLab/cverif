@@ -11,7 +11,7 @@ pub(super) fn untyped(ty: TypeId) -> bool {
 }
 
 pub(super) fn tagged(ty: TypeId) -> bool {
-    matches!(ty, expr::INFER_OPTION | expr::INFER_RESULT)
+    matches!(ty, expr::INFER_OPTION | expr::INFER_POLL | expr::INFER_RESULT)
 }
 
 pub(super) fn reads_local(e: &Expr) -> bool {
@@ -81,6 +81,7 @@ impl Parser<'_, '_> {
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
             || (*current == expr::INFER_ARRAY && memory::fixed(self.prog, ty).is_some())
             || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())
+            || (*current == expr::INFER_POLL && self.futures.polls.contains_key(&ty))
             || (*current == expr::INFER_RESULT && self.prog.rust_results.contains_key(&ty))
             || *current == ty)
         {
@@ -130,7 +131,7 @@ impl Parser<'_, '_> {
         }
         // Block expressions hold their local initializers as assignments.
         // Their tail or a later assignment may have fixed the local type.
-        if (untyped(e.ty) || e.ty == expr::INFER_ARRAY)
+        if (untyped(e.ty) || tagged(e.ty) || e.ty == expr::INFER_ARRAY)
             && let EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) = &mut e.kind
             && let EK::Local(id) = lv.kind
         {
