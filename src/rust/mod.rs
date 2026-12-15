@@ -2,6 +2,7 @@
 //! the same typed expressions, control-flow graphs and coverage points as the C
 //! front end. In particular no compiler output stands in for the source.
 
+mod aliases;
 mod asm;
 mod associated;
 mod atomic;
@@ -330,6 +331,8 @@ impl<'s> Tokens<'_, 's> {
             let mut array = self.group("[")?;
             let elem = if let Some(ty) = nonzero::optional(&mut array, prog, names, module, 0) {
                 ty
+            } else if let Some(ty) = aliases::read(&mut array, prog, names, module)? {
+                ty
             } else {
                 array.scalar_type(names, module)?
             };
@@ -344,6 +347,8 @@ impl<'s> Tokens<'_, 's> {
             array.done()?;
             memory::array_type(prog, elem, len)?
         } else if let Some(ty) = nonzero::optional(self, prog, names, module, 0) {
+            ty
+        } else if let Some(ty) = aliases::read(self, prog, names, module)? {
             ty
         } else {
             self.scalar_type(names, module)?
@@ -381,6 +386,15 @@ impl<'s> Tokens<'_, 's> {
     ) -> Result<Option<TypeId>> {
         if !self.eat("<") {
             return Ok(None);
+        }
+        if !names.types.aliases.is_empty()
+            && let Some(ty) = aliases::outer_type(self, prog, names, module)?
+        {
+            if borrow {
+                names.types.require_borrow(prog, ty)?;
+                return Ok(Some(memory::reference(prog, ty)));
+            }
+            return Ok(Some(ty));
         }
         if let Some(ty) =
             nonzero::optional(self, prog, names, module, 1).or_else(|| nonzero::word(self, names, module, 1))
@@ -614,6 +628,14 @@ fn signature(
     for &ty in params.iter().chain([&ret]) {
         if names.destructors.contains_key(&ty) {
             return Err("Rust Drop type passed by value".into());
+        }
+        if c_abi
+            && (types::is_tuple(prog, ty)
+                || prog.rust_results.contains_key(&ty)
+                || prog.rust_polls.contains_key(&ty)
+                || option::payload(prog, ty).is_some() && !nonzero::niche(prog, ty))
+        {
+            return Err("passing a Rust tuple or variant through the C ABI".into());
         }
         if c_abi && wide::is_wide(prog, ty) {
             return Err("128-bit integer passed by value across the Rust C ABI".into());

@@ -11,6 +11,10 @@ pub(super) enum ReprAlign {
 
 #[derive(Clone, Default)]
 pub(super) struct Types {
+    pub aliases: HashMap<String, Arc<aliases::Definition>>,
+    pub active_aliases: Vec<String>,
+    pub alias_depth: usize,
+    pub alias_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub paths: HashMap<TypeId, String>,
     pub variants: HashMap<String, variant::Variant>,
     pub variant_count: HashMap<TypeId, usize>,
@@ -351,6 +355,12 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
         if kind == "struct" {
             generic::erase_lifetimes(&mut head);
         }
+        if kind == "type" && head.peek() == "<" && d.body.is_none() {
+            if let Ok(alias) = aliases::Definition::parse(&d.module, head, false) {
+                names.types.aliases.insert(path, Arc::new(alias));
+            }
+            continue;
+        }
         if kind == "enum" && head.t.is_empty() && d.body.is_some_and(|body| body.t.is_empty()) {
             // Reserve a unique identity for impl lookup only. Layout queries
             // (including an implicit self parameter) must always fail.
@@ -506,7 +516,7 @@ impl<'a> Parser<'_, 'a> {
         let mut declared = HashSet::new();
         // Every resolved declaration installs one private name, including
         // aliases that allocate no new type. Closures retain the old paths.
-        let scope = self.names.types.named.len() + self.names.types.markers.len();
+        let scope = self.names.types.named.len() + self.names.types.markers.len() + self.names.types.aliases.len();
         while !scan.t.is_empty() {
             if matches!(scan.peek(), "(" | "{" | "[") {
                 scan.group(scan.peek())?;
@@ -533,7 +543,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 if kind == "type"
                     && (body.is_some()
-                        || !tail.eat("=")
+                        || tail.peek() != "<" && !tail.eat("=")
                         || !export.derives.is_empty()
                         || export.repr.is_some()
                         || export.repr_align.is_some()
@@ -561,6 +571,10 @@ impl<'a> Parser<'_, 'a> {
                     export,
                 };
                 let path = format!("<block{scope}>::{name}");
+                if kind == "type" && head.t.get(2).is_some_and(|t| t.text == "<") {
+                    let alias = aliases::Definition::parse(self.module, tail, true)?;
+                    self.names.to_mut().types.aliases.insert(path.clone(), Arc::new(alias));
+                }
                 Arc::make_mut(&mut self.names.to_mut().block)
                     .imports
                     .insert(key, path.clone());
@@ -578,6 +592,9 @@ impl<'a> Parser<'_, 'a> {
         let kind = tail.next()?;
         tail.ident()?;
         if kind == "type" {
+            if tail.peek() == "<" {
+                return Ok(());
+            }
             tail.expect("=")?;
             let mut marker = tail;
             if let Some(ty) = marker.marker_type(&self.names, self.module)

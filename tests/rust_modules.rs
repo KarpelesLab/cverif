@@ -674,7 +674,7 @@ fn block_aliases_do_not_fall_back_to_outer_declarations() {
         "type Word = u8; type Word = u8; 0",
         "type Word = u8; struct Word(u32); 0",
         "use core::mem::size_of as Word; type Word = u32; 0",
-        "type Word<T> = T; 0",
+        "type Word<T=u8> = T; 0",
         "type Word = u8 extra; 0",
         "type u8 = u16; 0",
         "#[cfg(maybe)] type Word = u8; 0",
@@ -709,4 +709,104 @@ fn local_aliases_shadow_imports_and_preserve_qualified_paths() {
     };
     assert_eq!(run(9), Status::Proved);
     assert!(matches!(run(8), Status::Mismatch(_)));
+}
+
+#[test]
+fn rustc_module_and_block_generic_alias_instantiations() {
+    rust_source::check_fixture_with("rust_generic_aliases", 25, |image| {
+        let source = include_str!("corpus/rust_generic_aliases.rs");
+        let compact = source.replace("Tmp<u16> = Default", "Tmp<u16>=Default");
+        let p = cverif::rust::parse_text("rust_generic_aliases.rs", &compact).unwrap();
+        let reports = verify(&p, image, &Default::default()).funcs;
+        assert_eq!(
+            reports.iter().find(|f| f.name == "local_record").unwrap().status,
+            Status::Proved
+        );
+        let changed = source
+            .replace("Fixed<u16, N>", "Fixed<u32, N>")
+            .replace("Pair<B, A>", "Pair<A, B>")
+            .replace("const N: usize = 3;", "const N: usize = 4;")
+            .replace("type Width = u16;", "type Width = u32;")
+            .replace("Again::<usize>", "Again::<u32>")
+            .replace("Plain(13)", "Plain(17)")
+            .replace("Self { x: 11 }", "Self { x: 12 }")
+            .replace("Self { x: 7 }", "Self { x: 9 }")
+            .replace("<Wrapped<u32> as Default>::default()", "Wrapped::<u32>::default()")
+            .replace("Id<u8>", "Id<u16>")
+            .replace("x as u8;", "x as u16;")
+            .replace("a[1]", "a[2]");
+        let p = cverif::rust::parse_text("rust_generic_aliases.rs", &changed).unwrap();
+        let reports = verify(&p, image, &Default::default()).funcs;
+        for name in [
+            "words",
+            "flipped",
+            "lexical",
+            "qualified",
+            "nominal",
+            "identity_owner",
+            "nested_owner",
+            "blank",
+            "by_owner",
+            "by_trait",
+            "simple",
+            "nested",
+            "read",
+        ] {
+            let status = &reports.iter().find(|f| f.name == name).unwrap().status;
+            assert!(matches!(status, Status::Mismatch(_)), "{name} {status:?}");
+        }
+    });
+}
+
+#[test]
+fn generic_aliases_reject_cycles_unsupported_targets_and_wrong_arguments() {
+    for body in [
+        "type Id<T>=Id<T>; let x:Id<u32>=0; x",
+        "type A<T>=B<T>; type B<U>=A<U>; let x:A<u32>=0; x",
+        "type A<T>=A<Id<T>>; let x:A<u32>=0; x",
+        "type Id<T>=Unknown<T>; let x:Id<u32>=0; x",
+        "type Id<T,T>=T; 0",
+        "type Id<u32>=u32; 0",
+        "type Id<T>=u32; 0",
+        "type Id<T>=T; type Id= u8; 0",
+        "let x:Id<>=0; x",
+        "let x:Id<3>=0; x",
+        "let x:Id<u32,u32>=0; x",
+        "let x:Id<Missing>=0; x",
+        "let x:Id<u32>=0u8; x",
+        "type Buf<const N:usize>=[u8;N]; let x:Buf<u32>=Default::default(); x[0] as u32",
+        "type Buf<const N:usize>=[u8;N]; let x:Buf<3u8>=Default::default(); x[0] as u32",
+        "type Bad<T>=Tuple<T>; Bad::<u32>(0).0",
+    ] {
+        let src = format!("type Id<T>=T; #[repr(C)] struct Tuple<T>(T); #[no_mangle] fn f()->u32 {{ {body} }}");
+        let p = cverif::rust::parse_text("generic_aliases.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{body}");
+    }
+    for src in [
+        "type A<T>=B<T>; type B<U>=A<U>; #[no_mangle] fn f(x:A<u32>)->u32{x}",
+        "type A<T>=(T,T); #[no_mangle] extern \"C\" fn f(x:A<u32>)->u32{x.0}",
+        "type A<T>=Option<T>; #[no_mangle] extern \"C\" fn f(x:A<u32>)->u32{0}",
+    ] {
+        let p = cverif::rust::parse_text("generic_aliases.rs", src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{src}");
+    }
+}
+
+#[test]
+fn unreadable_inherent_alias_impl_cannot_select_a_derived_method() {
+    let source = r#"
+        #[repr(C)] #[derive(Default)] struct Wrap<T> { value: T }
+        type Alias<T> = Wrap<T>;
+        type Id<T> = T;
+        impl Alias<Id<u32>> { fn default() -> Self { Self { value: 7 } } }
+        #[no_mangle] fn f() -> u32 { Wrap::<u32>::default().value }
+        #[no_mangle] fn g() -> u32 { <Wrap<u32> as Default>::default().value }
+    "#;
+    let p = cverif::rust::parse_text("generic_aliases.rs", source).unwrap();
+    let report = |name| {
+        let img = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, &format!("00001000 T {name}\n")).unwrap();
+        verify(&p, &img, &Default::default()).funcs.remove(0).status
+    };
+    assert!(matches!(report("f"), Status::Unsupported(_)));
+    assert_eq!(report("g"), Status::Proved);
 }

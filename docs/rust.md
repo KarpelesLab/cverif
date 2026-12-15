@@ -552,8 +552,19 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `type Word = u16;` and `const N: usize = 4;`. Nested blocks can shadow
   the alias. Closures use the binding at their definition, and `self::Word`
   still names the module item. An alias keeps the original type's methods
-  and layout requirements. Generic block aliases and cyclic definitions
-  remain unsupported.
+  and layout requirements.
+- Generic type aliases can declare type and `const N: usize` parameters at
+  module or block scope. For example, `type Buffer<T, const N: usize> =
+  [T; N];` lets a function use `&Buffer<u16, 4>`. Arguments resolve at
+  the use site. The alias target uses its defining scope, including local
+  constants and qualified paths such as `self::Word`. Aliases can refer to
+  other aliases, forward arguments to generic records, and use supported
+  arrays, pointers, tuples, `Option` and `Result` types. Expansion stops
+  at 24 levels or 128 applications. Cycles, parameter defaults, bounds and
+  const expressions beyond supported array lengths remain unsupported.
+  An unresolved inherent impl on a generic alias can block implicit
+  method calls with the same name. An explicit trait path still identifies
+  which implementation to use.
 - Inherent methods use the type's original path, such as
   `app::packet::Header::read`. Calls can use `Self`, a named import or a
   type alias. The v0 symbol has to identify that owner and item as a method.

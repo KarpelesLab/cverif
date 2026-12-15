@@ -14,6 +14,8 @@ pub(super) enum Kind {
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     candidates: HashMap<(Kind, String), HashSet<Option<String>>>,
+    pub concrete_methods: HashSet<String>,
+    pub unresolved_alias_methods: HashSet<String>,
     pub defer_trait_lookup: bool,
     // Declarations identify possible method names. Dispatch uses the
     // concrete arguments on both ends of each supertrait edge.
@@ -108,10 +110,18 @@ impl Names {
         let Some(candidates) = self.associated.candidates.get(&(kind, path.clone())) else {
             return Ok(path);
         };
+        if kind == Kind::Value && !candidates.contains(&None) && self.associated.unresolved_alias_methods.contains(name)
+        {
+            return Err(format!("unresolved Rust alias impl for '{name}'"));
+        }
         // A generic impl's bounds can make the inherent candidate
         // inapplicable to this instantiation. We don't solve bounds, so
         // don't guess between it and a trait with the same item.
-        if base.contains('<') && candidates.contains(&None) && candidates.len() > 1 {
+        if base.contains('<')
+            && candidates.contains(&None)
+            && candidates.len() > 1
+            && !(kind == Kind::Value && self.associated.concrete_methods.contains(&path))
+        {
             return Err(format!("ambiguous Rust associated item '{path}'"));
         }
         if candidates.contains(&None)

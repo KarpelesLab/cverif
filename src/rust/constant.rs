@@ -269,6 +269,9 @@ impl<'a> Parser<'_, 'a> {
         while !scan.t.is_empty() {
             if matches!(scan.peek(), "(" | "[" | "{") {
                 scan.group(scan.peek())?;
+            } else if types::block_type(scan)? {
+                // A const parameter belongs to the declaration, not the block.
+                scan.item()?;
             } else if let Some((name, src)) = block_item(&mut scan)? {
                 if pending.len() + anonymous.len() >= 256 {
                     return Err("too many Rust block constants".into());
@@ -314,6 +317,9 @@ impl<'a> Parser<'_, 'a> {
                 false
             });
             if pending.is_empty() && types.is_empty() {
+                if !self.names.types.aliases.is_empty() {
+                    aliases::finish(self.names.to_mut());
+                }
                 // Underscore items bind no name, so all of them can use
                 // named constants from anywhere in the enclosing block.
                 for src in anonymous {

@@ -478,7 +478,8 @@ impl Names {
     }
 
     fn known_import(&self, path: &str) -> bool {
-        if self.standard_trait(path)
+        if self.types.aliases.contains_key(path)
+            || self.standard_trait(path)
             || self.standard_item(path).and_then(super::nonzero::path).is_some()
             || matches!(
                 self.standard_item(path),

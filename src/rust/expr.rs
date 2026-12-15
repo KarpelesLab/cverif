@@ -1351,8 +1351,20 @@ impl<'a> Parser<'_, 'a> {
                             let callee = modules::join(&interface, c.ident()?);
                             return self.direct_call(loc, &callee, None, c.group("(")?, depth);
                         }
-                        if self.names.types.instances.contains_key(&path) {
-                            let owner = impls::concrete_path(c, &self.names, self.module, &path)?;
+                        if self.names.types.instances.contains_key(&path)
+                            || self.names.types.aliases.contains_key(&path)
+                        {
+                            let alias = self.names.types.aliases.contains_key(&path);
+                            let owner = if alias {
+                                let ty = aliases::instantiate(c, self.prog, &self.names, self.module, &path)?;
+                                let Some(owner) = self.names.types.paths.get(&ty) else {
+                                    c.expect("::")?;
+                                    return self.primitive_item(loc, ty, c, depth);
+                                };
+                                owner.clone()
+                            } else {
+                                impls::concrete_path(c, &self.names, self.module, &path)?
+                            };
                             if c.eat("::") {
                                 let method = modules::join(&owner, c.ident()?);
                                 let method =
@@ -1372,6 +1384,9 @@ impl<'a> Parser<'_, 'a> {
                                 .named
                                 .get(&owner)
                                 .ok_or("unknown generic Rust record")?;
+                            if !self.names.types.is_struct(ty) || alias && c.peek() != "{" {
+                                return Err("expected a named Rust struct constructor".into());
+                            }
                             return self.construct(loc, ty, c, depth);
                         }
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {

@@ -74,6 +74,46 @@ pub(super) fn path(base: &str, args: &[Argument]) -> String {
     format!("{base}<{display}>")
 }
 
+// In an impl such as Id<Wrapper<T>>, preserve the inner owner and its
+// parameters while unwrapping identity aliases. Each wrapper consumes
+// one argument and one closing angle, possibly part of a joint token.
+fn owner_arguments(
+    src: &mut Tokens<'_, '_>,
+    names: &Names,
+    module: &str,
+    mut base: String,
+) -> Result<(String, Vec<String>)> {
+    let mut depth = 0;
+    while names.types.aliases.get(&base).is_some_and(|alias| alias.identity()) {
+        let mut inner = *src;
+        inner.expect("<")?;
+        let path = methods::qualified(&mut inner, names, module)?;
+        if inner.peek() != "<" {
+            break;
+        }
+        depth += 1;
+        if depth >= 24 {
+            return Err("Rust alias nesting limit".into());
+        }
+        base = path;
+        *src = inner;
+    }
+    let args = positional(src)?;
+    let mut remaining = depth + 1;
+    while remaining > 0 {
+        if remaining < depth + 1 {
+            src.eat(",");
+        }
+        if remaining >= 2 && src.eat(">>") {
+            remaining -= 2;
+        } else {
+            src.expect(">")?;
+            remaining -= 1;
+        }
+    }
+    Ok((base, args))
+}
+
 pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &str, base: &str) -> Result<String> {
     // A lifetime-only struct is registered under its bare name. Consume
     // only a complete list of lifetime arguments in that case.
@@ -90,8 +130,17 @@ pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &st
         src.expect(">")?;
         return Ok(base.to_owned());
     }
-    let args = arguments(src, false)?;
-    let Some((example, _)) = names.types.instances.get(base).and_then(|v| v.first()) else {
+    let alias = names.types.aliases.contains_key(base);
+    let (base, args) = owner_arguments(src, names, module, base.to_owned())?;
+    let args = args.into_iter().map(|arg| (Some(module.to_owned()), arg)).collect();
+    let (base, args) = aliases::record_target(names, base, args).ok_or("unresolved Rust record alias")?;
+    if alias
+        && args.is_empty()
+        && let Some(original) = names.types.named.get(&base).and_then(|ty| names.types.paths.get(ty))
+    {
+        return Ok(original.clone());
+    }
+    let Some((example, _)) = names.types.instances.get(&base).and_then(|v| v.first()) else {
         return Err(format!("unknown generic Rust record '{base}'"));
     };
     if args.len() != example.len() {
@@ -100,10 +149,10 @@ pub(super) fn concrete_path(src: &mut Tokens<'_, '_>, names: &Names, module: &st
     let args = args
         .iter()
         .zip(example)
-        .map(|(a, shape)| concrete(names, module, a, shape.value.is_some()))
+        .map(|((source, a), shape)| concrete(names, source.as_deref()?, a, shape.value.is_some()))
         .collect::<Option<Vec<_>>>()
         .ok_or("expected primitive or usize const arguments")?;
-    Ok(path(base, &args))
+    Ok(path(&base, &args))
 }
 
 pub(super) struct Request<'d, 'a> {
@@ -111,8 +160,7 @@ pub(super) struct Request<'d, 'a> {
     pub base: String,
     pub head: Cursor<'a>,
     params: Vec<Param<'a>>,
-    module: &'d str,
-    args: Vec<String>,
+    args: Vec<aliases::SourceArg>,
 }
 
 impl Request<'_, '_> {
@@ -121,12 +169,31 @@ impl Request<'_, '_> {
             .params
             .iter()
             .zip(&self.args)
-            .map(|(p, a)| concrete(names, self.module, a, p.constant.is_some()))
+            .map(|(p, (module, a))| concrete(names, module.as_deref()?, a, p.constant.is_some()))
             .collect::<Option<Vec<_>>>()?;
         let bindings = self.params.iter().zip(&args).map(|(p, a)| (p.name, a));
         let scoped = generic::bind(names, &self.decl.module, bindings).ok()?;
         Some((path(&self.base, &args), args, scoped))
     }
+}
+
+// Discovery also sees the unsplit closing angle of a type annotation
+// immediately followed by its initializer, e.g. let a: Alias<u8>=...
+fn layout_arguments(src: Cursor<'_>) -> Option<Vec<String>> {
+    let mut split;
+    let mut args = src;
+    if let Some(i) = src
+        .t
+        .iter()
+        .position(|t| matches!(t.text, ">" | ">>" | ">=" | ">>=" | ";"))
+        && let Some(close) = src.t[i].text.strip_suffix('=')
+    {
+        split = src.t[..=i].to_vec();
+        split[i].text = close;
+        args = Cursor::new(&split, src.file);
+    }
+    let mut one = args;
+    arguments(&mut one, false).or_else(|_| arguments(&mut args, true)).ok()
 }
 
 /// Discover concrete type mentions in signatures, aliases, impl headers,
@@ -156,6 +223,7 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
     let mut seen = HashSet::new();
     for d in decls {
         for src in [Some(d.head), d.body].into_iter().flatten() {
+            let local = aliases::local_definitions(src, &d.module);
             for (i, token) in src.t.iter().enumerate().skip(1) {
                 if token.text != "<" {
                     continue;
@@ -171,30 +239,45 @@ pub(super) fn requests<'d, 'a>(decls: &'d [Decl<'a>], names: &Names) -> Result<V
                 let Ok(base) = names.resolve(&d.module, &spelling) else {
                     continue;
                 };
-                let Some(&(decl, head, ref params)) = records.get(&base) else {
+                if !records.contains_key(&base)
+                    && !names.types.aliases.contains_key(&base)
+                    && !local.contains_key(&spelling)
+                {
                     continue;
-                };
+                }
                 // A type argument such as bytes::<Buffer<u16, 4>>() can
                 // be the only concrete mention of Buffer in the crate.
                 // Discover its layout even when both angles share a token.
-                let parse = |outer| arguments(&mut Cursor::new(&src.t[i..], src.file), outer);
-                let Ok(args) = parse(false).or_else(|_| parse(true)) else {
+                let Some(args) = layout_arguments(Cursor::new(&src.t[i..], src.file)) else {
                     continue;
                 };
-                if args.len() != params.len() || !seen.insert((&d.module, base.clone(), args.clone())) {
-                    continue;
+                let args: Vec<_> = args.into_iter().map(|arg| (Some(d.module.clone()), arg)).collect();
+                let forwarded = local
+                    .get(&spelling)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|alias| alias.forwarded(names, &args));
+                for (base, args) in std::iter::once((base, args.clone())).chain(forwarded) {
+                    let Some((base, args)) = aliases::record_target(names, base, args) else {
+                        continue;
+                    };
+                    let Some(&(decl, head, ref params)) = records.get(&base) else {
+                        continue;
+                    };
+                    if args.len() != params.len() || !seen.insert((base.clone(), args.clone())) {
+                        continue;
+                    }
+                    if pending.len() >= 4096 {
+                        return Err("Rust generic layout limit".into());
+                    }
+                    pending.push(Request {
+                        decl,
+                        base,
+                        head,
+                        params: params.clone(),
+                        args,
+                    });
                 }
-                if pending.len() >= 4096 {
-                    return Err("Rust generic layout limit".into());
-                }
-                pending.push(Request {
-                    decl,
-                    base,
-                    head,
-                    params: params.clone(),
-                    module: &d.module,
-                    args,
-                });
             }
         }
     }
@@ -227,7 +310,15 @@ pub(super) fn owners<'a>(
         base = modules::join(&base, head.ident()?);
     }
     let base = names.resolve(module, &base)?;
-    let args = arguments(&mut head, false)?;
+    let (base, args) = owner_arguments(&mut head, names, module, base)?;
+    let args = args
+        .into_iter()
+        .map(|arg| {
+            let origin = (!params.iter().any(|p| p.name == arg)).then(|| module.to_owned());
+            (origin, arg)
+        })
+        .collect();
+    let (base, args) = aliases::record_target(names, base, args).ok_or("unsupported generic Rust impl owner")?;
     if head.peek() != "where" {
         head.done()?;
     }
@@ -237,8 +328,10 @@ pub(super) fn owners<'a>(
         if args.len() != owner_args.len() {
             continue;
         }
-        let matched = args.iter().zip(owner_args).all(|(arg, actual)| {
-            if let Some(param) = params.iter().find(|p| p.name == arg) {
+        let matched = args.iter().zip(owner_args).all(|((origin, arg), actual)| {
+            if let Some(source) = origin {
+                concrete(names, source, arg, actual.value.is_some()).as_ref() == Some(actual)
+            } else if let Some(param) = params.iter().find(|p| p.name == arg) {
                 if param.constant.is_some() != actual.value.is_some() {
                     return false;
                 }
@@ -249,7 +342,7 @@ pub(super) fn owners<'a>(
                 bindings.push((name, actual.clone()));
                 true
             } else {
-                concrete(names, module, arg, actual.value.is_some()).as_ref() == Some(actual)
+                false
             }
         });
         if matched && bindings.len() == params.len() {
@@ -294,13 +387,20 @@ impl<'a> Parser<'_, 'a> {
             return Ok(None);
         }
         let path = self.names.resolve(self.module, &name)?;
-        if !self
+        let direct = self
             .names
             .types
             .instances
             .get(&path)
-            .is_some_and(|owners| owners.iter().any(|&(_, t)| t == ty))
-        {
+            .is_some_and(|owners| owners.iter().any(|&(_, t)| t == ty));
+        let alias = probe.peek() == "{"
+            && self
+                .names
+                .types
+                .aliases
+                .get(&path)
+                .is_some_and(|alias| alias.contextual(&self.names, ty));
+        if !direct && !alias {
             return Ok(None);
         }
         let mut fields = probe;

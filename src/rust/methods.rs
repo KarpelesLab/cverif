@@ -515,6 +515,26 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
     }
     for d in &krate.decls {
         let Some(items) = implementations(d, &krate.names, &traits) else {
+            // Even an unsupported alias application in an inherent impl
+            // can hide a trait method on the original record. We cannot
+            // narrow the owner, so reserve those names for implicit calls.
+            let names = &mut krate.names;
+            if !names.types.aliases.is_empty()
+                && d.head.peek() == "impl"
+                && !d.head.t.iter().any(|t| t.text == "for")
+                && let Some(body) = d.body
+                && d.head.t.iter().enumerate().any(|(i, t)| {
+                    let mut probe = Cursor::new(&d.head.t[i..], d.head.file);
+                    t.text != "::"
+                        && (i == 0 || d.head.t[i - 1].text != "::")
+                        && qualified(&mut probe, names, &d.module)
+                            .is_ok_and(|path| probe.peek() == "<" && names.types.aliases.contains_key(&path))
+                })
+            {
+                for pair in body.t.windows(2).filter(|p| p[0].text == "fn") {
+                    names.associated.unresolved_alias_methods.insert(pair[1].text.into());
+                }
+            }
             continue;
         };
         for Implementation {
@@ -564,6 +584,18 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                 }
             }
             for (name, mut item) in concrete {
+                // An unconditional impl on a concrete specialization can
+                // be named through a generic alias. Its inherent methods
+                // take precedence over trait candidates on that owner.
+                if interface.is_none()
+                    && bindings.is_empty()
+                    && !d.head.t.iter().any(|t| t.text == "where")
+                    && item.export.unsupported.is_none()
+                    && krate.names.types.paths[&owner].contains('<')
+                {
+                    let path = krate.names.item_path(Some(owner), None, &item.module, name);
+                    krate.names.associated.concrete_methods.insert(path);
+                }
                 if interface.is_none()
                     && bindings.is_empty()
                     && matches!(name, "eq" | "ne" | "clone")
@@ -642,6 +674,9 @@ impl<'a> Parser<'_, 'a> {
             }
         } else if !self.names.trait_methods.contains(name) {
             return Ok(inherent);
+        }
+        if self.names.associated.unresolved_alias_methods.contains(name) {
+            return Err(format!("unresolved Rust alias impl for '{name}'"));
         }
         // Avoid picking a different method at an earlier auto-borrow
         // step. Only use a uniquely resolved concrete implementation.
