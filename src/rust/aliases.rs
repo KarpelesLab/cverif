@@ -42,7 +42,17 @@ impl Definition {
         // The final default can be a nested type adjacent to the alias
         // assignment. Split joint angles in type syntax, e.g. A<T=Id<u8>>=T.
         let mut tokens = Vec::new();
-        for token in head.t {
+        let mut rest = head;
+        while let Some(token) = rest.t.first() {
+            if matches!(token.text, "{" | "[") {
+                // A shift or comparison in a length expression is one
+                // operator, even when it is adjacent to an angle.
+                let rest_before = rest.t;
+                let group = rest.group(token.text)?;
+                tokens.extend_from_slice(&rest_before[..group.t.len() + 2]);
+                continue;
+            }
+            rest.next()?;
             let parts: &[&str] = match token.text {
                 ">>=" => &[">", ">", "="],
                 ">=" => &[">", "="],
@@ -379,13 +389,18 @@ pub(super) fn instantiate(
             (value, &caller, module)
         };
         if param.length {
-            if arg.peek().starts_with(|c: char| c.is_ascii_digit())
-                && !arg.peek().ends_with("usize")
-                && expr::literal(arg.loc(), arg.peek(), &source.types)?.ty != expr::INFER
-            {
-                return Err("expected a usize alias argument".into());
-            }
-            let (n, _) = constant::length(prog, source, origin, arg)?;
+            // Rust requires braces around a compound const argument.
+            // Do not accept the leading literal of an unbraced expression.
+            let n = if arg.peek() == "{" {
+                let mut whole = arg;
+                whole.group("{")?;
+                whole.done()?;
+                constant::length(prog, source, origin, arg)?.0
+            } else {
+                let n = memory::length(&mut arg, source, origin)?;
+                arg.done()?;
+                n
+            };
             Arc::make_mut(&mut scoped.block)
                 .constants
                 .insert(param.name.clone(), Some((UINT, n.into())));

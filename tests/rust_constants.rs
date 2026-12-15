@@ -195,3 +195,20 @@ fn braced_lengths_and_inline_values_are_checked_against_the_image() {
     );
     assert!(matches!(result(&deep, 4), Status::Unsupported(_)));
 }
+
+#[test]
+fn alias_defaults_need_braces_around_compound_counts() {
+    let source = r#"
+        type Buf<const N:usize = { 16 >> 2 }> = [u8; N];
+        #[no_mangle] fn f()->usize { core::mem::size_of::<Buf>() }
+    "#;
+    assert_eq!(result(source, 4), Status::Proved);
+    assert!(matches!(
+        result(&source.replace("16 >> 2", "16 >> 1"), 4),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        result(&source.replace("{ 16 >> 2 }", "3+1"), 4),
+        Status::Unsupported(_)
+    ));
+}

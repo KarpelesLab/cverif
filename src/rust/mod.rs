@@ -491,10 +491,10 @@ impl<'a> Cursor<'a> {
 impl Tokens<'_, '_> {
     fn item(&mut self) -> Result<(Self, Option<Self>)> {
         let before = *self;
-        // A block in a const or static initializer is part of the
-        // expression. Only the terminating semicolon ends the item.
-        let initializer =
-            self.peek() == "static" || self.peek() == "const" && self.t.get(2).is_some_and(|t| t.text == ":");
+        // A block in an initializer or a type alias's const argument
+        // belongs to the expression. Only a semicolon ends the item.
+        let initializer = matches!(self.peek(), "static" | "type")
+            || self.peek() == "const" && self.t.get(2).is_some_and(|t| t.text == ":");
         // Skip an entire balanced item, including unsupported impls, macro
         // definitions and modules. Never look for exports inside their tokens.
         let body = loop {
