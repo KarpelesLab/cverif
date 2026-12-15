@@ -15,7 +15,8 @@
 //! operations and are therefore exact for every input, NaNs included.
 //!
 //! Addition, multiplication, division and conversions are [`Node::Fp`] applications. The
-//! prover expands conversions from 32-bit integers into exact bit-vector operations.
+//! prover expands conversions from 32-bit integers and from binary32 to binary64
+//! into exact bit-vector operations.
 //! Other applications are functions it knows nothing about except that equal arguments give
 //! equal results, plus the true value at every concrete point a candidate counterexample
 //! visits (see `Prover::refine_fp`).  A proof therefore never depends on the arithmetic
@@ -831,6 +832,7 @@ pub fn from_int(tm: &mut Terms, x: T, signed: bool, w: u8) -> T {
 pub(crate) fn conversion_bits(tm: &mut Terms, op: FpOp, x: T, w: u8) -> Option<T> {
     match (op, tm.width(x), w) {
         (FpOp::SToF | FpOp::UToF, 32, 32 | 64) => Some(word_to_float(tm, x, op == FpOp::SToF, Fmt::of(w))),
+        (FpOp::Ext, 32, 64) => Some(widen_bits(tm, x)),
         _ => None,
     }
 }
@@ -875,6 +877,49 @@ fn word_to_float(tm: &mut Terms, x: T, signed: bool, f: Fmt) -> T {
     let nz = tm.nonzero(x);
     let zero = tm.konst(w, 0);
     tm.ite(nz, bits, zero)
+}
+
+// Exact binary32 -> binary64, including signed zeros, infinities and
+// quieting signalling NaNs while keeping the sign and payload (Fmt::convert).
+fn widen_bits(tm: &mut Terms, x: T) -> T {
+    let sign = tm.extract(x, 31, 1);
+    let exp = tm.extract(x, 23, 8);
+    let frac = tm.extract(x, 0, 23);
+    let payload = tm.zext(frac, 64);
+    let payload = tm.shl_c(payload, 52 - 23);
+    let top = tm.konst(8, 255);
+    let special = tm.eq(exp, top);
+    let exp64 = tm.zext(exp, 64);
+    let biased = tm.add_const(exp64, (F64.bias() - F32.bias()) as u64);
+    let exponent = tm.shl_c(biased, 52);
+    let inf = tm.konst(64, F64.inf());
+    let high = tm.ite(special, inf, exponent);
+    let normal = tm.or(high, payload);
+    let snan = is_snan(tm, x);
+    let quiet = tm.zext(snan, 64);
+    let quiet = tm.shl_c(quiet, 51);
+    let normal = tm.or(normal, quiet);
+
+    // A nonzero subnormal is frac * 2^-149. Its high bit is
+    // 31 - clz(frac), so it becomes a normal double without rounding.
+    let mag = tm.zext(frac, 32);
+    let zeros = tm.clz(mag);
+    let top = tm.konst(32, F64.bias() as u64 + 31 - 149);
+    let biased = tm.sub(top, zeros);
+    let biased = tm.zext(biased, 64);
+    let exponent = tm.shl_c(biased, 52);
+    let normalized = tm.shl(mag, zeros);
+    let lower = tm.extract(normalized, 0, 31);
+    let lower = tm.zext(lower, 64);
+    let lower = tm.shl_c(lower, 52 - 31);
+    let subnormal = tm.or(exponent, lower);
+    let nonzero = tm.nonzero(frac);
+    let zero = tm.konst(64, 0);
+    let small = tm.ite(nonzero, subnormal, zero);
+    let has_exp = tm.nonzero(exp);
+    let magnitude = tm.ite(has_exp, normal, small);
+    let magnitude = tm.extract(magnitude, 0, 63);
+    tm.concat(sign, magnitude)
 }
 
 /// Float `x` to an integer of width `w`, truncating.
@@ -1741,6 +1786,34 @@ mod tests {
                     check(r.next() as u32);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn widening_formula_preserves_payload_and_quiets_signalling_nans() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let bits = conversion_bits(&mut tm, FpOp::Ext, x, 64).unwrap();
+        let mut env = crate::term::Env::default();
+        let mut r = Rng(0x3382_a934_17c3_bc41);
+        let mut check = |n: u64| {
+            env.syms.insert(id, n);
+            let got = tm.eval(bits, &env, &mut Default::default());
+            assert_eq!(got, F64.convert(F32, n), "widen({n:#x})");
+        };
+        for sign in [0, F32.sign_bit()] {
+            for exp in [0, 1, 127, 254, 255] {
+                for frac in [0, 1, 0x3fffff, 0x400000, 0x400001, 0x7fffff] {
+                    check(sign | exp << 23 | frac);
+                }
+            }
+            for i in 0..23 {
+                check(sign | 1 << i);
+            }
+        }
+        for _ in 0..4096 {
+            check(r.float(F32));
         }
     }
 

@@ -4,8 +4,9 @@ Floating point is supported for code built for software floating point (the
 default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
 units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
 (FPv5-SP). Values are IEEE bit patterns. Comparisons, negation, `fabs`,
-`fmin`/`fmax` (maxNum/minNum) and conversions from signed or unsigned
-32-bit integers to either format use exact bit-level formulas. The prover
+`fmin`/`fmax` (maxNum/minNum), conversions from signed or unsigned
+32-bit integers to either format and widening from single to double
+precision use exact bit-level formulas. The prover
 models addition, multiplication, division, square root, fused multiply-add,
 rounding to an integral value and other conversions as functions for which
 equal operands give equal results. The runtime routines a soft-float binary calls
@@ -24,6 +25,16 @@ fits exactly in double precision. For single precision the verifier rounds
 to nearest with ties to even, including carries into the exponent. It
 checks the result bits in the core registers even on a hard-float target.
 A caller only gets a proof when the linked helper passes its check.
+
+For `__aeabi_f2d` and `__extendsfdf2`, the verifier first checks all
+binary32 inputs, including signed zeros, subnormals, infinities and NaNs.
+The model widens the payload and quiets signalling NaNs. Some linked
+routines preserve the signalling bit. If the full check finds a difference,
+the verifier retries the code proof excluding signalling NaNs. A successful
+retry reports that restriction and requires a proof that every call passes
+an input within it. A caller that may pass a signalling NaN remains
+`INCONCLUSIVE`. The `--assume no-snan` option only excludes signalling
+inputs from outside the program. Code can still create one internally.
 
 Which NaN (sign, payload) an operation returns is left open, as in C, and
 compilers rely on it: GCC turns `x * 1.0f` into `x`, which keeps a signalling

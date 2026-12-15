@@ -1650,7 +1650,7 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
     for (n, _) in &leaf.modulo {
         let r = routine(n)?;
         let align = leaf.call_align.iter().find(|p| p.0 == *n).map_or(1, |p| p.1);
-        if r.status != Status::Proved || r.given_align > align {
+        if r.status != Status::Proved || r.given_align > align || r.given_no_snan && !leaf.widen_non_snan {
             claim = "inconclusive";
         }
     }

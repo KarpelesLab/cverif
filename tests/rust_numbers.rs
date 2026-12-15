@@ -1249,6 +1249,74 @@ fn rustc_linked_integer_to_float() {
 }
 
 #[test]
+fn rustc_widening_checks_every_argument_and_cached_proof() {
+    let src = r#"#![no_std]
+        #![no_main]
+        #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+        #[unsafe(no_mangle)] pub fn finite(x:u32) -> f64 { f32::from_bits(x & 0xff7fffff) as f64 }
+        #[unsafe(no_mangle)] pub fn quiet(x:u32) -> f64 { f32::from_bits(x | 0x7fc00000) as f64 }
+        #[unsafe(no_mangle)] pub fn signaling(x:u32) -> f64 { f32::from_bits((x & 0x803fffff) | 0x7f800001) as f64 }
+        #[unsafe(no_mangle)] pub fn unrestricted(x:f32) -> f64 { x as f64 }
+        #[unsafe(no_mangle)] pub fn mixed(x:u32,b:bool) -> f64 {
+            if b { f32::from_bits(x & 0xff7fffff) as f64 } else { f32::from_bits(x) as f64 }
+        }
+    "#;
+    let target = "thumbv7em-none-eabi";
+    let names = ["finite", "quiet", "signaling", "unrestricted", "mixed"];
+    let Some(mut image) = link_conversions(target, src, &names) else {
+        return;
+    };
+    let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
+    let mut opts = Options::default();
+    let cache = output_dir(names[0], target).join("cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    opts.cache = Some(cache);
+    let helper = "__aeabi_f2d";
+    for cached in [false, true] {
+        let r = verify(&p, &image, &opts);
+        let h = r.funcs.iter().find(|f| f.name == helper).unwrap();
+        assert_eq!(h.status, Status::Proved, "{h:?}");
+        assert!(h.given.as_ref().is_some_and(|s| s.contains("signalling NaNs")), "{h:?}");
+        for name in names {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.cached, cached, "{f:?}");
+            if matches!(name, "finite" | "quiet") {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            } else {
+                assert!(
+                    matches!(&f.status, Status::Inconclusive(why) if why.contains("signalling NaN")),
+                    "{f:?}"
+                );
+            }
+        }
+    }
+    // An external input assumption does not apply to a NaN created inside.
+    opts.no_snan = true;
+    let r = verify(&p, &image, &opts);
+    let f = r.funcs.iter().find(|f| f.name == "unrestricted").unwrap();
+    assert!(f.no_snan && f.status == Status::Proved, "{f:?}");
+    let f = r.funcs.iter().find(|f| f.name == "signaling").unwrap();
+    assert!(matches!(f.status, Status::Inconclusive(_)), "{f:?}");
+
+    // A broken helper still fails on ordinary inputs, even with the old
+    // caller results in the cache. Leave the name and the call intact.
+    let start = image.func(helper).unwrap().addr;
+    let seg = image
+        .segments
+        .iter_mut()
+        .find(|s| s.addr <= start && ((start - s.addr) as usize) < s.data.len())
+        .unwrap();
+    let offset = (start - seg.addr) as usize;
+    seg.data[offset..offset + 2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+    opts.no_snan = false;
+    let r = verify(&p, &image, &opts);
+    let h = r.funcs.iter().find(|f| f.name == helper).unwrap();
+    assert!(matches!(h.status, Status::Mismatch(_)), "{h:?}");
+    let f = r.funcs.iter().find(|f| f.name == "finite").unwrap();
+    assert!(matches!(f.status, Status::Inconclusive(_)), "{f:?}");
+}
+
+#[test]
 fn rustc_linked_float_comparisons() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub fn single(a:f32,b:f32)->bool{a<b}

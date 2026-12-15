@@ -713,7 +713,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Floating-point results use `s0` or `d0` under AAPCS-VFP. The report
   states the assumed convention. On soft-float targets rustc may emit
   calls to runtime helpers. Verifying those calls requires linked code
-  and a proof of its contract.
+  and a proof of its contract. The verifier checks linked conversions
+  from `i32` and `u32` to both float types, including narrower inputs
+  extended to 32 bits. For `f32` to `f64` it checks whether the helper
+  quiets signalling NaNs. A helper that preserves the signalling bit can
+  support a proof when every call excludes those inputs. See
+  [floating-point conversions](floating-point.md).
 - Native tuples and `#[repr(C)]` structs can also pair a float with
   another float or an integer. The fields arrive as separate scalar
   arguments. If either field is 64 bits, the result uses the same

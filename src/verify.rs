@@ -302,6 +302,11 @@ pub struct FuncReport {
     /// that the binary calls: the alignment that every such call on every path is proved to
     /// pass its blocks with, in bytes (1 where nothing more is proved of one).
     pub(crate) call_align: Vec<(String, u32)>,
+    /// The widening helper was verified only for non-signalling inputs.
+    pub(crate) given_no_snan: bool,
+    /// All calls to binary32 widening helpers were proved to exclude
+    /// signalling NaNs. Missing evidence, including on a cache hit, is false.
+    pub(crate) widen_non_snan: bool,
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -581,6 +586,9 @@ struct Job<'a> {
     /// calls of it are proved to pass them with, the least over the calls (see
     /// `note_call_align`).
     lib_align: std::cell::RefCell<BTreeMap<String, u32>>,
+    /// None before the first widening call. A single unproved argument
+    /// leaves this false on all subsequent paths.
+    widen_non_snan: std::cell::Cell<Option<bool>>,
     /// A binary call was given the meaning of a routine whose code is not in the input, as
     /// `CEnv::unlinked_as_library` has it (see `HYPOTHETICAL`).
     hypothetical: std::cell::Cell<bool>,
@@ -7739,6 +7747,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if crate::library::spec(&name).is_some() && library_code(job.image, job.env, &name) {
                     job.lib_used.borrow_mut().insert(name.clone());
                     note_call_align(ctx, job, &m, &name);
+                    // Use the actual argument on this path. Even under
+                    // --assume no-snan, code can manufacture one internally.
+                    if crate::library::WIDEN.contains(&name.as_str()) && job.widen_non_snan.get() != Some(false) {
+                        let signaling = crate::fp::is_snan(&mut ctx.tm, m.regs[0]);
+                        let ok = ctx.tm.not(signaling);
+                        job.widen_non_snan.set(Some(ctx.implied(ok)));
+                    }
                 }
                 let no_code = |name: &str| {
                     Stop::Unsupported(format!(
@@ -8904,6 +8919,8 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             library_pending: None,
             given_align: 1,
             call_align: Vec::new(),
+            given_no_snan: false,
+            widen_non_snan: false,
             note: None,
             no_snan: false,
             constant_time: None,
@@ -9862,6 +9879,8 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     library_pending: None,
                     given_align: 1,
                     call_align: Vec::new(),
+                    given_no_snan: false,
+                    widen_non_snan: false,
                     note: None,
                     no_snan: false,
                     constant_time: None,
@@ -10785,6 +10804,8 @@ fn verify_attempt(
             library_pending: None,
             given_align: 1,
             call_align: Vec::new(),
+            given_no_snan: false,
+            widen_non_snan: false,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -11378,6 +11399,7 @@ fn verify_attempt(
         has_func: Default::default(),
         lib_used: Default::default(),
         lib_align: Default::default(),
+        widen_non_snan: Default::default(),
         hypothetical: Default::default(),
         call_map: Default::default(),
         result_unused,
@@ -12303,6 +12325,7 @@ fn verify_attempt(
         }
     }
     out.report.call_align = (job.lib_align.borrow().iter()).map(|(n, &a)| (n.clone(), a)).collect();
+    out.report.widen_non_snan = job.widen_non_snan.get() == Some(true);
     for name in job.one_name_used.borrow().iter() {
         out.report.assumes.push(format!(
             "the {} addresses named {name} are one function",
@@ -12463,6 +12486,7 @@ fn readings(
                 },
             };
             if let Some(a) = alt {
+                o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
                 for m in &a.modulo {
                     if !o.report.modulo.iter().any(|x| x.0 == m.0) {
                         o.report.modulo.push(m.clone());
@@ -14188,26 +14212,26 @@ fn library_routine(
         };
         unproved = Some(why);
     }
-    let text = crate::library::source(name).expect("a routine with a text");
-    let Ok(mut lib) = crate::c::parse_text("<library>", &text, copts) else {
-        return None;
+    let prepare = |text: &str| -> Option<(Program, usize)> {
+        let mut lib = crate::c::parse_text("<library>", text, copts).ok()?;
+        // The reference text is the routine's meaning, compiled by no one: no stack protector
+        // is part of it (see `Protector`), whatever the program's units were built with.  A
+        // routine whose code checks the guard where its fill reached it differs from it there.
+        lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
+        let fid = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some())?;
+        Some((lib, fid))
     };
-    // The reference text is the routine's meaning, compiled by no one: no stack protector
-    // is part of it (see `Protector`), whatever the program's units were built with.  A
-    // routine whose code checks the guard where its fill reached it differs from it there.
-    lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
-    let fid = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some())?;
-    let mut lenv = CEnv::new(&lib, image);
-    lenv.aliasing = aliasing;
-    lenv.follow_code = true;
-    lenv.set_func(fid as u32, Some(known.addr & !1));
-    lenv.callers = crate::c::callers::callers_except(&lib, &vec![true; lib.funcs.len()]);
+    let text = crate::library::source(name).expect("a routine with a text");
+    let (lib, fid) = prepare(&text)?;
     // Not the whole budget of a function of the program, unless the routine is asked
     // for by name: the routines that can be proved at all are proved with little, and
     // the others (a division routine against the quotient) would take all of any.
     let named = opts.only.iter().any(|o| o == name);
     let o = Options {
         only: Vec::new(),
+        // Prove the helper for its full domain first, independently of
+        // any assumption on external floating-point inputs of the program.
+        no_snan: opts.no_snan && !crate::library::WIDEN.contains(&name),
         cache: None,
         jobs: 1,
         dump: 0,
@@ -14258,7 +14282,25 @@ fn library_routine(
         },
         ..opts.clone()
     };
-    let mut r = verify_function(&lib, image, &lenv, fid as u32, &o);
+    let check = |lib: &Program, fid: usize| {
+        let mut lenv = CEnv::new(lib, image);
+        lenv.aliasing = aliasing;
+        lenv.follow_code = true;
+        lenv.set_func(fid as u32, Some(known.addr & !1));
+        lenv.callers = crate::c::callers::callers_except(lib, &vec![true; lib.funcs.len()]);
+        verify_function(lib, image, &lenv, fid as u32, &o)
+    };
+    let mut r = check(&lib, fid);
+    if matches!(r.report.status, Status::Mismatch(_))
+        && let Some(restricted) = crate::library::nonsignaling_widen(name)
+    {
+        let (lib, fid) = prepare(&restricted)?;
+        r = check(&lib, fid);
+        if r.report.status == Status::Proved {
+            r.report.given_no_snan = true;
+            r.report.given = Some("for every input except signalling NaNs".into());
+        }
+    }
     // Not proved against the text (a loop of another shape: words where the text has
     // bytes): the code against the routine's contract, by proof (see `qualify`).
     // This proves only the functional contract. Keep any separate timing
@@ -14354,6 +14396,14 @@ fn library_routine(
     Some(r)
 }
 
+fn safe_widening_calls(f: &FuncReport) -> bool {
+    f.widen_non_snan
+        || !f
+            .modulo
+            .iter()
+            .any(|(name, _)| crate::library::WIDEN.contains(&name.as_str()))
+}
+
 /// A result that rests on a routine of the image without source (`library_code`) rests on
 /// the meaning its call was given (a quotient, a sum of floating-point values, a copy of
 /// memory, a call into the non-secure state): that meaning is the routine's only where its
@@ -14382,6 +14432,11 @@ fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
         .filter(|f| f.given_align > 1)
         .map(|f| (f.name.clone(), f.given_align))
         .collect();
+    let restricted: HashSet<String> = funcs
+        .iter()
+        .filter(|f| f.given_no_snan)
+        .map(|f| f.name.clone())
+        .collect();
     for f in funcs.iter_mut() {
         if !matches!(f.status, Status::Proved) {
             continue;
@@ -14391,6 +14446,10 @@ fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
             .filter(|m| m.0 != f.name && library_code(image, env, &m.0))
             .filter_map(|m| match verdict.get(&m.0) {
                 None => Some(format!("{} (no contract its code is proved against)", m.0)),
+                Some(&("PROVED", _)) if restricted.contains(&m.0) && !f.widen_non_snan => Some(format!(
+                    "{} (a call may pass a signalling NaN, outside its proved contract)",
+                    m.0
+                )),
                 Some(&("PROVED", _)) => match given.get(&m.0) {
                     Some(&a) if passed(&m.0) < a => Some(format!(
                         "{} (proved only for blocks aligned to {a} bytes, which a call here is not proved to pass)",
@@ -17012,6 +17071,7 @@ fn private_conventions(
         if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
             let mut modulo: Vec<(String, String)> = Vec::new();
             let mut call_align: Vec<(String, u32)> = Vec::new();
+            let mut widen_non_snan = true;
             // (What the callers' proofs rest on is what this one rests on: it is theirs.)
             let mut assumes: Vec<String> = Vec::new();
             let mut paths = 0;
@@ -17028,6 +17088,7 @@ fn private_conventions(
                     }
                 }
                 merge_call_align(&mut call_align, &o.report.call_align);
+                widen_non_snan &= safe_widening_calls(&o.report);
                 match todo.iter().position(|&t| t == c) {
                     Some(k) => outs[k] = o,
                     None => {
@@ -17042,6 +17103,7 @@ fn private_conventions(
             r.modulo = modulo;
             r.assumes = assumes;
             r.call_align = call_align;
+            r.widen_non_snan = widen_non_snan;
             r.detail = None;
             r.given = Some(format!(
                 "as called from {}: the compiler changed how this internal function is called",
@@ -17322,6 +17384,8 @@ mod tests {
                 library_pending: None,
                 given_align: 1,
                 call_align: Vec::new(),
+                given_no_snan: false,
+                widen_non_snan: false,
                 note: None,
                 no_snan: false,
                 constant_time: None,

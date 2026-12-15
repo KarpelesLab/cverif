@@ -1791,7 +1791,8 @@ routine is too),
 the run-time ABI's floating-point comparisons (`__aeabi_fcmplt`, `__aeabi_dcmpeq`, ..., where
 the image uses the base calling standard: their texts are C's comparisons, which the model
 gives exactly for every input, NaNs included), [conversions from 32-bit integers to
-single or double precision](floating-point.md), library functions written as loops over bytes
+either precision and widening from single to double](floating-point.md),
+library functions written as loops over bytes
 (the size-optimised C libraries), memory routines whose loops do not pair with a loop over
 bytes (below), the 32-bit division routines (below), 64-bit division in Rust's
 compiler_builtins and unsigned long division in libgcc (below), and the routine through which GCC calls

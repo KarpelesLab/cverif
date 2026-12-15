@@ -230,6 +230,13 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Exact,
         text: "u64 NAME(u32 x) { union { double f; u64 u; } r; r.f = (double)x; return r.u; }",
     },
+    Spec {
+        names: WIDEN,
+        what: "single to double precision",
+        kind: Kind::Exact,
+        text: "u64 NAME(u32 x) { union { u32 u; float f; } a; union { double d; u64 u; } b; \
+               a.u = x; b.d = (double)a.f; return b.u; }",
+    },
     // The run-time ABI's floating-point comparisons (RTABI 4.1.2): 1 where the relation
     // holds, 0 where it does not or an operand is a NaN (1 for `cmpun` exactly where one is).
     // The texts are C's comparisons, which are bit-exact for every input (see `fp`).
@@ -466,6 +473,23 @@ pub const SPECS: &[Spec] = &[
                for (; n; n--, p++, q++) if (*p != *q) return *p - *q; return 0; }",
     },
 ];
+
+pub(crate) const WIDEN: &[&str] = &["__aeabi_f2d", "__extendsfdf2"];
+
+/// Some widening routines preserve the signalling bit. Retry the same
+/// bitwise contract excluding exactly signalling NaNs. The caller must
+/// prove the exclusion for every call (verify::unproved_library).
+pub(crate) fn nonsignaling_widen(name: &str) -> Option<String> {
+    if !WIDEN.contains(&name) {
+        return None;
+    }
+    let text = source(name)?;
+    Some(text.replacen(
+        "{",
+        "{ if ((x & 0x7fc00000u) == 0x7f800000u && (x & 0x003fffffu)) __builtin_unreachable();",
+        1,
+    ))
+}
 
 /// The text of a routine by one of its names.
 pub fn spec(name: &str) -> Option<&'static Spec> {

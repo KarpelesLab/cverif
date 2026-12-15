@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 777;
+const FORMAT: u32 = 778;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -909,6 +909,12 @@ fn render(e: &Entry) -> String {
     for (name, a) in &r.call_align {
         let _ = writeln!(o, "call_align\t{}\t{a}", esc(name));
     }
+    if r.given_no_snan {
+        let _ = writeln!(o, "given_no_snan");
+    }
+    if r.widen_non_snan {
+        let _ = writeln!(o, "widen_non_snan");
+    }
     if let Some(g) = &r.given {
         let _ = writeln!(o, "given\t{}", esc(g));
     }
@@ -956,6 +962,8 @@ fn parse(text: &str) -> Option<Entry> {
         library_pending: None,
         given_align: 1,
         call_align: Vec::new(),
+        given_no_snan: false,
+        widen_non_snan: false,
         note: None,
         no_snan: false,
         constant_time: None,
@@ -1010,6 +1018,8 @@ fn parse(text: &str) -> Option<Entry> {
             }
             "modulo" => r.modulo.push((unesc(f.next()?), String::new())),
             "given_align" => r.given_align = f.next()?.parse().ok()?,
+            "given_no_snan" => r.given_no_snan = true,
+            "widen_non_snan" => r.widen_non_snan = true,
             "call_align" => {
                 let name = unesc(f.next()?);
                 r.call_align.push((name, f.next()?.parse().ok()?));
