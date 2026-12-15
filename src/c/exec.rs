@@ -2260,6 +2260,67 @@ fn inside_or_apart(ctx: &mut Ctx, a: T, n: u32, base: T, size: u32, sealed: bool
     Ok(())
 }
 
+/// Record that a store of `size` bytes at `addr` misses every read-only range.
+/// A store overlaps `[lo, hi)` when `addr - (lo - size + 1) < hi - lo + size - 1`
+/// in unsigned address arithmetic.
+fn exclude_read_only(ctx: &mut Ctx, addr: T, size: u32, mut ranges: &[(u32, u32)]) {
+    while let Some((&(lo, hi), rest)) = ranges.split_first() {
+        ranges = rest;
+        let mut span = (hi - lo) as u64 + size as u64 - 1;
+        let c = (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1) & 0xffff_ffff;
+        let off = ctx.tm.add_const(addr, c);
+        // Hundreds of frozen objects can give the same pattern of exclusions
+        // at every byte of an initialization loop (#74). For equal lengths at
+        // a stride of 2^k, test the outer span and the low k bits of the offset.
+        // This preserves every gap. When the store is wide enough to make the
+        // exclusions touch or overlap, the outer span suffices.
+        let mut part = None;
+        if let Some(&(next, _)) = rest.first()
+            && let Some(step) = next.checked_sub(lo)
+            && step.is_power_of_two()
+            && step > 1
+            && ctx.tm.width(addr) == 32
+        {
+            let mut last = lo;
+            let mut count = 0;
+            for &(a, b) in rest {
+                if a.checked_sub(last) != Some(step) || b - a != hi - lo {
+                    break;
+                }
+                last = a;
+                count += 1;
+            }
+            let total = span + (last - lo) as u64;
+            if count >= 2 && total <= u32::MAX as u64 {
+                if span < step as u64 {
+                    let bits = step.trailing_zeros() as u8;
+                    let low = ctx.tm.extract(addr, 0, bits);
+                    let offset = ctx.tm.add_const(low, c);
+                    let length = ctx.tm.konst(bits, span);
+                    part = Some(ctx.tm.ult(offset, length));
+                }
+                span = total;
+                ranges = &rest[count..];
+            }
+        }
+        let k = ctx.tm.konst(32, span);
+        let mut inside = ctx.tm.ult(off, k);
+        if let Some(test) = part {
+            inside = ctx.tm.and(inside, test);
+        }
+        let ok = ctx.tm.not(inside);
+        if ctx.tm.as_const(ok).is_none() {
+            // Ctx::prove_lazily must evaluate the low-bit test too. Only a
+            // single interval admits the fast address-plus-constant check.
+            let form = (part.is_none() && ctx.tm.width(addr) == 32 && span <= 0xffff_ffff).then_some((addr, c, span));
+            ctx.mark_lazy(ok, form);
+            if !ctx.ub.contains(&ok) {
+                ctx.ub.push(ok);
+            }
+        }
+    }
+}
+
 /// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
 const FROZEN_BASE: u32 = 0xf7f0_0000;
 
@@ -6378,25 +6439,7 @@ impl<'a> CExec<'a> {
             // A constant address is either fine or wrong on every path; nothing to assume.
             return env.in_rom(a as u32, size);
         }
-        for &(lo, hi) in &env.no_store {
-            // The store [addr, addr + size) misses [lo, hi)  <=>  addr - (lo - size + 1) >= hi - lo + size - 1
-            let span = (hi - lo) as u64 + size as u64 - 1;
-            let c = (lo as u64).wrapping_neg().wrapping_add(size as u64 - 1) & 0xffff_ffff;
-            let off = ctx.tm.add_const(addr, c);
-            let k = ctx.tm.konst(32, span);
-            let inside = ctx.tm.ult(off, k);
-            let ok = ctx.tm.not(inside);
-            if ctx.tm.as_const(ok).is_none() {
-                // (One per read-only object and store, and a question about anything else
-                // needs none of them: the solver is asked without them until a
-                // counterexample breaks one, see `Ctx::prove_lazily`.)
-                let form = (ctx.tm.width(addr) == 32 && span <= 0xffff_ffff).then_some((addr, c, span));
-                ctx.mark_lazy(ok, form);
-                if !ctx.ub.contains(&ok) {
-                    ctx.ub.push(ok);
-                }
-            }
-        }
+        exclude_read_only(ctx, addr, size, &env.no_store);
         false
     }
 
@@ -13788,4 +13831,66 @@ fn split_globals(
         }
     }
     (out, unsure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exclude_read_only;
+    use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn repeated_read_only_ranges_preserve_gaps() {
+        for base in [0, 0xf7f0_0003, 0xffff_ff70] {
+            let ranges: Vec<_> = (0..5).map(|i| (base + 32 * i, base + 32 * i + 2)).collect();
+            for size in [1, 4, 30, 31, 32, 64] {
+                let mut ctx = Ctx::new(Limits::default());
+                let addr = ctx.tm.sym("p", 32);
+                exclude_read_only(&mut ctx, addr, size, &ranges);
+                assert_eq!(ctx.ub.len(), 1);
+                let grouped = ctx.ub.pop().unwrap();
+                // Compare with a separate check per object for every 32-bit
+                // address, including stores straddling either boundary.
+                for range in &ranges {
+                    exclude_read_only(&mut ctx, addr, size, std::slice::from_ref(range));
+                }
+                let mut separate = ctx.tm.tru();
+                for fact in ctx.ub.drain(..) {
+                    separate = ctx.tm.and(separate, fact);
+                }
+                let same = ctx.tm.eq(grouped, separate);
+                assert!(ctx.check(same).is_ok(), "base {base:#x}, size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_read_only_ranges_stop_at_a_different_object() {
+        let mut ctx = Ctx::new(Limits::default());
+        let addr = ctx.tm.sym("p", 32);
+        let ranges = [(32, 34), (64, 66), (96, 98), (128, 138), (150, 152)];
+        exclude_read_only(&mut ctx, addr, 4, &ranges);
+        assert_eq!(ctx.ub.len(), 3);
+        for p in [29, 64, 95, 137, 149] {
+            let at = ctx.tm.konst(32, p);
+            let outside = ctx.tm.ne(addr, at);
+            assert!(ctx.check(outside).is_ok(), "address {p}");
+        }
+        for p in [28, 34, 60, 66, 124, 138, 152] {
+            let at = ctx.tm.konst(32, p);
+            let outside = ctx.tm.ne(addr, at);
+            assert!(matches!(ctx.check(outside), Err(Some(_))), "address {p}");
+        }
+    }
+
+    #[test]
+    fn repeated_read_only_ranges_in_initializer() {
+        let ranges: Vec<_> = (0..288).map(|i| (0xf7f0_0000 + i * 32, 0xf7f0_0002 + i * 32)).collect();
+        let mut ctx = Ctx::new(Limits::default());
+        let base = ctx.tm.sym("p", 32);
+        for i in 0..64 {
+            let addr = ctx.tm.add_const(base, i);
+            exclude_read_only(&mut ctx, addr, 1, &ranges);
+        }
+        assert!(ctx.work() < 2000);
+    }
 }
