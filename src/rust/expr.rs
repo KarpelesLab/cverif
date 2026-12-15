@@ -747,6 +747,9 @@ impl<'a> Parser<'_, 'a> {
             {
                 self.check_memory_method(name)?;
             }
+            if name == "map_addr" {
+                return self.map_addr(a, args, depth);
+            }
             if matches!(
                 name,
                 "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" | "write_bytes"
@@ -1183,17 +1186,7 @@ impl<'a> Parser<'_, 'a> {
                 if c.peek() == "raw" && c.t.get(1).is_some_and(|t| matches!(t.text, "const" | "mut")) {
                     c.next()?;
                     c.next()?;
-                    let x = self.parse_expr(c, 11, depth + 1)?;
-                    let EK::Load(place) = x.kind else {
-                        return Err("expected a raw address of a place".into());
-                    };
-                    if self.prog.types.get(x.ty as usize).is_none()
-                        || !(self.prog.is_arith(x.ty) || memory::numeric_array(self.prog, x.ty))
-                    {
-                        return Err("expected a scalar or numeric array for a raw address".into());
-                    }
-                    self.prog.strict_aliasing_off = true;
-                    return Ok(expr(loc, self.prog.ptr_to(x.ty), EK::Addr(place)));
+                    return self.raw_address(c, 11, depth + 1);
                 }
                 c.eat("mut");
                 self.expression(c, 11, depth + 1, true, None)
@@ -1461,6 +1454,18 @@ impl<'a> Parser<'_, 'a> {
                 }
                 if c.peek() == "!" && macros::is_standard(&name) {
                     return self.standard_macro(&name, &path, c, depth);
+                }
+                if c.peek() == "!" && matches!(self.names.memory_item(&path), Some("ptr::addr_of" | "ptr::addr_of_mut"))
+                {
+                    if self.names.imported_macro(self.module, &name)? {
+                        return Err("unexpanded Rust pointer macro".into());
+                    }
+                    self.core_paths = true;
+                    c.next()?;
+                    let mut args = c.group(c.peek())?;
+                    let ptr = self.raw_address(&mut args, 1, depth + 1)?;
+                    args.done()?;
+                    return Ok(ptr);
                 }
                 if c.peek() == "!" && self.names.memory_item(&path) == Some("mem::offset_of") {
                     return self.offset_of(c);

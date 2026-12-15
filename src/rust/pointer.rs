@@ -43,6 +43,47 @@ impl Parser<'_, '_> {
         Ok(cast(x, self.prog.ptr_to(to)))
     }
 
+    /// Find the least number of elements needed to reach alignment a,
+    /// or usize::MAX if no multiple of the stride can do so.
+    fn align_offset(&mut self, ptr: Expr, elem: TypeId, align: Expr) -> Result<Expr> {
+        let loc = ptr.loc;
+        let stride = self
+            .prog
+            .size_of(elem)
+            .filter(|&s| s > 0)
+            .ok_or("unknown or empty pointer element")?;
+        let align = self.resolve(align, UINT)?;
+        let (base, addr) = self.save("<address>", cast(ptr, UINT));
+        let (arg, align) = self.save("<alignment>", align);
+        let valid = self.builtin("__builtin_rust.is_power_of_two".into(), BOOL, vec![align.clone()]);
+        let check = self.builtin("__builtin_rust.assert".into(), VOID, vec![valid]);
+
+        // stride = 2^k * odd. The lowest min(k, log2(a)) bits of
+        // the address cannot change modulo a, so they must be zero.
+        let k = stride.trailing_zeros();
+        let odd = stride >> k;
+        let word = |n: u32| expr(loc, UINT, EK::Const(n.into()));
+        let op = |op, a, b| expr(loc, UINT, EK::Bin(op, Box::new(a), Box::new(b)));
+        let mask = op(BinOp::Sub, align, word(1));
+        let fixed = op(BinOp::And, mask.clone(), word((1 << k) - 1));
+        let low = op(BinOp::And, addr.clone(), fixed);
+        let possible = self.binary("==", low, word(0))?;
+
+        // Solve odd * n = -addr / 2^k modulo a / 2^k. Each Newton
+        // iteration doubles the correct low bits of the inverse, up to
+        // the full 32-bit address width. If a <= 2^k the mask is zero.
+        let mut inverse = 1u32;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inverse)));
+        }
+        let delta = op(BinOp::Sub, word(0), addr);
+        let units = op(BinOp::Shr, delta, word(k));
+        let scaled = op(BinOp::Mul, units, word(inverse));
+        let result = op(BinOp::And, scaled, op(BinOp::Shr, mask, word(k)));
+        let result = self.branch(loc, possible, result, word(u32::MAX))?;
+        Ok(sequence([base, arg, check], result))
+    }
+
     pub(super) fn pointer_method(&mut self, ptr: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let loc = ptr.loc;
         match (name, arg) {
@@ -124,6 +165,7 @@ impl Parser<'_, '_> {
                 let ty = ptr.ty;
                 Ok(sequence([ptr], cast(self.resolve(address, UINT)?, ty)))
             }
+            ("align_offset", Some(align)) => self.align_offset(ptr, elem, align),
             ("is_aligned", None) => {
                 let mask = expr(loc, UINT, EK::Const(u64::from(self.prog.align_of(elem) - 1)));
                 let low = self.binary("&", cast(ptr, UINT), mask)?;
@@ -186,6 +228,40 @@ impl Parser<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// A raw borrow and the addr_of macros evaluate the place, including
+    /// any pointer or index expressions, without loading the referent.
+    pub(super) fn raw_address(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {
+        let mut source = *c;
+        let loc = c.loc();
+        let x = self.parse_expr(c, min, depth)?;
+        source.t = &source.t[..source.t.len() - c.t.len()];
+        if !memory::place_operand(source)? {
+            return Err("expected a raw address of a place".into());
+        }
+        let EK::Load(place) = x.kind else {
+            return Err("expected a raw address of a place".into());
+        };
+        if self.prog.types.get(x.ty as usize).is_none()
+            || !(self.prog.is_arith(x.ty) || memory::numeric_array(self.prog, x.ty))
+        {
+            return Err("expected a scalar or numeric array for a raw address".into());
+        }
+        self.prog.strict_aliasing_off = true;
+        Ok(expr(loc, self.prog.ptr_to(x.ty), EK::Addr(place)))
+    }
+
+    /// map_addr evaluates its receiver before creating the closure,
+    /// then calls it once on the saved address, even for a null pointer.
+    pub(super) fn map_addr(&mut self, ptr: Expr, args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        let ty = ptr.ty;
+        let (base, addr) = self.save("<address>", cast(ptr, UINT));
+        let mut captures = vec![];
+        let call = self.callback(args, &mut captures)?;
+        let out = self.invoke(call, vec![addr], depth)?;
+        let out = cast(self.resolve(out, UINT)?, ty);
+        Ok(sequence([base], Self::capture_prefix(captures, out)?))
+    }
+
     fn matching_pointer(&mut self, value: Expr, elem: TypeId) -> Result<Expr> {
         if !matches!(self.prog.types.get(value.ty as usize), Some(Type::Ptr(t)) if *t == elem) {
             return Err("expected a pointer with the same element type".into());

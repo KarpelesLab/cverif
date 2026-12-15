@@ -552,6 +552,8 @@ impl Names {
                     | "ptr::null_mut"
                     | "ptr::eq"
                     | "ptr::addr_eq"
+                    | "ptr::addr_of"
+                    | "ptr::addr_of_mut"
                     | "ptr::with_exposed_provenance"
                     | "ptr::with_exposed_provenance_mut"
                     | "ptr::without_provenance"

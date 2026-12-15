@@ -1439,8 +1439,17 @@ requirements.
   Operands and call arguments are evaluated left to right. Built-in
   assignments evaluate the right side before the destination.
 - Thin raw pointers support casts, address comparisons, offsets, wrapping
-  arithmetic and distances. Loads and stores include unaligned and volatile
-  operations. Pointers to nonempty fixed arrays of integers and floats
+  arithmetic and distances. `map_addr` applies a closure once to the byte
+  address, after evaluating the pointer. `align_offset` returns the number
+  of elements to the next aligned address or `usize::MAX` if no such
+  offset exists. The requested alignment must be a power of two on
+  every path that reaches the call. Alignment alone does not establish
+  that an address is valid to access.
+  The `core::ptr::addr_of!` and `addr_of_mut!` macros work like
+  `&raw const` and `&raw mut` for scalar and fixed numeric array
+  places. They evaluate the place without loading its value.
+  Loads and stores include unaligned and volatile operations.
+  Pointers to nonempty fixed arrays of integers and floats
   support casts and ordinary aligned reads and writes, including
   `p.cast::<[u8; 4]>().read()`. A borrow such as `&x.to_be()` saves
   the computed number in a temporary. Numeric constants that may be

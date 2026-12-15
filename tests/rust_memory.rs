@@ -132,6 +132,81 @@ fn raw_array_operations_require_supported_element_validity_and_alignment() {
 }
 
 #[test]
+fn thumb_pointer_addresses_and_alignment() {
+    for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi"] {
+        thumb_fixture_target("rust_pointer_addresses.rs", target, |level, src, image, report| {
+            let mutations = [
+                ("tag & 3", "tag & 1"),
+                ("n.wrapping_add(bytes)", "n.wrapping_sub(bytes)"),
+                ("n.wrapping_add(3)", "n.wrapping_add(2)"),
+                ("n.wrapping_mul(3)", "n.wrapping_mul(5)"),
+                ("align_offset(16)", "align_offset(8)"),
+                ("align_offset(64)", "align_offset(32)"),
+                ("align_offset(32)", "align_offset(4)"),
+                ("align_offset(8)", "align_offset(16)"),
+                ("align_offset(4)", "align_offset(2)"),
+                ("align_offset(a)", "align_offset(1)"),
+                ("addr_of!(p[2])", "addr_of!(p[0])"),
+                ("raw!(p[3])", "raw!(p[1])"),
+                ("addr_of!(*p.wrapping_add(n))", "addr_of!(*p.wrapping_sub(n))"),
+                ("n.wrapping_mul(7)", "n.wrapping_mul(9)"),
+                ("i.wrapping_add(11)", "i.wrapping_add(10)"),
+                ("addr | 12", "addr | 4"),
+            ];
+            assert_eq!(report.funcs.len(), mutations.len(), "{:?}", report.absent);
+            for f in &report.funcs {
+                assert_eq!(f.status, Status::Proved, "{target} {level}: {f:?}");
+            }
+            // Apply one independent change per function to the original text.
+            let changed = src
+                .lines()
+                .map(|line| {
+                    mutations
+                        .iter()
+                        .find(|(old, _)| line.contains(old))
+                        .map_or_else(|| line.to_owned(), |(old, new)| line.replace(old, new))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let p = cverif::rust::parse_text("rust_pointer_addresses.rs", &changed).unwrap();
+            let r = verify(&p, image, &Options::default());
+            assert_eq!(r.funcs.len(), mutations.len());
+            for f in r.funcs {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{target} {level}: {f:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn pointer_address_operations_require_valid_arguments() {
+    let ret = &[0x70, 0x47];
+    for body in [
+        "let _ = p.align_offset(0); p",
+        "let _ = p.align_offset(3); p",
+        "let _ = p.align_offset(n); p",
+        "p.map_addr(|| n)",
+        "p.map_addr(|x| x != 0)",
+        "p.map_addr(|a| a, |a| a)",
+        "core::ptr::addr_of!(p.read())",
+        "core::ptr::addr_of!(*p, *p)",
+    ] {
+        let src = format!("#[no_mangle] fn f(p:*const u32,n:usize)->*const u32 {{ {body} }}");
+        let status = raw(&src, ret);
+        assert!(matches!(status, Status::Unsupported(_)), "{body}: {status:?}");
+    }
+    let src = "#[no_mangle] fn f(p:*const u32)->*const u32 { core::ptr::addr_of!(*p) }";
+    assert_eq!(raw(src, ret), Status::Proved);
+    assert!(matches!(
+        raw(&format!("mod core {{}} {src}"), ret),
+        Status::Unsupported(_)
+    ));
+    let shadow = "use core::ptr::addr_of; macro_rules! addr_of { ($p:expr) => { core::ptr::null::<u32>() } }
+        #[no_mangle] fn f(p:*const u32)->*const u32 { addr_of!(*p) }";
+    assert!(matches!(raw(shadow, ret), Status::Mismatch(_)));
+}
+
+#[test]
 fn thumb_references_and_arrays() {
     thumb_fixture("rust_memory.rs", |level, src, image, r| {
         let names = [
